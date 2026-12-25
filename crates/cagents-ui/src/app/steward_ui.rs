@@ -100,7 +100,10 @@ pub enum Action {
 #[derive(Debug, Clone)]
 pub enum OpenedRun {
     Saved(Box<crate::persistence::SavedConversation>),
-    Run(Box<crate::agent_execution::Agent>),
+    Run {
+        agent: Box<crate::agent_execution::Agent>,
+        active: bool,
+    },
     Unavailable(&'static str),
 }
 
@@ -247,11 +250,40 @@ impl Cagents {
                         self.resume_saved_conversation(*entry)
                     }
                 }
-                Ok(OpenedRun::Run(agent)) => {
+                Ok(OpenedRun::Run { agent, active }) => {
                     if self.workspace_inputs_blocked() || self.navigation_completion_blocked() {
                         Task::none()
                     } else {
-                        self.open_agent_pane(&agent, "").unwrap_or_else(Task::none)
+                        let card_id = CardId::from_uuid(agent.id.as_uuid());
+                        if let Some(closed) = self
+                            .closed_pane(card_id)
+                            .filter(|card| !cagents_window_store::chat_may_return(card))
+                            .cloned()
+                        {
+                            if active || self.steward_run_is_active(agent.id) {
+                                if let Some(task) = self.reveal_closed_chat_elsewhere(&closed) {
+                                    task
+                                } else {
+                                    self.status = Some(TransientNotice::warning(
+                                        Raised::Asked,
+                                        "This agent's pane was closed in this window.",
+                                    ));
+                                    Task::none()
+                                }
+                            } else if let Some(saved) = self.saved_chat_of_agent(&agent) {
+                                self.resume_saved_conversation(saved)
+                            } else if let Some(task) = self.try_reopen_closed_chat(&closed, true) {
+                                task
+                            } else {
+                                self.status = Some(TransientNotice::warning(
+                                    Raised::Asked,
+                                    "This agent's pane was closed in this window.",
+                                ));
+                                Task::none()
+                            }
+                        } else {
+                            self.open_agent_pane(&agent, "").unwrap_or_else(Task::none)
+                        }
                     }
                 }
                 Ok(OpenedRun::Unavailable(reason)) => {
@@ -265,14 +297,34 @@ impl Cagents {
         }
     }
 
+    /// Whether this window still considers the steward run of `agent` active
+    /// and potentially writing to its conversation.
+    fn steward_run_is_active(&self, agent: crate::model::AgentId) -> bool {
+        let card_id = CardId::from_uuid(agent.as_uuid());
+        let known_agent = self
+            .workspace_model
+            .agents
+            .iter()
+            .find(|listed| listed.id == agent)
+            .or_else(|| self.withdrawn_automation_agent(card_id));
+        let entry_held = self.steward.queue.as_deref().and_then(|queue| {
+            queue
+                .entries
+                .iter()
+                .find(|entry| entry.agent == Some(agent))
+                .map(crate::candidates::steward::Entry::is_held)
+        });
+        known_agent.map_or(entry_held.unwrap_or(false), |listed| {
+            !listed.closed && entry_held.unwrap_or(true)
+        })
+    }
+
     /// Opens the chat of a steward run's agent: live panes and locally saved
     /// chats open at once; a finished background run that was never opened in
     /// this window is fetched from the background service like Run history.
     fn open_steward_agent(&mut self, agent: crate::model::AgentId, place: Place) -> Task<Message> {
         let prefix = agent.to_string();
-        if let Some(task) = self.try_open_agent_in_window(&prefix) {
-            return task;
-        }
+        let card_id = CardId::from_uuid(agent.as_uuid());
         let firing = self.steward.queue.as_deref().and_then(|queue| {
             queue
                 .entries
@@ -280,13 +332,78 @@ impl Cagents {
                 .find(|entry| entry.agent == Some(agent))
                 .and_then(|entry| entry.firing)
         });
+        let run_active = self.steward_run_is_active(agent);
+        if run_active {
+            if let Some(closed) = self
+                .closed_pane(card_id)
+                .filter(|card| !cagents_window_store::chat_may_return(card))
+                .cloned()
+            {
+                if let Some(why) = self.session_link_held() {
+                    self.status = Some(TransientNotice::warning(Raised::Asked, why));
+                    return Task::none();
+                }
+                if let Some(task) = self.reveal_closed_chat_elsewhere(&closed) {
+                    return task;
+                }
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    "This agent's pane was closed in this window.",
+                ));
+                return Task::none();
+            }
+            if let Some(task) = self.try_open_agent_in_window(&prefix) {
+                return task;
+            }
+        } else if let Some(closed) = self
+            .closed_pane(card_id)
+            .or_else(|| {
+                if self.card_state(card_id).is_some() {
+                    None
+                } else {
+                    self.recently_closed
+                        .iter()
+                        .rev()
+                        .map(|(state, _)| state)
+                        .find(|state| state.id == card_id)
+                }
+            })
+            .cloned()
+        {
+            if let Some(why) = self.session_link_held() {
+                self.status = Some(TransientNotice::warning(Raised::Asked, why));
+                return Task::none();
+            }
+            if let Some(task) = self.try_reopen_closed_chat(&closed, true) {
+                return task;
+            }
+            if let Some(saved) = self
+                .workspace_model
+                .agents
+                .iter()
+                .find(|listed| listed.id == agent)
+                .or_else(|| self.withdrawn_automation_agent(card_id))
+                .and_then(|listed| self.saved_chat_of_agent(listed))
+            {
+                return self.resume_saved_conversation(saved);
+            }
+            if firing.is_none() {
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    "This agent's pane was closed in this window.",
+                ));
+                return Task::none();
+            }
+        } else if let Some(task) = self.try_open_agent_in_window(&prefix) {
+            return task;
+        }
         let Some(firing) = firing else {
             return self.open_agent_tab(&prefix);
         };
         let store = self.session.as_ref().map(SessionRuntime::operation_store);
         let context = super::automation_ui::transport::Context::capture();
         let opens_writable_pane = !self.workspace_write_held();
-        let card_id = CardId::from_uuid(agent.as_uuid());
+        let allow_saved = !run_active;
         iced::Task::future(async move {
             tokio::task::spawn_blocking(move || {
                 open_steward_run(
@@ -295,6 +412,7 @@ impl Cagents {
                     card_id,
                     firing,
                     opens_writable_pane,
+                    allow_saved,
                 )
             })
             .await
@@ -473,8 +591,10 @@ fn open_steward_run(
     card_id: CardId,
     firing: uuid::Uuid,
     opens_writable_pane: bool,
+    allow_saved: bool,
 ) -> Result<StewardRunLookup, String> {
-    if let Some(store) = store
+    if allow_saved
+        && let Some(store) = store
         && let Ok(saved) = store.saved_conversations()
         && let Some(entry) = saved
             .into_iter()
@@ -495,24 +615,10 @@ fn open_steward_run(
     let Some(agent) = crate::automation_ui::openable_run_agent(&detail).cloned() else {
         if let Some(agent) = &detail.agent
             && (agent.closed || !detail.firing.state.is_active())
-            && let Some(crate::agent_execution::HostedSession::Chat(session)) = &agent.session
-            && session
-                .launch
-                .session_id
-                .as_deref()
-                .is_some_and(|id| !id.is_empty())
+            && let Some(saved) =
+                super::resume_ui::saved_chat_of_agent(agent, detail.firing.name.clone())
         {
-            return Ok((
-                OpenedRun::Saved(Box::new(crate::persistence::SavedConversation {
-                    card: card_id,
-                    title: detail.firing.name.clone(),
-                    session: session.clone(),
-                    open: false,
-                    updated_at_unix_ms: 0,
-                })),
-                Vec::new(),
-                None,
-            ));
+            return Ok((OpenedRun::Saved(Box::new(saved)), Vec::new(), None));
         }
         return Ok((
             OpenedRun::Unavailable(unavailable_steward_run(&detail)),
@@ -542,13 +648,27 @@ fn open_steward_run(
     let labels = client
         .read_agent_labels()
         .map_err(|error| request_failure::message(error, activity, scoped))?;
-    Ok((OpenedRun::Run(Box::new(agent)), labels, opened_model))
+    Ok((
+        OpenedRun::Run {
+            agent: Box::new(agent),
+            active: detail.firing.state.is_active(),
+        },
+        labels,
+        opened_model,
+    ))
 }
 
 fn unavailable_steward_run(detail: &crate::automations::RunDetail) -> &'static str {
+    if let Some(agent) = &detail.agent
+        && agent.closed
+    {
+        return "This agent was closed and has no saved chat to open.";
+    }
+    if detail.firing.state.is_active() {
+        return "This run's chat is still starting.";
+    }
     match &detail.agent {
         None => "This run ended before its chat started. Check Automations for its details.",
-        Some(agent) if agent.closed => "This agent was closed and has no saved chat to open.",
         Some(_) => "This run has no saved chat to open. Check Automations for its details.",
     }
 }
@@ -824,5 +944,241 @@ mod tests {
         assert_eq!(notice.severity, NoticeSeverity::Warning);
         assert_eq!(notice.message, unavailable);
         assert!(!notice.message.contains("device"));
+    }
+
+    #[test]
+    fn opening_a_closed_steward_automation_run_reopens_its_closed_pane() {
+        use crate::{
+            agent_execution::{Agent, HostedSession, Origin},
+            candidates::steward::{Entry, State as At},
+            model::{AgentId, ChannelId},
+            work::ItemKey,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let automation = uuid::Uuid::new_v4();
+
+        // A finished steward run whose automation agent is closed and whose
+        // pane was closed in this window reopens instead of being refused.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let closed = closed_chat_card(directory.path(), Some("steward-automation-session"));
+        let card_id = closed.id;
+        let CardKind::Chat(session) = closed.kind.clone() else {
+            unreachable!()
+        };
+        let mut agent = Agent::fixture_placed_in(ChannelId::new());
+        let agent_id = AgentId::from_uuid(card_id.as_uuid());
+        agent.id = agent_id;
+        agent.origin = Origin::Automation { id: automation };
+        agent.closed = true;
+        agent.session = Some(HostedSession::Chat(session));
+        app.workspace_model.agents.push(agent);
+        Arc::make_mut(&mut app.durable).cards.push(closed);
+        assert_eq!(app.automation_for_card(card_id), Some(automation));
+
+        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates));
+        assert!(app.status.is_none(), "{:?}", app.status);
+        assert!(app.durable.cards.iter().any(|card| {
+            card.existence.is_open()
+                && matches!(
+                    &card.kind,
+                    CardKind::Chat(chat)
+                        if chat.launch.session_id.as_deref() == Some("steward-automation-session")
+                )
+        }));
+
+        // When the closed pane predates learning the conversation ID, fall back
+        // to the closed steward agent's saved chat session.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let tombstone = closed_chat_card(directory.path(), None);
+        let agent_id = AgentId::from_uuid(tombstone.id.as_uuid());
+        let CardKind::Chat(saved_session) =
+            closed_chat_card(directory.path(), Some("steward-agent-fallback")).kind
+        else {
+            unreachable!()
+        };
+        let mut agent = Agent::fixture_placed_in(ChannelId::new());
+        agent.id = agent_id;
+        agent.origin = Origin::Automation { id: automation };
+        agent.closed = true;
+        agent.session = Some(HostedSession::Chat(saved_session));
+        app.workspace_model.agents.push(agent);
+        Arc::make_mut(&mut app.durable).cards.push(tombstone);
+
+        drop(app.steward_command(
+            Command::OpenAgent(agent_id),
+            Place::PullRequest(CardId::new()),
+        ));
+        assert!(app.status.is_none(), "{:?}", app.status);
+        assert!(app.durable.cards.iter().any(|card| {
+            card.existence.is_open()
+                && matches!(
+                    &card.kind,
+                    CardKind::Chat(chat)
+                        if chat.launch.session_id.as_deref() == Some("steward-agent-fallback")
+                )
+        }));
+
+        // A closed pane kept only in recently_closed for a closed automation
+        // agent also reopens when opened from the steward queue.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let recent = closed_chat_card(directory.path(), Some("steward-recent-session"));
+        let card_id = recent.id;
+        let agent_id = AgentId::from_uuid(card_id.as_uuid());
+        let mut agent = Agent::fixture_placed_in(ChannelId::new());
+        agent.id = agent_id;
+        agent.origin = Origin::Automation { id: automation };
+        agent.closed = true;
+        app.workspace_model.agents.push(agent);
+        app.recently_closed.push((recent, None));
+        assert!(app.closed_pane(card_id).is_none());
+
+        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates));
+        assert!(app.status.is_none(), "{:?}", app.status);
+        assert!(app.durable.cards.iter().any(|card| {
+            card.existence.is_open()
+                && matches!(
+                    &card.kind,
+                    CardKind::Chat(chat)
+                        if chat.launch.session_id.as_deref() == Some("steward-recent-session")
+                )
+        }));
+
+        // An active steward run whose pane was closed still refuses to reopen a
+        // second writer, then reopens once the queue records that the run ended.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let closed = closed_chat_card(directory.path(), Some("steward-active-then-done"));
+        let agent_id = AgentId::from_uuid(closed.id.as_uuid());
+        let CardKind::Chat(session) = closed.kind.clone() else {
+            unreachable!()
+        };
+        let mut agent = Agent::fixture_placed_in(ChannelId::new());
+        agent.id = agent_id;
+        agent.origin = Origin::Automation { id: automation };
+        agent.closed = false;
+        agent.session = Some(HostedSession::Chat(session));
+        app.workspace_model.agents.push(agent);
+        Arc::make_mut(&mut app.durable).cards.push(closed);
+        let mut entry = Entry {
+            id: uuid::Uuid::new_v4(),
+            item: ItemRef {
+                project: "/src/atlas".into(),
+                key: ItemKey::Branch("fix/steward".into()),
+                pull_request: None,
+            },
+            mode: Mode::Soft,
+            state: At::Running,
+            queued_at_unix_ms: 1,
+            queued_by: None,
+            finished_at_unix_ms: None,
+            automation: None,
+            firing: Some(uuid::Uuid::new_v4()),
+            agent: Some(agent_id),
+            note: None,
+        };
+        app.steward.queue = Some(Arc::new(Queue {
+            entries: vec![entry.clone()],
+        }));
+
+        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates));
+        let notice = app.status.take().expect("active closed run warns");
+        assert_eq!(notice.severity, NoticeSeverity::Warning);
+        assert_eq!(
+            notice.message,
+            "This agent's pane was closed in this window."
+        );
+        assert!(
+            !app.durable
+                .cards
+                .iter()
+                .any(|card| card.existence.is_open())
+        );
+
+        entry.state = At::Done;
+        entry.finished_at_unix_ms = Some(2);
+        app.steward.queue = Some(Arc::new(Queue {
+            entries: vec![entry],
+        }));
+
+        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates));
+        assert!(app.status.is_none(), "{:?}", app.status);
+        assert!(app.durable.cards.iter().any(|card| {
+            card.existence.is_open()
+                && matches!(
+                    &card.kind,
+                    CardKind::Chat(chat)
+                        if chat.launch.session_id.as_deref() == Some("steward-active-then-done")
+                )
+        }));
+
+        // Even when workspace_model.agents does not yet list an active held
+        // steward run, an explicit close tombstone refuses rather than opening
+        // a second writer, and an active OpenedRun::Run answer also refuses.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let closed = closed_chat_card(directory.path(), Some("steward-held-not-in-model"));
+        let agent_id = AgentId::from_uuid(closed.id.as_uuid());
+        let CardKind::Chat(session) = closed.kind.clone() else {
+            unreachable!()
+        };
+        Arc::make_mut(&mut app.durable).cards.push(closed);
+        app.steward.queue = Some(Arc::new(Queue {
+            entries: vec![Entry {
+                id: uuid::Uuid::new_v4(),
+                item: ItemRef {
+                    project: "/src/atlas".into(),
+                    key: ItemKey::Branch("fix/steward-race".into()),
+                    pull_request: None,
+                },
+                mode: Mode::Soft,
+                state: At::Running,
+                queued_at_unix_ms: 1,
+                queued_by: None,
+                finished_at_unix_ms: None,
+                automation: None,
+                firing: Some(uuid::Uuid::new_v4()),
+                agent: Some(agent_id),
+                note: None,
+            }],
+        }));
+
+        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates));
+        let notice = app.status.take().expect("held run absent from model warns");
+        assert_eq!(notice.severity, NoticeSeverity::Warning);
+        assert_eq!(
+            notice.message,
+            "This agent's pane was closed in this window."
+        );
+        assert!(
+            !app.durable
+                .cards
+                .iter()
+                .any(|card| card.existence.is_open())
+        );
+
+        app.steward.queue = None;
+        let mut live_agent = Agent::fixture_placed_in(ChannelId::new());
+        live_agent.id = agent_id;
+        live_agent.origin = Origin::Automation { id: automation };
+        live_agent.closed = false;
+        live_agent.session = Some(HostedSession::Chat(session));
+        drop(app.update_steward_ui(Action::OpenedRun {
+            place: Place::Candidates,
+            result: Ok(OpenedRun::Run {
+                agent: Box::new(live_agent),
+                active: true,
+            }),
+        }));
+        let notice = app.status.take().expect("active OpenedRun::Run warns");
+        assert_eq!(notice.severity, NoticeSeverity::Warning);
+        assert_eq!(
+            notice.message,
+            "This agent's pane was closed in this window."
+        );
+        assert!(
+            !app.durable
+                .cards
+                .iter()
+                .any(|card| card.existence.is_open())
+        );
     }
 }
