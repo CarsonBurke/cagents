@@ -119,8 +119,11 @@ impl Cagents {
                     .or_insert((project.id, worktree.id));
             }
         }
+        // Two rows can be of one checkout, which goes once.
+        let mut seen = HashSet::new();
         let members = asked
             .into_iter()
+            .filter(|asked| seen.insert(asked.worktree.clone()))
             .map(|asked| Member {
                 title: asked.title,
                 detail: asked.detail,

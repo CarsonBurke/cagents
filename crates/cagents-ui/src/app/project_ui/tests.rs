@@ -5067,6 +5067,38 @@ fn worktrees_deleted_together_are_reported_once() {
     assert!(app.project_ui.deletions[&ids[0]].failure.is_some());
 }
 
+/// A worktree kept while its project closes is not told as deleted, though its
+/// row has gone with the project.
+#[test]
+fn a_worktree_kept_as_its_project_closes_is_not_told_as_deleted() {
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    // Two rows of one checkout are one deletion.
+    let twice = [clearable(&worktrees), clearable(&worktrees[..1])].concat();
+    drop(app.ask_candidates_deletion(twice));
+    let ids = worktrees.each_ref().map(|worktree| worktree.id);
+    for id in ids {
+        app.project_ui.answer_deletion_check(id, pushed());
+    }
+    drop(app.update_candidates_selection(Group::Confirm));
+    let said = |app: &Cagents| app.status.as_ref().unwrap().message.clone();
+    assert_eq!(said(&app), "Deleting 2 worktrees…");
+    let targets = ids.map(|id| app.project_ui.deletions[&id].target.clone());
+    app.sidebar_model.projects.clear();
+    for target in targets {
+        drop(app.handle_project_action(Action::Deleted {
+            capture: Box::new(app.capture_worktree_removal(&target)),
+            target,
+            result: Err(Failure::retry("Git is busy.")),
+        }));
+    }
+    let said = said(&app);
+    assert!(
+        said.starts_with("Kept 2 worktrees. first: Git is busy."),
+        "{said}"
+    );
+}
+
 /// These worktrees, as the person selects them in Candidates.
 fn clearable(worktrees: &[SidebarWorktree]) -> Vec<crate::candidates_ui::Clearable> {
     worktrees

@@ -606,13 +606,12 @@ impl<'a> View<'a> {
         let lead: Element<'a, Action> = match fold {
             Fold::Old => widget::Space::new().width(MARK_WIDTH).into(),
             Fold::Finished => {
-                let picked = folded
-                    .iter()
-                    .filter(|row| state.selection.contains(&state.rows[**row].card))
+                let picked = (state.pickable(fold))
+                    .filter(|card| state.selection.contains(card))
                     .count();
                 row_mark(
                     widget::Space::new(),
-                    Checked::of(picked, number),
+                    Checked::of(picked, state.pickable(fold).count()),
                     format!("Select all {words}"),
                 )
                 .width(MARK_WIDTH)

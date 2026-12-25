@@ -16,6 +16,9 @@ use crate::{
 /// whole worktree, and the daemon refuses more removals than it can reserve,
 /// so a large selection takes turns.
 static REVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+/// Turns for one worktree asked about by itself, which waits behind no
+/// selection, nor behind reviews of one that a stalled disk still holds.
+static SINGLE_REVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 static DELETIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// Runs blocking `work` once one of `turns` is free. The turn is the work's
@@ -35,8 +38,13 @@ async fn in_turn<T: Send + 'static>(
 
 /// [`review`], in its turn. `creations` holds this window's worktree
 /// creations, one of which may have stopped before unlocking its worktree.
-pub(super) async fn reviewed(subject: Subject, creations: Option<Arc<StateStore>>) -> Answer {
-    in_turn(&REVIEWS, move || {
+pub(super) async fn reviewed(
+    subject: Subject,
+    creations: Option<Arc<StateStore>>,
+    alone: bool,
+) -> Answer {
+    let turns = if alone { &SINGLE_REVIEWS } else { &REVIEWS };
+    in_turn(turns, move || {
         review_unlocked(&subject, review, |subject| {
             creations.is_some_and(|store| clear_abandoned_lock(subject, &store))
         })
