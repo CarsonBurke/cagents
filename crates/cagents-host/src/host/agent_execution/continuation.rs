@@ -5620,8 +5620,26 @@ pub(in crate::host) fn mode_chosen(
 /// since a turn can change it, as an approved plan does. Not while it is to
 /// have another.
 fn keep_agent_mode(host: &SharedHost, chat: TerminalId, handle: &runtime::Handle) {
+    let saved = agent_mode_to_keep(host, chat, handle).and_then(|changed| match changed {
+        Some((agent, mode)) => with_registry(host, |registry| {
+            registry.choose_agent_mode(agent, Some(&mode))
+        }),
+        None => Ok(()),
+    });
+    if let Err(error) = saved {
+        tracing::warn!(%chat, %error, "cannot save the permission mode of an agent");
+    }
+}
+
+/// The agent of `chat` and the permission mode it has, where that is to be
+/// [saved](keep_agent_mode) and isn't.
+fn agent_mode_to_keep(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &runtime::Handle,
+) -> Result<Option<(AgentId, String)>, String> {
     let Some(place) = place(host, chat).filter(|place| changes_modes(place.provider)) else {
-        return;
+        return Ok(None);
     };
     let modes = host.services().owed_modes();
     // One that only its record names stays that, so that nothing waits for it
@@ -5631,38 +5649,72 @@ fn keep_agent_mode(host: &SharedHost, chat: TerminalId, handle: &runtime::Handle
         || modes.is_recorded(&place.name)
         || modes.is_held(&place.name)
     {
-        return;
+        return Ok(None);
     }
     let kept = with_registry(host, |registry| {
         let Some(agent) = registry.agent_for_session(chat)? else {
             return Ok(None);
         };
         Ok(Some((agent.id, registry.agent_chosen_mode(agent.id)?)))
-    });
+    })?;
     // The process can be slow to say which it has, so that is asked in between.
-    let saved = kept.and_then(|kept| {
-        let Some((agent, kept)) = kept else {
-            return Ok(());
-        };
-        match mode_had(handle, &mut None).filter(|mode| kept.as_ref() != Some(mode)) {
-            Some(mode) => with_registry(host, |registry| {
-                registry.choose_agent_mode(agent, Some(&mode))
-            }),
-            None => Ok(()),
-        }
-    });
-    if let Err(error) = saved {
-        tracing::warn!(%chat, %error, "cannot save the permission mode of an agent");
-    }
+    Ok(kept.and_then(|(agent, kept)| {
+        let mode = mode_had(handle, &mut None).filter(|mode| kept.as_ref() != Some(mode))?;
+        Some((agent, mode))
+    }))
 }
 
 /// The process of `chat` is about to go, or has gone. What it changed its
 /// permission mode to since the last look counts for the next one. The caller
 /// holds neither the host nor the registry.
 pub(in crate::host) fn last_look(host: &SharedHost, chat: TerminalId) {
-    let Some(handle) = host.chat_presentation().handle(chat) else {
+    let Some(handle) = note_last_mode(host, chat) else {
         return;
     };
+    keep_agent_mode(host, chat, &handle);
+    if host.services().execution_registry().is_some()
+        && let Err(error) = owed_modes::save(host)
+    {
+        tracing::warn!(%chat, %error, "cannot save the permission mode a conversation had last");
+    }
+    if mode_had(&handle, &mut None).is_some() {
+        settle_earlier_mode(host, chat);
+    }
+}
+
+/// As a [`last_look`] at each of `chats`, which waits for the disk once for all
+/// of them.
+pub(in crate::host) fn last_looks(host: &SharedHost, chats: &[TerminalId]) -> Result<(), String> {
+    let mut looked = Vec::new();
+    for &chat in chats {
+        let Some(handle) = note_last_mode(host, chat) else {
+            continue;
+        };
+        let agent = agent_mode_to_keep(host, chat, &handle).unwrap_or_else(|error| {
+            tracing::warn!(%chat, %error, "cannot read the permission mode kept for an agent");
+            None
+        });
+        looked.push((chat, agent, mode_had(&handle, &mut None).is_some()));
+    }
+    let registry = registry(host)?;
+    let mut registry = Registry::lock_syncing_late(&registry);
+    // What one of them can't save says nothing of the others.
+    let mut saved = host.services().owed_modes().save(&mut registry);
+    for (chat, agent, known) in looked {
+        if let Some((agent, mode)) = agent {
+            saved = saved.and(registry.choose_agent_mode(agent, Some(&mode)));
+        }
+        if known {
+            saved = saved.and(registry.settle_earlier_mode(chat));
+        }
+    }
+    let settled = registry.settle();
+    saved.and(settled)
+}
+
+/// Notes what the process of `chat` has or had last, which the caller saves.
+fn note_last_mode(host: &SharedHost, chat: TerminalId) -> Option<runtime::Handle> {
+    let handle = host.chat_presentation().handle(chat)?;
     note_start(host, chat, &handle);
     find_mode(host, chat, &handle, &mut None);
     if let Some(place) = place(host, chat) {
@@ -5677,7 +5729,6 @@ pub(in crate::host) fn last_look(host: &SharedHost, chat: TerminalId) {
             modes.ended_in(&place.name, |_| false);
         }
     }
-    keep_agent_mode(host, chat, &handle);
     // What changed in it is known now, but not what did after it ended.
     let until = if handle.is_completed() {
         handle.finished_at()
@@ -5687,14 +5738,7 @@ pub(in crate::host) fn last_look(host: &SharedHost, chat: TerminalId) {
     if let (Some(place), Some(until)) = (place(host, chat), until) {
         host.services().owed_modes().knows(&place.name, until);
     }
-    if host.services().execution_registry().is_some()
-        && let Err(error) = owed_modes::save(host)
-    {
-        tracing::warn!(%chat, %error, "cannot save the permission mode a conversation had last");
-    }
-    if mode_had(&handle, &mut None).is_some() {
-        settle_earlier_mode(host, chat);
-    }
+    Some(handle)
 }
 
 /// Keeps the permission mode each agent at work has, which its provider or an
