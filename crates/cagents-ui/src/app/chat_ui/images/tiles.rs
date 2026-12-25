@@ -70,6 +70,15 @@ pub(in crate::app::chat_ui) fn file_name(content: &ItemContent) -> Option<&str> 
     })
 }
 
+/// The line under a tile that names its picture's file. It gives way in the
+/// middle, as names such as `settings-page-before.png` and
+/// `settings-page-after.png` differ at their end.
+fn caption(name: String) -> crate::ui_controls::FadeText<'static> {
+    crate::ui_controls::FadeText::caption(name)
+        .edge(crate::ui_controls::FadeEdge::Middle)
+        .width(Length::Fill)
+}
+
 /// What a picture is called where it is shown: its description, else the
 /// file it names, else its place among the pictures beside it.
 pub(in crate::app::chat_ui) fn label(content: &ItemContent, number: usize) -> String {
@@ -134,13 +143,10 @@ impl Runtime {
             if !captioned {
                 return tile;
             }
-            let caption = crate::ui_controls::FadeText::caption(
-                file_name(&item.content).unwrap_or_default().to_owned(),
-            )
-            .width(Length::Fill);
+            let name = file_name(&item.content).unwrap_or_default().to_owned();
             widget::column::with_children(vec![
                 tile,
-                widget::container(caption)
+                widget::container(caption(name))
                     .padding([0, INSET])
                     .height(CAPTION_HEIGHT)
                     .into(),
@@ -380,6 +386,45 @@ mod tests {
             assert_eq!(file_name(&content), file, "{content:?}");
             assert_eq!(label(&content, 3), named, "{content:?}");
         }
+    }
+
+    #[test]
+    fn a_caption_too_long_for_its_tile_keeps_both_ends_of_the_name() {
+        use iced::advanced::{layout, widget::Tree};
+        type TextState = iced::advanced::widget::text::State<
+            <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph,
+        >;
+        let shown = |name: &str| {
+            let mut line: Element<'_, Message> = caption(name.to_owned()).into();
+            let mut tree = Tree::new(line.as_widget());
+            line.as_widget_mut().layout(
+                &mut tree,
+                &crate::app::tests::headless_renderer(),
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(TILE_WIDTH / 2.0, 100.0)),
+            );
+            let buffer = tree.children[0]
+                .state
+                .downcast_ref::<TextState>()
+                .paragraph
+                .raw()
+                .buffer();
+            let run = buffer.layout_runs().next().expect("one line");
+            run.glyphs
+                .iter()
+                .map(|glyph| &run.text[glyph.start..glyph.end])
+                .collect::<String>()
+        };
+        let before = shown("dashboard-settings-page-narrow-before.png");
+        let after = shown("dashboard-settings-page-narrow-after.png");
+        assert!(
+            before.starts_with("dash") && before.ends_with("re.png"),
+            "{before}"
+        );
+        assert!(
+            after.starts_with("dash") && after.ends_with("er.png"),
+            "{after}"
+        );
+        assert!(before.len() < "dashboard-settings-page-narrow-before.png".len());
     }
 
     #[test]
