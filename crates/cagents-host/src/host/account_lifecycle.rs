@@ -589,7 +589,8 @@ impl Reservation {
                         unset: crate::account::launch_credential_overrides(launch),
                         inherit: record.execution_environment.is_none(),
                         antigravity_home: crate::agent::antigravity::launch_home(launch)
-                            .map(|path| path.map(Path::to_path_buf)),
+                            .map(|path| path.map(Path::to_path_buf))
+                            .map_err(str::to_owned),
                     }
                 })
                 .collect::<Vec<_>>();
@@ -611,7 +612,8 @@ impl Reservation {
                         antigravity_home: crate::agent::antigravity::launch_home(
                             &record.session().launch.recipe,
                         )
-                        .map(|path| path.map(Path::to_path_buf)),
+                        .map(|path| path.map(Path::to_path_buf))
+                        .map_err(str::to_owned),
                     }),
             );
             owners

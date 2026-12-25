@@ -595,9 +595,10 @@ impl Registry {
                 } else {
                     shown
                 };
+                let label = format!("“{title}” {scope_label}");
                 panes.push(OpenAccountPane {
                     kind: pane.kind,
-                    label: format!("“{title}” {scope_label}"),
+                    label,
                 });
             }
         }
