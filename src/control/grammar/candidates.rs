@@ -82,7 +82,7 @@ pub enum CandidateCommand {
         /// `cagents candidates list`.
         id: String,
     },
-    /// Send your feedback to the chat that wrote it, or a new one.
+    /// Send your feedback to the chat that wrote it, or a new one. An agent needs Full approvals.
     #[command(group(ArgGroup::new("destination").required(true).args(["author", "new_session"])))]
     Feedback(FeedbackArgs),
 }

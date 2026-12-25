@@ -1868,7 +1868,7 @@ impl Continuations {
             return Ok(false);
         };
         if !matches!(provider, Provider::Claude | Provider::Codex)
-            || super::super::current_chat_limit(provider, &handle).is_none()
+            || super::super::current_chat_limit(host, provider, &handle).is_none()
             || with_registry(host, |registry| {
                 Ok(match registry.agent_for_session(chat)? {
                     Some(agent) => !agent.closed && !registry.agent_is_interactive(agent.id)?,

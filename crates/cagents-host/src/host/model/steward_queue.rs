@@ -13,6 +13,7 @@ use crate::{
         items::ItemRef,
         steward::{Entry, MAX_AT_ONCE, Mode, Queue, State, Taker, name, same_work},
     },
+    model::TerminalId,
 };
 
 /// Finished items are kept this long, and at most this many, so the queue
@@ -147,6 +148,16 @@ pub(crate) struct Waiting {
     pub(crate) mode: Mode,
 }
 
+/// What `item` holds: the item's names, beside who queued it where that was an
+/// agent. A daemon that doesn't know of agents reads the names alone.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Marked {
+    #[serde(flatten)]
+    item: ItemRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queued_by: Option<TerminalId>,
+}
+
 struct Row {
     id: String,
     entry: Entry,
@@ -227,15 +238,20 @@ fn all_rows(db: &Connection) -> Result<Vec<Stored>, String> {
                         }),
                         _ => None,
                     };
+                    let Marked {
+                        item: named,
+                        queued_by,
+                    } = serde_json::from_str(&item).map_err(|error| {
+                        format!("An item of the steward queue can't be read: {error}")
+                    })?;
                     Ok(Row {
                         entry: Entry {
                             id: parse(id.clone())?,
-                            item: serde_json::from_str(&item).map_err(|error| {
-                                format!("An item of the steward queue can't be read: {error}")
-                            })?,
+                            item: named,
                             mode: parse(mode)?,
                             state: parse(state)?,
                             queued_at_unix_ms: queued,
+                            queued_by,
                             finished_at_unix_ms: finished,
                             automation,
                             firing: firing.map(parse).transpose()?,
@@ -603,12 +619,13 @@ impl Registry {
             .collect())
     }
 
-    /// Queues `items` in this order; see
-    /// [`Request::Mark`](crate::candidates::steward::Request::Mark).
+    /// Queues `items` in this order for the person, or for the agent in the
+    /// session `by`; see [`Request::Mark`](crate::candidates::steward::Request::Mark).
     pub(crate) fn mark_for_steward(
         &mut self,
         items: &[ItemRef],
         mode: Mode,
+        by: Option<TerminalId>,
         now_ms: u64,
     ) -> Result<(), String> {
         self.change_steward_queue(|tx| {
@@ -637,6 +654,10 @@ impl Registry {
                         continue;
                     }
                     if row.entry.state == State::Queued {
+                        // Asking for the same again leaves it whose it was.
+                        if row.entry.mode != mode {
+                            row.entry.queued_by = by;
+                        }
                         row.entry.mode = mode;
                         // A run about to start on what it was before finds it
                         // gone, rather than merge what is no longer to be.
@@ -647,7 +668,7 @@ impl Registry {
                             params![
                                 row.id,
                                 word(mode)?,
-                                encode(item)?,
+                                encode(item, row.entry.queued_by)?,
                                 Uuid::new_v4().to_string()
                             ],
                         )
@@ -666,7 +687,7 @@ impl Registry {
                      VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)",
                     params![
                         id.to_string(),
-                        encode(item)?,
+                        encode(item, by)?,
                         word(mode)?,
                         next_position(tx)?,
                         now_ms,
@@ -682,6 +703,7 @@ impl Registry {
                         mode,
                         state: State::Queued,
                         queued_at_unix_ms: now_ms,
+                        queued_by: by,
                         finished_at_unix_ms: None,
                         automation: None,
                         firing: None,
@@ -974,6 +996,10 @@ fn delete(tx: &Transaction<'_>, id: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn encode(item: &ItemRef) -> Result<String, String> {
-    serde_json::to_string(item).map_err(|error| error.to_string())
+fn encode(item: &ItemRef, queued_by: Option<TerminalId>) -> Result<String, String> {
+    serde_json::to_string(&Marked {
+        item: item.clone(),
+        queued_by,
+    })
+    .map_err(|error| error.to_string())
 }
