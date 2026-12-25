@@ -1206,6 +1206,84 @@ fn a_retried_request_closes_its_partial_attempt() {
     assert!(stream_block_counts(&adapter).0 == 0);
 }
 
+/// Claude Code marks the stop of a response it gave up on with the blocks
+/// that never get an assistant frame. The retry's answer takes the place of
+/// their text, whether it streams or arrives whole. After a Stop or a last
+/// failure nothing does, so the text stays.
+#[test]
+fn a_retry_replaces_the_text_of_the_response_it_gave_up_on() {
+    let error = json!({"type":"assistant","uuid":"e","error":"server_error",
+        "message":{"id":"e","content":[{"type":"text","text":"API Error"}]}});
+    let ended = json!({"type":"result","subtype":"error_during_execution",
+        "is_error":true,"uuid":"r"});
+    let streamed = stream(json!({"type":"message_start","message":{"id":"msg-2"}}));
+    let whole = json!({"type":"assistant","uuid":"a2","message":{"id":"msg-2",
+        "content":[{"type":"text","text":"Whole"}]}});
+    let marked = |from: u64| {
+        let mut stop = stream(json!({"type":"message_stop"}));
+        stop["abandoned_blocks"] = json!({"api_message_id":"msg-1","from_block_index":from});
+        stop
+    };
+    for (stop, between, answer, gone) in [
+        (marked(1), None, &streamed, true),
+        (marked(1), None, &whole, true),
+        // The error of a failed attempt is no answer.
+        (marked(1), Some(&error), &streamed, true),
+        // Neither is a turn that ended, whatever the next one says.
+        (marked(1), Some(&ended), &streamed, false),
+        // Without the marker nothing is known, nor of blocks it leaves out.
+        (
+            stream(json!({"type":"message_stop"})),
+            None,
+            &streamed,
+            false,
+        ),
+        (marked(2), None, &streamed, false),
+    ] {
+        let mut adapter = Claude::default();
+        let mut frames = vec![stream(
+            json!({"type":"message_start","message":{"id":"msg-1"}}),
+        )];
+        for (index, text) in ["Kept", "Partial"].into_iter().enumerate() {
+            frames.push(stream(json!({"type":"content_block_start","index":index,
+                "content_block":{"type":"text","text":""}})));
+            frames.push(stream(json!({"type":"content_block_delta","index":index,
+                "delta":{"type":"text_delta","text":text}})));
+        }
+        frames.push(
+            json!({"type":"assistant","uuid":"a1","message":{"id":"msg-1",
+            "content":[{"type":"text","text":"Kept"}]}}),
+        );
+        frames.push(stop.clone());
+        for frame in frames.into_iter().chain(between.cloned()) {
+            let step = adapter.receive(frame).unwrap();
+            assert_eq!(removed(&step.events), Vec::<&str>::new());
+        }
+        let answered = adapter.receive(answer.clone()).unwrap();
+        let expected: &[&str] = if gone { &["msg-1:1"] } else { &[] };
+        assert_eq!(
+            removed(&answered.events),
+            expected,
+            "{stop} {between:?} {answer}"
+        );
+    }
+
+    // An assistant frame that carried a block outweighs the marker.
+    let mut adapter = Claude::default();
+    let mut frames = vec![stream(
+        json!({"type":"message_start","message":{"id":"msg-1"}}),
+    )];
+    frames.push(stream(json!({"type":"content_block_start","index":0,
+        "content_block":{"type":"text","text":"Kept"}})));
+    frames.push(
+        json!({"type":"assistant","uuid":"a1","message":{"id":"msg-1",
+        "content":[{"type":"text","text":"Kept"}]}}),
+    );
+    frames.extend([marked(0), streamed]);
+    let events = receive_all(&mut adapter, frames);
+    assert_eq!(removed(&events), Vec::<&str>::new());
+}
+
 /// The frames of a call that started streaming in `message` and was cut off
 /// before any of its input arrived, under `parent`.
 fn cut_off_call(parent: Option<&str>, message: &str, tool: &str) -> Vec<Value> {

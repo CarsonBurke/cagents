@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 mod sentence;
 
-pub use sentence::opening;
+pub use sentence::first_sentence;
 
 /// How recent a local change must be for its card to count as active.
 pub const ACTIVE_WINDOW_MS: u64 = 3 * 60 * 60 * 1000;
@@ -96,8 +96,7 @@ impl FromStr for Column {
             .find(|column| column.as_str() == normalized)
             .ok_or_else(|| {
                 format!(
-                    "unknown column `{value}`; expected one of {}",
-                    Self::ALL.map(Self::as_str).join(", ")
+                    "unknown column `{value}`; expected one of active, started (or in-progress), in-review, landed, stale"
                 )
             })
     }
@@ -541,7 +540,7 @@ pub struct Item<S> {
         skip_serializing_if = "crate::peer_encoding::before_work_descriptions"
     )]
     pub subject: Option<String>,
-    /// What the change does, in the first words written about it: in its
+    /// What the change does, in the first sentence written about it: in its
     /// pull request's description, else in its first commit's message.
     /// `None` where neither has a sentence.
     #[serde(
@@ -791,6 +790,17 @@ impl Read {
             at_unix_ms,
             reader: u64::from_le_bytes(*prefix),
             checks_at_unix_ms: at_unix_ms,
+        }
+    }
+
+    /// This read as another process made it at `at`, in Unix seconds, with
+    /// the same credentials, and shared its answer.
+    pub fn shared_at(self, at: u64) -> Self {
+        let at_unix_ms = at.saturating_mul(1000);
+        Self {
+            at_unix_ms,
+            checks_at_unix_ms: at_unix_ms,
+            ..self
         }
     }
 }

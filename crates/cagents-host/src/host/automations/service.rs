@@ -636,10 +636,34 @@ pub(super) fn enabled(
     } else {
         None
     };
-    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    if automation.definition.when.is_event() {
+    if automation.definition.when.answers_prompts() {
+        let waiting = super::prompts::waiting_prompts(host);
+        let waiting = if waiting.is_empty() {
+            Vec::new()
+        } else {
+            let projects = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .projects()?;
+            waiting
+                .into_iter()
+                .map(|(session, directory, requests)| {
+                    crate::host::model::automation_prompts::WaitingSession {
+                        session,
+                        project: crate::project_location::place_among(&directory, &projects)
+                            .project,
+                        requests,
+                    }
+                })
+                .collect()
+        };
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry.set_prompt_automation_enabled(id, revision, enabled, confirmed, &waiting, now)
+    } else if automation.definition.when.is_event() {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         registry.set_event_automation_enabled(id, revision, enabled, confirmed, now)
     } else {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         registry.set_automation_enabled(id, revision, next, confirmed, now)
     }
 }
@@ -836,6 +860,7 @@ fn proposal_refusal((why, problem): target::Refusal) -> String {
     match problem {
         StartProblem::FolderUnconfirmed => "cagents can't tell whether the folder is still the one this request named. Decline it, then ask the agent to prepare it again.".into(),
         StartProblem::FolderDifferent => "A different folder is now where this request's folder was. Decline it, then ask the agent to prepare it again.".into(),
+        StartProblem::Folder if why == StartProblem::Folder.why_paused() => "This request's folder isn't there: it may have been moved or deleted. Decline it, then ask the agent to prepare it again.".into(),
         _ => why,
     }
 }
@@ -965,12 +990,14 @@ mod tests {
     #[test]
     fn a_request_whose_folder_is_in_doubt_says_to_prepare_it_again() {
         for doubt in [
+            StartProblem::Folder,
             StartProblem::FolderUnconfirmed,
             StartProblem::FolderDifferent,
         ] {
             let refusal = proposal_refusal((doubt.why_paused().into(), doubt));
             assert!(refusal.ends_with("ask the agent to prepare it again."));
             assert!(!refusal.contains("confirm"), "it has no page to do it on");
+            assert!(!refusal.contains("Edit"), "nor one to change it on");
         }
         assert_eq!(
             proposal_refusal(("Another reason".into(), StartProblem::Folder)),

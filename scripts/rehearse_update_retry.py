@@ -25,8 +25,9 @@ import rehearse_update_run as scenario
 import script_loader
 
 # The headings of the review's groups, as src/update/review.rs prints them.
-REVIEW_GROUPS = ('Keep running', 'Resumes', 'Unchanged', 'Working now', 'Input on its way',
-                 'Interrupted and resumed', 'Come back paused', 'Needs attention', 'Stops')
+REVIEW_GROUPS = ('Keep running', 'Resumes', 'Already stopped', 'Unchanged', 'Working now',
+                 'Input on its way', 'Interrupted and resumed', 'Come back paused',
+                 'Needs attention', 'Stops')
 # How an update's job says the new service failed to start (src/update/installed.rs).
 FAILED_START = 'The replacement background service did not confirm startup: '
 

@@ -454,8 +454,8 @@ impl PoolForecast {
     }
 }
 
-/// A pace in the reader's terms: `≈ 9% of the weekly allowance a day`,
-/// `≈ 30% of the session allowance an hour`.
+/// A pace in the reader's terms: `≈ 9% of the weekly usage limit a day`,
+/// `≈ 30% of the session usage limit an hour`.
 pub fn describe_pace(kind: WindowKind, pace: f64) -> String {
     let (unit, per) = match kind {
         WindowKind::Session => ("an hour", HOUR),
@@ -463,9 +463,9 @@ pub fn describe_pace(kind: WindowKind, pace: f64) -> String {
     };
     let percent = pace * per as f64 * 100.0;
     let whole = match kind {
-        WindowKind::Weekly => "of the weekly allowance",
-        WindowKind::Session => "of the session allowance",
-        _ => "of the allowance",
+        WindowKind::Weekly => "of the weekly usage limit",
+        WindowKind::Session => "of the session usage limit",
+        _ => "of the usage limit",
     };
     if percent < 0.5 {
         format!("under 1% {whole} {unit}")

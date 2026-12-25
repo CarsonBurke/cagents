@@ -1057,6 +1057,50 @@ fn a_refused_pull_request_says_why_unless_it_is_known() {
     assert_eq!(item(&cagents, None), Some((create.to_owned(), false)));
 }
 
+/// An unborn branch in the worktrees popover cannot start a new worktree yet;
+/// with a remote configured its grey reason also suggests fetching from it.
+#[test]
+fn an_unborn_branch_in_worktrees_popover_suggests_fetch_when_a_remote_is_configured() {
+    let mut cagents = project("cagents", vec![worktree("/src/cagents", "main", 0)]);
+    let item = |project: &SidebarProject| {
+        controls(View::new_worktree_from_branch_item(
+            project,
+            &project.worktrees[0],
+        ))
+        .into_iter()
+        .next()
+    };
+    let title = "New worktree from this branch…";
+    assert_eq!(item(&cagents), Some((title.to_owned(), false)));
+
+    cagents.worktrees[0].unborn = true;
+    assert_eq!(
+        item(&cagents),
+        Some((format!("{title}. Commit something first"), true))
+    );
+
+    cagents.default_remote = Some("origin".into());
+    assert_eq!(
+        item(&cagents),
+        Some((
+            format!("{title}. Fetch from origin or commit something first"),
+            true
+        ))
+    );
+
+    cagents.default_remote = Some("upstream".into());
+    assert_eq!(
+        item(&cagents),
+        Some((
+            format!("{title}. Fetch from upstream or commit something first"),
+            true
+        ))
+    );
+
+    cagents.worktrees[0].unborn = false;
+    assert_eq!(item(&cagents), Some((title.to_owned(), false)));
+}
+
 /// The pane is where a project's pull requests are listed from: a GitHub
 /// project offers them, and one GitHub cannot answer for, or whose folder
 /// cannot be read, does not.
@@ -1357,6 +1401,61 @@ fn a_row_reports_that_it_has_shown_why_its_worktree_is_still_there() {
     }
 }
 
+/// A creation that made nothing reports the same once its reason can be read,
+/// and one still under way reports nothing.
+#[test]
+fn a_row_reports_that_it_has_shown_why_its_worktree_was_not_created() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, mouse, window};
+
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    for (phase, focused, reported) in [
+        (WorktreeOperationPhase::Failed, true, true),
+        (WorktreeOperationPhase::Failed, false, false),
+        (WorktreeOperationPhase::Working, true, false),
+    ] {
+        let id = crate::model::OperationId::new();
+        let mut repo = project("repo", vec![worktree("/src/repo", "main", 0)]);
+        repo.operations.push(WorktreeOperationRow {
+            id,
+            label: "feature/one".into(),
+            detail: "The disk is full.".into(),
+            phase,
+            cancellable: false,
+            reopenable: true,
+        });
+        let projects = vec![repo];
+        let mut state = State::default();
+        state.refresh(1, &projects);
+        let mut ui = UserInterface::build(
+            state.view(&projects, &[], None, None, false, focused, &shortcuts),
+            Size::new(800.0, 600.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let start = std::time::Instant::now();
+        let mut shown = false;
+        for seconds in 0..=1 {
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Window(window::Event::RedrawRequested(
+                    start + std::time::Duration::from_secs(seconds),
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            shown |= messages.iter().any(
+                |message| matches!(message, Action::CreationReasonShown(shown) if *shown == id),
+            );
+        }
+        assert_eq!(shown, reported, "{phase:?}, focused: {focused}");
+    }
+}
+
 /// The Menu key opens the menu of the checkout or folder that has the
 /// keyboard, and puts the keyboard in it.
 #[test]
@@ -1454,4 +1553,73 @@ fn a_row_that_goes_with_its_menu_open_leaves_the_keyboard_beside_it() {
     // With no menu open, the keyboard is nobody's here to move.
     projects.clear();
     assert_eq!(state.refresh(5, &projects), None);
+}
+
+#[test]
+fn a_worktree_with_only_untracked_files_shows_dirty_icon_and_label() {
+    let mut dirty = worktree("/src/feat-auth-middleware", "feat/auth-middleware", 1);
+    dirty.apply_status(&crate::repository::StatusSnapshot {
+        dirty: crate::repository::DirtyState {
+            untracked: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut clean = worktree("/src/widgets", "main", 0);
+    clean.apply_status(&crate::repository::StatusSnapshot::default());
+
+    let repo = project("widgets", vec![clean, dirty]);
+    let feature_key = (repo.id, repo.worktrees[1].id);
+    let projects = vec![repo];
+    let mut state = State::default();
+    state.refresh(1, &projects);
+    state.set_agents(Agents::from([(
+        feature_key,
+        vec![Agent {
+            card: CardId::new(),
+            title: "auth".into(),
+            provider: None,
+            state: AgentState::Shell,
+            channel: None,
+            last_used: Some(0),
+            position: 0,
+        }],
+    )]));
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let view = View {
+        state: &state,
+        projects: &projects,
+        editors: &[],
+        device: None,
+        current: Some(feature_key),
+        focused: true,
+        modal_open: false,
+        shortcuts: &shortcuts,
+    };
+
+    let clean_names = names(view.worktree(&projects[0], &projects[0].worktrees[0]));
+    assert!(
+        !clean_names.iter().any(|name| name.contains("uncommitted")),
+        "clean worktree should not show dirty icon: {clean_names:?}"
+    );
+    assert!(
+        clean_names
+            .iter()
+            .any(|name| name == "Open main, main checkout"),
+        "{clean_names:?}"
+    );
+
+    let dirty_names = names(view.worktree(&projects[0], &projects[0].worktrees[1]));
+    assert!(
+        dirty_names
+            .iter()
+            .any(|name| name == "1 uncommitted change"),
+        "untracked-only worktree should render the dirty icon: {dirty_names:?}"
+    );
+    assert!(
+        dirty_names
+            .iter()
+            .any(|name| name == "Open feat/auth-middleware, current, 1 change, 1 pane open in it"),
+        "untracked-only worktree row label should include change count: {dirty_names:?}"
+    );
 }

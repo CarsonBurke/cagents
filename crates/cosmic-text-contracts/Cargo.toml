@@ -11,6 +11,7 @@ workspace = true
 
 [dev-dependencies]
 cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash"] }
+unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data"] }
 unicode-script = "0.5.8"
 
 [[test]]
@@ -32,3 +33,7 @@ path = "../../vendor/cosmic-text/tests/projection_line_origin.rs"
 [[test]]
 name = "contained_panics"
 path = "../../vendor/cosmic-text/tests/contained_panics.rs"
+
+[[test]]
+name = "bidi_paragraphs"
+path = "../../vendor/cosmic-text/tests/bidi_paragraphs.rs"

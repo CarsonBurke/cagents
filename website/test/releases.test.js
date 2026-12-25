@@ -115,6 +115,7 @@ test("drafts, prereleases and other tags are left out", () => {
     published("v9.1.0", "2027-01-01T00:00:00Z", { prerelease: true }),
     published("v9.2.0-rc.1", "2027-01-01T00:00:00Z"),
     published("nightly", "2027-01-01T00:00:00Z"),
+    published("update-status", "2027-01-01T00:00:00Z", { prerelease: true }),
     { tag_name: "v9.3.0", published_at: null, draft: true, prerelease: false },
     null,
   ];

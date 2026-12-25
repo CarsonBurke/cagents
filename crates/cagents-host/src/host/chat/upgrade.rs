@@ -252,11 +252,19 @@ pub(super) fn prepare_native_process_launch(
     // credential which a constructor already observed in the private launch.
     process_launch.recipe.unset_environment =
         crate::account::launch_credential_overrides(&process_launch.recipe);
-    let removed = &process_launch.recipe.unset_environment;
     process_launch
         .recipe
         .environment
-        .retain(|name, _| !removed.contains(name));
+        .retain(|name, _| !process_launch.recipe.unset_environment.contains(name));
+    // Every chat is prepared here, whichever window, agent, automation or
+    // device asked for it, so one rule decides for all of them.
+    if launch.provider == Provider::Claude {
+        process_launch.recipe.unset_environment.extend(
+            crate::account::probe::shell_key::withhold(&mut process_launch.recipe.environment)
+                .into_iter()
+                .map(str::to_owned),
+        );
+    }
     Ok(process_launch)
 }
 
@@ -398,12 +406,21 @@ pub(in crate::host) fn validate_upgrade_environment(
         // a successor reconnects and never recreates it from daemon defaults.
         return Ok(());
     }
-    let restored = upgrade_environment(
+    let mut restored = upgrade_environment(
         launch,
         hosted_source,
         crate::model::agent_recovery::fresh_native_environment(launch.provider, false),
     )?;
-    if !crate::account::same_execution_settings(&handle.recovery_environment(), &restored) {
+    // One started before cagents held back the credentials it inherited goes
+    // on without them, on its account's own sign-in.
+    let mut running = handle.recovery_environment();
+    if launch.provider == Provider::Claude {
+        crate::account::probe::shell_key::withhold(&mut running);
+        // One on an added account goes on without the gateway or cloud
+        // provider cagents was started with.
+        crate::account::shell_route::set_aside(&launch.recipe, [&mut running, &mut restored]);
+    }
+    if !crate::account::same_execution_settings(&running, &restored) {
         return Err(
             "Native execution environment cannot survive daemon upgrade without losing selected credentials or account settings. The updater can restore this conversation stopped after confirmation; no source was stopped."
                 .into(),
@@ -433,6 +450,49 @@ pub(in crate::host) fn restored_terminal_source(
     let mut replacement = issued.clone();
     replacement.continuity = current.continuity.clone();
     Ok(replacement)
+}
+
+/// What a replay records for a paired terminal that no longer runs.
+fn lost_terminal(launch: &chat::Launch) -> Option<crate::model::TerminalContinuity> {
+    Some(crate::model::TerminalContinuity::RelaunchAvailable {
+        recipe: launch.terminal_recipe()?,
+        last_exit: None,
+    })
+}
+
+/// Whether `started` is exactly what [`restore_upgrade`] makes of `saved`, a
+/// chat with its conversation's ID, in another daemon. Beside that daemon's
+/// proof, a replay rewrites only a paired terminal's continuity and, if no such
+/// terminal runs, the listener that a legacy Codex recipe names.
+pub(in crate::host) fn replays(
+    started: &Session,
+    saved: &Session,
+    listeners: &CodexListenerRoots,
+) -> bool {
+    let Some(proof) = started
+        .proof
+        .as_ref()
+        .filter(|proof| proof.is_complete() && saved.proof.as_ref() != Some(*proof))
+    else {
+        return false;
+    };
+    let mut replayed = saved.clone();
+    replayed.proof = Some(proof.clone());
+    let hosted = started
+        .terminal
+        .as_ref()
+        .map(|terminal| &terminal.continuity)
+        .filter(|continuity| continuity.live_proof().as_ref() == Some(proof));
+    if let Some(terminal) = replayed.terminal.as_mut() {
+        let Some(continuity) = hosted.cloned().or_else(|| lost_terminal(&replayed.launch)) else {
+            return false;
+        };
+        terminal.continuity = continuity;
+    }
+    if hosted.is_none() {
+        listeners.claim(&mut replayed, proof);
+    }
+    replayed == *started
 }
 
 pub(in crate::host) fn restore_upgrade(
@@ -473,13 +533,8 @@ pub(in crate::host) fn restore_upgrade_with_queue_budget(
                     .session;
                 **terminal = restored_terminal_source(terminal, &current)?;
             } else {
-                terminal.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
-                    recipe: session
-                        .launch
-                        .terminal_recipe()
-                        .ok_or("Native exact recipe unavailable")?,
-                    last_exit: None,
-                };
+                terminal.continuity =
+                    lost_terminal(&session.launch).ok_or("Native exact recipe unavailable")?;
             }
         }
         state

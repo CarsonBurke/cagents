@@ -19,6 +19,9 @@ import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.rememberNavBackStack
 import dev.cagents.mobile.client.ChannelPlace
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.serialization.Serializable
 
 /** The app's four places, in the order the navigation bar lists them. */
@@ -161,10 +164,16 @@ class Navigator(
 
     val top: NavKey get() = stacks.getValue(destination).last()
 
-    /** Shows [destination]; choosing the one already showing goes back to its top. */
+    private val _topAsked = MutableSharedFlow<Destination>(extraBufferCapacity = 1)
+
+    /** Each destination chosen while its list already showed alone, which is asked to scroll to its start. */
+    val topAsked: SharedFlow<Destination> = _topAsked.asSharedFlow()
+
+    /** Shows [destination]; choosing the one already showing goes back to its list, and from there to the list's start. */
     fun select(destination: Destination) {
         if (destination == current.value) {
             val stack = stacks.getValue(destination)
+            if (stack.size == 1) _topAsked.tryEmit(destination)
             while (stack.size > 1) stack.removeAt(stack.lastIndex)
         }
         current.value = destination

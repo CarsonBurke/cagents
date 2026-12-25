@@ -173,7 +173,9 @@ impl State {
 
 impl Cagents {
     pub(super) fn browser_factory_task(&mut self) -> Task<Message> {
-        if self.window_exit.exit.is_some() {
+        // Two can't share what a browser keeps. It is asked for again once the
+        // program before this one has ended.
+        if self.window_exit.exit.is_some() || self.succession.one_lives_before() {
             return Task::none();
         }
         let Some(parent_id) = self.core.main_window_id() else {
@@ -1359,6 +1361,39 @@ mod action_tests {
             runtime.block_on(settle(&mut app, task));
             assert_eq!(opened.lock().unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn a_page_another_window_keeps_from_showing_stays_saved_and_opens_outside() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut app, card, _) = app();
+        let viewport = app.workspace.resize_viewport(900.0);
+        drop(app.apply_viewport(viewport, false, DurableChange::None));
+        let opened = recording(&mut app);
+        let saved = app.card_state(card).unwrap().kind.clone();
+        app.browser_backend.phase = Phase::Available;
+        app.status = None;
+
+        drop(app.handle_browser_event(card, crate::browser::BrowserEvent::InUse));
+        let Some(CardRuntime::Failed(failure)) = app.cards.get(&card) else {
+            panic!("the pane has no failure to say");
+        };
+        assert!(failure.message().starts_with("Another cagents window"));
+        assert!(app.status.is_none());
+        assert_eq!(app.card_state(card).unwrap().kind, saved);
+        let buttons = buttons(&app);
+        for wanted in [
+            "Open this page in your system browser",
+            "Retry the integrated browser",
+        ] {
+            assert!(buttons.iter().any(|label| label == wanted), "{buttons:?}");
+        }
+        let task = app.open_browser_in_system(card);
+        runtime.block_on(settle(&mut app, task));
+        assert_eq!(opened.lock().unwrap().len(), 1);
     }
 
     #[test]

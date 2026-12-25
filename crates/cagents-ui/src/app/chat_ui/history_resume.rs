@@ -27,7 +27,6 @@ pub(super) fn attach(
         chat::Intent::RestoreExisting,
         None,
         false,
-        None,
         wake.clone(),
     );
     if attached.is_ok() || !recreate_reader {
@@ -39,7 +38,6 @@ pub(super) fn attach(
         chat::Intent::OpenHistory,
         None,
         false,
-        None,
         wake,
     )
 }

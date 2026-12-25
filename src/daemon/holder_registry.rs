@@ -17,7 +17,7 @@ mod connection;
 #[cfg(feature = "host")]
 pub use connection::connect_until;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     Terminal,
@@ -63,6 +63,23 @@ impl Process {
         Self::read(self.pid).is_ok_and(|actual| actual == *self)
     }
 
+    /// Whether this exact process is certainly gone: nothing holds its pid, or
+    /// a later process does. [`Self::is_current`] also denies a process it
+    /// failed to read, as when this one is out of descriptors, so nothing may
+    /// discard a process's evidence on that answer.
+    #[cfg(any(feature = "host", feature = "ui"))]
+    pub fn is_gone(&self) -> bool {
+        self.absent_from(Self::read(self.pid))
+    }
+
+    #[cfg(any(feature = "host", feature = "ui"))]
+    fn absent_from(&self, read: io::Result<Self>) -> bool {
+        match read {
+            Ok(actual) => actual != *self,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    }
+
     /// A path that reaches the executable this process runs, for its
     /// identity. Linux names the running image itself, which stays valid when
     /// its pathname is replaced or removed; a caller confirms
@@ -97,11 +114,8 @@ impl Process {
         let Ok(stat) = fs::read(format!("/proc/{}/stat", self.pid)) else {
             return true;
         };
-        let zombie = std::str::from_utf8(&stat)
-            .ok()
-            .and_then(|stat| stat.rsplit_once(')'))
-            .and_then(|(_, fields)| fields.split_whitespace().next())
-            .is_some_and(|state| state == "Z");
+        let zombie = crate::model::agent_recovery::process_stat_fields(&stat)
+            .is_some_and(|mut fields| fields.next() == Some("Z"));
         zombie
             || crate::model::agent_recovery::process_identity(&stat)
                 .is_none_or(|(_, start)| start != self.start)
@@ -314,9 +328,13 @@ impl OriginalRole {
     }
 }
 
+pub fn directory_in(runtime_directory: &Path, kind: Kind) -> PathBuf {
+    runtime_directory.join(kind.directory_name())
+}
+
 pub fn directory(kind: Kind) -> Result<PathBuf, String> {
     crate::daemon::RuntimePaths::discover()
-        .map(|paths| paths.directory.join(kind.directory_name()))
+        .map(|paths| directory_in(&paths.directory, kind))
         .map_err(|error| error.to_string())
 }
 
@@ -336,6 +354,49 @@ pub fn exit_note(directory: &Path, terminal: TerminalId) -> PathBuf {
 #[cfg(feature = "host")]
 const EXIT_NOTE: &str = "exit";
 
+/// Where the daemon that owns a terminal records what was typed into it, for
+/// the daemon that takes it up next. Private like the record beside it, and
+/// removed with it.
+#[cfg(feature = "host")]
+pub fn typed(directory: &Path, terminal: TerminalId) -> PathBuf {
+    directory.join(format!("{terminal}.{TYPED}"))
+}
+
+#[cfg(feature = "host")]
+const TYPED: &str = "typed";
+
+/// Suffix for terminal close-freeze recovery journals written beside holder
+/// records while processes are held in `SIGSTOP`.
+pub const FROZEN_NOTE: &str = "frozen";
+
+/// Whether `name` names a terminal close-freeze recovery journal:
+/// `<terminal-id>.<16-lowercase-hex>.frozen` or `anon.<16-lowercase-hex>.frozen`.
+pub fn is_frozen_journal_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(rest) = name
+        .strip_suffix(FROZEN_NOTE)
+        .and_then(|prefix| prefix.strip_suffix('.'))
+    else {
+        return false;
+    };
+    let Some((prefix, nonce)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    let valid_nonce = nonce.len() == 16
+        && nonce
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if !valid_nonce {
+        return false;
+    }
+    prefix == "anon"
+        || prefix
+            .parse::<TerminalId>()
+            .is_ok_and(|id| id.to_string() == prefix)
+}
+
 #[cfg(feature = "host")]
 pub use crate::descriptor::{socket_fits, with_socket_address};
 
@@ -350,6 +411,43 @@ pub fn connect(path: &Path) -> io::Result<std::os::unix::net::UnixStream> {
 }
 
 impl Record {
+    /// Whether the holder is certainly gone, as [`Process::is_gone`] has it. A
+    /// holder never changes its user, so a pid that cannot be read because
+    /// another user's process holds it is no longer the holder's. The program
+    /// it runs may change user, as `sudo` does, so this is not asked of `root`.
+    #[cfg(feature = "host")]
+    pub fn holder_gone(&self) -> bool {
+        self.holder_absent_from(Process::read(self.holder.pid))
+    }
+
+    #[cfg(feature = "host")]
+    fn holder_absent_from(&self, read: io::Result<Process>) -> bool {
+        match read {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                // EPERM is the kernel's answer for another user's process. A
+                // sandbox around this daemon can give it too, but none is
+                // expected here.
+                // SAFETY: signal 0 delivers nothing and only checks permission.
+                self.holder.pid > 0
+                    && unsafe { libc::kill(self.holder.pid, 0) } != 0
+                    && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            }
+            read => self.holder.absent_from(read),
+        }
+    }
+
+    /// Whether `other` names the same holder, whatever else the versions that
+    /// wrote and read the two records say of it.
+    #[cfg(feature = "host")]
+    pub fn same_holder(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.application == other.application
+            && self.boot == other.boot
+            && self.terminal == other.terminal
+            && self.holder == other.holder
+            && self.root == other.root
+    }
+
     pub fn is_outdated(&self) -> bool {
         self.build.as_ref().is_none_or(|build| {
             build.version != crate::version()
@@ -402,20 +500,42 @@ impl Record {
         let zombies = children
             .into_iter()
             .filter(|pid| {
-                fs::read_to_string(format!("/proc/{pid}/stat"))
-                    .ok()
-                    .and_then(|stat| {
-                        stat.rsplit_once(')').map(|(_, fields)| {
-                            let mut fields = fields.split_whitespace();
+                fs::read(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                    crate::model::agent_recovery::process_stat_fields(&stat).is_some_and(
+                        |mut fields| {
                             fields.next() == Some("Z")
                                 && fields.next().and_then(|parent| parent.parse::<i32>().ok())
                                     == Some(self.holder.pid)
-                        })
-                    })
-                    .unwrap_or(false)
+                        },
+                    )
+                })
             })
             .count();
         Ok(zombies)
+    }
+
+    /// Names this holder and what it runs, alike for every daemon that reads
+    /// the record.
+    #[cfg(feature = "host")]
+    pub fn execution(&self) -> uuid::Uuid {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new()
+            .chain_update(self.boot.to_string())
+            .chain_update([0])
+            .chain_update(self.terminal.to_string());
+        for process in [&self.holder, &self.root] {
+            digest.update(process.pid.to_le_bytes());
+            digest.update(process.start.to_le_bytes());
+        }
+        let digest = digest.finalize();
+        let (name, _) = digest.split_first_chunk().expect("a digest holds a name");
+        uuid::Builder::from_random_bytes(*name).into_uuid()
+    }
+
+    #[cfg(feature = "host")]
+    fn remove_notes(&self, directory: &Path) {
+        let _ = fs::remove_file(exit_note(directory, self.terminal));
+        let _ = fs::remove_file(typed(directory, self.terminal));
     }
 
     fn supported_version(&self) -> bool {
@@ -479,7 +599,7 @@ impl Record {
     pub fn remove(&self, directory: &Path) {
         // A stale cleanup can never erase the evidence of a replacement.
         if read(&self.path(directory)).is_ok_and(|record| record == *self) {
-            let _ = fs::remove_file(exit_note(directory, self.terminal));
+            self.remove_notes(directory);
             let _ = fs::remove_file(self.path(directory));
             let _ = fs::remove_file(socket(directory, self.terminal));
         }
@@ -492,8 +612,8 @@ impl Record {
         let path = self.path(directory);
         match read(&path) {
             Ok(record) if record == *self => {
-                // First, while the record still says the note is this holder's.
-                let _ = fs::remove_file(exit_note(directory, self.terminal));
+                // First, while the record still says they are this holder's.
+                self.remove_notes(directory);
                 match fs::remove_file(path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                     result => result,
@@ -693,6 +813,17 @@ fn retire_previous_boot_entries(directory: &crate::fs_safety::Root) -> io::Resul
     Ok(())
 }
 
+/// Whether the daemon can have made a file of this name for a terminal.
+#[cfg(feature = "host")]
+fn is_named_for_terminal(name: &Path) -> bool {
+    name.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            stem.parse::<TerminalId>()
+                .is_ok_and(|id| id.to_string() == stem)
+        })
+}
+
 #[cfg(all(feature = "host", any(test, target_os = "macos")))]
 fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Option<fs::Metadata> {
     let staging = name
@@ -705,17 +836,15 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
                     .iter()
                     .all(|&byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         });
-    let named_for_terminal = name
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| {
-            stem.parse::<TerminalId>()
-                .is_ok_and(|id| id.to_string() == stem)
-        });
+    let named_for_terminal = is_named_for_terminal(name);
     let discovery = is_discovery_record(name.as_os_str()) && named_for_terminal;
     // Its holder ended with that boot, and only a daemon of that boot read it.
-    let exit_note = name.extension() == Some(std::ffi::OsStr::new(EXIT_NOTE)) && named_for_terminal;
-    if !staging && !discovery && !exit_note {
+    let note = named_for_terminal
+        && name
+            .extension()
+            .is_some_and(|extension| extension == EXIT_NOTE || extension == TYPED);
+    let frozen_journal = is_frozen_journal_name(name.as_os_str());
+    if !staging && !discovery && !note && !frozen_journal {
         return None;
     }
 
@@ -724,7 +853,7 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
     if !private_regular_file(&metadata) || metadata.nlink() != 1 {
         return None;
     }
-    if staging || exit_note {
+    if staging || note || frozen_journal {
         return Some(metadata);
     }
     // Decodable records can still describe historical execution. I/O errors
@@ -813,7 +942,7 @@ fn evidence_inner(socket: &Path, kind: Kind, recovery: bool) -> Result<Option<Re
 
 /// Read-only runtime evidence for diagnostics. Unlike recovery discovery this
 /// never creates directories, removes stale files, or contacts a helper.
-pub(crate) fn observed(kind: Kind) -> io::Result<Vec<Record>> {
+pub fn observed(kind: Kind) -> io::Result<Vec<Record>> {
     let directory = directory(kind).map_err(io::Error::other)?;
     let Some(entries) = observed_directory(&directory)? else {
         return Ok(Vec::new());
@@ -918,7 +1047,12 @@ fn observe_records(
             return Err(io::Error::other("holder discovery limit exceeded"));
         }
         let path = path?;
-        let record = read(&path)?;
+        let record = match read(&path) {
+            Ok(record) => record,
+            // A holder removes its own record once it has finished.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         if record.kind == kind
             && &record.boot == boot
             && record.path(directory) == path
@@ -973,9 +1107,10 @@ pub(super) fn holders(runtime: &Path) -> io::Result<Registered> {
 /// The running process that holds a record for this terminal, for a caller
 /// that holds no authority over the registry. Unlike discovery this creates and
 /// removes nothing. Holders don't carry the terminal's environment markers, so
-/// this record is the only evidence of one. Any live record counts: a holder of
-/// another version, application or kind can't be adopted, but it is still alive.
-/// A record that can't be read is an error, not an absence.
+/// this record is the only evidence of one. Any same-boot live record counts: a
+/// holder of another version, application or kind can't be adopted, but it is
+/// still alive. Records from another boot cannot name a live process in this
+/// boot. A record that can't be read is an error, not an absence.
 #[cfg(any(feature = "ui", feature = "host"))]
 pub fn holding_process(terminal: TerminalId, kind: Kind) -> io::Result<Option<i32>> {
     let directory = directory(kind).map_err(io::Error::other)?;
@@ -985,11 +1120,25 @@ pub fn holding_process(terminal: TerminalId, kind: Kind) -> io::Result<Option<i3
 
 #[cfg(any(feature = "ui", feature = "host"))]
 fn holding_process_in(directory: &Path, terminal: TerminalId) -> io::Result<Option<i32>> {
+    holding_process_in_boot(directory, terminal, crate::daemon::read_boot_id)
+}
+
+#[cfg(any(feature = "ui", feature = "host"))]
+fn holding_process_in_boot(
+    directory: &Path,
+    terminal: TerminalId,
+    read_boot_id: impl FnOnce() -> io::Result<BootId>,
+) -> io::Result<Option<i32>> {
     match read(&socket(directory, terminal).with_extension("json")) {
-        Ok(record) => Ok([record.holder, record.root]
-            .into_iter()
-            .find(Process::is_current)
-            .map(|process| process.pid)),
+        Ok(record) => {
+            if record.boot != read_boot_id()? {
+                return Ok(None);
+            }
+            Ok([record.holder, record.root]
+                .into_iter()
+                .find(Process::is_current)
+                .map(|process| process.pid))
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -1015,7 +1164,7 @@ fn ended_with_holder(record: &Record) -> bool {
 
 #[cfg(feature = "host")]
 pub fn discover(directory: &Path, boot: &BootId, kind: Kind) -> Result<Vec<Record>, String> {
-    discover_inner(directory, boot, kind, false)
+    discover_inner(directory, boot, kind, false, Process::read)
 }
 
 #[cfg(feature = "host")]
@@ -1024,7 +1173,7 @@ pub fn recovery_candidates(
     boot: &BootId,
     kind: Kind,
 ) -> Result<Vec<Record>, String> {
-    discover_inner(directory, boot, kind, true)
+    discover_inner(directory, boot, kind, true, Process::read)
 }
 
 #[cfg(feature = "host")]
@@ -1033,6 +1182,7 @@ fn discover_inner(
     boot: &BootId,
     kind: Kind,
     recovery: bool,
+    inspect: impl Fn(i32) -> io::Result<Process>,
 ) -> Result<Vec<Record>, String> {
     crate::secure_file::prepare_private_directory(directory).map_err(|error| error.to_string())?;
     let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
@@ -1059,7 +1209,9 @@ fn discover_inner(
             tracing::warn!(path = %path.display(), "ignored unrelated holder record");
             continue;
         }
-        if !record.holder.is_current() {
+        // A holder that could not be read may still serve its terminal, so its
+        // record stays and reaching it decides.
+        if record.holder_absent_from(inspect(record.holder.pid)) {
             // Candidate intake grants no mutation authority over the other
             // package's evidence, including an unresolved orphan root.
             if record.application == crate::instance::APPLICATION_ID && ended_with_holder(&record) {
@@ -1072,7 +1224,31 @@ fn discover_inner(
             return Err("holder inventory exceeds session limit".into());
         }
     }
+    if kind == Kind::Terminal && !recovery {
+        remove_orphaned_ledgers(directory);
+    }
     Ok(records)
+}
+
+/// A holder of an older version removes its record and doesn't know of the
+/// ledger beside it. One is only ever begun beside a record.
+#[cfg(feature = "host")]
+fn remove_orphaned_ledgers(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|extension| extension == TYPED)
+            && is_named_for_terminal(&path)
+            && path
+                .with_extension("json")
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1117,6 +1293,36 @@ mod tests {
         assert!(observe().is_err());
     }
 
+    #[test]
+    fn a_record_removed_while_records_are_listed_is_left_out() {
+        let directory = crate::test_fixture::tempdir_with_prefix("holder-finished-").unwrap();
+        let directory = directory.path();
+        let records = [record(), record()];
+        for record in &records {
+            record.create(directory).unwrap();
+        }
+
+        let observed = observe_records(
+            directory,
+            observed_directory(directory).unwrap().unwrap(),
+            records[0].kind,
+            &records[0].boot,
+            |examined| {
+                // Whichever session is read second finishes first.
+                for other in &records {
+                    if other.terminal != examined.terminal {
+                        fs::remove_file(other.path(directory)).unwrap();
+                    }
+                }
+                true
+            },
+        )
+        .unwrap();
+
+        assert_eq!(observed.len(), 1);
+        assert!(records.contains(&observed[0]));
+    }
+
     #[cfg(feature = "host")]
     #[test]
     fn a_new_boot_retires_torn_discovery_and_abandoned_staging() {
@@ -1149,12 +1355,26 @@ mod tests {
             let staging = staged_record(&directory);
             let note = exit_note(&directory, TerminalId::new());
             write_private(&note, b"note");
+            let ledger = typed(&directory, TerminalId::new());
+            write_private(&ledger, b"typed");
+            let frozen = directory.join(format!(
+                "{}.0123456789abcdef.{FROZEN_NOTE}",
+                TerminalId::new()
+            ));
+            let anon_frozen = directory.join(format!("anon.fedcba9876543210.{FROZEN_NOTE}"));
+            write_private(&frozen, b"v1 old-boot - - - 1 2\n");
+            write_private(&anon_frozen, b"v1 old-boot - - - 1 2\n");
             let receipt = directory.join("retained.closed");
             let unrelated = directory.join(".cagents-tmp-foreign");
             write_private(&receipt, b"receipt");
             write_private(&unrelated, b"other");
             let link = directory.join(".cagents-tmp-0123456789abcdef0123456789abcdef");
             std::os::unix::fs::symlink(&receipt, &link).unwrap();
+            let frozen_link = directory.join(format!(
+                "{}.aaaaaaaaaaaaaaaa.{FROZEN_NOTE}",
+                TerminalId::new()
+            ));
+            std::os::unix::fs::symlink(&receipt, &frozen_link).unwrap();
             let observe = || {
                 observe_records(
                     &directory,
@@ -1171,9 +1391,13 @@ mod tests {
             assert!(!torn.exists());
             assert!(!staging.exists());
             assert!(!note.exists());
+            assert!(!ledger.exists());
+            assert!(!frozen.exists());
+            assert!(!anon_frozen.exists());
             assert_eq!(read(&old).unwrap().boot, previous.boot_id);
             assert_eq!(fs::read(&unrelated).unwrap(), b"other");
             assert!(link.is_symlink());
+            assert!(frozen_link.is_symlink());
             assert_eq!(fs::read(&receipt).unwrap(), b"receipt");
             assert_eq!(
                 observe().unwrap_err().kind(),
@@ -1188,7 +1412,12 @@ mod tests {
     #[test]
     fn absent_torn_and_same_boot_leases_preserve_strict_discovery() {
         let proof = crate::daemon::new_host_session_proof().unwrap();
-        let same_boot = crate::daemon::lock_owner_bytes(std::process::id(), &proof).unwrap();
+        let same_boot = crate::daemon::lock_owner_bytes(
+            std::process::id(),
+            &proof,
+            crate::model::DaemonTurn::FIRST,
+        )
+        .unwrap();
         for lease in [None, Some(b"{".as_slice()), Some(&same_boot)] {
             let root = crate::test_fixture::tempdir_with_prefix("holder-reboot-").unwrap();
             let paths = fixture_runtime(root.path());
@@ -1703,18 +1932,19 @@ mod tests {
         assert!(holding_process_in(&directory, unreadable).is_err());
     }
 
-    /// Adoption can turn these down; none of them makes the holder less alive.
-    #[cfg(feature = "ui")]
+    /// Adoption can turn these down; none of them makes a same-boot holder less
+    /// alive. A record from a previous boot cannot match a process in this boot
+    /// even if its `(pid, start)` collides after reboot.
+    #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
     fn a_live_holder_counts_whatever_its_record_says_about_itself() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("holders");
         crate::secure_file::prepare_private_directory(&directory).unwrap();
-        let foreign: [fn(&mut Record); 4] = [
+        let foreign: [fn(&mut Record); 3] = [
             |record| record.version = u32::MAX,
             |record| record.application = "another.application".into(),
             |record| record.kind = Kind::Native,
-            |record| record.boot = BootId::new("another-boot"),
         ];
         for change in foreign {
             let mut record = record();
@@ -1738,6 +1968,35 @@ mod tests {
                     .is_none()
             );
         }
+
+        // A pre-reboot record whose `(pid, start)` collides with a live process
+        // in the current boot is ignored as dead.
+        let mut prior_boot = record();
+        prior_boot.boot = BootId::new("another-boot");
+        prior_boot.create(&directory).unwrap();
+        assert!(
+            holding_process_in(&directory, prior_boot.terminal)
+                .unwrap()
+                .is_none()
+        );
+
+        // Failing to read the current boot ID fails closed on an existing
+        // record, while a missing record takes the fast path without reading it.
+        let existing = record();
+        existing.create(&directory).unwrap();
+        assert!(
+            holding_process_in_boot(&directory, existing.terminal, || {
+                Err(io::Error::other("boot id unavailable"))
+            })
+            .is_err()
+        );
+        assert!(
+            holding_process_in_boot(&directory, TerminalId::new(), || {
+                panic!("missing record should not query boot id")
+            })
+            .unwrap()
+            .is_none()
+        );
 
         // Its terminal's root process outlived the holder.
         let mut orphaned = record();
@@ -1818,6 +2077,56 @@ mod tests {
             proof.remove(endpoint.parent().unwrap());
             assert!(!endpoint.exists());
         }
+    }
+
+    /// Being out of descriptors says nothing about a holder. Dropping its
+    /// record would leave a live shell that nothing can reach or close.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_holder_that_cannot_be_read_keeps_its_discovery_record() {
+        let directory = crate::test_fixture::tempdir_with_prefix("holder-unread-").unwrap();
+        let directory = directory.path();
+        let holder = record();
+        holder.create(directory).unwrap();
+        let path = holder.path(directory);
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EPERM] {
+            let unread = || Err(io::Error::from_raw_os_error(code));
+            assert!(!holder.holder.absent_from(unread()), "{code}");
+            assert_eq!(
+                discover_inner(directory, &holder.boot, holder.kind, false, |_| unread()).unwrap(),
+                vec![holder.clone()],
+                "{code}"
+            );
+            assert!(path.exists(), "{code}");
+        }
+        let left = discover_inner(directory, &holder.boot, holder.kind, false, |_| {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        assert!(left.unwrap().is_empty());
+        assert!(!path.exists(), "a holder that is gone leaves no record");
+    }
+
+    /// Another user's process on a dead holder's pid would otherwise keep the
+    /// record, and its terminal, for as long as that process runs.
+    #[cfg(feature = "host")]
+    #[test]
+    fn another_users_process_on_a_holders_pid_is_not_the_holder() {
+        // Root may read any process, and in a container pid 1 can be ours.
+        let user = crate::daemon::current_uid();
+        if user == 0 || fs::metadata("/proc/1").is_ok_and(|init| init.uid() == user) {
+            return;
+        }
+        let mut reused = record();
+        reused.holder = Process { pid: 1, start: 1 };
+        reused.root = reused.holder.clone();
+        let refused = || Err(io::Error::from_raw_os_error(libc::EPERM));
+        assert!(reused.holder_absent_from(refused()));
+        assert!(
+            !reused.root.absent_from(refused()),
+            "a program that changed its user may still run"
+        );
+        let shortage = Err(io::Error::from_raw_os_error(libc::EMFILE));
+        assert!(!reused.holder_absent_from(shortage));
     }
 
     #[cfg(feature = "host")]
@@ -2098,6 +2407,63 @@ mod tests {
         assert!(!current.is_outdated());
         current.build.as_mut().unwrap().capabilities.clear();
         assert!(current.is_outdated());
+    }
+
+    #[test]
+    fn frozen_journal_names_are_validated_and_ignored_by_discovery() {
+        let id = TerminalId::new();
+        for valid in [
+            format!("{id}.0123456789abcdef.{FROZEN_NOTE}"),
+            format!("anon.fedcba9876543210.{FROZEN_NOTE}"),
+        ] {
+            assert!(
+                is_frozen_journal_name(std::ffi::OsStr::new(&valid)),
+                "{valid}"
+            );
+            assert!(
+                !is_discovery_record(std::ffi::OsStr::new(&valid)),
+                "{valid}"
+            );
+        }
+        for invalid in [
+            format!("{id}.0123456789ABCDEF.{FROZEN_NOTE}"),
+            format!("{id}.0123456789abcde.{FROZEN_NOTE}"),
+            format!("{id}.0123456789abcdef0.{FROZEN_NOTE}"),
+            format!(
+                "{}.0123456789abcdef.{FROZEN_NOTE}",
+                id.to_string().to_uppercase()
+            ),
+            format!("other.0123456789abcdef.{FROZEN_NOTE}"),
+            format!("0123456789abcdef.{FROZEN_NOTE}"),
+            format!("{id}.extra.0123456789abcdef.{FROZEN_NOTE}"),
+            "anon.0123456789abcdef.json".to_owned(),
+            format!("{id}.{FROZEN_NOTE}"),
+        ] {
+            assert!(
+                !is_frozen_journal_name(std::ffi::OsStr::new(&invalid)),
+                "{invalid}"
+            );
+        }
+
+        let directory = crate::test_fixture::tempdir_with_prefix("holder-frozen-").unwrap();
+        let directory = directory.path();
+        let live = record();
+        live.create(directory).unwrap();
+        fs::write(
+            directory.join(format!("{}.0123456789abcdef.{FROZEN_NOTE}", live.terminal)),
+            b"v1 boot - - - 1 2\n",
+        )
+        .unwrap();
+        fs::write(
+            directory.join(format!("anon.fedcba9876543210.{FROZEN_NOTE}")),
+            b"v1 boot - - - 1 2\n",
+        )
+        .unwrap();
+        let entries = observed_directory(directory).unwrap().unwrap();
+        let discovered: Vec<PathBuf> = discovery_paths(entries)
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(discovered, vec![live.path(directory)]);
     }
 
     #[test]

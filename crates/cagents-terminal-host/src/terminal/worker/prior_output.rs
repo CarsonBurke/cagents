@@ -79,7 +79,20 @@ fn reported_directory(printed: &[u8]) -> Option<PathBuf> {
 }
 
 /// The end of the transcript at `path`, and whether that lacks its start.
-fn recorded(path: &std::path::Path) -> std::io::Result<(bool, Vec<u8>)> {
+pub(super) fn recorded(path: &std::path::Path) -> std::io::Result<(bool, Vec<u8>)> {
+    if let Some(staged) = super::transcript::staged_compaction_path(path) {
+        match end_of_file(&staged) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(%error, "could not read compacted terminal output");
+            }
+            Err(_) => {}
+            recorded => return recorded,
+        }
+    }
+    end_of_file(path)
+}
+
+fn end_of_file(path: &std::path::Path) -> std::io::Result<(bool, Vec<u8>)> {
     let file = crate::secure_file::open_existing_private_file_readonly(path)?;
     let length = file.metadata()?.len();
     let start = length.saturating_sub(READ);
