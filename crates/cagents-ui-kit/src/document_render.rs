@@ -59,8 +59,8 @@ const EXIT_DOCUMENT_REFUSED: u8 = 3;
 /// Generous next to the tens of milliseconds an ordinary page takes, because
 /// a figure-dense or scanned page on a loaded machine is legitimately slow
 /// and the reader would rather wait than be told no. This bounds the
-/// pathological case; it is not a performance target. It runs on a blocking
-/// worker, so the window keeps drawing throughout.
+/// pathological case; it is not a performance target. Nothing that draws waits
+/// for it, so the window keeps drawing throughout.
 pub(crate) const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The helper's own CPU bound, deliberately under the wall-clock one.

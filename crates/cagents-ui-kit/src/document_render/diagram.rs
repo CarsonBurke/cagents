@@ -8,6 +8,7 @@
 
 use std::{
     io::{Read, Write},
+    os::unix::process::ExitStatusExt,
     path::Path,
     process::{ExitCode, Stdio},
     time::Duration,
@@ -161,21 +162,29 @@ pub(crate) async fn render(
     let output = child.stdout.take().expect("helper stdout is piped");
     let errors = child.stderr.take().expect("helper stderr is piped");
     let exchange = async move {
-        let mut reply = Vec::new();
-        let mut problem = Vec::new();
-        // A child that ended early closes its input. Its status says why.
+        // Each side owns its pipe and closes it when done, so a child with more
+        // to say than is read gets an error rather than waiting to be heard.
         let send = async move {
+            // A child that ended early closes its input. Its status says why.
             let _ = input.write_all(source.as_bytes()).await;
         };
-        let mut output = output.take((SIZE_BYTES + MAX_SVG_BYTES + 1) as u64);
-        let mut errors = errors.take(MAX_STDERR_BYTES);
-        let ((), read, _) = tokio::join!(
-            send,
-            output.read_to_end(&mut reply),
-            errors.read_to_end(&mut problem),
-        );
-        // Unread output would keep the child from ending.
-        drop((output, errors));
+        let reply = async move {
+            let mut reply = Vec::new();
+            let read = output
+                .take((SIZE_BYTES + MAX_SVG_BYTES + 1) as u64)
+                .read_to_end(&mut reply)
+                .await;
+            (read, reply)
+        };
+        let problem = async move {
+            let mut problem = Vec::new();
+            let _ = errors
+                .take(MAX_STDERR_BYTES)
+                .read_to_end(&mut problem)
+                .await;
+            problem
+        };
+        let ((), (read, reply), problem) = tokio::join!(send, reply, problem);
         let status = child.wait().await;
         (read.and(status), reply, problem)
     };
@@ -188,6 +197,11 @@ pub(crate) async fn render(
     }
     if reply.len() > SIZE_BYTES + MAX_SVG_BYTES {
         return Err("Diagram exceeds the native preview limit of 2 MiB.".into());
+    }
+    // The processor limit is under the deadline, so a layout that spins meets
+    // that first. Linux kills at the hard limit, which is the same as the soft.
+    if matches!(status.signal(), Some(libc::SIGXCPU | libc::SIGKILL)) {
+        return Err(TIMED_OUT.to_owned());
     }
     if !status.success() {
         return Err(STOPPED.to_owned());
@@ -234,15 +248,28 @@ mod tests {
     async fn a_layout_that_never_ends_is_stopped() {
         let directory = tempfile::tempdir().unwrap();
         let pid = directory.path().join("pid");
-        let helper = helper(
+        let hangs = helper(
             directory.path(),
             "hangs",
             &format!("echo $$ > '{}'; exec sleep 600", pid.display()),
         );
         assert_eq!(
-            render(&helper, "flowchart LR; A-->B", true, Duration::from_secs(1)).await,
+            render(&hangs, "flowchart LR; A-->B", true, Duration::from_secs(1)).await,
             Err(TIMED_OUT.to_owned())
         );
+        // One that spins meets the processor limit first.
+        for signal in ["XCPU", "KILL"] {
+            let helper = helper(
+                directory.path(),
+                signal,
+                &format!("ulimit -c 0; cat >/dev/null; kill -{signal} $$"),
+            );
+            assert_eq!(
+                render(&helper, "flowchart LR; A-->B", true, LONG).await,
+                Err(TIMED_OUT.to_owned()),
+                "{signal}"
+            );
+        }
         // A slow machine may stop the child before it says who it is.
         if let Ok(pid) = std::fs::read_to_string(&pid)
             && let Ok(pid) = pid.trim().parse::<libc::pid_t>()
@@ -284,6 +311,20 @@ mod tests {
                 svg: b"<svg/>".to_vec(),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_drawing_over_the_limit_is_refused_at_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let helper = helper(
+            directory.path(),
+            "floods",
+            "cat >/dev/null; exec head -c 4194304 /dev/zero",
+        );
+        let error = render(&helper, "flowchart LR; A-->B", true, LONG)
+            .await
+            .unwrap_err();
+        assert!(error.contains("2 MiB"), "{error}");
     }
 
     #[tokio::test]
