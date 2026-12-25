@@ -1508,6 +1508,7 @@ mod tests {
             repository: "/repo".into(),
             worktree,
             warnings: Vec::new(),
+            resumes: None,
         }));
         assert!(app.sidebar_model.projects[0].operations.is_empty());
 
