@@ -1639,7 +1639,10 @@ impl Runtime {
         };
         let mut rows = Vec::new();
         let held = self.queue_held();
-        let send_now = self.send_now_standing();
+        // One that hasn't gone in its time is no longer drawn as on its way.
+        let send_now = self
+            .send_now_standing()
+            .filter(|_| !self.send_now_overdue());
         let compacting = self.waiting_for_compaction();
         let after_stop = self.queue_after_stop();
         for queued in &self.snapshot.queued_messages {

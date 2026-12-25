@@ -2047,6 +2047,7 @@ impl Runtime {
             mode_before_plan: None,
             mode_to_remember: None,
             branch_picker: false,
+            sending_now: None,
             schedule_stops: Vec::new(),
             stopped_turn: None,
             schedule_shown: None,
