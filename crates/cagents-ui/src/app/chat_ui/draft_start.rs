@@ -3018,13 +3018,14 @@ impl Cagents {
         target: Target,
         pending: IdleResumeAction,
     ) -> Task<Message> {
-        if self.chat_rejoins_quietly(target.card) {
-            // It goes with the attempt that is already on its way.
-            self.run_once_started(target, pending, true);
+        let rejoins = self.chat_rejoins_quietly(target.card);
+        if !rejoins
+            && (self.chat_start_pending(target.card) || self.waits_for_chat_return(target.card))
+        {
             return Task::none();
         }
-        if self.chat_start_pending(target.card) {
-            return Task::none();
+        if rejoins || self.chat_reconnects_quietly(target.card) {
+            return self.run_once_returned(target, pending, Instant::now());
         }
         let reconnects = self
             .chat_runtime(target)
@@ -3063,7 +3064,7 @@ impl Cagents {
         {
             let attempted = attempt.target;
             if let Some(runtime) = self.chat_runtime_mut(target) {
-                runtime.idle_resume = Some((attempted, pending));
+                runtime.idle_resume = Some((Some(attempted), pending));
                 let _ = runtime.present();
             }
         } else {

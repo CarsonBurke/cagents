@@ -23923,7 +23923,7 @@ fn sending_a_parked_chat_resumes_with_the_composer_intact() {
     assert_eq!(
         runtime.idle_resume,
         Some((
-            attempt.target,
+            Some(attempt.target),
             IdleResumeAction::Submit {
                 revision,
                 mode: PromptMode::Send,
@@ -23961,7 +23961,7 @@ fn a_send_refused_during_idle_retirement_resumes_the_original_draft() {
     assert_eq!(
         runtime.idle_resume,
         Some((
-            attempt.target,
+            Some(attempt.target),
             IdleResumeAction::Submit {
                 revision: runtime.revision,
                 mode: PromptMode::Send,

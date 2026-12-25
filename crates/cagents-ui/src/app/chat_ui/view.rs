@@ -3619,6 +3619,9 @@ impl Cagents {
             ViewTransition::FirstStart
         } else if self.chat_rejoins_quietly(card) {
             ViewTransition::Idle
+        } else if self.waits_for_chat_return(card) {
+            // One thing to read, whether or not an attempt is out right now.
+            ViewTransition::Connecting
         } else {
             self.chat_view_transition(card)
         }

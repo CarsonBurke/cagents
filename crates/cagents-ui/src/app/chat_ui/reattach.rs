@@ -493,9 +493,45 @@ impl Cagents {
             )
     }
 
+    /// Whether something of the reader's waits for `card`'s conversation to
+    /// come back, whichever attempt does it, and holds the composer until then.
+    pub(in crate::app) fn waits_for_chat_return(&self, card: CardId) -> bool {
+        matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Chat(runtime))
+                if runtime.reconnects_quietly() && matches!(runtime.idle_resume, Some((None, _)))
+        )
+    }
+
+    /// Runs `pending` once `target`'s conversation is back. An attempt that
+    /// fails meanwhile is one of several the pane says nothing of, so only the
+    /// end of that silence ends the wait.
+    pub(super) fn run_once_returned(
+        &mut self,
+        target: Target,
+        pending: IdleResumeAction,
+        now: Instant,
+    ) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.idle_resume = Some((None, pending));
+        let _ = runtime.present();
+        // Nobody would answer while the daemon is known to be gone, and the
+        // next one is asked as soon as it answers.
+        if matches!(
+            self.daemon_health_ui.health,
+            crate::daemon_health::State::Away { .. }
+        ) {
+            return Task::none();
+        }
+        self.reattach_now(target.card, now)
+    }
+
     /// `card`'s pane says from now on that its connection is lost, so what its
     /// agent did last no longer stands.
     pub(super) fn chat_loss_shows(&mut self, card: CardId) {
+        self.end_wait_for_return(card);
         self.observe_agent_activity_for_card(card, None);
         self.sync_decision_inbox_summary();
     }
@@ -1276,6 +1312,105 @@ mod tests {
         }
     }
 
+    /// The attempts that fail while a daemon is replaced are nothing the
+    /// reader hears of, so what they sent waits on for the one that brings the
+    /// chat back.
+    #[test]
+    fn a_message_waits_through_the_attempts_that_fail() {
+        for known in [false, true] {
+            let mut app = test_app();
+            let away = || Health::Away {
+                since: std::time::SystemTime::now(),
+            };
+            if known {
+                drop(app.update(Message::DaemonHealth(away())));
+            }
+            let card = working_chat_quietly_lost(&mut app, Instant::now());
+            write(&mut app, card, "Go on");
+            submit(&mut app, card);
+            // Nobody would answer while the daemon is known to be gone.
+            assert_eq!(attempt(&app, card).is_none(), known);
+            if known {
+                make_attempt(&mut app, card);
+            }
+            for recovery in [chat::Recovery::Unreached, chat::Recovery::Retry] {
+                refuse(&mut app, card, recovery);
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.rejoin, Rejoin::Quiet);
+                assert!(runtime.send_under_way(), "known: {known}");
+                assert_eq!(runtime.composer.text().trim(), "Go on");
+                assert_eq!(runtime.composer_note(), None);
+                assert!(
+                    visible_text(&app, card)
+                        .iter()
+                        .any(|text| text == "Connecting to this chat…"),
+                    "the pane says what the message waits for"
+                );
+                // It is what goes, so nothing changes it meanwhile.
+                assert!(app.chat_composer_read_only(card));
+                make_attempt(&mut app, card);
+            }
+
+            reconnect(&mut app, card);
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.idle_resume.is_none());
+            assert_eq!(
+                runtime
+                    .commands
+                    .in_flight()
+                    .and_then(|sent| sent.sent.as_deref()),
+                Some("Go on"),
+                "known: {known}"
+            );
+        }
+    }
+
+    /// A message that waited for a chat that didn't come back in that time is
+    /// still in its box, and the pane says that it wasn't sent. One attempt
+    /// may still be out by then, and takes it along or says so itself.
+    #[test]
+    fn a_message_that_waited_in_vain_says_so() {
+        for (attempting, failed_before) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut app = test_app();
+            let lost = Instant::now();
+            let card = working_chat_quietly_lost(&mut app, lost);
+            if failed_before {
+                // The card that said so isn't there while the window follows.
+                chat_runtime_mut(&mut app, card).connect =
+                    crate::app::chat_ui::saved_view::Connect::Failed;
+            }
+            write(&mut app, card, "Go on");
+            submit(&mut app, card);
+            refuse(&mut app, card, chat::Recovery::Unreached);
+            if attempting {
+                make_attempt(&mut app, card);
+            }
+            // Before the next attempt is due.
+            app.chat_ui
+                .reattach
+                .chats
+                .get_mut(&card)
+                .unwrap()
+                .quiet_until = Some(lost);
+            app.show_reattaching(lost);
+            assert_eq!(chat_runtime(&app, card).idle_resume.is_some(), attempting);
+            if attempting {
+                refuse(&mut app, card, chat::Recovery::Unreached);
+            }
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.rejoin, Rejoin::Following);
+            assert!(runtime.idle_resume.is_none());
+            assert_eq!(runtime.composer.text().trim(), "Go on");
+            let said = visible_text(&app, card);
+            assert!(
+                said.iter().any(|text| text.contains("wasn't sent")),
+                "attempting: {attempting}, failed before: {failed_before}: {said:?}"
+            );
+        }
+    }
+
     /// A daemon that isn't back after the time a replacement may take, or
     /// that the window's banner says is away, is no longer waited for in
     /// silence.
@@ -1756,10 +1891,8 @@ mod tests {
         drop(app.update(Message::DaemonHealth(Health::Responsive)));
         for card in [first, second] {
             assert!(chat_runtime(&app, card).rejoin != Rejoin::OutOfReach);
-            let due = app.chat_ui.reattach.due(card).expect("asked again");
-            assert!(due <= Instant::now() + DELAYS[0]);
+            assert!(attempt(&app, card).is_some(), "asked again");
         }
-        drop(app.pump_reattach(Instant::now() + DELAYS[0]));
         for card in [first, second] {
             reconnect(&mut app, card);
             assert!(!chat_runtime(&app, card).disconnected);
@@ -1787,7 +1920,7 @@ mod tests {
         }
         assert!(app.chat_ui.reattach.gave_up(card));
         drop(app.update(Message::DaemonHealth(Health::Responsive)));
-        assert!(app.chat_ui.reattach.due(card).is_some(), "asked anew");
+        assert!(attempt(&app, card).is_some(), "asked anew");
     }
 
     /// The device answers, but no longer hosts the conversation: that is
@@ -1939,7 +2072,7 @@ mod tests {
             since: std::time::SystemTime::now(),
         })));
         drop(app.update(Message::DaemonHealth(Health::Responsive)));
-        assert!(app.chat_ui.reattach.due(card).is_some());
+        assert!(attempt(&app, card).is_some());
         assert!(chat_runtime(&app, card).rejoin != Rejoin::DaemonStopped);
     }
 
@@ -2347,7 +2480,7 @@ mod tests {
         // The daemon that answers after it is asked.
         drop(app.update(Message::DaemonHealth(Health::Responsive)));
         assert!(chat_runtime(&app, card).rejoin.follows());
-        make_attempt(&mut app, card);
+        assert!(attempt(&app, card).is_some());
     }
 
     /// The pane says its conversation is coming back, and still lets the
@@ -2751,8 +2884,8 @@ mod tests {
 
         let back = Instant::now();
         drop(app.daemon_reachable_again(back));
-        assert_eq!(app.chat_ui.reattach.due(card), Some(back + DELAYS[0]));
-        drop(app.pump_reattach(back + DELAYS[0]));
+        assert_eq!(app.chat_ui.reattach.due(card), None);
+        assert!(attempt(&app, card).is_some(), "asked at once");
         reconnect(&mut app, card);
         assert!(!chat_runtime(&app, card).disconnected);
     }
@@ -3241,7 +3374,10 @@ mod tests {
 
         drop(app.update(Message::DaemonHealth(Health::Responsive)));
         for attempt in 1..=DELAYS.len() {
-            make_attempt(&mut app, card);
+            // The daemon that answers is asked at once.
+            if attempt > 1 {
+                make_attempt(&mut app, card);
+            }
             refuse(&mut app, card, chat::Recovery::Retry);
             if attempt < DELAYS.len() {
                 assert!(chat_runtime(&app, card).failure_ui.incidents.is_empty());
