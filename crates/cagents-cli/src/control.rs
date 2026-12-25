@@ -63,6 +63,7 @@ mod terminal_list;
 #[cfg(test)]
 mod terminal_start_authority_tests;
 mod transcript;
+mod update;
 mod usage;
 mod work;
 use cagents::{
@@ -133,6 +134,17 @@ fn invalid_definition(kind: &'static str, entity: &str, error: impl std::fmt::Di
             format::program()
         ),
     )
+}
+
+/// `error`, about the definition file at `path`, which it names first.
+fn in_definition(path: &Path, mut error: AppError) -> AppError {
+    let file = if standard_input(path) {
+        "Standard input".to_owned()
+    } else {
+        format::plain(&path.to_string_lossy())
+    };
+    error.message = format!("{file}: {}", error.message);
+    error
 }
 
 /// A definition, whose agents may name their provider and surface as commands
@@ -754,7 +766,8 @@ where
                     | DaemonCommand::Restart { .. }
                     | DaemonCommand::StoreSchema
                     | DaemonCommand::DowngradeStore { .. },
-            } | TopCommand::Mobile { .. }
+            } | TopCommand::Update { .. }
+                | TopCommand::Mobile { .. }
                 | TopCommand::Provider {
                     command: ProviderCommand::Storage { .. },
                 }
@@ -1330,6 +1343,7 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
         command,
         TopCommand::Completions { .. }
             | TopCommand::Diagnostics
+            | TopCommand::Update { .. }
             | TopCommand::Gh { .. }
             | TopCommand::Device { .. }
             // A paired console already has its exact daemon endpoint and
@@ -1574,6 +1588,7 @@ fn execute_with_model_context(
             command,
             &project_channel_context.unwrap_or_else(ProjectChannelContext::capture),
         ),
+        TopCommand::Update { version, back } => update::execute(version, back),
         TopCommand::UpdateWorker { job_id } => {
             cagents::update::run_worker(&job_id).map_err(|error| AppError::new("update", error))?;
             Ok(CommandOutput {
@@ -3555,7 +3570,13 @@ impl ResolveProject for ProjectCommand {
     ) -> Result<ResolvedProject, AppError> {
         Ok(match self {
             Self::Open { path } => {
-                let (location, name) = resolve_named_project(path, model)?;
+                let from = project_directory(path)?;
+                let (location, name) = resolve_named_directory(&from, model)?;
+                if location.kind == cagents::model::ProjectKind::Git
+                    && !cagents::device::is_remote()
+                {
+                    cagents::project_location::remember_opened_checkout(&from, &location.key);
+                }
                 ResolvedProject::Open {
                     repository: location.key,
                     name,
@@ -3793,7 +3814,7 @@ fn remove_project(
 fn project_line(project: &ModelProject) -> String {
     format!(
         "{}\t{}",
-        cagents::workspace_model::primary_checkout(&project.repository).display(),
+        format::project_folder(&project.repository).display(),
         project.name
     )
 }
@@ -4173,7 +4194,7 @@ fn channel_line(channel: &ModelChannel) -> String {
     format!(
         "{}\t{}\t{}",
         channel.id,
-        cagents::workspace_model::primary_checkout(&channel.repository).display(),
+        format::project_folder(&channel.repository).display(),
         channel.title,
     )
 }
@@ -4339,19 +4360,26 @@ fn resolve_named_project(
     path: Option<PathBuf>,
     model: Option<&WorkspaceModel>,
 ) -> Result<(cagents::project_location::ProjectLocation, String), AppError> {
+    resolve_named_directory(&project_directory(path)?, model)
+}
+
+/// [`resolve_named_project`] from what [`project_directory`] answered.
+fn resolve_named_directory(
+    from: &Path,
+    model: Option<&WorkspaceModel>,
+) -> Result<(cagents::project_location::ProjectLocation, String), AppError> {
     use cagents::{
         device_service::{Operation, Reply},
         model::ProjectKind,
     };
-    let from = project_directory(path)?;
-    let location = resolve_project_at(&from, model)?;
+    let location = resolve_project_at(from, model)?;
     let key = &location.key;
     let primary = if location.kind == ProjectKind::Folder {
         Some(key.clone())
     } else if cagents::device::is_remote() {
         match cagents::device_service::request_with(
             Operation::ProjectNavigation {
-                repository: from,
+                repository: from.to_path_buf(),
                 kind: location.kind,
             },
             effective_authority(),
@@ -4363,7 +4391,7 @@ fn resolve_named_project(
         }
     } else {
         cagents::project_location::primary_git_checkout(
-            &from,
+            from,
             key,
             &cagents::process::CancellationToken::new(),
         )

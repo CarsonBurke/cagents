@@ -1,11 +1,14 @@
+#[cfg(feature = "host")]
+use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use std::{collections::HashMap, os::unix::ffi::OsStrExt};
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     ffi::OsStr,
     fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
 #[cfg(any(target_os = "linux", test, feature = "host"))]
@@ -18,11 +21,21 @@ const RANDOM_BYTES: usize = 6;
 pub const TEMP_ENV_KEYS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
 const PROC: &str = "/proc";
 
+/// How soon the daemon looks again at directories that were still in use,
+/// such as by an agent's development server, while no other has been left.
+#[cfg(feature = "host")]
+const IN_USE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// What providers of this process left when they ended. The daemon goes on for
+/// long, so its own end cannot say when its directories are to go.
+static LEFT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn left() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+    LEFT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 // Only the daemon sweeps, and only Linux can tell who uses a directory.
-#[cfg_attr(
-    not(all(target_os = "linux", any(test, feature = "host"))),
-    allow(dead_code)
-)]
+#[cfg_attr(not(all(target_os = "linux", feature = "host")), allow(dead_code))]
 struct Owner {
     namespace: u64,
     process: Process,
@@ -91,17 +104,19 @@ impl PrivateDir {
         self.launched = true;
     }
 
+    /// Gives the directory up once its provider has ended.
     #[cfg(feature = "host")]
-    pub fn close_if_unused(mut self) -> io::Result<()> {
-        reclaim(self.directory.take().unwrap().keep())
+    pub fn close(mut self) -> io::Result<()> {
+        leave(self.directory.take().unwrap().keep())
     }
 
-    pub(crate) fn defer_cleanup(mut self) -> Option<tokio::task::JoinHandle<io::Result<()>>> {
-        // Retain only a path in the blocking job. Dropping a queued job or
-        // shutting down the runtime leaves it for the orphan sweep.
+    /// Gives the directory up after a provider that ran no commands, so nobody
+    /// uses what it left empty.
+    pub(crate) fn close_after_check(mut self) {
         let path = self.directory.take().unwrap().keep();
-        let runtime = tokio::runtime::Handle::try_current().ok()?;
-        Some(runtime.spawn_blocking(move || reclaim(path)))
+        if fs::remove_dir(&path).is_err() {
+            left().insert(path);
+        }
     }
 }
 
@@ -110,9 +125,8 @@ impl Drop for PrivateDir {
         let Some(directory) = self.directory.take() else {
             return;
         };
-        // Reaping the leader does not rule out tools which left its group.
         if self.launched {
-            let _ = reclaim(directory.keep());
+            let _ = leave(directory.keep());
         }
     }
 }
@@ -198,28 +212,104 @@ fn owner(path: &Path) -> Option<Owner> {
     })
 }
 
-#[cfg(feature = "host")]
-pub fn sweep() -> io::Result<()> {
+/// Reaping a provider does not rule out tools which left its group and still
+/// use its directory. Only a look at every process of the user does, which
+/// takes seconds on a busy machine. Somebody waits for the provider's end, an
+/// update most of all, so the daemon looks later, and once for all of them.
+fn leave(path: PathBuf) -> io::Result<()> {
+    let swept = swept_bases().is_ok_and(|bases| {
+        bases
+            .iter()
+            .any(|base| path.parent() == Some(base.as_path()))
+    });
+    if !swept {
+        // A launch can name another temporary directory, and nobody else
+        // would come by there.
+        return reclaim(path);
+    }
+    left().insert(path);
+    Ok(())
+}
+
+/// Where the daemon looks for directories of providers that have ended.
+/// Holders inherit its environment, so they name the same ones.
+fn swept_bases() -> io::Result<Vec<PathBuf>> {
     let own = base(std::env::var_os("TMPDIR").as_deref(), None)?;
     // A provider's TMPDIR is usually ours, or the system's other one.
     let system = [PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
-    let bases = if system.contains(&own) {
+    Ok(if system.contains(&own) {
         system.to_vec()
     } else {
         vec![own]
-    };
-    let namespace = pid_namespace()?;
-    bases
-        .iter()
-        .map(|base| sweep_base(base, namespace, Path::new(PROC)))
-        .fold(Ok(()), Result::and)
+    })
 }
 
-#[cfg(any(feature = "host", all(test, target_os = "linux")))]
-fn sweep_base(base: &Path, namespace: u64, proc: &Path) -> io::Result<()> {
+/// The daemon's repeated removal of directories that nobody uses any more.
+#[cfg(feature = "host")]
+#[derive(Default)]
+pub struct Sweep {
+    /// What the last look at the processes kept, and when that was.
+    in_use: Option<(Instant, HashSet<PathBuf>)>,
+}
+
+#[cfg(feature = "host")]
+impl Sweep {
+    /// Returns how many directories it removed.
+    pub fn run(&mut self) -> io::Result<usize> {
+        let namespace = pid_namespace()?;
+        let mut ended: HashSet<PathBuf> = {
+            let mut left = left();
+            left.retain(|path| path.is_dir());
+            left.iter().cloned().collect()
+        };
+        let mut listed = Ok(());
+        for base in swept_bases()? {
+            match orphans(&base, namespace) {
+                Ok(orphans) => ended.extend(orphans),
+                // One that cannot be read must not keep the others.
+                Err(error) => listed = Err(error),
+            }
+        }
+        let removed = self.remove_unused(Path::new(PROC), ended, Instant::now())?;
+        listed.map(|()| removed)
+    }
+
+    fn remove_unused(
+        &mut self,
+        proc: &Path,
+        ended: HashSet<PathBuf>,
+        now: Instant,
+    ) -> io::Result<usize> {
+        if let Some((looked, in_use)) = &self.in_use
+            && now.duration_since(*looked) < IN_USE_INTERVAL
+            && ended.is_subset(in_use)
+        {
+            return Ok(0);
+        }
+        let mut in_use = ended;
+        let mut removed = 0;
+        let mut result = Ok(());
+        for path in unused(proc, &in_use)? {
+            match remove(&path) {
+                Ok(()) => {
+                    in_use.remove(&path);
+                    removed += 1;
+                }
+                // One that cannot be removed must not keep the others.
+                Err(error) => result = Err(error),
+            }
+        }
+        self.in_use = Some((now, in_use));
+        result.map(|()| removed)
+    }
+}
+
+/// The directories in `base` whose owner has ended.
+#[cfg(feature = "host")]
+fn orphans(base: &Path, namespace: u64) -> io::Result<HashSet<PathBuf>> {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    let mut stale = HashSet::new();
+    let mut orphans = HashSet::new();
     for entry in fs::read_dir(base)? {
         let entry = entry?;
         let path = entry.path();
@@ -242,14 +332,10 @@ fn sweep_base(base: &Path, namespace: u64, proc: &Path) -> io::Result<()> {
             Err(error) => error.kind() == io::ErrorKind::NotFound,
         };
         if dead {
-            stale.insert(path);
+            orphans.insert(path);
         }
     }
-    // One that cannot be removed must not keep the others.
-    unused(proc, &stale)?
-        .into_iter()
-        .map(remove)
-        .fold(Ok(()), Result::and)
+    Ok(orphans)
 }
 
 fn reclaim(path: PathBuf) -> io::Result<()> {
@@ -267,12 +353,12 @@ fn reclaim(path: PathBuf) -> io::Result<()> {
     ))]
     let proc = fixture.as_deref().unwrap_or(proc);
     for path in unused(proc, &HashSet::from([path]))? {
-        remove(path)?;
+        remove(&path)?;
     }
     Ok(())
 }
 
-fn remove(path: PathBuf) -> io::Result<()> {
+fn remove(path: &Path) -> io::Result<()> {
     proc_entry(fs::remove_dir_all(path)).map(|_| ())
 }
 
@@ -703,9 +789,11 @@ pub mod cleanup_fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
     #[cfg(target_os = "linux")]
-    use std::{os::unix::fs::symlink, process::Stdio};
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    #[cfg(all(target_os = "linux", feature = "host"))]
+    use std::process::Stdio;
 
     #[cfg(target_os = "linux")]
     fn fake_process(proc: &Path, pid: i32) -> PathBuf {
@@ -1072,31 +1160,78 @@ mod tests {
     }
 
     #[test]
-    fn deferred_cleanup_waits_for_the_blocking_pool() {
-        let fixture = tempfile::tempdir().unwrap();
-        let mut temp = PrivateDir::create(Some(fixture.path().as_os_str()), None).unwrap();
+    fn an_ended_provider_waits_for_no_look_at_the_processes() {
+        // Where a launch without a TMPDIR of its own puts it.
+        let mut temp = PrivateDir::create(None, None).unwrap();
         temp.launched();
         let path = temp.path().to_owned();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        runtime.block_on(async move {
-            let (release, wait) = std::sync::mpsc::channel();
-            let blocker = tokio::task::spawn_blocking(move || {
-                let _ = wait.recv();
-            });
-            let cleanup = temp.defer_cleanup().unwrap();
-            let existed_while_queued = path.is_dir();
-            release.send(()).unwrap();
-            blocker.await.unwrap();
-            cleanup.await.unwrap().unwrap();
-            assert!(existed_while_queued);
-        });
+        drop(temp);
+        assert!(path.is_dir());
+        assert!(left().remove(&path));
+        fs::remove_dir(path).unwrap();
     }
 
     #[test]
-    #[cfg(target_os = "linux")] // A procfs census.
+    fn a_check_leaves_only_a_directory_with_something_in_it() {
+        let fixture = tempfile::tempdir().unwrap();
+        for filled in [false, true] {
+            let mut temp = PrivateDir::create(Some(fixture.path().as_os_str()), None).unwrap();
+            temp.launched();
+            let path = temp.path().to_owned();
+            if filled {
+                fs::write(path.join("file"), b"").unwrap();
+            }
+            temp.close_after_check();
+            assert_eq!(path.is_dir(), filled);
+            assert_eq!(left().remove(&path), filled);
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "host"))]
+    fn a_sweep_looks_again_only_for_a_new_directory_or_after_a_while() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let proc = base.join("proc");
+        let holder = fake_process(&proc, 1);
+        fs::create_dir(holder.join("fd")).unwrap();
+        let [used, idle, later] = ["used", "idle", "later"].map(|name| {
+            let path = base.join(name);
+            fs::create_dir(&path).unwrap();
+            path
+        });
+        let link = holder.join("fd/3");
+        symlink(used.join("file"), &link).unwrap();
+
+        let mut sweep = Sweep::default();
+        let start = Instant::now();
+        let mut run = |ended: &[&PathBuf], after: Duration| {
+            sweep
+                .remove_unused(
+                    &proc,
+                    ended.iter().copied().cloned().collect(),
+                    start + after,
+                )
+                .unwrap()
+        };
+        assert_eq!(run(&[&used, &idle], Duration::ZERO), 1);
+        assert!(used.is_dir() && !idle.exists());
+
+        fs::remove_file(&link).unwrap();
+        assert_eq!(run(&[&used], IN_USE_INTERVAL / 2), 0);
+        assert!(used.is_dir(), "nothing new was left");
+        assert_eq!(run(&[&used, &later], IN_USE_INTERVAL / 2), 2);
+        assert!(!used.exists() && !later.exists());
+
+        fs::create_dir(&used).unwrap();
+        symlink(used.join("file"), &link).unwrap();
+        assert_eq!(run(&[&used], IN_USE_INTERVAL), 0);
+        fs::remove_file(&link).unwrap();
+        assert_eq!(run(&[&used], IN_USE_INTERVAL * 2), 1);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "host"))] // A procfs census.
     fn sweep_reclaims_dead_owners_after_their_last_user_exits() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
@@ -1126,7 +1261,14 @@ mod tests {
         let child_entry = proc.join(child.id().to_string());
         symlink(format!("/proc/{}", child.id()), &child_entry).unwrap();
 
-        sweep_base(&root, namespace, &proc).unwrap();
+        let sweep = || {
+            let orphans = orphans(&root, namespace).unwrap();
+            assert_eq!(orphans, HashSet::from([orphan.clone()]));
+            Sweep::default()
+                .remove_unused(&proc, orphans, Instant::now())
+                .unwrap()
+        };
+        assert_eq!(sweep(), 0);
         assert!(active.path().is_dir());
         assert!(orphan.is_dir());
         assert!(unrelated.is_dir());
@@ -1134,7 +1276,7 @@ mod tests {
         assert!(child.wait().unwrap().success());
         // The fixture's link persists after the kernel removes the PID entry.
         fs::remove_file(child_entry).unwrap();
-        sweep_base(&root, namespace, &proc).unwrap();
+        assert_eq!(sweep(), 1);
         assert!(!orphan.exists());
         assert!(active.path().is_dir());
         assert!(unrelated.is_dir());

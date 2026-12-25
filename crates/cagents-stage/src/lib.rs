@@ -279,9 +279,11 @@ impl Stager<'_> {
         let error = prepared.as_ref().err().map(ToString::to_string);
         let recorded = self.install.lock().and_then(|lock| {
             self.install.update_state(&lock, |state| {
+                // What was offered last still tells more than nothing does.
+                let before = state.checked.take().filter(|_| error.is_some());
                 state.checked = Some(Checked {
                     at: now(),
-                    version,
+                    version: version.or(before.and_then(|before| before.version)),
                     error,
                 });
             })
@@ -321,7 +323,7 @@ impl Stager<'_> {
                 self.forget(&lock, gone)?;
             }
         }
-        let wanted = wanted.map(|wanted| wanted.version.clone());
+        let wanted = wanted.map(|wanted| (wanted.version.clone(), wanted.named));
         let mut unusable = gone.map(|gone| Error::Gone {
             version: gone.version.clone(),
         });
@@ -333,8 +335,8 @@ impl Stager<'_> {
         let candidate = state.candidate.filter(|_| self.early);
         let candidate = candidate.filter(ahead);
         let first = wanted
-            .map(|version| {
-                let asked = self.first == Some(version.as_str());
+            .map(|(version, named)| {
+                let asked = named || self.first == Some(version.as_str());
                 (version, asked)
             })
             .into_iter()
@@ -432,8 +434,9 @@ impl Stager<'_> {
     /// after it.
     fn offered(&self, state: &State, version: &str, latest: &str) -> bool {
         let asked = || {
-            let staged = state.staged.as_ref();
+            let (staged, wanted) = (state.staged.as_ref(), state.wanted.as_ref());
             staged.is_some_and(|staged| staged.version == version && staged.asked)
+                || wanted.is_some_and(|wanted| wanted.version == version && wanted.named)
         };
         !state.withdrawn.iter().any(|it| it.version == version)
             && (!newer(version, latest).unwrap_or(false)

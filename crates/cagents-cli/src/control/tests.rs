@@ -574,6 +574,28 @@ fn release_upgrade_preserves_the_selected_version_and_review_options() {
     );
 }
 
+/// The command itself updates, whichever version's service runs, and needs no
+/// service to do it.
+#[test]
+fn update_runs_in_the_command_that_was_typed() {
+    use clap::Parser;
+    for (arguments, asked, goes_back) in [
+        (&["cagents", "update"][..], None, false),
+        (&["cagents", "update", "0.2.21"][..], Some("0.2.21"), false),
+        (&["cagents", "update", "--back"][..], None, true),
+    ] {
+        let command = super::Cli::try_parse_from(arguments).unwrap().command;
+        assert!(!super::routes_to_staged_owner(&command));
+        assert!(!super::staged_command_requires_daemon(&command));
+        assert!(matches!(
+            command,
+            super::TopCommand::Update { version, back }
+                if version.as_deref() == asked && back == goes_back
+        ));
+    }
+    assert!(super::Cli::try_parse_from(["cagents", "update", "0.2.20", "--back"]).is_err());
+}
+
 /// A hosted session stops a development daemon with a runtime of its own,
 /// as `scripts/run-development --stop-instance` does, unless that daemon
 /// hosts it. The daemon here is a process holding the instance's lock.
@@ -2264,6 +2286,11 @@ fn project_and_channel_open_name_a_separate_git_directory_from_its_checkout() {
 
     let mut model = model_with_channels(&metadata, &[]);
     model.projects[0].name = name;
+    // The key says nothing of the folder, but it was opened just now.
+    assert_eq!(
+        project_line(&model.projects[0]),
+        format!("{}\tprimary", primary.display())
+    );
     let ResolvedChannel::Spawn {
         repository, name, ..
     } = (ChannelCommand::Spawn {

@@ -1251,6 +1251,37 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
+    /// Its provider couldn't start again before a newer version is back.
+    #[test]
+    fn an_agent_that_needs_a_newer_version_keeps_its_idle_provider() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, _) = confirmed_conversation(&host, &path, &accepted);
+        at_rest(&host, source.id);
+        agent_execution::registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .hold_for_newer(&accepted.agent.id.to_string());
+
+        Sweep::default().collect(&host, u64::MAX);
+        let (session, handle) = {
+            let state = host.lock().unwrap();
+            let record = &state.chats[&source.id];
+            (record.current_session(), record.handle())
+        };
+        assert!(handle.provider_process().unwrap().is_current());
+        // A window that opens the chat gets the one that runs.
+        crate::host::chat::process(&host, 17, ClientRequest::ChatAttach { session }).unwrap();
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_timed_out_retirement_releases_the_chat_and_cannot_close_it_late() {
