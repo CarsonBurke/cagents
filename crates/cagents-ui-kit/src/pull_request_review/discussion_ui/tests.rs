@@ -2874,7 +2874,7 @@ fn an_unanswered_edit_settles_when_github_shows_it() {
         read.threads[0].comments[0].body = body.into();
         read_discussion(&mut state, read);
         // The box went from under the keyboard, which goes back to Edit.
-        let back = Effect::ReturnKeyboard(Some(state.edit_id("comment")));
+        let back = Effect::CatchKeyboard(Some(state.edit_id("comment")));
         assert_eq!(state.take_effects().contains(&back), arrived, "{body}");
         assert_eq!(asks(&state), !arrived, "{body}");
         assert_eq!(draft(&state).is_none(), arrived, "{body}");
