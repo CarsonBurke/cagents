@@ -22081,6 +22081,11 @@ fn a_queued_attachment_past_the_retained_room_goes_by_path() {
             .iter()
             .any(|attached| *attached == path)
     );
+    // `/clear` leaves the message queued, so it may still read the file.
+    adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    assert!(adapter.attached_files.contains(&path));
 }
 
 /// A path longer than Claude takes as a document's title gives the title

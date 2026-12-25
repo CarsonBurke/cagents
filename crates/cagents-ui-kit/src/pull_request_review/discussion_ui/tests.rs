@@ -1691,8 +1691,108 @@ async fn a_cancelled_copy_of_another_windows_draft_is_not_offered_back() {
         drop(state.update_discussion(Action::Cancel));
         assert!(offers_undo(&state));
         save(&mut state).await;
+        // An answer that comes late still counts for the save after it.
+        for answer in answers {
+            drop(state.update_inner(answer));
+        }
         assert_eq!(offers_undo(&state), !elsewhere || rewritten);
     }
+}
+
+/// A comment another window sent can't be sent from here too because it was
+/// cancelled and taken up again before that was known.
+#[tokio::test]
+async fn a_comment_taken_up_again_too_soon_is_not_sent_twice() {
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let save = async |state: &mut State| {
+        state.cache_dirty = true;
+        state.discussion.drafts_saved = false;
+        let task = state.persist_cache();
+        for action in reanchor_receipt_tests::outputs(task).await {
+            drop(state.update_inner(action));
+        }
+    };
+    let mut state = ready();
+    state.cache = Some(store.clone());
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    save(&mut state).await;
+    let taken = state.discussion.cache_version.clone();
+    assert!(taken.is_some());
+
+    // Cleared there as it is once it is posted.
+    let mut other = ready();
+    other.cache = Some(store);
+    other.discussion.cache_version = taken.clone();
+    save(&mut other).await;
+    assert_eq!(other.cache_save_error, None);
+
+    drop(state.update_discussion(Action::Cancel));
+    let cleared = state.persist_cache();
+    drop(state.update_discussion(Action::Undo));
+    let undone = state.persist_cache();
+    let cleared = reanchor_receipt_tests::outputs(cleared).await;
+    let undone = reanchor_receipt_tests::outputs(undone).await;
+    for answer in cleared.into_iter().chain(undone) {
+        drop(state.update_inner(answer));
+        assert_eq!(state.discussion.cache_version, taken);
+    }
+    assert!(state.cache_save_error.is_some());
+
+    save(&mut state).await;
+    assert!(state.cache_save_error.is_some(), "it was sent from there");
+    drop(state.update_discussion(Action::Cancel));
+    save(&mut state).await;
+    assert!(!offers_undo(&state));
+}
+
+/// A comment whose save was refused is only here, even when the answer to the
+/// save that cleared it comes first.
+#[tokio::test]
+async fn a_comment_that_was_never_saved_outlives_its_cancelling() {
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let mut other = ready();
+    other.cache = Some(store.clone());
+    other.discussion.comment = text_editor::Content::with_text("Reads well.");
+    other.discussion.drafts_saved = false;
+    other.cache_dirty = true;
+    let task = other.persist_cache();
+    for action in reanchor_receipt_tests::outputs(task).await {
+        drop(other.update_inner(action));
+    }
+    assert_eq!(other.cache_save_error, None);
+
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    drop(state.update_discussion(Action::Cancel));
+    state.cache = Some(store);
+    drop(state.update_discussion(Action::Undo));
+    let undone = state.persist_cache();
+    drop(state.update_discussion(Action::Cancel));
+    let cleared = state.persist_cache();
+    let undone = reanchor_receipt_tests::outputs(undone).await;
+    let cleared = reanchor_receipt_tests::outputs(cleared).await;
+    assert!(matches!(
+        (undone.as_slice(), cleared.as_slice()),
+        (
+            [super::super::Action::CacheSaved { result: Err(_), .. }],
+            [super::super::Action::CacheSaved {
+                result: Ok(false),
+                ..
+            }]
+        )
+    ));
+    for answer in cleared.into_iter().chain(undone) {
+        drop(state.update_inner(answer));
+        assert!(offers_undo(&state));
+    }
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(draft(&state).unwrap().1, "Why twice?");
 }
 
 /// Once its removal is saved, what was cancelled here is only here, whatever
@@ -1778,18 +1878,18 @@ fn a_late_answer_leaves_what_was_cancelled_since() {
     let mut state = ready();
     drop(state.update_discussion(Action::Begin(anchor())));
     write_draft(&mut state, "Why twice?");
-    state.drafts_saving("first".into());
-    state.drafts_saving("second".into());
-    state.draft_version_saved("first", true);
-    state.drafts_not_saved("second");
+    state.drafts_saving("first".into(), None);
+    state.drafts_saving("second".into(), None);
+    state.draft_save_answered("first", DraftSaved::Kept);
+    state.draft_save_answered("second", DraftSaved::Failed);
     drop(state.update_discussion(Action::Cancel));
     let basis = |state: &State| state.discussion.cancelled[0].basis.clone();
     assert_eq!(basis(&state).as_deref(), Some("first"));
 
-    state.drafts_saving("third".into());
-    state.draft_version_saved("first", true);
+    state.drafts_saving("third".into(), Some("first".into()));
+    state.draft_save_answered("first", DraftSaved::Kept);
     assert_eq!(basis(&state).as_deref(), Some("first"));
-    state.draft_version_saved("third", true);
+    state.draft_save_answered("third", DraftSaved::Kept);
     assert_eq!(basis(&state), None);
 }
 
@@ -2049,6 +2149,43 @@ fn a_refused_submission_keeps_the_popover_and_its_draft() {
             state.notice.is_none(),
             "the refusal belongs in the popover, not under it"
         );
+    }
+}
+
+/// While GitHub can't be asked, Submit says until when, rather than to submit
+/// again after a read that never starts.
+#[test]
+fn submitting_during_a_rate_limit_says_until_when() {
+    use crate::github::polling;
+
+    for limited in [true, false] {
+        // Private hosts, so no other test shares their polling budget.
+        let host = format!("submit-while-limited-{limited}.invalid");
+        let mut state = ready();
+        state.target.as_mut().unwrap().repository =
+            GitHubRepoKey::new(&host, None, "o", "r").unwrap();
+        let host = state.target.as_ref().unwrap().repository.authority();
+        if limited {
+            polling::pause(&host, polling::RateLimit::secondary(polling::now() + 120));
+        } else {
+            polling::failed_scoped(&host);
+        }
+        state.discussion.rewritten = true;
+        drop(state.update_discussion(Action::PrepareSubmit));
+        let said = state.discussion.submit_error.as_deref().unwrap();
+        assert_eq!(said.contains("Retrying at"), limited, "{said}");
+        assert_eq!(said.contains("submit again"), !limited, "{said}");
+        assert_eq!(
+            state.refreshing, !limited,
+            "a press doesn't wait out a failure"
+        );
+        assert_eq!(state.review_catch_up_owed, limited);
+        assert!(state.discussion.confirmation.is_none());
+
+        read_discussion(&mut state, pending_comment());
+        let said = state.discussion.submit_error.as_deref().unwrap();
+        assert!(!said.contains("Retrying at"), "the limit is over: {said}");
+        assert!(said.contains("submit again"), "{said}");
     }
 }
 

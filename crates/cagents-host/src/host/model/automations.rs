@@ -3167,7 +3167,7 @@ impl Registry {
         now_ms: u64,
     ) -> Result<Claimed, String> {
         use crate::automations::{SkipReason, Trigger};
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3399,7 +3399,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                limits,
+                slots,
             )?
         } else {
             None
@@ -3464,7 +3464,7 @@ impl Registry {
         now_ms: u64,
     ) -> Result<Option<crate::agent_execution::Accepted>, String> {
         use crate::{automations::SkipReason, host::automations::precheck::Outcome};
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3538,7 +3538,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                limits,
+                slots,
             )?
         };
         let was_enabled = automation.enabled;
@@ -3581,7 +3581,7 @@ impl Registry {
     }
 
     /// Whether asking again for a waiting firing's agent slot would change
-    /// it: a slot is free for its automation, or the firing no longer waits
+    /// it: a slot is free, or the firing no longer waits
     /// or is no longer its automation's to start. It reads only, so the
     /// scheduler can ask on every wake. It neither notices what else would
     /// refuse the firing, such as a reused agent left with an interrupted
@@ -3628,7 +3628,7 @@ impl Registry {
         route: &AccountRoute,
         now_ms: u64,
     ) -> Result<SlotRetry, String> {
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3653,7 +3653,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                limits,
+                slots,
             )?
         } else {
             firing.state = FiringState::Skipped;
@@ -3790,13 +3790,8 @@ fn still_current(automation: &Automation, firing: &Firing) -> bool {
 }
 
 fn slot_wait_diagnostic(refusal: &crate::agent_execution::concurrency::LimitReached) -> String {
-    use crate::agent_execution::concurrency::Scope;
-    let allowed = match refusal.scope {
-        Scope::Caller => "agent runs this automation may have at once",
-        Scope::Global => "agent runs allowed at once",
-    };
     format!(
-        "Waiting for an agent slot: {} of the {} {allowed} are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run keeps its slot until its agent is closed.",
+        "Waiting for an agent slot: {} of the {} agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run keeps its slot until its agent is closed.",
         refusal.running, refusal.limit
     )
 }
@@ -3809,7 +3804,7 @@ fn accept_firing(
     key: &str,
     route: &AccountRoute,
     now_ms: u64,
-    limits: crate::agent_execution::concurrency::Limits,
+    slots: usize,
 ) -> Result<Option<crate::agent_execution::Accepted>, String> {
     use crate::{
         agent_execution::{Destination, Origin, Submit},
@@ -4006,7 +4001,7 @@ fn accept_firing(
             &request,
             false,
             now_ms,
-            limits,
+            slots,
         )?;
         Ok((accepted, rehomed))
     })();

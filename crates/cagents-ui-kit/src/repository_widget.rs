@@ -192,8 +192,8 @@ impl RepositoryFile {
         self.staged || self.unstaged
     }
 
-    /// Whether a change that was committed can be back in the file's own. One
-    /// in conflict is still being merged.
+    /// Whether a change that was committed can be back among the file's own.
+    /// One in conflict is still being merged.
     fn holds_change(&self) -> bool {
         self.changed() && !self.conflicted
     }
@@ -2819,6 +2819,10 @@ enum Search {
     Nothing,
 }
 
+/// How often a search for a commit that Git failed is tried again, with the
+/// lists after it, before the next `HEAD`.
+const MAX_SEARCH_RETRIES: u8 = 2;
+
 /// A comparison the pane went over to because an agent staged, unstaged or
 /// committed the change being read.
 #[derive(Debug, Clone, PartialEq)]
@@ -2834,8 +2838,10 @@ struct Followed {
     /// The `HEAD` whose history was last searched for the commit `basis`
     /// names. Another one may not have it, as after an amend.
     head: Option<String>,
+    /// How many searches of one `HEAD`'s history Git has failed.
+    failures: u8,
     /// That history has neither the commit nor what it was rewritten to, and
-    /// the file has no changes either.
+    /// the change isn't back in the worktree either.
     gone: bool,
 }
 
@@ -4063,6 +4069,16 @@ fn read_history(
         .map_err(|error| error.to_string())
 }
 
+/// Whether the repository still has the commit `oid`: a range names none that
+/// is missing.
+fn has_commit(worktree: &Path, oid: &Oid) -> Result<bool, String> {
+    let commit = HistoryRevision::Object { oid: oid.clone() };
+    RepositoryService::system("git")
+        .work_range(worktree, &commit, &commit, &CancellationToken::new())
+        .map(|range| range.is_some())
+        .map_err(|error| error.to_string())
+}
+
 /// `commit` against its first parent, which is what it was written against.
 fn commit_basis(commit: &CommitSummary) -> DiffBasis {
     DiffBasis::CommitToParent {
@@ -4081,7 +4097,8 @@ fn last_commit(page: &[CommitSummary]) -> ResolvedBasis {
 /// How many commits a followed one may have become are compared with it.
 const MAX_REWRITES: usize = 8;
 
-/// Looks in `HEAD`'s history for the change on screen.
+/// Looks for the change on screen in `HEAD`'s history, and a commit's in the
+/// worktree too.
 struct ChangeSearch {
     host: FileHost,
     git: Arc<dyn crate::repository::PullRequestGit>,
@@ -4089,8 +4106,6 @@ struct ChangeSearch {
     path: PathBuf,
     old_path: Option<PathBuf>,
     shown: Arc<DiffModel>,
-    /// The text on disk, which the rows can be a moment behind.
-    current: Option<String>,
     /// The commit the change was last seen in.
     commit: Option<Oid>,
     /// Whether the rows are of a change that wasn't committed yet.
@@ -4101,8 +4116,9 @@ impl ChangeSearch {
     /// The commit the change was in, if `HEAD`'s history has it, or what an
     /// amend or a rebase made of it, which keeps its author and the time it was
     /// written. Otherwise the last commit that changed the file, if it holds
-    /// the change. A discarded change is in no commit, and neither is one
-    /// another branch doesn't have.
+    /// the change, or what is staged or unstaged, if that is the file as the
+    /// commit left it: any other edit is not this change. A discarded change is
+    /// in no commit, and neither is one another branch doesn't have.
     fn run(&self) -> Result<ResolvedBasis, String> {
         let commits = self
             .host
@@ -4112,16 +4128,16 @@ impl ChangeSearch {
             if let Some(commit) = commits.iter().find(|commit| commit.oid == *oid) {
                 return Ok(ResolvedBasis::Ready(commit_basis(commit)));
             }
-            // Git may have pruned a commit that no history has. Then only the
-            // text can tell where the change is.
-            let before = self
-                .host
-                .commits_of(
-                    &self.worktree,
-                    HistoryRevision::Object { oid: oid.clone() },
-                    &self.path,
-                )
-                .unwrap_or_default();
+            let before = match self.host.commits_of(
+                &self.worktree,
+                HistoryRevision::Object { oid: oid.clone() },
+                &self.path,
+            ) {
+                // Git has pruned the commit, as it may one that no history
+                // has. Only the text can tell where the change is.
+                Err(_) if !self.host.has_commit(&self.worktree, oid)? => Vec::new(),
+                before => before?,
+            };
             if let Some(commit) = before.iter().find(|commit| commit.oid == *oid) {
                 if may_be_past(&commits, commit) {
                     return Ok(ResolvedBasis::Ready(commit_basis(commit)));
@@ -4137,18 +4153,35 @@ impl ChangeSearch {
                 }
             }
         }
+        // The rows, and the open buffer, can be a moment behind the disk.
+        let working = self.compare(&DiffBasis::IndexToWorktree, None)?;
+        let on_disk = match &working {
+            DiffContent::Comparison { new: side, .. }
+            | DiffContent::Unmerged { worktree: side, .. } => side.text(),
+        };
         // Commits can share an author and a second without sharing a change.
         for rewrite in rewrites.into_iter().take(MAX_REWRITES) {
-            if self.is_in(rewrite, self.current.as_deref())? {
+            if self.is_in(rewrite, on_disk)? {
                 return Ok(ResolvedBasis::Ready(commit_basis(rewrite)));
             }
         }
         // What is on disk now says nothing of a change committed before.
-        let current = self.current.as_deref().filter(|_| self.uncommitted);
+        let current = on_disk.filter(|_| self.uncommitted);
         if let Some(last) = commits.first()
             && self.is_in(last, current)?
         {
             return Ok(ResolvedBasis::Ready(commit_basis(last)));
+        }
+        if !self.uncommitted
+            && let DiffContent::Comparison { old, new, .. } = &working
+        {
+            let [_, after] = self.shown_texts();
+            if has_text(old, after) {
+                return Ok(ResolvedBasis::Ready(DiffBasis::HeadToIndex));
+            }
+            if has_text(new, after) {
+                return Ok(ResolvedBasis::Ready(DiffBasis::IndexToWorktree));
+            }
         }
         Ok(ResolvedBasis::NoCommit)
     }
@@ -4156,31 +4189,45 @@ impl ChangeSearch {
     /// Whether `commit` left the file as shown, or took it from what the rows
     /// start from to its `current` text.
     fn is_in(&self, commit: &CommitSummary, current: Option<&str>) -> Result<bool, String> {
-        let content = self.host.diff(
-            self.git.as_ref(),
-            &self.worktree,
-            &self.path,
-            &commit_basis(commit),
-            self.old_path.as_deref(),
-            &CancellationToken::new(),
-        )?;
-        // Git may store other line endings than the worktree has.
-        let is = |side: &DiffSide, text: Option<&str>| match (side, text) {
-            (DiffSide::Text { text: side, .. }, Some(text)) => side.lines().eq(text.lines()),
-            (DiffSide::Absent, None) => true,
-            _ => false,
-        };
-        let shown = &self.shown;
-        let [before, after] = [
-            (!shown.absent[0]).then_some(&*shown.before),
-            (!shown.absent[1]).then_some(&*shown.after),
-        ];
+        let content = self.compare(&commit_basis(commit), self.old_path.as_deref())?;
+        let [before, after] = self.shown_texts();
         Ok(matches!(
             &content,
             DiffContent::Comparison { old, new, .. }
                 if old != new
-                    && (is(new, after) || current.is_some() && is(old, before) && is(new, current))
+                    && (has_text(new, after)
+                        || current.is_some() && has_text(old, before) && has_text(new, current))
         ))
+    }
+
+    fn compare(&self, basis: &DiffBasis, old_path: Option<&Path>) -> Result<DiffContent, String> {
+        self.host.diff(
+            self.git.as_ref(),
+            &self.worktree,
+            &self.path,
+            basis,
+            old_path,
+            &CancellationToken::new(),
+        )
+    }
+
+    /// What the rows compare, `None` for a side without the file.
+    fn shown_texts(&self) -> [Option<&str>; 2] {
+        let shown = &self.shown;
+        [
+            (!shown.absent[0]).then_some(&*shown.before),
+            (!shown.absent[1]).then_some(&*shown.after),
+        ]
+    }
+}
+
+/// Whether `side` is `text`, or without the file for `None`. Git may store other
+/// line endings than the worktree has.
+fn has_text(side: &DiffSide, text: Option<&str>) -> bool {
+    match (side, text) {
+        (DiffSide::Text { text: side, .. }, Some(text)) => side.lines().eq(text.lines()),
+        (DiffSide::Absent, None) => true,
+        _ => false,
     }
 }
 

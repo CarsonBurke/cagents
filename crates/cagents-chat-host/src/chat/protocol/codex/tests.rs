@@ -2988,6 +2988,7 @@ fn codex_cost_estimate_keeps_active_turn_tariff_through_model_and_fast_changes()
 pub(super) fn adapter() -> Codex {
     Codex {
         idle_retirement: IdleRetirement::default(),
+        goals: Default::default(),
         permission_mode: None,
         cache_reading_total: 0,
         context_config: ContextConfig::default(),
@@ -5213,29 +5214,70 @@ fn a_queue_removal_is_answered_as_removed_or_refused() {
 
 #[test]
 fn a_codex_that_cannot_remove_queued_messages_says_so_and_stops_offering_it() {
-    let mut adapter = adapter();
-    assert!(adapter.capabilities().queue_remove);
-    let request = adapter
-        .command(Command::RemoveQueued { id: "q1".into() })
-        .unwrap();
-    let step = adapter
-        .receive(json!({
-            "id": request.writes[0]["id"],
-            "error": {"code": -32601, "message": "Method not found"},
-        }))
-        .unwrap();
-    assert!(
-        step.events
-            .contains(&Event::QueueRemoval(chat::QueueRemoval {
-                id: "q1".into(),
-                removed: false,
-            }))
-    );
-    assert!(step.events.iter().any(|event| matches!(
-        event,
-        Event::Capabilities(capabilities)
-            if !capabilities.queue_remove && capabilities.queue && capabilities.queue_start
-    )));
+    for error in [
+        json!({"code":-32601,"message":"Method not found"}),
+        unknown_method("thread/queue/delete"),
+    ] {
+        let mut adapter = adapter();
+        assert!(adapter.capabilities().queue_remove);
+        let request = adapter
+            .command(Command::RemoveQueued { id: "q1".into() })
+            .unwrap();
+        let step = adapter
+            .receive(json!({"id":request.writes[0]["id"],"error":error}))
+            .unwrap();
+        assert!(
+            step.events
+                .contains(&Event::QueueRemoval(chat::QueueRemoval {
+                    id: "q1".into(),
+                    removed: false,
+                }))
+        );
+        assert!(step.events.iter().any(|event| matches!(
+            event,
+            Event::Capabilities(capabilities)
+                if !capabilities.queue_remove && capabilities.queue && capabilities.queue_start
+        )));
+    }
+}
+
+/// How Codex's releases answer a method they don't have.
+fn unknown_method(method: &str) -> Value {
+    let known = ["`thread/some/method`"; 200].join(", ");
+    json!({"code":-32600,
+        "message":format!("Invalid request: unknown variant `{method}`, expected one of {known}")})
+}
+
+#[test]
+fn a_refusal_is_never_shown_at_length() {
+    let long = "é".repeat(5_000);
+    for (error, shown) in [
+        (
+            unknown_method("thread/queue/start"),
+            "This version of Codex doesn't know thread/queue/start. Update Codex to use it."
+                .to_owned(),
+        ),
+        (
+            json!({"code":-32600,"message":long}),
+            format!("{}…", "é".repeat(1_000)),
+        ),
+        (
+            json!({"code":-32600,"message":"unknown variant `x`, expected `y`"}),
+            "unknown variant `x`, expected `y`".to_owned(),
+        ),
+    ] {
+        let mut adapter = adapter();
+        let request = adapter
+            .command(Command::StartQueued { id: "q1".into() })
+            .unwrap();
+        let step = adapter
+            .receive(json!({"id":request.writes[0]["id"],"error":error}))
+            .unwrap();
+        assert!(step.events.contains(&Event::Error {
+            message: format!("{}{shown}", chat::CODEX_REFUSED_PREFIX),
+            fatal: false,
+        }));
+    }
 }
 
 #[test]
