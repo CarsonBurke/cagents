@@ -1355,6 +1355,10 @@ impl Cagents {
                         if reconfigure {
                             self.refresh_ui.git.configure();
                         }
+                        // A pane can switch branches at any time; what
+                        // speaks for the worktree once it is gone names the
+                        // branch it was last seen on.
+                        self.remember_worktree_branches(project);
                         self.sync_worktree_operation_rows();
                         self.refresh_sidebar_channels();
                         let worktree_owners = self.refresh_sidebar_worktree_panes();

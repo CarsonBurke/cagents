@@ -754,6 +754,54 @@ fn a_worktree_gone_from_the_listing_is_closed_unless_the_application_deleted_it(
     assert!(!closed[0].existence.is_open());
 }
 
+/// A branch switched to in a pane is the one Recreate and the deletion of
+/// the channel name once the worktree is gone, not the one it was made on.
+#[test]
+fn a_removed_worktree_is_remembered_on_the_branch_it_was_switched_to() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let main = root.join("main");
+    let linked = root.join("linked");
+    let snapshot = fixture(&main);
+    git(
+        &main,
+        &["worktree", "add", "-b", "made", linked.to_str().unwrap()],
+    );
+    let (mut app, project) = catalog_app(&snapshot);
+    let project = project.id;
+    let channel = crate::model::ChannelId::new();
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            title_source: crate::model::ChannelTitleSource::Manual,
+            id: channel,
+            project_id: project,
+            title: "Reporting".into(),
+            ordinal: 1,
+            shared: true,
+            cards: Vec::new(),
+            focused: None,
+            checkout: Some(linked.clone()),
+        });
+    let read = |app: &mut Cagents| {
+        let action = finished_read(app, project);
+        drop(app.update_git(action));
+    };
+    read(&mut app);
+    assert_eq!(app.missing_checkout(channel), None, "still listed");
+
+    git(&linked, &["switch", "-c", "switched"]);
+    read(&mut app);
+    git(
+        &main,
+        &["worktree", "remove", "--force", linked.to_str().unwrap()],
+    );
+    read(&mut app);
+
+    let missing = app.missing_checkout(channel).expect("missing");
+    assert_eq!(missing.branch.as_deref(), Some("switched"));
+}
+
 #[test]
 fn stale_local_completion_cannot_resurrect_a_closed_project() {
     let directory = tempfile::tempdir().unwrap();
