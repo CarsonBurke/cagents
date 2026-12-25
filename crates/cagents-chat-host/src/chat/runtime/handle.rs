@@ -881,6 +881,19 @@ impl Handle {
         )
     }
 
+    /// Whether this attachment's provider process is confirmed to have exited
+    /// or been parked (never true for preserved holders, shared servers,
+    /// read-only history attachments, or a helper that may still own work).
+    pub fn provider_confirmed_stopped(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.provider_confirmed_stopped(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                state.completed && !state.owns_work
+            }
+        }
+    }
+
     pub fn provider_state(&self) -> ProviderState {
         match &self.0 {
             Owner::Remote(remote) => {
@@ -2133,5 +2146,7 @@ mod tests {
         assert!(handle.is_completed());
         assert!(handle.failure().is_some());
         assert!(handle.owns_work());
+        assert!(!handle.provider_confirmed_stopped());
+        assert!(Handle::fixture_ended_remote().provider_confirmed_stopped());
     }
 }
