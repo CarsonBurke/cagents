@@ -1108,7 +1108,7 @@ impl Handle {
         let Some(provider) = host.chat_presentation().provider(chat.id) else {
             return Fired::Waits;
         };
-        if agent_execution::usage_limited(provider, &chat.handle, now) {
+        if agent_execution::usage_limited(host, provider, &chat.handle, now) {
             return Fired::Waits;
         }
         // What the limit stopped comes first, once usage is back.
