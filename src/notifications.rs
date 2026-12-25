@@ -299,6 +299,25 @@ pub struct Evidence {
     pub kind: Kind,
 }
 
+const SAVED_REQUEST_PREFIX: &str = "saved-request:";
+
+impl Evidence {
+    /// That an agent asked to save or schedule something, as the request `id`,
+    /// which waits for the person.
+    pub fn saved_request(id: uuid::Uuid) -> Self {
+        Self {
+            key: format!("{SAVED_REQUEST_PREFIX}{id}"),
+            kind: Kind::Waiting,
+        }
+    }
+
+    /// Whether it is of a [saved request](Self::saved_request), which only the
+    /// window decides.
+    pub fn is_saved_request(&self) -> bool {
+        self.key.starts_with(SAVED_REQUEST_PREFIX)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum RequestType {
     Approval,

@@ -82,7 +82,7 @@ data class AttentionEntry(
 private val Session.waitingNow get() = activity == Activity.Waiting && !exited
 
 /** What a waiting session's request asks, in a line, when the computer says. */
-private val Session.asking: String? get() = request?.summary?.takeIf { waitingNow && it.isNotBlank() }
+private val Session.asking: String? get() = (request?.summary ?: savedRequest)?.takeIf { waitingNow && it.isNotBlank() }
 
 /**
  * Everything that needs the person, first what waits on them (approvals,

@@ -236,6 +236,8 @@ data class Session(
     val standing: AgentStanding? = null,
     /** What its pending request asks, in a line, while it waits on one. */
     val request: RequestSummary? = null,
+    /** What it asked to save or schedule, and that the computer is where to decide it, to show as it is. */
+    @SerialName("saved_request") val savedRequest: String? = null,
     val exited: Boolean = false,
     val failure: String? = null,
     /** The usage limit its [failure] is, when it is one. */
