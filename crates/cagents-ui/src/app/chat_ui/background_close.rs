@@ -3328,6 +3328,8 @@ mod tests {
 
         // History routes it to what still runs.
         assert_eq!(app.refused_close_of(&session), Some(session.id));
+        app.status = None;
+        app.notices.clear();
         drop(app.reopen_refused_close(session.id));
         let reopened = app.workspace.focused().expect("the reopened pane");
         assert_ne!(reopened, card);
@@ -3349,7 +3351,7 @@ mod tests {
             "no refusal is shown"
         );
         assert!(!app.chat_ui.refusals_to_show.contains_key(&session.id));
-        assert!(app.status.is_none(), "{:?}", app.status);
+        assert_eq!(crate::app::tests::last_notice(&app), None);
 
         // Closing it again is an ordinary close, a stop in the background
         // with its receipt, not the held close of a refused one.
