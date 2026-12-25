@@ -649,7 +649,7 @@ pub(super) mod tests {
     }
 
     /// Asks `card` a question and begins both answers to it.
-    pub(in crate::app::chat_ui) fn begin(app: &mut Cagents, card: CardId) {
+    pub(in crate::app) fn begin(app: &mut Cagents, card: CardId) {
         let target = chat_runtime(app, card).target;
         ask(app, card, "Before I start", "Two reports");
         for message in [

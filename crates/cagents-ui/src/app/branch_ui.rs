@@ -1266,6 +1266,7 @@ impl Cagents {
             return repository_widget::DiffReview {
                 stepper: None,
                 action: None,
+                files: [false; 2],
             };
         };
         let review = self.review_position(card);
@@ -1339,6 +1340,7 @@ impl Cagents {
                 return repository_widget::DiffReview {
                     stepper,
                     action: None,
+                    files: [false; 2],
                 };
             }
         };
@@ -1397,6 +1399,7 @@ impl Cagents {
                 disabled_reason: disabled_reason.map(str::to_owned),
                 chord: crate::shortcut_hints::fixed_chord(STAGE_SHORTCUT).map(str::to_owned),
             }),
+            files: [false; 2],
         }
     }
 

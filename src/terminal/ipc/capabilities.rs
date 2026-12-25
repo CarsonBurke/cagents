@@ -127,6 +127,8 @@ pub enum Capability {
     /// It is no operation of its own.
     DaemonLeaving,
     ChatOwnWindow,
+    WorkFetch,
+    ProjectTrustV2,
 }
 
 impl Capability {
@@ -224,6 +226,8 @@ impl Capability {
         Self::TerminalTyping,
         Self::DaemonLeaving,
         Self::ChatOwnWindow,
+        Self::WorkFetch,
+        Self::ProjectTrustV2,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -325,6 +329,8 @@ impl Capability {
             Self::TerminalTyping => "terminal.typing.v1",
             Self::DaemonLeaving => "daemon.leaving.v1",
             Self::ChatOwnWindow => "chat.own_window.v1",
+            Self::WorkFetch => "work.fetch.v1",
+            Self::ProjectTrustV2 => "project.trust.v2",
         }
     }
 

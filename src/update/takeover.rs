@@ -7,7 +7,8 @@
 //!
 //! Not every provider outlives it. What such a chat was doing is noted before
 //! the kill: the new service has the agents among them go on, and the windows
-//! offer to resume the others.
+//! offer to resume the others. The permission mode of every chat that ends is
+//! noted too, also of one at rest, and the chat goes on in it.
 //!
 //! 0.2.19 couldn't open its registry again once this version has. A copy made
 //! between the two brings it back when this version doesn't start here.
@@ -18,15 +19,30 @@
 use super::installed::{DAEMON_BINARY, UI_BINARY};
 use super::*;
 use crate::{
+    agent::Provider,
+    chat::{
+        launch_permission::{PermissionPreview, recipe_permission_mode},
+        permission_mode::same_mode,
+    },
     daemon::{RuntimePaths, lease_handoff::LeaseHandoff, standby::Parked},
     install_guard::CurrentExchange,
-    instance::UiUpdateGuard,
+    instance::{UiUpdateGuard, WindowDisplay, WindowDisplays},
     model::TerminalId,
     pinned_process::PinnedProcess,
+};
+use std::collections::BTreeSet;
+
+mod package;
+
+pub use package::{
+    PACKAGE_UPGRADE_LIMIT, finish_package_upgrade, package_upgrade_waits, run_package_upgrade,
 };
 
 /// The oldest release whose service can be killed under what it hosts.
 const OLDEST_REPLACEABLE: Version = Version::new(0, 2, 19);
+/// How long whoever opened a window or began an update may take to let go of
+/// the launch fence.
+const FENCE_WAIT: Duration = Duration::from_secs(60);
 /// How long a killed service may take to be gone.
 const STOP_WAIT: Duration = Duration::from_secs(30);
 /// How long windows that saved themselves may take to close.
@@ -35,7 +51,7 @@ const CLOSE_WAIT: Duration = Duration::from_secs(45);
 const NOTE_WAIT: Duration = Duration::from_secs(10);
 /// How much longer a service may take to start for each session it finds again.
 const SESSION_WAIT: Duration = Duration::from_secs(3);
-/// The same when nobody could say how many sessions there are.
+/// The least it may take longer, whether or not their number is known.
 const SESSIONS_WAIT: Duration = Duration::from_secs(300);
 /// What the registry and its log may grow by between their copy's space being
 /// taken and its being made.
@@ -90,26 +106,54 @@ pub(super) fn forget(job: &str) {
 
 /// What a killed service hosted.
 #[derive(Default, Serialize, Deserialize)]
-struct Hosted {
+#[serde(default)]
+pub struct Hosted {
     /// How many sessions it had, if it could say.
     sessions: Option<u32>,
     /// The conversations at work that ended with it.
-    ended: Vec<EndedChat>,
+    pub ended: Vec<EndedChat>,
+    /// The permission mode of each conversation that ended with it, also of
+    /// one at rest.
+    pub modes: Vec<EndedMode>,
+    /// The conversations that ended with it by the names their providers gave
+    /// them, which it may have kept to itself.
+    pub names: Vec<EndedName>,
+    /// Whether the update's record has the windows offer to resume them.
+    pub offered: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct EndedChat {
     outcome: in_flight::Outcome,
+    pub provider: crate::agent::Provider,
+    /// The provider's name for it, if it had one.
+    pub conversation: Option<String>,
     permission_mode: Option<String>,
 }
 
-impl EndedChat {
-    /// Reads the note a service is started with; see
-    /// [`crate::daemon::standby::Activated::ended`].
-    pub fn read(note: &Path) -> io::Result<Vec<Self>> {
-        Ok(Hosted::read(note)?.ended)
-    }
+/// The permission mode a conversation had last. It says nothing of whether that
+/// was at work.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct EndedMode {
+    pub chat: TerminalId,
+    pub provider: Provider,
+    /// The provider's name for the conversation, if it had one.
+    pub conversation: Option<String>,
+    pub mode: String,
+    /// Whether it was launched in this mode, which its next process then has
+    /// anyway.
+    pub as_launched: bool,
+}
 
+/// What a provider calls the conversation of a chat. It is opened again by that.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct EndedName {
+    pub chat: TerminalId,
+    pub provider: Provider,
+    pub conversation: String,
+}
+
+impl EndedChat {
     pub fn id(&self) -> TerminalId {
         self.outcome.work.id
     }
@@ -121,7 +165,9 @@ impl EndedChat {
 }
 
 impl Hosted {
-    fn read(note: &Path) -> io::Result<Self> {
+    /// Reads the note a service is started with; see
+    /// [`crate::daemon::standby::Activated::ended`].
+    pub fn read(note: &Path) -> io::Result<Self> {
         Ok(match optional(fs::read(note))? {
             Some(note) => serde_json::from_slice(&note)?,
             None => Self::default(),
@@ -130,34 +176,221 @@ impl Hosted {
 
     /// Asks the running service, whose answers stay in `self` as far as it
     /// gave any. A chat whose helper keeps its provider isn't touched by the
-    /// kill. Messages a provider hadn't taken yet are with the windows, which
-    /// saved them and give them back.
+    /// kill. The windows saved the messages their providers hadn't taken yet,
+    /// and give them back.
     fn observe(&mut self, paths: &RuntimePaths) -> Result<(), UpdateError> {
-        let mut service = source::Client::connect(&paths.socket)
-            .map_err(|error| invalid(error.to_string()))?
-            .with_busy_patience(source::BusyPatience::shared_for(NOTE_WAIT));
-        let impact = service.upgrade_impact(impact::Policy::Interrupt)?;
-        self.sessions = Some(impact.sessions.len().try_into().unwrap_or(u32::MAX));
-        let chats = service.list_chats()?;
-        for session in impact.sessions {
-            if session.kind != impact::SessionKind::NativeChat
-                || session.disposition == impact::Disposition::Continues
+        let mut asked = Asked::of(paths)?;
+        let service = &mut asked.service;
+        let impact = service.upgrade_impact(impact::Policy::Interrupt);
+        if let Ok(impact) = &impact {
+            self.sessions = Some(impact.sessions.len().try_into().unwrap_or(u32::MAX));
+        }
+        let listed = service.list_chats()?;
+        // The ones whose conversations have the mode they show, or one that no
+        // other chat can tell.
+        let mut keep = Vec::new();
+        // Their modes count also where the impact can't be had.
+        for chat in &listed {
+            let session = impact
+                .iter()
+                .flat_map(|impact| &impact.sessions)
+                .find(|session| {
+                    session.kind == impact::SessionKind::NativeChat && session.id == chat.id
+                });
+            if session.is_some_and(|session| session.disposition == impact::Disposition::Continues)
+            {
+                keep.push(chat.clone());
+                continue;
+            }
+            match asked.about(chat) {
+                Some(snapshot) => {
+                    let title = session.map(|session| session.title.clone());
+                    if self.note(title, chat, &snapshot) {
+                        keep.push(named(chat, &snapshot));
+                    }
+                }
+                None => {
+                    self.names.extend(EndedName::observe(chat, None));
+                    // An earlier chat of its conversation can't speak for it.
+                    keep.push(chat.clone());
+                    eprintln!("The service didn't say what one of its chats is doing");
+                }
+            }
+        }
+        // It leaves out the ones whose provider it stopped while they were
+        // idle, but still knows their modes.
+        let saved = asked.service.saved_chats().unwrap_or_else(|error| {
+            eprintln!("Could not see which chats are at rest: {error}");
+            Vec::new()
+        });
+        let until = Instant::now() + NOTE_WAIT;
+        for chat in saved {
+            // An earlier chat of a conversation can have had another mode.
+            if listed.iter().any(|it| it.id == chat.id)
+                || keep.iter().any(|it| is_same_conversation(it, &chat))
             {
                 continue;
             }
-            let Some(chat) = chats.iter().find(|chat| chat.id == session.id) else {
-                continue;
-            };
-            match service.capture_chat_snapshot(chat.clone()) {
-                Ok(snapshot) => {
-                    self.ended
-                        .extend(EndedChat::observe(session.title, chat, &snapshot));
-                }
-                Err(error) => eprintln!("Could not see what a chat is doing: {error}"),
+            if Instant::now() >= until {
+                eprintln!("Not every chat at rest said its permission mode in time");
+                break;
+            }
+            if let Some(snapshot) = asked.about(&chat) {
+                self.note_at_rest(&chat, &snapshot, &mut keep);
             }
         }
-        Ok(())
+        impact.map(drop)
     }
+
+    /// Notes what `snapshot` shows of `chat`, whose mode counts unless one of
+    /// `keep` speaks for its conversation. The service may not have listed the
+    /// name that tells so.
+    fn note_at_rest(
+        &mut self,
+        chat: &crate::chat::Session,
+        snapshot: &crate::chat::Snapshot,
+        keep: &mut Vec<crate::chat::Session>,
+    ) {
+        let named = named(chat, snapshot);
+        if keep.iter().any(|it| is_same_conversation(it, &named)) {
+            self.names.extend(EndedName::observe(chat, Some(snapshot)));
+        } else if self.note(None, chat, snapshot) {
+            keep.push(named);
+        }
+    }
+
+    /// Notes what `snapshot` shows of `chat`, which ends with the service. The
+    /// service names its `title` where it has something to lose. False if that
+    /// doesn't show its mode.
+    pub fn note(
+        &mut self,
+        title: Option<String>,
+        chat: &crate::chat::Session,
+        snapshot: &crate::chat::Snapshot,
+    ) -> bool {
+        self.ended
+            .extend(title.and_then(|title| EndedChat::observe(title, chat, snapshot)));
+        self.names.extend(EndedName::observe(chat, Some(snapshot)));
+        let mode = EndedMode::observe(chat, snapshot);
+        let is_shown = mode.is_some();
+        self.modes.extend(mode);
+        is_shown
+    }
+}
+
+/// The running service, asked about one chat after the other.
+struct Asked<'a> {
+    paths: &'a RuntimePaths,
+    service: source::Client,
+    /// How long answers that don't come may still hold up the update.
+    patience: Duration,
+}
+
+impl<'a> Asked<'a> {
+    fn of(paths: &'a RuntimePaths) -> Result<Self, UpdateError> {
+        Ok(Self {
+            paths,
+            service: Self::connect(paths)?,
+            patience: NOTE_WAIT,
+        })
+    }
+
+    fn connect(paths: &RuntimePaths) -> Result<source::Client, UpdateError> {
+        Ok(source::Client::connect(&paths.socket)
+            .map_err(|error| invalid(error.to_string()))?
+            .with_busy_patience(source::BusyPatience::shared_for(NOTE_WAIT)))
+    }
+
+    /// What it shows of `chat`, if it has anything of it.
+    fn about(&mut self, chat: &crate::chat::Session) -> Option<crate::chat::Snapshot> {
+        if self.patience.is_zero() {
+            return None;
+        }
+        let asked = Instant::now();
+        let error = match self.service.shown_chat(chat.clone()) {
+            Ok(shown) => return shown,
+            Err(error) => error,
+        };
+        eprintln!("Could not see what a chat is doing: {error}");
+        self.patience = match Self::connect(self.paths) {
+            Ok(service) => {
+                self.service = service;
+                self.patience.saturating_sub(asked.elapsed())
+            }
+            Err(_) => Duration::ZERO,
+        };
+        None
+    }
+}
+
+/// Whether both are the same conversation, which can be open more than once.
+fn is_same_conversation(one: &crate::chat::Session, other: &crate::chat::Session) -> bool {
+    let (it, that) = (&one.launch, &other.launch);
+    let has_name = it.session_id.is_some();
+    one.id == other.id
+        || (has_name && it.provider == that.provider && it.session_id == that.session_id)
+}
+
+/// The permission mode a chat is to go on in, once its provider has said which
+/// it has. Before that, a chat shows its launch's or the provider's own, as a
+/// reader of its saved history does.
+fn mode_had(snapshot: &crate::chat::Snapshot) -> Option<&str> {
+    let had_provider = snapshot.turn_generation > 0 || snapshot.provider_parked;
+    let is_known = snapshot.read_only_reason.is_none()
+        && (snapshot.ready || (snapshot.exited && had_provider));
+    snapshot.permission_mode_ahead().filter(|_| is_known)
+}
+
+impl EndedMode {
+    fn observe(chat: &crate::chat::Session, snapshot: &crate::chat::Snapshot) -> Option<Self> {
+        let provider = chat.launch.provider;
+        let mode = mode_had(snapshot)?;
+        let as_launched = match recipe_permission_mode(&chat.launch.recipe, provider) {
+            PermissionPreview::Known(Some(launched)) => same_mode(provider, &launched, mode),
+            _ => false,
+        };
+        Some(Self {
+            chat: chat.id,
+            provider,
+            conversation: name_of(chat, Some(snapshot)).cloned(),
+            mode: mode.to_owned(),
+            as_launched,
+        })
+    }
+}
+
+impl EndedName {
+    fn observe(
+        chat: &crate::chat::Session,
+        snapshot: Option<&crate::chat::Snapshot>,
+    ) -> Option<Self> {
+        // A helper saves the name itself.
+        if chat.native_continuity.retains_provider() {
+            return None;
+        }
+        Some(Self {
+            chat: chat.id,
+            provider: chat.launch.provider,
+            conversation: name_of(chat, snapshot)?.clone(),
+        })
+    }
+}
+
+/// `chat` with the name that its `snapshot` may have for its conversation.
+fn named(chat: &crate::chat::Session, snapshot: &crate::chat::Snapshot) -> crate::chat::Session {
+    let mut named = chat.clone();
+    named.launch.session_id = name_of(chat, Some(snapshot)).cloned();
+    named
+}
+
+/// The provider's name for the conversation of `chat`, if the service or its
+/// `snapshot` has one.
+fn name_of<'a>(
+    chat: &'a crate::chat::Session,
+    snapshot: Option<&'a crate::chat::Snapshot>,
+) -> Option<&'a String> {
+    let shown = snapshot.and_then(|snapshot| snapshot.session_id.as_ref());
+    chat.launch.session_id.as_ref().or(shown)
 }
 
 impl EndedChat {
@@ -181,7 +414,9 @@ impl EndedChat {
                 label,
                 fate: in_flight::Fate::Interrupted,
             },
-            permission_mode: snapshot.permission_mode.clone(),
+            provider: chat.launch.provider,
+            conversation: chat.launch.session_id.clone(),
+            permission_mode: mode_had(snapshot).map(str::to_owned),
         })
     }
 }
@@ -245,12 +480,15 @@ pub(super) fn replace(
         job,
         candidate,
         previous,
-        kept,
-        paths: RuntimePaths::discover().map_err(|error| invalid(error.to_string()))?,
+        service: Service::new(kept)?,
+        opens_on: BTreeSet::new(),
     };
-    let result = if let Some(reason) = takeover.kept.reason() {
+    if !resumed {
+        takeover.try_window(&mut guard)?;
+    }
+    let result = if let Some(reason) = takeover.service.kept.reason() {
         Err(invalid(reason))
-    } else if takeover.serves_candidate() {
+    } else if resumed && takeover.serves_candidate() {
         takeover.confirm(None)
     } else {
         match takeover.prepare(&guard) {
@@ -263,7 +501,7 @@ pub(super) fn replace(
                 return Ok(None);
             }
             prepared => prepared.and_then(|prepared| {
-                takeover.close_windows(&mut guard, &prepared.stamp)?;
+                takeover.close_windows(&mut guard)?;
                 takeover.switch(prepared)
             }),
         }
@@ -281,12 +519,17 @@ fn declined(error: &dyn std::fmt::Display) {
 /// The version to go back to, if the running service can be replaced at once.
 fn previous_root(candidate: &InstallLayout) -> Option<PathBuf> {
     let owner = installed_daemon_owner(candidate).ok()??;
+    let served = served_version_root(candidate).ok()?;
+    let selected = locate(&served.join("bin/cagents")).ok()?;
     if owner.version_root == candidate.version_root
-        || installed_version(&owner.version).ok()? < OLDEST_REPLACEABLE
+        || !replaces(
+            &installed_version(&candidate.version).ok()?,
+            &installed_version(&owner.version).ok()?,
+            &installed_version(&selected.version).ok()?,
+        )
     {
         return None;
     }
-    let served = served_version_root(candidate).ok()?;
     Some(if served == candidate.version_root {
         owner.version_root
     } else {
@@ -294,25 +537,23 @@ fn previous_root(candidate: &InstallLayout) -> Option<PathBuf> {
     })
 }
 
-/// The new version, started but not yet serving.
-struct Prepared {
-    stamp: installed::Stamp,
-    standby: Parked,
-    selection: Option<CurrentExchange>,
+/// Whether `new` may replace the version that runs. While it was fetched,
+/// somebody may have installed a later one.
+fn replaces(new: &Version, running: &Version, selected: &Version) -> bool {
+    *running >= OLDEST_REPLACEABLE && running.max(selected) <= new
 }
 
-struct Takeover<'a> {
-    state: &'a Path,
-    job: &'a mut UpdateJob,
-    candidate: &'a InstallLayout,
-    previous: PathBuf,
-    kept: Kept,
+/// The background service of this runtime while one version's gives way to
+/// another's.
+struct Service {
     paths: RuntimePaths,
+    kept: Kept,
 }
 
-impl Takeover<'_> {
-    fn daemon(&self) -> PathBuf {
-        self.candidate.version_root.join("bin").join(DAEMON_BINARY)
+impl Service {
+    fn new(kept: Kept) -> Result<Self, UpdateError> {
+        let paths = RuntimePaths::discover().map_err(|error| invalid(error.to_string()))?;
+        Ok(Self { paths, kept })
     }
 
     /// The service that has the runtime. Its lock names nobody for a moment
@@ -347,11 +588,100 @@ impl Takeover<'_> {
     }
 
     /// A service finds its sessions again before it serves. One that can't
-    /// start ends, so this is for one that hangs.
+    /// start ends, so this is for one that hangs. Some took minutes with few
+    /// sessions, so their number only adds to that.
     fn start_timeout(&self) -> Result<Duration, UpdateError> {
-        let sessions = self.hosted().sessions;
-        Ok(crate::install_guard::daemon_start_timeout()?
-            + sessions.map_or(SESSIONS_WAIT, |count| SESSION_WAIT.saturating_mul(count)))
+        let sessions = SESSION_WAIT.saturating_mul(self.hosted().sessions.unwrap_or_default());
+        Ok(crate::install_guard::daemon_start_timeout()? + sessions.max(SESSIONS_WAIT))
+    }
+
+    /// Kills the running service, after noting what it hosts. `offered` says
+    /// whether an update's record has the windows offer to resume what ends.
+    fn end(&self, running: &PinnedProcess, offered: bool) -> Result<(), UpdateError> {
+        let mut hosted = Hosted {
+            offered,
+            ..Hosted::default()
+        };
+        if let Err(error) = hosted.observe(&self.paths) {
+            eprintln!("Could not see all the previous version hosts: {error}");
+        }
+        self.kept.note_hosted(&hosted)?;
+        self.stop(running)
+    }
+
+    /// The runtime of a service that ended. Nobody can start another one
+    /// while this process holds the launch fence.
+    fn lease(&self) -> Result<LeaseHandoff, UpdateError> {
+        if !self.paths.lock.try_exists()? {
+            // A reboot cleared the runtime directory, and only a service has
+            // its lock there.
+            crate::daemon::HostLease::acquire_for_maintenance(&self.paths)
+                .map(drop)
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+        let deadline = Instant::now() + STOP_WAIT;
+        loop {
+            let lease = LeaseHandoff::try_acquire(&self.paths)
+                .map_err(|error| invalid(error.to_string()))?;
+            if let Some(lease) = lease {
+                return Ok(lease);
+            }
+            let patience = deadline.saturating_duration_since(Instant::now());
+            if patience.is_zero() {
+                return Err(invalid("Another background service is running"));
+            }
+            // The one that ended may have started another supervisor right
+            // before, which would keep the lease for it.
+            crate::daemon::for_good::end_supervisors(&self.paths, patience)?;
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Has `parked` serve in place of the service that was killed. It has
+    /// ended if this fails.
+    fn activate(&self, parked: &mut Parked, lease: &LeaseHandoff) -> Result<(), UpdateError> {
+        let process = PinnedProcess::open(parked.pid())?;
+        let timeout = self.start_timeout()?;
+        let mut overdue = false;
+        let activated = parked
+            .activate_after_kill(lease, &self.kept.hosted(), timeout, || {
+                // The previous version can serve again once this one is gone.
+                overdue = true;
+                let _ = process.signal(libc::SIGKILL);
+            })
+            .map_err(|error| match error.kind() {
+                _ if overdue => invalid("Its background service didn't answer in time."),
+                io::ErrorKind::UnexpectedEof => {
+                    invalid("Its background service ended while it was starting.")
+                }
+                _ => error.into(),
+            });
+        if activated.is_err() {
+            self.stop(&process)?;
+        }
+        activated
+    }
+}
+
+/// The new version, started but not yet serving.
+struct Prepared {
+    standby: Parked,
+    selection: Option<CurrentExchange>,
+}
+
+struct Takeover<'a> {
+    state: &'a Path,
+    job: &'a mut UpdateJob,
+    candidate: &'a InstallLayout,
+    previous: PathBuf,
+    service: Service,
+    /// Where the new version has opened a window.
+    opens_on: BTreeSet<WindowDisplay>,
+}
+
+impl Takeover<'_> {
+    fn daemon(&self) -> PathBuf {
+        self.candidate.version_root.join("bin").join(DAEMON_BINARY)
     }
 
     fn is_candidate(&self, process: &PinnedProcess) -> bool {
@@ -361,11 +691,48 @@ impl Takeover<'_> {
     }
 
     fn serves_candidate(&self) -> bool {
-        matches!(self.running(), Ok(Some(process)) if self.is_candidate(&process))
+        matches!(self.service.running(), Ok(Some(process)) if self.is_candidate(&process))
+    }
+
+    /// Has the new version open a window wherever the running one has some.
+    /// That changes nothing yet, so messages go on meanwhile: the running
+    /// version takes none while the launch fence is held.
+    fn try_window(&mut self, guard: &mut UiUpdateGuard) -> Result<(), UpdateError> {
+        guard.capture_window_displays()?;
+        if guard.window_displays().is_some() {
+            let guard = &*guard;
+            guard.while_free(FENCE_WAIT, || self.open_window(guard))?;
+        }
+        Ok(())
+    }
+
+    fn open_window(&mut self, guard: &UiUpdateGuard) -> Result<(), UpdateError> {
+        let root = &self.candidate.version_root;
+        let displays = guard.window_displays();
+        let cancellation = CancellationToken::for_job(self.state, &self.job.id)?;
+        windows::verify_candidate(
+            self.state,
+            self.job,
+            displays.is_some(),
+            &cancellation,
+            || installed::stamp(root)?.open_ui(root),
+            displays,
+        )?;
+        self.opens_on.extend(
+            displays
+                .into_iter()
+                .flat_map(|it| it.slots.values().cloned()),
+        );
+        Ok(())
     }
 
     /// Everything that can fail while the running service still serves.
     fn prepare(&self, guard: &UiUpdateGuard) -> Result<Prepared, UpdateError> {
+        if self.service.kept.previous()?.is_none()
+            && previous_root(self.candidate).as_ref() != Some(&self.previous)
+        {
+            return Err(invalid("cagents was updated in the meantime"));
+        }
         let root = &self.candidate.version_root;
         let prefix = &self.candidate.prefix;
         let stamp = installed::stamp(root)?;
@@ -377,35 +744,23 @@ impl Takeover<'_> {
             let link = self.candidate.link()?;
             Some(CurrentExchange::prepare(prefix, link, &current)?)
         };
-        self.kept.begin(&self.previous)?;
-        self.kept.reserve()?;
-        Ok(Prepared {
-            stamp,
-            standby,
-            selection,
-        })
+        self.service.kept.begin(&self.previous)?;
+        self.service.kept.reserve()?;
+        Ok(Prepared { standby, selection })
     }
 
     /// Has every window save itself and close. One that can't, as while
     /// something in it isn't saved, ends the update with its reason.
-    fn close_windows(
-        &mut self,
-        guard: &mut UiUpdateGuard,
-        stamp: &installed::Stamp,
-    ) -> Result<(), UpdateError> {
+    fn close_windows(&mut self, guard: &mut UiUpdateGuard) -> Result<(), UpdateError> {
         // An earlier run may have closed some already.
         let closed = windows::slots_to_reopen_in(self.state)?;
         if closed.is_empty() {
             guard.capture_window_displays()?;
-            let cancellation = CancellationToken::for_job(self.state, &self.job.id)?;
-            windows::verify_candidate(
-                self.state,
-                self.job,
-                guard.has_running_windows()?,
-                &cancellation,
-                || stamp.open_ui(&self.candidate.version_root),
-                guard.window_displays(),
-            )?;
+            let elsewhere =
+                |it: &WindowDisplays| it.slots.values().any(|on| !self.opens_on.contains(on));
+            if guard.window_displays().is_some_and(elsewhere) {
+                self.open_window(guard)?;
+            }
         } else {
             windows::restore_displays(guard, self.state, self.job, &closed)?;
         }
@@ -439,38 +794,18 @@ impl Takeover<'_> {
         set_phase(self.state, self.job, UpdatePhase::Installing, &message)?;
         prepared.standby.check_running()?;
         let standby = PinnedProcess::open(prepared.standby.pid())?;
-        if let Some(running) = self.running()? {
-            let mut hosted = Hosted::default();
-            if let Err(error) = hosted.observe(&self.paths) {
-                eprintln!("Could not see all the previous version hosts: {error}");
-            }
-            self.kept.note_hosted(&hosted)?;
-            self.stop(&running)?;
+        if let Some(running) = self.service.running()? {
+            self.service.end(&running, true)?;
         }
-        let lease = self.lease()?;
-        let timeout = self.start_timeout()?;
-        self.kept.copy_stores().map_err(in_plain_words)?;
+        let lease = self.service.lease()?;
+        self.service.kept.copy_stores().map_err(in_plain_words)?;
         if let Some(selection) = prepared.selection.take() {
             selection.commit()?;
         }
-        let mut overdue = false;
-        let started = prepared
-            .standby
-            .activate_after_kill(&lease, &self.kept.hosted(), timeout, || {
-                // The previous version can serve again once this one is gone.
-                overdue = true;
-                let _ = standby.signal(libc::SIGKILL);
-            })
-            .map_err(|error| match error.kind() {
-                _ if overdue => invalid("Its background service didn't answer in time."),
-                io::ErrorKind::UnexpectedEof => {
-                    invalid("Its background service ended while it was starting.")
-                }
-                _ => error.into(),
-            })
-            .and_then(|()| self.confirm(Some(&standby)));
+        self.service.activate(&mut prepared.standby, &lease)?;
+        let started = self.confirm(Some(&standby));
         if started.is_err() {
-            self.stop(&standby)?;
+            self.service.stop(&standby)?;
         }
         started
     }
@@ -478,38 +813,26 @@ impl Takeover<'_> {
     /// Waits until the new service has found again what the old one hosted.
     /// It serves by now, so what it couldn't find is no reason to go back.
     fn confirm(&self, standby: Option<&PinnedProcess>) -> Result<(), UpdateError> {
-        let timeout = self.start_timeout()?;
+        let deadline = Instant::now() + self.service.start_timeout()?;
         let pid = standby.map(PinnedProcess::pid);
-        match installed::confirm_daemon_ready(&self.daemon(), pid, timeout) {
-            Err(error)
-                if self.serves_candidate()
-                    && source::Client::connect(&self.paths.socket).is_ok() =>
-            {
-                eprintln!("{error}");
-                Ok(())
-            }
-            result => result,
-        }
-    }
-
-    /// The runtime of a service that ended. Nobody can start another one
-    /// while this process holds the launch fence.
-    fn lease(&self) -> Result<LeaseHandoff, UpdateError> {
-        let deadline = Instant::now() + STOP_WAIT;
         loop {
-            let lease = LeaseHandoff::try_acquire(&self.paths)
-                .map_err(|error| invalid(error.to_string()))?;
-            if let Some(lease) = lease {
-                return Ok(lease);
+            let left = deadline.saturating_duration_since(Instant::now());
+            let error = match installed::confirm_daemon_ready(&self.daemon(), pid, left) {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            if !self.serves_candidate() {
+                return Err(error);
             }
-            let patience = deadline.saturating_duration_since(Instant::now());
-            if patience.is_zero() {
-                return Err(invalid("Another background service is running"));
+            if source::Client::connect(&self.service.paths.socket).is_ok() {
+                eprintln!("{error}");
+                return Ok(());
             }
-            // The one that ended may have started another supervisor right
-            // before, which would keep the lease for it.
-            crate::daemon::for_good::end_supervisors(&self.paths, patience)?;
-            thread::sleep(Duration::from_millis(25));
+            // One that this process didn't start may not listen yet.
+            if left.is_zero() {
+                return Err(error);
+            }
+            thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -553,15 +876,15 @@ impl Takeover<'_> {
 
     /// The work in progress that ended with the killed service.
     fn interrupted(&self) -> Vec<in_flight::Outcome> {
-        let hosted = self.hosted();
+        let hosted = self.service.hosted();
         hosted.ended.into_iter().map(|chat| chat.outcome).collect()
     }
 
     /// Leaves the previous version serving and its windows open, and returns
     /// what to say about it.
     fn go_back(self, mut guard: UiUpdateGuard, error: UpdateError) -> UpdateError {
-        let running = self.running().ok().flatten();
-        if self.kept.reason().is_none()
+        let running = self.service.running().ok().flatten();
+        if self.service.kept.reason().is_none()
             && running.is_some_and(|process| !self.is_candidate(&process))
         {
             // It was never stopped.
@@ -576,7 +899,7 @@ impl Takeover<'_> {
         let new = self.job.version.clone();
         let old = version_named(&self.candidate.prefix, &self.previous)
             .unwrap_or("the version before it");
-        let went_wrong = if self.kept.has_stores() {
+        let went_wrong = if self.service.kept.has_stores() {
             format!("cagents {new} didn't work here")
         } else {
             format!("The update to cagents {new} couldn't be finished")
@@ -588,6 +911,7 @@ impl Takeover<'_> {
             &format!("Starting cagents {old} again"),
         );
         let back = self.start_previous(&guard, &reason);
+        let reason = first_line(&reason);
         let windows = self
             .reopen(guard, &self.previous)
             .map(|note| format!("\n\n{note}"))
@@ -597,7 +921,7 @@ impl Takeover<'_> {
             Ok(()) => invalid(format!("{went_wrong}, so {old} is back. {reason}{windows}")),
             Err(error) => {
                 eprintln!("{error}");
-                let kept = match self.kept.set_aside() {
+                let kept = match self.service.kept.set_aside() {
                     Ok(Some(stores)) => {
                         format!(" Your saved work is in {}.", stores.display())
                     }
@@ -608,23 +932,24 @@ impl Takeover<'_> {
                     }
                 };
                 invalid(format!(
-                    "{went_wrong}, and {old} didn't start again either. {error}{kept}{windows}"
+                    "{went_wrong}, and {old} didn't start again either. {}{kept}{windows}",
+                    first_line(&error.to_string())
                 ))
             }
         }
     }
 
     fn start_previous(&self, guard: &UiUpdateGuard, reason: &str) -> Result<(), UpdateError> {
-        if let Some(running) = self.running()? {
+        if let Some(running) = self.service.running()? {
             if !self.is_candidate(&running) {
                 return Ok(());
             }
-            self.stop(&running)?;
+            self.service.stop(&running)?;
         }
         {
-            let _lease = self.lease()?;
-            self.kept.note_reason(reason);
-            self.kept.put_back_stores()?;
+            let _lease = self.service.lease()?;
+            self.service.kept.note_reason(reason);
+            self.service.kept.put_back_stores()?;
             if served_version_root(self.candidate)? == self.candidate.version_root {
                 installed::restore_current(
                     &self.candidate.prefix,
@@ -648,7 +973,8 @@ impl Takeover<'_> {
             }
         }
         guard.inherit_for_install(&mut command)?;
-        let started = crate::install_guard::wait_daemon_start(&mut command, self.start_timeout()?);
+        let started =
+            crate::install_guard::wait_daemon_start(&mut command, self.service.start_timeout()?);
         let reason = output.and_then(|output| output.record(&mut io::stderr().lock()));
         started
             .map_err(|failure| installed::startup_failure(&failure.error, reason.as_deref(), false))
@@ -715,15 +1041,34 @@ impl Kept {
     }
 
     fn note_hosted(&self, hosted: &Hosted) -> Result<(), UpdateError> {
-        let partial = self.directory.join("hosted.partial");
-        fs::write(&partial, serde_json::to_vec(hosted)?)?;
-        Ok(fs::rename(partial, self.hosted())?)
+        self.note("hosted", hosted)
+    }
+
+    /// On the disk before anything it is about ends.
+    fn note(&self, name: &str, content: &impl Serialize) -> Result<(), UpdateError> {
+        let partial = self.directory.join(format!("{name}.partial"));
+        let mut file = File::create(&partial)?;
+        file.write_all(&serde_json::to_vec(content)?)?;
+        file.sync_all()?;
+        Ok(fs::rename(
+            partial,
+            self.directory.join(format!("{name}.json")),
+        )?)
+    }
+
+    /// Where [`Self::copy_stores`] leaves its copies.
+    fn stores(&self) -> PathBuf {
+        self.directory.join("stores")
+    }
+
+    fn forget_stores(&self) -> io::Result<()> {
+        optional(fs::remove_dir_all(self.stores())).map(drop)
     }
 
     /// Takes the space the copies need while the previous version still
     /// serves: a full disk is no reason to end it.
     fn reserve(&self) -> io::Result<()> {
-        if self.directory.join("stores").try_exists()? {
+        if self.stores().try_exists()? {
             return Ok(());
         }
         let partial = self.directory.join("partial");
@@ -743,7 +1088,10 @@ impl Kept {
     }
 
     fn open_copy(path: &Path) -> io::Result<File> {
+        // Where a filesystem can't reserve space, it is taken by reading and
+        // writing it.
         fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
             .truncate(false)
@@ -754,7 +1102,7 @@ impl Kept {
     /// Copies the stores nobody has open. Copies an earlier run finished stay:
     /// the new version may have changed the stores since.
     fn copy_stores(&self) -> io::Result<()> {
-        let stores = self.directory.join("stores");
+        let stores = self.stores();
         if stores.try_exists()? {
             return Ok(());
         }
@@ -776,12 +1124,12 @@ impl Kept {
 
     /// Whether the new version may have had the stores.
     fn has_stores(&self) -> bool {
-        self.directory.join("stores").exists()
+        self.stores().exists()
     }
 
     /// Goes on where an earlier run ended: a file no longer kept is back.
     fn put_back_stores(&self) -> io::Result<()> {
-        let stores = self.directory.join("stores");
+        let stores = self.stores();
         let [registry, log] = STORES else {
             unreachable!()
         };
@@ -814,7 +1162,7 @@ impl Kept {
 
     /// Keeps the copied stores for the person. Returns where they are.
     fn set_aside(&self) -> io::Result<Option<PathBuf>> {
-        let stores = self.directory.join("stores");
+        let stores = self.stores();
         if !STORES.iter().any(|name| stores.join(name).exists()) {
             return Ok(None);
         }
@@ -841,6 +1189,13 @@ fn in_plain_words(error: io::Error) -> UpdateError {
         }
         _ => error.into(),
     }
+}
+
+/// What a person is told of a reason, which can go on with what a database
+/// was asked. The log has all of it.
+fn first_line(reason: &str) -> &str {
+    let line = reason.trim().lines().next().unwrap_or_default();
+    line.trim_end_matches([' ', '(', ':'])
 }
 
 fn create_directory(path: &Path) -> io::Result<()> {
@@ -997,6 +1352,30 @@ mod tests {
     }
 
     #[test]
+    fn a_person_reads_one_line_of_a_reason() {
+        assert_eq!(
+            first_line("no such table: chats in CREATE INDEX chats_by_day (\n  day INTEGER\n)"),
+            "no such table: chats in CREATE INDEX chats_by_day"
+        );
+        assert_eq!(first_line("The disk is full."), "The disk is full.");
+        assert_eq!(first_line(""), "");
+    }
+
+    #[test]
+    fn only_an_older_version_is_replaced() {
+        let version = |text| Version::parse(text).unwrap();
+        let replaces = |new, running, selected| {
+            super::replaces(&version(new), &version(running), &version(selected))
+        };
+        assert!(replaces("0.2.20", "0.2.19", "0.2.19"));
+        assert!(replaces("0.2.20", "0.2.19", "0.2.20"));
+        assert!(replaces("0.2.20", "0.2.20", "0.2.20"));
+        assert!(!replaces("0.2.20", "0.2.18", "0.2.18"));
+        assert!(!replaces("0.2.20", "0.2.21", "0.2.21"));
+        assert!(!replaces("0.2.20", "0.2.19", "0.2.21"));
+    }
+
+    #[test]
     fn a_registry_that_did_not_go_back_is_not_removed() {
         let data = tempfile::tempdir().unwrap();
         write(data.path(), ["old", "old log", ""]);
@@ -1034,6 +1413,7 @@ mod tests {
         .unwrap();
         let at_work = crate::chat::Snapshot {
             session_id: Some("thread".into()),
+            ready: true,
             busy: true,
             permission_mode: Some("plan".into()),
             ..Default::default()
@@ -1050,14 +1430,21 @@ mod tests {
 
         let data = tempfile::tempdir().unwrap();
         let kept = Kept::beside(data.path().to_owned(), JOB);
-        assert!(EndedChat::read(&kept.hosted()).unwrap().is_empty());
+        let nothing = Hosted::read(&kept.hosted()).unwrap();
+        assert!(nothing.ended.is_empty() && nothing.modes.is_empty());
         kept.begin(Path::new("/prefix/versions/0.2.19")).unwrap();
-        let hosted = Hosted {
+        let mut hosted = Hosted {
             sessions: Some(3),
-            ended: observe(&at_work).into_iter().collect(),
+            offered: true,
+            ..Hosted::default()
         };
+        hosted.note(Some("Fix the build".into()), &chat, &at_work);
         kept.note_hosted(&hosted).unwrap();
-        let [ended] = &EndedChat::read(&kept.hosted()).unwrap()[..] else {
+        let hosted = Hosted::read(&kept.hosted()).unwrap();
+        assert!(hosted.offered);
+        assert_eq!(hosted.sessions, Some(3));
+        assert_eq!(hosted.modes, [mode_of(&chat, "plan", false)]);
+        let [ended] = &hosted.ended[..] else {
             panic!("one chat was at work");
         };
         assert_eq!(ended.id(), chat.id);
@@ -1065,5 +1452,225 @@ mod tests {
         assert!(ended.outcome.work.turn);
         assert!(ended.outcome.lost());
         assert_eq!(ended.outcome.label, "Fix the build");
+    }
+
+    fn mode_of(chat: &crate::chat::Session, mode: &str, as_launched: bool) -> EndedMode {
+        EndedMode {
+            chat: chat.id,
+            provider: chat.launch.provider,
+            conversation: chat.launch.session_id.clone(),
+            mode: mode.into(),
+            as_launched,
+        }
+    }
+
+    /// Two accounts can each have a chat of one conversation. The note names
+    /// one mode for both, so it has to be the one of the chat that runs.
+    #[test]
+    fn chats_of_one_conversation_are_told_by_its_name() {
+        let chat = |provider: Provider, conversation: Option<&str>| -> crate::chat::Session {
+            serde_json::from_value(serde_json::json!({
+                "id": TerminalId::new(),
+                "launch": {
+                    "provider": provider,
+                    "recipe": {
+                        "program": "agent",
+                        "arguments": [],
+                        "working_directory": "/repo",
+                        "environment": {},
+                    },
+                    "session_id": conversation,
+                },
+            }))
+            .unwrap()
+        };
+        let runs = chat(Provider::Claude, Some("one"));
+        assert!(is_same_conversation(
+            &runs,
+            &chat(Provider::Claude, Some("one"))
+        ));
+        assert!(!is_same_conversation(
+            &runs,
+            &chat(Provider::Claude, Some("two"))
+        ));
+        assert!(!is_same_conversation(
+            &runs,
+            &chat(Provider::Codex, Some("one"))
+        ));
+        let unnamed = chat(Provider::Claude, None);
+        assert!(is_same_conversation(&unnamed, &unnamed.clone()));
+        assert!(!is_same_conversation(
+            &unnamed,
+            &chat(Provider::Claude, None)
+        ));
+    }
+
+    /// It must not go on by itself, but keeps its mode.
+    #[test]
+    fn a_chat_at_rest_is_noted_only_with_its_permission_mode() {
+        let mut chat: crate::chat::Session = serde_json::from_value(serde_json::json!({
+            "id": TerminalId::new(),
+            "launch": {
+                "provider": "Codex",
+                "recipe": {
+                    "program": "codex",
+                    "arguments": ["--ask-for-approval", "never", "--sandbox", "danger-full-access"],
+                    "working_directory": "/repo",
+                    "environment": {},
+                },
+                "session_id": "thread",
+            },
+        }))
+        .unwrap();
+        let noted = |chat: &crate::chat::Session, snapshot: crate::chat::Snapshot| {
+            let mut hosted = Hosted::default();
+            hosted.note(None, chat, &snapshot);
+            assert!(hosted.ended.is_empty());
+            hosted.modes
+        };
+        let at_rest = |mode: Option<&str>| crate::chat::Snapshot {
+            ready: true,
+            permission_mode: mode.map(str::to_owned),
+            ..Default::default()
+        };
+        let narrower = noted(&chat, at_rest(Some("workspaceWrite")));
+        assert_eq!(narrower, [mode_of(&chat, "workspaceWrite", false)]);
+        let launched = noted(&chat, at_rest(Some("yolo")));
+        assert_eq!(launched, [mode_of(&chat, "yolo", true)]);
+        assert!(noted(&chat, at_rest(None)).is_empty());
+
+        // The one chosen for its next turn is the one it goes on in.
+        let next = crate::chat::Snapshot {
+            next_permission_mode: Some("readOnly".into()),
+            ..at_rest(Some("yolo"))
+        };
+        assert_eq!(noted(&chat, next), [mode_of(&chat, "readOnly", false)]);
+
+        // One that hasn't started doesn't say which it had. One whose provider
+        // ended after that does.
+        let starting = |mode| crate::chat::Snapshot {
+            ready: false,
+            ..at_rest(Some(mode))
+        };
+        assert!(noted(&chat, starting("yolo")).is_empty());
+        assert!(noted(&chat, starting("readOnly")).is_empty());
+        let refused = crate::chat::Snapshot {
+            exited: true,
+            ..starting("readOnly")
+        };
+        assert!(noted(&chat, refused).is_empty());
+        let ended = crate::chat::Snapshot {
+            exited: true,
+            turn_generation: 1,
+            ..starting("yolo")
+        };
+        assert_eq!(noted(&chat, ended), [mode_of(&chat, "yolo", true)]);
+
+        // Nor does one whose idle provider was stopped need a turn. A reader of
+        // the saved history had no provider.
+        let parked = crate::chat::Snapshot {
+            exited: true,
+            provider_parked: true,
+            ..starting("readOnly")
+        };
+        let kept = [mode_of(&chat, "readOnly", false)];
+        assert_eq!(noted(&chat, parked.clone()), kept);
+        let history = crate::chat::Snapshot {
+            read_only_reason: Some("Finished".into()),
+            ..parked
+        };
+        assert!(noted(&chat, history).is_empty());
+
+        chat.launch.session_id = None;
+        let unnamed = noted(&chat, at_rest(Some("readOnly")));
+        assert_eq!(unnamed, [mode_of(&chat, "readOnly", false)]);
+    }
+
+    /// Also where only what it shows tells that both are one conversation.
+    #[test]
+    fn an_earlier_chat_of_a_conversation_does_not_tell_its_mode() {
+        let chat = |conversation: Option<&str>| -> crate::chat::Session {
+            serde_json::from_value(serde_json::json!({
+                "id": TerminalId::new(),
+                "launch": {
+                    "provider": "Codex",
+                    "recipe": {
+                        "program": "codex",
+                        "arguments": [],
+                        "working_directory": "/repo",
+                        "environment": {},
+                    },
+                    "session_id": conversation,
+                },
+            }))
+            .unwrap()
+        };
+        let shown = |conversation: &str, mode: &str| crate::chat::Snapshot {
+            ready: true,
+            session_id: Some(conversation.into()),
+            permission_mode: Some(mode.into()),
+            ..Default::default()
+        };
+        let (last, earlier, other) = (chat(Some("one")), chat(None), chat(None));
+        let mut hosted = Hosted::default();
+        let mut keep = vec![last];
+        hosted.note_at_rest(&earlier, &shown("one", "yolo"), &mut keep);
+        assert!(hosted.modes.is_empty());
+        assert_eq!(keep.len(), 1);
+        hosted.note_at_rest(&other, &shown("two", "readOnly"), &mut keep);
+        let earlier_of_other = chat(Some("two"));
+        hosted.note_at_rest(&earlier_of_other, &shown("two", "yolo"), &mut keep);
+        let modes: Vec<_> = hosted.modes.iter().map(|it| (it.chat, &*it.mode)).collect();
+        assert_eq!(modes, [(other.id, "readOnly")]);
+        let names: Vec<_> = hosted.names.iter().map(|it| it.chat).collect();
+        assert_eq!(names, [earlier.id, other.id, earlier_of_other.id]);
+    }
+
+    /// Oh My Pi has no permission mode to note, and the service may tell the
+    /// name in either place.
+    #[test]
+    fn a_chat_is_noted_with_what_its_provider_calls_the_conversation() {
+        let mut chat: crate::chat::Session = serde_json::from_value(serde_json::json!({
+            "id": TerminalId::new(),
+            "launch": {
+                "provider": "Omp",
+                "recipe": {
+                    "program": "omp",
+                    "arguments": [],
+                    "working_directory": "/repo",
+                    "environment": {},
+                },
+                "session_id": null,
+            },
+        }))
+        .unwrap();
+        let shown = |name: Option<&str>| crate::chat::Snapshot {
+            ready: true,
+            session_id: name.map(str::to_owned),
+            ..Default::default()
+        };
+        let noted = |chat: &crate::chat::Session, name| {
+            let mut hosted = Hosted::default();
+            hosted.note(None, chat, &shown(name));
+            assert!(hosted.modes.is_empty());
+            let note = serde_json::to_vec(&hosted).unwrap();
+            serde_json::from_slice::<Hosted>(&note).unwrap().names
+        };
+        let named = |conversation: &str| EndedName {
+            chat: chat.id,
+            provider: Provider::Omp,
+            conversation: conversation.into(),
+        };
+        let (shown, listed) = (named("shown"), named("listed"));
+        assert!(noted(&chat, None).is_empty());
+        assert_eq!(noted(&chat, Some("shown")), [shown]);
+        chat.launch.session_id = Some("listed".into());
+        assert_eq!(noted(&chat, None), [listed]);
+        let unseen = EndedName::observe(&chat, None).unwrap();
+        assert_eq!(unseen.conversation, "listed");
+        chat.native_continuity = crate::chat::NativeContinuity::Durable {
+            provider_version: "1.0.0".into(),
+        };
+        assert_eq!(EndedName::observe(&chat, None), None);
     }
 }

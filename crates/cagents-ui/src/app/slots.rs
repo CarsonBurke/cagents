@@ -1510,7 +1510,7 @@ impl Cagents {
                             .into()
                     },
                 ];
-                if let Some(indicator) = sidebar::attention_indicator(attention) {
+                if let Some(indicator) = sidebar::pane_attention_indicator(attention) {
                     cells.push(indicator);
                 }
                 cells.push(crate::ui_controls::passive_icon(

@@ -21,6 +21,8 @@
 //! smaller one. A step does so in the transaction of its first change, and only
 //! to change, drop or rewrite what those use.
 
+use std::borrow::Cow;
+
 use rusqlite::{OptionalExtension, Transaction};
 
 use super::{Layout, Object, Sql, inspect, published_complete_layout, tokens};
@@ -64,7 +66,12 @@ fn object(sql: &'static str) -> Result<Object, String> {
         | ["create", "unique", "index", name, "on", table] => ("index", name, table),
         _ => return Err(format!("not a table or an index: {sql}")),
     };
-    Ok((kind.into(), name.into(), table.into(), Sql(sql.into())))
+    Ok((
+        Cow::Borrowed(kind),
+        Cow::Owned(name.to_owned()),
+        Cow::Owned(table.to_owned()),
+        Sql(Cow::Borrowed(sql)),
+    ))
 }
 
 /// Adds those the store doesn't have. Writes nothing to one that has them all.
@@ -103,7 +110,7 @@ pub(super) fn remove(tx: &Transaction<'_>) -> Result<(), String> {
         if published.iter().any(|(_, _, known, _)| *known == table) {
             continue;
         }
-        match kind.as_str() {
+        match kind.as_ref() {
             "table" => tables.push(name),
             // A view stops a column being dropped once a table it reads is gone.
             "view" => tx

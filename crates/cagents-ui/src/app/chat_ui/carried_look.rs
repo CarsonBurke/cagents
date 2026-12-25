@@ -9,11 +9,16 @@
 //! Rows are known by their items' IDs. Those stay with a Codex or a Claude
 //! conversation; for any other agent they hold only as long as the background
 //! service does, as another one counts them anew.
+
+mod rows;
+
 use super::*;
 use crate::model::TerminalId;
 use find_navigation::canonical;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+pub(in crate::app) use rows::{Rows, Told};
 
 /// Which conversation a look belongs to.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -127,6 +132,9 @@ pub(in crate::app) struct Look {
 pub(in crate::app) struct Owed {
     places: Places,
     look: Look,
+    rows: Option<Rows>,
+    /// What `rows` had, and whether they went on to the conversation's end.
+    page: Option<(Arc<Snapshot>, bool)>,
     /// How often the reader had moved when the conversation was last given
     /// some of it.
     begun: Option<u64>,
@@ -134,10 +142,16 @@ pub(in crate::app) struct Owed {
 
 impl Owed {
     /// `None` where nothing was carried.
-    pub(in crate::app) fn new(places: Option<Places>, look: Option<Look>) -> Option<Self> {
+    pub(in crate::app) fn new(
+        places: Option<Places>,
+        look: Option<Look>,
+        rows: Option<Rows>,
+    ) -> Option<Self> {
         (places.is_some() || look.is_some()).then(|| Self {
             places: places.unwrap_or_default(),
             look: look.unwrap_or_default(),
+            rows,
+            page: None,
             begun: None,
         })
     }
@@ -145,6 +159,8 @@ impl Owed {
     /// Leaves the reader, who has gone on by themselves, where they are now.
     fn let_them_stay(&mut self) {
         self.places.spots.retain(|spot| spot.agent().is_some());
+        self.rows = None;
+        self.page = None;
         self.look.agent = None;
         self.look.find = None;
     }
@@ -173,6 +189,16 @@ fn add(ids: &mut Revised<HashSet<String>>, more: Vec<String>) {
     }
 }
 
+/// What became of the reader's place in the conversation's own transcript.
+enum OwnPlace {
+    /// They are there, or won't be.
+    Settled,
+    /// It may still load.
+    Comes,
+    /// They see it as it was carried, while it is looked for.
+    Sought,
+}
+
 impl Runtime {
     pub(in crate::app) fn conversation(&self) -> Conversation {
         Conversation {
@@ -194,8 +220,8 @@ impl Runtime {
         self.is_visible() && !self.presentation_evicted && !self.snapshot.items.is_empty()
     }
 
-    /// Changes whenever [`Self::look`] may have, or whose it is.
-    pub(in crate::app) fn look_stamp(&self) -> u64 {
+    /// Changes whenever [`Self::conversation`] does.
+    fn conversation_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut stamp = crate::fingerprint::hasher();
         self.target.generation.hash(&mut stamp);
@@ -204,6 +230,14 @@ impl Runtime {
         if let Some(proof) = &self.session.proof {
             proof.host_incarnation.as_str().hash(&mut stamp);
         }
+        stamp.finish()
+    }
+
+    /// Changes whenever [`Self::look`] may have, or whose it is.
+    pub(in crate::app) fn look_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut stamp = crate::fingerprint::hasher();
+        self.conversation_stamp().hash(&mut stamp);
         self.selected_subagent.hash(&mut stamp);
         self.find.hash(&mut stamp);
         self.find_navigation.lists_matches().hash(&mut stamp);
@@ -392,40 +426,77 @@ impl Runtime {
         self.prepare_again();
     }
 
+    /// The loaded item that `spot` is at. One that the agent named anew may
+    /// say something else than the same one of `carried`.
+    fn item_at(&self, spot: &scroll::Spot, carried: Option<&Snapshot>) -> Option<usize> {
+        spot.rows().find_map(|row| {
+            let row = canonical(row);
+            let is_row = |item: &chat::Item| canonical(&item.id) == row;
+            let index = self.snapshot.items.iter().position(|item| is_row(item))?;
+            carried
+                .and_then(|carried| carried.items.iter().find(|item| is_row(item)))
+                .is_none_or(|old| self.is_still(old, &self.snapshot.items[index]))
+                .then_some(index)
+        })
+    }
+
     /// Brings the reader back to their place in the conversation's own
-    /// transcript, once that is loaded. Says whether it may still come.
-    fn take_up_own_place(&mut self, owed: &mut Owed) -> bool {
+    /// transcript.
+    fn take_up_own_place(&mut self, owed: &mut Owed) -> OwnPlace {
         let spots = &mut owed.places.spots;
         let Some(own) = spots.iter().position(|spot| spot.agent().is_none()) else {
-            return false;
+            return OwnPlace::Settled;
         };
-        let items = &self.snapshot.items;
-        let Some(index) = spots[own].rows().find_map(|row| {
-            let row = canonical(row);
-            items.iter().position(|item| canonical(&item.id) == row)
-        }) else {
-            let comes = self.snapshot.history_loading || !self.connected();
-            if !comes {
-                spots.swap_remove(own);
+        let behind = (owed.look.agent.as_deref()).is_some_and(|agent| self.lists_agent(agent));
+        let carried = owed.page.as_ref().map(|(page, _)| page.as_ref());
+        let Some(index) = self.item_at(&spots[own], carried) else {
+            let has_it = carried.is_some_and(|page| {
+                let mut rows = spots[own].rows().map(canonical);
+                rows.any(|row| page.items.iter().any(|item| canonical(&item.id) == row))
+            });
+            if has_it
+                && !spots[own].at_end()
+                && let Some((page, reached_end)) = owed.page.take()
+            {
+                let spot = spots.swap_remove(own);
+                self.scroll_memory.take_up(spot.clone(), !behind);
+                self.keep_carried_place(page, reached_end);
+                if self.kept_place.is_some() {
+                    self.show_row_of(&spot);
+                    return OwnPlace::Sought;
+                }
+                return OwnPlace::Settled;
             }
-            return comes;
+            if self.snapshot.history_loading || !self.connected() {
+                return OwnPlace::Comes;
+            }
+            spots.swap_remove(own);
+            owed.page = None;
+            return OwnPlace::Settled;
         };
         let spot = spots.swap_remove(own);
+        owed.page = None;
         // At the end they had read all there was, but what was said since
         // opens as it always does.
         if spot.at_end() && self.says_more_after(index) {
-            return false;
+            return OwnPlace::Settled;
         }
-        let behind = (owed.look.agent.as_deref()).is_some_and(|agent| self.lists_agent(agent));
         if !spot.at_end() {
-            let row = items[index].id.clone();
-            self.open_fold_holding(&row);
+            self.show_row_of(&spot);
             if !self.window_held {
                 self.defer_history_hold();
             }
         }
         self.scroll_memory.take_up(spot, !behind);
-        false
+        OwnPlace::Settled
+    }
+
+    /// Unfolds what holds the first row of `spot`, which was in view.
+    fn show_row_of(&mut self, spot: &scroll::Spot) {
+        if let Some(index) = self.item_at(spot, None) {
+            let row = self.snapshot.items[index].id.clone();
+            self.open_fold_holding(&row);
+        }
     }
 
     /// The same for the subagents. Says whether some may still be listed.
@@ -523,6 +594,10 @@ impl Cagents {
                 if !owed.look.conversation.continues_as(&now, provider) {
                     owed.look = Look::default();
                 }
+                let keeps_rows = matches!(provider, Provider::Codex | Provider::Claude);
+                owed.page = (owed.rows.take())
+                    .filter(|rows| keeps_rows && rows.conversation.continues_as(&now, provider))
+                    .map(|rows| (Arc::new(rows.page(&runtime.snapshot)), rows.reached_end()));
                 if runtime.goes_somewhere() {
                     owed.let_them_stay();
                 }
@@ -531,12 +606,15 @@ impl Cagents {
             Some(before) if before != moves => owed.let_them_stay(),
             Some(_) => {}
         }
-        let place_comes = runtime.take_up_own_place(owed);
+        let mut tasks = Vec::new();
+        let place = runtime.take_up_own_place(owed);
+        if matches!(place, OwnPlace::Sought) {
+            tasks.push(Self::await_kept_place(target));
+        }
         if runtime.take_up_agents(owed) {
-            return (false, Task::none());
+            return (false, Task::batch(tasks));
         }
         let look = std::mem::take(&mut owed.look);
-        let mut tasks = Vec::new();
         let agent = look.agent.filter(|agent| runtime.lists_agent(agent));
         // Behind a subagent's transcript, the window stays with their place in
         // the conversation only if asked for now: that waits for the place to
@@ -573,7 +651,8 @@ impl Cagents {
         // What was just shown is no move of theirs.
         owed.begun =
             (self.chat_runtime(target)).map(|runtime| runtime.find_navigation.moves_in_sight());
-        (!place_comes, Task::batch(tasks))
+        let settled = !matches!(place, OwnPlace::Comes);
+        (settled, Task::batch(tasks))
     }
 }
 
@@ -581,7 +660,8 @@ impl Cagents {
 mod tests {
     use super::super::tests::{
         KNOWN_THREAD, answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut,
-        fixture_handle, history_app_for, presentation_text, publish, republish, subagent,
+        fixture_handle, history_app_for, presentation_text, publish, republish, scrolled,
+        settle as settle_command, subagent,
     };
     use super::*;
     use crate::app::carried_state;
@@ -863,7 +943,8 @@ mod tests {
     fn a_place_waits_for_its_messages_unless_the_reader_goes_on() {
         for goes_on in [false, true] {
             let (_directory, database) = database();
-            let (mut app, card) = window(Provider::Claude, &database);
+            // An agent without carried rows waits for its messages to load.
+            let (mut app, card) = window(Provider::Omp, &database);
             read_at(&app, card, None, &["turn/item-5"]);
             let left = place(&app, card, None);
             let target = chat_runtime(&app, card).target;
@@ -907,15 +988,253 @@ mod tests {
         let on_disk = |app: &Cagents| {
             assert!(app.carried.flush());
             let state = CarriedState::read(&database).unwrap();
-            ["chat.places", "chat.look"].map(|facet| state.cards(facet))
+            ["chat.places", "chat.look", "chat.rows"].map(|facet| state.cards(facet))
         };
-        assert_eq!(on_disk(&app), [vec![card], vec![card]]);
+        assert_eq!(on_disk(&app), [vec![card], vec![card], vec![card]]);
 
         app.teardown_removed_card(card);
         Arc::make_mut(&mut app.durable)
             .cards
             .retain(|pane| pane.id != card);
         settle(&mut app);
-        assert_eq!(on_disk(&app), [vec![], vec![]]);
+        assert_eq!(on_disk(&app), [vec![], vec![], vec![]]);
+    }
+
+    fn long_id(index: u32) -> String {
+        format!("turn-{}/item-{index}", index / 4)
+    }
+
+    fn long_items(range: std::ops::Range<u32>) -> Vec<Arc<chat::Item>> {
+        range
+            .map(|index| {
+                presentation_text(
+                    &long_id(index),
+                    &format!("Message {index} of turn {}", index / 4),
+                )
+            })
+            .collect()
+    }
+
+    fn replace_daemon(session: &mut chat::Session) {
+        if let Some(proof) = session.proof.as_mut() {
+            proof.host_incarnation = "replacement".to_owned().into();
+        }
+    }
+
+    fn found_at(index: u64) -> kept_place::Answer {
+        Ok(Some(Box::new(chat::find::Found {
+            matches: Vec::new(),
+            start: 0,
+            end: 0,
+            next: chat::find::Place::default(),
+            known: Some(index),
+            newest: None,
+            since: None,
+            done: true,
+            earlier: chat::find::Earlier::None,
+            words: false,
+        })))
+    }
+
+    #[test]
+    fn a_replaced_daemon_shows_carried_rows_until_the_place_loads() {
+        for provider in [Provider::Codex, Provider::Claude] {
+            let (_directory, database) = database();
+            let (mut app, card) = window(provider, &database);
+            let target = chat_runtime(&app, card).target;
+            let handle = chat_runtime(&app, card).handle().unwrap().clone();
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.items = long_items(200..328);
+                snapshot.has_earlier = true;
+                snapshot.has_later = false;
+                snapshot.history_loading = false;
+                snapshot.history.before = 200;
+            });
+            read_at(&app, card, None, &[&long_id(205), &long_id(206)]);
+            let left = place(&app, card, None);
+
+            let mut session = killed(&mut app, card, &database);
+            replace_daemon(&mut session);
+            let (target, handle) = opened(&mut app, card, session, |snapshot| {
+                snapshot.items = long_items(500..520);
+                snapshot.has_earlier = true;
+                snapshot.has_later = false;
+                snapshot.history_loading = false;
+                snapshot.history.before = 0;
+            });
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.kept_place.is_some(), "{provider:?}");
+            assert_eq!(runtime.snapshot.items.len(), 31, "{provider:?}");
+            assert_eq!(runtime.snapshot.items[0].id, long_id(200));
+            assert_eq!(runtime.snapshot.items.last().unwrap().id, long_id(230));
+            assert!(runtime.snapshot.has_earlier && runtime.snapshot.has_later);
+            assert_eq!(place(&app, card, None), left);
+            assert!(!runtime.can_page());
+
+            drop(app.handle_chat_ui(Action::SeekKeptPlace(target, None)));
+            drop(app.handle_chat_ui(Action::SeekKeptPlace(target, Some(found_at(205)))));
+            assert!(
+                chat_runtime(&app, card)
+                    .commands
+                    .repeats(&Command::Seek { index: 205 })
+            );
+            settle_command(&mut app, card, Ok(()));
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.items = long_items(150..278);
+                snapshot.has_earlier = true;
+                snapshot.has_later = true;
+                snapshot.history_loading = false;
+                snapshot.history.before = 150;
+            });
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.kept_place.is_none(), "{provider:?}");
+            assert_eq!(runtime.snapshot.items.len(), 128);
+            assert_eq!(runtime.snapshot.items[0].id, long_id(150));
+            assert_eq!(place(&app, card, None), left);
+            assert!(runtime.window_held && runtime.can_page());
+        }
+    }
+
+    #[test]
+    fn carried_rows_yield_and_are_forgotten_when_the_reader_goes_to_the_end() {
+        type Leave = fn(&mut Cagents, Target);
+        let ways: [(&str, u32, Leave); 3] = [
+            ("latest", 328, |app, target| {
+                drop(app.handle_chat_ui(Action::Latest(target)));
+            }),
+            ("send", 328, |app, target| {
+                drop(app.follow_sent_message(target));
+            }),
+            ("scroll_past_end", 220, |app, target| {
+                scrolled(
+                    app,
+                    target,
+                    view::Scroll::new(600.0, 1000.0, 400.0),
+                    Some(view::Page::Newer),
+                );
+            }),
+        ];
+        for (label, end, leave) in ways {
+            let (_directory, database) = database();
+            let (mut app, card) = window(Provider::Codex, &database);
+            let target = chat_runtime(&app, card).target;
+            let handle = chat_runtime(&app, card).handle().unwrap().clone();
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.items = long_items(200..end);
+                snapshot.has_earlier = true;
+                snapshot.has_later = false;
+                snapshot.history_loading = false;
+                snapshot.history.before = 200;
+            });
+            read_at(&app, card, None, &[&long_id(205), &long_id(206)]);
+
+            let mut session = killed(&mut app, card, &database);
+            replace_daemon(&mut session);
+            let (target, _handle) = opened(&mut app, card, session, |snapshot| {
+                snapshot.items = long_items(500..520);
+                snapshot.has_earlier = true;
+                snapshot.has_later = false;
+                snapshot.history_loading = false;
+                snapshot.history.before = 0;
+            });
+            assert!(chat_runtime(&app, card).kept_place.is_some(), "{label}");
+
+            leave(&mut app, target);
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.kept_place.is_none(), "{label}");
+            assert_eq!(runtime.snapshot.items[0].id, long_id(500), "{label}");
+            settle(&mut app);
+            assert!(app.carried.flush());
+            let state = CarriedState::read(&database).unwrap();
+            assert!(state.cards("chat.rows").is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_normal_reload_with_the_place_already_loaded_uses_live_rows() {
+        let (_directory, database) = database();
+        let (mut app, card) = window(Provider::Codex, &database);
+        read_at(&app, card, None, &["turn/item-5", "turn/item-6"]);
+        let left = place(&app, card, None);
+
+        let session = killed(&mut app, card, &database);
+        assert_eq!(
+            CarriedState::read(&database).unwrap().cards("chat.rows"),
+            vec![card]
+        );
+        opened(&mut app, card, session, |snapshot| {
+            page(snapshot);
+            snapshot.items[10] = presentation_text("turn/item-10", "Live update");
+        });
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.kept_place.is_none());
+        assert_eq!(place(&app, card, None), left);
+        assert_eq!(runtime.snapshot.items.len(), 40);
+        assert!(matches!(
+            &runtime.snapshot.items[10].content,
+            ItemContent::Text { text, .. } if text == "Live update"
+        ));
+    }
+
+    #[test]
+    fn a_codex_reused_id_with_different_content_lands_on_the_real_row() {
+        let (_directory, database) = database();
+        let (mut app, card) = window(Provider::Codex, &database);
+        let target = chat_runtime(&app, card).target;
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = long_items(200..240);
+            snapshot.has_earlier = false;
+            snapshot.has_later = false;
+            snapshot.history_loading = false;
+        });
+        read_at(&app, card, None, &[&long_id(205)]);
+
+        let mut session = killed(&mut app, card, &database);
+        replace_daemon(&mut session);
+        opened(&mut app, card, session, |snapshot| {
+            let mut read = long_items(200..204);
+            read.push(presentation_text(&long_id(205), "Something else"));
+            read.push(presentation_text(
+                "turn-51/item-7",
+                "Message 205 of turn 51",
+            ));
+            read.extend(long_items(208..240));
+            snapshot.items = read;
+            snapshot.has_earlier = false;
+            snapshot.has_later = false;
+            snapshot.history_loading = false;
+        });
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.kept_place.is_none());
+        assert!(runtime.scroll_memory.goes_to("turn-51/item-7"));
+    }
+
+    #[test]
+    fn carried_look_without_rows_and_partial_rows_json_remain_compatible() {
+        let look: Look = serde_json::from_str(r#"{"finished_agents":true}"#).unwrap();
+        assert!(look.finished_agents);
+        assert!(Owed::new(None, None, Some(Rows::default())).is_none());
+        assert!(Owed::new(None, Some(look), None).is_some());
+
+        let empty: Rows = serde_json::from_str("{}").unwrap();
+        assert!(empty.page(&Snapshot::default()).items.is_empty());
+
+        let valid = serde_json::to_string(&presentation_text("msg-1", "Kept")).unwrap();
+        let json = format!(
+            r#"{{"items":[{valid},{{"id":"msg-2","role":"Assistant","content":{{"FutureKind":{{"x":1}}}}}}],"before":12,"has_earlier":true,"unknown_future_field":true}}"#
+        );
+        let rows: Rows = serde_json::from_str(&json).unwrap();
+        let now = Snapshot {
+            session_id: Some("thread-1".into()),
+            ..Snapshot::default()
+        };
+        let page = rows.page(&now);
+        assert_eq!(page.session_id.as_deref(), Some("thread-1"));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "msg-1");
+        assert_eq!(page.history.before, 12);
+        assert!(page.has_earlier);
+        assert!(page.has_later);
     }
 }

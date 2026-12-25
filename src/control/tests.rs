@@ -1870,6 +1870,26 @@ fn requested_terminal_streams_do_not_break_later_rpc_or_accept_foreign_frames() 
 
 #[test]
 fn update_captures_chat_history_once_and_detaches_before_the_stop() {
+    let snapshot = captured_chat(Some("recorded"), Some("recorded")).unwrap();
+    assert!(snapshot.ready);
+    assert!(snapshot.busy);
+}
+
+/// A service answers with the name it has learned since a chat was saved.
+#[test]
+fn a_captured_chat_can_have_a_name_that_the_request_lacked() {
+    assert!(captured_chat(None, Some("learned")).unwrap().ready);
+    assert!(captured_chat(None, None).unwrap().ready);
+    assert!(captured_chat(Some("recorded"), Some("another")).is_err());
+    assert!(captured_chat(Some("recorded"), None).is_err());
+}
+
+/// What a client gets of a chat it asks for by the name `asked`, which its
+/// service calls `named`.
+fn captured_chat(
+    asked: Option<&str>,
+    named: Option<&str>,
+) -> Result<crate::chat::Snapshot, ControlError> {
     let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
     let pinned = proof("session", "boot", "incarnation");
     let session = crate::chat::Session {
@@ -1883,7 +1903,7 @@ fn update_captures_chat_history_once_and_detaches_before_the_stop() {
                 environment: Default::default(),
                 unset_environment: Default::default(),
             },
-            session_id: Some("recorded".into()),
+            session_id: asked.map(str::to_owned),
             draft_model: None,
         },
         proof: Some(pinned.clone()),
@@ -1892,6 +1912,8 @@ fn update_captures_chat_history_once_and_detaches_before_the_stop() {
         native_continuity: Default::default(),
     };
     let peer_session = session.clone();
+    let mut attached = session.clone();
+    attached.launch.session_id = named.map(str::to_owned);
     let server = thread::spawn(move || {
         let _: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
         write_frame(
@@ -1923,7 +1945,7 @@ fn update_captures_chat_history_once_and_detaches_before_the_stop() {
                 &mut server_stream,
                 attach.request_id,
                 ServerResponse::ChatAttached {
-                    session: peer_session.clone(),
+                    session: attached,
                     snapshot: crate::chat::Snapshot {
                         ready: true,
                         busy: true,
@@ -1946,10 +1968,9 @@ fn update_captures_chat_history_once_and_detaches_before_the_stop() {
         }
     });
     let mut client = ControlClient::from_stream(client_stream).unwrap();
-    let snapshot = client.capture_chat_snapshot(session.clone()).unwrap();
-    assert!(snapshot.ready);
-    assert!(snapshot.busy);
+    let captured = client.capture_chat_snapshot(session);
     server.join().unwrap();
+    captured
 }
 
 #[test]

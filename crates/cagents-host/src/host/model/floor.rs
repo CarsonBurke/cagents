@@ -77,7 +77,10 @@ impl Registry {
     }
 
     fn restore_update_floor_inner(&mut self, record: &mut Record) -> Result<(), String> {
-        let transaction = self.db.transaction().map_err(|e| e.to_string())?;
+        let transaction = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let mut changed = false;
         for saved in &record.presentations {
             if saved.restored {

@@ -1933,7 +1933,7 @@ impl Cagents {
         // A message to resume stopped work, held while its conversation
         // reopened, may find it reopened stopped: saved history read without
         // a provider, say. It then takes the pane's way back first. While
-        // nothing can bring one back yet (its history still loading, say),
+        // nothing can bring one back yet (its folder still missing, say),
         // it waits for the change that can, as the message does.
         if !self.chat_start_pending(target.card)
             && self.chat_ui.resuming_on_attach.contains_key(&target.card)
@@ -2034,6 +2034,7 @@ impl Cagents {
         };
         // Stopped somewhere else, the turn leaves them to the reader.
         runtime.observe_stopped_followups(&latest);
+        runtime.observe_access_failure(&latest);
         // The daemon says when the limit is gone. The look back covers a
         // turn it never judges, and a reset that passes without word of it.
         if runtime.followups_wait_for_usage(&latest) {
@@ -2051,6 +2052,11 @@ impl Cagents {
                 tokio::time::sleep(wait).await;
                 Message::ChatUi(Action::DispatchQueued(target))
             });
+        }
+        // A sign-in refusal or missing allowance would only fail these again
+        // until access returns or the reader chooses Send now.
+        if runtime.followups_wait_for_access(&latest).is_some() {
+            return Task::none();
         }
         // Nobody asked its provider, parked while idle, for anything since
         // these were restored, so they start it again themselves, once.
@@ -3024,6 +3030,14 @@ impl Cagents {
         target: Target,
         pending: IdleResumeAction,
     ) -> Task<Message> {
+        if self.chat_opens_to_page(target.card) {
+            // The start it needs is already on its way.
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                runtime.connect.ask();
+            }
+            self.run_once_started(target, pending, true);
+            return Task::none();
+        }
         let rejoins = self.chat_rejoins_quietly(target.card);
         if !rejoins
             && (self.chat_start_pending(target.card) || self.waits_for_chat_return(target.card))
@@ -3054,6 +3068,57 @@ impl Cagents {
             self.run_once_started(target, pending, reconnects || saved);
         }
         reconnect
+    }
+
+    /// Sends what is written in `target`'s chat, which isn't connected, by
+    /// connecting it. A chat that opens to its page meanwhile lists the
+    /// message in its queue, and leaves the box free for the next one.
+    pub(super) fn send_once_connected(
+        &mut self,
+        target: Target,
+        mode: PromptMode,
+    ) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime(target) else {
+            return Task::none();
+        };
+        // Only the agent knows its commands, and it reads one only where a
+        // message begins. It goes from the box, to be read as one then.
+        let command = may_be_command(&runtime.composer.text());
+        if command && !runtime.followups.is_empty() {
+            return self.decline_send(
+                target,
+                SendRefusal::SubmissionRejected,
+                "Send or remove the messages waiting here first, then use this command.",
+            );
+        }
+        // So does any message to a chat that is back in a moment, as its pane
+        // says nothing of having lost it.
+        if command || runtime.reconnects_quietly() {
+            let revision = runtime.revision;
+            return self.wake_parked_chat(target, IdleResumeAction::Submit { revision, mode });
+        }
+        let connecting = if self.chat_start_pending(target.card) {
+            Task::none()
+        } else {
+            self.handle_chat_ui(Action::Reconnect(target))
+        };
+        let opens_to_page = self.chat_opens_to_page(target.card);
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return connecting;
+        };
+        if !opens_to_page {
+            let revision = runtime.revision;
+            self.run_once_started(target, IdleResumeAction::Submit { revision, mode }, true);
+            return connecting;
+        }
+        runtime.connect.ask();
+        runtime.queue_written(true);
+        self.persist();
+        Task::batch([
+            connecting,
+            self.update_resume_continued(target.card),
+            self.follow_sent_message(target),
+        ])
     }
 
     /// Runs `pending` once the start now under way for `target` has its
@@ -3111,6 +3176,7 @@ impl Cagents {
                     }
                 }
             }
+            IdleResumeAction::RetrySideQuestion => self.retry_side_question(target),
             IdleResumeAction::PermissionMode { mode, remember } => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.mode_to_remember = remember.then(|| mode.clone());
@@ -3150,7 +3216,11 @@ impl Cagents {
     /// reconnect when the pane offers a way back.
     pub(super) fn chat_choice_refusal(&self, target: Target, command: &Command) -> Option<String> {
         let runtime = self.chat_runtime(target)?;
-        let permissions = matches!(command, Command::SetPermissionMode { .. });
+        let mode = match command {
+            Command::SetPermissionMode { mode } => Some(mode.as_str()),
+            _ => None,
+        };
+        let permissions = mode.is_some();
         let what = if permissions {
             "its permissions"
         } else {
@@ -3175,15 +3245,13 @@ impl Cagents {
                 None => format!("This chat isn't connected, so {what} can't change until it is."),
             });
         }
-        if permissions {
+        if let Some(mode) = mode {
             if runtime.snapshot.read_only_reason.is_some() {
                 return Some(
                     "This chat is read-only here, so its permissions can't change.".into(),
                 );
             }
-            if runtime.permission_change_waits_for_turn() {
-                return Some(runtime.permission_change_turn_refusal());
-            }
+            return runtime.permission_mode_refusal(mode);
         }
         None
     }
@@ -3196,7 +3264,9 @@ impl Cagents {
         step: Option<QueuedStep>,
         latest_reader: LatestReader,
     ) -> Option<Task<Message>> {
-        if self.chat_start_pending(target.card) || self.chat_closed_elsewhere(target.card) {
+        let starting = self.chat_start_pending(target.card)
+            && !(saved_view::reads_history(&command) && self.chat_opens_to_page(target.card));
+        if starting || self.chat_closed_elsewhere(target.card) {
             return None;
         }
         if command.carries_attachments() && self.card_elsewhere(target.card) {
@@ -3523,7 +3593,7 @@ impl Cagents {
         {
             self.save_snapshot();
         }
-        run_chat_command(target, dispatch, handle, saved)
+        run_chat_command(target, dispatch, handle, saved, self.carried.barrier())
     }
 
     /// Saves follow-ups on their way from `target` as such, where storage has
@@ -3584,12 +3654,27 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        // Only ask once this chat has a live connection whose daemon run is
+        // known; asking over a dead handle could query a freshly restarted
+        // daemon while evaluating the answer against the old handle's run.
+        if !runtime.is_connected_live() {
+            return Task::none();
+        }
         let questions = runtime.commands.ask_unconfirmed();
         if questions.is_empty() {
             return Task::none();
         }
         ask_what_became(target, self.card_endpoint(target.card), questions)
     }
+}
+
+/// Whether `text` begins as a command does, for an agent that has yet to say
+/// which ones it has. A path has another slash in its first word.
+fn may_be_command(text: &str) -> bool {
+    text.trim_start()
+        .strip_prefix('/')
+        .and_then(|rest| rest.split(char::is_whitespace).next())
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
 }
 
 /// Said where a message was to go once its chat connected, and it didn't.
@@ -3718,6 +3803,23 @@ impl Cagents {
             return Task::none();
         }
 
+        // What the agent running now still has queued, it will take up by
+        // itself.
+        let queued: Vec<String> = runtime
+            .filter(|runtime| {
+                current_attached && !runtime.disconnected && runtime.reopening.is_none()
+            })
+            .map(|runtime| runtime.latest_snapshot())
+            .filter(|snapshot| !snapshot.exited)
+            .map(|snapshot| {
+                snapshot
+                    .queued_messages
+                    .iter()
+                    .map(|message| message.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let complete_current = current_attached && receipts.iter().any(|receipt| receipt.current);
         let mut messages = Vec::new();
         let mut releases = Vec::new();
@@ -3726,6 +3828,16 @@ impl Cagents {
             let Some(key) = receipt.key else {
                 continue;
             };
+            // The daemon keeps this copy, and offers it again the next time
+            // the chat is shown.
+            if !receipt.current
+                && receipt
+                    .messages
+                    .iter()
+                    .any(|message| queued.contains(&message.id))
+            {
+                continue;
+            }
             let ids: Vec<_> = receipt
                 .messages
                 .iter()

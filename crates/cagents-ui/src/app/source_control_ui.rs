@@ -227,7 +227,7 @@ impl Cagents {
                 };
                 // The rows stand as built. The worktree row and the branch
                 // comparison are kept current exactly as a rebuild would.
-                self.apply_worktree_snapshot(&key, &snapshot);
+                self.apply_worktree_status(&key, &snapshot.status);
                 return ControlFlow::Continue(Task::batch([
                     panes,
                     self.settle_bound_source(&key, &snapshot),
@@ -249,7 +249,7 @@ impl Cagents {
         let Some(snapshot) = model.source_snapshot().cloned() else {
             return ControlFlow::Break(Task::none());
         };
-        self.apply_worktree_snapshot(&key, &snapshot);
+        self.apply_worktree_status(&key, &snapshot.status);
         self.replace_source_control(model);
         crate::ui_trace::arrived("changes shown");
         ControlFlow::Continue(Task::batch([
@@ -474,25 +474,6 @@ impl Cagents {
                 .delay(self.refresh_ui.watching())
         };
         self.refresh_ui.source_reload.expedite(now + delay);
-    }
-
-    /// Shows a snapshot's status and preferred remote on the sidebar rows it
-    /// read.
-    fn apply_worktree_snapshot(&mut self, key: &ActiveWorktreeKey, snapshot: &RepositorySnapshot) {
-        self.apply_worktree_status(key, &snapshot.status);
-        let default_remote =
-            crate::repository::preferred_remote(&snapshot.remotes).map(str::to_owned);
-        if let Some(project) = self
-            .sidebar_model
-            .projects
-            .iter_mut()
-            .find(|project| project.id == key.project_id)
-        {
-            project.default_remote.clone_from(&default_remote);
-        }
-        self.refresh_ui
-            .git
-            .note_default_remote(key.project_id, default_remote);
     }
 
     /// Shows a read's status on the sidebar row of the worktree it read.
@@ -1009,7 +990,7 @@ impl Cagents {
         self.sidebar_state.retain_picked_changes(&entry.model);
         self.sidebar_state.adopt_operation_message(&entry.model);
         let branch = if let Some(snapshot) = snapshot {
-            self.apply_worktree_snapshot(&key, &snapshot);
+            self.apply_worktree_status(&key, &snapshot.status);
             self.refresh_branch_changes_for(&key, &snapshot)
         } else {
             Task::none()
@@ -2882,7 +2863,6 @@ mod tests {
             github: GitHubAvailability::NotAssociated,
             review_binding: None,
             head_repositories: HashMap::new(),
-            default_remote: None,
         };
         app.observe_git_repository(&loaded, generation);
         let Message::GitUi(initial_read) = task_message(app.start_git_reads()).await else {

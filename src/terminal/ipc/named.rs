@@ -1240,6 +1240,19 @@ impl Operation for WorkShow {
     }
 }
 
+/// Fetches the remotes of the project `scope` names so work that landed
+/// upstream counts as landed before `cagents work rm --landed --fetch` reads
+/// the Work board and plans clearing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkFetch {
+    pub scope: crate::work::Scope,
+}
+
+impl Operation for WorkFetch {
+    const CAPABILITY: Capability = Capability::WorkFetch;
+    type Reply = ();
+}
+
 /// Reads and keeps what the person did with items of the Work board: the
 /// comments they left and their last look. JSON, so a field added later is
 /// left out by a peer that doesn't know it.
@@ -1880,8 +1893,14 @@ impl Operation for crate::mobile::access::Request {
 /// Reads and changes which projects chats on the daemon's computer trust: see
 /// [`crate::device_service::project_trust`].
 impl Operation for crate::device_service::project_trust::Request {
-    const CAPABILITY: Capability = Capability::ProjectTrust;
+    const CAPABILITY: Capability = Capability::ProjectTrustV2;
     type Reply = crate::device_service::project_trust::Reply;
+}
+
+/// The same for a window that predates a project without an answer.
+impl Operation for crate::device_service::project_trust::v1::Request {
+    const CAPABILITY: Capability = Capability::ProjectTrust;
+    type Reply = crate::device_service::project_trust::v1::Reply;
 }
 
 /// How long a [`PhoneWatching`] report that the phone is watching holds
@@ -2094,15 +2113,10 @@ impl NamedEnvelope {
 pub struct Leaving;
 
 impl Leaving {
-    /// The frame that says it, which answers no request.
-    pub fn envelope(proof: HostSessionProof) -> Result<NamedEnvelope, FrameError> {
-        NamedEnvelope::new(
-            super::PROTOCOL_VERSION,
-            0,
-            proof,
-            Capability::DaemonLeaving,
-            Self,
-        )
+    /// The frame that says it, which answers no request, on a connection that
+    /// speaks `protocol`.
+    pub fn envelope(protocol: u16, proof: HostSessionProof) -> Result<NamedEnvelope, FrameError> {
+        NamedEnvelope::new(protocol, 0, proof, Capability::DaemonLeaving, Self)
     }
 
     pub fn is_said_by(frame: &NamedEnvelope) -> bool {
@@ -2193,10 +2207,7 @@ mod tests {
             host_incarnation: "incarnation".into(),
         };
         assert_eq!(fixture["feature"], Capability::DaemonLeaving.name());
-        let leaving = NamedEnvelope {
-            version: 331,
-            ..Leaving::envelope(proof.clone()).unwrap()
-        };
+        let leaving = Leaving::envelope(331, proof.clone()).unwrap();
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &leaving.wire()).unwrap();
         assert_eq!(hex(&bytes), fixture["event"].as_str().unwrap());
@@ -2210,6 +2221,39 @@ mod tests {
         assert!(said(0, Capability::DaemonLeaving));
         assert!(!said(1, Capability::DaemonLeaving), "a reply to a request");
         assert!(!said(0, Capability::WorkspaceSequenceNamed));
+    }
+
+    #[test]
+    fn work_fetch_roundtrips_through_named_envelope() {
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let request = WorkFetch {
+            scope: crate::work::Scope::Project("/project".into()),
+        };
+        let frame = NamedEnvelope::new(
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            49,
+            proof.clone(),
+            WorkFetch::CAPABILITY,
+            &request,
+        )
+        .unwrap();
+        assert_eq!(frame.capability(), Some(Capability::WorkFetch));
+        assert_eq!(frame.decode_payload::<WorkFetch>().unwrap(), request);
+
+        let reply = NamedEnvelope::new(
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            49,
+            proof,
+            WorkFetch::CAPABILITY,
+            (),
+        )
+        .unwrap();
+        assert_eq!(reply.capability(), Some(Capability::WorkFetch));
+        reply.decode_payload::<()>().unwrap();
     }
 
     #[test]
@@ -6291,11 +6335,84 @@ mod tests {
     }
 
     #[test]
+    fn project_trust_frames_for_an_older_window_match_the_recording() {
+        use crate::device_service::project_trust::{
+            self,
+            v1::{Answers, InForce, Reply, Request},
+        };
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/project.trust.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Request::CAPABILITY;
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 322;
+        let frame = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests = [
+            project_trust::Request::Read,
+            project_trust::Request::SetAutomatic(false),
+            project_trust::Request::SetProject {
+                project: "/work/example".into(),
+                trusted: true,
+            },
+        ]
+        .map(Request);
+        let replies = [
+            Reply::Answers(Answers {
+                automatic: true,
+                projects: [
+                    (
+                        "/work/example".to_owned(),
+                        InForce {
+                            trusted: false,
+                            off_with: Some("/work".into()),
+                        },
+                    ),
+                    (
+                        "/work/other".to_owned(),
+                        InForce {
+                            trusted: true,
+                            off_with: None,
+                        },
+                    ),
+                ]
+                .into(),
+            }),
+            Reply::Unusable,
+        ];
+        let recording = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests.iter().map(|request| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, request).unwrap())
+            }).collect::<Vec<_>>(),
+            "responses": replies.iter().map(|reply| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, reply).unwrap())
+            }).collect::<Vec<_>>(),
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&recording).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(recording, recorded);
+    }
+
+    #[test]
     fn project_trust_frames_match_the_recording() {
         use crate::device_service::project_trust::{Answers, InForce, Reply, Request};
 
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/wire-formats/capabilities/project.trust.v1.json");
+            .join("tests/fixtures/wire-formats/capabilities/project.trust.v2.json");
         let proof = HostSessionProof {
             host_session_id: "session".into(),
             boot_id: "boot".into(),
@@ -6324,14 +6441,21 @@ mod tests {
                     (
                         "/work/example".to_owned(),
                         InForce {
-                            trusted: false,
+                            trusted: Some(false),
                             off_with: Some("/work".into()),
                         },
                     ),
                     (
                         "/work/other".to_owned(),
                         InForce {
-                            trusted: true,
+                            trusted: Some(true),
+                            off_with: None,
+                        },
+                    ),
+                    (
+                        "/work/unanswered".to_owned(),
+                        InForce {
+                            trusted: None,
                             off_with: None,
                         },
                     ),

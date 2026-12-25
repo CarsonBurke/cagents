@@ -445,6 +445,7 @@ fn a_run_on_an_account_added_elsewhere_is_named_once_it_is_read() {
         account: work.id(),
         reason: AccountReason::Default,
         instead_of: None,
+        billed: None,
     });
     drop(app.update_automation_ui(Action::Run(detail.firing.id)));
     reply(&mut app, 1, detail, &host("accounts"));

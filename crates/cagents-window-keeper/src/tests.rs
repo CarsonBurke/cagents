@@ -12,8 +12,10 @@ use std::{
 
 use crate::{
     TO_END, TO_END_ASKED, Until,
+    course::Start,
     protocol::{Arg, Interface as I, event as ev, request as rq},
     proxy::{PACE, Proxy},
+    there,
     wire::{FIRST_SERVER_ID, Message, Socket},
 };
 
@@ -1177,4 +1179,23 @@ fn a_program_that_talks_nonsense_only_loses_itself() {
     assert!(stage.proxy.stands());
     assert!(!stage.heard().contains(&"xdg_toplevel.destroy".into()));
     let _ = (new.seat, new.top, Duration::ZERO);
+}
+
+#[test]
+fn a_program_that_is_gone_is_replaced_by_the_selected_one() {
+    let runs = |program: &str| {
+        let start = Start {
+            program: program.into(),
+            arguments: vec!["--window".into()],
+            tried: None,
+            crashed: None,
+        };
+        let there = there(&start, |gone| Some(gone.with_file_name("selected")));
+        assert_eq!(there.arguments, start.arguments);
+        there.program.clone()
+    };
+    assert_eq!(runs("/nowhere/cagents-ui"), "/nowhere/selected");
+    assert_eq!(runs("/bin/sh"), "/bin/sh");
+    // The one who starts it looks for this one.
+    assert_eq!(runs("cagents-ui"), "cagents-ui");
 }

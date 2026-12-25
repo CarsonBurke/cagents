@@ -791,6 +791,9 @@ struct Acp {
     /// A chosen mode across the bypass boundary, which takes a new process:
     /// it is started once the running one is idle.
     restart_to: Option<String>,
+    /// Whether this process was ever ready, and so took up the mode it was
+    /// started for.
+    was_ready: bool,
     /// This adapter took over a conversation from a process it replaced in
     /// place: the transcript already shows what `session/load` replays.
     resumed_in_place: bool,
@@ -890,6 +893,7 @@ impl Acp {
             permission_arguments: Vec::new(),
             chosen_mode: None,
             restart_to: None,
+            was_ready: false,
             resumed_in_place: false,
             asking_settings: None,
             calls: tools::Calls::default(),
@@ -1743,7 +1747,9 @@ impl Acp {
                 }
                 if confirmed
                     && !self.bypass
+                    // One set since the launch's takes its place.
                     && (self.stage == Stage::Configuring
+                        || self.first_run_mode.is_some()
                         || (std::ptr::eq(self.profile, &antigravity::PROFILE)
                             && !self.first_prompt_started))
                 {
@@ -1777,6 +1783,7 @@ impl Acp {
         if self.stage == Stage::Failed {
             return;
         }
+        self.was_ready = true;
         self.antigravity_authorized_mode = self
             .antigravity_startup_policy
             .as_ref()

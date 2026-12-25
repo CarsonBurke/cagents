@@ -37,6 +37,7 @@ impl LocalHandle {
         assert!(retained.is_none());
         *retained = Some(holder);
         *self.0.failure.lock().unwrap() = Some(reason);
+        self.0.provider_stopped.store(false, Ordering::Release);
         self.0.completed.store(false, Ordering::Release);
     }
 
@@ -167,6 +168,11 @@ impl LocalHandle {
         notify: impl Fn(Update, Option<u64>) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         spec.withhold_environment();
+        if matches!(spec.transport, TransportSpec::JsonLines) {
+            super::super::protocol::claude::hide_settings(&mut spec, || {
+                store.retained_directory().map(Into::into)
+            })?;
+        }
         // Compare the reconstructible launch context, before the daemon adds
         // its transient capability and matched CLI path. Never persist those
         // additions or weaken comparisons of the user's selected environment.
@@ -309,6 +315,8 @@ impl LocalHandle {
         let stopped_continuity = Arc::new(Mutex::new(
             super::super::protocol::StoppedContinuity::default(),
         ));
+        let stopped_mode_settled = Arc::new(AtomicBool::new(false));
+        let mode_refused = Arc::new(AtomicBool::new(false));
         let unanswered_mode = Arc::new(Mutex::new(None));
         let may_begin = Arc::new(AtomicBool::new(false));
         let server_gone = Arc::new(AtomicBool::new(false));
@@ -322,12 +330,13 @@ impl LocalHandle {
         let agent_addresses = AgentAddresses::default();
         let prompt_cache = PromptCache::default();
         let compaction_pending = Arc::new(AtomicBool::new(false));
-        let courier_steerable = Arc::new(AtomicBool::new(false));
+        let courier_steering = Arc::new(CourierSteering::default());
         let compaction_receipts = Arc::new(Mutex::new(CompactionReceipts::default()));
         let preserve_native = Arc::new(AtomicBool::new(false));
         let release_native = Arc::new(AtomicBool::new(false));
         let retain_cleanup_receipt = Arc::new(AtomicBool::new(false));
         let provider_parked = Arc::new(AtomicBool::new(false));
+        let provider_stopped = Arc::new(AtomicBool::new(false));
         let detached_work = Arc::new(DetachedDecision::default());
         let codex_parked_launch = captured_scope
             .as_ref()
@@ -367,7 +376,7 @@ impl LocalHandle {
             agent_addresses: agent_addresses.clone(),
             prompt_cache: prompt_cache.clone(),
             compaction_pending: compaction_pending.clone(),
-            courier_steerable: courier_steerable.clone(),
+            courier_steering: courier_steering.clone(),
             compaction_receipts: compaction_receipts.clone(),
             visible: visible.clone(),
             observe_next: observe_next.clone(),
@@ -376,6 +385,8 @@ impl LocalHandle {
             completed: completed.clone(),
             exited_recovery_queue: exited_recovery_queue.clone(),
             stopped_continuity: stopped_continuity.clone(),
+            stopped_mode_settled: stopped_mode_settled.clone(),
+            mode_refused: mode_refused.clone(),
             unanswered_mode: unanswered_mode.clone(),
             may_begin: may_begin.clone(),
             server_gone: server_gone.clone(),
@@ -393,6 +404,7 @@ impl LocalHandle {
             release_native: release_native.clone(),
             retain_cleanup_receipt: retain_cleanup_receipt.clone(),
             provider_parked: provider_parked.clone(),
+            provider_stopped: provider_stopped.clone(),
             detached_work: detached_work.clone(),
             #[cfg(target_os = "macos")]
             completed_descendants: completed_descendants.clone(),
@@ -425,6 +437,7 @@ impl LocalHandle {
             .spawn(move || {
                 let _owned_socket = owned_socket;
                 let mut actor = Actor {
+                    mode_refused,
                     restart: None,
                     launch_context: spec.execution.clone(),
                     launch_account_scope,
@@ -448,7 +461,7 @@ impl LocalHandle {
                     agent_addresses,
                     prompt_cache,
                     compaction_pending,
-                    courier_steerable,
+                    courier_steering,
                     compaction_receipts,
                     tracked_compaction: None,
                     pending_scheduled_turn: false,
@@ -503,6 +516,8 @@ impl LocalHandle {
                     waiting_fingerprint: None,
                     published_schedule: Default::default(),
                     published_commands: Vec::new(),
+                    published_left: None,
+                    published_fork: None,
                     published_error: None,
                     last_present: Instant::now(),
                     reads_on: false,
@@ -890,6 +905,11 @@ impl LocalHandle {
                 if parked {
                     actor.state.lock().unwrap_or_else(|p| p.into_inner()).provider_parked = true;
                 }
+                if had_provider && direct_closed && native_closed && !preserve_holder {
+                    for event in actor.adapter.settle_mode_at_exit() {
+                        actor.apply(event);
+                    }
+                }
                 if closed
                     && let Some(notice) = actor.adapter.unkept_change_at_exit()
                     && let Err(error) = actor.record_note(notice)
@@ -908,6 +928,9 @@ impl LocalHandle {
                 let without_usage = actor.adapter.execution_without_usage_at_exit();
                 let last_error =
                     super::execution::last_error_line(actor.stderr.make_contiguous());
+                if closed {
+                    provider_stopped.store(true, Ordering::Release);
+                }
                 for (run, update) in actor.execution.ended(
                     cancelled,
                     exit,
@@ -922,9 +945,12 @@ impl LocalHandle {
                 if matches!(
                     continuity,
                     super::super::protocol::StoppedContinuity::Antigravity(_)
+                        | super::super::protocol::StoppedContinuity::Codex(_)
                 ) {
                     *stopped_continuity.lock().unwrap_or_else(|p| p.into_inner()) = continuity;
                 }
+                stopped_mode_settled
+                    .store(actor.adapter.permission_mode_settled(), Ordering::Release);
                 *unanswered_mode.lock().unwrap_or_else(|p| p.into_inner()) =
                     actor.adapter.unanswered_permission_mode();
                 completed.store(native_closed && direct_closed, Ordering::Release);
@@ -1267,24 +1293,34 @@ impl LocalHandle {
         &self,
         command: ActorCommand,
     ) -> Result<delivery::Reply, Rejection> {
+        let chooses_mode = command.chooses_mode();
+        let refused = |reason: Rejection| {
+            if chooses_mode {
+                self.0.mode_refused.store(true, Ordering::Release);
+            }
+            reason
+        };
         if self.is_completed() || self.0.draining.load(Ordering::Acquire) {
-            return Err(Rejection::Refused(PROCESS_ENDED.into()));
+            return Err(refused(Rejection::Refused(PROCESS_ENDED.into())));
         }
         if self.0.stop.load(Ordering::Acquire) {
-            return Err(Rejection::Refused("Chat is closing".into()));
+            return Err(refused(Rejection::Refused("Chat is closing".into())));
         }
         let (reply, response) = crossbeam_channel::bounded(1);
         self.0
             .commands
             .try_send(CommandRequest::Actor(command, reply))
             .map_err(|error| {
-                let refusal = if error.is_full() {
-                    QueueRefusal::Full
+                if error.is_full() {
+                    Rejection::Refused(QueueRefusal::Full.into())
                 } else {
-                    QueueRefusal::Closed
-                };
-                Rejection::Refused(refusal.into())
+                    refused(Rejection::Refused(QueueRefusal::Closed.into()))
+                }
             })?;
+        // The worker may have emptied its queue just before this one came.
+        if chooses_mode && self.0.draining.load(Ordering::Acquire) {
+            self.0.mode_refused.store(true, Ordering::Release);
+        }
         self.wake();
         Ok(response)
     }
@@ -1712,9 +1748,53 @@ impl LocalHandle {
             .delegation_restrictions
             .clone()
     }
+    /// The mode in force, and the one that counts from the next turn.
+    pub(super) fn permission_modes(&self) -> (Option<String>, Option<String>) {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            state.permission_mode.clone(),
+            state.next_permission_mode.clone(),
+        )
+    }
+    /// The mode asked for last that the provider doesn't take.
+    pub(super) fn refused_permission_mode(&self) -> Option<String> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.refused_permission_mode.clone()
+    }
+    pub(super) fn left_to_do(&self) -> Option<(String, String)> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.session_id.clone().zip(state.left_to_do.clone())
+    }
+    pub(super) fn fork_made(&self) -> Option<crate::chat::ForkMade> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.fork_made.clone()
+    }
     pub(crate) fn waiting_content(&self) -> Option<crate::notifications::Content> {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         super::super::notification::waiting_content(state.title.as_deref(), state.open_requests())
+    }
+    /// Current activity, leading pending request ID, waiting notification
+    /// content, and resident generation sampled atomically under the
+    /// resident-state lock.
+    pub(crate) fn attention_state(
+        &self,
+    ) -> (
+        crate::agent::ActivityState,
+        Option<String>,
+        Option<crate::notifications::Content>,
+        u64,
+    ) {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        let activity = state.activity();
+        let leading_request_id =
+            crate::chat::leading_request(state.open_requests()).map(|request| request.id.clone());
+        let content = activity.waits_on_user().then(|| {
+            super::super::notification::notification_content(
+                &state,
+                crate::notifications::Kind::Waiting,
+            )
+        });
+        (activity, leading_request_id, content, state.generation)
     }
     /// Bounded resident metadata only; never reads or hydrates transcript pages.
     #[cfg(test)]
@@ -2112,6 +2192,10 @@ impl LocalHandle {
         self.0.completed.load(Ordering::Acquire)
     }
 
+    pub(crate) fn provider_confirmed_stopped(&self) -> bool {
+        !self.is_read_only_history() && self.0.provider_stopped.load(Ordering::Acquire)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn native_exit_pending(&self) -> bool {
         self.0.native_installed.load(Ordering::Acquire)
@@ -2210,7 +2294,7 @@ impl LocalHandle {
             *self.0.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(failure);
             error
         });
-        let generation = {
+        {
             let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
             state.native_continuity = super::super::NativeContinuity::ReconnectOnly;
             stop_snapshot_subagents(&mut state);
@@ -2218,13 +2302,19 @@ impl LocalHandle {
             if let Some(error) = error {
                 state.error = Some(error);
             }
+        }
+        // A provider that outlived its worker might have consumed its queue.
+        // Do not recover the actor's last unconfirmed copy of that input.
+        self.0.provider_stopped.store(true, Ordering::Release);
+        self.0.completed.store(true, Ordering::Release);
+        self.0.native_exit_pending.store(false, Ordering::Release);
+        // As after the worker's own exit: whoever read the chat before those
+        // flags reads it once more.
+        let generation = {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
             state.generation += 1;
             state.generation
         };
-        // A provider that outlived its worker might have consumed its queue.
-        // Do not recover the actor's last unconfirmed copy of that input.
-        self.0.completed.store(true, Ordering::Release);
-        self.0.native_exit_pending.store(false, Ordering::Release);
         drop(worker);
         (self.0.notify)(Update::Observed { generation });
         if self.0.visible.load(Ordering::Acquire) {
@@ -2281,6 +2371,14 @@ impl LocalHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    pub(super) fn stopped_mode_settled(&self) -> bool {
+        // Read last, and here rather than as the actor ends: a mode can be
+        // refused until the chat is started again.
+        self.is_completed()
+            && self.0.stopped_mode_settled.load(Ordering::Acquire)
+            && !self.0.mode_refused.load(Ordering::Acquire)
     }
 
     pub(super) fn unanswered_permission_mode(&self) -> Option<String> {
@@ -2486,7 +2584,11 @@ impl LocalHandle {
 
     /// Whether the actor last published that the courier may steer.
     pub(crate) fn courier_steerable(&self) -> bool {
-        self.0.courier_steerable.load(Ordering::Acquire)
+        self.0.courier_steering.now.load(Ordering::Acquire)
+    }
+    /// See [`Handle::takes_courier_steers`](handle::Handle::takes_courier_steers).
+    pub(crate) fn takes_courier_steers(&self) -> bool {
+        self.0.courier_steering.turns.load(Ordering::Acquire) && self.can_admit_work()
     }
     /// Pending questions and approvals, read without loading the transcript.
     pub(crate) fn requests(&self) -> Vec<super::super::Request> {
@@ -2793,6 +2895,7 @@ impl LocalHandle {
                     .to_owned();
             // Even if the panic happened after the completion publication,
             // repeated closes must preserve the uncertain teardown outcome.
+            self.0.provider_stopped.store(false, Ordering::Release);
             self.0.completed.store(false, Ordering::Release);
             *self.0.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
             return Err(error);
@@ -2825,6 +2928,7 @@ impl LocalHandle {
                     state.generation += 1;
                     state.generation
                 });
+                self.0.provider_stopped.store(true, Ordering::Release);
                 self.0.completed.store(true, Ordering::Release);
                 generation
             } else {
@@ -2843,6 +2947,7 @@ impl LocalHandle {
                     self.0.detached_work.holder(),
                 )?;
                 detached.take();
+                self.0.provider_stopped.store(true, Ordering::Release);
             }
         }
         if let Some(generation) = parked_generation {
