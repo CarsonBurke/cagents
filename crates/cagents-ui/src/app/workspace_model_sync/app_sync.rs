@@ -2976,7 +2976,7 @@ impl Cagents {
             .map(|pane| &pane.title)
             .into_iter()
             .chain(label)
-            .chain(agent.name.as_ref())
+            .chain(agent.name.as_ref().filter(|_| !automation))
             .find(|title| crate::names::normalize_card_name(title).is_some())
             .cloned()
             .unwrap_or_else(|| if automation { "Automation" } else { "Agent" }.into());
