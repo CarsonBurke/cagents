@@ -920,13 +920,25 @@ pub fn overflow_fade_x_with_rail<'a, Message: 'a>(
     fill: impl Fn(&Theme) -> cosmic::iced::Color + 'a,
     rail: f32,
 ) -> Element<'a, Message> {
+    overflow_fade_x_with_rail_rounded(content, fill, rail, cosmic::iced::border::Radius::from(0.0))
+}
+
+/// As [`overflow_fade_x_with_rail`], shaping the fade's outer corners to
+/// `radius` so horizontal fades inside a vertically clipped rounded frame stay
+/// inside its inner corner arcs.
+pub fn overflow_fade_x_with_rail_rounded<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    fill: impl Fn(&Theme) -> cosmic::iced::Color + 'a,
+    rail: f32,
+    radius: cosmic::iced::border::Radius,
+) -> Element<'a, Message> {
     Element::new(OverflowFade {
         content: content.into(),
         axis: Axis::Horizontal,
         fill: Box::new(fill),
         headers: false,
         rail,
-        radius: cosmic::iced::border::Radius::from(0.0),
+        radius,
     })
 }
 

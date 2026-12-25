@@ -428,7 +428,6 @@ impl ToolText {
         self.reader_identity
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn surface(
         &self,
         theme: crate::settings::SyntaxTheme,
@@ -439,7 +438,7 @@ impl ToolText {
         reader: Option<(scroll::Memory, Option<String>, u64)>,
         wrap: bool,
         surface: fn(&cosmic::Theme) -> iced::Color,
-        bottom_left_radius: f32,
+        frame_corner_radius: f32,
     ) -> Element<'static, Message> {
         let wrap = wrap && self.wraps;
         let reader =
@@ -489,6 +488,17 @@ impl ToolText {
         } else {
             design::with_horizontal_rail(base_padding)
         });
+        // Find reveals the matching source in the outer transcript. A nested
+        // viewport would otherwise keep a deep match hidden at its old offset.
+        let limit = limit.filter(|_| {
+            find.is_none()
+                || !find_navigation::tool_uncapped(target, self.reader_identity, &self.text)
+        });
+        let horizontal_radius = if limit.is_some() {
+            frame_corner_radius
+        } else {
+            0.0
+        };
         let body: Element<'static, Message> = if wrap {
             body.width(Length::Fill).into()
         } else {
@@ -499,14 +509,9 @@ impl ToolText {
                 logical_id,
                 reader.as_ref(),
                 surface,
+                horizontal_radius,
             )
         };
-        // Find reveals the matching source in the outer transcript. A nested
-        // viewport would otherwise keep a deep match hidden at its old offset.
-        let limit = limit.filter(|_| {
-            find.is_none()
-                || !find_navigation::tool_uncapped(target, self.reader_identity, &self.text)
-        });
         let Some((height, follows)) = limit else {
             return body;
         };
@@ -518,7 +523,7 @@ impl ToolText {
             logical_id,
             reader,
             surface,
-            bottom_left_radius,
+            frame_corner_radius,
         )
     }
 
@@ -531,6 +536,7 @@ impl ToolText {
         logical_id: Option<u64>,
         reader: Option<&(scroll::Memory, Option<String>, u64)>,
         surface: fn(&cosmic::Theme) -> iced::Color,
+        bottom_corner_radius: f32,
     ) -> Element<'static, Message> {
         let body = scroll::minimum_width(body, previous_width);
         let mut horizontal = widget::scrollable(body)
@@ -548,10 +554,16 @@ impl ToolText {
                 scroll::reader_key(identity, scroll::ReaderAxis::Horizontal),
             ));
         }
-        let horizontal = crate::interaction::overflow_fade_x_with_rail(
+        let radius = iced::border::Radius {
+            bottom_left: bottom_corner_radius,
+            bottom_right: bottom_corner_radius,
+            ..iced::border::Radius::from(0.0)
+        };
+        let horizontal = crate::interaction::overflow_fade_x_with_rail_rounded(
             horizontal,
             surface,
             design::SCROLLBAR_GUTTER,
+            radius,
         );
         match reader {
             Some((memory, context, identity)) => scroll::block_source(
@@ -568,7 +580,6 @@ impl ToolText {
 
     /// `body` within `height`, scrolling down and following its end when
     /// `follows`.
-    #[allow(clippy::too_many_arguments)]
     fn bounded(
         &self,
         body: Element<'static, Message>,
