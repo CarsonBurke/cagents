@@ -1,5 +1,7 @@
-//! What a diff keeps of the rows it has mounted as it scrolls and unfolds.
+//! What a diff keeps of the rows it has mounted as it scrolls, unfolds and is
+//! laid out again.
 use super::tests::{staged_text_diff, working_diff_runtime};
+use super::view::{DIFF_PAGES_BUILT, DiffMount, Unsettled};
 use super::*;
 use crate::text_selection::SHAPED;
 use cosmic::iced::advanced::widget::{Operation, Tree, operation};
@@ -26,12 +28,27 @@ impl Pane {
     /// Lays `element` out, with how many lines of code that shaped.
     fn lay_out(&mut self, element: &mut Element<'_, RepositoryAction>) -> (layout::Node, usize) {
         let before = SHAPED.get();
-        let node = element.as_widget_mut().layout(
+        let node = self.lay_out_in(SIZE, element);
+        (node, SHAPED.get() - before)
+    }
+
+    fn lay_out_in(
+        &mut self,
+        size: Size,
+        element: &mut Element<'_, RepositoryAction>,
+    ) -> layout::Node {
+        element.as_widget_mut().layout(
             &mut self.tree,
             &self.renderer,
-            &layout::Limits::new(Size::ZERO, SIZE),
-        );
-        (node, SHAPED.get() - before)
+            &layout::Limits::new(Size::ZERO, size),
+        )
+    }
+
+    /// How many times laying `element` out in `size` built its rows.
+    fn builds(&mut self, size: Size, element: &mut Element<'_, RepositoryAction>) -> usize {
+        let before = DIFF_PAGES_BUILT.get();
+        self.lay_out_in(size, element);
+        DIFF_PAGES_BUILT.get() - before
     }
 }
 
@@ -210,4 +227,129 @@ fn focus_stays_on_its_control_as_rows_mount_above_it() {
         .map(|(id, place, _)| (id, place.y))
         .collect();
     assert_eq!(focused, [(id, place.y)]);
+}
+
+/// Lays `element`, which reads its scroll position from `seen`, out through
+/// everything that can change under one view.
+fn assert_built_only_for_a_change(
+    mut element: Element<'_, RepositoryAction>,
+    seen: &Cell<Option<DiffScrollSeen>>,
+    line: f32,
+) {
+    let at = |offset, horizontal| {
+        seen.set(Some(DiffScrollSeen {
+            offset,
+            height: SIZE.height,
+            horizontal,
+        }));
+    };
+    at(0.0, 0.0);
+    let mut pane = Pane::new(&element);
+    assert_eq!(pane.builds(SIZE, &mut element), 1);
+    assert_eq!(pane.builds(SIZE, &mut element), 0, "laid out again");
+    at(0.1 * line, 0.0);
+    assert_eq!(pane.builds(SIZE, &mut element), 0, "within a line");
+    at(30.0 * line, 0.0);
+    assert_eq!(pane.builds(SIZE, &mut element), 1, "other lines");
+    at(30.0 * line, 40.0);
+    assert_eq!(pane.builds(SIZE, &mut element), 1, "sideways");
+    let shorter = Size::new(SIZE.width, SIZE.height - 100.0);
+    assert_eq!(pane.builds(shorter, &mut element), 1, "shorter");
+    let narrower = Size::new(SIZE.width - 100.0, shorter.height);
+    assert_eq!(pane.builds(narrower, &mut element), 1, "narrower");
+    assert_eq!(pane.builds(narrower, &mut element), 0, "laid out again");
+}
+
+#[test]
+fn a_diff_is_built_again_only_when_something_it_shows_changes() {
+    // Long enough to scroll sideways.
+    let long = |text: String| text.replace(' ', &" word".repeat(80));
+    let before = long(lines(400, |_| false));
+    let after = long(lines(400, |_| true));
+    for mode in MODES {
+        let card = CardId::new();
+        let (mut runtime, identity) = working_diff_runtime(card, &before, &after);
+        runtime.diff_mode = mode;
+        assert_built_only_for_a_change(
+            diff(&runtime, card),
+            &runtime.diff_scroll_seen,
+            runtime.diff_typography().line_height,
+        );
+
+        let comparison = DiskComparison {
+            identity,
+            revision: 0,
+            disk_hash: blake3::hash(before.as_bytes()),
+            state: DiffState::ready(staged_text_diff(crate::diff_view::build_diff(
+                &before, &after,
+            ))),
+            viewport: ListViewport::default(),
+            horizontal: 0.0,
+            scroll_id: widget::Id::unique(),
+            scroll_seen: Cell::new(None),
+        };
+        assert_built_only_for_a_change(
+            disk_comparison_view(card, &runtime, &comparison),
+            &comparison.scroll_seen,
+            DIFF_ROW_HEIGHT,
+        );
+    }
+}
+
+/// Each thing a page reads tells two pages apart, including those a test
+/// can't change under a view because the whole process shares them.
+#[test]
+fn a_page_differs_when_any_one_thing_it_reads_does() {
+    let page = DiffMount {
+        theme: cosmic::Theme::dark(),
+        font: Font::DEFAULT,
+        code_width: 100.0,
+        horizontal: 0.0,
+        viewport_height: 600.0,
+        visible: VisibleRows {
+            start: 0,
+            end: 40,
+            top_space: 0.0,
+            bottom_space: 900.0,
+        },
+        cards: None,
+    };
+    assert_eq!(page, page.clone());
+    let discussed = DiffMount {
+        cards: Some(Unsettled),
+        ..page.clone()
+    };
+    assert_ne!(discussed, discussed.clone(), "discussions are never kept");
+    for changed in [
+        DiffMount {
+            theme: cosmic::Theme::light(),
+            ..page.clone()
+        },
+        DiffMount {
+            font: Font::MONOSPACE,
+            ..page.clone()
+        },
+        DiffMount {
+            code_width: 101.0,
+            ..page.clone()
+        },
+        DiffMount {
+            horizontal: 1.0,
+            ..page.clone()
+        },
+        DiffMount {
+            viewport_height: 601.0,
+            ..page.clone()
+        },
+        DiffMount {
+            visible: VisibleRows {
+                end: 41,
+                ..page.visible
+            },
+            ..page.clone()
+        },
+        discussed,
+    ] {
+        assert_ne!(changed, page);
+    }
 }
