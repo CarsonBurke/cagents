@@ -101,6 +101,12 @@ pub enum HostedTerminalStartError {
     /// writes then.
     #[error("Cagents couldn't start its background service. {DISK_FULL}")]
     DiskFull,
+    /// The daemon refuses projects and chats that only a newer release can use.
+    /// Trying again meets the same refusal.
+    #[error(
+        "A newer version of cagents saved your projects and chats, and this version can't open them. Nothing was changed. Install the latest version of cagents, then open it again."
+    )]
+    NewerStore,
     /// The daemon refuses a checkpoint an update left partway, whose replay
     /// could start a second program on a conversation. Trying again meets the
     /// same refusal.
@@ -372,7 +378,7 @@ fn ensure_daemon_ready_at(
         })?;
         // Setting an interrupted update aside makes no room, so a full disk is
         // said first.
-        let error = name_full_disk(error, crate::instance::data_disk_is_full);
+        let error = name_full_disk(name_newer_store(error), crate::instance::data_disk_is_full);
         Err(name_interrupted_update(error, || {
             // An update still at work recovers from this on its own.
             if launch_is_updating(socket).map_err(|error| error.to_string())? {
@@ -427,6 +433,18 @@ fn ended_while_starting(error: &HostedTerminalStartError) -> bool {
         HostedTerminalStartError::HostExited { .. } => true,
         HostedTerminalStartError::HostProtocol(error) => error.is_connection_closed(),
         _ => false,
+    }
+}
+
+fn name_newer_store(error: HostedTerminalStartError) -> HostedTerminalStartError {
+    match &error {
+        HostedTerminalStartError::HostExited { status, .. }
+            if status.code() == Some(i32::from(crate::daemon::NEWER_STORE_EXIT)) =>
+        {
+            tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; a newer version saved what it opens");
+            HostedTerminalStartError::NewerStore
+        }
+        _ => error,
     }
 }
 
