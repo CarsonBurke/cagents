@@ -1764,6 +1764,8 @@ impl Action {
             | Self::RetryParkedStop(..)
             | Self::HistoryViewportChanged(..)
             | Self::ReadingMoved(..)
+            // The person pressed the edit earlier; this is its wait ending.
+            | Self::OpenHeldEdit
             // Closing what is open is never refused.
             | Self::DismissPicker(..) => false,
         }
