@@ -685,6 +685,9 @@ pub struct State<Highlighter: text::Highlighter> {
     preedit: Option<input_method::Preedit>,
     last_click: Option<mouse::Click>,
     drag_click: Option<mouse::click::Kind>,
+    /// cagents: a drag ended here and its selection has yet to become the
+    /// primary selection.
+    drag_finished: bool,
     modifiers: keyboard::Modifiers,
     partial_scroll: f32,
     last_theme: RefCell<Option<String>>,
@@ -771,6 +774,7 @@ where
             preedit: None,
             last_click: None,
             drag_click: None,
+            drag_finished: false,
             modifiers: keyboard::Modifiers::default(),
             partial_scroll: 0.0,
             last_theme: RefCell::default(),
@@ -791,6 +795,7 @@ where
         let state = tree.state.downcast_mut::<State<Highlighter>>();
         if self.on_edit.is_none() || state.content_id != self.content.id {
             state.pending_paste.clear();
+            state.drag_finished = false;
             state.content_id = self.content.id;
         }
     }
@@ -965,6 +970,15 @@ where
                 }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
+                // cagents: the content holds all of the drag by now.
+                if std::mem::take(&mut state.drag_finished)
+                    && let Some(selection) = self
+                        .content
+                        .selection()
+                        .filter(|selection| !selection.is_empty())
+                {
+                    clipboard.write(clipboard::Kind::Primary, selection);
+                }
                 if state.focus.is_some() {
                     for text in state.pending_paste.drain_ready() {
                         shell.publish(on_edit(Action::Edit(Edit::Paste(
@@ -1030,6 +1044,7 @@ where
                     } else {
                         click.kind()
                     });
+                    state.drag_finished = false;
 
                     shell.publish(on_edit(action));
                     shell.capture_event();
@@ -1040,14 +1055,12 @@ where
                 Update::Release => {
                     // A finished selection becomes the primary selection.
                     // Every editor hears the release; only the one the press
-                    // was in may publish.
-                    if state.drag_click.take().is_some()
-                        && let Some(selection) = self
-                            .content
-                            .selection()
-                            .filter(|selection| !selection.is_empty())
-                    {
-                        clipboard.write(clipboard::Kind::Primary, selection);
+                    // was in may publish. The drag's last steps can still be
+                    // messages the application has yet to apply, so it is
+                    // read at the next frame.
+                    if state.drag_click.take().is_some() {
+                        state.drag_finished = true;
+                        shell.request_redraw();
                     }
                 }
                 Update::PastePrimary(position) => {

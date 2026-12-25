@@ -1026,12 +1026,17 @@ mod tests {
             &cosmic::iced::widget::text_editor(&content).on_action(|action| action)
                 as &dyn Widget<Action, Theme, Renderer>,
         );
-        let mut send = |content: &mut text_editor::Content<Renderer>, x, event| {
-            let actions = {
+        // The application hears of what arrived together once all of it has.
+        let mut together = |content: &mut text_editor::Content<Renderer>,
+                            events: Vec<(f32, Event)>| {
+            let mut actions = Vec::new();
+            {
                 let mut editor =
                     cosmic::iced::widget::text_editor(&*content).on_action(|action| action);
-                point(&mut editor, &mut tree, &mut primary, x, event)
-            };
+                for (x, event) in events {
+                    actions.extend(point(&mut editor, &mut tree, &mut primary, x, event));
+                }
+            }
             for action in &actions {
                 content.perform(action.clone());
             }
@@ -1041,15 +1046,29 @@ mod tests {
 
         // A release that ends no press here publishes nothing.
         content.perform(Action::SelectAll);
-        assert_eq!(send(&mut content, 1.0, released()).1, "before");
+        together(&mut content, vec![(1.0, released())]);
+        assert_eq!(together(&mut content, vec![(1.0, redraw())]).1, "before");
 
-        send(&mut content, 1.0, pressed(mouse::Button::Left));
-        send(&mut content, 390.0, moved(390.0));
-        assert_eq!(send(&mut content, 390.0, released()).1, "one line");
+        // Nor does a click, which drops what was selected.
+        let click = vec![(200.0, pressed(mouse::Button::Left)), (200.0, released())];
+        together(&mut content, click);
+        assert_eq!(together(&mut content, vec![(200.0, redraw())]).1, "before");
 
-        let (actions, _) = send(&mut content, 390.0, pressed(mouse::Button::Middle));
+        // The end of a drag that comes with its release is selected too.
+        together(&mut content, vec![(1.0, pressed(mouse::Button::Left))]);
+        together(
+            &mut content,
+            vec![(390.0, moved(390.0)), (390.0, released())],
+        );
+        assert_eq!(
+            together(&mut content, vec![(390.0, redraw())]).1,
+            "one line"
+        );
+
+        let middle = vec![(390.0, pressed(mouse::Button::Middle))];
+        let (actions, _) = together(&mut content, middle);
         assert!(matches!(actions[..], [Action::Click(_)]), "{actions:?}");
-        let (actions, _) = send(&mut content, 390.0, redraw());
+        let (actions, _) = together(&mut content, vec![(390.0, redraw())]);
         assert!(
             matches!(actions[..], [Action::Edit(Edit::Paste(_))]),
             "{actions:?}"
@@ -1059,8 +1078,9 @@ mod tests {
         // A double click where there is no text to select publishes nothing.
         let mut empty = text_editor::Content::with_text("");
         for _ in 0..2 {
-            send(&mut empty, 1.0, pressed(mouse::Button::Left));
-            assert_eq!(send(&mut empty, 1.0, released()).1, "one line");
+            let click = vec![(1.0, pressed(mouse::Button::Left)), (1.0, released())];
+            together(&mut empty, click);
+            assert_eq!(together(&mut empty, vec![(1.0, redraw())]).1, "one line");
         }
     }
 
