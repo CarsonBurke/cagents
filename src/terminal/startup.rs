@@ -359,8 +359,8 @@ fn ensure_daemon_ready_at(
     pause: Option<&NewerStorePause>,
 ) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
     let reached = match connect_remaining_daemon(socket) {
-        Err(HostedTerminalStartError::HostIncompatible { .. })
-            if replaced_left_behind_daemon(socket)? =>
+        Ok(None) | Err(HostedTerminalStartError::HostIncompatible { .. })
+            if finished_package_upgrade(socket)? =>
         {
             connect_remaining_daemon(socket)
         }
@@ -444,10 +444,11 @@ fn ensure_daemon_ready_at(
     }
 }
 
-/// Whether this version's daemon took the place of the one at `socket`, which
-/// a package manager left running when it put this version over that one's.
-fn replaced_left_behind_daemon(socket: &Path) -> Result<bool, HostedTerminalStartError> {
-    if !daemon_socket_path().is_ok_and(|own| own == socket) {
+/// Whether this version's daemon just took the place of the one at `socket`,
+/// which a package manager left running when it put this version over that
+/// one's.
+fn finished_package_upgrade(socket: &Path) -> Result<bool, HostedTerminalStartError> {
+    if !super::ipc::local_daemon_socket_path().is_ok_and(|own| own == socket) {
         return Ok(false);
     }
     crate::update::finish_package_upgrade()
