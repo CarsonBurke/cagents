@@ -1623,25 +1623,38 @@ pub fn focus_unless_held_outside<Message: Clone + Send + 'static>(
 /// Returns the keyboard to `target` when no widget in the window holds it,
 /// as after the window is activated with nothing focused. A control that
 /// kept focus while the window was away keeps it.
-pub fn focus_if_unheld<Message: Send + 'static>(target: widget::Id) -> Task<Message> {
+pub fn focus_if_unheld<Message: Clone + Send + 'static>(target: widget::Id) -> Task<Message> {
+    focus_if_unheld_or(target, None)
+}
+
+/// As [`focus_if_unheld`], and tells `held_elsewhere` when a control other
+/// than `target` keeps the keyboard.
+pub fn focus_if_unheld_or<Message: Clone + Send + 'static>(
+    target: widget::Id,
+    held_elsewhere: Option<Message>,
+) -> Task<Message> {
     use cosmic::iced::advanced::widget::operation::{self, Outcome, focusable};
     use cosmic::iced::core::id::IdEq;
 
-    struct Probe {
+    struct Probe<Message> {
         target: widget::Id,
         held: bool,
+        held_elsewhere: bool,
         target_mounted: bool,
+        report: Option<Message>,
     }
 
-    impl<Message: Send + 'static> Operation<Message> for Probe {
+    impl<Message: Clone + Send + 'static> Operation<Message> for Probe<Message> {
         fn focusable(
             &mut self,
             id: Option<&widget::Id>,
             _bounds: Rectangle,
             state: &mut dyn operation::Focusable,
         ) {
-            self.target_mounted |= id.is_some_and(|id| IdEq::eq(&id.0, &self.target.0));
+            let target = id.is_some_and(|id| IdEq::eq(&id.0, &self.target.0));
+            self.target_mounted |= target;
             self.held |= state.is_focused();
+            self.held_elsewhere |= !target && state.is_focused();
         }
 
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
@@ -1651,6 +1664,8 @@ pub fn focus_if_unheld<Message: Send + 'static>(target: widget::Id) -> Task<Mess
         fn finish(&self) -> Outcome<Message> {
             if self.target_mounted && !self.held {
                 Outcome::Chain(Box::new(focusable::focus(self.target.clone())))
+            } else if self.held_elsewhere {
+                self.report.clone().map_or(Outcome::None, Outcome::Some)
             } else {
                 Outcome::None
             }
@@ -1660,7 +1675,9 @@ pub fn focus_if_unheld<Message: Send + 'static>(target: widget::Id) -> Task<Mess
     cosmic::iced::advanced::widget::operate(Probe {
         target,
         held: false,
+        held_elsewhere: false,
         target_mounted: false,
+        report: held_elsewhere,
     })
 }
 

@@ -537,6 +537,13 @@ wrap_life_span_handler! {
             let url = text(target_url).filter(|url| !url.is_empty());
             // The person's page has its window, in a pane the UI then shows.
             if !self.pane.1 {
+                // A page opens one by the person's press or key, which counts
+                // for a few seconds, and never by itself: a pane takes room in
+                // the workspace and may take the keyboard. Chrome's own popup
+                // blocker doesn't run for these browsers.
+                if user_gesture == 0 {
+                    return 1;
+                }
                 let (Some(window), Some(client), Some(settings)) = (window_info, client, settings)
                 else {
                     return 1;

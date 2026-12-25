@@ -23,7 +23,7 @@ REPOSITORY = Path(__file__).resolve().parent.parent
 SCRIPT = REPOSITORY / "scripts" / "fixture-workspace"
 sys.path.insert(0, str(REPOSITORY / "scripts"))
 
-from fixture_workspace import apply, claude, codex, content, profiles  # noqa: E402
+from fixture_workspace import apply, claude, codex, codex_check, content, profiles  # noqa: E402
 from fixture_workspace.generate import OWNER, PLAN_FORMAT  # noqa: E402
 from fixture_workspace.workspace import Planner  # noqa: E402
 
@@ -685,6 +685,32 @@ class WriterLocks(unittest.TestCase):
             finally:
                 for file in held:
                     file.close()
+
+
+class CodexReadBack(unittest.TestCase):
+    def test_an_answer_that_arrives_with_another_line_is_read(self):
+        with tempfile.TemporaryDirectory(prefix="fixture-workspace-", dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            sessions = Path(home, ".codex/sessions/2026/01/01")
+            sessions.mkdir(parents=True)
+            name = "rollout-019e0000-0000-7000-8000-000000000001.jsonl"
+            (sessions / name).write_text('{"type":"task_started"}\n')
+            peer = Path(home, "codex")
+            # Every answer comes in one write with a notification before it.
+            peer.write_text(textwrap.dedent(f"""\
+                #!{sys.executable}
+                import json, os, sys
+                if sys.argv[1:] == ["--version"]:
+                    sys.exit(print("codex 0"))
+                for line in sys.stdin:
+                    request = json.loads(line)
+                    if "id" in request:
+                        answer = {{"id": request["id"], "result": {{"thread": {{"turns": [{{}}]}}}}}}
+                        os.write(1, (json.dumps({{"method": "notice"}}) + "\\n" + json.dumps(answer) + "\\n").encode())
+            """))
+            peer.chmod(0o755)
+            said = []
+            self.assertEqual(codex_check.check(home, home, codex=str(peer), limit=2, log=said.append), [], said)
 
 
 if __name__ == "__main__":
