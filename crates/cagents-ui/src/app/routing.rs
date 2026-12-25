@@ -235,7 +235,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         }
         Message::Repository(action) => !action.allowed_while_modal(),
         Message::TerminalFind(action) => !matches!(action, terminal_ui::Action::ConfirmPaste(..) | terminal_ui::Action::Focus(..) | terminal_ui::Action::CloseContext(..) | terminal_ui::Action::DismissContext(..) | terminal_ui::Action::Refresh(..)),
-        Message::ChatUi(action) => !action.allowed_while_modal(),
+        Message::ChatUi(action) => action.is_from_reader(),
         // The pointer's coming and going is reported whatever is open, so a
         // hover or a hold it ended does not outlast the dialog.
         Message::ChromeUi(action) => !matches!(

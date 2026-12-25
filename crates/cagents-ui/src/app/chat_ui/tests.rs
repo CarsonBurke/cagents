@@ -736,16 +736,16 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
     );
     // Its controls sit under a dialog like the rest of the pane, while the
     // dialog viewer's are the dialog's own.
-    assert!(!Action::Image(viewer, images::ImageCommand::Copy).allowed_while_modal());
+    assert!(Action::Image(viewer, images::ImageCommand::Copy).is_from_reader());
     assert!(
-        Action::Image(
+        !Action::Image(
             images::ImageRef::Viewer(images::ViewerHost::Dialog, shown.id()),
             images::ImageCommand::Copy
         )
-        .allowed_while_modal()
+        .is_from_reader()
     );
-    assert!(Action::ImageCopied(text_copy::Intent::begin(), Ok(None)).allowed_while_modal());
-    assert!(!Action::Image(preview, images::ImageCommand::Copy).allowed_while_modal());
+    assert!(!Action::ImageCopied(text_copy::Intent::begin(), Ok(None)).is_from_reader());
+    assert!(Action::Image(preview, images::ImageCommand::Copy).is_from_reader());
 
     // Ctrl+C in the viewer copies the image it shows, by physical key on
     // any layout (here Cyrillic), once per press rather than per repeat.
@@ -909,13 +909,13 @@ fn image_loads_ignore_replaced_items_and_retired_runtime_generations() {
             .is_none()
     );
     assert!(
-        Action::ImageLoaded(
+        !Action::ImageLoaded(
             target,
             image("/unused"),
             0,
             images::Loaded::Unavailable.into()
         )
-        .allowed_while_modal()
+        .is_from_reader()
     );
 }
 #[test]
@@ -30800,11 +30800,14 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
     // The device refuses - its provider reports no sign-in, say. The
     // offer stays, with what refused it.
     let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
+    // The answer is heard under a dialog opened while it was on its way.
+    app.settings_ui.reset_confirm = true;
     let _ = app.update(Message::ChatUi(Action::AccountRestored(
         card,
         request,
         Err("Codex reports no sign-in for this account, so it was not restored.".into()),
     )));
+    app.settings_ui.reset_confirm = false;
     assert_eq!(
         app.chat_ui.restorable_accounts.get(&card).map(|offer| (
             offer.provider,
@@ -30863,6 +30866,22 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
         Some(&home.to_str().unwrap().to_owned()),
         "the chat starts again on its own account"
     );
+
+    // While an update is prepared the account comes back, and nothing starts
+    // for the update to cut off.
+    refuse(&mut app, &source, Some(removed));
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
+    app.window_exit.update_prepared = true;
+    let _ = app.update(Message::ChatUi(Action::AccountRestored(
+        card,
+        request,
+        Ok(Box::new(crate::account::remote::RestoredHome {
+            registry: restored(),
+            restored: crate::account::registry::Restored::Listed,
+        })),
+    )));
+    assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    assert!(app.chat_ui.attempt(card).is_none());
     assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(source));
 }
 
@@ -35189,20 +35208,20 @@ fn file_review_replies_finish_while_modal_input_is_blocked() {
         generation: 1,
     };
     assert!(
-        Action::ChangesLoaded(
+        !Action::ChangesLoaded(
             target,
             1,
             Err("reply".into()),
             Arc::from([]),
             crate::settings::SyntaxTheme::default(),
         )
-        .allowed_while_modal()
+        .is_from_reader()
     );
     assert!(
-        Action::ChangedFileResolved(target, 1, "/reported".into(), Err("reply".into()))
-            .allowed_while_modal()
+        !Action::ChangedFileResolved(target, 1, "/reported".into(), Err("reply".into()))
+            .is_from_reader()
     );
-    assert!(!Action::OpenChangedFile(target, "/reported".into()).allowed_while_modal());
+    assert!(Action::OpenChangedFile(target, "/reported".into()).is_from_reader());
 }
 #[test]
 fn composer_actions_navigate_dismiss_and_ignore_stale_targets() {

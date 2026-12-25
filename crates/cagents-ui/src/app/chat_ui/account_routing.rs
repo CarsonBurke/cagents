@@ -1061,9 +1061,10 @@ impl Cagents {
         self.status = Some(
             TransientNotice::success(Raised::Asked, notice).with_key(NoticeKey::ChatAttach(card)),
         );
-        if self.workspace_holds_chat_start(card) {
+        if self.window_exit.update_prepared || self.workspace_holds_chat_start(card) {
             // Restoring account files is independent. A new provider needs a
-            // separate explicit Send or Retry once the writer returns.
+            // separate explicit Send or Retry once the writer returns, or the
+            // update doesn't go ahead.
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
                 && runtime.is_draft()
             {

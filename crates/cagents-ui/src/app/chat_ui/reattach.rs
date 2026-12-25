@@ -2113,7 +2113,7 @@ mod tests {
         let card = live_chat(&mut app, Some("thread"));
         lose(&mut app, card, Instant::now() - DELAYS[0]);
         let out = app.chat_ui.reattach.wake.expect("a timer is out");
-        assert!(Action::ReattachDue(out).allowed_while_modal());
+        assert!(!Action::ReattachDue(out).is_from_reader());
         let replaced = out - Duration::from_millis(1);
         drop(app.update(Message::ChatUi(Action::ReattachDue(replaced))));
         assert!(attempt(&app, card).is_none());

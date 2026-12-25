@@ -334,6 +334,11 @@ impl Cagents {
         let pasted =
             self.handle_chat_ui(Action::Composer(target, text_editor::Action::Edit(pasted)));
         self.persist();
+        // The words are read off the UI thread, so a dialog may have opened
+        // since they were asked for, and it keeps the keyboard.
+        if !self.card_holds_keyboard(target.card) {
+            return pasted;
+        }
         Task::batch([
             pasted,
             iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))

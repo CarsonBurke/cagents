@@ -186,15 +186,36 @@ impl Cagents {
         result: Result<Destination, String>,
     ) -> Task<Message> {
         match result {
+            Ok(Destination::Saved(_) | Destination::Window(..))
+                if self.window_exit.update_prepared =>
+            {
+                self.chat_ui.filed_turn.forget();
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    "An update is being prepared. Open the session link again if it doesn't go ahead.",
+                ));
+                Task::none()
+            }
             Ok(Destination::Local(session)) => self.update_notifications(
                 notification_ui::Action::Activated(crate::notifications::Target::Session(session)),
             ),
             Ok(Destination::Saved(entry)) => {
-                if self.modal_is_open() {
+                // The answer can come long after the click, and opening a pane
+                // would take the keyboard from what was opened meanwhile.
+                let first = if self.modal_is_open() {
+                    Some("Finish the open dialog")
+                } else if self.chrome_ui.is_renaming() {
+                    Some("Finish or cancel the rename")
+                } else if self.chrome_ui.is_open() {
+                    Some("Close the open menu")
+                } else {
+                    None
+                };
+                if let Some(first) = first {
                     self.chat_ui.filed_turn.forget();
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "Finish the open dialog, then open the session link again.",
+                        format!("{first}, then open the session link again."),
                     ));
                     self.activate_main_window(None)
                 } else {
@@ -329,6 +350,49 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(destination, Destination::Local(id) if id == session));
+    }
+
+    /// A link is looked up on every device, so its answer can find a menu or a
+    /// rename opened since. It leaves that alone, and says what to do.
+    #[test]
+    fn a_link_resolved_under_a_menu_or_rename_says_so_and_leaves_it_open() {
+        use super::super::tests::{chat_runtime, live_chat};
+        let open: [(fn(&mut Cagents, CardId), &str); 3] = [
+            (
+                |app, _| drop(app.update_chrome(chrome_ui::Action::ToggleNewTab)),
+                "Close the open menu, then open the session link again.",
+            ),
+            (
+                |app, card| drop(app.update_chrome(chrome_ui::Action::Rename(card))),
+                "Finish or cancel the rename, then open the session link again.",
+            ),
+            (
+                |app, _| app.window_exit.update_prepared = true,
+                "An update is being prepared. Open the session link again if it doesn't go ahead.",
+            ),
+        ];
+        for (open, says) in open {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat(&mut app, Some("link"));
+            let mut session = chat_runtime(&app, card).session.clone();
+            session.id = TerminalId::new();
+            open(&mut app, card);
+            let covered = app.chrome_ui.is_open();
+            let cards = app.durable.cards.len();
+            let saved = crate::persistence::SavedConversation {
+                card: CardId::new(),
+                title: String::new(),
+                session,
+                open: false,
+                updated_at_unix_ms: 0,
+            };
+            drop(app.update(Message::ChatUi(Action::SessionResolved(Ok(
+                Destination::Saved(Box::new(saved)),
+            )))));
+            assert_eq!(app.status.as_ref().unwrap().message, says);
+            assert_eq!(app.durable.cards.len(), cards);
+            assert_eq!(app.chrome_ui.is_open(), covered);
+        }
     }
 
     // Activation tokens are a Wayland protocol.

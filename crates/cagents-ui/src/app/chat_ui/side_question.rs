@@ -823,7 +823,14 @@ mod tests {
                 .current
                 .id
                 .clone();
-            drop(app.handle_chat_ui(Action::SideQuestionSent(target, id.clone(), sent)));
+            // It is heard under a dialog opened while it was on its way.
+            app.settings_ui.reset_confirm = true;
+            drop(app.update(Message::ChatUi(Action::SideQuestionSent(
+                target,
+                id.clone(),
+                sent,
+            ))));
+            app.settings_ui.reset_confirm = false;
             (target, id)
         };
         for unconfirmed in [
