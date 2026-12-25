@@ -688,18 +688,18 @@ def comes_true(condition, seconds):
 
 
 def chat_to_open(seen):
-    """The words by which a click finds one chat in the list of a window, read from its picture."""
-    texts = re.findall(r'"([^"\n]*)"', seen)
-    for kind in ("Initial check for", "Work of"):  # chat-1 is in chat-10 too
-        for words in re.findall(rf"{kind} \w+-\d+", seen):
-            if sum(words in text for text in texts) == 1:
-                return words
-    raise RuntimeError(f"the window lists no chat: {texts}")
+    """Which of the texts `seen` in a window is a chat in its list, and what that chat is called."""
+    for kind in ("Initial check for", "Work of"):
+        for reference, text in seen.items():
+            if found := re.search(rf"{kind} (\w+-\d+)", text):
+                return reference, found[1]
+    raise RuntimeError(f"the window lists no chat: {list(seen.values())}")
 
 
 def chat_trouble(seen, over):
-    """What is wrong with the chat in a window, read from its picture. It may still be trying unless all is `over`."""
-    if says := re.search(r"Could not reconnect[^\n\"]*|\bDisconnected\b" + (r"|\bReconnecting\b" if over else ""), seen):
+    """What is wrong with the chat in a window that shows these texts. It may still be trying unless all is `over`."""
+    seen = "\n".join(seen.values())
+    if says := re.search(r"Could not reconnect.*|\bDisconnected\b" + (r"|\bReconnecting\b" if over else ""), seen):
         return f"says {says[0]!r}"
     return "shows nothing of it" if over and not re.search(r"Completed prompt|step-\d", seen) else None
 
@@ -1553,10 +1553,13 @@ class InstalledProof(Proof):
         super().seed_workload()
         if self.windows:
             # The window has only heard of the agents so far. Now it shows one, as whoever started it would.
-            words = chat_to_open(self.rehearse("drive", "observe"))
-            self.rehearse("drive", "click", words)
-            self.windows.wait_for(lambda titles: any(words.split()[-1] in title for title in titles),
-                                  f"{words.split()[-1]} in the window")
+            reference, name = chat_to_open(self.seen())
+            self.rehearse("drive", "click", "--stale-ok", reference)
+            self.windows.wait_for(lambda titles: any(name in title for title in titles), f"{name} in the window")
+
+    def seen(self):
+        """The texts on the private desktop, each by the reference a click takes."""
+        return {text["ref"]: text["text"] for text in json.loads(self.rehearse("drive", "--json", "observe"))["runs"]}
 
     def before_chats(self):
         """Open a window, so that it is there when agents are started from the command line."""
@@ -1632,13 +1635,13 @@ class InstalledProof(Proof):
 
         def connected():
             nonlocal trouble
-            trouble = chat_trouble(self.rehearse("drive", "observe"), over)
+            trouble = chat_trouble(self.seen(), over)
             return not trouble
         try:
             if not comes_true(connected, 20.0 if over else 0.0):
                 self.record_failure("chat_not_reconnected", "windows", f"the window with a chat {trouble}",
                                     kill_index=kill_index)
-        except (RuntimeError, subprocess.SubprocessError) as error:
+        except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
             self.record_failure("window_unread", "harness", str(error), kill_index=kill_index)
 
     def window_versions(self, watchers=False):
