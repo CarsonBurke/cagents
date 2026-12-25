@@ -258,6 +258,10 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
         resets_at: None,
         ..session.clone()
     };
+    let passed = UsageWindow {
+        resets_at: Some(0),
+        ..session.clone()
+    };
     for narrow in [false, true] {
         let texts = rendered_texts(session_meter(session, narrow), METER_WIDTH);
         let warns = if narrow {
@@ -270,6 +274,9 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
             !texts.iter().any(|text| text.contains("low")),
             "{narrow}: {texts:?}"
         );
+        // A reading may still carry a reset that has passed.
+        let texts = rendered_texts(session_meter(&passed, narrow), METER_WIDTH);
+        assert!(texts.contains(&"reset".to_owned()), "{narrow}: {texts:?}");
         // With no reset to give, the word stands in for it.
         let texts = rendered_texts(session_meter(&unscheduled, narrow), METER_WIDTH);
         assert!(texts.contains(&"low".to_owned()), "{narrow}: {texts:?}");

@@ -406,7 +406,11 @@ pub(super) fn meter<'a>(
     let warning = if running_low {
         Some(match &countdown {
             // Beside "out 3h" elsewhere, a bare time would read as one.
-            Some(countdown) if !narrow => format!("resets {countdown}"),
+            Some(countdown)
+                if !narrow && window.resets_at.is_some_and(|at| at > unix_seconds(now)) =>
+            {
+                format!("resets {countdown}")
+            }
             Some(countdown) => countdown.clone(),
             None => "low".to_owned(),
         })
