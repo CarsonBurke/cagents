@@ -19,6 +19,7 @@ use crate::{
     agent_execution::{self, directory::Surface},
     host::{
         agent_execution::{Live, everything_live, registry},
+        chat::capacity::is_handed_work,
         state::{ClientId, SharedHost},
     },
     model::TerminalId,
@@ -362,6 +363,14 @@ fn stop(
                 }
                 if let Some(why) = loss(&status(host)) {
                     return Err(Refused::because(Refused::WORK, why));
+                }
+                let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state
+                    .chats
+                    .iter()
+                    .any(|(&id, record)| is_handed_work(&state, id, record))
+                {
+                    return Err(again("A message is just being sent"));
                 }
             }
             let outcome = host
