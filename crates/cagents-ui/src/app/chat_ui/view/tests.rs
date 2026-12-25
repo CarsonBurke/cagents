@@ -7835,7 +7835,7 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
         // A ring alone says nothing about whose allowance it is, so the
         // account is named down to a split pane.
         assert_eq!(text.contains("Synthetic account"), roomy, "{text}");
-        assert_eq!(text.contains("Claude Sonnet 4.5"), roomy, "{text}");
+        assert!(text.contains("Claude Sonnet 4.5"), "{text}");
         assert_eq!(text.contains("42% used"), roomy, "{text}");
         // Dollar spend is hidden by default until the user enables Cost in the
         // composer status bar settings.
@@ -8041,6 +8041,86 @@ fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_toggles_eve
     assert_eq!(custom_menu.len(), ComposerStatusBarItem::ALL.len() + 2);
 }
 
+/// Under a split pane's width the model is still named, in the room the
+/// account's ring, the permission mode and the context ring leave it, and its
+/// name is the first thing cut.
+#[test]
+fn the_tightest_footer_names_the_model_where_it_has_room() {
+    let roles = [
+        "chat-account-picker",
+        "chat-model-picker",
+        "chat-permission-picker",
+    ];
+    let lay = |width: f32| {
+        let (mut runtime, _handle) = furnished_runtime();
+        runtime.connection = Connection::Draft;
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.models[0].id = "default".into();
+        snapshot.models[0].label = "Default (Opus 5.5)".into();
+        snapshot.selected_model = Some("default".into());
+        snapshot.active_model = None;
+        snapshot.reasoning = None;
+        lay_out(&runtime, width, Some(fixture_accounts()), &roles)
+    };
+    // How much of the model's name is drawn. A default is named by what it
+    // resolves to, which is what a cut would take.
+    let named = |laid: &Laid| {
+        laid.placed_text
+            .iter()
+            .find(|(bounds, text)| text == "Opus 5.5" && laid.footer.contains(bounds.center()))
+            .map(|(bounds, _)| bounds.width)
+            .expect("the footer names the model")
+    };
+    let whole = named(&lay(439.0));
+    assert!(whole > FOOTER_NAME_LEAST, "{whole}");
+    for width in [439.0_f32, 400.0, 380.0, 340.0, 320.0, 300.0, 280.0] {
+        assert_eq!(FooterFit::for_width(width), FooterFit::Tight);
+        let laid = lay(width);
+        let name = named(&laid);
+        if width >= 380.0 {
+            assert!((name - whole).abs() <= 0.5, "{name} of {whole} at {width}");
+        }
+        assert!(
+            name == 0.0 || name >= FOOTER_NAME_LEAST - 0.5,
+            "a sliver of the name at {width}: {name}"
+        );
+        let [account, model, permissions] = roles.map(|role| laid.controls[role]);
+        assert!(
+            account.x + account.width <= model.x + 0.5
+                && model.x + model.width <= permissions.x + 0.5,
+            "nothing overlaps at {width}: {account:?} {model:?} {permissions:?}"
+        );
+        assert!(
+            model.width >= TIGHT_MODEL_LEAST - 0.5 && permissions.width >= 64.0,
+            "both stay in reach at {width}: {model:?} {permissions:?}"
+        );
+        // Said whole, however it is drawn.
+        assert!(
+            laid.footer_names
+                .iter()
+                .any(|name| name == "Choose a model, now Default (Opus 5.5)"),
+            "{:?}",
+            laid.footer_names
+        );
+    }
+}
+
+#[test]
+fn a_default_is_named_by_its_model_where_room_is_short() {
+    for (label, short) in [
+        ("Default (Opus 5.5)", "Opus 5.5"),
+        ("Default (Opus 5.5) · High", "Opus 5.5 · High"),
+        (
+            "Default (Opus (1M context)) · Fast",
+            "Opus (1M context) · Fast",
+        ),
+        ("Default model", "Default model"),
+        ("Opus 5.5 · High", "Opus 5.5 · High"),
+    ] {
+        assert_eq!(without_default(label.into()), short);
+    }
+}
+
 /// In a split pane the account's name is what gives way as the pane
 /// narrows: the model, the permission mode and a blocked permission's
 /// control keep their width, and the name, cut short and then left out as
@@ -8108,7 +8188,7 @@ fn a_split_pane_cuts_the_account_name_before_the_controls_beside_it() {
             );
             // Never a sliver: drawn in its least room, or left out.
             assert!(
-                name == 0.0 || name >= ACCOUNT_NAME_LEAST - 0.5,
+                name == 0.0 || name >= FOOTER_NAME_LEAST - 0.5,
                 "a sliver of the name at {width} (blocked {blocked}): {name}"
             );
             // A blocked-permission action takes room of its own, so the

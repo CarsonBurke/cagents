@@ -7,6 +7,15 @@ fn transfer_row(children: Vec<Element<'_, Message>>) -> Element<'_, Message> {
         .into()
 }
 
+/// The footer's controls for the conversation's account and agent, each absent
+/// where it is hidden or there is nothing to choose.
+#[derive(Default)]
+pub(super) struct SessionControls<'a> {
+    pub(super) account: Option<Element<'a, Message>>,
+    pub(super) model: Option<Element<'a, Message>>,
+    pub(super) permissions: Option<Element<'a, Message>>,
+}
+
 impl Runtime {
     /// The page of history this conversation is waiting on, if any.
     pub(super) fn paging(&self) -> Option<Page> {
@@ -1019,15 +1028,14 @@ impl Runtime {
         shortcuts: &crate::settings::KeyboardShortcuts,
         fit: FooterFit,
         status_bar: crate::settings::ComposerStatusBar,
-    ) -> (Vec<Element<'a, Message>>, Vec<Element<'a, Message>>) {
+    ) -> SessionControls<'a> {
         let target = self.target;
         let snapshot = &self.snapshot;
-        let mut context: Vec<Element<'a, Message>> = Vec::new();
-        let mut controls: Vec<Element<'a, Message>> = Vec::new();
+        let mut controls = SessionControls::default();
         if (status_bar.account || self.account_picker)
             && let Some(accounts) = accounts
         {
-            context.push(self.account_picker(accounts, transitioning, shortcuts, fit));
+            controls.account = Some(self.account_picker(accounts, transitioning, shortcuts, fit));
         }
         let draft = self.is_draft();
         if (status_bar.model || self.model_picker.is_some())
@@ -1048,19 +1056,18 @@ impl Runtime {
                 own.and_then(|offer| advertised_default(offer.models, offer.catalog)),
                 default_effort,
             );
-            if transitioning {
-                controls.push(bounded(
-                    footer_cell(
-                        crate::ui_controls::FadeText::caption(label.clone())
-                            .limit(fit.label_limit()),
-                    ),
-                    &label,
-                    "Model",
-                    fit.label_limit(),
-                ));
+            controls.model = Some(if transitioning {
+                let cell = footer_cell(
+                    crate::ui_controls::FadeText::caption(label.clone()).limit(fit.label_limit()),
+                );
+                if fit == FooterFit::Tight {
+                    crate::interaction::tooltip_above(cell, format!("Model: {label}"))
+                } else {
+                    bounded(cell, &label, "Model", fit.label_limit())
+                }
             } else {
-                controls.push(self.model_picker(label, offers, default_footer, shortcuts, fit));
-            }
+                self.model_picker(label, offers, default_footer, shortcuts, fit)
+            });
         }
         if (status_bar.permissions || self.permission_picker)
             && !snapshot.capabilities.permission_modes.is_empty()
@@ -1092,8 +1099,8 @@ impl Runtime {
             } else {
                 format!("Choose permissions, now {label}")
             };
-            if transitioning {
-                controls.push(footer_cell(design::caption(label)));
+            controls.permissions = Some(if transitioning {
+                footer_cell(design::caption(label))
             } else {
                 let open = self.permission_picker;
                 let anchor = widget::button::custom(
@@ -1119,17 +1126,17 @@ impl Runtime {
                 .class(crate::ui_controls::control_style(open, None))
                 .padding(CONTROL_PADDING)
                 .on_press(action(Action::PermissionPicker(target, !open)));
-                controls.push(crate::interaction::tooltip_above(
+                crate::interaction::tooltip_above(
                     anchor,
                     crate::workspace_widget::shortcut_tooltip_named(
                         crate::workspace_widget::GlobalShortcut::ChatPermissions,
                         shortcuts,
                         "Choose permissions",
                     ),
-                ));
-            }
+                )
+            });
         }
-        (context, controls)
+        controls
     }
 
     /// A draft can explicitly pin its account. Started conversations display
@@ -1157,7 +1164,7 @@ impl Runtime {
                 // Cut to a budget, and left out where the room left would
                 // show only a faded sliver of it.
                 name.limit(fit.label_limit())
-                    .least(ACCOUNT_NAME_LEAST)
+                    .least(FOOTER_NAME_LEAST)
                     .into()
             }
         };
@@ -1488,11 +1495,11 @@ impl Runtime {
             shortcuts,
             "Choose a model",
         );
-        // The tightest footer shows the provider's icon alone, and says the
-        // model on hover.
-        let named = fit != FooterFit::Tight;
+        // The tightest footer cuts the name to the room it has, so it always
+        // says the whole of it here.
+        let tight = fit == FooterFit::Tight;
         let limit = fit.label_limit();
-        let mut tooltip = if !named || label.chars().count() > limit {
+        let mut tooltip = if tight || label.chars().count() > limit {
             tip.row(crate::interaction::TipRow::new("Model", label.to_string()))
         } else {
             tip
@@ -1504,26 +1511,24 @@ impl Runtime {
         {
             tooltip = tooltip.note(format!("{choice} applies from the next turn."));
         }
+        // Cut, "Default (Opus" would spend its room on the word that says
+        // least.
+        let drawn = if tight { without_default(label) } else { label };
         let anchor = widget::button::custom(
-            widget::row::with_children(
-                std::iter::once(
-                    widget::icon(crate::ui_controls::provider_icon(
-                        self.session.launch.provider,
-                    ))
-                    .size(design::COMPACT_ICON_SIZE)
-                    .into(),
-                )
-                .chain(named.then(|| {
-                    crate::ui_controls::FadeText::caption(label)
+            widget::row::with_children([
+                widget::icon(crate::ui_controls::provider_icon(
+                    self.session.launch.provider,
+                ))
+                .size(design::COMPACT_ICON_SIZE)
+                .into(),
+                crate::ui_controls::trailing(
+                    crate::ui_controls::FadeText::caption(drawn)
                         .limit(limit)
-                        .into()
-                }))
-                .chain(std::iter::once(
-                    widget::icon(Icon::ChevronDown.handle())
-                        .size(design::COMPACT_ICON_SIZE)
-                        .into(),
-                )),
-            )
+                        .least(FOOTER_NAME_LEAST),
+                    widget::icon(Icon::ChevronDown.handle()).size(design::COMPACT_ICON_SIZE),
+                    step::GAP_XS,
+                ),
+            ])
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center),
         )

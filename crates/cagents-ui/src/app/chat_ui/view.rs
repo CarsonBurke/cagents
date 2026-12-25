@@ -16,7 +16,7 @@ mod runtime_view;
 mod schedule;
 mod transcript_memo;
 mod turn_view;
-use composer_view::send_changes_control;
+use composer_view::{SessionControls, send_changes_control};
 use model_picker::*;
 pub(super) use model_picker::{
     MODEL_LIST, advertised_default, default_display_parts, effort_label, model_choice_label,
@@ -812,12 +812,18 @@ const MESSAGE_ACTION_HEIGHT: f32 = 24.0;
 const FOOTER_LABEL: usize = 32;
 /// The same, in a split pane.
 const NARROW_FOOTER_LABEL: usize = 20;
-/// The same where the model is named only on hover, for the text drawn in
-/// its place while the session switches.
-const TIGHT_FOOTER_LABEL: usize = 14;
-/// The least room a split pane's footer draws the account's name in: about
-/// four characters of a caption, enough to tell one account from another.
-const ACCOUNT_NAME_LEAST: f32 = 28.0;
+/// The least room a narrow footer draws a name in: about four characters of
+/// a caption, enough to tell one account or model from another.
+const FOOTER_NAME_LEAST: f32 = 28.0;
+/// What the tightest footer keeps for the group at its start: the glyphs of
+/// the account, a blocked permission and the schedule, or the start of the
+/// name of the project a pane works in.
+const TIGHT_LEADING_LEAST: f32 = 120.0;
+/// What it keeps for the model: the provider's icon and the chevron.
+const TIGHT_MODEL_LEAST: f32 =
+    2.0 * (design::COMPACT_ICON_SIZE as f32 + CONTROL_PADDING[1]) + step::GAP_XS;
+/// What it keeps for the permission mode, enough to tell it by.
+const TIGHT_PERMISSIONS_LEAST: f32 = 88.0;
 const MESSAGE_ACTION_FOOTER: f32 = 0.0;
 /// What one row of the timeline draws: its line box and the padding above
 /// and below it. Rows are [`step::GAP_XS`] apart, so this plus that gap is
@@ -1478,9 +1484,9 @@ enum FooterFit {
     /// A split pane: the account's name is cut first, before the model or
     /// the permission mode, as the pane narrows.
     Narrow,
-    /// Narrower still: the account shows as its ring or avatar alone, the
-    /// model as its provider's icon, and the context ring stands without its
-    /// figure, which joins the cost in the ring's tooltip.
+    /// Narrower still: the account shows as its ring or avatar alone, and the
+    /// context ring stands without its figure, which joins the cost in the
+    /// ring's tooltip. The model's name takes the room that leaves.
     Tight,
 }
 
@@ -1499,8 +1505,7 @@ impl FooterFit {
     fn label_limit(self) -> usize {
         match self {
             Self::Wide => FOOTER_LABEL,
-            Self::Narrow => NARROW_FOOTER_LABEL,
-            Self::Tight => TIGHT_FOOTER_LABEL,
+            Self::Narrow | Self::Tight => NARROW_FOOTER_LABEL,
         }
     }
 }
@@ -3643,7 +3648,7 @@ impl Cagents {
 
     /// Whether the composer of the chat in `card` is sure to name its
     /// account. A split pane's draws the name only in the room its other
-    /// controls leave (see [`ACCOUNT_NAME_LEAST`]), so it doesn't count.
+    /// controls leave (see [`FOOTER_NAME_LEAST`]), so it doesn't count.
     pub(in crate::app) fn composer_names_account(&self, card: CardId) -> bool {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return false;
