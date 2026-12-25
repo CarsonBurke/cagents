@@ -49,6 +49,8 @@ pub mod transcript_output;
 
 #[cfg(test)]
 use handshake::HandshakePolicy;
+#[cfg(target_os = "linux")]
+pub use launch::tell_desktop;
 #[cfg(all(feature = "ui", target_os = "linux"))]
 pub(crate) use launch::ui_recovery_deadline;
 pub use launch::{
@@ -3637,6 +3639,7 @@ impl ControlClient {
             ClientRequest::Agent { authority, .. }
             | ClientRequest::Automation { authority, .. }
             | ClientRequest::Command { authority, .. }
+            | ClientRequest::Candidates { authority, .. }
             | ClientRequest::Authenticate { authority } => authority,
             _ => return Ok(request),
         };
@@ -3672,6 +3675,10 @@ impl ControlClient {
             ClientRequest::Command { operation, .. } => ClientRequest::Command {
                 authority: peer,
                 operation,
+            },
+            ClientRequest::Candidates { request, .. } => ClientRequest::Candidates {
+                authority: peer,
+                request,
             },
             ClientRequest::Authenticate { .. } => ClientRequest::Authenticate { authority: peer },
             request => request,
@@ -3923,8 +3930,9 @@ impl ControlClient {
     /// `None` from a daemon that predates artifacts.
     pub fn show_artifact(
         &mut self,
-        request: crate::terminal_ipc::named::ArtifactShow,
+        mut request: crate::terminal_ipc::named::ArtifactShow,
     ) -> Result<Option<crate::artifact::Shown>, ControlError> {
+        request.authority = self.device_authority(request.authority)?;
         self.request_named(request)
     }
 

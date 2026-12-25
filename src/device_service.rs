@@ -2362,7 +2362,17 @@ mod tests;
 /// Convenience boundary for background UI/CLI tasks; all paths are interpreted
 /// by the daemon selected for this process.
 pub fn request(operation: Operation) -> Result<Reply, String> {
-    let authority = crate::agent_execution::Authority::from_environment();
+    request_with(
+        operation,
+        crate::agent_execution::Authority::from_environment(),
+    )
+}
+
+/// [`request`] for a caller that has settled whose authority it acts with.
+pub fn request_with(
+    operation: Operation,
+    authority: crate::agent_execution::Authority,
+) -> Result<Reply, String> {
     request_as(
         operation,
         authority,
@@ -3483,11 +3493,14 @@ impl From<String> for Failure {
     }
 }
 
-/// [`request`] that tells a refusal from a failure to reach the device.
-pub(crate) fn request_refusable(operation: Operation) -> Result<Reply, Failure> {
+/// [`request_with`] that tells a refusal from a failure to reach the device.
+pub(crate) fn request_refusable(
+    operation: Operation,
+    authority: crate::agent_execution::Authority,
+) -> Result<Reply, Failure> {
     request_described(
         operation,
-        crate::agent_execution::Authority::from_environment(),
+        authority,
         crate::control::daemon_autostart_disabled(),
         || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
         ready_client,

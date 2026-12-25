@@ -292,7 +292,8 @@ fn human(report: &pr_status::Report) -> String {
     );
     if let Some(error) = &report.error {
         return format!(
-            "{target}: status unavailable ({age})\n{error}{}",
+            "{target}: status unavailable ({age})\n{}{}",
+            printable(error),
             report.retry_at.map_or_else(String::new, next_read)
         );
     }
@@ -304,7 +305,7 @@ fn human(report: &pr_status::Report) -> String {
         "{target}: {}{}\n{}\nHead: {}\nChecks: {}{}{}\nReview: {} · Merge: {}\n{} ({}, {age})",
         pr.state,
         if pr.is_draft { " (draft)" } else { "" },
-        pr.title,
+        format::visible(&pr.title),
         pr.head_ref_oid,
         if snapshot.is_rest_bootstrap() {
             "unknown (REST bootstrap read)"
@@ -340,7 +341,8 @@ fn human(report: &pr_status::Report) -> String {
         let name = check["name"]
             .as_str()
             .or_else(|| check["context"].as_str())
-            .unwrap_or("Unnamed check");
+            .and_then(format::shown)
+            .unwrap_or_else(|| "Unnamed check".into());
         let state = check["conclusion"]
             .as_str()
             .filter(|value| !value.is_empty())
@@ -358,11 +360,12 @@ fn human(report: &pr_status::Report) -> String {
             .or_else(|| check["targetUrl"].as_str())
             .filter(|_| finished)
         {
-            result.push_str(&format!(" {link}"));
+            result.push_str(&format!(" {}", printable(link)));
         }
         if let Some(description) = check["description"]
             .as_str()
-            .filter(|description| finished && !description.is_empty())
+            .filter(|_| finished)
+            .and_then(format::shown)
         {
             result.push_str(&format!(" ({description})"));
         }
@@ -724,7 +727,7 @@ mod tests {
             PullRequestKey::new(repository_key("Owner/Repo", "github.com").unwrap(), 7).unwrap();
         let link = "https://github.com/Owner/Repo/actions/runs/1/job/2";
         let pull_request = serde_json::from_value(serde_json::json!({
-            "number":7,"title":"Fix it","url":"https://github.com/Owner/Repo/pull/7","state":"OPEN",
+            "number":7,"title":"Fix\u{1b} \u{202e}it","url":"https://github.com/Owner/Repo/pull/7","state":"OPEN",
             "isDraft":false,"headRefName":"fix","headRefOid":"a".repeat(40),"baseRefName":"main",
             "mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":null,
             "updatedAt":"2026-11-09T00:00:00Z"}))
@@ -734,10 +737,10 @@ mod tests {
             serde_json::json!({"__typename":"CheckRun","name":"Formatting","status":"COMPLETED","conclusion":"SUCCESS"}),
             serde_json::json!({"__typename":"CheckRun","name":"Suites (tooling)","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":link}),
             serde_json::json!({"__typename":"CheckRun","name":"Script contracts","status":"IN_PROGRESS","conclusion":null,"detailsUrl":link}),
-            serde_json::json!({"__typename":"StatusContext","context":"lint","state":"ERROR","targetUrl":link,"description":"Lint crashed"}),
+            serde_json::json!({"__typename":"StatusContext","context":"li\u{202e}nt","state":"ERROR","targetUrl":link,"description":"Lint\u{9b}crashed"}),
             serde_json::json!({"__typename":"StatusContext","context":"deploy","state":"PENDING","targetUrl":link,"description":"Waiting"}),
         ];
-        let report = pr_status::Report {
+        let mut report = pr_status::Report {
             target: key,
             fetched_at: Some(100),
             age_seconds: Some(5),
@@ -765,6 +768,12 @@ mod tests {
                  ERROR: lint {link} (Lint crashed)\n  PENDING: deploy",
                 "a".repeat(40)
             )
+        );
+        report.error = Some("GitHub is away\u{1b}[2J".into());
+        assert_eq!(
+            human(&report),
+            "github.com/Owner/Repo #7: status unavailable (snapshot 5s old)\n\
+             GitHub is away\\u{1b}[2J"
         );
     }
 }

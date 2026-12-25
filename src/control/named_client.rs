@@ -726,7 +726,7 @@ impl ControlClient {
 
     /// `authority` as the selected device knows it: a hosted session's
     /// capability there, proved as an agent request's is.
-    fn device_authority(
+    pub(super) fn device_authority(
         &mut self,
         authority: crate::agent_execution::Authority,
     ) -> Result<crate::agent_execution::Authority, ControlError> {

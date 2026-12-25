@@ -90,6 +90,7 @@ const ANTIGRAVITY_LOCK_RETRY: Duration = Duration::from_millis(100);
 const SCRUBBED_ENVIRONMENT: &[&str] = &[
     crate::instance::UI_LAUNCH_HANDSHAKE_ENV,
     crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV,
+    crate::instance::UI_LAUNCH_FROM_APP_ENV,
 ];
 
 /// Removes [`SCRUBBED_ENVIRONMENT`], `extra` and every provider session

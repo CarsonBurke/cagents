@@ -1321,6 +1321,20 @@ fn scoped_launch_turns_off_expansion_only_for_a_path_it_would_change() {
 }
 
 #[test]
+fn a_daemon_does_not_inherit_how_a_window_was_asked_for() {
+    for scoped in [false, true] {
+        let command = daemon_launch_command(
+            Path::new("/opt/cagents/bin/cagentsd"),
+            crate::notifications::Application::Cagents,
+            scoped,
+        );
+        assert!(command.get_envs().any(|(name, value)| name
+            == crate::instance::UI_LAUNCH_FROM_APP_ENV
+            && value.is_none()));
+    }
+}
+
+#[test]
 fn systemd_scope_preserves_environment_arguments_and_isolates_cgroup() {
     #[cfg(target_os = "linux")]
     if crate::retained_fixture::run_isolated() {

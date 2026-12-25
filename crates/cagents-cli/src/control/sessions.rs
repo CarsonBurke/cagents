@@ -3,7 +3,7 @@ use super::format::listing_output;
 use super::*;
 use cagents::agent::standing::Standing;
 use cagents::agent_execution::{
-    Authority, Operation, Reply,
+    Operation, Reply,
     directory::{
         Entry, Listed as Selection, Listing as DaemonListing, Member, Members, Owner,
         PanePlacement, PromptCache, Relation, Scope, SessionAccount, Sessions, Surface, TtlBasis,
@@ -408,7 +408,7 @@ fn format_member_line(member: &Member) -> String {
         .as_deref()
         .map(str::trim)
         .filter(|title| !title.is_empty())
-        .unwrap_or("(untitled)");
+        .map_or_else(|| "(untitled)".to_owned(), super::format::plain);
     let mut extras = Vec::new();
     if member.session.relation == Relation::Myself {
         extras.push("me".to_owned());
@@ -498,7 +498,7 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
                 .title
                 .as_deref()
                 .filter(|title| !title.is_empty())
-                .unwrap_or("untitled");
+                .map_or_else(|| "untitled".to_owned(), super::format::plain);
             lines.push(format!(
                 "  {} ({label}): {}",
                 approval.session_id, approval.summary
@@ -569,7 +569,7 @@ fn format_counted_breakdown(counts: &BTreeMap<String, usize>) -> String {
     entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     entries
         .into_iter()
-        .map(|(name, count)| format!("{name} {count}"))
+        .map(|(name, count)| format!("{} {count}", super::format::plain(name)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -594,7 +594,7 @@ fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> St
     for project in &report.projects {
         lines.push(format!(
             "{}  {}",
-            project.project_name,
+            super::format::plain(&project.project_name),
             format_scope_summary(&project.rollup)
         ));
         let count = project.worktrees.len();
@@ -610,7 +610,8 @@ fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> St
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| worktree.path.display().to_string());
             lines.push(format!(
-                "  {connector}{name}  {}",
+                "  {connector}{}  {}",
+                super::format::plain(&name),
                 format_scope_summary(&worktree.rollup)
             ));
         }
@@ -1975,7 +1976,7 @@ fn read(scope: Scope) -> Result<Sessions, AppError> {
 pub(super) fn read_with(client: &mut ControlClient, scope: Scope) -> Result<Sessions, AppError> {
     let reply = client
         .agent(
-            Authority::from_environment(),
+            effective_authority(),
             Operation::Context {
                 scope,
                 standing: true,
@@ -1998,7 +1999,7 @@ pub(super) fn read_with(client: &mut ControlClient, scope: Scope) -> Result<Sess
 fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u32), AppError> {
     let mut client = control_daemon_client()?;
     if let Some(mut reply) = client
-        .session_listing(Authority::from_environment(), listed.clone(), answerers)
+        .session_listing(effective_authority(), listed.clone(), answerers)
         .map_err(protocol_error)?
     {
         let (caller, sessions) = match &mut reply.listing {
@@ -2013,7 +2014,7 @@ fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u3
     }
     let operation = baseline_operation(listed, answerers)?;
     let listing = match client
-        .agent(Authority::from_environment(), operation)
+        .agent(effective_authority(), operation)
         .map_err(protocol_error)?
     {
         Reply::SessionsWithPlacement(listing) => DaemonListing::Sessions(listing),
@@ -2028,7 +2029,7 @@ fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u3
 /// failed read may leave its reply behind.
 pub(super) fn standings(client: &mut ControlClient) -> BTreeMap<TerminalId, Standing> {
     client
-        .agent_standings(Authority::from_environment())
+        .agent_standings(effective_authority())
         .unwrap_or_else(|error| {
             tracing::debug!(%error, "cannot read what each agent is doing");
             BTreeMap::new()

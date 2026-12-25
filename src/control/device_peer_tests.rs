@@ -280,6 +280,11 @@ fn a_progressing_device_snapshot_uses_the_current_attach_replay() {
     in_private_device_fixture(exercise_progressing_snapshot);
 }
 
+#[test]
+fn candidates_and_pages_carry_the_device_capability_not_the_sessions_own() {
+    in_private_device_fixture(exercise_candidates_and_pages);
+}
+
 fn in_private_device_fixture(exercise: fn()) {
     if std::env::var_os(PRIVATE_CHILD).is_some() {
         let config = crate::device::configuration_path().unwrap();
@@ -335,6 +340,11 @@ fn exercise_framed_translation() {
         after: None,
         limit: 7,
     };
+    let candidates = crate::candidates::Request::List {
+        project: None,
+        before: None,
+        limit: 7,
+    };
     let peer = uuid::Uuid::new_v4();
     let claim = Claim {
         lineage: Lineage(TerminalId::new()),
@@ -379,8 +389,17 @@ fn exercise_framed_translation() {
             ))),
         ),
         (
+            ClientRequest::Candidates {
+                authority: peer_authority.clone(),
+                request: candidates.clone(),
+            },
+            response(ServerResponse::Candidates(Box::new(
+                crate::candidates::Response::ByChannel(None),
+            ))),
+        ),
+        (
             ClientRequest::Authenticate {
-                authority: peer_authority,
+                authority: peer_authority.clone(),
             },
             response(ServerResponse::Accepted),
         ),
@@ -393,7 +412,16 @@ fn exercise_framed_translation() {
         client.automation(authority.clone(), automation).unwrap(),
         AutomationResponse::Listed(entries) if entries.is_empty()
     ));
+    assert_eq!(
+        client.candidates(authority.clone(), candidates).unwrap(),
+        crate::candidates::Response::ByChannel(None)
+    );
     client.authenticate(authority.clone()).unwrap();
+    // What a request sent by name carries, such as a page to show.
+    assert_eq!(
+        client.device_authority(authority.clone()).unwrap(),
+        peer_authority
+    );
     drop(client);
     served.join().unwrap();
     signer.join().unwrap();
@@ -456,6 +484,117 @@ fn exercise_framed_translation() {
         served.join().unwrap();
         signer.join().unwrap();
     }
+}
+
+fn exercise_candidates_and_pages() {
+    use crate::{
+        artifact::Shown,
+        candidates,
+        terminal_ipc::{
+            FrameCodec, MAX_FRAME_BYTES,
+            capabilities::Capabilities,
+            named::{ArtifactShow, Frame, NamedEnvelope, Operation as _},
+        },
+    };
+
+    let own = Authority::session(LOCAL_TOKEN.into());
+    // The capability `proved` leaves on the connection.
+    let peer = Authority::session("peer-first".into());
+    let list = candidates::Request::List {
+        project: None,
+        before: None,
+        limit: 7,
+    };
+    let shown = Shown {
+        id: uuid::Uuid::nil(),
+        title: "Report".into(),
+        path: "/device/report.html".into(),
+        bytes: 9,
+    };
+
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let served = thread::spawn({
+        let (peer, list, shown) = (peer.clone(), list.clone(), shown.clone());
+        move || {
+            let connect: ClientEnvelope = read_frame(&mut server).unwrap().unwrap();
+            write_frame(
+                &mut server,
+                &Capabilities::supported().with_frame(ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(connect.request_id),
+                    proof: proof(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: proof(),
+                            resumed: vec![],
+                        },
+                    },
+                }),
+            )
+            .unwrap();
+
+            let listing: ClientEnvelope = read_frame(&mut server).unwrap().unwrap();
+            assert_eq!(
+                listing.request,
+                ClientRequest::Candidates {
+                    authority: peer.clone(),
+                    request: list,
+                }
+            );
+            respond(
+                &mut server,
+                listing.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::Candidates(Box::new(candidates::Response::List(
+                        candidates::ListPage {
+                            candidates: vec![],
+                            earlier: None,
+                        },
+                    ))),
+                },
+            );
+
+            let Frame::Named(request) = FrameCodec::new(MAX_FRAME_BYTES)
+                .read_decoding(&mut server, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected the page as a named request");
+            };
+            let page = request.decode_payload::<ArtifactShow>().unwrap();
+            assert_eq!(page.authority, peer);
+            let answer = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                request.request_id,
+                proof(),
+                ArtifactShow::CAPABILITY,
+                shown,
+            )
+            .unwrap();
+            write_frame(&mut server, &answer.wire()).unwrap();
+        }
+    });
+
+    let mut client = ControlClient::from_stream(client).unwrap();
+    proved(&mut client, Duration::ZERO);
+    assert!(matches!(
+        client.candidates(own.clone(), list).unwrap(),
+        candidates::Response::List(page) if page.candidates.is_empty()
+    ));
+    let reply = client
+        .show_artifact(ArtifactShow {
+            authority: own,
+            title: "Report".into(),
+            source: "report.html".into(),
+            page: b"<p>hi</p>".to_vec(),
+        })
+        .unwrap();
+    assert_eq!(reply, Some(shown));
+    drop(client);
+    served.join().unwrap();
 }
 
 fn exercise_progressing_snapshot() {

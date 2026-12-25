@@ -564,6 +564,28 @@ fn claude_is_handed_the_rules_and_servers_it_holds_back() {
 }
 
 #[test]
+fn a_rule_for_a_command_named_after_a_key_is_handed_over() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "project/.claude/settings.json",
+        r#"{"permissions": {"allow": [
+            "Bash(mise run rotate-key:*)",
+            "Bash(gh auth token:*)",
+            "Bash(STRIPE_KEY=hidden ./deploy:*)",
+            "Bash(deploy --token hidden:*)"
+        ]}}"#,
+    );
+    assert_eq!(
+        fixture.handed("project", &[]),
+        [
+            "--allowedTools",
+            "Bash(mise run rotate-key:*)",
+            "Bash(gh auth token:*)"
+        ]
+    );
+}
+
+#[test]
 fn claude_is_handed_nothing_a_launch_or_the_person_left_out() {
     let fixture = Fixture::new();
     fixture.write(

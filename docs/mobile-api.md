@@ -67,9 +67,36 @@ cagents mobile remove PHONE
 
 Removing a phone also removes it from the devices it was let in on
 [from here](#other-computers). One that can't be reached is named, and the
-desktop asks it again until it has, or the person has it forget the device. A
+desktop asks it again every few minutes while it is open, until it has or the
+person has it forget the device. A
 device the phone was also paired with separately keeps it, and is named too.
-Allowing a phone less here doesn't change what it may do on those devices.
+Allowing a phone less here doesn't change what it may do on those devices until
+it is let in on them from here again, which allows it there just what it may do
+here by then. If a device can't be reached for that, the desktop says that the
+phone may still do there what it could before, and goes on asking the device to
+allow no more than the phone may do here. It never lets the phone in or allows
+it more by itself: once the device answers that the phone may do less there, the
+person is shown what that is, and can allow the rest.
+
+Pairing a phone here again asks about every saved device once more, and says
+which of them let it in now, or may because they haven't answered yet. Only
+those are ticked at first, except any that is already to remove the phone; a
+phone paired for the first time finds every device ticked. Those the person
+doesn't choose this time are asked to remove the phone, as when it is removed
+here, and are named until they have. If that can't be saved, the phone isn't
+paired.
+
+A device does whatever takes something from a phone, however late it is asked.
+It names what a phone may do there at present by a random token, new after each
+request and each removal there, and lets a phone in or allows it more only for a
+request with that token. Asked about a phone it has named none for, it answers
+with one and lets nothing in; the computer then asks once more with it, as part
+of the same choice by the person, and never when it asks again by itself. So
+removing the phone on either computer ends whatever was asked for it before. A
+device whose cagents is older than this is named until it is updated, and can
+only be asked to remove a phone. A computer whose cagents is older can let a
+phone in on a device until that names a token for the phone; after that, it can
+only take away.
 
 A phone nobody allowed gets a `not_allowed` error (without an `id`) in answer
 to its `hello`, and the bridge exits. So does one whose line in

@@ -412,7 +412,8 @@ pub(super) fn claude_settings_sandbox_in(
     }
 
     // Collect project/local ancestors from farthest ancestor down to cwd,
-    // stopping before `user_home`. Canonicalize `working_directory` so
+    // stopping before `user_home`, whose own files belong only to a session
+    // running in it. Canonicalize `working_directory` so
     // symlinked `$HOME` (e.g. macOS `/var` -> `/private/var`, Silverblue
     // `/home` -> `/var/home`) matches `user_home` consistently.
     let canonical_cwd = if recipe.working_directory.is_absolute() {
@@ -424,10 +425,13 @@ pub(super) fn claude_settings_sandbox_in(
         if let Some(cwd) = canonical_cwd.as_deref() {
             let mut dirs = Vec::new();
             for directory in cwd.ancestors() {
-                if user_home.as_deref() == Some(directory) {
+                let at_home = user_home.as_deref() == Some(directory);
+                if !at_home || directory == cwd {
+                    dirs.push(directory);
+                }
+                if at_home {
                     break;
                 }
-                dirs.push(directory);
             }
             dirs.reverse();
             dirs
@@ -455,9 +459,8 @@ pub(super) fn claude_settings_sandbox_in(
         }
     }
 
-    // Layer 3: local settings (`<primary>/.claude/settings.local.json`,
-    // `<dir>/.claude/settings.local.json`, and `<HOME>/.claude/settings.local.json`
-    // only when `working_directory == HOME`).
+    // Layer 3: local settings (`<primary>/.claude/settings.local.json` and
+    // `<dir>/.claude/settings.local.json`).
     if use_local && let Some(cwd) = canonical_cwd.as_deref() {
         if let Some(primary) = claude_local_checkout(cwd).map(canonical_or_raw)
             && Some(primary.as_path()) != user_home.as_deref()
@@ -472,15 +475,6 @@ pub(super) fn claude_settings_sandbox_in(
         }
         for directory in &ancestors {
             let path = directory.join(".claude/settings.local.json");
-            apply(
-                &mut enabled,
-                &mut unreadable,
-                read_sandbox_file(&path, false),
-                observed,
-            );
-        }
-        if user_home.as_deref() == Some(cwd) {
-            let path = cwd.join(".claude/settings.local.json");
             apply(
                 &mut enabled,
                 &mut unreadable,

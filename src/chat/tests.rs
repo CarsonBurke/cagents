@@ -1418,12 +1418,41 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(
-        check(&recipe_at(child_of_home), &[]),
+        check(&recipe_at(child_of_home.clone()), &[]),
         ClaudeSandbox::Disabled
     );
     // Running directly in HOME does read HOME/.claude/settings.local.json.
     assert_eq!(check(&recipe_at(home.clone()), &[]), ClaudeSandbox::Enabled);
     std::fs::remove_file(user_config.join("settings.local.json")).unwrap();
+    // With a settings directory of its own, a session running directly in HOME
+    // reads HOME/.claude/settings.json as its project's; a descendant doesn't.
+    let with_own_settings = |cwd: std::path::PathBuf| {
+        let mut recipe = recipe_at(cwd);
+        recipe.unset_environment.remove("CLAUDE_CONFIG_DIR");
+        recipe.environment.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            directory.path().join("account").display().to_string(),
+        );
+        recipe
+    };
+    std::fs::write(
+        user_config.join("settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        check(&with_own_settings(home.clone()), &[]),
+        ClaudeSandbox::Enabled
+    );
+    assert_eq!(
+        check(&with_own_settings(child_of_home), &[]),
+        ClaudeSandbox::Disabled
+    );
+    std::fs::write(
+        user_config.join("settings.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
 
     // 4. CLI `--settings`: inline attribution JSON does not false-positive,
     // inline sandbox JSON enables, file path works, missing file fails closed.

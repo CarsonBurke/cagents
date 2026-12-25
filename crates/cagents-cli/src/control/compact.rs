@@ -29,7 +29,7 @@ impl Row {
 pub(super) fn execute(arguments: CompactArgs) -> Result<CommandOutput, AppError> {
     use CompactionState::{Completed, Failed, Queued, Submitted, Unconfirmed, Unsupported};
     let mut client = control_daemon_client()?;
-    let authority = Authority::from_environment();
+    let authority = effective_authority();
     let mut transport_failed = false;
     let mut timed_out = false;
     let mut rows = Vec::with_capacity(arguments.sessions.len());
