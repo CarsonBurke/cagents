@@ -2512,14 +2512,17 @@ fn a_partial_close_names_what_closed_and_what_did_not() {
 
 #[test]
 fn readable_agent_list_labels_waiting_and_unknown_results_with_an_empty_state() {
-    assert_eq!(list_human(&[], &[], &[], &[], "cagents"), "No open agents");
+    assert_eq!(
+        list_human(&[], &[], &[], &[], &[], "cagents"),
+        "No open agents"
+    );
     let mut entry = summary(
         "abcdef00-0000-4000-8000-000000000001",
         "12345678-0000-4000-8000-000000000001",
     );
     entry.agent.name = Some("reviewer\nnext".into());
     entry.state = cagents::agent_execution::State::Waiting;
-    let human = list_human(std::slice::from_ref(&entry), &[], &[], &[], "cagents");
+    let human = list_human(std::slice::from_ref(&entry), &[], &[], &[], &[], "cagents");
     assert_eq!(
         human,
         "AGENT     NAME           PROVIDER  STATE              RUN\n\
@@ -2529,7 +2532,7 @@ fn readable_agent_list_labels_waiting_and_unknown_results_with_an_empty_state() 
              `cagents agent requests abcdef00` lists what it asks"
     );
     entry.state = cagents::agent_execution::State::Interrupted;
-    assert!(list_human(&[entry], &[], &[], &[], "cagents").contains("Outcome unknown"));
+    assert!(list_human(&[entry], &[], &[], &[], &[], "cagents").contains("Outcome unknown"));
 }
 
 /// A listing says how a provider ended that failed its agent's run, as
@@ -2547,20 +2550,79 @@ fn an_agent_whose_provider_crashed_says_how_it_ended() {
         exit: Some("signal 9".into()),
     }];
     entry.state = State::Failed;
-    let human = list_human(std::slice::from_ref(&entry), &[], &stopped, &[], "cagents");
+    let human = list_human(
+        std::slice::from_ref(&entry),
+        &[],
+        &stopped,
+        &[],
+        &[],
+        "cagents",
+    );
     assert!(human.contains("Failed (signal 9)"), "{human}");
-    let row = summary_row(&entry, &[], &stopped, &[], false, Detail::Sparse);
+    let row = summary_row(&entry, &[], &stopped, &[], &[], false, Detail::Sparse);
     assert_eq!(
         (&row["state"], &row["exit"]),
         (&json!("failed"), &json!("signal 9"))
     );
+    // Even after a crash is absent from `stopped` (settled or crashed on
+    // startup), the listing still shows how the provider ended from status.
+    let exits = [(entry.agent.id, "exit 2".into())];
+    let human = list_human(
+        std::slice::from_ref(&entry),
+        &[],
+        &[],
+        &[],
+        &exits,
+        "cagents",
+    );
+    assert!(human.contains("Failed (exit 2)"), "{human}");
+    assert!(!human.contains("STOPPED"), "{human}");
+    let row = summary_row(&entry, &[], &[], &[], &exits, false, Detail::Sparse);
+    assert_eq!(
+        (&row["state"], &row["exit"]),
+        (&json!("failed"), &json!("exit 2"))
+    );
+    assert!(row.get("stopped").is_none());
     for state in [State::Running, State::Succeeded, State::Cancelled] {
         entry.state = state;
-        let human = list_human(std::slice::from_ref(&entry), &[], &stopped, &[], "cagents");
-        assert!(!human.contains("signal 9"), "{human}");
-        let row = summary_row(&entry, &[], &stopped, &[], false, Detail::Sparse);
+        let human = list_human(
+            std::slice::from_ref(&entry),
+            &[],
+            &stopped,
+            &[],
+            &exits,
+            "cagents",
+        );
+        assert!(
+            !human.contains("signal 9") && !human.contains("exit 2"),
+            "{human}"
+        );
+        let row = summary_row(&entry, &[], &stopped, &[], &exits, false, Detail::Sparse);
         assert!(row.get("exit").is_none());
     }
+}
+
+#[test]
+fn failed_exit_reads_only_a_matching_failed_run_with_a_provider_exit() {
+    use cagents::agent_execution::ProviderExit;
+    let (_, reply) = running();
+    let mut status = status_reply(reply).unwrap();
+    let run_id = status.run.id;
+    status.run.state = State::Failed;
+    status.state = State::Failed;
+    status.run.result.diagnostic = Some(ProviderExit::Status(2).diagnostic());
+    assert_eq!(failed_exit(&status, run_id).as_deref(), Some("exit 2"));
+    assert_eq!(failed_exit(&status, RunId::new()), None);
+
+    status.run.result.diagnostic = Some(ProviderExit::Signal(9).diagnostic());
+    assert_eq!(failed_exit(&status, run_id).as_deref(), Some("signal 9"));
+
+    status.run.result.diagnostic = Some("You've hit your limit".into());
+    assert_eq!(failed_exit(&status, run_id), None);
+
+    status.run.state = State::Cancelled;
+    status.run.result.diagnostic = Some(ProviderExit::Status(2).diagnostic());
+    assert_eq!(failed_exit(&status, run_id), None);
 }
 
 /// What an agent lost when the computer stopped shows beside a run that
@@ -2580,7 +2642,14 @@ fn an_agent_cut_off_after_its_run_says_so() {
     };
     let stopped = [lost(entry.agent.id, None)];
     entry.state = cagents::agent_execution::State::Succeeded;
-    let human = list_human(std::slice::from_ref(&entry), &[], &stopped, &[], "cagents");
+    let human = list_human(
+        std::slice::from_ref(&entry),
+        &[],
+        &stopped,
+        &[],
+        &[],
+        "cagents",
+    );
     assert_eq!(
         human,
         "AGENT     PROVIDER  STATE      RUN       STOPPED\n\
@@ -2589,15 +2658,15 @@ fn an_agent_cut_off_after_its_run_says_so() {
              hint: `cagents agent status abcdef00` shows its latest result; \
              `cagents agent send abcdef00 PROMPT` goes on with one that stopped"
     );
-    let row = summary_row(&entry, &[], &stopped, &[], false, Detail::Sparse);
+    let row = summary_row(&entry, &[], &stopped, &[], &[], false, Detail::Sparse);
     assert_eq!(row["stopped"], why);
     entry.state = cagents::agent_execution::State::Interrupted;
     assert!(
-        list_human(std::slice::from_ref(&entry), &[], &[], &[], "cagents")
+        list_human(std::slice::from_ref(&entry), &[], &[], &[], &[], "cagents")
             .contains("`cagents agent send abcdef00 PROMPT` goes on with one that stopped")
     );
     entry.state = cagents::agent_execution::State::Running;
-    assert!(!list_human(&[entry], &[], &stopped, &[], "cagents").contains("STOPPED"));
+    assert!(!list_human(&[entry], &[], &stopped, &[], &[], "cagents").contains("STOPPED"));
     assert_eq!(
         with_second_line("Agent a: Succeeded\nDone", "Stopped"),
         "Agent a: Succeeded\nStopped\nDone"
@@ -2616,7 +2685,7 @@ fn an_agent_cut_off_after_its_run_says_so() {
     // One the caller didn't start has no row of its own to say it in.
     let other = "00000000-0000-4000-8000-000000000009".parse().unwrap();
     assert_eq!(
-        list_human(&[], &[], &[lost(other, Some("fixer"))], &[], "cagents"),
+        list_human(&[], &[], &[lost(other, Some("fixer"))], &[], &[], "cagents"),
         format!(
             "No open agents started from here\n\nOther agents that stopped:\n\
              AGENT                                 NAME   STOPPED\n\
@@ -2638,12 +2707,12 @@ fn an_owner_is_told_whose_interrupted_work_a_person_may_have_gone_on_with() {
         "abcdef00-0000-4000-8000-000000000001",
         "12345678-0000-4000-8000-000000000001",
     );
-    let row = |taken_over| summary_row(&entry, &[], &[], &[], taken_over, Detail::Sparse);
+    let row = |taken_over| summary_row(&entry, &[], &[], &[], &[], taken_over, Detail::Sparse);
     assert_eq!(row(true)["taken_over"], true);
     assert_eq!(row(false).get("taken_over"), None);
 
     // `--fields` offers every field a row can carry.
-    let complete = summary_row(&entry, &[], &[], &[], true, Detail::Complete);
+    let complete = summary_row(&entry, &[], &[], &[], &[], true, Detail::Complete);
     let mut carried: Vec<_> = complete.as_object().unwrap().keys().collect();
     let mut offered = LIST_FIELDS.to_vec();
     carried.sort();
@@ -2679,6 +2748,7 @@ fn agent_rows_are_placed_by_project() {
         &projects,
         &[],
         &[],
+        &[],
         "cagents",
     );
     assert_eq!(
@@ -2694,7 +2764,7 @@ fn agent_rows_are_placed_by_project() {
     let mut elsewhere = second;
     elsewhere.agent.spec.target.repository = "/other".into();
     elsewhere.agent.spec.target.directory = "/other/sub".into();
-    let human = list_human(&[first, elsewhere], &projects, &[], &[], "cagents");
+    let human = list_human(&[first, elsewhere], &projects, &[], &[], &[], "cagents");
     assert!(
         human.starts_with("AGENT       PROVIDER  STATE      RUN         PROJECT  DIRECTORY\n"),
         "{human}"
