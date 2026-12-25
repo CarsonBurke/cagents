@@ -35,7 +35,7 @@ impl Save {
             order,
             write_order,
         } = self;
-        let save = move |version| {
+        let save = move |version: Option<String>| {
             let mut review = Arc::unwrap_or_clone(review);
             review.drafts = drafts;
             review.drafts_changed = version.is_some();

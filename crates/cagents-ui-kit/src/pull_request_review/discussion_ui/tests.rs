@@ -2046,10 +2046,10 @@ fn a_cancelled_comment_forgets_the_save_that_never_was() {
     drop(waits);
 }
 
-/// What is written while a comment is on its way is saved after GitHub's
-/// answer, as saving it before would lose that the comment was sent.
+/// What isn't saved yet when a comment is sent is saved after GitHub's answer,
+/// as saving it before would lose that the comment was sent.
 #[tokio::test]
-async fn what_is_written_during_a_send_is_saved_after_it() {
+async fn what_waits_when_a_comment_is_sent_is_saved_after_it() {
     use reanchor_receipt_tests::outputs;
 
     let directory = tempfile::tempdir().unwrap();
@@ -2059,9 +2059,9 @@ async fn what_is_written_during_a_send_is_saved_after_it() {
     state.git = Arc::new(RemoteOnly);
     state.cache = Some(store.clone());
     let key = state.snapshot().unwrap().key;
+    write_summary(&mut state, "Needs work");
     let posts = state.update_discussion(Action::PostComment);
     assert!(state.discussion.has_receipt());
-    write_summary(&mut state, "Needs work");
     assert!(outputs(state.persist_cache()).await.is_empty());
 
     let Some(super::super::Action::Discussion(posted)) = outputs(posts).await.pop() else {
