@@ -769,6 +769,27 @@ class InstallerCoordinator(unittest.TestCase):
         # Without it, as test_install_prunes_only_unneeded_release_trees shows, 9.9.0 would go.
         self.assertEqual({path.name for path in versions.iterdir()}, {VERSION, '9.9.0', '9.9.1'})
 
+    def test_a_process_of_ours_that_is_ending_keeps_no_release_tree(self):
+        versions = self.prefix / 'versions'
+        for name in ('9.9.0', '9.9.1'):
+            shutil.copytree(self.payload, versions / name)
+        self.write(self.prefix / '.cagents-install-root', 'cagents install root\n')
+        (self.prefix / 'current').symlink_to('versions/9.9.1')
+        # Once it has given up its memory, and for a moment before it is a zombie, nobody can
+        # read its executable, and its status says this.
+        uid = os.getuid()
+        self.write(self.directory / 'ending/status', 'Name:\tcagentsd\nState:\tR (running)\n'
+                                                     f'Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n')
+        find = self.tools / 'find'
+        listed = find.with_name('find-listed')
+        find.rename(listed)
+        self.executable(find, f"""#!/bin/sh
+[ "$1" != /proc ] || printf '%s\\t\\n' '{self.directory}/ending'
+exec {listed} "$@"
+""")
+        self.assert_installed(self.install(), 'candidate')
+        self.assertEqual({path.name for path in versions.iterdir()}, {VERSION, '9.9.1'})
+
     def test_a_process_scan_that_misses_the_installer_keeps_every_release_tree(self):
         versions = self.prefix / 'versions'
         for name in ('9.9.0', '9.9.1'):

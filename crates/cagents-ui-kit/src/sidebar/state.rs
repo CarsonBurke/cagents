@@ -309,6 +309,29 @@ impl SidebarState {
         }
     }
 
+    /// Hashes everything [`Self::saved_view`] is made of.
+    pub fn hash_saved_view(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let nav = &*self.nav;
+        nav.query.hash(state);
+        nav.controls_expanded.hash(state);
+        nav.collapsed_projects.hash(state);
+        nav.expanded_worktree_groups.hash(state);
+        nav.selection.hash(state);
+        self.expanded_directories.hash(state);
+        self.collapsed_change_directories.hash(state);
+        nav.in_progress_open.hash(state);
+        nav.filter.hash(state);
+        self.toggled_sections.hash(state);
+        self.panel_open.hash(state);
+        self.files_query.hash(state);
+        self.files_filter_open.hash(state);
+        self.change_list_mode.hash(state);
+        self.change_list_mode_chosen.hash(state);
+        self.changes_tab.hash(state);
+        self.changes_tab_chosen.hash(state);
+    }
+
     /// How changed files are arranged: the user's choice, or flat until they
     /// make one. A flat list reads each file as its name with its folder
     /// beside it, which a short list of changes needs more than a tree.

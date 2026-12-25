@@ -4184,9 +4184,9 @@ fn source_control_untracked_status_survives_membership_read_after_leaving_panel(
     );
 
     // Leaving Source Control (e.g. switching to the Worktrees pane) triggers a
-    // membership-only local read while `workspace_shown()` is false.
-    app.context_sections
-        .set_open(context_sections::Section::Workspace, false);
+    // membership-only local read while `workspace_shown()` is false. A terminal
+    // pane folds its workspace section per-pane rather than via the window fold.
+    app.pane_inspectors.set_workspace_folded(card, true);
     drop(app.project_workspace(false));
     assert!(app.workspace_view_shown().is_none());
 

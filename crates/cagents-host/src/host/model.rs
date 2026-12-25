@@ -78,6 +78,9 @@ pub(in crate::host) use late_sync::LateSync;
 pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
+pub(in crate::host) use mailbox::{
+    delivered_frames_beside, try_delivered_frames, try_writing_delivered_frames,
+};
 pub(super) mod automation_prompts;
 mod native_actor;
 mod native_actor_collection;
@@ -102,6 +105,7 @@ mod page_titles;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;
+mod records;
 mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
@@ -117,6 +121,8 @@ mod workspace_snapshot_tests;
 mod worktree_repair;
 pub(in crate::host) use worktree_repair::strip_checkout;
 
+/// The projects' database in the data directory.
+pub(in crate::host) const FILE_NAME: &str = "workspace-model.sqlite3";
 /// The number this version leaves a store at: the oldest schema that may use it.
 /// Added tables [don't raise it](schema).
 const SCHEMA_VERSION: u32 = 73;
@@ -659,7 +665,7 @@ impl Registry {
     ) -> Result<T, String> {
         let dirs = crate::instance::project_dirs()
             .ok_or_else(|| "the data directory is unavailable".to_owned())?;
-        let path = dirs.data_dir().join("workspace-model.sqlite3");
+        let path = dirs.data_dir().join(FILE_NAME);
         Self::read_reopening_workspace_at(&path, read)
     }
 
@@ -704,7 +710,7 @@ impl Registry {
     fn installed_path() -> Result<std::path::PathBuf, String> {
         let dirs = crate::instance::project_dirs()
             .ok_or_else(|| "the data directory is unavailable".to_owned())?;
-        Ok(dirs.data_dir().join("workspace-model.sqlite3"))
+        Ok(dirs.data_dir().join(FILE_NAME))
     }
 
     /// The schema of this installation's store, or `None` if it has none; see
@@ -729,7 +735,6 @@ impl Registry {
         schema::downgrade(&Self::installed_path()?, target)
     }
 
-    #[cfg(test)]
     pub(crate) fn stored_schema_at(path: &Path) -> Result<Option<u32>, String> {
         schema::stored_version(path)
     }
@@ -1160,13 +1165,14 @@ impl Registry {
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?
             .into_iter()
-            .map(|(repository, items)| {
-                Ok(crate::workspace_model::NavigationOrder {
+            .filter_map(|(repository, items)| {
+                let items = serde_json::from_str(&items);
+                Some(crate::workspace_model::NavigationOrder {
+                    items: records::readable("navigation_orders", &repository, items)?,
                     repository: PathBuf::from(repository),
-                    items: serde_json::from_str(&items).map_err(|error| error.to_string())?,
                 })
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect();
         Ok(WorkspaceModel {
             navigation_orders,
             project_order: project_order::read(&self.db)?,

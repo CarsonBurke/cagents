@@ -45,6 +45,22 @@ impl WindowFrame {
         ))
     }
 
+    pub(super) fn hash(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let Self {
+            width,
+            height,
+            maximized,
+            fullscreen,
+            x,
+            y,
+        } = self;
+        for length in [width, height, x, y] {
+            length.map(f32::to_bits).hash(state);
+        }
+        (maximized, fullscreen).hash(state);
+    }
+
     /// `settings` for a window that opens as this one was. Where the window
     /// chooses its place, the shell keeps all of it on a monitor.
     pub(super) fn placed(&self, settings: window::Settings) -> window::Settings {

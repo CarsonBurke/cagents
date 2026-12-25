@@ -1270,6 +1270,12 @@ pub fn window_database_paths() -> io::Result<Vec<PathBuf>> {
     window_database_paths_at(window_database_path(PRIMARY_WINDOW)?, true)
 }
 
+/// The databases of the windows whose data directory is `data`.
+#[cfg(feature = "host")]
+pub fn window_database_paths_in(data: &Path) -> io::Result<Vec<PathBuf>> {
+    window_database_paths_at(data.join("sessions.sqlite3"), true)
+}
+
 /// The databases whose terminals and chats belong to this computer's daemon.
 #[cfg(feature = "host")]
 pub fn local_window_database_paths() -> io::Result<Vec<PathBuf>> {
