@@ -1591,6 +1591,52 @@ mod git_contracts {
         );
     }
 
+    /// What a person is told to replace is the commit the numbers count to.
+    #[test]
+    fn a_fetch_during_a_read_is_in_the_count_of_a_replaced_upstream() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "topic"]);
+        git(root, &["commit", "--allow-empty", "-m", "base"]);
+        git(root, &["commit", "--allow-empty", "-m", "pushed"]);
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        git(root, &["branch", "--set-upstream-to", "origin/topic"]);
+        git(
+            root,
+            &["commit", "--amend", "--allow-empty", "-m", "amended"],
+        );
+        let cancel = CancellationToken::new();
+        let listing = || {
+            service()
+                .snapshot_listing(root, SnapshotOptions::default(), &cancel)
+                .unwrap()
+        };
+        let before = listing();
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        git(root, &["commit", "--allow-empty", "-m", "theirs"]);
+        git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        git(root, &["checkout", "topic"]);
+        let torn = SnapshotListing {
+            status: before.status,
+            ..listing()
+        };
+        let snapshot = service().complete_snapshot(root, torn, &cancel).unwrap();
+        assert_eq!(snapshot.upstream_replaced, 1);
+        assert!(
+            matches!(
+                snapshot.status.tracking,
+                TrackingState::Compared {
+                    ahead: 1,
+                    behind: 2,
+                    ..
+                }
+            ),
+            "{:?}",
+            snapshot.status.tracking
+        );
+    }
+
     #[test]
     fn bare_repository_preserves_identity_without_a_worktree() {
         let directory = tempfile::tempdir().unwrap();
