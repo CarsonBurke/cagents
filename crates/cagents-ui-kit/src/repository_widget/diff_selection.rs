@@ -23,8 +23,19 @@ pub(super) struct DiffTextState {
     reveal: bool,
     /// What the person did here that the comparison is still to show.
     own_change: Option<OwnChange>,
+    /// The lines it was done to, unless it may be any of them.
+    own_lines: Option<LinesRef>,
     /// The text left the screen with the keyboard in it.
     adrift: Option<Adrift>,
+}
+
+impl DiffTextState {
+    /// Whether what the person did was to any of these `rows` of `model`.
+    fn own_lines_in(&self, model: &DiffModel, mode: DiffMode, rows: &Range<usize>) -> bool {
+        (self.own_lines.as_ref())
+            .filter(|own| own.mode == mode && own.texts.are_of(model))
+            .is_none_or(|own| own.rows.start < rows.end && rows.start < own.rows.end)
+    }
 }
 
 /// Something the person did to the comparison on screen.
@@ -408,6 +419,8 @@ impl RepositoryRuntime {
         if own || !(self.index_mutation_in_flight || self.mutation_refresh_pending) {
             state.own_change = None;
         }
+        // Lines selected since are carried like any others.
+        let own = own && state.own_lines_in(previous, mode, &selection.rows());
         if own {
             // A press beside another change leaves the view there.
             if state.keyboard
@@ -443,26 +456,39 @@ impl RepositoryRuntime {
     pub(super) fn expect_index_change(&self) {
         let model = self.diff_model();
         let index = model.and_then(|model| index_text(model, &self.diff_basis));
+        // A caret has a whole change staged.
+        let selected = self.selection().filter(|selection| !selection.is_empty());
+        let lines = selected.and_then(|_| self.lines_ref());
         let mut state = self.diff_text.borrow_mut();
         if !matches!(state.own_change, Some(OwnChange::Revert)) {
             state.own_change = index.cloned().map(OwnChange::Index);
+            state.own_lines = lines;
         }
     }
 
-    /// Awaits the comparison without what the person just reverted.
-    pub(super) fn expect_revert(&self) {
-        self.diff_text.borrow_mut().own_change = Some(OwnChange::Revert);
+    /// Awaits the comparison without what the person just reverted: `lines`, or
+    /// a whole change.
+    pub(super) fn expect_revert(&self, lines: Option<LinesRef>) {
+        let mut state = self.diff_text.borrow_mut();
+        state.own_change = Some(OwnChange::Revert);
+        state.own_lines = lines;
     }
 
-    /// Whether something the person did here is done, and only the comparison
-    /// that shows it is still to come.
+    /// Whether something the person did to the selected lines is done, and
+    /// only the comparison that shows it is still to come.
     fn awaits_own_change(&self) -> bool {
-        let done = match self.diff_text.borrow().own_change {
+        let state = self.diff_text.borrow();
+        let done = match state.own_change {
             None => false,
             Some(OwnChange::Revert) => true,
             Some(OwnChange::Index(_)) => !self.index_mutation_in_flight,
         };
+        // Without the list of files, none comes.
         done && !self.hunks_current()
+            && !matches!(self.files, FileListState::Failed(_))
+            && (self.diff_model().zip(self.selection())).is_some_and(|(model, selection)| {
+                state.own_lines_in(model, self.diff_mode, &selection.rows())
+            })
     }
 
     /// Moves the selection to layout `mode` of the comparison on screen.

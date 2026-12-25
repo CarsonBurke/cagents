@@ -4288,7 +4288,7 @@ impl RepositoryRuntime {
         });
         reversal.map_or_else(Task::none, |(span, restored)| {
             let what = change_at(&hunk.hunk);
-            self.revert(card, span, &restored, what)
+            self.revert(card, span, &restored, what, None)
         })
     }
 
@@ -4311,7 +4311,7 @@ impl RepositoryRuntime {
             Some((self.reverted_lines(&lines).ok()?, what))
         });
         reversal.map_or_else(Task::none, |((span, restored), what)| {
-            self.revert(card, span, &restored, what)
+            self.revert(card, span, &restored, what, Some(lines.clone()))
         })
     }
 
@@ -4335,6 +4335,7 @@ impl RepositoryRuntime {
         span: Range<usize>,
         restored: &str,
         what: String,
+        lines: Option<LinesRef>,
     ) -> Task<RepositoryAction> {
         let DocumentState::Editable(document) = &mut self.document else {
             return Task::none();
@@ -4346,7 +4347,7 @@ impl RepositoryRuntime {
         if let Applied::Changed(protocol) = document.restore(start, end, restored) {
             self.push_lsp_change(protocol);
             self.reverted = Some(what);
-            self.expect_revert();
+            self.expect_revert(lines);
         }
         Task::batch([self.markdown_task(card), self.working_diff_task(card)])
     }

@@ -1408,6 +1408,74 @@ fn both_keys_say_that_the_changes_are_still_being_read() {
     assert_eq!(said(keyboard::Key::Named(Named::Delete)), space);
 }
 
+/// After a stage or a revert only a second press on its lines is ignored, and
+/// only they give way to a caret. Others stay selected, and the keys say why
+/// they do nothing yet.
+#[test]
+fn only_a_second_press_on_the_same_lines_is_ignored() {
+    const READING: Option<&str> = Some("The changes are still being read");
+    let (before, after) = ("a\nb\nc\n", "a\nx\nb\ny\nc\n");
+    let select = |pane: &Pane, row: usize| {
+        let at = |row| At { row, byte: 0 };
+        pane.runtime.select(Some(Selection {
+            head: at(row + 1),
+            ..Selection::caret(UNIFIED, at(row))
+        }));
+        assert_eq!(pane.runtime.selection().unwrap().rows(), row..row + 1);
+    };
+    let said = |pane: &Pane| {
+        [
+            keyboard::Key::Character(" ".into()),
+            keyboard::Key::Named(Named::Delete),
+        ]
+        .map(|key| match pane.runtime.diff_text_key(pane.card, &key) {
+            None => None,
+            Some(RepositoryAction::LinesRefused { reason, .. }) => Some(reason),
+            other => panic!("{other:?}"),
+        })
+    };
+    for (reverts, other) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("reverts {reverts}, other {other}");
+        let mut pane = Pane::new(before, after);
+        pane.runtime.set_keyboard(true);
+        select(&pane, 1);
+        // What Space is refused for: a revert is still to be saved.
+        let space = if reverts {
+            let delete = keyboard::Key::Named(Named::Delete);
+            let revert = pane.runtime.diff_text_key(pane.card, &delete);
+            drop(pane.runtime.update(revert.expect("Delete reverts")));
+            assert_eq!(pane.runtime.editor_text().unwrap(), "a\nb\ny\nc\n");
+            Some("Save the file first")
+        } else {
+            pane.runtime.index_mutation_started();
+            pane.runtime.index_mutation_finished();
+            pane.runtime.mutation_refresh_pending = true;
+            READING
+        };
+        assert_eq!(said(&pane), [None; 2], "{case}");
+        // With no list of files, nothing newer comes.
+        let failed = FileListState::Failed("Git failed".into());
+        let files = std::mem::replace(&mut pane.runtime.files, failed);
+        assert_eq!(said(&pane), [space, READING], "{case}");
+        pane.runtime.files = files;
+        if other {
+            select(&pane, 3);
+            assert_eq!(said(&pane), [space, READING], "{case}");
+        }
+
+        pane.runtime.mutation_refresh_pending = false;
+        let (before, after, row) = if reverts {
+            (before, "a\nb\ny\nc\n", 2)
+        } else {
+            ("a\nx\nb\nc\n", after, 3)
+        };
+        show(&mut pane.runtime, before, after);
+        let selection = pane.runtime.selection().expect("a place to go on from");
+        assert_eq!(selection.is_empty(), !other, "{case}");
+        assert_eq!(selection.rows(), row..row + 1, "{case}");
+    }
+}
+
 /// Staging or unstaging either of two added lines that say the same leaves only
 /// a caret, so a second Space does nothing to the other. One that failed keeps
 /// the line selected, to be tried again.
