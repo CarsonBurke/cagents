@@ -4190,6 +4190,11 @@ fn find_places(runtime: &Runtime) -> (whole::Window, HashMap<String, u64>) {
     (window, places)
 }
 
+/// The place in the conversation of every loaded item that is drawn.
+pub(super) fn loaded_places(runtime: &Runtime) -> HashMap<String, u64> {
+    find_places(runtime).1
+}
+
 /// The group that draws `item`, if the window holds it: of several rows that
 /// share its ID, the one the search found something in.
 fn group_of(runtime: &Runtime, item: &str) -> Option<String> {
