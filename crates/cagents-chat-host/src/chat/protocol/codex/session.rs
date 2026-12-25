@@ -1479,6 +1479,21 @@ impl Codex {
         let cwd = self.cwd.clone();
         self.call(step, "skills/list", json!({"cwds":[cwd]}), Pending::Skills)
     }
+    /// The effort chosen with `model`, or the one its catalog entry names.
+    pub(super) fn chosen_reasoning(&self, model: &str) -> Option<String> {
+        self.reasoning
+            .clone()
+            .or_else(|| self.default_reasoning.get(model).cloned())
+    }
+    /// Says that the chosen model waits for a turn the reader starts.
+    pub(super) fn choice_waits(&self) -> Event {
+        Event::Status {
+            busy: self.activity.is_busy(),
+            detail:
+                "Model/reasoning selection will apply to your next new turn, not the running turn"
+                    .into(),
+        }
+    }
     /// Asks for the chosen model and effort in the running turn as well.
     ///
     /// The choice is staged for the next turn whatever comes of this: Codex
@@ -1492,10 +1507,7 @@ impl Codex {
         ) else {
             return;
         };
-        let reasoning = self
-            .reasoning
-            .clone()
-            .or_else(|| self.default_reasoning.get(&model).cloned());
+        let reasoning = self.chosen_reasoning(&model);
         // Codex reads no effort as the one the turn has, so a default it
         // hasn't named can't be asked for.
         if reasoning.is_none()

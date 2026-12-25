@@ -125,6 +125,10 @@ impl Codex {
                     self.goal_answered(request, &frame, &mut step)?;
                     return Ok(step);
                 }
+                Pending::GoalModel => {
+                    self.goal_model_answered(&frame, &mut step);
+                    return Ok(step);
+                }
                 Pending::GoalStop { turn, held } => {
                     self.goal_stop_answered(turn.as_deref(), held, &frame, &mut step)?;
                     return Ok(step);
@@ -419,7 +423,10 @@ impl Codex {
                 .get("result")
                 .ok_or("Codex RPC response is missing result/error")?;
             match pending {
-                Pending::IdleGoal { .. } | Pending::Goal(_) | Pending::GoalStop { .. } => {
+                Pending::IdleGoal { .. }
+                | Pending::Goal(_)
+                | Pending::GoalModel
+                | Pending::GoalStop { .. } => {
                     unreachable!("goal answers handled before provider outcomes")
                 }
                 Pending::LoginRecovery {
