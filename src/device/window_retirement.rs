@@ -409,8 +409,8 @@ fn hold_closed_window(runtime: &Path, slot: &str) -> io::Result<[crate::instance
 }
 
 /// Whether the window database at `path` holds something typed and not sent,
-/// in its chats too with `chats`, or can't be read to tell. One that is no
-/// database holds nothing.
+/// its reviews included and its chats too with `chats`, or can't be read to
+/// tell. One that is no database holds nothing.
 #[cfg(any(feature = "ui", feature = "host"))]
 fn may_hold_unsent_text(path: &Path, chats: bool) -> bool {
     use rusqlite::{Connection, OpenFlags};
@@ -442,6 +442,23 @@ fn may_hold_unsent_text(path: &Path, chats: bool) -> bool {
             !serde_json::from_str::<crate::model::UnsentText>(value)
                 .is_ok_and(|unsent| unsent.is_empty())
         }) {
+            return Ok(true);
+        }
+        // Comments, replies and summaries wait with the pull request they are
+        // for. A window from before there were any has no table for them.
+        let reviews: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'review_cache')",
+            [],
+            |row| row.get(0),
+        )?;
+        if reviews
+            && connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM review_cache
+                 WHERE json_extract(record, '$.drafts') IS NOT NULL)",
+                [],
+                |row| row.get(0),
+            )?
+        {
             return Ok(true);
         }
         if chats {
@@ -894,6 +911,51 @@ mod tests {
         assert!(written.join(WINDOW_DB_FILE).is_file());
         assert!(newer.join(WINDOW_DB_FILE).is_file());
         assert!(!empty.exists());
+    }
+
+    /// A review is saved in a table of its own, and one with nothing written
+    /// is only a copy of what GitHub has.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_window_with_an_unsent_review_is_not_reaped() {
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let store = |record: &str| {
+            let directory = data
+                .path()
+                .join("windows")
+                .join(super::super::fresh_window_slot());
+            fs::create_dir_all(&directory).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            let store = rusqlite::Connection::open(directory.join(WINDOW_DB_FILE)).unwrap();
+            store
+                .execute_batch(
+                    "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                     CREATE TABLE review_cache(record TEXT NOT NULL);",
+                )
+                .unwrap();
+            store
+                .execute("INSERT INTO review_cache VALUES(?1)", [record])
+                .unwrap();
+            directory
+        };
+        let written = store(r#"{"drafts":{"comment":"this can be null"}}"#);
+        let unreadable = store("not a review");
+        let read_only = store(r#"{"drafts":null}"#);
+        let older = store("{}");
+        let reaped = reap_stale_device_windows(
+            data.path(),
+            runtime.path(),
+            Duration::ZERO,
+            Duration::ZERO,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(reaped, 2);
+        assert!(written.join(WINDOW_DB_FILE).is_file());
+        assert!(unreadable.join(WINDOW_DB_FILE).is_file());
+        assert!(!read_only.exists());
+        assert!(!older.exists());
     }
 
     #[cfg(any(feature = "ui", feature = "host"))]
