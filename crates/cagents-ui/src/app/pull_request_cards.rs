@@ -2178,7 +2178,7 @@ mod tests {
                 title_source: Default::default(),
                 ordinal: 0,
                 checkout: None,
-                shared: true,
+                shared: false,
                 cards: Vec::new(),
                 focused: None,
             },
@@ -2189,7 +2189,7 @@ mod tests {
                 title_source: Default::default(),
                 ordinal: 1,
                 checkout: None,
-                shared: true,
+                shared: false,
                 cards: Vec::new(),
                 focused: None,
             },
@@ -2244,12 +2244,15 @@ mod tests {
 
         // Jump to the agent's chat in Channel B.
         drop(app.navigate_to_channel(agent_channel));
-        let agent_chat = crate::app::chat_ui::tests::live_chat_in(
-            &mut app,
+        drop(app.new_native_chat(
             crate::agent::Provider::Claude,
-            folder.path(),
-            Some("agent-pr-7"),
-        );
+            Some(folder.path().to_owned()),
+        ));
+        let agent_chat = app.workspace.focused().unwrap();
+        assert!(matches!(
+            app.cards.get(&agent_chat),
+            Some(CardRuntime::Chat(_))
+        ));
         assert_eq!(app.durable.active_channel, Some(agent_channel));
         assert!(app.workspace.card(agent_chat).is_some());
         assert!(app.workspace.card(review_card).is_none());
@@ -2330,12 +2333,15 @@ mod tests {
         }));
 
         drop(app.navigate_to_channel(agent_channel));
-        let agent_chat = crate::app::chat_ui::tests::live_chat_in(
-            &mut app,
+        drop(app.new_native_chat(
             crate::agent::Provider::Claude,
-            folder.path(),
-            Some("agent-slots-pr-7"),
-        );
+            Some(folder.path().to_owned()),
+        ));
+        let agent_chat = app.workspace.focused().unwrap();
+        assert!(matches!(
+            app.cards.get(&agent_chat),
+            Some(CardRuntime::Chat(_))
+        ));
 
         // Enter Workspace/Slots mode while on Channel B's agent chat: only the
         // agent chat is in the slots strip, while Channel A's PR #7 pane stays
@@ -2362,6 +2368,168 @@ mod tests {
                 .map(|path| path.display())
                 .as_deref(),
             Some("b.rs")
+        );
+    }
+
+    /// Stepping Next/Previous or opening a pull request beside the Candidates
+    /// list stays in the current channel even when that pull request is already
+    /// open in another channel.
+    #[test]
+    fn stepping_through_candidates_stays_in_the_current_channel() {
+        use crate::work::{Board, Column, Item, ItemKey, PullRequestState};
+        use cosmic::iced::widget::text_editor::{Action as Type, Edit};
+        use pull_request_review::discussion_ui::Action as Discussion;
+
+        let (mut app, project) = pull_request_test_app(&[5, 7, 9]);
+        let (review_channel, candidates_channel) = channel_pair(&mut app, project);
+        drop(app.workspace.resize_viewport(1600.0));
+
+        // Channel A holds an open review of PR #7 with an unsent comment draft.
+        drop(app.navigate_to_channel(review_channel));
+        let review_card = open_review_listing(&mut app, &["a.rs", "b.rs"]);
+        drop(app.update(Message::PullRequestReview {
+            card: review_card,
+            action: Action::Discussion(Discussion::CommentBox(Type::Edit(Edit::Paste(Arc::new(
+                "Keep this review draft".into(),
+            ))))),
+        }));
+
+        // Channel B opens Candidates with PRs #5, #7, and #9 in order.
+        drop(app.navigate_to_channel(candidates_channel));
+        app.settings.candidates_enabled = true;
+        drop(app.open_candidates(None));
+        let items = [5, 7, 9].into_iter().zip(1..).map(|(number, place)| Item {
+            project: "/repo".into(),
+            project_name: "project".into(),
+            key: ItemKey::Branch(format!("topic-{place}")),
+            branch: Some(format!("topic-{place}")),
+            worktree: None,
+            head: None,
+            comparison: Some(crate::work::Comparison {
+                base: "origin/main".into(),
+                ahead: 1,
+                behind: 0,
+            }),
+            dirty: None,
+            pull_request: Some(crate::work::PullRequest {
+                number,
+                title: format!("Change {number}"),
+                url: format!("https://github.com/o/r/pull/{number}"),
+                state: PullRequestState::Open,
+                draft: false,
+                head_oid: "a".repeat(40),
+                contains_local_head: true,
+                checks: None,
+                review: None,
+                updated_at: format!("2026-12-01T00:00:0{}Z", 9 - place),
+                read: None,
+                size: None,
+                created_at: None,
+                mergeable: None,
+            }),
+            linear: None,
+            sessions: Vec::new(),
+            last_activity: None,
+            error: None,
+            column: Column::InReview,
+            derived: Column::InReview,
+            pinned: false,
+            head_comparison: None,
+            subject: None,
+            summary: None,
+            size: None,
+        });
+        let board = Board {
+            generated_at_unix_ms: 1_000,
+            stale_after_days: 7,
+            projects: vec![crate::work::Project {
+                repository: "/repo".into(),
+                name: "project".into(),
+                root: Some("/repo".into()),
+                base: Some("origin/main".into()),
+                scanned_at_unix_ms: Some(1_000),
+                scan_error: None,
+                forge: crate::work::Forge::NotGitHub,
+            }],
+            items: items.collect(),
+            linear_unavailable: None,
+        };
+        let generation = app.work_ui.watch_generation();
+        drop(app.update_work_ui(crate::work_ui::Action::Watched(
+            generation,
+            crate::work_ui::Watch::Board {
+                version: crate::work_ui::BoardVersion {
+                    daemon: Arc::new(crate::model::DaemonRun::from(
+                        crate::model::HostSessionProof {
+                            host_session_id: crate::model::HostSessionId::new("host"),
+                            boot_id: crate::model::BootId::new("boot"),
+                            host_incarnation: crate::model::HostIncarnation::new("one"),
+                        },
+                    )),
+                    revision: 1,
+                },
+                board: Arc::new(board),
+                first: true,
+            },
+        )));
+        let ticket = app.candidates_ui.reading_ticket().expect("a read");
+        drop(
+            app.update_candidates_ui(crate::candidates_ui::Action::Listed(
+                ticket,
+                Ok(Some(crate::candidates_ui::Listed::new(
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                ))),
+            )),
+        );
+        let list = app.utility_card(&CardKind::Work).unwrap();
+
+        // Open PR #5 from Candidates in Channel B, then step Next onto PR #7.
+        let first = crate::work_ui::CardRef {
+            project: "/repo".into(),
+            key: ItemKey::Branch("topic-1".into()),
+        };
+        drop(app.update_candidates_ui(crate::candidates_ui::Action::Click(first)));
+        assert_eq!(app.durable.active_channel, Some(candidates_channel));
+        let step_card = app.pull_requests_card(Path::new("/repo")).unwrap();
+        assert_ne!(step_card, review_card);
+        assert!(pane(&app, step_card).review.is_on(5));
+
+        drop(app.step_pull_request(step_card, true));
+        assert_eq!(app.durable.active_channel, Some(candidates_channel));
+        assert!(app.workspace.card(step_card).is_some());
+        assert!(app.workspace.card(review_card).is_none());
+        assert!(pane(&app, step_card).review.is_on(7));
+        assert_eq!(pane(&app, step_card).from_candidates, Some(7));
+        assert_eq!(open_pull_request_cards(&app).len(), 2);
+        assert_eq!(
+            pane(&app, review_card).review.answer_text().trim_end(),
+            "Keep this review draft"
+        );
+
+        // Step Next to PR #9 and Previous back to PR #7: stays in Channel B.
+        drop(app.step_pull_request(step_card, true));
+        assert!(pane(&app, step_card).review.is_on(9));
+        drop(app.step_pull_request(step_card, false));
+        assert_eq!(app.durable.active_channel, Some(candidates_channel));
+        assert!(pane(&app, step_card).review.is_on(7));
+        assert!(app.workspace.card(review_card).is_none());
+
+        // Keyboard-opening PR #7 beside the Candidates list also stays in
+        // Channel B instead of moving to Channel A.
+        drop(app.step_pull_request(step_card, true));
+        assert!(pane(&app, step_card).review.is_on(9));
+        drop(app.review_pull_request_from(Some(list), project, 7, false));
+        assert_eq!(app.durable.active_channel, Some(candidates_channel));
+        assert!(app.workspace.card(list).is_some());
+        assert!(app.workspace.card(step_card).is_some());
+        assert!(app.workspace.card(review_card).is_none());
+        assert!(pane(&app, step_card).review.is_on(7));
+        assert_eq!(open_pull_request_cards(&app).len(), 2);
+        assert_eq!(
+            pane(&app, review_card).review.answer_text().trim_end(),
+            "Keep this review draft"
         );
     }
 }
