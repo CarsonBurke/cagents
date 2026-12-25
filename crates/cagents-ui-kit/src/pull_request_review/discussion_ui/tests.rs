@@ -2243,6 +2243,13 @@ fn a_draft_whose_comment_is_not_returned_says_why() {
     assert_eq!(lost(&state), Some(Lost::Unread));
 }
 
+/// Whether a press asks to send the open comment. A press on the box can say
+/// more than that.
+fn asks_to_send(pressed: &super::super::Action) -> bool {
+    matches!(pressed, super::super::Action::Discussion(Action::Fenced { action, .. })
+        if matches!(**action, Action::Save | Action::SaveNow))
+}
+
 /// A box says why it can't be sent before it is tried, on every kind of
 /// draft. What GitHub didn't return can still be answered, but not edited.
 #[test]
@@ -2257,10 +2264,7 @@ fn a_draft_that_cannot_be_sent_is_not_offered_to_be() {
         .into_iter()
         .flatten()
         .flatten()
-        .any(|action| {
-            matches!(action, super::super::Action::Discussion(Action::Fenced { action, .. })
-                if matches!(*action, Action::Save | Action::SaveNow))
-        })
+        .any(|action| asks_to_send(&action))
     };
     let cut = || PullRequestConversation {
         threads_truncated: true,
@@ -2778,12 +2782,13 @@ fn a_published_comment_is_edited_in_the_same_box() {
         assert_eq!(texts.iter().any(|shows| shows == text), shown, "{text}");
     }
 
-    assert!(
-        presses(&state, "Save comment").unwrap().is_empty(),
-        "nothing changed yet"
-    );
+    let saves = |state: &State| {
+        let pressed = presses(state, "Save comment").unwrap();
+        pressed.iter().any(asks_to_send)
+    };
+    assert!(!saves(&state), "nothing changed yet");
     write_draft(&mut state, " too");
-    assert!(!presses(&state, "Save comment").unwrap().is_empty());
+    assert!(saves(&state));
 }
 
 /// A box opened and left as it was gives way to the next one.
