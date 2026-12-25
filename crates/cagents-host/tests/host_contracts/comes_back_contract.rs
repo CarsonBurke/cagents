@@ -21,7 +21,7 @@ use std::{
 };
 
 pub(crate) const SOON: Duration = Duration::from_secs(30);
-const SUPERVISOR: &str = "cagents-keeper";
+pub(crate) const SUPERVISOR: &str = "cagents-keeper";
 
 /// What the system knows about running processes.
 #[cfg(target_os = "linux")]

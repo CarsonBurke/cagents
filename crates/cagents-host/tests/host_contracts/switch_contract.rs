@@ -2,9 +2,9 @@
 //! turned away meanwhile, what runs goes on, and a version that doesn't do
 //! leaves the one from before in its place.
 
-#[cfg(target_os = "linux")]
-use crate::comes_back_contract::send;
 use crate::comes_back_contract::{SOON, Service, identity, kill_and_see_it_gone};
+#[cfg(target_os = "linux")]
+use crate::comes_back_contract::{SUPERVISOR, send};
 use cagents::{
     control::ControlClient,
     daemon::supervision::TRIAL_ENV,
@@ -567,11 +567,18 @@ impl Between {
         send(first, libc::SIGSTOP);
         fs::remove_file(&hold).unwrap();
         let second = service.eventually("version that stands by", || {
-            let mut processes = service.processes().into_iter().map(|(pid, _)| pid);
-            processes.find(|pid| ![first, supervisor].contains(pid) && service.is_held_by(*pid))
+            // Until it runs its own program it is a copy of the supervisor,
+            // with that one's name and all that it holds.
+            let others = service
+                .processes()
+                .into_iter()
+                .filter(|(pid, name)| ![first, supervisor].contains(pid) && name != SUPERVISOR);
+            others
+                .map(|(pid, _)| pid)
+                .find(|pid| service.is_held_by(*pid))
         });
         // The service is asked right after that.
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_secs(1));
         send(supervisor, libc::SIGSTOP);
         Self {
             service,
@@ -660,7 +667,14 @@ fn a_version_that_goes_on_alone_can_be_stopped_before_it_serves() {
         (between.service.recorded() == Some(between.second)).then_some(())
     });
     send(between.second, libc::SIGTERM);
+    let told = Instant::now();
     between.service.assert_nobody_has_its_place();
+    // By itself it gives up only after this long.
+    assert!(
+        told.elapsed() < Duration::from_secs(10),
+        "{}",
+        between.service.log()
+    );
 }
 
 #[cfg(target_os = "linux")]
