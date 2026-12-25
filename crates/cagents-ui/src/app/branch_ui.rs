@@ -47,8 +47,10 @@ fn comparison_state(
     let shown = runtime.selected_diff_basis();
     if runtime.reviewed_basis() != shown {
         return Some(match shown {
-            DiffBasis::HeadToIndex => ("Staged", "This change is staged now"),
-            DiffBasis::IndexToWorktree => ("Unstaged", "This change isn’t staged any more"),
+            DiffBasis::HeadToIndex => ("Staged", "This shows the file’s staged changes now"),
+            DiffBasis::IndexToWorktree => {
+                ("Unstaged", "This shows the file’s unstaged changes now")
+            }
             _ if runtime.followed_commit_is_gone() => (
                 "Not on this branch",
                 "The commit this change was in isn’t on the branch that’s checked out",
@@ -1101,7 +1103,6 @@ impl Cagents {
         // An agent that staged the file being read leaves the button as it
         // was, with nothing to do: a press meant to stage must not unstage.
         let shown = runtime.selected_diff_basis();
-        let moved = runtime.reviewed_basis() != shown;
         let offered = if shown.is_immutable() {
             shown
         } else {
@@ -1133,12 +1134,8 @@ impl Cagents {
         };
         let disabled_reason = if source.is_some_and(|source| !source.accepts_index_changes()) {
             Some("Waiting for Git to finish the last change")
-        } else if moved {
-            Some(if stage {
-                "This change is already staged"
-            } else {
-                "This change is already unstaged"
-            })
+        } else if let Some(reason) = runtime.followed_refusal() {
+            Some(reason)
         } else if runtime.is_saving() {
             Some("Waiting for the save to finish")
         } else if save_first {

@@ -3772,14 +3772,10 @@ fn hunk_controls<'a>(
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
     let offers = runtime.hunk_offers();
-    let withheld = runtime.hunks_withheld();
     let explained = |button: crate::ui_controls::IconButton<'a, RepositoryAction>,
-                     reason: &'static str| {
-        if withheld {
-            button.disabled_reason(reason)
-        } else {
-            button
-        }
+                     refusal: Option<&'static str>| match refusal {
+        Some(reason) => button.disabled_reason(reason),
+        None => button,
     };
     let lines = hunk_lines(&hunk.hunk);
     let mut actions: Vec<Element<'a, RepositoryAction>> = Vec::new();
@@ -3790,7 +3786,7 @@ fn hunk_controls<'a>(
                     Icon::Undo,
                     format!("Revert this change in the file · {lines} · Undo restores it"),
                 ),
-                "Show whitespace to revert one change",
+                runtime.hunk_revert_refusal(),
             )
             .compact()
             .on_press_maybe(
@@ -3805,21 +3801,14 @@ fn hunk_controls<'a>(
         );
     }
     if let Some(stage) = offers.stage {
-        let (icon, label, reason) = if stage {
-            (
-                Icon::Plus,
-                "Stage this change",
-                "Show whitespace to stage one change",
-            )
+        let (icon, label) = if stage {
+            (Icon::Plus, "Stage this change")
         } else {
-            (
-                Icon::Minus,
-                "Unstage this change",
-                "Show whitespace to unstage one change",
-            )
+            (Icon::Minus, "Unstage this change")
         };
+        let refusal = runtime.hunk_stage_refusal(stage);
         actions.push(
-            explained(icon_button(icon, format!("{label} · {lines}")), reason)
+            explained(icon_button(icon, format!("{label} · {lines}")), refusal)
                 .compact()
                 .on_press_maybe(
                     runtime

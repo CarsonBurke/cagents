@@ -4107,21 +4107,82 @@ impl RepositoryRuntime {
             .is_some_and(|model| !model.has_exact_hunks())
     }
 
+    /// Why the changes on screen can't be staged or unstaged from here, and
+    /// how to go on: the pane went over to them once those being read were
+    /// staged or unstaged, and a press meant to do that must not undo it.
+    pub fn followed_refusal(&self) -> Option<&'static str> {
+        if self.reviewed_basis() == &self.diff_basis {
+            return None;
+        }
+        match self.diff_basis {
+            DiffBasis::HeadToIndex => {
+                Some("These changes are staged now. To unstage them, open the file from Staged")
+            }
+            DiffBasis::IndexToWorktree
+                if self
+                    .subject_file()
+                    .is_some_and(|file| file.status.as_deref() == Some("??")) =>
+            {
+                Some("This file isn’t staged now. To stage it, open it from Untracked")
+            }
+            DiffBasis::IndexToWorktree => {
+                Some("These changes aren’t staged now. To stage them, open the file from Unstaged")
+            }
+            _ => None,
+        }
+    }
+
+    /// Why a single change can't be staged, or unstaged when `stage` is false,
+    /// from the comparison on screen just now.
+    pub(super) fn hunk_stage_refusal(&self, stage: bool) -> Option<&'static str> {
+        self.followed_refusal()
+            .or(self.hunks_withheld().then_some(if stage {
+                "Show whitespace to stage one change"
+            } else {
+                "Show whitespace to unstage one change"
+            }))
+            .or_else(|| {
+                if self.is_saving() {
+                    Some("The file is being saved")
+                } else if self.is_dirty() {
+                    Some("Save the file first")
+                } else if self.blocks_navigation() {
+                    Some("Resolve the file’s save problem first")
+                } else {
+                    self.hunks_behind()
+                }
+            })
+    }
+
+    /// Why a single change can't be reverted from the comparison on screen
+    /// just now.
+    pub(super) fn hunk_revert_refusal(&self) -> Option<&'static str> {
+        if self.hunks_withheld() {
+            Some("Show whitespace to revert one change")
+        } else if self.is_saving() {
+            Some("The file is being saved")
+        } else {
+            self.hunks_behind()
+        }
+    }
+
+    /// What the comparison on screen waits for before its hunks can be used.
+    fn hunks_behind(&self) -> Option<&'static str> {
+        if self.index_mutation_in_flight {
+            Some("Waiting for Git to finish the last change")
+        } else {
+            (!self.hunks_current()).then_some("The changes are still being read")
+        }
+    }
+
     pub(super) fn can_revert_hunks(&self) -> bool {
-        self.hunk_offers().revert
-            && self.hunks_current()
-            && !self.hunks_withheld()
-            && !self.is_saving()
+        self.hunk_offers().revert && self.hunk_revert_refusal().is_none()
     }
 
     pub(super) fn can_stage_hunks(&self) -> bool {
-        self.hunk_offers().stage.is_some()
-            // Where an agent's staging took the pane, the button under the
-            // pointer would do the opposite of what it did.
-            && self.reviewed_basis() == &self.diff_basis
-            && self.hunks_current()
-            && !self.hunks_withheld()
-            && !self.blocks_navigation()
+        self.hunk_offers()
+            .stage
+            .is_some_and(|stage| self.hunk_stage_refusal(stage).is_none())
     }
 
     /// What staging (`stage`) or unstaging `hunk` of the comparison on

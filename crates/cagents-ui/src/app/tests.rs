@@ -11186,6 +11186,10 @@ mod repository_clone_navigation {
         let action = app.diff_review(card, &chords).action.unwrap();
         assert_eq!(action.label, "Stage file");
         assert!(action.message.is_none());
+        assert_eq!(
+            action.disabled_reason.as_deref(),
+            Some("These changes are staged now. To unstage them, open the file from Staged")
+        );
         let task = app.update(Message::ReviewFinishFile { card });
         settle(&mut app, task).await;
         assert_eq!(

@@ -474,12 +474,13 @@ the first one there is to review.
 What you are reading stays where it is while agents work. If one stages or
 commits the change, its diff goes on as **Staged** or **Committed**, on the line
 you were on, and the next file is still the one that followed it, also when you
-come back to it with **Back**. If the commit is amended or rebased, the diff goes
-on to the new one, and if it is undone, back to the staged or unstaged change. It
-says **Not on this branch** while the branch that's checked out doesn't have the
-commit, as after a switch to another one or while a rebase waits for a conflict
-to be resolved. A file opened from **Branch** goes on to the branch's new commits.
-If the change is discarded, the pane says **No changes left**.
+come back to it with **Back**. To unstage it, open the file from **Staged**. If the
+commit is amended or rebased, the diff goes on to the new one, and if it is undone,
+back to the staged or unstaged change. It says **Not on this branch** while the
+branch that's checked out doesn't have the commit, as after a switch to another one
+or while a rebase waits for a conflict to be resolved. A file opened from
+**Branch** goes on to the branch's new commits. If the change is discarded, the
+pane says **No changes left**.
 
 To stage, unstage or revert one change of a file from the keyboard, move the
 caret to it and open the diff's menu with the Menu key or **Shift+F10**. The
@@ -664,6 +665,8 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   previous change, and past a file's last or first change to the file after or
   before it. A comment you are still writing stays with its file, and **Go to it**
   beneath the files leads back.
+- In the list, the up and down arrow keys move between files. **Enter** opens one
+  and goes to its diff, and **Escape** there comes back to its row.
 - The file toolbar switches between tree and flat lists, hides viewed files,
   and jumps to the next unviewed file. Navigation reveals collapsed ancestors
   and skips hidden viewed files. Each file shows its comment and unresolved

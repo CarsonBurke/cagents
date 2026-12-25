@@ -619,12 +619,7 @@ impl RepositoryRuntime {
         } else if self.hunk_at_caret().is_none() {
             Some("This line hasn’t changed")
         } else {
-            self.hunks_withheld()
-        };
-        let waiting = if self.is_saving() {
-            "The file is being saved"
-        } else {
-            "The changes are still being read"
+            None
         };
         let mut entries = Vec::new();
         if let Some(stage) = offers.stage {
@@ -633,17 +628,11 @@ impl RepositoryRuntime {
             } else {
                 "Unstage this change"
             };
-            let refusal = refused.or_else(|| {
-                (!self.can_stage_hunks()).then_some(if self.is_dirty() && !self.is_saving() {
-                    "Save the file first"
-                } else {
-                    waiting
-                })
-            });
+            let refusal = refused.or_else(|| self.hunk_stage_refusal(stage));
             entries.push((label, DiffTextCommand::StageChange(stage), refusal));
         }
         if offers.revert {
-            let refusal = refused.or((!self.can_revert_hunks()).then_some(waiting));
+            let refusal = refused.or_else(|| self.hunk_revert_refusal());
             entries.push(("Revert this change", DiffTextCommand::RevertChange, refusal));
         }
         entries
