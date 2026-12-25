@@ -475,7 +475,9 @@ impl Coordination {
     /// One of several invocations stands as its own output says, rather than
     /// as the command's end does: one that confirmed itself went through
     /// though a later one failed, and one a later invocation followed has
-    /// ended though the command still runs.
+    /// ended though the command still runs. A message that confirmed itself
+    /// also went though it was the only one, and the command failed or was
+    /// stopped at what came after it.
     pub fn status(&self, reported: ToolStatus) -> ToolStatus {
         let outcome = &self.outcome;
         let confirmed = outcome.receipt.is_some()
@@ -496,6 +498,14 @@ impl Coordination {
                     reported,
                     ToolStatus::Running | ToolStatus::Failed | ToolStatus::Stopped
                 ) =>
+            {
+                ToolStatus::Succeeded
+            }
+            None if self.cli
+                && confirmed
+                && !unanswered
+                && matches!(self.kind, Kind::Message(_))
+                && matches!(reported, ToolStatus::Failed | ToolStatus::Stopped) =>
             {
                 ToolStatus::Succeeded
             }
@@ -2063,6 +2073,31 @@ mod tests {
         // Waiting failed; delivery itself was confirmed, just as in human output.
         assert_eq!(sent.status(ToolStatus::Succeeded), ToolStatus::Succeeded);
         assert_eq!(sent.status(ToolStatus::Failed), ToolStatus::Failed);
+    }
+
+    #[test]
+    fn a_message_that_went_was_sent_though_its_command_was_cut_short() {
+        let sent =
+            "Sent 45d4828a to session 95fcd1b9; it arrives as soon as that conversation is idle\n";
+        let accepted = "Accepted agent 1a2b3c4d run 5e6f7a8b\n";
+        for (line, output, went) in [
+            ("cagents send 95fcd1b9 hi && sleep 300", sent, true),
+            (
+                "cagents agent send 1a2b3c4d Continue && sleep 300",
+                accepted,
+                true,
+            ),
+            ("cagents send 95fcd1b9 hi && sleep 300", "", false),
+            // How a launch went is its agent's to say.
+            ("cagents agent spawn Review && sleep 300", accepted, false),
+        ] {
+            let step = cli(line, output).unwrap();
+            for ended in [ToolStatus::Failed, ToolStatus::Stopped] {
+                let stands = if went { ToolStatus::Succeeded } else { ended };
+                assert_eq!(step.status(ended), stands, "{line}: {output}");
+            }
+            assert_eq!(step.status(ToolStatus::Running), ToolStatus::Running);
+        }
     }
 
     #[test]

@@ -1171,6 +1171,30 @@ fn a_message_groups_state_counts_what_its_verb_does_not_and_fits_its_row() {
     assert_eq!(many.trailing(None).mark, Some(disclosure::Mark::Attention));
 }
 
+/// A message that went says so, though the command that sent it was then
+/// stopped at something else.
+#[test]
+fn a_message_that_went_is_not_said_to_be_unsent() {
+    let mut item = running_command("sent", "cagents send bf9d5bc6 'Built' && sleep 300");
+    if let ItemContent::Command { status, output, .. } = &mut item.content {
+        *status = ToolStatus::Failed;
+        *output =
+            "Sent 24aaf6b8 to session bf9d5bc6; it arrives as soon as that conversation is idle\n"
+                .into();
+    }
+    let coordinated = Coordinated::of(chat::coordination::recognize(&item, Provider::Claude));
+    let step = coordinated.step();
+    let (status, output) = reported(&item, step);
+    let Kind::Message(message) = &step.reading.kind else {
+        panic!("a message");
+    };
+    let stands = message_state(&step.reading, message, status, output);
+    assert_eq!(
+        (stands.text.as_ref(), stands.detail.as_deref()),
+        ("Queued", Some("Arrives when they are idle"))
+    );
+}
+
 /// Claude addresses an agent by the agent ID it gave it, never by the
 /// call that started it: the card names the agent as its tab does, and
 /// one the conversation does not list without showing its ID.
