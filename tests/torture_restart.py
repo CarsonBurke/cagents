@@ -517,6 +517,21 @@ class TortureProviderHookTests(unittest.TestCase):
         self.assertEqual(torture.resolve_allow_action({"id": "r7"}), "allow")
         self.assertEqual(torture.resolve_allow_action(None), "allow")
 
+    def test_only_an_open_agent_long_without_work_is_at_rest(self):
+        agent = {"closed": False, "session": {"Chat": {"id": "c"}}}
+        idle = torture.IDLE_PROVIDER_MS
+        self.assertTrue(torture.is_at_rest(agent, {"finished_ms": 1000}, 1000 + idle))
+        for what, other, run, now in (
+            ("it worked just now", agent, {"finished_ms": 1000}, 999 + idle),
+            ("it is at work", agent, {"finished_ms": None}, 1000 + idle),
+            ("nothing is known of its work", agent, None, 1000 + idle),
+            ("it is closed", {**agent, "closed": True}, {"finished_ms": 1000}, 1000 + idle),
+            ("it never had a conversation", {**agent, "session": None}, {"finished_ms": 1000}, 1000 + idle),
+            ("the service doesn't know it", None, {"finished_ms": 1000}, 1000 + idle),
+        ):
+            with self.subTest(what):
+                self.assertFalse(torture.is_at_rest(other, run, now))
+
     def test_is_transient_prelaunch_child_edge_cases(self):
         for state in ("Accepted", "accepted", "Running", "running"):
             with self.subTest(allowed_state=state):
