@@ -387,14 +387,15 @@ work, also prevents it: the message stays unsent, and the chat names
 the subagent to stop first, from its row in the inspector's Agents section or
 its transcript's header. A failed or partially executed turn is never replayed.
 Missing, divergent or unsupported history pauses the switch and preserves the
-unsent message and original saved chat. A branched Codex
-chat takes along a copy of the part of each chat it goes on from. A Codex chat
-that went back to an earlier message in Codex, or that Codex compressed or
+unsent message and original saved chat. A branched Codex chat takes along a copy
+of the part of each chat it goes on from, also from one Codex archived. A Codex
+chat that went back to an earlier message in Codex, or that Codex compressed or
 archived, stays on its account and says why. So does one the other account keeps
-in a different file, and a branch where any of this holds for a chat it goes on
-from. At a usage limit such a chat waits for its own account's reset. Omp
-handles its own account rotation. Shell terminals retain their launch homes for
-their lifetime.
+in a different file. A branch stays if a chat it goes on from went back to an
+earlier message, was compressed, is in a different file on the other account or
+isn't saved whole. At a usage limit a chat that has to stay waits for its own
+account's reset. Omp handles its own account rotation. Shell terminals retain
+their launch homes for their lifetime.
 
 A Claude chat takes along the directory Claude keeps beside its
 transcript too, which holds its subagents, so you can still open them on the
