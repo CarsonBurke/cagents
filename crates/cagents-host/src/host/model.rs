@@ -507,14 +507,7 @@ impl Registry {
     /// Has the next start repair this installation's registry if it is
     /// damaged, which one that reads only its sound pages wouldn't find.
     pub(crate) fn look_for_damage() -> Result<(), String> {
-        let path = Self::installed_path()?;
-        if let Some(damage) =
-            crate::damaged_database::find(&path).map_err(|error| error.to_string())?
-        {
-            tracing::error!(%damage, "the workspace registry is damaged; the next start repairs it");
-            crate::damaged_database::note(&path);
-        }
-        Ok(())
+        crate::host::damaged::look(&Self::installed_path()?)
     }
 
     /// Opens or creates the registry at `path`.

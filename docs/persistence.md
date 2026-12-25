@@ -496,6 +496,11 @@ The daemon leaves `workspace-model.sqlite3.repaired` with what was lost and
 where the damaged file is kept. The first window on this computer to join takes
 it and tells the person.
 
+`chats.sqlite3`, `schedules.sqlite3`, `work.sqlite3` and `agent-attention.sqlite3`
+are repaired the same way, each on its own, and only the log says so. Their rows
+don't refer to each other, so nothing else has to change. What can't be told is
+which chats a person had stopped, if those rows are lost.
+
 ## Conversation history retention
 
 Claude and Codex own their transcript and rollout files. Cagents resolves them

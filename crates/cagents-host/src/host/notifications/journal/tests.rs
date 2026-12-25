@@ -73,6 +73,42 @@ use crate::{
 use rusqlite::Connection;
 
 #[test]
+fn a_damaged_journal_opens_and_takes_new_notices() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let done = journal
+        .record(event(TerminalId::new(), "done"), false)
+        .unwrap()
+        .unwrap();
+    drop(journal);
+    crate::host::damaged::tests::with_each_part_damaged(&path, |part, path| {
+        let mut journal = Journal::open_or_repair(path)
+            .unwrap_or_else(|error| panic!("{part} is damaged: {error}"));
+        assert!(
+            journal
+                .list()
+                .unwrap()
+                .iter()
+                .all(|notice| notice.id == done.id),
+            "{part}"
+        );
+        let next = journal
+            .record(event(TerminalId::new(), "next"), false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            journal
+                .list()
+                .unwrap()
+                .iter()
+                .any(|notice| notice.id == next.id),
+            "{part}"
+        );
+    });
+}
+
+#[test]
 fn listing_reads_again_after_any_committed_write() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("attention.sqlite3");

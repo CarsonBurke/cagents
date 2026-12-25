@@ -1009,6 +1009,8 @@ struct Inner {
     cancellation: CancellationToken,
 }
 
+pub(super) const FILE_NAME: &str = "work.sqlite3";
+
 #[derive(Clone)]
 pub(in crate::host) struct Handle(Arc<Inner>);
 
@@ -1022,8 +1024,11 @@ impl Service {
         let path = crate::instance::project_dirs()
             .ok_or("the data directory is unavailable")?
             .data_dir()
-            .join("work.sqlite3");
-        Self::start_with(host, store::Store::open(&path))
+            .join(FILE_NAME);
+        Self::start_with(
+            host,
+            super::damaged::open_or_repair(&path, store::Store::open),
+        )
     }
 
     fn start_with(host: &SharedHost, store: Result<store::Store, String>) -> Result<Self, String> {

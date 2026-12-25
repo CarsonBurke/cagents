@@ -86,7 +86,19 @@ fn placeholders(count: usize) -> String {
     sql
 }
 
+impl From<String> for OpenError {
+    fn from(error: String) -> Self {
+        Self::Retryable(error)
+    }
+}
+
 impl Journal {
+    /// As [`Self::open`] for the broker, which alone writes to it. A reader
+    /// that has the damaged file open goes on reading that one.
+    fn open_or_repair(path: &Path) -> Result<Self, OpenError> {
+        crate::host::damaged::open_or_repair(path, Self::open)
+    }
+
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         crate::secure_file::prepare_private_sqlite_file(path).map_err(OpenError::retryable)?;
         // A URI preserves non-UTF8 filesystem names and quotes SQLite's URI
@@ -1369,7 +1381,7 @@ impl Reopening {
             .ok_or(OpenError::Permanent(
                 "Notification data directory is unavailable",
             ))
-            .and_then(Journal::open);
+            .and_then(Journal::open_or_repair);
         Self {
             path,
             journal,
@@ -1424,7 +1436,7 @@ impl Reopening {
         if now < self.retry_at()? {
             return None;
         }
-        match Journal::open(path) {
+        match Journal::open_or_repair(path) {
             Ok(journal) => match std::mem::replace(&mut self.journal, Ok(journal)) {
                 Err(OpenError::Retryable(error)) => Some(error),
                 _ => unreachable!("a reopen deadline requires a retryable failure"),

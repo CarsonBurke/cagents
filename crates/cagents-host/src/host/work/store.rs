@@ -540,6 +540,39 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_store_opens_with_what_can_be_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join(crate::host::work::FILE_NAME);
+        let repository = PathBuf::from("/repo/.git");
+        let mut store = Store::open(&file).unwrap();
+        store
+            .record_session_activity(&[(PathBuf::from("/repo/a"), 2_000)], 0)
+            .unwrap();
+        store
+            .set_pin(&repository, "branch:feature", Some(Column::InReview))
+            .unwrap();
+        drop(store);
+        crate::host::damaged::tests::with_each_part_damaged(&file, |part, file| {
+            let mut store = crate::host::damaged::open_or_repair(file, Store::open)
+                .unwrap_or_else(|error| panic!("{part} is damaged: {error}"));
+            let left = (
+                store.pins().unwrap().len(),
+                store.session_activity().unwrap().len(),
+            );
+            let expected = match part {
+                "pins" => (0, 1),
+                "session_activity" => (1, 0),
+                "sqlite_schema" => (0, 0),
+                _ => (1, 1),
+            };
+            assert_eq!(left, expected, "{part}");
+            store
+                .set_pin(&repository, "branch:other", Some(Column::Stale))
+                .unwrap();
+        });
+    }
+
+    #[test]
     fn pruning_with_no_open_checkouts_keeps_at_most_64_with_deterministic_ties() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = Store::open(&directory.path().join("work.sqlite3")).unwrap();
