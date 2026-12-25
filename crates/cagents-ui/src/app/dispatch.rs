@@ -2154,19 +2154,7 @@ impl Cagents {
                     && self.window_geometry.observe_scale_factor(scale_factor)
                 {
                     #[cfg(target_os = "linux")]
-                    {
-                        let surface = effective_surface_scale(scale_factor, self.settings.ui_scale);
-                        let mut renders = Vec::new();
-                        for (&card, runtime) in &mut self.cards {
-                            if let CardRuntime::Browser(browser) = runtime {
-                                let _ = browser.handle.set_scale_factor(surface);
-                                if let Some(document) = &mut browser.document {
-                                    renders.push(document.rescale(card, surface));
-                                }
-                            }
-                        }
-                        return Task::batch(renders);
-                    }
+                    return self.rescale_browsers();
                 }
                 Task::none()
             }
