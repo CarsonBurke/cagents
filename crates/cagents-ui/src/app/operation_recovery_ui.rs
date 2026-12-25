@@ -93,9 +93,8 @@ impl Cagents {
             Some(CardRuntime::Repository(runtime)) => operation_recovery::prepare_repository_save(
                 &self.operation_recovery,
                 runtime,
-                || Ok(paths),
-            )
-            .unwrap_or(false),
+                paths,
+            ),
             _ => false,
         }
     }

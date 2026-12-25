@@ -92,10 +92,6 @@ impl CheckoutCensus {
     pub fn into_paths(self) -> Vec<PathBuf> {
         self.paths.into_iter().collect()
     }
-
-    pub fn finish(self) -> Result<Vec<PathBuf>, String> {
-        Ok(self.into_paths())
-    }
 }
 
 pub fn retain_shared(shared: &Shared, scope: Option<PathBuf>, authority: RecoveryAuthority) {
@@ -137,17 +133,13 @@ pub fn retain_repository_action(
 
 /// Readies a repository pane's save recovery. A device pane's save is held to
 /// the file by the device and leaves no recovery copy on this computer, so its
-/// device paths are neither counted nor taken into custody here.
+/// device paths are not taken into custody here.
 pub fn prepare_repository_save(
     shared: &Shared,
     runtime: &mut crate::repository_widget::RepositoryRuntime,
-    census: impl FnOnce() -> Result<Vec<PathBuf>, String>,
-) -> Result<bool, String> {
-    if runtime.files_on_device() {
-        return Ok(true);
-    }
-    let paths = census()?;
-    Ok(runtime.configure_save_recovery(shared.clone(), paths))
+    known_checkouts: Vec<PathBuf>,
+) -> bool {
+    runtime.files_on_device() || runtime.configure_save_recovery(shared.clone(), known_checkouts)
 }
 
 pub fn begin_operation(
