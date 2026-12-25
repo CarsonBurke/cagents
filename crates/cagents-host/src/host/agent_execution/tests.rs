@@ -7015,6 +7015,7 @@ fn closing_requests(session: &chat::Session, project: &Path) -> [ClientRequest; 
         },
     ]
 }
+
 fn pending(host: &SharedHost, authority: &Authority, agent: AgentId) -> Vec<chat::Request> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -7595,7 +7596,7 @@ fn displayed_decline_only_requests_filters_outlasts_chat_unconditionally() {
         subject: None,
     };
     let handle = chat::runtime::Handle::fixture_asking_remote(vec![request]);
-    let filtered = super::displayed_decline_only_requests(&handle, Provider::Claude);
+    let filtered = super::offered_requests(&handle, &super::Answers::least(Provider::Claude));
     let [only] = filtered.as_slice() else {
         panic!("{filtered:?}")
     };

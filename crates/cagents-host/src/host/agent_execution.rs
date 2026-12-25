@@ -6315,12 +6315,6 @@ impl Target {
             Self::Chat(session) => Some(session.id),
         }
     }
-
-    /// Whether the agent's run ended, so that what still waits is its
-    /// background work's.
-    fn is_settled(&self) -> bool {
-        matches!(self, Self::Agent(_, run) if run.state.is_terminal())
-    }
 }
 
 /// Stops what a conversation no agent record is of is doing, as `who`.
