@@ -96,6 +96,9 @@ pub(super) enum Standing {
     /// changed under it. The message stays for the reader to send again,
     /// which ends it, as taking the draft away does.
     SendAgain,
+    /// An attachment for the draft couldn't be saved. Writing on doesn't
+    /// bring it, so only a send or Dismiss puts it away.
+    Unattached,
     /// What this new chat starts with in place of the person's choices for
     /// new chats. Picking the agent, model or permissions for it ends what
     /// that settles, as does the choice being offered again.
@@ -117,7 +120,7 @@ impl Standing {
     /// together.
     fn rank(&self) -> u8 {
         match self {
-            Self::Unshared | Self::Held(_) | Self::SendAgain => 0,
+            Self::Unshared | Self::Held(_) | Self::SendAgain | Self::Unattached => 0,
             Self::Replaced(_) => Self::REPLACED_RANK,
             Self::Unlisted { .. } => 2,
         }
@@ -563,7 +566,7 @@ impl Runtime {
     /// Whether `state` still holds of this pane.
     fn still(&self, state: &Standing) -> bool {
         match state {
-            Standing::Unshared => true,
+            Standing::Unshared | Standing::Unattached => true,
             // Once they are on their way, they could be sent after all.
             Standing::Held(ids) => {
                 !self.followups_sending()

@@ -1291,9 +1291,10 @@ impl Runtime {
             }
             // It is about the draft, so it is said there rather than as a
             // failure of the conversation, which goes on without it.
-            clipboard_image::StagingError::Refused(notice)
-            | clipboard_image::StagingError::Failed(notice) => {
-                let notice = sentence(notice);
+            clipboard_image::StagingError::Refused(_)
+            | clipboard_image::StagingError::Failed(_) => {
+                let failed = matches!(error, clipboard_image::StagingError::Failed(_));
+                let notice = sentence(error.to_string());
                 // An empty draft has nothing to send again, which hides
                 // what is said of sending it.
                 if self.composer_has_draft()
@@ -1303,6 +1304,10 @@ impl Runtime {
                     )
                 {
                     self.drop_attempt_note();
+                } else if failed {
+                    // Who writes on may not have seen that it is missing.
+                    self.drop_attempt_note();
+                    self.renew_standing(composer_note::Standing::Unattached, notice);
                 } else {
                     self.note_attempt(notice);
                 }
@@ -3547,10 +3552,10 @@ pub(super) mod tests {
         }
     }
 
-    /// The agent beginning its next turn doesn't take away why the picture,
-    /// and the message sent with it, are still in the composer.
+    /// Neither the agent beginning its next turn nor writing on takes away why
+    /// a picture isn't in the draft, whether or not a message waited for it.
     #[test]
-    fn why_a_picture_was_not_saved_outlasts_the_turn_it_was_sent_in() {
+    fn why_a_picture_was_not_saved_outlasts_the_turn_and_writing_on() {
         let _admission = attachment_draft::test_admission();
         for sent in [true, false] {
             let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -3593,6 +3598,11 @@ pub(super) mod tests {
             assert_eq!(runtime.composer_note(), Some(note));
             assert_eq!(runtime.error, None);
             assert_eq!(runtime.composer.text().trim_end(), "Look at this");
+
+            write(&mut app, card, " and the logs");
+            assert_eq!(chat_runtime(&app, card).composer_note(), Some(note));
+            drop(app.update(Message::ChatUi(Action::DismissComposerNote(target))));
+            assert_eq!(chat_runtime(&app, card).composer_note(), None);
         }
     }
 
