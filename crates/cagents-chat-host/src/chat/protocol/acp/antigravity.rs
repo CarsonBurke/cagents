@@ -21,6 +21,7 @@ use std::{
 };
 
 pub static PROFILE: Profile = Profile {
+    provider: Provider::Antigravity,
     label: "Antigravity",
     launch,
     max_image_bytes: chat::ACP_MAX_IMAGE_BYTES,
