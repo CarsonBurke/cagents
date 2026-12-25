@@ -77,8 +77,12 @@ internal class PickerQuery(open: Boolean = false, words: String = "") {
         private set
     var words by mutableStateOf(words)
 
+    /** Whether the field, just asked for, is still to take the keyboard; one restored doesn't. */
+    var asked = false
+
     fun ask() {
         open = true
+        asked = true
     }
 
     companion object {
@@ -136,7 +140,10 @@ internal fun PickerSearchField(query: PickerQuery, placeholder: String) {
         return
     }
     val focus = remember { FocusRequester() }
-    LaunchedEffect(focus) { focus.requestFocus() }
+    LaunchedEffect(focus) {
+        if (query.asked) focus.requestFocus()
+        query.asked = false
+    }
     OutlinedTextField(
         value = query.words,
         onValueChange = { query.words = it },
