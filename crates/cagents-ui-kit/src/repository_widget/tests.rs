@@ -3216,6 +3216,39 @@ fn post_persist_failure_uses_submitted_snapshot_as_baseline_and_fences_edit_back
     assert!(runtime.inspector_context().can_reload);
 }
 
+/// A save does nothing while an earlier one's file is still to be recovered,
+/// so the notice above the file offers none until then.
+#[test]
+fn a_file_notice_offers_no_save_while_a_recovery_is_pending() {
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::post_persist_warning_fixture(card);
+    let disabled = |runtime: &RepositoryRuntime, name: &str| {
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("document should remain editable");
+        };
+        let notice = super::view::disk_notice(card, runtime, document).expect("a notice");
+        let controls = element_controls(notice);
+        let control = controls.iter().find(|(label, _)| label == name);
+        control.expect("the notice offers the save").1
+    };
+    for name in ["Retry save", "Save again"] {
+        if name == "Save again" {
+            let DocumentState::Editable(document) = &mut runtime.document else {
+                panic!("document should remain editable");
+            };
+            document.note_disk_problem(DiskProblem::Deleted);
+        }
+        assert!(!disabled(&runtime, name), "{name}");
+        let held = crate::recovery_authority::RecoverySlot::reserve()
+            .unwrap()
+            .retain("a kept file".into(), || Ok(()));
+        runtime.editor_recovery = Some(held.clone());
+        assert!(disabled(&runtime, name), "{name}");
+        held.retry().unwrap();
+        assert!(!disabled(&runtime, name), "{name}");
+    }
+}
+
 #[test]
 fn pre_persist_failure_keeps_original_baseline_and_unsaved_buffer_dirty() {
     let card = CardId::new();
@@ -16764,7 +16797,13 @@ fn toolbar_labels(card: CardId, runtime: &RepositoryRuntime) -> Vec<String> {
 }
 
 /// The accessible names in `element`, laid out at a desktop pane's size.
-fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<String> {
+fn element_labels(element: Element<'_, RepositoryAction>) -> Vec<String> {
+    let controls = element_controls(element).into_iter();
+    controls.map(|(label, _)| label).collect()
+}
+
+/// The accessible names in `element`, and whether each control is disabled.
+fn element_controls(mut element: Element<'_, RepositoryAction>) -> Vec<(String, bool)> {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = headless_renderer();
@@ -16782,7 +16821,10 @@ fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<String> {
         .root()
         .iter()
         .chain(nodes.children())
-        .filter_map(|node| node.node().label().map(str::to_owned))
+        .filter_map(|node| {
+            let node = node.node();
+            Some((node.label()?.to_owned(), node.is_disabled()))
+        })
         .collect()
 }
 
