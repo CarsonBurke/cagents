@@ -2588,10 +2588,7 @@ fn hidden_checkouts_scene() -> (SidebarModel, SidebarState, [CardId; 3]) {
     let project = model.projects[0].id;
     let root = &model.projects[0].worktrees[0];
     let linked = &model.projects[0].worktrees[1];
-    assert!(is_primary_worktree(
-        &model.projects[0].repository,
-        &root.path
-    ));
+    assert!(model.projects[0].is_primary_worktree(&root.path));
     let pane = |id: u128, title: &str| {
         let mut card = compact_attention_terminal(CardId::from_uuid(Uuid::from_u128(id)));
         card.title = title.into();
@@ -15730,6 +15727,27 @@ fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
     }
 }
 
+/// The first folder a person picks has no row to carry its failure, and
+/// `Refresh` with no project opens the folder picker.
+#[test]
+fn a_first_folder_that_fails_offers_to_choose_one() {
+    let renderer = headless_renderer();
+    let state = SidebarState::default();
+    let model = SidebarModel::error(SidebarMode::Expanded, "/mnt/notes is not a folder");
+    for (compact, label) in [
+        (false, "Choose a folder"),
+        (
+            true,
+            "Couldn’t open the folder. /mnt/notes is not a folder. Choose a folder",
+        ),
+    ] {
+        let names = accessible_names(&renderer, body(&model, &state, compact, false));
+        assert!(names.iter().any(|name| name == label), "{names:?}");
+        let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
+        assert!(actions.contains(&SidebarAction::Refresh), "{actions:?}");
+    }
+}
+
 /// The folder going away takes none of the person's work with it: the
 /// project's channels and open panes stay listed, and reachable by keyboard,
 /// under the reason and its two ways out (#1114).
@@ -16965,17 +16983,46 @@ fn a_project_folder_is_its_checkout_whatever_git_directory_keys_it() {
 
 #[test]
 fn primary_worktree_matches_repository_root_or_git_directory() {
+    let project = |key: &str| {
+        SidebarProject::new(
+            project_id(1),
+            RepositoryId(Uuid::from_u128(10)),
+            "cagents".into(),
+            key.into(),
+            vec![],
+            vec![],
+        )
+    };
     let root = Path::new("/repo/cagents");
-    assert!(is_primary_worktree(root, root));
-    assert!(is_primary_worktree(&root.join(".git"), root));
-    assert!(!is_primary_worktree(
-        &root.join(".git"),
-        Path::new("/repo/cagents-worktree")
-    ));
+    assert!(project("/repo/cagents").is_primary_worktree(root));
+    let ordinary = project("/repo/cagents/.git");
+    assert!(ordinary.is_primary_worktree(root));
+    assert!(!ordinary.is_primary_worktree(Path::new("/repo/cagents-worktree")));
+    assert!(!ordinary.is_relocated() && !ordinary.lacks_main_checkout());
     // A bare repository has no checkout of its own to be the primary one.
-    let bare = Path::new("/repo/mirror.git");
-    assert!(is_primary_worktree(bare, bare));
-    assert!(!is_primary_worktree(bare, Path::new("/repo")));
+    let bare = project("/repo/mirror.git");
+    assert!(bare.is_primary_worktree(Path::new("/repo/mirror.git")));
+    assert!(!bare.is_primary_worktree(Path::new("/repo")));
+    // A submodule's Git directory gives way to the checkout found for it.
+    let key = Path::new("/repo/app/.git/modules/lib");
+    let checkout = Path::new("/repo/app/lib");
+    let mut submodule = project("/repo/app/.git/modules/lib");
+    submodule.primary = Some(checkout.into());
+    assert!(submodule.is_primary_worktree(checkout) && submodule.is_relocated());
+    assert!(!submodule.is_primary_worktree(key));
+    assert_eq!(submodule.folder(), checkout);
+    submodule.primary = Some(key.into());
+    assert!(submodule.lacks_main_checkout() && !submodule.is_relocated());
+
+    // A pane saved at the Git directory is in the checkout found for it.
+    submodule.primary = Some(checkout.into());
+    submodule.worktrees = ["/repo/app/lib-fix", "/repo/app/lib"]
+        .map(|path| SidebarWorktree::from_durable(WorktreeId::new(), path.into(), None))
+        .into();
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![submodule]);
+    let main = model.worktree_at(checkout).unwrap();
+    assert_eq!(main.canonical_path, checkout);
+    assert_eq!(model.worktree_at(key), Some(main));
 }
 
 /// The rail keeps the handle that folded the pane to it, at its own edge, so

@@ -52,11 +52,12 @@ impl RepositoryRuntime {
                 }
                 let whitespace =
                     previous.ignored_whitespace.is_some() != model.ignored_whitespace.is_some();
-                if whitespace
-                    && previous.is_empty()
-                    && (!self.reviews_pull_request() || self.diff_page_shown.get())
+                if previous.is_empty()
+                    && !self.shows_unchanged_lines(previous)
+                    && (whitespace || rests)
                 {
-                    // No row was on screen to keep.
+                    // No row was on screen to keep, nor is there one the
+                    // reader was at before the changes went.
                     anchor = DiffViewportAnchor::FIRST_CHANGE;
                     reveal = None;
                 } else if previous.before == model.before {
@@ -725,11 +726,12 @@ impl RepositoryRuntime {
         }
         self.document_tone = pdf_tone(&cosmic::theme::active());
         let identity = self.next_identity(card, path);
-        // A watch is on this computer's files; a device's are not here.
-        let watch = self.host.is_local().then(DocumentWatch::new);
+        let watch = self.host.watch();
         self.document_watch = watch.clone();
-        self.document_reading = true;
+        self.end_document_rest();
+        self.document_read_starts();
         self.document_reload_pending = false;
+        self.document_discards = 0;
         let reading_due = if kept {
             let identity = identity.clone();
             cosmic::task::future(async move {
@@ -872,7 +874,14 @@ impl RepositoryRuntime {
 
     pub(super) fn capture_diff_viewport(&mut self) {
         let index = self.diff_mode_index();
-        self.viewports.diff[index] = Some(self.current_diff_viewport());
+        let anchor = self.current_diff_viewport();
+        // Rows still on screen from before whitespace was ignored, or shown
+        // again, are not those of the comparison this place is for.
+        let lasts = anchor.first_change
+            || self.diff_model().is_none_or(|model| {
+                model.ignored_whitespace.is_some() == self.diff_ignore_whitespace
+            });
+        self.viewports.diff[index] = lasts.then_some(anchor);
     }
 
     pub(super) fn apply_diff_viewport(&mut self, anchor: DiffViewportAnchor) {

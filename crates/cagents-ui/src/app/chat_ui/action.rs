@@ -626,6 +626,14 @@ pub enum Action {
     ),
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
+    /// Where the person's own message beyond the loaded window is, by the
+    /// reader's intent it was looked for with.
+    OwnMessage(
+        Target,
+        u64,
+        chat::find::Side,
+        Result<Option<Box<chat::find::Found>>, String>,
+    ),
     FindTryAgain(Target),
     FindHighlight(Target, u64),
     FindHighlighted(
@@ -892,6 +900,7 @@ impl Action {
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
             | Self::FindFrom(target, ..)
+            | Self::OwnMessage(target, ..)
             | Self::FindRoomChanged(target, ..)
             | Self::FindRoomSettled(target)
             | Self::FindHighlight(target, ..)
@@ -1198,6 +1207,7 @@ impl Action {
             Self::FindGroups(..) => "FindGroups",
             Self::FindWhole(..) => "FindWhole",
             Self::FindFrom(..) => "FindFrom",
+            Self::OwnMessage(..) => "OwnMessage",
             Self::FindTryAgain(..) => "FindTryAgain",
             Self::FindHighlight(..) => "FindHighlight",
             Self::FindHighlighted(..) => "FindHighlighted",
@@ -1312,6 +1322,7 @@ impl Action {
                 | Self::FindGroups(..)
                 | Self::FindWhole(..)
                 | Self::FindFrom(..)
+                | Self::OwnMessage(..)
                 // The sensor reports a size once.
                 | Self::FindRoomChanged(..)
                 | Self::FindRoomSettled(..)

@@ -819,7 +819,7 @@ fn a_devices_window_takes_no_chat_until_it_has_read_the_checkouts() {
     project.worktrees = rows;
 
     let read = place(&app, api);
-    app.sidebar_model.projects[read].device_primary = Some(API.into());
+    app.sidebar_model.projects[read].primary = Some(API.into());
     assert_eq!(on_device(&app, 0), Reception::Wait);
     // One the device can't read has nothing more to wait for.
     let gone = place(&app, shop);

@@ -1490,11 +1490,15 @@ impl LocalHandle {
         &self,
         request: &crate::chat::find::Request,
     ) -> Result<crate::chat::find::Found, String> {
-        use crate::chat::find::{Earlier, Start};
+        use crate::chat::find::{Earlier, Side, Start};
         let store = || self.0.store.lock().unwrap_or_else(|p| p.into_inner());
         let had_earlier = store().has_provider_earlier();
         let mut found = self.0.cache_reader.find(request)?;
-        if found.done && !matches!(request.from, Start::After(_)) {
+        let later = match request.message {
+            Some(side) => side == Side::Later,
+            None => matches!(request.from, Start::After(_)),
+        };
+        if found.done && !later {
             let live = !self.0.history_only
                 && !self.0.completed.load(Ordering::Acquire)
                 && !self.0.stop.load(Ordering::Acquire);

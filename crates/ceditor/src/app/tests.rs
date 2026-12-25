@@ -1474,7 +1474,9 @@ fn editor() -> Editor {
         operation_recovery: Default::default(),
         restoring_session: false,
         saved_session: crate::preferences::Session::default(),
-        owns_session: true,
+        // A fixture has no session file to write; a test that saves tabs
+        // sets this along with its settings path.
+        owns_session: false,
         launch_requests: None,
         next_launch_id: 1,
         deferred_handoffs: Vec::new(),
@@ -1805,7 +1807,7 @@ fn reordered_tabs_preserve_dirty_documents_focus_and_saved_order() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let mut app = configured(&directory);
-    app.settings_writable = true;
+    app.owns_session = true;
     app.settings.editor_auto_save = false;
     let mut ids = Vec::new();
     for file in ["a.rs", "b.rs", "c.rs"] {
@@ -5940,7 +5942,6 @@ fn close_window_declines_in_flight_handoffs_and_persists_committed_ones() {
 
     let directory = tempfile::tempdir().unwrap();
     let mut app = configured(&directory);
-    app.settings_writable = true;
     app.owns_session = true;
     let (sender, receiver) = async_channel::bounded(4);
     let extra_receiver_clone = receiver.clone();
@@ -6126,7 +6127,6 @@ fn empty_target_handoff_waits_for_session_restore_before_committing_or_declining
 fn an_editor_without_the_saved_tabs_asks_about_notes_when_it_closes() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = configured(&directory);
-    app.settings_writable = true;
     app.owns_session = false;
     drop(app.update(Message::NewTab));
     let note = app.active.unwrap();
@@ -6157,7 +6157,6 @@ fn an_editor_that_does_not_keep_the_saved_tabs_never_writes_them() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = editor();
     app.settings_path = directory.path().join("settings.toml");
-    app.settings_writable = true;
     app.owns_session = false;
     let _ = add(&mut app, "/workspace", Some("a.rs"));
     assert!(app.capture_session_save().is_none());
@@ -6165,12 +6164,206 @@ fn an_editor_that_does_not_keep_the_saved_tabs_never_writes_them() {
     assert!(!app.settings_path.with_file_name("session.json").exists());
 }
 
+/// The editor as main starts it on `settings_path`, its saved tabs not yet
+/// opened.
+fn started(
+    settings_path: &Path,
+    owns_session: bool,
+    protect_folders: fn(&[PathBuf]) -> std::io::Result<()>,
+) -> Editor {
+    let (app, task) = Editor::init(
+        Core::default(),
+        Flags {
+            notification_window: None,
+            targets: Vec::new(),
+            settings_path: settings_path.to_path_buf(),
+            owns_session,
+            launch_requests: None,
+            launch_notice: None,
+            protect_folders,
+            window: (DEFAULT_WINDOW_SIZE, false),
+        },
+    );
+    drop(task);
+    app
+}
+
+/// Starts an untitled note holding text.
+fn write_note(app: &mut Editor) -> (CardId, PathBuf) {
+    drop(app.update(Message::NewTab));
+    let note = app.active.unwrap();
+    let scratch = app.untitled_scratch_path(note).unwrap();
+    std::fs::write(&scratch, "draft\n").unwrap();
+    load_selected(app, note);
+    (note, scratch)
+}
+
+fn one_saved_tab(settings_path: &Path) -> crate::preferences::Session {
+    let session = crate::preferences::Session {
+        paths: vec!["/workspace/a.rs".into()],
+        active: Some(0),
+        ..Default::default()
+    };
+    crate::preferences::save_session(settings_path, &session).unwrap();
+    session
+}
+
+#[test]
+fn a_start_that_cannot_protect_its_folders_keeps_the_saved_tabs() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings_path = directory.path().join("settings.toml");
+    let saved = one_saved_tab(&settings_path);
+    let mut app = started(&settings_path, true, |paths| {
+        assert_eq!(paths, [PathBuf::from("/workspace/a.rs")]);
+        Err(std::io::Error::other("/workspace: Permission denied"))
+    });
+    assert!(app.tabs.is_empty() && !app.restoring_session);
+    let notice = app.notice.clone().unwrap();
+    assert!(notice.contains("/workspace: Permission denied"), "{notice}");
+    assert!(
+        notice.contains("The saved tabs are kept and reopen next time."),
+        "{notice}"
+    );
+
+    // Nothing this window does replaces them, so it asks about its note.
+    let (note, _) = write_note(&mut app);
+    assert!(app.capture_session_save().is_none());
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(app.closing, Some(note));
+    assert_eq!(
+        crate::preferences::load_session(&settings_path).unwrap(),
+        saved
+    );
+}
+
+#[test]
+fn settings_that_do_not_parse_still_leave_tabs_and_notes_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let settings_path = directory.path().join("settings.toml");
+    std::fs::write(&settings_path, "editor_auto_save = \n").unwrap();
+    std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut app = started(&settings_path, true, |_| Ok(()));
+    assert!(!app.settings_writable && app.notice.is_some());
+    drop(app.update(Message::SessionOpened(0, Vec::new(), Vec::new())));
+
+    let (_, scratch) = write_note(&mut app);
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(app.closing, None);
+    assert!(app.tabs.is_empty());
+    assert_eq!(
+        crate::preferences::load_session(&settings_path)
+            .unwrap()
+            .paths,
+        [scratch]
+    );
+    assert_eq!(
+        std::fs::read_to_string(&settings_path).unwrap(),
+        "editor_auto_save = \n"
+    );
+}
+
+#[test]
+fn a_refused_settings_path_asks_about_notes_when_the_window_closes() {
+    let directory = tempfile::tempdir().unwrap();
+    let real = directory.path().join("dotfiles");
+    std::fs::create_dir(&real).unwrap();
+    let saved = one_saved_tab(&real.join("settings.toml"));
+    let linked = directory.path().join("ceditor");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    let mut app = started(&linked.join("settings.toml"), true, |_| Ok(()));
+    let notice = app.notice.clone().unwrap();
+    assert!(
+        notice.contains("The tabs already saved are kept."),
+        "{notice}"
+    );
+    drop(app.update(Message::SessionOpened(0, Vec::new(), Vec::new())));
+
+    drop(app.update(Message::NewTab));
+    let note = app.active.unwrap();
+    std::fs::write(app.untitled_scratch_path(note).unwrap(), "draft\n").unwrap();
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(app.closing, Some(note));
+    assert_eq!(
+        crate::preferences::load_session(&real.join("settings.toml")).unwrap(),
+        saved
+    );
+}
+
+#[test]
+fn a_session_file_that_is_not_a_session_is_kept_aside() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings_path = directory.path().join("settings.toml");
+    let session = directory.path().join("session.json");
+    std::fs::write(&session, "first").unwrap();
+    // A window that doesn't keep the saved tabs leaves their file alone.
+    drop(started(&settings_path, false, |_| Ok(())));
+    assert_eq!(std::fs::read_to_string(&session).unwrap(), "first");
+
+    for (text, name) in [
+        ("first", "session.unreadable.json"),
+        ("second", "session.unreadable-2.json"),
+    ] {
+        std::fs::write(&session, text).unwrap();
+        let mut app = started(&settings_path, true, |_| Ok(()));
+        let kept = directory.path().join(name);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), text);
+        let notice = app.notice.clone().unwrap();
+        assert!(notice.contains(kept.to_str().unwrap()), "{notice}");
+        // The window saves its own tabs again.
+        drop(app.update(Message::SessionOpened(0, Vec::new(), Vec::new())));
+        drop(app.update(Message::CloseWindow));
+        assert!(crate::preferences::load_session(&settings_path).is_ok());
+        assert!(session.is_file());
+    }
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("session.unreadable.json")).unwrap(),
+        "first"
+    );
+
+    // One that can't be read at all may be a good session.
+    std::fs::remove_file(&session).unwrap();
+    std::fs::create_dir(&session).unwrap();
+    let mut app = started(&settings_path, true, |_| Ok(()));
+    drop(app.update(Message::SessionOpened(0, Vec::new(), Vec::new())));
+    let (note, _) = write_note(&mut app);
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(app.closing, Some(note));
+    assert!(session.is_dir());
+}
+
+#[test]
+fn a_saved_tab_reopens_when_git_cannot_read_its_repository() {
+    let repository = git_fixture();
+    let root = repository.path().canonicalize().unwrap();
+    std::fs::write(root.join(".git/index"), "damaged").unwrap();
+    let git = RepositoryService::system("git");
+    let token = CancellationToken::default();
+    assert_eq!(
+        git.discover_file_worktree_root(&root, &token).unwrap(),
+        Some(root.clone())
+    );
+    assert!(git.snapshot(&root, &token).is_err());
+
+    let saved = crate::preferences::Session {
+        paths: vec![root.join("tracked.txt")],
+        active: Some(0),
+        ..Default::default()
+    };
+    let mut app = editor();
+    app.restoring_session = true;
+    let opened = Editor::resolve_startup(saved.startup_paths(true));
+    drop(app.update(Message::SessionOpened(0, opened, Vec::new())));
+    assert_eq!(app.notice, None);
+    assert_eq!(app.session().paths, saved.paths);
+}
+
 #[test]
 fn window_shutdown_keeps_tabs_but_individual_close_removes_them_from_session() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = editor();
     app.settings_path = directory.path().join("settings.toml");
-    app.settings_writable = true;
+    app.owns_session = true;
     let first = add(&mut app, "/workspace", Some("a.rs"));
     let second = add(&mut app, "/workspace", Some("b.rs"));
     drop(app.update(Message::Select(first)));
@@ -6199,7 +6392,7 @@ fn window_shutdown_retries_a_session_that_was_captured_but_not_written() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = editor();
     app.settings_path = directory.path().join("missing/settings.toml");
-    app.settings_writable = true;
+    app.owns_session = true;
     let _ = add(&mut app, "/workspace", Some("a.rs"));
     let failed = app.capture_session_save().unwrap();
     assert!(failed.run().is_err());
@@ -7813,6 +8006,7 @@ fn loaded(directory: &tempfile::TempDir) -> Editor {
     app.settings = settings::load(&app.settings_path).unwrap();
     app.preference_lane.lock().unwrap().settings_base = app.settings.clone();
     app.settings_writable = true;
+    app.owns_session = true;
     app
 }
 
@@ -8367,7 +8561,7 @@ fn cancelling_window_close_keeps_tabs_settled_before_the_prompt() {
     std::fs::write(directory.path().join("clean.txt"), "clean\n").unwrap();
     std::fs::write(directory.path().join("dirty.txt"), "saved\n").unwrap();
     let mut app = configured(&directory);
-    app.settings_writable = true;
+    app.owns_session = true;
     // Without autosave, closing asks what to do with the edits.
     app.settings.editor_auto_save = false;
     let root = directory.path().to_str().unwrap();
@@ -8446,7 +8640,7 @@ fn saving_an_untitled_tab_requests_a_destination() {
 fn window_close_keeps_untitled_scratch_files_for_restore() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = configured(&directory);
-    app.settings_writable = true;
+    app.owns_session = true;
     drop(app.update(Message::NewTab));
     let id = app.active.unwrap();
     let scratch = app.untitled_scratch_path(id).unwrap();
@@ -8599,7 +8793,7 @@ fn save_as_writes_after_the_untitled_tab_is_closed() {
 fn save_as_during_exit_continues_shutdown() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = configured(&directory);
-    app.settings_writable = true;
+    app.owns_session = true;
     drop(app.update(Message::NewTab));
     let id = app.active.unwrap();
     load_selected(&mut app, id);
@@ -9752,7 +9946,6 @@ fn a_restored_session_reopens_each_file_where_and_how_it_was_left() {
     assert_eq!(revealed.find_query(), Some("needle"));
 
     // Wheel-only preview scroll persists when focus leaves the window.
-    closing_active.settings_writable = true;
     closing_active.owns_session = true;
     closing_active.saved_session = closing_active.session();
     drop(

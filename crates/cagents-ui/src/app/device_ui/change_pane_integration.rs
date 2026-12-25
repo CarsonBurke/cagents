@@ -162,8 +162,8 @@ fn a_device_change_opens_in_a_pane_and_an_unread_device_is_read_again() {
         );
     }
 
-    // The panel's reads are all that tell a pane its checkout changed, and
-    // an unchanged digest says it did not.
+    // The panel's reads tell a pane that its checkout changed, and an
+    // unchanged digest says it did not.
     app.workspace.resize_viewport(2400.0);
     let pane = app
         .cards

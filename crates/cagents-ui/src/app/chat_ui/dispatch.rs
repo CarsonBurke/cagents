@@ -2137,6 +2137,9 @@ impl Cagents {
                 return self.find_whole(target, epoch, ask, found);
             }
             Action::FindFrom(target, seen) => return self.find_from(target, seen),
+            Action::OwnMessage(target, intent, side, found) => {
+                return self.own_message_found(target, intent, side, found);
+            }
             Action::FindAvailable => return self.find_available(),
             Action::FindGroups(target, epoch, query_epoch, run, result) => {
                 return self.find_groups(target, epoch, query_epoch, run, result);
@@ -3257,6 +3260,7 @@ impl Cagents {
                             runtime.earlier_asked = None;
                             runtime.later_asked = None;
                             runtime.sought = None;
+                            runtime.own_message_seek_failed();
                             // Stop the failed request's own continuation.
                             // A newer gesture still gets to choose the next window.
                             if runtime.deferred_page != Some(HistoryNavigation::Seek) {

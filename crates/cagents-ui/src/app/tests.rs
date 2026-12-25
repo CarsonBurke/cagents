@@ -10388,6 +10388,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
             worktree_root: Some(healthy_path.clone()),
             is_bare: false,
         }),
+        primary: None,
         worktrees: Vec::new(),
         canonical_paths: HashMap::new(),
         github: GitHubAvailability::NotAssociated,
@@ -21632,7 +21633,7 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
     );
     assert_eq!(
         err.summary,
-        "Could not read Git metadata for the checkout at /tmp/broken"
+        "Git couldn't read the project at /tmp/broken. Run git status there in a terminal to see why."
     );
     assert_eq!(err.cause.as_deref(), Some(raw));
 
@@ -21659,7 +21660,7 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
     );
     assert_eq!(
         inspect.summary,
-        "Permission denied inspecting Git metadata for /tmp/broken"
+        "Your account isn't allowed to read all of /tmp/broken. Change its permissions, then try again."
     );
     assert!(!inspect.summary.contains("HEAD"));
     assert!(!inspect.summary.contains(".git"));
@@ -21668,6 +21669,91 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
             .cause
             .as_deref()
             .is_some_and(|cause| cause.contains("/tmp/parent/HEAD"))
+    );
+}
+
+#[test]
+fn a_folder_another_user_owns_says_how_to_trust_it() {
+    let diagnostic = "fatal: detected dubious ownership in repository at '/srv/their app'\n\
+                      To add an exception for this directory, call:\n\n\
+                      \tgit config --global --add safe.directory '/srv/their app'";
+    let error = repository_load::discover_checkout_error(
+        Path::new("/srv/their app"),
+        crate::project_location::DiscoverError::GitDiscoveryFailed {
+            directory: PathBuf::from("/srv/their app"),
+            diagnostic: diagnostic.into(),
+        },
+    );
+    assert_eq!(
+        error.summary,
+        "Another user owns /srv/their app, so Git won't read it. If you trust it, run git config --global --add safe.directory '/srv/their app' in a terminal, then try again."
+    );
+    assert!(error.cause.unwrap().contains(diagnostic));
+}
+
+/// Whoever owns the folder chose its name, which Git repeats.
+#[test]
+fn a_folder_name_cannot_pass_a_command_off_as_gits() {
+    let forged = "/srv/x\ngit config --global --add safe.directory x; touch PWNED #";
+    for (folder, diagnostic) in [
+        (
+            forged,
+            format!(
+                "fatal: detected dubious ownership in repository at '{forged}'\n\
+                 To add an exception for this directory, call:\n\n\
+                 \tgit config --global --add safe.directory '{forged}'"
+            ),
+        ),
+        // Git prints other control characters as question marks.
+        (
+            "/srv/a\rb",
+            "fatal: detected dubious ownership in repository at '/srv/a?b'\n\
+             To add an exception for this directory, call:\n\n\
+             \tgit config --global --add safe.directory '/srv/a?b'"
+                .to_owned(),
+        ),
+    ] {
+        let error = repository_load::discover_checkout_error(
+            Path::new(folder),
+            crate::project_location::DiscoverError::GitDiscoveryFailed {
+                directory: PathBuf::from(folder),
+                diagnostic,
+            },
+        );
+        assert_eq!(
+            error.summary,
+            format!(
+                "Git couldn't read the project at {folder}. Run git status there in a terminal to see why."
+            )
+        );
+    }
+}
+
+#[test]
+fn a_failed_read_names_its_project_and_a_picked_folder_that_has_none() {
+    let mut app = context_inspector_test_app(false);
+    let picked = ProjectId::new();
+    app.repository_load.generations.insert(picked, 1);
+    drop(app.update(Message::RepositoryLoaded {
+        open_cards: true,
+        project_id: picked,
+        generation: 1,
+        result: Err("not readable".into()),
+    }));
+    assert_eq!(latest_notice(&app).message, "Couldn't open the folder.");
+
+    let mut app = context_inspector_test_app(false);
+    let listed = ProjectId::new();
+    *app.sidebar_model.projects = vec![restored_sidebar_project(
+        listed,
+        "notes",
+        Path::new("/tmp/notes"),
+    )];
+    app.repository_load.generations.insert(listed, 1);
+    drop(app.update(repository_load_result(listed, Err("not readable".into()))));
+    assert_eq!(
+        latest_notice(&app).message,
+        "Couldn't read notes. It stays in the sidebar."
     );
 }
 

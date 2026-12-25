@@ -1,7 +1,8 @@
 use super::super::*;
 use super::{DeviceFiles, DeviceSave, EarlierSaves, save};
 use crate::device_folders::DeviceSession;
-use crate::device_service::{Entry, FileSaveFailure};
+use crate::device_service::{Entry, FileSaveFailure, Unanswered};
+use crate::file_watch::{Observed, Reply, device::DeviceWatches};
 use crate::fs_safety::FileRevision;
 use crate::repository::editor_file::{
     FILE_PART_BYTES, FileFingerprint, FileReadReply, FileWriteOutcome, FileWriteRequest,
@@ -37,6 +38,16 @@ struct State {
     legacy_reads: bool,
     /// The next save's answer names no revision.
     omit_saved_revision: bool,
+    /// Reports changes to its files, as a current device does.
+    watches: Option<Watches>,
+}
+
+struct Watches(Arc<DeviceWatches>);
+
+impl std::fmt::Debug for Watches {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Watches")
+    }
 }
 
 /// A device answering from memory.
@@ -53,6 +64,36 @@ impl FixtureDevice {
             }
         }
         device
+    }
+
+    /// Has the device report changes to its files.
+    fn watching(self) -> Self {
+        let device = self.clone();
+        let watches = DeviceWatches::asking(move |request, cancel| {
+            loop {
+                let state = device.state();
+                if state.unreachable || cancel.is_cancelled() {
+                    return Err(Unanswered::Unreached("the link is down".into()));
+                }
+                let observed: Vec<_> = request
+                    .targets
+                    .iter()
+                    .map(|_| Observed::At(state.version.to_string()))
+                    .collect();
+                drop(state);
+                if request
+                    .targets
+                    .iter()
+                    .zip(&observed)
+                    .any(|(watched, observed)| watched.seen.as_ref() != Some(observed))
+                {
+                    return Ok(Reply { observed });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        self.state().watches = Some(Watches(watches));
+        self
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -150,6 +191,12 @@ impl DeviceFiles for FixtureDevice {
             }
             None => Ok(Self::write(&mut state, &request)),
         }
+    }
+
+    fn watch(&self) -> Option<FileWatch> {
+        let state = self.state();
+        let Watches(watches) = state.watches.as_ref()?;
+        Some(FileWatch::through(watches))
     }
 }
 
@@ -281,7 +328,7 @@ fn text(runtime: &RepositoryRuntime) -> String {
     document.content.text()
 }
 
-/// Nothing watches a device's files, so the pane reads its file again when
+/// On a device that can't watch its files, the pane reads its file again when
 /// it is told the checkout changed, and never over what was typed into it.
 #[tokio::test]
 async fn a_file_that_changed_on_the_device_is_read_again() {
@@ -875,4 +922,136 @@ async fn device_images_above_8mib_use_the_dedicated_image_limit() {
             ..
         })
     ));
+}
+
+/// Waits for the device to report a change and reads it, as the shell does.
+async fn hear(runtime: &mut RepositoryRuntime, card: CardId) {
+    let watch = runtime.document_watch.as_ref().unwrap().clone();
+    tokio::time::timeout(
+        super::super::test_support::SETTLE_LIMIT,
+        watch.receiver().recv(),
+    )
+    .await
+    .expect("the device reports the change")
+    .unwrap();
+    let task = runtime.update(RepositoryAction::DocumentChanged {
+        card,
+        watch: watch.id(),
+    });
+    settle(runtime, task).await;
+}
+
+/// A file an agent edits on the device changes in front of the reader, whose
+/// own edits stay and whose lost link leaves the text alone until it is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_device_file_follows_changes_on_the_device() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]).watching();
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+    assert_eq!(text(&runtime), "first\n");
+    let reads = device.state().asked.len();
+
+    device.put("notes.md", "second\n");
+    hear(&mut runtime, card).await;
+    assert_eq!(text(&runtime), "second\n");
+    assert!(!runtime.is_dirty());
+    assert_eq!(
+        device.state().asked.len(),
+        reads + 1,
+        "one read for one change"
+    );
+    drop(runtime.refresh_changed(card));
+    assert!(
+        !runtime.document_reload_pending && !runtime.document_reading,
+        "hearing of the checkout as well does not read it again"
+    );
+
+    // The link drops as the change is read.
+    {
+        let mut state = device.state();
+        state.version += 1;
+        state.files.insert("notes.md".into(), b"third\n".to_vec());
+    }
+    let watch = runtime.document_watch.as_ref().unwrap().clone();
+    watch.receiver().recv().await.unwrap();
+    device.state().unreachable = true;
+    let task = runtime.update(RepositoryAction::DocumentChanged {
+        card,
+        watch: watch.id(),
+    });
+    settle(&mut runtime, task).await;
+    assert_eq!(text(&runtime), "second\n");
+    assert_eq!(runtime.save_error(), None);
+    device.state().unreachable = false;
+    hear(&mut runtime, card).await;
+    assert_eq!(text(&runtime), "third\n");
+
+    // Edits the reader has not saved are theirs to keep or give up.
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    }));
+    device.put("notes.md", "fourth\n");
+    hear(&mut runtime, card).await;
+    assert_eq!(text(&runtime), "!third\n");
+    assert!(runtime.save_error().is_some());
+}
+
+/// Runs `task`, and answers what its read of the file brought rather than
+/// give it to the pane.
+async fn read_brought(
+    runtime: &mut RepositoryRuntime,
+    task: Task<RepositoryAction>,
+) -> RepositoryAction {
+    use iced::futures::StreamExt as _;
+    let mut stream = iced::runtime::task::into_stream(task).expect("a read began");
+    while let Some(action) = stream.next().await {
+        if let iced::runtime::Action::Output(action) = action
+            && runtime.accepts_document_read(&action)
+        {
+            return action;
+        }
+    }
+    panic!("the read brought nothing");
+}
+
+/// A log on a slow link has moved on by the time each read of it arrives:
+/// what arrived is shown, and what came since is read next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_file_that_changes_during_its_read_is_shown() {
+    let device = FixtureDevice::with(&[("log.txt", "one\n")]).watching();
+    let (mut runtime, card) = device_pane(&device);
+    let opening = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "log.txt".into(),
+    });
+    let read = read_brought(&mut runtime, opening).await;
+    device.put("log.txt", "one\ntwo\n");
+    let watch = runtime.document_watch.as_ref().unwrap().clone();
+    watch.receiver().recv().await.unwrap();
+
+    let next = runtime.update(read);
+    assert_eq!(text(&runtime), "one\n");
+    settle(&mut runtime, next).await;
+    assert_eq!(text(&runtime), "one\ntwo\n");
+    assert!(!runtime.is_dirty());
+}
+
+/// A read that began before a save brings text from before it, which must
+/// not take the place of what was saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_a_save_overtook_is_not_shown() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]).watching();
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+    let again = runtime.update(RepositoryAction::ReadAgain { card });
+    let read = read_brought(&mut runtime, again).await;
+    type_and_save(&mut runtime, card, false).await;
+    assert_eq!(device.file("notes.md"), "!first\n");
+
+    let next = runtime.update(read);
+    assert_eq!(text(&runtime), "!first\n");
+    settle(&mut runtime, next).await;
+    assert_eq!(text(&runtime), "!first\n");
+    assert_eq!(runtime.save_error(), None);
 }

@@ -1182,7 +1182,20 @@ impl Cagents {
         {
             return (self.dispatch(message), Projection::Full);
         }
-        if !captured && let Some(task) = self.chat_scroll_key(&event) {
+        // A pane's one-line fields, such as Find's, capture every key they are
+        // given, those they do nothing with too.
+        let in_field_of_pane = || {
+            chat_ui::own_message_key(&event).is_some()
+                && !self.input_focus.input_trace.keyboard(&event).in_field()
+                && !workspace_widget::is_global_shortcut_press(
+                    &event,
+                    &self.settings.keyboard_shortcuts,
+                    self.pressed_pane(&event),
+                )
+        };
+        if (!captured || in_field_of_pane())
+            && let Some(task) = self.chat_scroll_key(&event)
+        {
             return (task, Projection::Full);
         }
         // The arrows walk the candidates, Space selects one and Enter opens

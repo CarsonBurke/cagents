@@ -6,12 +6,16 @@ use crate::device_folders::{DeviceFolders, DeviceSession};
 use crate::repository::SnapshotDigest;
 use std::ops::ControlFlow;
 
-/// The initial interval while Changes or Files is visible on a device.
+/// The initial interval while Changes or Files is visible on a device that
+/// does not report its changes, or not yet.
 const DEVICE_SOURCE_READ_FOCUSED: Duration = Duration::from_secs(3);
 const DEVICE_SOURCE_READ_UNFOCUSED: Duration = Duration::from_secs(15);
 const DEVICE_SOURCE_READ_IDLE: Duration = Duration::from_secs(30);
 /// How often it tries again once reads keep failing.
 const DEVICE_SOURCE_READ_FAILED: Duration = Duration::from_secs(30);
+/// How often it reads what a device reports the changes of, for what no
+/// watcher sees, such as a new ignored file.
+const DEVICE_SOURCE_READ_WATCHED: Duration = Duration::from_secs(5 * 60);
 
 /// Additional worktree source-control models kept live for open inspectors
 /// viewing worktrees other than the window's primary bound worktree
@@ -233,12 +237,12 @@ impl Cagents {
                 if let Some(source) = self.sidebar_model.source_control.as_mut() {
                     source.read_failed(error);
                 }
-                // A device's Changes are only read on a timer, so a device
-                // that could not be read once is tried again later.
-                if crate::device::is_remote() {
-                    self.schedule_device_source_read();
-                }
-                return ControlFlow::Continue(Task::none());
+                // A device that could not be read once is tried again later.
+                return ControlFlow::Continue(if crate::device::is_remote() {
+                    self.schedule_device_source_read()
+                } else {
+                    Task::none()
+                });
             }
         };
         let Some(snapshot) = model.source_snapshot().cloned() else {
@@ -272,8 +276,8 @@ impl Cagents {
         Task::batch([branch, amended, self.load_deferred_files()])
     }
 
-    /// Nothing watches a device's files, so its panes learn from the
-    /// panel's reads that their checkout changed.
+    /// A device's panes watch only the file they have open, and learn from
+    /// the reads of its Changes that the rest of their checkout changed.
     fn device_checkout_read(&mut self, key: &ActiveWorktreeKey, moved: bool) -> Task<Message> {
         if moved && crate::device::is_remote() && self.mark_changed_panes(|pane| pane == key) {
             self.refresh_changed_panes()
@@ -303,18 +307,14 @@ impl Cagents {
         {
             return self.reload_source_control(&key);
         }
-        // With no watcher on a device's files, its shown Changes or Files
-        // are read again on a timer instead.
         if crate::device::is_remote() {
-            self.schedule_device_source_read();
+            return self.schedule_device_source_read();
         }
         Task::none()
     }
 
-    /// Settles a read of a folder project. A device's folder has no watcher,
-    /// so it is listed again on the timer that keeps a device's Changes
-    /// current, slowing down while it stays as it was.
-    /// `changed` is `None` for a read that failed.
+    /// Settles a read of a folder project, which a device keeps current as
+    /// it does its Changes. `changed` is `None` for a read that failed.
     pub(super) fn device_folder_read(&mut self, changed: Option<bool>) -> Task<Message> {
         if !crate::device::is_remote() {
             return Task::none();
@@ -323,19 +323,26 @@ impl Cagents {
             .source_reload
             .read_finished(Instant::now(), changed != Some(false));
         self.refresh_ui.device_source_poll.finished(changed);
-        self.schedule_device_source_read();
-        Task::none()
+        self.schedule_device_source_read()
     }
 
-    /// Owes the shown Changes or Files of a device's checkout another read,
-    /// unless a read or a change is under way that reads it anyway. Quiet
-    /// checkouts gradually give the device more time between reads.
-    fn schedule_device_source_read(&mut self) {
+    /// Has the device report changes to the shown Changes or Files, and owes
+    /// them another read for when it doesn't: soon at first, then less often
+    /// while nothing changes, and rarely once it reports.
+    pub(super) fn schedule_device_source_read(&mut self) -> Task<Message> {
         if !self.workspace_shown() {
             self.reset_device_source_poll();
             self.refresh_ui.source_reload.forget();
-            return;
+            self.refresh_ui.device_source_watch.release();
+            return Task::none();
         }
+        let watch = self.follow_device_sources();
+        self.owe_device_source_read();
+        watch
+    }
+
+    /// Unless a read or a change is under way that reads it anyway.
+    fn owe_device_source_read(&mut self) {
         if self.refresh_ui.source_cancel.is_some() || self.refresh_ui.source_reload.due().is_some()
         {
             return;
@@ -348,27 +355,29 @@ impl Cagents {
         else {
             return;
         };
-        // A folder project's filter walks up to DEVICE_FOLDER_SEARCH_FOLDERS
-        // folders on the device. Its results stand until the filter changes
-        // or the window regains focus rather than being walked again each
-        // poll.
+        // A folder project's filter searches all of it. Its results stand
+        // until the filter changes or the window regains focus rather than
+        // being searched for again each time.
         if source
             .folder_listing()
             .is_some_and(|listing| !listing.query.is_empty())
         {
             return;
         }
-        let wait = self
-            .refresh_ui
-            .device_source_poll
-            .delay(self.refresh_ui.watching());
+        // One that failed is tried again without waiting for a change.
+        let wait = if source.failure().is_none() && self.refresh_ui.device_source_watch.reports() {
+            DEVICE_SOURCE_READ_WATCHED
+        } else {
+            self.refresh_ui
+                .device_source_poll
+                .delay(self.refresh_ui.watching())
+        };
         self.refresh_ui.source_reload.poll(Instant::now() + wait);
     }
 
-    /// Searches a device's folder once typing in its filter pauses. Each
-    /// search asks the device for up to [`DEVICE_FOLDER_SEARCH_FOLDERS`](crate::device_folders::DEVICE_FOLDER_SEARCH_FOLDERS)
-    /// folders, so one per keystroke would keep it listing for queries
-    /// already replaced. The panel shows it is searching meanwhile.
+    /// Searches a device's folder once typing in its filter pauses, so that
+    /// it isn't kept searching for queries already replaced. The panel shows
+    /// it is searching meanwhile.
     pub(super) fn settle_device_folder_search(&mut self, key: &ActiveWorktreeKey) {
         if !self.source_control_is_bound(key) {
             return;
@@ -408,6 +417,9 @@ impl Cagents {
                 .is_some_and(|listing| !listing.query.is_empty())
         {
             self.refresh_ui.source_reload.poll(now);
+        } else if self.refresh_ui.device_source_watch.reports() {
+            // What is shown is current, or its read is owed already.
+            return;
         }
         let delay = if regained_focus {
             Duration::ZERO

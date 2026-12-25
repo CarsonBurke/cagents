@@ -291,6 +291,10 @@ pub enum FileIoError {
     /// be asked, in words for the person who asked.
     #[error("{0}")]
     Device(String),
+    /// A device window's read that ended with the connection, so nothing is
+    /// known of the file.
+    #[error("{0}")]
+    DeviceLost(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
