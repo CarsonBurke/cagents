@@ -932,8 +932,11 @@ If you change what a helper answers or is asked:
 
 - Leave the protocol numbers alone: 2 for chat helpers, 3 for Codex holders and
   5 for terminal holders. A daemon refuses a number it doesn't know, and with
-  it everything running behind it. A terminal whose `HISTORY_VERSION` isn't 2
-  is taken over with its screen but without its earlier output.
+  it everything running behind it.
+- A terminal whose `HISTORY_VERSION` differs is still taken over, and a planned
+  handover keeps its screen and scrollback. After a daemon crash its output
+  can't be replayed: the pane marks it as missing and asks the program to
+  redraw.
 - Add a new method, or an optional field whose absence means what helpers did
   before. Ask for it only when the helper names the capability. A helper refuses
   a request it can't read instead of doing part of it.
