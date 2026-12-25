@@ -57,7 +57,8 @@ impl RepositoryReply {
             | Self::SavedDiscards(_)
             | Self::CommitMessage(_)
             | Self::Stashes(_)
-            | Self::Statuses(_)) => reply,
+            | Self::Statuses(_)
+            | Self::InHistory(_)) => reply,
         }
     }
 }
