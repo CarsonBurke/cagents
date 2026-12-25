@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    device_service::repository_change::Cancel,
+    device_service::{Unanswered, repository_change::Cancel},
     model::HostSessionProof,
     terminal_ipc::{
         ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION,
@@ -118,8 +118,22 @@ impl Peer {
 /// Asks for a change over `connect`, as a window whose every connection is
 /// made by it.
 fn change_over(connect: Connect, cancel: &CancellationToken) -> Result<String, Failure> {
-    let to_cancel = Arc::clone(&connect);
-    change_through(Command("commit".into()), cancel, &*connect, to_cancel)
+    change_in(&mut Steps::default(), &connect, cancel)
+}
+
+fn change_in(
+    steps: &mut Steps,
+    connect: &Connect,
+    cancel: &CancellationToken,
+) -> Result<String, Failure> {
+    let to_cancel = Arc::clone(connect);
+    change_through(
+        Command("commit".into()),
+        cancel,
+        steps,
+        &**connect,
+        to_cancel,
+    )
 }
 
 fn check_out_over(
@@ -127,7 +141,8 @@ fn check_out_over(
     cancel: &CancellationToken,
 ) -> Result<VerifiedPrCheckout, Failure> {
     let to_cancel = Arc::clone(&connect);
-    change_through(Checkout(plan()), cancel, &*connect, to_cancel)
+    let steps = &mut Steps::default();
+    change_through(Checkout(plan()), cancel, steps, &*connect, to_cancel)
 }
 
 fn plan() -> ExistingPrCheckoutPlan {
@@ -343,6 +358,115 @@ fn a_change_cancelled_first_is_never_sent() {
     assert!(peers.try_recv().is_err());
 }
 
+/// Whether a connection waits in `steps` for the next one, which this takes.
+fn left(steps: &mut Steps) -> bool {
+    steps.take(|| Err(())).is_ok()
+}
+
+fn answer_change(peer: &mut Peer) {
+    let (id, _) = peer.request();
+    peer.answer(id, &Reply::Answered("done".into()));
+}
+
+#[test]
+fn a_change_goes_on_the_connection_of_the_one_before_while_that_stands() {
+    let (connect, mut peers) = device(true);
+    let cancel = CancellationToken::new();
+    let mut steps = Steps::default();
+    // The daemon closes the first connection after two changes.
+    for changes in [2, 1] {
+        let device = thread::spawn(move || {
+            let mut peer = peers.recv_timeout(SOON).unwrap();
+            for _ in 0..changes {
+                answer_change(&mut peer);
+            }
+            assert!(peers.try_recv().is_err(), "one connection for them all");
+            peers
+        });
+        for _ in 0..changes {
+            assert_eq!(change_in(&mut steps, &connect, &cancel), Ok("done".into()));
+        }
+        peers = device.join().unwrap();
+    }
+}
+
+/// The device counts a change's time from when the one before reached it, a
+/// cancelled one's connection may be closed yet, and an answer that never came
+/// could still be on its way.
+#[test]
+fn a_change_that_was_slow_or_cancelled_or_lost_leaves_no_connection() {
+    let begin = |cancel: &CancellationToken| {
+        let (connect, peers) = device(true);
+        let cancel = cancel.clone();
+        let changing = thread::spawn(move || {
+            let mut steps = Steps::default();
+            let answer = change_in(&mut steps, &connect, &cancel);
+            (answer, left(&mut steps))
+        });
+        let mut peer = peers.recv_timeout(SOON).unwrap();
+        let (id, _) = peer.request();
+        (changing, peers, peer, id)
+    };
+    let done = Reply::Answered("done".into());
+
+    let (changing, _peers, mut peer, id) = begin(&CancellationToken::new());
+    thread::sleep(QUICK);
+    peer.answer(id, &done);
+    assert_eq!(changing.join().unwrap(), (Ok("done".into()), false));
+
+    let cancel = CancellationToken::new();
+    let (changing, peers, mut peer, id) = begin(&cancel);
+    cancel.cancel();
+    let mut stopping = peers.recv_timeout(SOON).unwrap();
+    let (stop_id, _) = stopping.request();
+    stopping.answer(stop_id, &Reply::Cancel(Cancel::Stopping));
+    peer.answer(id, &done);
+    assert_eq!(changing.join().unwrap(), (Ok("done".into()), false));
+
+    let (changing, _peers, peer, _) = begin(&CancellationToken::new());
+    drop(peer);
+    let (answer, left) = changing.join().unwrap();
+    assert!(matches!(answer, Err(Failure::Unknown(_))));
+    assert!(!left);
+}
+
+/// As the steps of a new worktree are asked, of which cancelling closes the
+/// connection.
+#[test]
+fn named_steps_share_a_connection_until_one_is_cancelled() {
+    let (connect, peers) = device(true);
+    let cancel = CancellationToken::new();
+    let cancelling = cancel.clone();
+    let device = thread::spawn(move || {
+        let mut first = peers.recv_timeout(SOON).unwrap();
+        answer_change(&mut first);
+        answer_change(&mut first);
+        first.request();
+        cancelling.cancel();
+        let mut second = peers.recv_timeout(SOON).unwrap();
+        answer_change(&mut second);
+        assert!(peers.try_recv().is_err());
+    });
+    let mut steps = Steps::default();
+    let mut ask = |cancel: &CancellationToken| {
+        let request = Request::Cancel {
+            operation: Uuid::new_v4(),
+        };
+        steps.request_named_over(
+            || connect().map_err(Unanswered::Unreached),
+            RepositoryChange(request.encode().unwrap()),
+            SOON,
+            cancel,
+            "can't do this",
+        )
+    };
+    assert!(ask(&CancellationToken::new()).is_ok());
+    assert!(ask(&cancel).is_ok());
+    assert!(matches!(ask(&cancel), Err(Unanswered::Unreached(_))));
+    assert!(ask(&CancellationToken::new()).is_ok());
+    device.join().unwrap();
+}
+
 /// Sends a change that can't be stopped, and returns the device's end of it.
 fn begin_whole() -> (Changing, Peer, u64) {
     let (connect, peers) = device(false);
@@ -368,6 +492,34 @@ fn only_a_devices_refusal_says_that_a_whole_change_was_not_made() {
     let (changing, mut peer, id) = begin_whole();
     peer.refuse(id, ProtocolErrorCode::InvalidRequest);
     assert!(matches!(changing.join().unwrap(), Err(Failure::Failed(_))));
+}
+
+/// The device can't have made a change that it never heard of.
+#[test]
+fn a_change_that_never_left_was_not_made() {
+    let not_made = |failure: &Failure| matches!(failure, Failure::Failed(reason) if reason.contains("wasn't made"));
+    let (connect, peers) = device(true);
+    let lost = || {
+        let client = connect().unwrap();
+        drop(peers.recv_timeout(SOON).unwrap());
+        client
+    };
+    let whole = whole_through(&mut lost(), "commit".into());
+    assert!(whole.is_err_and(|failure| not_made(&failure)));
+
+    let cancel = CancellationToken::new();
+    let changed = change_through(
+        Command("commit".into()),
+        &cancel,
+        &mut Steps::default(),
+        || Ok(lost()),
+        Arc::new(|| panic!("there is nothing to cancel")),
+    );
+    assert!(changed.is_err_and(|failure| not_made(&failure)));
+
+    // The link took too little of a large change before its time was up.
+    let stalled = ControlError::Frame(FrameError::Io(std::io::ErrorKind::TimedOut.into()));
+    assert!(not_made(&failure(ControlError::NotSent(Box::new(stalled)))));
 }
 
 type CheckingOut = thread::JoinHandle<Result<VerifiedPrCheckout, Failure>>;
