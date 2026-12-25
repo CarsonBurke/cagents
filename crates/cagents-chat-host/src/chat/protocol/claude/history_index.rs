@@ -36,6 +36,14 @@ pub(super) struct Ending {
     /// Its first message from Claude, which can have begun before it: each
     /// block has a record of its own.
     pub(super) first_message: Option<String>,
+    /// Where the transcript ended when it was read. What Claude had still been
+    /// writing then comes after it.
+    pub(super) end: u64,
+    /// About how many links come before it, at the rate of those in it.
+    pub(super) links_before: usize,
+    /// Whether the rest is read once a page needs it, rather than the page
+    /// refused.
+    pub(super) goes_on: bool,
 }
 
 // Port of the official SDK's _build_conversation_chain, with a bounded offset

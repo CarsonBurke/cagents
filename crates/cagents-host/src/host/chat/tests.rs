@@ -2784,6 +2784,98 @@ fn missing_claude_directory_restores_a_hosted_history_reader_without_authority()
     handle.close().unwrap();
 }
 
+/// A saved Claude conversation too long to read at once opens on its newest
+/// messages, and paging back reads all of it.
+#[test]
+fn a_long_saved_claude_conversation_opens_from_its_end_and_pages_to_its_start() {
+    use std::io::Write as _;
+
+    const TURNS: usize = 300;
+    let (root, host, mut saved) = upgrade_fixture();
+    let cwd = root.path().join("deleted-project");
+    let config = root.path().join("claude-config");
+    let project: String = cwd
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let id = "12345678-1234-4234-8234-123456789abc";
+    let transcript = config
+        .join("projects")
+        .join(project)
+        .join(format!("{id}.jsonl"));
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&transcript).unwrap());
+    // What a tool kept beside its result makes a transcript long, not its rows.
+    let kept = "x".repeat(24 * 1024);
+    for turn in 0..TURNS {
+        let parent = (turn > 0).then(|| format!("answer-{}", turn - 1));
+        let ask = serde_json::json!({"type":"user","uuid":format!("ask-{turn}"),"parentUuid":parent,
+            "sessionId":id,"message":{"role":"user","content":format!("Question {turn}")}});
+        let answer = serde_json::json!({"type":"assistant","uuid":format!("answer-{turn}"),
+            "parentUuid":format!("ask-{turn}"),"sessionId":id,"kept":[&kept, &kept, &kept],
+            "message":{"role":"assistant","content":[{"type":"text","text":format!("Answer {turn}")}]}});
+        writeln!(file, "{ask}\n{answer}").unwrap();
+    }
+    drop(file);
+    let length = std::fs::metadata(&transcript).unwrap().len();
+    assert!(
+        chat::protocol::claude_history_endings(length)
+            .next()
+            .is_some(),
+        "{length} bytes are read at once"
+    );
+    saved.launch.provider = Provider::Claude;
+    saved.launch.recipe.program = "claude".into();
+    saved.launch.recipe.working_directory = cwd;
+    saved.launch.recipe.environment = BTreeMap::from([(
+        "CLAUDE_CONFIG_DIR".into(),
+        config.to_string_lossy().into_owned(),
+    )]);
+    saved.source.launch = saved.launch.clone();
+    saved.source.proof = None;
+    start(
+        &host,
+        1,
+        saved.source.clone(),
+        None,
+        false,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let handle = host.lock().unwrap_or_else(|p| p.into_inner()).chats[&saved.source.id]
+        .handle()
+        .clone();
+    handle.set_visible(true);
+    let opened = crate::test_timing::wait_for("the saved reader to apply its frame", || {
+        handle.snapshot(None).filter(|snapshot| snapshot.exited)
+    });
+    let last = opened.items.last().unwrap();
+    assert!(
+        matches!(&last.content, chat::ItemContent::Text { text, .. } if text == &format!("Answer {}", TURNS - 1)),
+        "{last:?}"
+    );
+    assert!(opened.has_earlier);
+    let first = |snapshot: &chat::Snapshot| {
+        snapshot.items.first().is_some_and(|item| {
+            matches!(&item.content, chat::ItemContent::Text { text, .. } if text == "Question 0")
+        })
+    };
+    let mut snapshot = opened;
+    for _ in 0..TURNS {
+        if first(&snapshot) {
+            break;
+        }
+        handle.command(chat::Command::LoadEarlier).unwrap();
+        snapshot = handle.snapshot(None).unwrap();
+    }
+    assert!(first(&snapshot), "{:?}", snapshot.items.first());
+    assert!(!snapshot.has_earlier);
+    handle.close().unwrap();
+}
+
 #[test]
 fn distinct_recovery_candidates_share_one_conversation_spawn_claim() {
     let (_directory, host, saved) = upgrade_fixture();
