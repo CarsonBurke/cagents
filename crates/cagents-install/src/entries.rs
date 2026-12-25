@@ -8,15 +8,19 @@
 //! there.
 
 use crate::{At, Install, Lock, Result, Tree, invalid, layout::read_bounded, start};
+use cagents_os::digest::sha256_hex;
 use std::{
     fs, io,
-    os::unix::fs::{DirBuilderExt, symlink},
+    os::unix::fs::{DirBuilderExt, MetadataExt, symlink},
     path::{Path, PathBuf},
 };
 
 const FOLDER: &str = "entries";
 const LIMIT: u64 = 64 << 10;
 const EDITOR_LAUNCHER: &str = ".ceditor-launcher";
+/// Starts the first line of every entry. The hash of the others follows, by
+/// which a change somebody made through the link is noticed.
+const MARK: &str = "# Kept up to date by cagents until somebody changes it: ";
 
 /// Where the desktop looks for entries.
 #[derive(Clone, Copy, Debug)]
@@ -68,7 +72,7 @@ const AUTOSTART: &str = "autostart";
 impl Install {
     /// Writes the entries of `tree` for this installation, and points the
     /// desktop's links at them that the installer made. One that somebody
-    /// removed or replaced stays as it is.
+    /// removed, replaced or changed stays as it is.
     pub fn write_entries(&self, lock: &Lock, tree: &Tree, desktop: Desktop) -> Result<()> {
         self.check(lock)?;
         self.owns(tree)?;
@@ -78,40 +82,52 @@ impl Install {
             .mode(0o755)
             .create(&folder)
             .at(&folder)?;
+        // One that cannot be written is no reason to leave out the others.
+        let mut done = Ok(());
         for entry in &ENTRIES {
-            let member = Path::new("share").join(entry.folder).join(entry.file);
-            let brought = tree.root().join(&member);
-            let text = match read_bounded(&brought, LIMIT) {
-                Ok(bytes) => String::from_utf8(bytes)
-                    .map_err(|_| invalid(format!("{} is not text", brought.display())))?,
-                // A computer without a screen, or a version without the editor.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error).at(&brought),
-            };
-            let program = self.prefix().join(entry.program);
-            if !program.exists() {
-                continue;
-            }
-            let text = entry.written(&text, text_of(&program)?, self.prefix())?;
-            let own = folder.join(entry.file);
-            let changed = fs::read(&own).map_or(true, |bytes| bytes != text.as_bytes());
-            if changed {
-                self.replace(&format!("{FOLDER}/{}", entry.file), text.as_bytes(), 0o644)?;
-            }
-            let base = if entry.folder == AUTOSTART {
-                desktop.config
-            } else {
-                desktop.data
-            };
-            let link = base.join(entry.folder).join(entry.file);
-            self.link_entry(&link, &member, entry.file, changed)?;
+            done = done.and(self.write_entry(tree, entry, desktop));
         }
-        Ok(())
+        done
+    }
+
+    fn write_entry(&self, tree: &Tree, entry: &Entry, desktop: Desktop) -> Result<()> {
+        let member = Path::new("share").join(entry.folder).join(entry.file);
+        let brought = tree.root().join(&member);
+        let text = match read_bounded(&brought, LIMIT) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map_err(|_| invalid(format!("{} is not text", brought.display())))?,
+            // A computer without a screen, or a version without the editor.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).at(&brought),
+        };
+        let program = self.prefix().join(entry.program);
+        if !program.exists() {
+            return Ok(());
+        }
+        let text = marked(&entry.written(&text, text_of(&program)?, self.prefix())?);
+        let name = format!("{FOLDER}/{}", entry.file);
+        let own = self.prefix().join(&name);
+        let changed = match read_bounded(&own, LIMIT) {
+            Ok(there) => there != text.as_bytes() && is_as_written(&there),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => return Err(error).at(&own),
+        };
+        if changed {
+            self.replace(&name, text.as_bytes(), 0o644)?;
+        }
+        let base = if entry.folder == AUTOSTART {
+            desktop.config
+        } else {
+            desktop.data
+        };
+        let link = base.join(entry.folder).join(entry.file);
+        self.link_entry(&link, &member, entry.file, changed)
     }
 
     /// Makes `link` lead to the entry `file` if it is the installer's. A
     /// desktop watches the folder of the link and not what it leads to, so
-    /// the link is made again when the entry `changed`.
+    /// the link is made again when the entry `changed`, also if that was
+    /// before a power cut.
     fn link_entry(&self, link: &Path, member: &Path, file: &str, changed: bool) -> Result<()> {
         // None, or somebody's own file.
         let Ok(target) = fs::read_link(link) else {
@@ -123,7 +139,10 @@ impl Install {
         let (spelled, renew) = match prefix_of(&target, &Path::new("current").join(member)) {
             Some(prefix) => (prefix, true),
             None => match prefix_of(&target, &entry) {
-                Some(prefix) => (prefix, changed),
+                Some(prefix) => (
+                    prefix,
+                    changed || is_older(link, &self.prefix().join(&entry)),
+                ),
                 None => return Ok(()),
             },
         };
@@ -139,6 +158,24 @@ impl Install {
         symlink(spelled.join(entry), &new).at(&new)?;
         self.rename(&new, link)
     }
+}
+
+fn marked(text: &str) -> String {
+    format!("{MARK}{}\n{text}", sha256_hex(text.as_bytes()))
+}
+
+/// Whether nobody changed the entry since a version wrote it. A tool that
+/// writes the whole file again leaves out the first line.
+fn is_as_written(entry: &[u8]) -> bool {
+    std::str::from_utf8(entry)
+        .ok()
+        .and_then(|entry| entry.split_once('\n'))
+        .is_some_and(|(_, text)| marked(text).as_bytes() == entry)
+}
+
+fn is_older(link: &Path, entry: &Path) -> bool {
+    let changed = |path: &Path| fs::symlink_metadata(path).map(|it| (it.mtime(), it.mtime_nsec()));
+    matches!((changed(link), changed(entry)), (Ok(link), Ok(entry)) if link < entry)
 }
 
 /// What comes before `rest` in `target`.
@@ -223,7 +260,10 @@ fn escaped(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::layout::tests::{Fixture, write_program};
-    use std::{os::unix::fs::MetadataExt, process::Command};
+    use std::{
+        process::Command,
+        time::{Duration, SystemTime},
+    };
 
     const BROUGHT: [&str; 3] = [
         include_str!("../../../packaging/dev.cagents.Cagents.desktop"),
@@ -262,8 +302,11 @@ mod tests {
         let mut quoted = false;
         let mut characters = exec.chars();
         while let Some(character) = characters.next() {
+            let first = words.len() == 1;
             let word = words.last_mut().unwrap();
             match character {
+                // GLib looks for the program before it reads this.
+                '%' if first => panic!("a percent sign in the program's name"),
                 '"' => quoted = !quoted,
                 ' ' if !quoted => words.push(String::new()),
                 '\\' if quoted => word.push(characters.next().unwrap()),
@@ -361,11 +404,16 @@ mod tests {
         // The installer was told another name of the same folder.
         let spelled = home.path().join("spelled");
         symlink(install.prefix(), &spelled).unwrap();
-        let from_installer = spelled
-            .join("current/share/applications")
-            .join(ENTRIES[0].file);
+        let shared = |at: usize| {
+            let share = Path::new("current/share").join(ENTRIES[at].folder);
+            share.join(ENTRIES[at].file)
+        };
+        let from_installer = spelled.join(shared(0));
         symlink(&from_installer, &menu).unwrap();
-        symlink("/elsewhere/current/share/x.desktop", &editor).unwrap();
+        symlink(install.prefix().join(shared(1)), &login).unwrap();
+        // Another installation's.
+        let elsewhere = home.path().join(shared(2));
+        symlink(&elsewhere, &editor).unwrap();
         write_program(&install.prefix().join(EDITOR_LAUNCHER), "#!/bin/sh\n");
 
         // Without anything to start, nothing changes.
@@ -380,17 +428,17 @@ mod tests {
                 .unwrap()
                 .contains("Name=cagents\n")
         );
-        // The person removed one and made the other their own.
-        assert!(fs::symlink_metadata(&login).is_err());
-        assert_eq!(
-            fs::read_link(&editor).unwrap(),
-            Path::new("/elsewhere/current/share/x.desktop")
-        );
+        let own_login = install.prefix().join(FOLDER).join(ENTRIES[1].file);
+        assert_eq!(fs::read_link(&login).unwrap(), own_login);
+        assert_eq!(fs::read_link(&editor).unwrap(), elsewhere);
+        // One that somebody removed is not made again.
+        fs::remove_file(&login).unwrap();
 
         let made = || fs::symlink_metadata(&menu).unwrap().ino();
         let before = made();
         install.write_entries(&lock, &trees[0], desktop).unwrap();
         assert_eq!(made(), before);
+        assert!(fs::symlink_metadata(&login).is_err());
         // The next version calls itself something else.
         let brought = trees[1].root().join("share/applications");
         let renamed = BROUGHT[0].replace("Name=cagents\n", "Name=Cagents\n");
@@ -401,11 +449,30 @@ mod tests {
                 .unwrap()
                 .contains("Name=Cagents\n")
         );
-        assert_ne!(made(), before);
+        let renewed = made();
+        assert_ne!(renewed, before);
+        // A power cut came before the link was made again.
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let written = fs::File::options().write(true).open(&own).unwrap();
+        written.set_modified(later).unwrap();
+        install.write_entries(&lock, &trees[1], desktop).unwrap();
+        assert_ne!(made(), renewed);
 
+        // What somebody changes through the link is theirs.
+        let hidden = fs::read_to_string(&menu).unwrap() + "Hidden=true\n";
+        fs::write(&menu, &hidden).unwrap();
+        install.write_entries(&lock, &trees[0], desktop).unwrap();
+        assert_eq!(fs::read_to_string(&menu).unwrap(), hidden);
         fs::remove_file(&menu).unwrap();
         fs::write(&menu, "their own").unwrap();
         install.write_entries(&lock, &trees[0], desktop).unwrap();
         assert_eq!(fs::read_to_string(&menu).unwrap(), "their own");
+
+        // One that cannot be written does not hold up the others.
+        fs::remove_file(&own).unwrap();
+        fs::create_dir(&own).unwrap();
+        symlink(install.prefix().join(shared(1)), &login).unwrap();
+        assert!(install.write_entries(&lock, &trees[0], desktop).is_err());
+        assert_eq!(fs::read_link(&login).unwrap(), own_login);
     }
 }
