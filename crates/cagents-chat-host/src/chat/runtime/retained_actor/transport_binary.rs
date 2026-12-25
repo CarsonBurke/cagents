@@ -310,6 +310,17 @@ impl RemoteActor {
             .clone()?;
         Some(newest.shown_in(&last))
     }
+    /// See [`Handle::show_end`](crate::chat::runtime::Handle::show_end).
+    pub(in crate::chat::runtime) fn show_end(&self) {
+        let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(newest) = self.final_newest() {
+            *self
+                .0
+                .final_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(newest));
+        }
+    }
     /// Make a read-only request until it is answered or `deadline` passes.
     /// `attempt` keeps the helper's refusal, which is returned at once, apart
     /// from a failed exchange. An exchange the live helper did not finish is

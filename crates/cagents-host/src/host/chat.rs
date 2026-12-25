@@ -1286,6 +1286,17 @@ fn current_session_snapshot(
     handle: Handle,
     execution_instance: uuid::Uuid,
 ) -> Result<ServerResponse, ProtocolError> {
+    // Whoever opens a finished run came for its result. A parked chat, which
+    // goes on when it is resumed, stays where its reader left it.
+    let finished_run = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state.chats.get(&session.id).is_some_and(|record| {
+            record.handle().same_attachment(&handle) && state.automation_chat_stopped(record)
+        })
+    };
+    if finished_run {
+        handle.show_end();
+    }
     let response =
         installed_session_snapshot(&host.services().sandbox_approvals(), &session, &handle)
             .map_err(retryable_unavailable)?;

@@ -1026,6 +1026,16 @@ impl Handle {
             Owner::Remote(remote) => remote.newest(),
         }
     }
+    /// Moves the window [`Self::snapshot`] gives to the newest messages of a
+    /// closed retained conversation. No reader can move it once the helper is
+    /// gone. It stays the same publication, so a reader who has it keeps the
+    /// page they are on. Any other conversation still moves with its readers,
+    /// and is left as it is.
+    pub fn show_end(&self) {
+        if let Owner::Remote(remote) = &self.0 {
+            remote.show_end();
+        }
+    }
     /// What one reader wants to be shown of the conversation, wherever the
     /// window [`Self::presentation_wire`] gives was moved to.
     pub fn own_window(

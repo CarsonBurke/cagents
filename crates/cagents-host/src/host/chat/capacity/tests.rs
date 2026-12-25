@@ -411,6 +411,73 @@ fn proved_automation_stop_releases_capacity_without_erasing_failure() {
     assert_eq!(usage(&state), 1, "removing the attachment prunes its stop");
 }
 
+/// No helper is left to page a finished run for whoever opens it.
+#[test]
+fn a_finished_run_opens_at_its_end_and_a_parked_chat_where_it_was_left() {
+    let page = |shown: std::ops::Range<usize>| chat::Snapshot {
+        generation: 7,
+        exited: true,
+        has_earlier: shown.start > 0,
+        has_later: shown.end < 300,
+        items: shown
+            .map(|n| {
+                Arc::new(chat::Item {
+                    id: format!("message-{n}"),
+                    role: chat::Role::Assistant,
+                    content: chat::ItemContent::Text {
+                        text: format!("Message {n}"),
+                        thinking: false,
+                        phase: Default::default(),
+                    },
+                    started_at: None,
+                    at: None,
+                })
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let host = host();
+    let source = session();
+    let instance = uuid::Uuid::new_v4();
+    let handle = Handle::fixture_ended_showing(page(0..128), Some(page(172..300)));
+    let stream = crate::host::chat::presentation::ChatStream::shared(
+        handle.clone(),
+        instance,
+        &source,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    );
+    host.lock().unwrap().chats.insert(
+        source.id,
+        Record {
+            console_recipe: None,
+            paired_terminal: None,
+            source_process: None,
+            completion_observed: true,
+            stream,
+        },
+    );
+    let open = || match current_session_snapshot(&host, source.clone(), handle.clone(), instance)
+        .unwrap()
+    {
+        ServerResponse::ChatAttached { snapshot, .. } => snapshot,
+        other => panic!("the chat did not open: {other:?}"),
+    };
+    assert_eq!(open().items, page(0..128).items);
+
+    host.lock()
+        .unwrap()
+        .mark_automation_chat_stopped(source.id, instance)
+        .unwrap();
+    let opened = open();
+    assert_eq!(opened.items, page(172..300).items);
+    assert!(opened.has_earlier && !opened.has_later);
+    // A reader who has the page above is sent no other, and the window that
+    // opened reads the end again.
+    assert!(handle.snapshot(Some(7)).is_none());
+    assert_eq!(handle.snapshot(None).unwrap().items, page(172..300).items);
+}
+
 #[test]
 fn failed_start_and_stale_guard_do_not_leak_or_remove_successor_reservations() {
     let host = host();
