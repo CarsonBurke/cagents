@@ -2,10 +2,12 @@
 //! answering one both decide by [`Answers::allowed`], so a caller is offered
 //! what would be accepted from it.
 use super::{
-    Answerer, Authority, SharedHost, State, Target, answer_grants, caller_ceiling, chat, registry,
-    settled_run_refusal, terminals, withheld_from_agent,
+    Answerer, Authority, Run, SharedHost, State, Target, answer_grants, answer_lasts,
+    caller_ceiling, chat, registry, terminals, withheld_from_agent,
 };
 use crate::{agent::Provider, agent_execution::permission::Ceiling};
+
+const ASK_AGAIN: &str = "send the child a new message with `cagents agent send`";
 
 /// Once a choice is withheld, only this says what the answer is called.
 pub(super) fn choice_label(choice: &chat::Choice) -> String {
@@ -14,6 +16,59 @@ pub(super) fn choice_label(choice: &chat::Choice) -> String {
         format!(" ({label})")
     } else {
         String::new()
+    }
+}
+
+/// Why an agent's run has ended and how its owner can continue afterwards.
+enum Ended {
+    Known {
+        state: State,
+        ask_again: String,
+    },
+    /// From [`Answers::least`], when the run's standing could not be read.
+    Unknown,
+}
+
+impl Ended {
+    fn of(run: &Run) -> Self {
+        let ask_again = match run.state {
+            // A plain message is refused until its owner acknowledges this.
+            State::Interrupted => format!(
+                "inspect its conversation and ask for the work again with `cagents agent send {} --acknowledge-interrupted {} PROMPT`",
+                run.agent, run.id
+            ),
+            _ => ASK_AGAIN.into(),
+        };
+        Self::Known {
+            state: run.state,
+            ask_again,
+        }
+    }
+
+    /// Why an agent can't grant what its child asks after its run, and what
+    /// it can do instead.
+    fn refusal(&self, request: &chat::Request) -> String {
+        let state = match self {
+            Self::Known { state, .. } => format!(" ({state:?})"),
+            Self::Unknown => String::new(),
+        };
+        let refusable = request.actions.iter().any(|choice| {
+            request.declined_by(choice) == Some(true)
+                && !crate::automations::prompts::outlasts_chat(choice)
+        });
+        if refusable {
+            let ask_again = match self {
+                Self::Known { ask_again, .. } => ask_again.as_str(),
+                Self::Unknown => ASK_AGAIN,
+            };
+            format!(
+                "The child's run has ended{state}, so you can only refuse this request. Refuse it, then {ask_again}, or ask the person or an agent with Full approvals to answer it in cagents."
+            )
+        } else {
+            format!(
+                "The child's run has ended{state}, so you could only refuse this request, and cagents knows none of its answers to do that. Ask the person or an agent with Full approvals to answer it in cagents."
+            )
+        }
     }
 }
 
@@ -33,8 +88,8 @@ pub(super) struct Answers {
     /// the agent over.
     taken_over: bool,
     /// The caller isn't the person or a full agent, and the agent's run has
-    /// ended: its terminal state, if known.
-    ended: Option<Option<State>>,
+    /// ended.
+    ended: Option<Ended>,
     /// The caller's permission ceiling (`None` for the person).
     ceiling: Option<Ceiling>,
     /// Whether the caller is an agent or linked session rather than the person.
@@ -57,7 +112,7 @@ impl Answers {
         };
         let ended = match target {
             Target::Agent(_, run) if run.state.is_terminal() && !answerer.reaches_any() => {
-                Some(Some(run.state))
+                Some(Ended::of(run))
             }
             _ => None,
         };
@@ -79,15 +134,11 @@ impl Answers {
         Self {
             provider,
             taken_over: false,
-            ended: Some(None),
+            ended: Some(Ended::Unknown),
             ceiling: Some(Ceiling::unknown()),
             agent: true,
             full_agent: false,
         }
-    }
-
-    pub fn provider(&self) -> Provider {
-        self.provider
     }
 
     /// Whether the caller is an agent whose own approvals are limited.
@@ -150,8 +201,8 @@ impl Answers {
                 None => ceiling.approval_refusal(),
             });
         }
-        if let Some(state) = self.ended {
-            return Allowed::IfRefusing(settled_run_refusal(state));
+        if let Some(ended) = &self.ended {
+            return Allowed::IfRefusing(ended.refusal(request));
         }
         Allowed::Yes
     }
@@ -174,29 +225,34 @@ impl Answers {
 
     /// Leaves in `request` the answers that would be accepted from the
     /// caller, and says at the end of its description why others are missing.
-    /// `declines` reports whether the provider adapter reads a choice as
-    /// turning the request down.
-    pub fn offer(&self, request: &mut chat::Request, declines: impl Fn(&chat::Choice) -> bool) {
-        let mut only_refusing = None;
-        let mut refused = None;
+    pub fn offer(&self, request: &mut chat::Request) {
+        let mut request_refused = None;
+        let mut lasting_refused = None;
         let offered: Vec<_> = request
             .actions
             .iter()
-            .filter(|choice| match self.allowed(request, choice, &[]) {
-                Allowed::Yes => true,
-                Allowed::IfRefusing(_) if declines(choice) => true,
-                Allowed::IfRefusing(why) => {
-                    only_refusing.get_or_insert(why);
-                    false
-                }
-                Allowed::No(why) => {
-                    refused.get_or_insert(why);
-                    false
+            .filter(|choice| {
+                let lasting = !self.taken_over
+                    && !request.is_marked_for_a_person()
+                    && !(self.is_limited() && request.only_a_person_answers())
+                    && (crate::automations::prompts::outlasts_chat(choice)
+                        || (self.is_limited() && answer_lasts(request, choice)));
+                match self.allowed(request, choice, &[]) {
+                    Allowed::Yes => true,
+                    Allowed::IfRefusing(_) if request.declined_by(choice) == Some(true) => true,
+                    Allowed::IfRefusing(why) | Allowed::No(why) => {
+                        if lasting {
+                            lasting_refused.get_or_insert(why);
+                        } else {
+                            request_refused.get_or_insert(why);
+                        }
+                        false
+                    }
                 }
             })
             .cloned()
             .collect();
-        let Some(why) = only_refusing.or(refused) else {
+        let Some(why) = request_refused.or(lasting_refused) else {
             return;
         };
         request.actions = offered;
@@ -221,18 +277,67 @@ mod tests {
     use super::*;
     use chat::{Choice, Request, RequestKind};
 
-    /// Of a linked lead whose own session asks for nothing.
-    fn linked_unlimited(provider: Provider, ended: bool) -> Answers {
+    fn run_in(state: State) -> Run {
+        Run {
+            id: crate::model::RunId::new(),
+            agent: crate::model::AgentId::new(),
+            state,
+            revision: 0,
+            accepted_ms: 0,
+            started_ms: None,
+            finished_ms: None,
+            provider_key: None,
+            result: Default::default(),
+        }
+    }
+
+    /// Of the person, who sees and may give every answer.
+    fn person(provider: Provider) -> Answers {
         Answers {
             provider,
             taken_over: false,
-            ended: ended.then_some(Some(State::Succeeded)),
+            ended: None,
+            ceiling: None,
+            agent: false,
+            full_agent: false,
+        }
+    }
+
+    /// Of a local agent with Full approvals (`reaches_any()`).
+    fn local_full(provider: Provider) -> Answers {
+        Answers {
+            provider,
+            taken_over: false,
+            ended: None,
+            ceiling: Some(Ceiling::confirmed(
+                Provider::Claude,
+                Some("bypassPermissions"),
+            )),
+            agent: true,
+            full_agent: true,
+        }
+    }
+
+    /// Of a linked lead whose own session asks for nothing.
+    fn linked_unlimited(provider: Provider, ended: Option<State>) -> Answers {
+        Answers {
+            provider,
+            taken_over: false,
+            ended: ended.map(|state| Ended::of(&run_in(state))),
             ceiling: Some(Ceiling::confirmed(
                 Provider::Claude,
                 Some("bypassPermissions"),
             )),
             agent: true,
             full_agent: false,
+        }
+    }
+
+    /// Of a limited local lead in `default` mode.
+    fn limited(provider: Provider, ended: Option<State>) -> Answers {
+        Answers {
+            ceiling: Some(Ceiling::confirmed(Provider::Claude, Some("default"))),
+            ..linked_unlimited(provider, ended)
         }
     }
 
@@ -258,12 +363,7 @@ mod tests {
 
     /// The answers `answers` leaves of `request`, and its description.
     fn offered(answers: &Answers, mut request: Request) -> (Vec<String>, String) {
-        let declines = |choice: &Choice| {
-            chat::declines(&choice.id)
-                || choice.label == chat::subject::DENY_AND_STOP
-                || choice.description == chat::ACP_REJECT_ONCE_DESCRIPTION
-        };
-        answers.offer(&mut request, declines);
+        answers.offer(&mut request);
         let ids = request.actions.into_iter().map(|choice| choice.id);
         (ids.collect(), request.description)
     }
@@ -271,79 +371,150 @@ mod tests {
     #[test]
     fn an_ended_run_leaves_each_providers_own_refusals() {
         let approval = RequestKind::Approval;
-        let ended = settled_run_refusal(Some(State::Succeeded));
-        for (provider, request, left) in [
-            (
-                Provider::Claude,
-                asks(
-                    approval,
-                    &[
-                        ("allow", "Allow once", ""),
-                        ("deny", "Deny", ""),
-                        ("allow_session", "Allow in this chat", "Allows Bash."),
-                    ],
+        for state in [State::Succeeded, State::Failed] {
+            let expected_ended = Ended::of(&run_in(state));
+            for (provider, request, left) in [
+                (
+                    Provider::Claude,
+                    asks(
+                        approval,
+                        &[
+                            ("allow", "Allow once", ""),
+                            ("deny", "Deny", ""),
+                            ("allow_session", "Allow in this chat", "Allows Bash."),
+                        ],
+                    ),
+                    vec!["deny"],
                 ),
-                vec!["deny"],
-            ),
-            (
-                Provider::Codex,
-                asks(
-                    approval,
-                    &[
-                        ("decision-0", "Allow once", ""),
-                        ("decision-1", "Always deny example.com", "Remembers it."),
-                        ("decision-2", chat::subject::DENY_AND_STOP, ""),
-                    ],
+                (
+                    Provider::Codex,
+                    asks(
+                        approval,
+                        &[
+                            ("decision-0", "Allow once", ""),
+                            ("decision-1", "Always deny example.com", "Remembers it."),
+                            ("decision-2", chat::subject::DENY_AND_STOP, ""),
+                        ],
+                    ),
+                    vec!["decision-2"],
                 ),
-                vec!["decision-2"],
-            ),
-            (
-                Provider::Antigravity,
-                asks(
-                    approval,
-                    &[
-                        ("deny", "Deny", chat::ACP_ALLOW_ONCE_DESCRIPTION),
-                        ("allow", "Allow", chat::ACP_REJECT_ONCE_DESCRIPTION),
-                        ("reject", "Reject", ""),
-                    ],
+                (
+                    Provider::Antigravity,
+                    asks(
+                        approval,
+                        &[
+                            ("deny", "Deny", chat::ACP_ALLOW_ONCE_DESCRIPTION),
+                            ("allow", "Allow", chat::ACP_REJECT_ONCE_DESCRIPTION),
+                            ("cancel", "Always allow", chat::ACP_LASTING_DESCRIPTION),
+                            (
+                                "reject_forever",
+                                chat::DENY_AND_REMEMBER,
+                                chat::ACP_LASTING_DESCRIPTION,
+                            ),
+                            ("reject", "Reject", chat::subject::UNKNOWN_ANSWER),
+                        ],
+                    ),
+                    vec!["allow"],
                 ),
-                vec!["allow"],
-            ),
-            (
-                Provider::Omp,
-                asks(
-                    RequestKind::Question,
-                    &[("submit", "Submit", ""), ("cancel", "Cancel", "")],
+                (
+                    Provider::Omp,
+                    asks(
+                        RequestKind::Question,
+                        &[("submit", "Submit", ""), ("cancel", "Cancel", "")],
+                    ),
+                    vec!["cancel"],
                 ),
-                vec!["cancel"],
-            ),
-        ] {
-            let (ids, description) = offered(&linked_unlimited(provider, true), request.clone());
-            assert_eq!(ids, left, "{provider:?}");
-            assert_eq!(description, format!("What it asks\n\n{ended}"));
-            for choice in &request.actions {
-                assert_ne!(
-                    linked_unlimited(provider, true).allowed(&request, choice, &[]),
-                    Allowed::Yes
+            ] {
+                let expected = expected_ended.refusal(&request);
+                let answers = linked_unlimited(provider, Some(state));
+                let (ids, description) = offered(&answers, request.clone());
+                assert_eq!(ids, left, "{provider:?} {state:?}");
+                assert_eq!(
+                    description,
+                    format!("What it asks\n\n{expected}"),
+                    "{provider:?} {state:?}"
                 );
+                assert!(
+                    description.contains(&format!("({state:?})")),
+                    "{description}"
+                );
+                for choice in &request.actions {
+                    assert_ne!(answers.allowed(&request, choice, &[]), Allowed::Yes);
+                }
+                // The person and a local Full-approvals agent still see every answer.
+                for full in [person(provider), local_full(provider)] {
+                    let mut all = request.clone();
+                    full.offer(&mut all);
+                    assert_eq!(all, request, "{provider:?} {state:?}");
+                }
             }
         }
     }
 
     #[test]
-    fn a_request_nothing_refuses_is_left_to_the_person() {
+    fn an_interrupted_run_is_followed_up_with_acknowledge_interrupted() {
+        let run = run_in(State::Interrupted);
+        let command = format!(
+            "`cagents agent send {} --acknowledge-interrupted {} PROMPT`",
+            run.agent, run.id
+        );
+        let answers = Answers {
+            ended: Some(Ended::of(&run)),
+            ..linked_unlimited(Provider::Claude, None)
+        };
+        let request = asks(
+            RequestKind::Approval,
+            &[("allow", "Allow once", ""), ("deny", "Deny", "")],
+        );
+        let (ids, description) = offered(&answers, request.clone());
+        assert_eq!(ids, ["deny"]);
+        assert!(description.contains("(Interrupted)"), "{description}");
+        assert!(description.contains(&command), "{description}");
+        assert!(!description.contains(ASK_AGAIN), "{description}");
+        assert_eq!(
+            answers.allowed(&request, &request.actions[0], &[]),
+            Allowed::IfRefusing(Ended::of(&run).refusal(&request))
+        );
+
+        // An unrefusable request on an interrupted run offers no actions and
+        // does not tell the caller to refuse it first.
         let question = asks(RequestKind::Question, &[("submit", "Submit answers", "")]);
-        let (ids, description) =
-            offered(&linked_unlimited(Provider::Codex, true), question.clone());
+        let answers = Answers {
+            ended: Some(Ended::of(&run)),
+            ..linked_unlimited(Provider::Codex, None)
+        };
+        let (ids, description) = offered(&answers, question);
         assert!(ids.is_empty());
+        assert!(description.contains("(Interrupted)"), "{description}");
         assert!(
-            description.ends_with(&settled_run_refusal(Some(State::Succeeded))),
+            description.contains("knows none of its answers to do that"),
             "{description}"
         );
-        let running = linked_unlimited(Provider::Codex, false);
-        let mut untouched = question.clone();
-        running.offer(&mut untouched, |choice| chat::declines(&choice.id));
-        assert_eq!(untouched, question);
+        assert!(!description.contains("cagents agent send"), "{description}");
+    }
+
+    #[test]
+    fn a_request_nothing_refuses_is_left_to_the_person() {
+        let question = asks(RequestKind::Question, &[("submit", "Submit answers", "")]);
+        let (ids, description) = offered(
+            &linked_unlimited(Provider::Codex, Some(State::Succeeded)),
+            question.clone(),
+        );
+        assert!(ids.is_empty());
+        assert!(
+            description.ends_with(
+                "knows none of its answers to do that. Ask the person or an agent with Full approvals to answer it in cagents."
+            ),
+            "{description}"
+        );
+        for running in [
+            linked_unlimited(Provider::Codex, None),
+            limited(Provider::Codex, None),
+        ] {
+            let mut untouched = question.clone();
+            running.offer(&mut untouched);
+            assert_eq!(untouched, question);
+        }
     }
 
     #[test]
@@ -356,7 +527,7 @@ mod tests {
                 ("decision-2", "Deny", ""),
             ],
         );
-        let mut answers = linked_unlimited(Provider::Codex, false);
+        let answers = linked_unlimited(Provider::Codex, None);
         let (ids, description) = offered(&answers, request.clone());
         assert_eq!(ids, ["decision-0", "decision-2"]);
         assert!(
@@ -365,22 +536,100 @@ mod tests {
         );
         // A local agent with full access may give any answer the request
         // offers unless the provider marked it for a person.
-        answers.full_agent = true;
+        let full = local_full(Provider::Codex);
         let mut all = request.clone();
-        answers.offer(&mut all, |choice| chat::declines(&choice.id));
+        full.offer(&mut all);
         assert_eq!(all, request);
-        // What Codex marks for a person is still limited to refusal.
-        let mut marked = request.clone();
+        // What Codex marks for a person is still limited to refusal, even for
+        // a local full-approvals agent, while the person still sees all.
+        let mut marked = request;
         marked.subject = Some(Box::new(chat::Subject {
             notes: vec![chat::subject::PERSON_DECIDES.into()],
             ..Default::default()
         }));
-        let (ids, description) = offered(&answers, marked);
+        let (ids, description) = offered(&full, marked.clone());
         assert_eq!(ids, ["decision-2"]);
         assert!(
             description.contains("Codex marks it for a person"),
             "{description}"
         );
+        let mut for_person = marked.clone();
+        person(Provider::Codex).offer(&mut for_person);
+        assert_eq!(for_person, marked);
+    }
+
+    #[test]
+    fn a_limited_lead_is_offered_only_accepted_answers_on_active_and_settled_children() {
+        // Tool approval with a session-lasting choice before a plain allow
+        // (as in Codex `Permissions` BTreeMap order): reports the request-wide
+        // ceiling refusal rather than claiming a single-request choice works.
+        let permissions = asks(
+            RequestKind::Approval,
+            &[
+                ("deny", "Deny", ""),
+                ("grant-session", "Allow in this chat", ""),
+                ("grant-turn", "Allow for this turn", ""),
+            ],
+        );
+        let (ids, description) = offered(&limited(Provider::Codex, None), permissions);
+        assert_eq!(ids, ["deny"]);
+        assert!(
+            description.contains("can't approve its child's tool requests"),
+            "{description}"
+        );
+
+        // Consent request on a running child: only decline is offered.
+        let consent = asks(
+            RequestKind::Consent,
+            &[("accept", "Submit", ""), ("decline", "Decline", "")],
+        );
+        let (ids, description) = offered(&limited(Provider::Codex, None), consent);
+        assert_eq!(ids, ["decline"]);
+        assert!(
+            description.contains("can't approve its child's tool requests"),
+            "{description}"
+        );
+
+        // OMP asks tool approvals as questions: limited lead may only cancel.
+        let omp_question = asks(
+            RequestKind::Question,
+            &[("submit", "Submit", ""), ("cancel", "Cancel", "")],
+        );
+        let (ids, description) = offered(&limited(Provider::Omp, None), omp_question.clone());
+        assert_eq!(ids, ["cancel"]);
+        assert!(
+            description.contains("can't approve its child's tool requests"),
+            "{description}"
+        );
+        // Claude questions are not tool approvals, so an active run leaves both.
+        let mut claude_question = omp_question;
+        limited(Provider::Claude, None).offer(&mut claude_question);
+        assert_eq!(
+            claude_question
+                .actions
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["submit", "cancel"]
+        );
+
+        // Unknown request kind (`only_a_person_answers`): limited lead may only
+        // refuse; local full agent sees every answer.
+        let mut unknown = asks(
+            RequestKind::Approval,
+            &[("allow", "Allow once", ""), ("deny", "Deny", "")],
+        );
+        unknown.subject = Some(Box::new(chat::Subject {
+            unshown: chat::subject::UNKNOWN_KIND.into(),
+            ..Default::default()
+        }));
+        let (ids, description) = offered(&limited(Provider::Codex, None), unknown.clone());
+        assert_eq!(ids, ["deny"]);
+        assert!(description.contains(chat::PERSON_ONLY), "{description}");
+        assert!(description.contains("full access"), "{description}");
+        let mut for_full = unknown.clone();
+        local_full(Provider::Codex).offer(&mut for_full);
+        assert_eq!(for_full, unknown);
     }
 
     #[test]
@@ -393,17 +642,14 @@ mod tests {
                 ("deny", "Keep planning", ""),
             ],
         );
-        let mut answers = Answers {
-            ceiling: Some(Ceiling::confirmed(Provider::Claude, Some("default"))),
-            ..linked_unlimited(Provider::Claude, false)
-        };
+        let mut answers = limited(Provider::Claude, None);
         let (ids, description) = offered(&answers, plan.clone());
         assert_eq!(ids, ["approve:manual", "deny"]);
         assert!(
             description.contains("It can approve with `approve:manual`"),
             "{description}"
         );
-        answers.ended = Some(Some(State::Succeeded));
+        answers.ended = Some(Ended::of(&run_in(State::Succeeded)));
         let (ids, description) = offered(&answers, plan.clone());
         assert_eq!(ids, ["deny"]);
         assert!(!description.contains("It can approve"), "{description}");
@@ -419,5 +665,50 @@ mod tests {
             description.ends_with(super::super::settings::TAKEN_OVER),
             "{description}"
         );
+    }
+
+    #[test]
+    fn offer_strips_withheld_actions_from_subject_allows_and_refuses() {
+        let mut request = asks(
+            RequestKind::Approval,
+            &[("allow", "Allow once", ""), ("deny", "Deny", "")],
+        );
+        request.subject = Some(Box::new(chat::Subject {
+            allows: Some("allow".into()),
+            refuses: Some("deny".into()),
+            ..Default::default()
+        }));
+
+        // Person keeps both subject pointers intact.
+        let mut for_person = request.clone();
+        person(Provider::Claude).offer(&mut for_person);
+        assert_eq!(
+            for_person.subject.as_ref().unwrap().allows.as_deref(),
+            Some("allow")
+        );
+        assert_eq!(
+            for_person.subject.as_ref().unwrap().refuses.as_deref(),
+            Some("deny")
+        );
+
+        // Limited lead drops `allow` and strips `subject.allows`, keeping `refuses`.
+        let mut for_limited = request.clone();
+        limited(Provider::Claude, None).offer(&mut for_limited);
+        assert_eq!(for_limited.actions.len(), 1);
+        assert_eq!(for_limited.actions[0].id, "deny");
+        assert_eq!(for_limited.subject.as_ref().unwrap().allows, None);
+        assert_eq!(
+            for_limited.subject.as_ref().unwrap().refuses.as_deref(),
+            Some("deny")
+        );
+
+        // Taken-over agent drops all actions and strips both `allows` and `refuses`.
+        let mut taken_over = limited(Provider::Claude, None);
+        taken_over.taken_over = true;
+        let mut for_taken_over = request;
+        taken_over.offer(&mut for_taken_over);
+        assert!(for_taken_over.actions.is_empty());
+        assert_eq!(for_taken_over.subject.as_ref().unwrap().allows, None);
+        assert_eq!(for_taken_over.subject.as_ref().unwrap().refuses, None);
     }
 }

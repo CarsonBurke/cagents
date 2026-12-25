@@ -5819,60 +5819,13 @@ fn displayed_requests(handle: &chat::runtime::Handle) -> Vec<chat::Request> {
     requests
 }
 
-/// Pending requests filtered to the answers `answers` permits, using the
-/// provider adapter's exact `answer_declines` reading when recorded.
+/// Pending requests filtered to the answers `answers` permits.
 fn offered_requests(handle: &chat::runtime::Handle, answers: &Answers) -> Vec<chat::Request> {
     let mut requests = displayed_requests(handle);
-    let provider = answers.provider();
     for request in &mut requests {
-        let request_id = request.id.clone();
-        let kind = request.kind;
-        answers.offer(request, |choice| {
-            action_declines(handle, provider, &request_id, kind, choice)
-        });
+        answers.offer(request);
     }
     requests
-}
-
-/// Whether `choice` is an action the provider reads as declining `request_id`.
-/// Uses the provider adapter's exact `answer_declines` reading when recorded;
-/// falls back only when a retained helper predates recording it.
-fn action_declines(
-    handle: &chat::runtime::Handle,
-    provider: crate::agent::Provider,
-    request_id: &str,
-    kind: chat::RequestKind,
-    choice: &chat::Choice,
-) -> bool {
-    if let Some(declines) = handle.answer_declines(request_id, &choice.id) {
-        return declines;
-    }
-    match handle.plain_answer(request_id, &choice.id) {
-        Some(chat::PlainAnswer::Refuse) => true,
-        Some(chat::PlainAnswer::Allow) => false,
-        None => {
-            if provider == crate::agent::Provider::Codex && kind == chat::RequestKind::Question {
-                false
-            } else if provider.speaks_acp() && kind == chat::RequestKind::Approval {
-                choice.id == "cancel"
-            } else {
-                chat::declines(&choice.id)
-            }
-        }
-    }
-}
-
-/// Why a non-declining answer to a settled run's pending request was refused,
-/// and how the caller can proceed.
-fn settled_run_refusal(state: Option<State>) -> String {
-    let state = match state {
-        Some(state) => format!(" (latest run is {state:?})"),
-        None => String::new(),
-    };
-    format!(
-        "{}{state}. Decline it, then start the agent again with `cagents agent send`, or ask the person or an agent with Full approvals to answer it.",
-        chat::runtime::NOT_A_DECLINE
-    )
 }
 
 fn hide_secrets(requests: &mut [chat::Request]) {
@@ -6366,12 +6319,6 @@ impl Target {
             Self::Agent(agent, _) => agent.session.as_ref().map(HostedSession::id),
             Self::Chat(session) => Some(session.id),
         }
-    }
-
-    /// Whether the agent's run ended, so that what still waits is its
-    /// background work's.
-    fn is_settled(&self) -> bool {
-        matches!(self, Self::Agent(_, run) if run.state.is_terminal())
     }
 }
 

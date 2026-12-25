@@ -9696,15 +9696,6 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
             ]),
         })
     );
-    assert_eq!(handle.answer_declines(&request.id, "cancel"), Some(true));
-    assert_eq!(
-        handle.answer_declines(&request.id, "proceed_once"),
-        Some(false)
-    );
-    assert_eq!(
-        handle.answer_declines(&request.id, "proceed_always"),
-        Some(false)
-    );
     assert!(handle.request_summary(None).unwrap().quick.is_empty());
     let answer = |expected: super::super::Request, action: &str| crate::chat::PendingAnswer {
         answer: Command::Answer {
@@ -9755,7 +9746,6 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
         !snapshot.busy && snapshot.requests.is_empty()
     });
     assert!(answered.request_readings.is_empty());
-    assert!(answered.request_declines.is_empty());
     // Sent again, as by a retry, it finds nothing to answer.
     assert!(matches!(
         handle.answer_pending(answer(request.clone(), "proceed_once")),
@@ -10572,11 +10562,11 @@ fn a_reviewer_answers_with_a_decision_codex_lists() {
     }
 }
 
-/// The actor records the provider adapter's exact `answer_declines` reading on
-/// each pending request, including opaque Codex `cancel` decisions and ACP
-/// options whose IDs or labels mislead by themselves.
+/// `Request::declined_by` agrees with the Codex and ACP adapters on opaque
+/// decisions, including Codex `cancel` (stopping the turn) and ACP options
+/// whose IDs or labels mislead by themselves.
 #[test]
-fn actor_records_exact_adapter_answer_declines() {
+fn request_declined_by_matches_codex_and_acp_adapters() {
     let directory = tempfile::tempdir().unwrap();
     let (codex, request) = codex_asked(
         directory.path(),
@@ -10585,9 +10575,15 @@ fn actor_records_exact_adapter_answer_declines() {
     );
     let (handle, _) = asking(codex, &request);
     let shown = handle.requests()[0].clone();
-    assert_eq!(handle.answer_declines(&shown.id, "decision-0"), Some(false));
-    assert_eq!(handle.answer_declines(&shown.id, "decision-1"), Some(true));
-    assert_eq!(handle.answer_declines(&shown.id, "decision-2"), Some(true));
+    fn action<'a>(req: &'a crate::chat::Request, id: &str) -> &'a crate::chat::Choice {
+        req.actions
+            .iter()
+            .find(|choice| choice.id == id)
+            .unwrap_or_else(|| panic!("missing action {id} in {:?}", req.actions))
+    }
+    assert_eq!(shown.declined_by(action(&shown, "decision-0")), Some(false));
+    assert_eq!(shown.declined_by(action(&shown, "decision-1")), Some(true));
+    assert_eq!(shown.declined_by(action(&shown, "decision-2")), Some(true));
     assert_eq!(handle.plain_answer(&shown.id, "decision-2"), None);
 
     let launch = super::super::Launch {
@@ -10637,6 +10633,7 @@ fn actor_records_exact_adapter_answer_declines() {
                 "toolCall": {"toolCallId": "t1"},
                 "options": [
                     {"optionId": "cancel", "name": "Always allow", "kind": "allow_always"},
+                    {"optionId": "deny", "name": "Allow once", "kind": "allow_once"},
                     {"optionId": "always_refuse", "name": "Always refuse", "kind": "reject_once"},
                     {"optionId": "reject_forever", "name": "Reject always", "kind": "reject_always"}
                 ]
@@ -10652,25 +10649,15 @@ fn actor_records_exact_adapter_answer_declines() {
     };
     let (handle, _) = asking(adapter, &request);
     let shown = handle.requests()[0].clone();
-    assert_eq!(handle.answer_declines(&shown.id, "cancel"), Some(false));
-    assert_eq!(
-        handle.answer_declines(&shown.id, "always_refuse"),
-        Some(true)
-    );
-    assert_eq!(
-        handle.answer_declines(&shown.id, "reject_forever"),
-        Some(true)
-    );
-    let always_refuse = shown
-        .actions
-        .iter()
-        .find(|choice| choice.id == "always_refuse")
-        .unwrap();
-    let reject_forever = shown
-        .actions
-        .iter()
-        .find(|choice| choice.id == "reject_forever")
-        .unwrap();
+    let cancel = action(&shown, "cancel");
+    let deny = action(&shown, "deny");
+    let always_refuse = action(&shown, "always_refuse");
+    let reject_forever = action(&shown, "reject_forever");
+    assert_eq!(shown.declined_by(cancel), None);
+    assert_eq!(shown.declined_by(deny), Some(false));
+    assert_eq!(shown.declined_by(always_refuse), Some(true));
+    assert_eq!(shown.declined_by(reject_forever), None);
+    assert!(crate::automations::prompts::outlasts_chat(cancel));
     assert!(!crate::automations::prompts::outlasts_chat(always_refuse));
     assert!(crate::automations::prompts::outlasts_chat(reject_forever));
 }
