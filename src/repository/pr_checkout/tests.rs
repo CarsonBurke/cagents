@@ -2213,6 +2213,39 @@ fn unsupported_native_transaction_refuses_before_any_checkout_effect() {
     );
 }
 
+/// Maintenance goes on in the background after the fetch that started it, and
+/// would hold the lease that says whether the checkout is over.
+#[test]
+fn updating_a_checkout_starts_no_maintenance() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::updating_a_checkout_starts_no_maintenance"
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    let new = fixture.advance(|root| fs::write(root.join("file"), "new\n").unwrap());
+    let plan = fixture.prepare(&fixture.request(new.clone()));
+    let fetches = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&fetches);
+    fixture.intercept(move |command| {
+        if command.arguments.iter().any(|argument| argument == "fetch") {
+            seen.lock().unwrap().push(command.arguments.clone());
+        }
+    });
+    assert_eq!(fixture.apply(&plan).unwrap().head(), &new);
+    let fetches = fetches.lock().unwrap();
+    assert!(!fetches.is_empty());
+    for fetch in fetches.iter() {
+        assert!(
+            fetch
+                .iter()
+                .any(|argument| argument == "--no-auto-maintenance"),
+            "{fetch:?}"
+        );
+    }
+}
+
 #[test]
 fn detached_policy_descendant_keeps_operation_running_and_protected_through_cancellation() {
     if isolated_fixture_case(concat!(

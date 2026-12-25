@@ -1008,7 +1008,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             {
                 let mut advance = checking_out(self.git_mutation(
                     &journal.request.destination,
-                    ["merge", "--ff-only", "--no-edit", oid.as_str()],
+                    [
+                        // Maintenance would outlive the merge and hold the lease.
+                        "-c",
+                        "maintenance.auto=false",
+                        "-c",
+                        "gc.auto=0",
+                        "merge",
+                        "--ff-only",
+                        "--no-edit",
+                        oid.as_str(),
+                    ],
                 ));
                 advance.inherited_lease = Some(inherited_worktree_lease(&lease)?);
                 self.run_checked(&advance, cancellation)?;

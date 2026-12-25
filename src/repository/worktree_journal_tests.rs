@@ -2099,8 +2099,20 @@ fn a_checkout_takes_as_long_as_it_needs() {
         })
         .collect();
     assert_eq!(checkouts.len(), 3, "{checkouts:?}");
-    for checkout in checkouts {
+    for checkout in &checkouts {
         assert_eq!(checkout.timeout, None, "{checkout:?}");
+    }
+    // Git's own maintenance would go on after the merge, and hold the lease
+    // that says whether the creation is over.
+    for setting in ["maintenance.auto=false", "gc.auto=0"] {
+        assert!(
+            checkouts[2]
+                .arguments
+                .windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == setting),
+            "{:?}",
+            checkouts[2]
+        );
     }
 }
 
