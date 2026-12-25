@@ -4,6 +4,8 @@ Source: `iced/graphics` from [pop-os/libcosmic](https://github.com/pop-os/libcos
 
 `Paragraph::with_spans` now applies the requested ellipsis strategy to the native text buffer, matching `Paragraph::with_text`. The pinned implementation stores the strategy but never applies it to rich paragraphs, so a highlighted one-line label clips instead of showing an ellipsis. This correction preserves source spans and avoids measuring/truncating labels on the application update thread.
 
+`Paragraph::compare` counts another ellipsis strategy as another shape. The pinned one ignores it, so a rich paragraph given other room and another line limit at once keeps the old limit. `a_paragraph_is_shaped_again_for_another_line_limit` in `crates/iced-contracts` covers it.
+
 The application regression compares native plain/rich paragraph bounds at narrow widths and after resizing. Native palette validation must also exercise highlighted long labels. Remove this patch when the pinned upstream renderer applies equivalent rich-text ellipsis.
 
 # Lazy editor construction
@@ -104,3 +106,10 @@ closed at such a height. It now stops at the first line without a layout, which
 nothing draws, and forgets the cached caret afterwards, since its last layout
 may scroll. Covered by `every_pane_height_draws_at_a_fractional_line_height`
 in cagents-ui-kit.
+
+# A lost graphics device
+
+`SurfaceError::DeviceLost` tells the shell that the compositor, and every
+surface and renderer it created, must be replaced. See
+"A lost graphics device closes no window" in `vendor/iced-winit/README.cagents.md`.
+`request_device_loss` causes one on purpose, for development builds.

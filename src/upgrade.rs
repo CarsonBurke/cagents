@@ -1,5 +1,7 @@
 //! Shared exact-session recovery authority and durable daemon upgrade handoff.
 pub mod floor;
+#[cfg(any(feature = "host", feature = "ui"))]
+mod left_running;
 pub mod recovery;
 #[cfg(all(target_os = "macos", any(feature = "host", feature = "ui")))]
 mod surviving_darwin;
@@ -421,48 +423,10 @@ impl SurvivorEvidence<'_> {
         executable: &Path,
         mut arguments: impl Iterator<Item = &'a [u8]>,
     ) -> bool {
-        use crate::agent::Provider;
-
-        let Some((provider, _)) = self.exact_identity else {
-            return false;
-        };
-        let Some(name) = executable.file_name().and_then(|name| name.to_str()) else {
-            return false;
-        };
-        let name = name.strip_suffix(" (deleted)").unwrap_or(name);
-        arguments.next(); // argv[0] is supplied by the caller, not the kernel.
-        let observed = match name {
-            name if Provider::is_interpreter(name) => match (name, arguments.next()) {
-                ("bun", Some(b"run")) => arguments
-                    .next()
-                    .filter(|script| is_omp_package_cli(script))
-                    .map(|_| Provider::Omp),
-                ("bun", Some(script)) if is_omp_package_cli(script) => Some(Provider::Omp),
-                (_, script) => script
-                    .and_then(|script| std::str::from_utf8(script).ok())
-                    .and_then(|script| Provider::from_script(Path::new(script))),
-            },
-            "codex-aarch64-apple-darwin"
-            | "codex-x86_64-apple-darwin"
-            | "codex-aarch64-unknown-linux-musl"
-            | "codex-x86_64-unknown-linux-musl" => Some(Provider::Codex),
-            ".claude-wrapped" if is_nix_wrapped_image(executable, "claude-code-") => {
-                Some(Provider::Claude)
-            }
-            ".omp-wrapped" if is_nix_wrapped_image(executable, "omp-") => Some(Provider::Omp),
-            name if executable
-                .parent()
-                .is_some_and(|directory| directory.ends_with("claude/versions"))
-                && name
-                    .bytes()
-                    .next()
-                    .is_some_and(|byte| byte.is_ascii_digit()) =>
-            {
-                Some(Provider::Claude)
-            }
-            name => Provider::from_program(name),
-        };
-        observed == Some(provider) && self.has_conversation_selector(arguments)
+        self.exact_identity.is_some_and(|(provider, _)| {
+            provider_running(executable, &mut arguments) == Some(provider)
+                && self.has_conversation_selector(arguments)
+        })
     }
 
     fn may_own_conversation<'a>(
@@ -535,6 +499,51 @@ impl SurvivorEvidence<'_> {
 
     fn carries_marker<'a>(&self, mut entries: impl Iterator<Item = &'a [u8]>) -> bool {
         entries.any(|entry| self.markers.iter().any(|marker| entry == marker.as_bytes()))
+    }
+}
+
+/// The provider whose program a process runs, judged by the image the kernel
+/// names. Leaves `arguments` at those the program itself was given.
+#[cfg(any(feature = "host", feature = "ui"))]
+fn provider_running<'a>(
+    executable: &Path,
+    arguments: &mut impl Iterator<Item = &'a [u8]>,
+) -> Option<crate::agent::Provider> {
+    use crate::agent::Provider;
+
+    let name = executable.file_name()?.to_str()?;
+    let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+    arguments.next(); // argv[0] is supplied by the caller, not the kernel.
+    match name {
+        name if Provider::is_interpreter(name) => match (name, arguments.next()) {
+            ("bun", Some(b"run")) => arguments
+                .next()
+                .filter(|script| is_omp_package_cli(script))
+                .map(|_| Provider::Omp),
+            ("bun", Some(script)) if is_omp_package_cli(script) => Some(Provider::Omp),
+            (_, script) => script
+                .and_then(|script| std::str::from_utf8(script).ok())
+                .and_then(|script| Provider::from_script(Path::new(script))),
+        },
+        "codex-aarch64-apple-darwin"
+        | "codex-x86_64-apple-darwin"
+        | "codex-aarch64-unknown-linux-musl"
+        | "codex-x86_64-unknown-linux-musl" => Some(Provider::Codex),
+        ".claude-wrapped" if is_nix_wrapped_image(executable, "claude-code-") => {
+            Some(Provider::Claude)
+        }
+        ".omp-wrapped" if is_nix_wrapped_image(executable, "omp-") => Some(Provider::Omp),
+        name if executable
+            .parent()
+            .is_some_and(|directory| directory.ends_with("claude/versions"))
+            && name
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_digit()) =>
+        {
+            Some(Provider::Claude)
+        }
+        name => Provider::from_executable(&executable.with_file_name(name)),
     }
 }
 
@@ -1456,6 +1465,8 @@ pub mod handoff {
     use crate::chat;
     use crate::digest::sha256_hex;
     use crate::fs_safety;
+    #[cfg(any(feature = "host", test))]
+    use crate::instance::state_claim::BootComputer;
     use crate::terminal_ipc::TerminalSpawnOptions;
     use serde::{Deserialize, Serialize};
     use std::io::{self, Write};
@@ -1471,12 +1482,12 @@ pub mod handoff {
     pub const MAX_SESSIONS: usize = MAX_TERMINALS + MAX_CHATS;
     const FILE: &str = "daemon-upgrade.json";
     const ABANDONED_FILE: &str = "daemon-upgrade.abandoned.json";
-    #[cfg(target_os = "macos")]
-    const ABANDONED_JOB_PREFIX: &str = "daemon-upgrade.abandoned.";
+    /// Before the ID of a later archive, or of the update job it came from.
+    const ABANDONED_PREFIX: &str = "daemon-upgrade.abandoned.";
 
-    #[cfg(target_os = "macos")]
-    fn canonical_job(job: &str) -> bool {
-        uuid::Uuid::parse_str(job).is_ok_and(|id| id.to_string() == job)
+    #[cfg(any(target_os = "macos", feature = "host", test))]
+    fn canonical_id(id: &str) -> bool {
+        uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
     }
 
     /// Enforce the durable limit while serializing, before allocating a full
@@ -1588,6 +1599,42 @@ pub mod handoff {
         pub chats: Vec<Chat>,
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         terminal_history: std::collections::BTreeMap<crate::model::TerminalId, TerminalHistory>,
+        /// When the update saved this, in Unix milliseconds, to order archives
+        /// by; see [`Store::next_saved_at_ms`]. Earlier versions left it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub saved_at_ms: Option<u64>,
+    }
+
+    /// One checkpoint set aside for good.
+    #[cfg(any(feature = "host", test))]
+    #[derive(Debug)]
+    pub enum AbandonedArchive {
+        /// Its terminals name only their latest earlier descriptor until
+        /// [`Store::expand_terminal_history`] adds the rest.
+        Read(Box<Checkpoint>),
+        /// It was read, but says nothing this version understands.
+        Undecodable { name: String, error: String },
+    }
+
+    /// What [`Store::archive_ended_by_reboot`] found.
+    #[cfg(any(feature = "host", test))]
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum EndedByReboot {
+        /// No checkpoint of another boot than the current one.
+        No,
+        SetAside {
+            source: HostSessionProof,
+            archive: PathBuf,
+        },
+        /// An update that finished before the reboot. Cards have moved on since
+        /// its checkpoint, so this archive is like any older one.
+        Finished { archive: PathBuf },
+        /// Left where it is for restore to replay, settle or refuse, as nothing
+        /// shows whose boot saved it. Another computer's that is settled is
+        /// left there, too.
+        LeftForRestore,
+        /// Another computer saved it, and its update may be at work.
+        AnotherComputers,
     }
 
     impl Checkpoint {
@@ -1607,6 +1654,7 @@ pub mod handoff {
                 preserve_carried: false,
                 chats,
                 terminal_history: Default::default(),
+                saved_at_ms: None,
             }
         }
 
@@ -1799,7 +1847,7 @@ pub mod handoff {
                                 .terminal
                                 .as_ref()
                                 .is_some_and(|source| source.id == terminal.source.id)
-                            && chat.launch.terminal_recipe().as_ref() == Some(&terminal.recipe)
+                            && chat.launch.resumes_in_terminal(&terminal.recipe)
                     });
                 if paired_codex {
                     let terminal = self
@@ -2037,7 +2085,7 @@ pub mod handoff {
             .as_deref()
             .ok_or("Upgrade pair is missing")?;
         if chat.launch.provider != crate::agent::Provider::Codex
-            || chat.launch.terminal_recipe().as_ref() != Some(&terminal.recipe)
+            || !chat.launch.resumes_in_terminal(&terminal.recipe)
             || (terminal.source.resume_hint != original.resume_hint
                 && terminal
                     .source
@@ -2181,6 +2229,37 @@ pub mod handoff {
     const UNATTACHED_FILE: &str = "daemon-upgrade.unattached.json";
     const UNATTACHED_VERSION: u16 = 1;
 
+    /// Updates that ended with their checkpoints set aside, until what only
+    /// those record is saved.
+    const SET_ASIDE_FILE: &str = "daemon-upgrade.set-aside.json";
+    const SET_ASIDE_VERSION: u16 = 1;
+    const MAX_SET_ASIDE_BYTES: u64 = 64 * 1024;
+    /// Only repeated failures to save leave more than one.
+    const MAX_SET_ASIDE: usize = 64;
+
+    /// The updates whose checkpoints were set aside and whose conversations no
+    /// start has finished saving yet.
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    pub struct SetAside {
+        version: u16,
+        /// Latest last.
+        pub sources: Vec<HostSessionProof>,
+        /// Those of `sources` that a person abandoned. A reboot ended the rest.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub abandoned: Vec<HostSessionProof>,
+    }
+
+    fn decode_set_aside(bytes: &[u8]) -> Result<SetAside, String> {
+        if bytes.len() as u64 > MAX_SET_ASIDE_BYTES {
+            return Err("it exceeds its limit".into());
+        }
+        let record: SetAside = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        if record.version != SET_ASIDE_VERSION {
+            return Err(format!("unsupported version {}", record.version));
+        }
+        Ok(record)
+    }
+
     /// A conversation whose provider-confirmed ID only an update checkpoint
     /// records.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -2219,6 +2298,8 @@ pub mod handoff {
         /// The previous daemon stopped it for the update. Its restart failed,
         /// and what that restart started was stopped again, so nothing of it
         /// runs; reopening the conversation starts it again.
+        /// Also one a reboot ended during the update, whose ID could not be
+        /// saved to its pane.
         Stopped,
     }
 
@@ -2570,6 +2651,25 @@ pub mod handoff {
             }))
         }
 
+        /// Whether an update stopped partway and left a checkpoint no daemon
+        /// can safely replay. Only abandoning it lets the next one start.
+        pub(crate) fn holds_interrupted_update(&self) -> Result<bool, String> {
+            Ok(self
+                .checkpoint_status()?
+                .is_some_and(|checkpoint| checkpoint.phase != Phase::Ready))
+        }
+
+        /// Whether another boot than the current one saved the checkpoint. A
+        /// daemon refuses to start over one that another computer saved, or
+        /// whose replay the reboot made impossible.
+        pub(crate) fn holds_update_from_another_boot(&self) -> Result<bool, String> {
+            let Some(checkpoint) = self.checkpoint_status()? else {
+                return Ok(false);
+            };
+            let boot = crate::daemon::read_boot_id().map_err(|error| error.to_string())?;
+            Ok(checkpoint.proof.boot_id != boot)
+        }
+
         fn startup_inventory(&self) -> Result<StartupInventory, String> {
             self.open_evidence(FILE).map(StartupInventory)
         }
@@ -2681,7 +2781,6 @@ pub mod handoff {
         }
 
         /// Atomically and durably replaces `name` with `bytes`.
-        #[cfg(any(feature = "host", test))]
         pub(super) fn write_named(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
             self.publish_named(name, bytes, fs_safety::rename_within)
         }
@@ -2922,8 +3021,198 @@ pub mod handoff {
             .map(Some)
         }
 
+        /// Set the checkpoint aside beside any archive abandoned before it.
         pub fn archive(&self) -> Result<PathBuf, String> {
-            self.archive_as(ABANDONED_FILE)
+            match fs_safety::metadata_beneath(&self.root, Path::new(ABANDONED_FILE)) {
+                Err(error) if error.is_not_found() => self.archive_as(ABANDONED_FILE),
+                _ => self.archive_as(&format!("{ABANDONED_PREFIX}{}.json", uuid::Uuid::new_v4())),
+            }
+        }
+
+        /// Set aside, like an abandoned one, a checkpoint an earlier boot than
+        /// `boot` saved. The reasons to replay or refuse a checkpoint, whatever
+        /// its phase, are writers that can outlive a daemon. None outlives a
+        /// reboot, so there is nothing to adopt, to run twice, or for a person
+        /// to decide.
+        ///
+        /// Another computer that shares this data runs another boot too, and
+        /// its update may be at work, so that holds only where `ran_on` shows
+        /// that this computer ran the boot it is given. A checkpoint that can't
+        /// say which boot saved it stays for restore to refuse. `settled` says
+        /// whether the update of the Prepared checkpoint here is recorded as
+        /// finished; it is asked before the file moves.
+        #[cfg(any(feature = "host", test))]
+        pub fn archive_ended_by_reboot(
+            &self,
+            boot: &crate::model::BootId,
+            ran_on: impl FnOnce(&crate::model::BootId) -> BootComputer,
+            settled: impl FnOnce() -> bool,
+        ) -> Result<EndedByReboot, String> {
+            let (source, phase) = match self.checkpoint_status() {
+                Ok(Some(checkpoint)) => (checkpoint.proof, checkpoint.phase),
+                Ok(None) => return Ok(EndedByReboot::No),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot tell which boot saved the upgrade checkpoint");
+                    return Ok(EndedByReboot::No);
+                }
+            };
+            if source.boot_id == *boot {
+                return Ok(EndedByReboot::No);
+            }
+            let ran_on = ran_on(&source.boot_id);
+            let settled = ran_on != BootComputer::Unknown && phase == Phase::Prepared && settled();
+            match (ran_on, settled) {
+                (BootComputer::This, true) => {
+                    return self
+                        .archive()
+                        .map(|archive| EndedByReboot::Finished { archive });
+                }
+                (BootComputer::This, false) => {}
+                // Its record alone shows that the update finished, whichever
+                // computer reads it.
+                (BootComputer::Another, true) | (BootComputer::Unknown, _) => {
+                    return Ok(EndedByReboot::LeftForRestore);
+                }
+                (BootComputer::Another, false) => return Ok(EndedByReboot::AnotherComputers),
+            }
+            // First, so that a start that ends right after the archive still
+            // leaves a later one to save what only the archive records.
+            if let Err(error) = self.add_set_aside(&source, false) {
+                tracing::warn!(%error, "cannot note the update this computer's restart ended; only this start can finish saving what it recorded");
+            }
+            let archive = self.archive()?;
+            Ok(EndedByReboot::SetAside { source, archive })
+        }
+
+        /// A record this version can't understand counts as none and is moved
+        /// out of the way: it must never hold back a start.
+        pub fn set_aside(&self) -> SetAside {
+            let bytes = match self.read_set_aside() {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return SetAside::default(),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read the record of updates set aside");
+                    return SetAside::default();
+                }
+            };
+            let error = match decode_set_aside(&bytes) {
+                Ok(record) => return record,
+                Err(error) => error,
+            };
+            let kept = format!(
+                "daemon-upgrade.set-aside.{}.unreadable.json",
+                uuid::Uuid::new_v4()
+            );
+            let moved = fs_safety::rename_new_within(
+                &self.root,
+                OsStr::new(SET_ASIDE_FILE),
+                OsStr::new(&kept),
+            )
+            .map_err(|error| error.to_string())
+            .and_then(|()| self.sync());
+            match moved {
+                Ok(()) => {
+                    tracing::warn!(%error, kept, "moved an unreadable record of updates set aside out of the way");
+                }
+                Err(unmoved) => {
+                    tracing::warn!(%error, %unmoved, "cannot understand or move the record of updates set aside");
+                }
+            }
+            SetAside::default()
+        }
+
+        fn read_set_aside(&self) -> Result<Option<Vec<u8>>, String> {
+            self.open_evidence(SET_ASIDE_FILE)?
+                .map(|mut file| fs_safety::read_bounded(&mut file, MAX_SET_ASIDE_BYTES))
+                .transpose()
+                .map_err(|error| error.to_string())
+        }
+
+        fn add_set_aside(&self, source: &HostSessionProof, abandoned: bool) -> Result<(), String> {
+            let mut record = self.set_aside();
+            for listed in [&mut record.sources, &mut record.abandoned] {
+                listed.retain(|earlier| earlier != source);
+            }
+            record.sources.push(source.clone());
+            if abandoned {
+                record.abandoned.push(source.clone());
+            }
+            let excess = record.sources.len().saturating_sub(MAX_SET_ASIDE);
+            for dropped in record.sources.drain(..excess) {
+                record.abandoned.retain(|source| *source != dropped);
+            }
+            self.write_set_aside(record)
+        }
+
+        /// Lists the checkpoint about to be abandoned, so that the next start
+        /// reports every conversation whose ID it can't save.
+        pub(super) fn note_abandonment(&self) -> Result<(), String> {
+            match self.checkpoint_status()? {
+                Some(checkpoint) => self.add_set_aside(&checkpoint.proof, true),
+                None => Ok(()),
+            }
+        }
+
+        /// Forgets updates set aside once all they recorded is durable.
+        #[cfg(any(feature = "host", test))]
+        pub fn forget_set_aside(&self, saved: &[HostSessionProof]) -> Result<(), String> {
+            let Some(bytes) = self.read_set_aside()? else {
+                return Ok(());
+            };
+            let mut record = decode_set_aside(&bytes)?;
+            let before = record.sources.len();
+            for listed in [&mut record.sources, &mut record.abandoned] {
+                listed.retain(|source| !saved.contains(source));
+            }
+            if record.sources.len() == before {
+                return Ok(());
+            }
+            if !record.sources.is_empty() {
+                return self.write_set_aside(record);
+            }
+            fs_safety::unlink_within(&self.root, OsStr::new(SET_ASIDE_FILE))
+                .map_err(|error| error.to_string())?;
+            self.sync()
+        }
+
+        fn sync(&self) -> Result<(), String> {
+            fs_safety::sync_directory(&self.root).map_err(|error| error.to_string())
+        }
+
+        fn write_set_aside(&self, mut record: SetAside) -> Result<(), String> {
+            // One that couldn't be read or moved is still evidence.
+            if let Some(bytes) = self.read_set_aside()? {
+                decode_set_aside(&bytes)?;
+            }
+            record.version = SET_ASIDE_VERSION;
+            let bytes = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
+            if bytes.len() as u64 > MAX_SET_ASIDE_BYTES {
+                return Err("The record of updates set aside exceeds its limit".into());
+            }
+            self.write_named(SET_ASIDE_FILE, &bytes)
+        }
+
+        /// The time to record in a checkpoint saved now: later than in any
+        /// archive here, even after the clock was set back. At the largest
+        /// value it repeats, and archives no longer order by it.
+        #[cfg(any(feature = "host", test))]
+        pub fn next_saved_at_ms(&self) -> u64 {
+            #[derive(Deserialize)]
+            struct Saved {
+                #[serde(default)]
+                saved_at_ms: Option<u64>,
+            }
+            let newest = self
+                .abandoned_names()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|name| {
+                    let bytes = self.read_named(&name).ok()??;
+                    serde_json::from_slice::<Saved>(&bytes).ok()?.saved_at_ms
+                })
+                .max();
+            let now = crate::chat::now_ms().unwrap_or(0);
+            newest.map_or(now, |newest| now.max(newest.saturating_add(1)))
         }
 
         /// Keep the exact failed job separate from any earlier abandonment.
@@ -2934,10 +3223,10 @@ pub mod handoff {
             job: &str,
             source: &HostSessionProof,
         ) -> Result<PathBuf, String> {
-            if !canonical_job(job) {
+            if !canonical_id(job) {
                 return Err("Invalid abandoned update job".into());
             }
-            let name = format!("{ABANDONED_JOB_PREFIX}{job}.json");
+            let name = format!("{ABANDONED_PREFIX}{job}.json");
             let identifies_claim = |proof: &HostSessionProof, phase| {
                 proof == source && matches!(phase, Phase::Ready | Phase::Restoring)
             };
@@ -2989,39 +3278,39 @@ pub mod handoff {
 
         /// An abandoned checkpoint supplies only saved conversation IDs. One
         /// unreadable archive leaves the other archives available to the caller.
+        /// An error is one that couldn't be read this time.
         #[cfg(any(feature = "host", test))]
         pub fn abandoned_checkpoints(
             &self,
-        ) -> Result<impl Iterator<Item = Result<Checkpoint, String>> + '_, String> {
-            #[cfg(target_os = "macos")]
-            let jobs = {
-                let entries =
-                    fs_safety::directory_entries_beneath(&self.root, Path::new(""), 65_536)
-                        .map_err(|error| error.to_string())?;
-                let mut jobs: Vec<_> = entries
+        ) -> Result<impl Iterator<Item = Result<AbandonedArchive, String>> + '_, String> {
+            Ok(self.abandoned_names()?.into_iter().filter_map(|name| {
+                let bytes = match self.read_named(&name) {
+                    Ok(bytes) => bytes?,
+                    Err(error) => return Some(Err(error)),
+                };
+                Some(Ok(match decode_checkpoint(&bytes) {
+                    Ok(saved) => AbandonedArchive::Read(Box::new(saved)),
+                    Err(error) => AbandonedArchive::Undecodable { name, error },
+                }))
+            }))
+        }
+
+        #[cfg(any(feature = "host", test))]
+        fn abandoned_names(&self) -> Result<Vec<String>, String> {
+            let mut later: Vec<_> =
+                fs_safety::directory_entries_beneath(&self.root, Path::new(""), 65_536)
+                    .map_err(|error| error.to_string())?
                     .into_iter()
                     .filter_map(|entry| entry.into_string().ok())
                     .filter(|name| {
-                        name.strip_prefix(ABANDONED_JOB_PREFIX)
-                            .and_then(|job| job.strip_suffix(".json"))
-                            .is_some_and(canonical_job)
+                        name.strip_prefix(ABANDONED_PREFIX)
+                            .and_then(|id| id.strip_suffix(".json"))
+                            .is_some_and(canonical_id)
                     })
                     .collect();
-                jobs.sort_unstable();
-                jobs.into_iter()
-            };
-            #[cfg(not(target_os = "macos"))]
-            let jobs = std::iter::empty();
-            Ok(std::iter::once(ABANDONED_FILE.to_owned())
-                .chain(jobs)
-                .filter_map(|name| match self.read_named(&name) {
-                    Ok(Some(bytes)) => Some(
-                        decode_checkpoint(&bytes)
-                            .and_then(|saved| self.expand_terminal_history(saved)),
-                    ),
-                    Ok(None) => None,
-                    Err(error) => Some(Err(error)),
-                }))
+            later.sort_unstable();
+            later.insert(0, ABANDONED_FILE.to_owned());
+            Ok(later)
         }
 
         /// Preserve deferred setup evidence without leaving a replayable
@@ -3664,6 +3953,27 @@ pub mod handoff {
 /// Explicitly abandon automatic replay while retaining every source descriptor.
 /// Requires a stopped daemon and never replaces a previous abandoned archive.
 pub fn abandon() -> Result<Abandoned, String> {
+    abandon_after(|| Ok(()))
+}
+
+/// [`abandon`] for a person who asked only to open cagents. Nobody has looked
+/// for programs the interrupted update left behind, so one that could still
+/// work in a chat refuses this and keeps the checkpoint. Does nothing once the
+/// checkpoint is out of the way, as when another window did this first.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub fn abandon_interrupted() -> Result<(), String> {
+    let interrupted = match handoff::Store::observe_existing()? {
+        Some(store) => store.holds_interrupted_update()?,
+        None => false,
+    };
+    if interrupted {
+        abandon_after(left_running::refuse)?;
+    }
+    Ok(())
+}
+
+/// `admit` runs while the lease keeps every daemon from starting.
+fn abandon_after(admit: impl FnOnce() -> Result<(), String>) -> Result<Abandoned, String> {
     #[cfg(target_os = "macos")]
     let _publication =
         crate::install_guard::reserve_darwin_publication().map_err(|error| error.to_string())?;
@@ -3673,10 +3983,15 @@ pub fn abandon() -> Result<Abandoned, String> {
     let paths = crate::daemon::RuntimePaths::discover().map_err(|error| error.to_string())?;
     let _lease = crate::daemon::HostLease::acquire_for_maintenance(&paths)
         .map_err(|error| error.to_string())?;
+    admit()?;
     let store = handoff::Store::discover()?;
     // Read first: an unreadable checkpoint is still archived, as abandoning is
     // how an operator gets past one.
     let checkpoint_only = store.checkpoint_only_identities();
+    // Also first, as a reboot's: the note without the archive does no harm.
+    if let Err(error) = store.note_abandonment() {
+        tracing::warn!(%error, "cannot note the abandoned update; the next start only logs the conversations whose IDs it can't save");
+    }
     #[cfg(target_os = "macos")]
     let archive = match reserved {
         Some(reserved) => reserved.archive(&store)?,

@@ -7,18 +7,24 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.NoteAdd
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Block
@@ -39,6 +45,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -46,6 +53,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -75,19 +83,22 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.MergeQuestion
 import dev.cagents.mobile.client.RequestFailed
-import dev.cagents.mobile.client.RowMark
-import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.WorkFile
 import dev.cagents.mobile.client.WorkReading
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.WorkSteps
 import dev.cagents.mobile.client.allowToMerge
+import dev.cagents.mobile.client.atWork
 import dev.cagents.mobile.client.committedCount
 import dev.cagents.mobile.client.everyFile
 import dev.cagents.mobile.client.pairAgainToPublish
@@ -95,6 +106,7 @@ import dev.cagents.mobile.client.readWork
 import dev.cagents.mobile.client.steps
 import dev.cagents.mobile.client.takeStep
 import dev.cagents.mobile.client.uncommittedCount
+import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.Check
@@ -145,6 +157,12 @@ internal class WorkItemModel(private val vm: MainViewModel, id: String) : ViewMo
     /** The step whose sheet is open. */
     var open: WorkStep? by mutableStateOf(null)
 
+    /**
+     * The sessions on it that finished, once the page has taken that as
+     * read, and what each said last, where the computer sends that.
+     */
+    var news: Map<String, String?> by mutableStateOf(emptyMap())
+
     /** What the person has typed for a commit, kept while its sheet is closed or the computer is away. */
     internal var commitDraft by mutableStateOf(CommitDraft())
 
@@ -153,6 +171,9 @@ internal class WorkItemModel(private val vm: MainViewModel, id: String) : ViewMo
 
     /** Merging its pull request, which outlives this page. */
     val merge: PullRequestMerge = vm.merge(id)
+
+    /** Whether the person went elsewhere since the page last showed, which an ended app forgets. */
+    var left = false
 
     /** How many steps were tried: after each, its sheet shows the work as it is by then. */
     var tries by mutableIntStateOf(0)
@@ -242,8 +263,9 @@ internal class WorkItemModel(private val vm: MainViewModel, id: String) : ViewMo
 
 /**
  * A branch or pull request in progress, read in the order it is judged: what
- * it is, what is wrong with it, who is on it, what it says it does, then its
- * checks, commits and files, each file opening its patch.
+ * it is, what is wrong with it, whose question it waits on, what it says it
+ * does, who else is on it, then its checks, commits and files, each file
+ * opening its patch.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -255,16 +277,39 @@ fun WorkItemScreen(
     onBack: (() -> Unit)?,
     onOpenSession: (session: String) -> Unit,
     onSettings: () -> Unit,
+    /** Whether it is the page that shows, rather than one beside it as while swiping. */
+    shown: Boolean = true,
+    /** Goes to the next item of the list it was opened from; null when it was opened by itself. */
+    onNext: (() -> Unit)? = null,
+    /** Whether there is a next one. */
+    more: Boolean = false,
+    /** Which of the list it is, as "2 of 5"; null when it was opened by itself. */
+    position: String? = null,
+    onUsage: () -> Unit = {},
+    /** Starts a chat in its project, about the work the text names; null where the phone can't start any. */
+    onStart: ((project: String, about: String) -> Unit)? = null,
 ) {
     FollowWork(vm)
     val link by vm.link.collectAsStateWithLifecycle()
     val work by vm.work.collectAsStateWithLifecycle()
     val agents by vm.agents.collectAsStateWithLifecycle()
-    val model = viewModel(key = "work/$id") { WorkItemModel(vm, id) }
+    // Pages of several computers share one owner, and two may know the same branch by the same ID.
+    val model = viewModel(key = "work/${vm.id}/$id") { WorkItemModel(vm, id) }
     val reading by model.reading.collectAsStateWithLifecycle()
     val listed = remember(work, id) { work.work?.items?.firstOrNull { it.id == id } }
     val item = listed ?: model.item
     LaunchedEffect(listed, link.live) { if (link.live && listed != null) model.follow(listed) }
+    // Read here, what an agent finished on it is no longer news, here or on the computer.
+    val inbox by vm.inbox.collectAsStateWithLifecycle()
+    val finished = remember(inbox, listed) { inbox.finished.filter { it.ask == Ask.Finished && it.session?.id in listed?.sessions.orEmpty() } }
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val seen = shown && link.live && lifecycle == Lifecycle.State.RESUMED
+    LaunchedEffect(seen, finished) {
+        if (!seen || finished.isEmpty()) return@LaunchedEffect
+        model.news += finished.mapNotNull { entry -> entry.session?.let { it.id to entry.detail?.takeIf { said -> said != it.failure } } }
+        // A problem its session reports as well is news still.
+        vm.clear(finished.map { it.copy(problem = null) })
+    }
     val steps by model.steps.collectAsStateWithLifecycle()
     val question by model.merge.question.collectAsStateWithLifecycle()
     val mergeButton = when {
@@ -289,7 +334,7 @@ fun WorkItemScreen(
     if (publishes) {
         StepSheet(
             id, model, steps,
-            working = remember(sessions) { sessions.any { RowMark.stateOf(it, agents?.dismissed.orEmpty()) == RowState.Working } },
+            working = remember(sessions) { sessions.any { !it.exited && it.activity == Activity.Working } },
             live = link.live,
         )
     }
@@ -298,15 +343,47 @@ fun WorkItemScreen(
     question?.takeIf { model.merge.open }?.let {
         MergeSheet(model.merge, it, it.offer?.number ?: item?.pullRequest?.number ?: 0, gone, unpushed = item?.unpushed == true, live = link.live)
     }
+    // Its agent is written to from here, so reading on takes no way back from its chat.
+    var writingTo by rememberSaveable { mutableStateOf<String?>(null) }
+    // Come back to from elsewhere, the page opens no sheet unasked; one the app was ended behind, as while choosing a photo, is there again.
+    val writes = writingTo?.takeIf { shown && item != null && !model.left }
+    DisposableEffect(model) {
+        if (model.left) writingTo = null
+        model.left = false
+        onDispose { model.left = true }
+    }
+    val open = item != null && !gone
+    val agentsOn = remember(sessions, open) { if (open) messageable(sessions) else emptyList() }
+    writes?.let { session ->
+        MessageSheet(
+            vm, session,
+            opening = remember(session) { item?.let { namesWork(it, session, work.work?.items.orEmpty()) } },
+            onOpenChat = { onOpenSession(session) },
+            onUsage = onUsage,
+            snackbar = snackbar,
+            onClose = { writingTo = null },
+        )
+    }
     CompositionLocalProvider(LocalLive provides link.live, LocalClockAhead provides link.clockAhead) {
         Scaffold(
             modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
-            snackbarHost = { SnackbarHost(snackbar) },
+            snackbarHost = { if (shown && writes == null) SnackbarHost(snackbar) },
             bottomBar = {
                 val next = steps.next.takeIf { publishes && listed != null }
                 val merges = mergeButton.takeIf { link.merge } ?: MergeButton.None
-                if (next?.steps?.isNotEmpty() == true || merges != MergeButton.None) {
-                    StepBar(next, merges, mergeUnderWay = question?.doing == MergeQuestion.Doing.Merging, enabled = link.live && steps.taking == null, onMerge = model::openMerge) { model.open = it }
+                val takesStep = next?.steps?.isNotEmpty() == true || merges != MergeButton.None
+                // One with an agent still on it, though in a terminal, needs no other.
+                val about = (reading.pullRequest?.url ?: item?.pullRequest?.url)?.takeIf(::isWebAddress) ?: item?.branch
+                val start = if (onStart == null || item == null || about == null || !open || !link.canStartChat || sessions.any { !it.exited }) null else ({ onStart(item.project, about) })
+                if (agentsOn.isNotEmpty() || start != null || takesStep) {
+                    Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+                        Column(if (takesStep) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).padding(bottom = 8.dp)) {
+                            MessageBar(agentsOn, enabled = link.live, onAnswer = { onOpenSession(it.id) }, onStart = start) { writingTo = it.id }
+                            if (takesStep) {
+                                StepBar(next, merges, mergeUnderWay = question?.doing == MergeQuestion.Doing.Merging, enabled = link.live && steps.taking == null, onMerge = model::openMerge) { model.open = it }
+                            }
+                        }
+                    }
                 }
             },
             topBar = {
@@ -323,7 +400,7 @@ fun WorkItemScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                among?.let {
+                                listOfNotNull(position, among).joinToString(" · ").ifEmpty { null }?.let {
                                     Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
@@ -333,6 +410,7 @@ fun WorkItemScreen(
                             if (url != null && isWebAddress(url)) {
                                 IconButton(onClick = { uris.open(url, vm) }) { Icon(Icons.AutoMirrored.Outlined.OpenInNew, "Open on GitHub") }
                             }
+                            onNext?.let { IconButton(onClick = it, enabled = more) { Icon(Icons.AutoMirrored.Outlined.ArrowForward, "Next") } }
                         },
                         scrollBehavior = scroll,
                     )
@@ -365,6 +443,7 @@ fun WorkItemScreen(
                         vm, item, reading,
                         gone = gone,
                         sessions = sessions,
+                        news = model.news,
                         note = when {
                             listed == null -> null
                             publishes && steps.next?.blocked != null -> steps.next?.blocked
@@ -412,6 +491,8 @@ private fun Page(
     /** It has left the computer's list since, and not because its project was closed or couldn't be read. */
     gone: Boolean,
     sessions: List<Session>,
+    /** Those that finished, and what they said last; see [WorkItemModel.news]. */
+    news: Map<String, String?>,
     /** What stands in the way of committing, pushing or opening its pull request. */
     note: String?,
     bottom: Dp,
@@ -422,7 +503,10 @@ private fun Page(
     val uris = LocalUriHandler.current
     val page = reading.pullRequest
     val changes = reading.changes
-    val body = page?.body ?: changes?.takeIf { item.pullRequest == null }?.commits?.singleOrNull()?.body
+    // One that only says its title again says nothing.
+    val body = (page?.body ?: changes?.takeIf { item.pullRequest == null }?.commits?.singleOrNull()?.body)
+        ?.let { if (it.trim() == (page?.title ?: item.title).trim()) "" else it }
+    val summary = item.summary?.takeIf { it.isNotBlank() && it != item.title }
     val description = remember(body) { body?.let(Description::of) }
     val allOpen by vm.sectionsOpen.collectAsStateWithLifecycle()
     // Those opened or folded by hand, against how they all start.
@@ -456,23 +540,37 @@ private fun Page(
         note?.let { item(key = "note") { Quiet(it) } }
         reading.pullRequestFailure?.let { failure -> item(key = "pull request failure") { Failure(failure, onRetry) } }
 
-        if (sessions.isNotEmpty()) {
-            items(sessions, key = { "session/${it.id}" }, contentType = { "session" }) { session ->
+        fun agents(some: List<Session>) = items(some, key = { "session/${it.id}" }, contentType = { "session" }) { session ->
+            Column {
                 SessionRow(session, session.worktree, channel = null, selected = false, now = now, onOpen = onOpenSession, showProvider = true)
+                if (session.id in news && !session.atWork && !session.waiting) {
+                    Text(
+                        news[session.id] ?: "Finished since you last looked",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                        // Beneath its name, past its mark.
+                        modifier = Modifier.clearOfSides().padding(start = 52.dp, end = 16.dp, bottom = 8.dp),
+                    )
+                }
             }
         }
+        // Nothing goes on until those are answered.
+        val (asking, others) = sessions.partition { it.waiting }
+        agents(asking)
 
-        // What it says it does.
+        // What it says it does, then who is on it, before the detail.
         when {
             description == null -> when {
                 item.pullRequest != null && reading.pullRequestFailure == null -> item(key = "description") {
                     Column(Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp, vertical = 12.dp)) {
-                        item.summary?.let { Text(it, style = MaterialTheme.typography.bodyLarge) }
+                        summary?.let { Text(it, style = MaterialTheme.typography.bodyLarge) }
                         LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 16.dp).semantics { contentDescription = "Reading the description" })
                     }
                 }
-                item.summary != null -> item(key = "description") {
-                    Text(item.summary.orEmpty(), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.clearOfSides().padding(horizontal = 16.dp, vertical = 12.dp))
+                summary != null -> item(key = "description") {
+                    Text(summary, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.clearOfSides().padding(horizontal = 16.dp, vertical = 12.dp))
                 }
             }
             description.isBlank -> if (item.pullRequest != null) item(key = "description") { Quiet("No description") }
@@ -482,6 +580,7 @@ private fun Page(
                         MarkdownBlocks(description.opening, Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp, vertical = 12.dp))
                     }
                 }
+                agents(others)
                 itemsIndexed(description.sections, key = { index, _ -> "section/$index" }, contentType = { _, _ -> "section" }) { index, section ->
                     // By its place too: two may have one name.
                     val key = "$index/${section.title}"
@@ -498,6 +597,8 @@ private fun Page(
                 }
             }
         }
+
+        if (description == null || description.isBlank) agents(others)
 
         page?.checks?.takeIf { it.isNotEmpty() }?.let { checks ->
             item(key = "checks", contentType = "part") {
@@ -563,33 +664,35 @@ private fun PageHeading(item: WorkItem, page: PullRequestPage?, changes: WorkCha
     }
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val size = remember(item, changes) { sizeOf(changes) ?: item.size }
+    val tint = if (gone && pullRequest?.state == PullRequestState.Open) quiet else workTint(pullRequest)
+    // A branch no pull request names is known by its name, and one that doesn't go into the usual branch by where it goes.
+    val branch = item.branch?.takeIf { pullRequest == null && it != item.title }
+    val into = page?.base?.takeIf { it.isNotBlank() && it != "main" && it != "master" }?.let { "into $it" }
+    val facts = listOfNotNull(
+        branch ?: into,
+        spokenAge(item.touchedAt, now),
+        size?.files?.takeIf { it > 0 }?.let { count(it, "file") },
+        size?.let(::lineCounts),
+    ) + pullRequest?.takeUnless { gone }?.let { checkFacts(it, ready = item.nextStep?.group == NextStepGroup.ReadyToMerge) }.orEmpty() +
+        listOfNotNull(page?.author?.let { "by $it" })
     Column(Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        Text(page?.title?.ifBlank { null } ?: item.title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
-        Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            val tint = if (gone && pullRequest?.state == PullRequestState.Open) quiet else workTint(pullRequest)
-            Icon(workMark(pullRequest), null, Modifier.size(18.dp), tint = tint)
+        Row {
+            Icon(workMark(pullRequest), null, Modifier.padding(top = 1.dp).size(18.dp), tint = tint)
             Spacer(Modifier.width(6.dp))
             Text(
-                stateLabel(pullRequest, gone),
-                style = MaterialTheme.typography.labelLarge,
-                color = tint,
+                buildAnnotatedString {
+                    withStyle(SpanStyle(color = tint)) { append(stateLabel(pullRequest, gone)) }
+                    facts.forEach { append(" · $it") }
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = quiet,
             )
-            // A branch no pull request names is known by its name.
-            val branch = item.branch?.takeIf { pullRequest == null && it != item.title }
-            val into = page?.base?.takeIf { it.isNotBlank() }?.let { "into $it" }
-            (branch ?: into)?.let {
-                Text(" · $it", style = MaterialTheme.typography.labelLarge, color = quiet, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
         }
-        val facts = listOfNotNull(
-            spokenAge(item.touchedAt, now),
-            size?.let(::lineCounts),
-            size?.files?.takeIf { it > 0 }?.let { count(it, "file") },
-            page?.author?.let { "by $it" },
+        Text(
+            page?.title?.ifBlank { null } ?: item.title,
+            style = MaterialTheme.typography.headlineSmall,
+            modifier = Modifier.padding(top = 6.dp).semantics { heading() },
         )
-        if (facts.isNotEmpty()) {
-            Text(facts.joinToString(" · "), style = MaterialTheme.typography.bodyMedium, color = quiet, modifier = Modifier.padding(top = 4.dp))
-        }
     }
 }
 

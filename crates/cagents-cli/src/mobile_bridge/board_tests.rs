@@ -1,7 +1,7 @@
 use std::{collections::VecDeque, path::Path};
 
 use cagents::{
-    agent::Provider,
+    agent::{ActivityState, Provider},
     agent_execution::Lineage,
     github,
     model::TerminalId,

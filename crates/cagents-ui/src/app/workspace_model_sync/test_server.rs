@@ -11,6 +11,27 @@ use crate::terminal::ipc::{
 use crate::workspace_model::metadata::{Query, Reply};
 use crate::workspace_model::views::{Change, Scope, View};
 
+/// Gives a channel of `model` the title `edit` leaves it, by the rule the
+/// registry follows: a conversation never renames what a person named.
+pub(in crate::app) fn retitle(model: &mut WorkspaceModel, edit: &ModelEdit) {
+    let (id, title, source) = match edit {
+        ModelEdit::RetitleChannel { id, title } => {
+            (id, title, crate::model::ChannelTitleSource::Manual)
+        }
+        ModelEdit::SuggestChannelTitle { id, title, source }
+        | ModelEdit::SuggestConversationTitle {
+            id, title, source, ..
+        } => (id, title, *source),
+        _ => return,
+    };
+    if let Some(channel) = model.channels.iter_mut().find(|channel| channel.id == *id)
+        && (source.is_given() || channel.title_source.accepts_refresh(&channel.title, source))
+    {
+        channel.title.clone_from(title);
+        channel.title_source = source;
+    }
+}
+
 pub(super) fn publisher_reply(
     peer: &mut std::os::unix::net::UnixStream,
     proof: &crate::model::HostSessionProof,
@@ -480,6 +501,71 @@ pub(in crate::app) fn published_events_with_conflict(
     send_with_mirror(&mut client, &request, &updates, &mut mirror).unwrap();
     drop(client);
     server.join().unwrap();
+    std::iter::from_fn(|| received.try_recv().ok()).collect()
+}
+
+/// The publisher's receipt for this window's own deletion of channel `id`.
+pub(in crate::app) fn channel_deleted(model: &WorkspaceModel, id: ChannelId) -> ModelUpdate {
+    let scope = Scope::Channel(id);
+    let sequence = model.sequence + 1;
+    let view = model.views.iter().find(|view| view.scope == scope);
+    ModelUpdate::Committed {
+        receipt: EditReceipt {
+            identity: model.identity,
+            sequence,
+            effects: EditEffects {
+                removed_channels: vec![id],
+                closed: view
+                    .into_iter()
+                    .flat_map(|view| &view.panes)
+                    .map(|pane| pane.id)
+                    .collect(),
+                ..Default::default()
+            },
+        },
+        edit: ModelEdit::DeleteChannel { id },
+        views: ViewChanges {
+            sequence,
+            removed: view
+                .map(|view| (scope, view.revision))
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+    }
+}
+
+/// What the publisher tells the window when the daemon refuses `edit` for
+/// good, saying `reason`.
+pub(in crate::app) fn refused(edit: ModelEdit, reason: &str) -> Vec<ModelUpdate> {
+    let expected = edit.clone();
+    let reason = reason.to_owned();
+    let (mut client, server) = publisher_connection(move |peer, proof| {
+        let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(
+            request.request,
+            ClientRequest::ApplyWorkspaceEdit { edit: expected }
+        );
+        publisher_reply(
+            peer,
+            proof,
+            request.request_id,
+            ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::StartupRecoveryHeld,
+                reason,
+                false,
+            )),
+        );
+    });
+    let (requests, receiver) = async_channel::unbounded();
+    requests.try_send(edit.into()).unwrap();
+    drop(requests);
+    let mut pending = None;
+    let (updates, received) = async_channel::unbounded();
+    let _ = publish_with_client(&updates, &receiver, &mut pending, &mut client);
+    drop(client);
+    server.join().unwrap();
+    assert!(pending.is_none(), "a refusal is not retried");
     std::iter::from_fn(|| received.try_recv().ok()).collect()
 }
 
