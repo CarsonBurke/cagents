@@ -643,6 +643,48 @@ impl Cagents {
         text
     }
 
+    /// Sends Stop to a live turn and takes back what was lined up behind it.
+    pub(super) fn interrupt_live_turn(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.interrupt_armed = None;
+        runtime.forget_late_stop();
+        // Before the turn has begun, Stop also takes back what was
+        // lined up behind it. The provider is still told to stop, so
+        // the turn ends as it begins.
+        let turn = runtime.snapshot.turn_generation;
+        let asked = runtime.next_command;
+        let written = (runtime.composer.text(), runtime.attachments.len());
+        let before = runtime.withdraw_before_turn();
+        let returned = written != (runtime.composer.text(), runtime.attachments.len());
+        // What is held from here on was written after this Stop.
+        runtime.release_followups(turn.wrapping_add(u64::from(before)));
+        // Nothing written before it starts by itself, so the rest of
+        // the queue comes back too. The provider hears of the Stop
+        // first, and starts nothing it still holds.
+        let stop = self.chat_send(target, Command::Interrupt, false);
+        let overdue = match self.chat_runtime_mut(target) {
+            Some(runtime) if runtime.next_command != asked => {
+                runtime.stop_pressed(turn.wrapping_add(u64::from(before)))
+            }
+            _ => Task::none(),
+        };
+        let back = self.take_back_queue(target);
+        if returned {
+            self.persist();
+        }
+        // The keyboard goes where the text went, as when the queue
+        // is taken back without a Stop.
+        let focus = if (returned || back.is_some()) && self.workspace.focused() == Some(target.card)
+        {
+            dictation::focus_composer(target)
+        } else {
+            Task::none()
+        };
+        Task::batch([stop, overdue, focus, back.unwrap_or_else(Task::none)])
+    }
+
     pub(super) fn handle_chat_action(&mut self, action: Action) -> Task<Message> {
         if let Some(target) = action.device_files_target() {
             if let Action::Attach(_) = action {
@@ -692,8 +734,12 @@ impl Cagents {
                     && !self.page_takes_while_connecting(target.card, &action)
                     && !(action.only_writes()
                         && self.chat_rejoins_quietly(target.card)
-                        && (!action.writes_draft() || !self.chat_composer_read_only(target.card))))
-                || self.waits_for_chat_return(target.card)
+                        && (!action.writes_draft() || !self.chat_composer_read_only(target.card)))
+                    && !(matches!(action, Action::Interrupt(_))
+                        && self.quiet_reconnect_takes_stop(target.card)))
+                || (self.waits_for_chat_return(target.card)
+                    && !(matches!(action, Action::Interrupt(_))
+                        && self.quiet_reconnect_takes_stop(target.card)))
                 || self
                     .card_state(target.card)
                     .is_none_or(|state| !state.existence.is_open()))
@@ -1279,6 +1325,7 @@ impl Cagents {
             Action::Ready(target, ready) => {
                 let task = self.handle_chat_ready(target, ready);
                 self.end_unstarted_idle_resume(target);
+                self.advance_start_line();
                 return task;
             }
             Action::ChatCloseAccepted(target, handoff) => {
@@ -1649,8 +1696,7 @@ impl Cagents {
                 if self.blocked_details_source(card) == Some(&source)
                     && let Some(text) = self.blocked_details_text(card)
                 {
-                    text_copy::invalidate();
-                    return iced::clipboard::write(text.to_owned()).map(cosmic::Action::App);
+                    return copy_saying(text.to_owned(), "Copied details");
                 }
             }
             Action::UnnamedAgentRunning(card, source, running) => {
@@ -2477,7 +2523,7 @@ impl Cagents {
                 // Stop pressed again, as with Escape, while the first is on
                 // its way: the control says so, and so does the composer
                 // until that stop has gone.
-                if runtime.commands.stopping() {
+                if runtime.stopping() {
                     let provider = runtime.session.launch.provider.label();
                     runtime.note_while(
                         composer_note::Cause::Stopping,
@@ -2493,42 +2539,15 @@ impl Cagents {
                         Message::ChatUi(Action::DisarmInterrupt(target, at))
                     });
                 }
-                runtime.interrupt_armed = None;
-                runtime.forget_late_stop();
-                // Before the turn has begun, Stop also takes back what was
-                // lined up behind it. The provider is still told to stop, so
-                // the turn ends as it begins.
-                let turn = runtime.snapshot.turn_generation;
-                let asked = runtime.next_command;
-                let written = (runtime.composer.text(), runtime.attachments.len());
-                let before = runtime.withdraw_before_turn();
-                let returned = written != (runtime.composer.text(), runtime.attachments.len());
-                // What is held from here on was written after this Stop.
-                runtime.release_followups(turn.wrapping_add(u64::from(before)));
-                // Nothing written before it starts by itself, so the rest of
-                // the queue comes back too. The provider hears of the Stop
-                // first, and starts nothing it still holds.
-                let stop = self.chat_send(target, Command::Interrupt, false);
-                let overdue = match self.chat_runtime_mut(target) {
-                    Some(runtime) if runtime.next_command != asked => {
-                        runtime.stop_pressed(turn.wrapping_add(u64::from(before)))
+                if runtime.reconnects_quietly() {
+                    runtime.interrupt_armed = None;
+                    runtime.forget_late_stop();
+                    if !runtime.turn_under_way() {
+                        return Task::none();
                     }
-                    _ => Task::none(),
-                };
-                let back = self.take_back_queue(target);
-                if returned {
-                    self.persist();
+                    return self.stop_once_returned(target, Instant::now());
                 }
-                // The keyboard goes where the text went, as when the queue
-                // is taken back without a Stop.
-                let focus = if (returned || back.is_some())
-                    && self.workspace.focused() == Some(target.card)
-                {
-                    dictation::focus_composer(target)
-                } else {
-                    Task::none()
-                };
-                return Task::batch([stop, overdue, focus, back.unwrap_or_else(Task::none)]);
+                return self.interrupt_live_turn(target);
             }
             Action::SendQueuedNow(target) => {
                 if let Some(runtime) = self.chat_runtime(target) {
@@ -3686,8 +3705,8 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && let Some(text) = runtime.failure_details(&key)
                 {
-                    text_copy::invalidate();
-                    return iced::clipboard::write(text).map(cosmic::Action::App);
+                    let key = text_copy::CopyKey::Failure(key);
+                    return text_copy::write_told(text_copy::Intent::begin(), target, key, text);
                 }
             }
             Action::FailureCopied(target, key, request, result) => {
@@ -4158,7 +4177,9 @@ impl Cagents {
                 }
             },
             // The newer copy says what became of it.
-            Action::ImageWritten(intent, _) | Action::TextWritten(intent, ..)
+            Action::ImageWritten(intent, _)
+            | Action::TextWritten(intent, ..)
+            | Action::CopySaid(intent, ..)
                 if !intent.is_current() => {}
             Action::ImageWritten(_, result) => {
                 let notice = match result {
@@ -4173,9 +4194,15 @@ impl Cagents {
                     return runtime.tell_copy(key, None);
                 }
             }
+            Action::CopySaid(_, copied, Ok(())) => {
+                self.status = Some(
+                    TransientNotice::success(Raised::Asked, copied)
+                        .with_key(NoticeKey::ClipboardWrite),
+                );
+            }
             // A notice waits for a reader who is in another window; what a
             // copy control says soon goes.
-            Action::TextWritten(.., Err(error)) => {
+            Action::TextWritten(.., Err(error)) | Action::CopySaid(.., Err(error)) => {
                 self.status = Some(
                     TransientNotice::error(Raised::Asked, not_copied("text", error))
                         .with_key(NoticeKey::ClipboardWrite),

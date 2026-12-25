@@ -713,6 +713,16 @@ class CodexToolRowsFixture(unittest.TestCase):
             [listed] = later.request({"id": 10, "method": "thread/turns/list", "params": {
                 "threadId": played.thread}}, str(home))
             self.assertEqual(said(listed["result"]["data"]), list(reversed(answers)))
+            # As many as were asked for, and the rest after the cursor.
+            [paged] = PEER["Scenario"]().request({**resume, "params": {
+                **resume["params"], "excludeTurns": True,
+                "initialTurnsPage": {"limit": 1, "sortDirection": "desc"}}}, str(home))
+            page = paged["result"]["initialTurnsPage"]
+            self.assertEqual(said(page["data"]), answers[1:])
+            [rest] = later.request({"id": 11, "method": "thread/turns/list", "params": {
+                "threadId": played.thread, "limit": 1, "cursor": page["nextCursor"]}}, str(home))
+            self.assertEqual(said(rest["result"]["data"]), answers[:1])
+            self.assertIsNone(rest["result"]["nextCursor"])
             # Without it, only the last turn comes back, as before, and a
             # thread keeps no earlier turns.
             Path(home, "fixture-thread-history").unlink()
@@ -720,7 +730,7 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.assertEqual(said(last["result"]["initialTurnsPage"]["data"]), answers[1:])
             Path(home, "fixture-turn.json").write_text(json.dumps(
                 {"name": "History", "items": [], "answer": "Third answer."}))
-            for reply in played.request({"id": 11, "method": "turn/start", "params": {
+            for reply in played.request({"id": 12, "method": "turn/start", "params": {
                     "threadId": played.thread}}, str(home)):
                 if "_sleep" not in reply:
                     played.observe(reply)

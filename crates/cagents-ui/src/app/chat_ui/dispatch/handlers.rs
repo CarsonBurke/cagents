@@ -618,7 +618,7 @@ impl Cagents {
         if self.waits_for_chat_return(target.card)
             && self
                 .chat_runtime(target)
-                .is_some_and(Runtime::send_under_way)
+                .is_some_and(Runtime::send_waits_for_provider)
         {
             return Task::none();
         }

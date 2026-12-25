@@ -3366,7 +3366,7 @@ fn restore_actor_inner(
         handle.set_visible(true);
     }
     let retired = state.chats.insert(id, record);
-    state.chat_added(id);
+    state.chat_reattached(id);
     state.upgrade_chats.insert(id, previous_sources);
     #[cfg(target_os = "linux")]
     if workspace_reopening {

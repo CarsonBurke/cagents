@@ -357,6 +357,12 @@ impl Continuations {
                         && wait.point == point
                         && wait.run == run
                         && asked.is_none_or(|asked| asked > stop.at)
+                    // A daemon that ended while asking left the wait unsure; a
+                    // later look at the same or an earlier stop must not reset
+                    // it back to Waiting.
+                    || wait.phase == WaitPhase::Asking
+                        && wait.run == run
+                        && stop.at <= wait.stopped_ms
             });
             if saved {
                 return Ok(());
@@ -1956,7 +1962,7 @@ pub(in crate::host) fn choosing_mode(
         return Err(MODE_NOT_SAVED.into());
     }
     if let Some(chats) = host.services().unfinished() {
-        let before = chats.pick_mode(&conversation, mode);
+        let before = chats.pick_mode(chat, &conversation, mode);
         choosing.picked = Some((conversation, before));
     }
     Ok(choosing)
@@ -2179,14 +2185,30 @@ pub(in crate::host) fn plan(
     request: &LimitWaits,
 ) -> Result<LimitWaitsReply, ProtocolError> {
     if let Some(change) = request.change {
-        let courier = host
-            .services()
-            .mailbox()
-            .ok_or_else(|| refused("The daemon is not ready to carry conversations on"))?;
-        for chat in &request.chats {
-            decide(&courier, host, *chat, change).map_err(refused)?;
+        let mut remaining = Vec::new();
+        for &chat in &request.chats {
+            // One that was cut off waits for no usage, and can be stopped
+            // before the mailbox courier is running.
+            if change == LimitWaitChange::Stop
+                && ownership::stop_cut_run(host, chat).map_err(refused)?
+            {
+                continue;
+            }
+            remaining.push(chat);
         }
-        courier.wake();
+        if !remaining.is_empty() {
+            let courier = host.services().mailbox().ok_or_else(|| {
+                if host.lifecycle().taking_up().is_open() {
+                    refused("The daemon is not ready to carry conversations on")
+                } else {
+                    crate::host::taking_up::ask_again()
+                }
+            })?;
+            for chat in remaining {
+                decide(&courier, host, chat, change).map_err(refused)?;
+            }
+            courier.wake();
+        }
     }
     views(host, &request.chats).map_err(refused)
 }
@@ -2197,10 +2219,6 @@ fn decide(
     chat: TerminalId,
     change: LimitWaitChange,
 ) -> Result<(), String> {
-    // One that was cut off waits for no usage, and has a row of its own.
-    if change == LimitWaitChange::Stop && ownership::stop_cut_run(host, chat)? {
-        return Ok(());
-    }
     let stops = unfinished::stops(host);
     let lineage = lineage_of(host, chat)?;
     let continuations = courier.continuations();

@@ -62,6 +62,31 @@ fn a_request_waits_for_what_it_is_about() {
             ClientRequest::ChatDetach { chat_id: id },
             Needs::Session(Kind::Native, id),
         ),
+        (
+            ClientRequest::ChatCommand {
+                chat_id: id,
+                command: crate::chat::Command::Interrupt,
+            },
+            Needs::Session(Kind::Native, id),
+        ),
+        (
+            ClientRequest::ChatCommand {
+                chat_id: id,
+                command: crate::chat::Command::StopSubagent { id: "child".into() },
+            },
+            Needs::Session(Kind::Native, id),
+        ),
+        (
+            ClientRequest::ChatCommand {
+                chat_id: id,
+                command: crate::chat::Command::Prompt {
+                    text: "continue".into(),
+                    attachments: Vec::new(),
+                    mode: crate::chat::PromptMode::Send,
+                },
+            },
+            Needs::Everything,
+        ),
         (ClientRequest::List, Needs::Everything),
         (ClientRequest::ListPage { after: None }, Needs::Everything),
         (ClientRequest::ListResidentTerminals, Needs::Everything),
@@ -254,4 +279,65 @@ fn a_start_is_restoring_until_every_session_is_settled() {
     assert_eq!(told(), StartupState::Ready);
     // No helper holds either, so neither is still to come.
     assert_eq!(taking_up.still_left(&host), BTreeSet::new());
+}
+
+#[test]
+fn stopping_an_adopted_chat_does_not_wait_for_other_sessions() {
+    let host = super::super::service::test_host();
+    let taking_up = host.lifecycle().taking_up();
+    let adopted = TerminalId::new();
+    let still_adopting = TerminalId::new();
+    taking_up.begin();
+    taking_up.expect(2);
+    arrive(taking_up, Kind::Native, adopted);
+
+    let interrupt_adopted = ClientRequest::ChatCommand {
+        chat_id: adopted,
+        command: crate::chat::Command::Interrupt,
+    };
+    let stop_subagent_adopted = ClientRequest::ChatCommand {
+        chat_id: adopted,
+        command: crate::chat::Command::StopSubagent {
+            id: "worker".into(),
+        },
+    };
+    let interrupt_waiting = ClientRequest::ChatCommand {
+        chat_id: still_adopting,
+        command: crate::chat::Command::Interrupt,
+    };
+    let prompt_adopted = ClientRequest::ChatCommand {
+        chat_id: adopted,
+        command: crate::chat::Command::Prompt {
+            text: "work".into(),
+            attachments: Vec::new(),
+            mode: crate::chat::PromptMode::Send,
+        },
+    };
+
+    let began = Instant::now();
+    taking_up.admit(&host, &interrupt_adopted).unwrap();
+    taking_up.admit(&host, &stop_subagent_adopted).unwrap();
+    assert!(began.elapsed() < FOR_ONE);
+    assert_ask_again(at_once(taking_up, Needs::of(&interrupt_waiting)));
+    assert_ask_again(at_once(taking_up, Needs::of(&prompt_adopted)));
+}
+
+#[test]
+fn wait_for_until_respects_an_already_elapsed_or_tight_deadline() {
+    let host = super::super::service::test_host();
+    let taking_up = host.lifecycle().taking_up();
+    taking_up.begin();
+    let began = Instant::now();
+    assert_ask_again(taking_up.wait_for_until(&host, Needs::Everything, began));
+    assert_ask_again(taking_up.wait_for_until(
+        &host,
+        Needs::Everything,
+        Instant::now() + Duration::from_millis(20),
+    ));
+    assert!(began.elapsed() < FOR_ONE);
+
+    taking_up.open();
+    taking_up
+        .wait_for_until(&host, Needs::Everything, began)
+        .unwrap();
 }

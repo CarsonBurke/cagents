@@ -2478,6 +2478,7 @@ impl Runtime {
             close_refusal: None,
             resume_failed: false,
             idle_resume: None,
+            stop_on_return: false,
             terminal_handoff_stopped: false,
             start_blocked: None,
             update_wait: UpdateWait::default(),
@@ -3124,6 +3125,16 @@ impl Runtime {
             && !self.closed_elsewhere
             && !self.disconnected
             && (!self.provider_stopped() || self.can_send_after_idle_resume())
+            && self.queued.is_none()
+    }
+
+    /// Whether the turn can be stopped now: whenever the composer is live,
+    /// and while the pane reconnects quietly after a brief disconnect.
+    pub(in crate::app::chat_ui) fn stop_available(&self, transitioning: bool) -> bool {
+        !transitioning
+            && !self.closed_elsewhere
+            && (!self.disconnected || self.reconnects_quietly())
+            && !self.provider_stopped()
             && self.queued.is_none()
     }
 

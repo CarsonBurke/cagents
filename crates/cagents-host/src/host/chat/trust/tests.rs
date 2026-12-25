@@ -15,9 +15,10 @@ use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
 /// Records what a conversation is told about its project, whether it can start
-/// without it, and whether it asks before most commands.
+/// without it, whether it asks before most commands, and whether its project
+/// is on.
 #[derive(Default)]
-struct Recorder(Option<Value>, bool, bool);
+struct Recorder(Option<Value>, bool, bool, bool);
 
 impl Adapter for Recorder {
     fn trust_project(&mut self, trust: project_trust::CodexTrust) {
@@ -28,6 +29,9 @@ impl Adapter for Recorder {
     }
     fn always_ask(&mut self) {
         self.2 = true;
+    }
+    fn project_is_on(&mut self) {
+        self.3 = true;
     }
     fn initialize(&mut self) -> Result<Step, String> {
         Ok(Step::default())
@@ -1013,7 +1017,7 @@ fn a_mode_somebody_picked_stands_in_a_project_that_is_off() {
         assert_eq!(given(), held);
         assert_eq!(says().contains(row), provider == Provider::Codex);
 
-        let before = chats.pick_mode(conversation, mode);
+        let before = chats.pick_mode(session.id, conversation, mode);
         assert_eq!(given(), mode);
         // The chat isn't known to be in it before it was seen in it.
         assert_eq!(says().contains(row), provider == Provider::Codex);
@@ -1272,6 +1276,41 @@ fn a_chat_on_a_server_that_was_running_says_that_off_does_not_reach_it() {
     assert!(arguments.is_empty() && config.is_none());
     assert!(body(notice).contains("joined a Codex server"));
     assert_eq!(start(on()), NOTHING);
+}
+
+/// An Antigravity chat approves edits for the person only where it is known
+/// that they turned nothing off.
+#[test]
+fn an_antigravity_chat_is_told_that_its_project_is_on() {
+    let fixture = Fixture::new();
+    let session = fixture.session(Provider::Antigravity, None, &[]);
+    let answered = |folder: &Path| {
+        let mut settings = AppSettings::default();
+        let folder = folder.to_str().unwrap().to_owned();
+        settings.project_trust.insert(folder, false);
+        Some(settings)
+    };
+    let around = fixture.project.parent().unwrap();
+    for (settings, told) in [
+        (on(), true),
+        (answered(&fixture.project), false),
+        (answered(around), false),
+        // Settings that can't be read may turn it off.
+        (None, false),
+    ] {
+        let mut spec = ProcessSpec::from(&session.launch.recipe);
+        let mut adapter = Recorder::default();
+        apply_with(
+            &fixture.host,
+            &session,
+            false,
+            || settings,
+            &mut spec,
+            &mut adapter,
+        )
+        .unwrap();
+        assert_eq!(adapter.3, told);
+    }
 }
 
 /// Codex may refuse the project's configuration there as well.

@@ -2199,6 +2199,8 @@ impl Codex {
                 if self.model_turn.as_deref() == Some(turn) {
                     self.model_turn_settled = true;
                 }
+                self.named_turn.take_if(|(named, _)| named == turn);
+                self.submissions.take_awaited_start(turn);
                 self.turn_diffs.remove(turn);
                 if kind == Some("systemError") {
                     // Codex says this before it completes the turn as failed.
