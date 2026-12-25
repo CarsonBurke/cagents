@@ -8,6 +8,8 @@
 use super::*;
 use serde::de::DeserializeOwned;
 
+/// `KeptClone` of `start_ui::clone`.
+pub(super) const CLONE: &str = "open.clone";
 /// `KeptFiles` of `device_ui`.
 pub(super) const FILES: &str = "open.files";
 /// `KeptWorktreeDialog` of `worktree_dialog`.
@@ -18,6 +20,8 @@ pub(super) const PULL_REQUEST: &str = "open.pull-request";
 pub(super) const RESUME: &str = "open.resume";
 /// `KeptQuickChat` of `chat_ui::composer_box`.
 pub(super) const QUICK_CHAT: &str = "open.quick-chat";
+/// `KeptRename` of `chrome_ui`.
+pub(super) const RENAME: &str = "open.rename";
 /// `KeptPalette` of `palette_ui`.
 pub(super) const PALETTE: &str = "open.palette";
 /// `KeptAutomations` of `automation_ui`.
@@ -35,11 +39,13 @@ impl Cagents {
     /// Made anew each time: hardly more than one is open at once, and none is
     /// long.
     pub(super) fn carry_open(&self) {
+        self.carry_opened(CLONE, self.kept_clone());
         self.carry_opened(FILES, self.kept_files());
         self.carry_opened(WORKTREE, self.kept_worktree_dialog());
         self.carry_opened(PULL_REQUEST, self.kept_pull_request());
         self.carry_opened(RESUME, self.kept_resume());
         self.carry_opened(QUICK_CHAT, self.kept_quick_chat());
+        self.carry_opened(RENAME, self.kept_rename());
         self.carry_opened(PALETTE, self.kept_palette());
         self.carry_opened(AUTOMATIONS, self.kept_automations());
     }
@@ -59,6 +65,9 @@ impl Cagents {
         if let Some(kept) = self.carried.was_open(AUTOMATIONS) {
             self.reopen_automations(kept);
         }
+        if let Some(kept) = self.carried.was_open(CLONE) {
+            self.reopen_clone(kept);
+        }
         if let Some(kept) = self.carried.was_open(FILES) {
             opened.push(self.reopen_files(kept));
         }
@@ -73,6 +82,9 @@ impl Cagents {
         }
         if let Some(kept) = self.carried.was_open(QUICK_CHAT) {
             opened.push(self.reopen_quick_chat(kept));
+        }
+        if let Some(kept) = self.carried.was_open(RENAME) {
+            opened.push(self.reopen_rename(kept));
         }
         if let Some(kept) = self.carried.was_open(PALETTE) {
             opened.push(self.reopen_palette(kept));
@@ -91,10 +103,12 @@ mod tests {
     /// What is open in the window, as its next process gets it.
     fn open(app: &Cagents) -> serde_json::Value {
         json!({
+            "clone": app.kept_clone(),
             "files": app.kept_files(),
             "worktree": app.kept_worktree_dialog(),
             "pull request": app.kept_pull_request(),
             "resume": app.kept_resume(),
+            "rename": app.kept_rename(),
             "palette": app.kept_palette(),
         })
     }
@@ -157,7 +171,21 @@ mod tests {
 
     #[test]
     fn a_killed_window_opens_with_what_was_open_in_it() {
-        let opens: [(&str, fn(&mut Cagents)); 5] = [
+        let opens: [(&str, fn(&mut Cagents)); 8] = [
+            ("clone", |app| {
+                let form = json!({ "address": "owner/repository", "parent": "/repo" });
+                app.reopen_clone(serde_json::from_value(form).unwrap());
+            }),
+            ("rename", |app| {
+                let card = app.durable.cards[0].id;
+                drop(app.update_chrome(chrome_ui::Action::Rename(card)));
+                drop(app.update_chrome(chrome_ui::Action::RenameChanged("Lo".into())));
+            }),
+            ("rename", |app| {
+                let channel = app.durable.channels[0].id;
+                drop(app.update_chrome(chrome_ui::Action::RenameChannel(channel)));
+                drop(app.update_chrome(chrome_ui::Action::RenameChanged(String::new())));
+            }),
             ("files", |app| {
                 drop(app.update_device(device_ui::Action::OpenIn {
                     path: Some("/repo/feature".into()),
@@ -189,6 +217,34 @@ mod tests {
             let next = killed(killed(app, &store), &store);
             assert_eq!(open(&next), left, "{name}");
         }
+    }
+
+    #[test]
+    fn a_name_typed_for_a_pane_that_is_gone_is_not_asked_for_again() {
+        let (_directory, store) = store();
+        let mut app = window(&store);
+        let card = app.durable.cards[0].id;
+        drop(app.update_chrome(chrome_ui::Action::Rename(card)));
+        let kept = app.kept_rename().unwrap();
+        let mut next = window(&store);
+        assert_ne!(next.durable.cards[0].id, card);
+        drop(next.reopen_rename(kept));
+        assert!(!next.chrome_ui.is_renaming());
+    }
+
+    /// The first letter typed after a restart goes after those from before it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_was_being_typed_is_not_typed_over() {
+        let _surfaces = super::super::super::chrome_popup::tests::WithSurfaces::on();
+        let (_directory, store) = store();
+        let mut app = window(&store);
+        let card = app.durable.cards[0].id;
+        drop(app.update_chrome(chrome_ui::Action::Rename(card)));
+        drop(app.update_chrome(chrome_ui::Action::RenameChanged("Lo".into())));
+        let next = killed(app, &store);
+        assert!(next.chrome_ui.is_renaming());
+        assert!(next.window_overlay_was_shown());
     }
 
     #[test]

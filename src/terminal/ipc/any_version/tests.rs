@@ -20,6 +20,7 @@ const ASKS: &[&str] = &[
     r#"{"ask":"update","to":"/home/a/.local/share/cagents/versions/0.2.21"}"#,
     r#"{"ask":"prepare"}"#,
     r#"{"ask":"prepare","version":"0.2.21"}"#,
+    r#"{"ask":"window_failed","to":"/opt/cagents/versions/0.2.21-0123abcd","why":"its window crashed"}"#,
 ];
 const ANSWERS: &[&str] = &[
     // 0.2.20
@@ -33,6 +34,7 @@ const ANSWERS: &[&str] = &[
     r#"{"stop":{"accepted":true}}"#,
     r#"{"update":{"accepted":true}}"#,
     r#"{"prepare":{"accepted":true}}"#,
+    r#"{"window_failed":{"accepted":false}}"#,
     r#"{"refused":{"why":"Stopping would end 1 terminal","retry":false,"reason":"work"}}"#,
     r#"{"refused":{"why":"Too many changes are waiting","retry":true}}"#,
     r#"{"unsupported":"dance"}"#,

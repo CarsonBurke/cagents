@@ -1,8 +1,11 @@
 //! Source-checked shared removal; resident serialization spans the SQL commit.
-use super::super::model::EditError;
+use super::super::{model::EditError, taking_up::ask_again};
 use super::*;
 
-use crate::workspace_model::views::{Change, TerminalRemovalBasis};
+use crate::{
+    daemon::holder_registry::Kind,
+    workspace_model::views::{Change, TerminalRemovalBasis},
+};
 
 const CAPACITY: usize = 8192;
 
@@ -487,6 +490,11 @@ impl HostState {
                 owner: self.proof().clone(),
                 instance: record.handle.execution_instance(),
             });
+        }
+        // It is still with its helper, and so not absent.
+        let left = self.lifecycle.taking_up();
+        if left.may_return(Kind::Terminal, source.id) {
+            return Err(ask_again());
         }
         if self.terminal_retirements.contains_key(&source.id)
             || self.removal_chat_owner(source.id)

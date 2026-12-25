@@ -537,6 +537,7 @@ mod tests {
 
         let hidden_tokens = [
             "coordinate-install",
+            "finish-package-upgrade",
             "finish-update-handoff",
             "record-deferred-install",
             "restart-windows",
