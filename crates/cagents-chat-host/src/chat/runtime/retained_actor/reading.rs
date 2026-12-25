@@ -5,7 +5,8 @@
 //! lives, so any version of the daemon may read any other's. A reply is read
 //! as it is first. Only when that fails is the part this version cannot read
 //! left out, and the reply read again: one unknown word then costs a message
-//! or a menu entry, never the conversation. What says who a helper is, and
+//! or a menu entry, never the conversation. A request for a person's answer
+//! says when any part of it was left out. What says who a helper is, and
 //! what it owns, is never left out; a reply that words that differently is
 //! refused whole. So is a request to a helper, which must do what it was
 //! asked or say that it can't.
@@ -31,9 +32,18 @@ pub(super) trait Told: DeserializeOwned {
     /// Reads what of `told` this version knows the words for, once it could
     /// not be read as it is.
     fn read_known(told: Value) -> Result<Self, String>;
+
+    /// The requests in it that wait for an answer.
+    fn requests(&self) -> &[Request] {
+        &[]
+    }
 }
 
 impl Told for Resident {
+    fn requests(&self) -> &[Request] {
+        &self.requests
+    }
+
     fn read_known(mut told: Value) -> Result<Self, String> {
         read_requests(&mut told);
         leave_out(
@@ -51,6 +61,10 @@ impl Told for Resident {
 }
 
 impl Told for Snapshot {
+    fn requests(&self) -> &[Request] {
+        &self.requests
+    }
+
     fn read_known(mut told: Value) -> Result<Self, String> {
         read_requests(&mut told);
         // Each by itself, so that a long conversation is read once and not
@@ -119,11 +133,16 @@ fn read_requests(told: &mut Value) {
     };
     let mut in_part = Vec::new();
     requests.retain_mut(|request| {
-        if <Request as Deserialize>::deserialize(&*request).is_ok() {
-            return true;
-        }
+        let known = match <Request as Deserialize>::deserialize(&*request) {
+            Ok(known) if !says_more(request, &known) => return true,
+            Ok(mut known) => {
+                known.leave_part_unread();
+                Some(known)
+            }
+            Err(_) => known_of_request(request),
+        };
         note("requests");
-        let Some(known) = known_of_request(request) else {
+        let Some(known) = known else {
             return false;
         };
         let Ok(shown) = serde_json::to_value(&known) else {
@@ -136,6 +155,42 @@ fn read_requests(told: &mut Value) {
     // What it says of the request in a line may not be all of it either.
     if let Some(Value::Object(readings)) = told.get_mut("request_readings") {
         readings.retain(|id, _| !in_part.contains(id));
+    }
+}
+
+/// Whether `told`, which reads as `known`, says something this version does
+/// not know: a field that isn't among those `known` has, unless it says
+/// nothing.
+fn says_more(told: &Value, known: &Request) -> bool {
+    fn beyond(told: &Value, known: &Value) -> bool {
+        match (told, known) {
+            (Value::Object(told), Value::Object(known)) => {
+                told.iter().any(|(name, told)| match known.get(name) {
+                    Some(known) => beyond(told, known),
+                    None => says_something(told),
+                })
+            }
+            (Value::Array(told), Value::Array(known)) => {
+                told.len() != known.len()
+                    || told
+                        .iter()
+                        .zip(known)
+                        .any(|(told, known)| beyond(told, known))
+            }
+            _ => false,
+        }
+    }
+    serde_json::to_value(known).is_ok_and(|known| beyond(told, &known))
+}
+
+fn says_something(told: &Value) -> bool {
+    match told {
+        Value::Null => false,
+        Value::Bool(told) => *told,
+        Value::Number(told) => told.as_f64() != Some(0.0),
+        Value::String(told) => !told.is_empty(),
+        Value::Array(told) => told.iter().any(says_something),
+        Value::Object(told) => told.values().any(says_something),
     }
 }
 
@@ -175,23 +230,50 @@ impl<'de, T: Told> Deserialize<'de> for Reading<T> {
 
 /// Reads `told` as it is, or as [`Told`].
 pub(super) fn read<T: Told>(told: Value) -> Result<T, String> {
-    match T::deserialize(&told) {
-        Ok(read) => Ok(read),
-        Err(unread) => T::read_known(told).map_err(|_| unread.to_string()),
-    }
+    let unread = match T::deserialize(&told) {
+        Ok(read) => {
+            let asked = told.get("requests").and_then(Value::as_array);
+            if are_whole(read.requests(), asked.map_or(&[], Vec::as_slice)) {
+                return Ok(read);
+            }
+            None
+        }
+        Err(error) => Some(error.to_string()),
+    };
+    T::read_known(told).map_err(|error| unread.unwrap_or(error))
 }
 
 /// For `#[serde(deserialize_with)]`; see [`Told`].
 pub(super) fn told<'de, D: Deserializer<'de>, T: Told>(deserializer: D) -> Result<T, D::Error> {
+    #[derive(Deserialize)]
+    struct Asked {
+        requests: Vec<Value>,
+    }
     let text = Box::<RawValue>::deserialize(deserializer)?;
-    let unread = match serde_json::from_str(text.get()) {
-        Ok(read) => return Ok(read),
-        Err(error) => error,
+    let unread = match serde_json::from_str::<T>(text.get()) {
+        Ok(read) if read.requests().is_empty() => return Ok(read),
+        Ok(read) => {
+            let asked = serde_json::from_str::<Asked>(text.get());
+            if asked.is_ok_and(|asked| are_whole(read.requests(), &asked.requests)) {
+                return Ok(read);
+            }
+            None
+        }
+        Err(error) => Some(error.to_string()),
     };
     serde_json::from_str(text.get())
         .map_err(|error| error.to_string())
         .and_then(T::read_known)
-        .map_err(|_| serde::de::Error::custom(unread))
+        .map_err(|error| serde::de::Error::custom(unread.unwrap_or(error)))
+}
+
+/// Whether `requests` are all that `told` says of them.
+fn are_whole(requests: &[Request], told: &[Value]) -> bool {
+    requests.len() == told.len()
+        && requests
+            .iter()
+            .zip(told)
+            .all(|(request, told)| !says_more(told, request))
 }
 
 /// What `part` says when it says nothing, for one that every reply has and

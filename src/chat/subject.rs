@@ -14,6 +14,9 @@ use std::borrow::Cow;
 pub const PERSON_DECIDES: &str = "Managed checkpoint: a person has to decide each time.";
 /// What a card says of a request of a kind this version doesn't know.
 pub const UNKNOWN_KIND: &str = "This version of cagents doesn\u{2019}t know this kind of request.";
+/// What a card says of a request that another version of cagents holds and
+/// that says more than this one can read.
+pub const UNREAD_PART: &str = "Another version of cagents runs this chat, and this one can\u{2019}t read everything this request says.";
 /// What an answer says of itself when this version doesn't know what it does.
 pub const UNKNOWN_ANSWER: &str = "This version of cagents doesn\u{2019}t know this answer.";
 /// What the answers to a Codex command that allow or refuse it alone are
@@ -139,15 +142,20 @@ pub fn sent_unknown(agent: &str) -> String {
 }
 
 impl Subject {
-    /// Stands for a subject in words this version doesn't know: the request's
+    /// Stands for a subject in words this version can't read: the request's
     /// own text, as less than all it asks for.
     pub fn unread(title: &str, description: &str) -> Self {
         Self {
             heading: title.into(),
             literal: description.into(),
-            unshown: UNKNOWN_KIND.into(),
+            unshown: UNREAD_PART.into(),
             ..Self::default()
         }
+    }
+
+    /// Whether the request says more than this version can read.
+    pub fn is_unread(&self) -> bool {
+        self.unshown.ends_with(UNREAD_PART)
     }
 
     /// Whether the parts show the whole request. Only then may a card make
@@ -176,9 +184,9 @@ impl Subject {
     }
 
     /// Whether the agent itself marks the request as one a person has to
-    /// decide, as Codex does.
+    /// decide, as Codex does, or may do so in a part this version can't read.
     pub fn is_marked_for_a_person(&self) -> bool {
-        self.notes.iter().any(|note| note == PERSON_DECIDES)
+        self.is_unread() || self.notes.iter().any(|note| note == PERSON_DECIDES)
     }
 
     /// Whether the request says that a person has to answer it: Codex marks it
@@ -263,11 +271,25 @@ pub fn bound(changes: &mut [FileChange]) -> bool {
 }
 
 impl Request {
-    /// Takes out a subject that only says that the real one couldn't be read,
-    /// so that whoever asked this request knows it for theirs.
+    /// Says that this version can't read everything this request says. What
+    /// it can't read may widen what allowing it does.
+    pub fn leave_part_unread(&mut self) {
+        match &mut self.subject {
+            Some(subject) if subject.unshown.is_empty() => subject.unshown = UNREAD_PART.into(),
+            Some(subject) => {
+                subject.unshown.push(' ');
+                subject.unshown.push_str(UNREAD_PART);
+            }
+            None => {
+                self.subject = Some(Box::new(Subject::unread(&self.title, &self.description)));
+            }
+        }
+    }
+
+    /// Takes out a subject that wasn't read whole, so that whoever asked this
+    /// request knows it for theirs by what it says otherwise.
     pub fn forget_unread_subject(&mut self) {
-        self.subject
-            .take_if(|subject| **subject == Subject::unread(&self.title, &self.description));
+        self.subject.take_if(|subject| subject.is_unread());
     }
 
     /// Whether everything this request asks for is in what its card shows.

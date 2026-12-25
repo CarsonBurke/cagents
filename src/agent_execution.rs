@@ -1362,6 +1362,8 @@ pub enum Update {
     Started { provider_key: String },
     Waiting,
     Resumed,
+    /// Every version of cagents keeps this name and `result`'s: a daemon that
+    /// can't read the rest still learns from them that the run ended.
     Finished { state: State, result: ResultSummary },
 }
 

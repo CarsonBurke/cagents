@@ -198,6 +198,55 @@ fn a_request_read_in_part_says_so_and_waits_for_a_person() {
 }
 
 #[test]
+fn a_request_that_says_more_than_this_version_knows_is_not_taken_for_whole() {
+    let state = answers(RELEASED[0].1, "asks")["state"].clone();
+    let shown = |state: &Value| {
+        let value: Resident = super::read(state.clone()).unwrap();
+        let Reading(text): Reading<Resident> = serde_json::from_str(&state.to_string()).unwrap();
+        assert_eq!(value.requests, text.requests);
+        assert_eq!(value.request_readings, text.request_readings);
+        value
+    };
+    let known = shown(&state);
+    assert_eq!(known.requests[0].subject, None, "nothing is missing here");
+
+    // A field with nothing in it says nothing.
+    let mut same = state.clone();
+    same["requests"][0]["reach"] = json!({"hosts": [], "until": null, "always": false});
+    assert_eq!(shown(&same).requests, known.requests);
+
+    let subject = json!({
+        "heading": "Claude wants to run a command", "reason": "", "literal": "cargo test",
+        "changes": [], "notes": [], "details": [], "unshown": "", "whole": null,
+        "allows": "allow", "refuses": "deny",
+    });
+    let mut parted = state.clone();
+    parted["requests"][0]["subject"] = subject;
+    let whole = shown(&parted).requests.remove(0);
+    assert!(whole.shows_whole() && !whole.is_marked_for_a_person());
+    let mut kept = parted.clone();
+    kept["requests"][0]["subject"]["allowing_lasts"] = json!("until the chat closes");
+    let mut choice = parted.clone();
+    choice["requests"][0]["actions"][0]["also_allows"] = json!(["every command"]);
+    let mut plan = state.clone();
+    plan["requests"][0]["also_starts"] = json!(3);
+    for (told, asked) in [(kept, &whole), (choice, &whole), (plan, &known.requests[0])] {
+        let read = shown(&told);
+        let request = &read.requests[0];
+        assert_eq!(request.actions, asked.actions, "its answers stay");
+        assert!(!request.shows_whole() && request.is_marked_for_a_person());
+        assert!(request.main_answer().is_none());
+        assert!(
+            read.request_readings.is_empty(),
+            "it isn't answered in one tap"
+        );
+        let mut answered = request.clone();
+        answered.forget_unread_subject();
+        assert!(asked.reads_as(&answered), "the helper knows its request");
+    }
+}
+
+#[test]
 fn what_says_who_a_helper_is_is_never_left_out() {
     let state = answers(RELEASED[0].1, "asks")["state"].clone();
     for (part, value) in [
