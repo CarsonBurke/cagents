@@ -2528,68 +2528,69 @@ pub(super) fn editable_document_view<'a>(
         let settings =
             crate::design::markdown_settings(&cosmic::theme::active(), runtime.editor_font_size);
         let find = runtime.find_open.then_some(&runtime.preview_find);
-        // One selection across the whole rendered document, its margins
-        // included, so a drag can start beside the text. The keyboard pages
+        // One selection across the whole rendered document and the pane's
+        // width, so a drag can start beside the text. The keyboard pages
         // through it, as there is no caret to move.
-        let preview = widget::scrollable(crate::text_selection::scope(
-            widget::container(if preview::standalone(&document.path) {
-                preview::diagram_view(
+        let column = widget::container(if preview::standalone(&document.path) {
+            preview::diagram_view(
+                document
+                    .diagrams
+                    .get(&blake3::hash(document.preview_text.as_bytes())),
+                &document.preview_text,
+                document.diagram_pending.is_some(),
+                settings.code_size,
+            )
+        } else if !document.markdown {
+            crate::text_selection::rich::<(), RepositoryAction>([iced::widget::text::Span::new(
+                document.preview_text.as_str(),
+            )])
+            .font(Font::MONOSPACE)
+            .size(settings.code_size)
+            .marks(find.and_then(|find| {
+                find.marks(
+                    document.preview_text.as_ptr().addr(),
+                    &runtime.preview_find_target,
+                )
+            }))
+            .into()
+        } else {
+            crate::interaction::track_child_y_bounds(
+                widget::column::with_children(
                     document
-                        .diagrams
-                        .get(&blake3::hash(document.preview_text.as_bytes())),
-                    &document.preview_text,
-                    document.diagram_pending.is_some(),
-                    settings.code_size,
+                        .markdown_items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| {
+                            let content = markdown::item(
+                                &preview::Viewer {
+                                    diagrams: &document.diagrams,
+                                    loading: document.diagram_pending.is_some(),
+                                    fences: &document.fences,
+                                    find,
+                                    find_target: &runtime.preview_find_target,
+                                    fence_scroll: &runtime.preview_fence_scroll,
+                                },
+                                settings,
+                                item,
+                                index,
+                            )
+                            .map(move |uri| RepositoryAction::MarkdownLink { card, uri });
+                            widget::container(content)
+                                .id(crate::markdown_links::heading_id(card, index))
+                                .into()
+                        })
+                        .collect::<Vec<_>>(),
                 )
-            } else if !document.markdown {
-                crate::text_selection::rich::<(), RepositoryAction>([
-                    iced::widget::text::Span::new(document.preview_text.as_str()),
-                ])
-                .font(Font::MONOSPACE)
-                .size(settings.code_size)
-                .marks(find.and_then(|find| {
-                    find.marks(
-                        document.preview_text.as_ptr().addr(),
-                        &runtime.preview_find_target,
-                    )
-                }))
-                .into()
-            } else {
-                crate::interaction::track_child_y_bounds(
-                    widget::column::with_children(
-                        document
-                            .markdown_items
-                            .iter()
-                            .enumerate()
-                            .map(|(index, item)| {
-                                let content = markdown::item(
-                                    &preview::Viewer {
-                                        diagrams: &document.diagrams,
-                                        loading: document.diagram_pending.is_some(),
-                                        fences: &document.fences,
-                                        find,
-                                        find_target: &runtime.preview_find_target,
-                                        fence_scroll: &runtime.preview_fence_scroll,
-                                    },
-                                    settings,
-                                    item,
-                                    index,
-                                )
-                                .map(move |uri| RepositoryAction::MarkdownLink { card, uri });
-                                widget::container(content)
-                                    .id(crate::markdown_links::heading_id(card, index))
-                                    .into()
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                    .spacing(settings.spacing.0),
-                    space::XL,
-                    &runtime.preview_block_bounds,
-                )
-            })
-            .padding(space::XL)
-            .width(Length::Fill)
-            .max_width(900),
+                .spacing(settings.spacing.0),
+                space::XL,
+                &runtime.preview_block_bounds,
+            )
+        })
+        .padding(space::XL)
+        .width(Length::Fill)
+        .max_width(900);
+        let preview = widget::scrollable(crate::text_selection::scope(
+            widget::container(column).width(Length::Fill),
         ))
         .id(runtime.preview_scroll_id.clone())
         .direction(iced::widget::scrollable::Direction::Vertical(

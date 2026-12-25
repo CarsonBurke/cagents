@@ -17575,76 +17575,79 @@ fn a_drag_held_below_the_rendered_file_scrolls_it_and_selects_on() {
         }
     }
 
-    let card = CardId::new();
-    let text = (0..120)
-        .map(|i| format!("Paragraph {i}.\n\n"))
-        .collect::<String>();
-    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "guide.md", &text);
-    if let DocumentState::Editable(document) = &mut runtime.document {
-        document.markdown = true;
-    }
-    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
-        card,
-        preview: true,
-    }));
+    // On the text, and beside its column in a pane wider than that.
+    for (width, x) in [(600.0, 60.0), (1_100.0, 1_000.0)] {
+        let card = CardId::new();
+        let text = (0..120)
+            .map(|i| format!("Paragraph {i}.\n\n"))
+            .collect::<String>();
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "guide.md", &text);
+        if let DocumentState::Editable(document) = &mut runtime.document {
+            document.markdown = true;
+        }
+        drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+            card,
+            preview: true,
+        }));
 
-    let renderer = headless_renderer();
-    let window = Rectangle::new(Point::ORIGIN, Size::new(600.0, 400.0));
-    let pane = layout::Limits::new(Size::ZERO, Size::new(600.0, 260.0));
-    let mut tree = Tree::new(editor_surface(card, &runtime, TabFocus::default()).as_widget());
-    let mut primary = Primary::default();
-    let mut frame = |event: Event, pointer: Point| {
-        let mut element = editor_surface(card, &runtime, TabFocus::default());
-        tree.diff(element.as_widget_mut());
-        let node = element.as_widget_mut().layout(&mut tree, &renderer, &pane);
-        let mut messages = Vec::new();
-        let mut shell = Shell::new(&mut messages);
-        element.as_widget_mut().update(
-            &mut tree,
-            &event,
-            Layout::new(&node),
-            mouse::Cursor::Available(pointer),
-            &renderer,
-            &mut primary,
-            &mut shell,
-            &window,
-        );
-        shell.redraw_request() == cosmic::iced::window::RedrawRequest::NextFrame
-    };
-    let start = Instant::now();
-    let redraw = |frames: u32| {
-        Event::Window(cosmic::iced::window::Event::RedrawRequested(
-            start + Duration::from_millis(16) * frames,
-        ))
-    };
-    let (inside, below) = (Point::new(60.0, 130.0), Point::new(60.0, 340.0));
-    frame(redraw(0), inside);
-    frame(
-        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        inside,
-    );
-    assert!(
+        let renderer = headless_renderer();
+        let window = Rectangle::new(Point::ORIGIN, Size::new(width, 400.0));
+        let pane = layout::Limits::new(Size::ZERO, Size::new(width, 260.0));
+        let mut tree = Tree::new(editor_surface(card, &runtime, TabFocus::default()).as_widget());
+        let mut primary = Primary::default();
+        let mut frame = |event: Event, pointer: Point| {
+            let mut element = editor_surface(card, &runtime, TabFocus::default());
+            tree.diff(element.as_widget_mut());
+            let node = element.as_widget_mut().layout(&mut tree, &renderer, &pane);
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(pointer),
+                &renderer,
+                &mut primary,
+                &mut shell,
+                &window,
+            );
+            shell.redraw_request() == cosmic::iced::window::RedrawRequest::NextFrame
+        };
+        let start = Instant::now();
+        let redraw = |frames: u32| {
+            Event::Window(cosmic::iced::window::Event::RedrawRequested(
+                start + Duration::from_millis(16) * frames,
+            ))
+        };
+        let (inside, below) = (Point::new(x, 130.0), Point::new(x, 340.0));
+        frame(redraw(0), inside);
         frame(
-            Event::Mouse(mouse::Event::CursorMoved { position: below }),
-            below
-        ),
-        "a pointer held still below the file needs frames to scroll by"
-    );
-    for step in 1..=60 {
-        assert!(frame(redraw(step), below), "it goes on scrolling");
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            inside,
+        );
+        assert!(
+            frame(
+                Event::Mouse(mouse::Event::CursorMoved { position: below }),
+                below
+            ),
+            "a pointer held still below the file needs frames to scroll by"
+        );
+        for step in 1..=60 {
+            assert!(frame(redraw(step), below), "it goes on scrolling");
+        }
+        frame(
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            below,
+        );
+        let scrolled = runtime.preview_scroll_seen.get().unwrap_or_default();
+        assert!(scrolled > 600.0, "it scrolled {scrolled}");
+        assert!(runtime.preview_user_scrolled.get());
+        let paragraphs = primary.0.matches("Paragraph").count();
+        assert!(
+            paragraphs > 20,
+            "{paragraphs} paragraphs were selected, of more than were on screen"
+        );
     }
-    frame(
-        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        below,
-    );
-    let scrolled = runtime.preview_scroll_seen.get().unwrap_or_default();
-    assert!(scrolled > 600.0, "it scrolled {scrolled}");
-    assert!(runtime.preview_user_scrolled.get());
-    let paragraphs = primary.0.matches("Paragraph").count();
-    assert!(
-        paragraphs > 20,
-        "{paragraphs} paragraphs were selected, of more than were on screen"
-    );
 }
 
 #[test]
