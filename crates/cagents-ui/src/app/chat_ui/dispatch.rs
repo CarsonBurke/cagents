@@ -3990,7 +3990,6 @@ impl Cagents {
             | Action::FocusImage(_)
             | Action::ImageKeyboard(..)
             | Action::CloseImage(_)
-            | Action::EscapeImageDialog
             | Action::ImageNext(..)
             | Action::ViewerLoaded(..)
             | Action::ResumeImageViewer(..)

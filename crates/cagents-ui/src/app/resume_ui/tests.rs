@@ -510,6 +510,83 @@ fn a_resume_selection_waits_without_replacing_or_closing_a_pane() {
     }
 }
 
+/// A conversation chosen over a pull request form shows beneath the form,
+/// which keeps its text and has the keyboard. The Enter that chose it doesn't
+/// submit the form, however long it is held.
+#[test]
+fn a_conversation_chosen_over_a_pull_request_form_leaves_the_form_the_keyboard() {
+    use super::super::chat_ui::tests::live_chat_in;
+    use crate::app::tests::{
+        KeyPress, Keyboard, authorize_pull_request_test, pull_request_test_dialog,
+    };
+    use keyboard::key::Named;
+
+    for open_already in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.worktree_protections
+            .use_fixture_runtime(runtime.path().into());
+        let mut entry = saved(directory.path());
+        let chosen = live_chat_in(
+            &mut app,
+            Provider::Claude,
+            directory.path(),
+            Some("f0e49307-af96-4edd-b23f-60b185fe4fea"),
+        );
+        let other = live_chat_in(
+            &mut app,
+            Provider::Claude,
+            directory.path(),
+            Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+        );
+        drop(app.workspace.focus(other));
+        if open_already {
+            entry.session = saved_chat(&app, chosen).unwrap();
+        } else {
+            // Never started, it opens as a draft, with its input drawn.
+            entry.session.launch.session_id = None;
+            entry.session.proof = None;
+            entry.session.native_continuity = chat::NativeContinuity::ReconnectOnly;
+        }
+        let form = pull_request_test_dialog();
+        authorize_pull_request_test(&mut app, &form);
+        app.dialogs.pull_request = Some(form.clone());
+        app.resume_ui.open = true;
+        list(&mut app, 0, vec![entry]);
+        let panes = app.workspace.order().count();
+
+        let mut window = Keyboard::new(&mut app);
+        window.focus(&focus_id());
+        window.press(Named::Enter);
+        assert!(!window.app.resume_ui.open);
+        assert_eq!(window.app.dialogs.pull_request, Some(form));
+        assert_eq!(
+            window.focused(),
+            Some(crate::app::pull_request_dialog_focus_id()),
+            "open already: {open_already}"
+        );
+        let shown = window.app.workspace.focused().unwrap();
+        if open_already {
+            assert_eq!(shown, chosen);
+            assert_eq!(window.app.workspace.order().count(), panes);
+        } else {
+            assert!(![chosen, other].contains(&shown), "a pane of its own");
+        }
+        assert!(!window.app.landed_on(shown), "it was chosen");
+
+        let mut submits = |repeat| {
+            let enter = KeyPress::named(Named::Enter).repeat(repeat).event();
+            let (messages, _) = window.deliver_event(enter);
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::SubmitPullRequest))
+        };
+        assert!(!submits(true), "still held from the picker");
+        assert!(submits(false), "pressed for the form");
+    }
+}
+
 #[test]
 fn a_resume_selection_can_reveal_the_existing_reader_while_held() {
     use super::super::chat_ui::tests::live_chat_in;

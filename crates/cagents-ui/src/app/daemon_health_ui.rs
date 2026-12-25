@@ -82,7 +82,7 @@ impl Cagents {
             }
             Action::CheckAgain { generation }
                 if generation == self.daemon_health_ui.generation
-                    && !self.daemon_health_is_covered()
+                    && !self.modal_covers(ModalLayer::DaemonHealth)
                     && self.daemon_health_ui.confirmation
                     && matches!(
                         self.daemon_health_ui.available_action(),
@@ -124,11 +124,11 @@ impl Cagents {
                 if let Some(restore) = self.daemon_health_ui.restore_keyboard_nav.take() {
                     self.core.set_keyboard_nav(restore);
                 }
-                self.daemon_health_restore_focus()
+                self.focus_after_closing(ModalLayer::DaemonHealth)
             }
             Action::Confirm { generation }
                 if generation == self.daemon_health_ui.generation
-                    && !self.daemon_health_is_covered()
+                    && !self.modal_covers(ModalLayer::DaemonHealth)
                     && self.daemon_health_ui.confirmation
                     && matches!(
                         self.daemon_health_ui.available_action(),
@@ -171,7 +171,7 @@ impl Cagents {
                     self.daemon_health_ui.focus = 0;
                     self.focus_daemon_health_if_exposed()
                 } else {
-                    self.daemon_health_restore_focus()
+                    self.focus_after_closing(ModalLayer::DaemonHealth)
                 }
             }
             _ => Task::none(),
@@ -196,50 +196,19 @@ impl Cagents {
         Task::batch([preparation, health_focus(state, 0)])
     }
 
-    fn daemon_health_is_covered(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        if self.browser_import.open() {
-            return true;
-        }
-        self.automation_approval_open()
-            || self.dialogs.transient_work_close.is_some()
-            || self.automation_ui.draft_dialog_open()
-            || self.device_ui.open
-            || self.chat_ui.image_dialog.is_some()
-            || self.terminal_ui.paste.is_some()
-            || self.session_recovery.open()
-    }
-
     pub(super) fn focus_daemon_health_after_cover(&mut self) -> Task<Message> {
         self.daemon_health_ui.focus = 0;
         self.focus_daemon_health_if_exposed()
     }
 
     fn focus_daemon_health_if_exposed(&self) -> Task<Message> {
-        if self.daemon_health_is_covered() {
+        if self.modal_covers(ModalLayer::DaemonHealth) {
             Task::none()
         } else {
             health_focus(&self.daemon_health_ui, 0)
         }
     }
 
-    fn daemon_health_restore_focus(&self) -> Task<Message> {
-        if self.daemon_health_is_covered() {
-            return Task::none();
-        }
-        let target = self
-            .workspace
-            .focused()
-            .map(|card| self.card_keyboard_focus(card))
-            .unwrap_or_else(|| widget::Id::new(TOOLBAR_FOCUS_ID));
-        iced::runtime::task::effect(iced::runtime::Action::widget(HealthFocus {
-            marker: None,
-            target,
-            mounted: false,
-            present: false,
-            foreign_focus: false,
-        }))
-    }
     pub(super) fn adopt_daemon_health_keyboard_nav(&mut self, restore: bool) -> bool {
         if !self.daemon_health_ui.confirmation {
             return false;
@@ -253,21 +222,6 @@ impl Cagents {
         event: &keyboard::Event,
         captured: bool,
     ) -> Option<Task<Message>> {
-        if !self.daemon_health_ui.confirmation {
-            return None;
-        }
-        // `dialog` mounts Device above recovery, below these three owners.
-        // Close that visible cover even when its field captured Escape.
-        if self.device_ui.open
-            && !self.automation_approval_open()
-            && self.dialogs.transient_work_close.is_none()
-            && !self.automation_ui.draft_dialog_open()
-        {
-            return is_escape_press(event).then(|| self.update_device(device_ui::Action::Close));
-        }
-        if self.daemon_health_is_covered() {
-            return None;
-        }
         let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
             return None;
         };
@@ -275,9 +229,6 @@ impl Cagents {
             return Some(Task::none());
         };
         use keyboard::key::Named;
-        if *key == Named::Escape {
-            return Some(self.update_daemon_health_ui(Action::Cancel));
-        }
         if self.daemon_health_ui.restarting {
             return Some(Task::none());
         }
@@ -787,7 +738,7 @@ fn health_marker(state: &State) -> widget::Id {
 
 fn health_focus(state: &State, index: usize) -> Task<Message> {
     iced::runtime::task::effect(iced::runtime::Action::widget(HealthFocus {
-        marker: Some(health_marker(state)),
+        marker: health_marker(state),
         target: if index == 1 {
             health_action_id(state)
         } else {
@@ -795,18 +746,16 @@ fn health_focus(state: &State, index: usize) -> Task<Message> {
         },
         mounted: false,
         present: false,
-        foreign_focus: false,
     }))
 }
 
 /// Check the mounted frame before chaining focus. A different dialog can open
 /// after the application returned this task but before its operation runs.
 struct HealthFocus {
-    marker: Option<widget::Id>,
+    marker: widget::Id,
     target: widget::Id,
     mounted: bool,
     present: bool,
-    foreign_focus: bool,
 }
 
 impl iced::advanced::widget::Operation for HealthFocus {
@@ -814,29 +763,19 @@ impl iced::advanced::widget::Operation for HealthFocus {
         visit(self);
     }
     fn container(&mut self, id: Option<&widget::Id>, _: iced::Rectangle) {
-        self.mounted |= self
-            .marker
-            .as_ref()
-            .is_some_and(|marker| id == Some(marker));
+        self.mounted |= id == Some(&self.marker);
     }
     fn focusable(
         &mut self,
         id: Option<&widget::Id>,
         _: iced::Rectangle,
-        state: &mut dyn iced::advanced::widget::operation::Focusable,
+        _: &mut dyn iced::advanced::widget::operation::Focusable,
     ) {
         self.present |= id == Some(&self.target);
-        self.foreign_focus |= state.is_focused() && id != Some(&self.target);
     }
     fn finish(&self) -> iced::advanced::widget::operation::Outcome<()> {
         use iced::advanced::widget::operation::{Outcome, focusable};
-        if self.present
-            && if self.marker.is_some() {
-                self.mounted
-            } else {
-                !self.foreign_focus
-            }
-        {
+        if self.present && self.mounted {
             Outcome::Chain(Box::new(focusable::focus(self.target.clone())))
         } else {
             Outcome::None
@@ -1316,7 +1255,10 @@ mod tests {
             app.daemon_health_ui.error.as_deref(),
             Some("Couldn't check the background service, so nothing was stopped.\ncurrent failure")
         );
-        drop(app.daemon_health_key_event(&key(keyboard::key::Named::Escape), false));
+        drop(app.update(Message::KeyEvent {
+            event: key(keyboard::key::Named::Escape),
+            captured: false,
+        }));
         assert!(!app.daemon_health_ui.confirmation);
         assert!(app.core.keyboard_nav());
     }
@@ -1418,7 +1360,7 @@ mod tests {
 
     #[test]
     fn actual_device_close_and_escape_restore_cancel_across_fresh_daemon_verification() {
-        for captured in [false, true] {
+        for drawn in [false, true] {
             let mut app = super::super::tests::context_inspector_test_app(false);
             app.daemon_health_ui.health = daemon_health::State::Unreachable {
                 since: std::time::SystemTime::UNIX_EPOCH,
@@ -1464,10 +1406,16 @@ mod tests {
             }));
             assert_eq!(app.daemon_health_ui.focus, 1);
             app.device_ui.open = true;
-            let escaped = app.update(Message::KeyEvent {
-                event: key(keyboard::key::Named::Escape),
-                captured,
-            });
+            let escape = key(keyboard::key::Named::Escape);
+            let escaped = if drawn {
+                let field = app.device_dialog_focus();
+                dialog_ui::tests::press(&mut app, field, escape)
+            } else {
+                app.update(Message::KeyEvent {
+                    event: escape,
+                    captured: false,
+                })
+            };
             assert!(
                 !app.device_ui.open,
                 "Escape closes the mounted Device cover"
@@ -1524,7 +1472,7 @@ mod tests {
             drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));
             app.daemon_health_ui.confirmation = true;
             let delayed = if restore {
-                app.daemon_health_restore_focus()
+                app.update_daemon_health_ui(Action::Cancel)
             } else {
                 health_focus(&app.daemon_health_ui, 0)
             };
