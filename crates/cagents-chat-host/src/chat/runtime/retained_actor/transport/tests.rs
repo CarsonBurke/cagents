@@ -4053,6 +4053,12 @@ fn new_input_stops_waiting_on_a_helper_that_never_answers() {
         Ok(Err(Rejection::Refused(UNCONFIRMED_INPUT.into())))
     );
 }
+/// Pauses the first matching helper request until the test releases it.
+struct MethodHold {
+    method: &'static str,
+    arrived: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
 /// A proxy attached to the real helper request handling, served one
 /// request at a time as the helper's serve loop runs them.
 struct ServedHelper {
@@ -4066,6 +4072,9 @@ struct ServedHelper {
 }
 impl ServedHelper {
     fn new(prepare: impl FnOnce(&mut Server)) -> Self {
+        Self::with_hold(None, prepare)
+    }
+    fn with_hold(mut hold: Option<MethodHold>, prepare: impl FnOnce(&mut Server)) -> Self {
         let mut fixture = resident_fixture();
         prepare(&mut fixture.server);
         fixture.server.listener.set_nonblocking(true).unwrap();
@@ -4081,12 +4090,12 @@ impl ServedHelper {
             let lacks = lacks.clone();
             thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
-                    let mut fixture = fixture.lock().unwrap();
-                    fixture.server.finish_inputs();
-                    let control = match crate::descriptor::accept(&fixture.server.listener) {
+                    let mut guard = fixture.lock().unwrap();
+                    guard.server.finish_inputs();
+                    let control = match crate::descriptor::accept(&guard.server.listener) {
                         Ok((control, _)) => control,
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            drop(fixture);
+                            drop(guard);
                             thread::sleep(Duration::from_millis(5));
                             continue;
                         }
@@ -4097,13 +4106,19 @@ impl ServedHelper {
                         .lock()
                         .unwrap()
                         .push((request.method.clone(), request.args.clone()));
+                    if let Some(held) = hold.take_if(|held| request.method == held.method) {
+                        drop(guard);
+                        let _ = held.arrived.send(());
+                        let _ = held.release.recv();
+                        guard = fixture.lock().unwrap();
+                    }
                     // This deliberately models a pre-readiness protocol-2 helper.
                     let response = if request.method == "watch"
                         || *lacks.lock().unwrap() == Some(request.method.as_str())
                     {
                         Err(UNKNOWN_METHOD.into())
                     } else if request.method == "own_window_binary" {
-                        let window = fixture.server.binary_own_window(request);
+                        let window = guard.server.binary_own_window(request);
                         let _ = deadline_io::send_binary_until(
                             &control,
                             &window,
@@ -4111,7 +4126,7 @@ impl ServedHelper {
                         );
                         continue;
                     } else if request.method == "presentation_binary" {
-                        let window = fixture.server.binary_presentation(request);
+                        let window = guard.server.binary_presentation(request);
                         let _ = deadline_io::send_binary_until(
                             &control,
                             &window,
@@ -4119,7 +4134,7 @@ impl ServedHelper {
                         );
                         continue;
                     } else {
-                        fixture.server.invoke(request)
+                        guard.server.invoke(request)
                     };
                     let _ = send(&control, &response, TIMEOUT);
                 }
@@ -4162,6 +4177,7 @@ impl Drop for ServedHelper {
         self.actor.0.stop.store(true, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         self.actor.0.wake.notify();
+        self.actor.notify_input_settled();
         if let Some(helper) = self.helper.take() {
             let _ = helper.join();
         }
@@ -4523,6 +4539,294 @@ fn replacement_proxy_reclaims_an_orphaned_unknown_receipt() {
     let next = actor.enqueue(None, Command::Refresh).unwrap();
     assert_eq!(next.recv_timeout(ACKNOWLEDGEMENT_WAIT).unwrap(), Ok(()));
     assert_eq!(served.input_request(2)[0]["sequence"], 2);
+}
+#[test]
+fn blocking_stop_waits_for_adopted_input_recovery_while_non_blocking_refuses() {
+    assert!(!RECONNECTING_INPUT.contains("Claude"));
+    assert!(!RETIRING_INPUT.contains("Claude"));
+
+    let orphaned = InputIdentity {
+        sequence: 1,
+        id: uuid::Uuid::new_v4(),
+        hash: [5; 32],
+    };
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let served = ServedHelper::with_hold(
+        Some(MethodHold {
+            method: "terminal_inputs",
+            arrived: arrived_tx,
+            release: release_rx,
+        }),
+        |server| {
+            let mut journal = server.journal.lock().unwrap();
+            journal.admit(&orphaned).unwrap();
+            journal
+                .finish(&orphaned, InputState::Acknowledged(Ok(())))
+                .unwrap();
+        },
+    );
+    // Must drop before `served` so panics unblock `MethodHold` before `ServedHelper::drop` joins.
+    let release = release_tx;
+    let actor = &served.actor;
+
+    arrived_rx
+        .recv_timeout(TIMEOUT)
+        .expect("proxy did not start terminal input recovery");
+    assert!(actor.0.recovering_inputs.load(Ordering::Acquire));
+
+    // Non-blocking callers (`Duration::ZERO`) still refuse immediately.
+    let refused = actor
+        .enqueue_now(Command::Interrupt)
+        .expect_err("non-blocking caller must refuse while recovering");
+    assert_eq!(refused, RECONNECTING_INPUT);
+
+    // Blocking Stop waits for the short final page to flush rather than
+    // failing with `RECONNECTING_INPUT`, then reaches the helper cleanly.
+    thread::scope(|scope| {
+        let stop = scope.spawn(|| actor.submit(None, Command::Interrupt));
+        thread::sleep(Duration::from_millis(25));
+        let still_waiting = !stop.is_finished();
+        release.send(()).unwrap();
+        let outcome = stop.join().unwrap();
+        assert!(
+            still_waiting,
+            "blocking Stop must wait for recovery instead of failing immediately"
+        );
+        assert_eq!(outcome, Ok(()));
+    });
+
+    assert!(!actor.0.recovering_inputs.load(Ordering::Acquire));
+    assert_eq!(
+        actor
+            .call::<Option<InputReceipt>>("input_receipt", json!([orphaned]))
+            .expect_err("orphaned receipt must already be retired"),
+        journal::RETIRED_RECEIPT
+    );
+    assert_eq!(served.input_request(2)[0]["sequence"], 2);
+    // Clearing after the short final page flushes avoids an extra empty poll
+    // before the waiting input is admitted.
+    let terminal_polls = served
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .take_while(|(method, _)| method != "input")
+        .filter(|(method, _)| method == "terminal_inputs")
+        .count();
+    assert_eq!(terminal_polls, 1);
+}
+#[test]
+fn full_terminal_receipt_page_keeps_recovery_fence_until_empty_page() {
+    let served = ServedHelper::new(|server| {
+        let mut journal = server.journal.lock().unwrap();
+        for sequence in 1..=journal::INPUT_RETIRE_BATCH as u64 {
+            let identity = InputIdentity {
+                sequence,
+                id: uuid::Uuid::new_v4(),
+                hash: [sequence as u8; 32],
+            };
+            journal.admit(&identity).unwrap();
+            journal
+                .finish(&identity, InputState::Acknowledged(Ok(())))
+                .unwrap();
+        }
+    });
+    let actor = &served.actor;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while actor.0.recovering_inputs.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "full-page terminal receipts never finished retiring"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let terminal_polls = served
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(method, _)| method == "terminal_inputs")
+        .count();
+    assert_eq!(
+        terminal_polls, 2,
+        "a full page of 64 receipts must confirm an empty page before lifting recovery"
+    );
+    assert!(
+        actor
+            .call::<Vec<InputReceipt>>("terminal_inputs", Value::Null)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(actor.submit(None, Command::Interrupt), Ok(()));
+    assert_eq!(
+        served.input_request(journal::INPUT_RETIRE_BATCH as u64 + 1)[0]["sequence"],
+        journal::INPUT_RETIRE_BATCH as u64 + 1
+    );
+}
+#[test]
+fn retiring_inputs_pressure_waits_for_flush_and_refuses_non_blocking_or_expired() {
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let served = ServedHelper::with_hold(
+        Some(MethodHold {
+            method: "retire_acknowledged_inputs",
+            arrived: arrived_tx,
+            release: release_rx,
+        }),
+        |server| {
+            let seed = InputIdentity {
+                sequence: 1,
+                id: uuid::Uuid::new_v4(),
+                hash: [1; 32],
+            };
+            let mut journal = server.journal.lock().unwrap();
+            journal.admit(&seed).unwrap();
+            journal
+                .finish(&seed, InputState::Acknowledged(Ok(())))
+                .unwrap();
+            journal.retire_terminal_inputs(&[seed]).unwrap();
+        },
+    );
+    // Must drop before `served` so panics unblock `MethodHold` before `ServedHelper::drop` joins.
+    let release = release_tx;
+    let actor = &served.actor;
+    assert!(!actor.0.recovering_inputs.load(Ordering::Acquire));
+
+    {
+        let mut retiring = actor.0.retiring_inputs.lock().unwrap();
+        for _ in 0..journal::MAX_INPUTS {
+            retiring.push(InputIdentity {
+                sequence: 1,
+                id: uuid::Uuid::new_v4(),
+                hash: [1; 32],
+            });
+        }
+    }
+    actor.0.wake.notify();
+    arrived_rx
+        .recv_timeout(TIMEOUT)
+        .expect("proxy did not start flushing retiring inputs");
+
+    // Non-blocking (`Duration::ZERO`) and expired waits both refuse with `RETIRING_INPUT`.
+    assert_eq!(
+        actor
+            .enqueue_now(Command::Refresh)
+            .expect_err("non-blocking caller must refuse when retiring queue is full"),
+        RETIRING_INPUT
+    );
+    assert_eq!(
+        actor
+            .enqueue_payload_within(
+                InputPayload::Command {
+                    run: None,
+                    command: Command::Refresh,
+                    decline_only: false,
+                    by_agent: false,
+                },
+                Duration::from_millis(20),
+            )
+            .expect_err("expired wait must refuse with RETIRING_INPUT"),
+        RETIRING_INPUT
+    );
+
+    // A blocking caller waits for `flush_input_retirements` to free room and notify.
+    thread::scope(|scope| {
+        let submit = scope.spawn(|| actor.submit(None, Command::Refresh));
+        thread::sleep(Duration::from_millis(25));
+        let still_waiting = !submit.is_finished();
+        release.send(()).unwrap();
+        let outcome = submit.join().unwrap();
+        assert!(
+            still_waiting,
+            "blocking caller must wait for retirement flush rather than failing immediately"
+        );
+        assert_eq!(outcome, Ok(()));
+    });
+    assert_eq!(served.input_request(2)[0]["sequence"], 2);
+}
+#[test]
+fn input_recovery_and_retirement_waits_wake_promptly_on_stop_and_parting() {
+    // Setting `stop` directly wakes a caller waiting on `recovering_inputs`
+    // within one chunk rather than waiting for the full acknowledgement timeout.
+    let actor = RemoteActor::fixture();
+    actor.0.recovering_inputs.store(true, Ordering::Release);
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| actor.enqueue(None, Command::Interrupt));
+        thread::sleep(Duration::from_millis(20));
+        let still_waiting = !waiting.is_finished();
+        let stopped = Instant::now();
+        actor.0.stop.store(true, Ordering::Release);
+        let err = waiting
+            .join()
+            .unwrap()
+            .expect_err("stopping proxy must abort recovery wait");
+        assert!(still_waiting);
+        assert_eq!(err, UNAVAILABLE_INPUT);
+        assert!(stopped.elapsed() < ACKNOWLEDGEMENT_WAIT / 2);
+    });
+
+    // Daemon handover (`stop_waiting_for_input`) wakes recovery, retirement,
+    // and unsettled-input waits promptly with clean refusal errors.
+    let actor = RemoteActor::fixture();
+    actor.0.recovering_inputs.store(true, Ordering::Release);
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| actor.enqueue(None, Command::Interrupt));
+        thread::sleep(Duration::from_millis(20));
+        let still_waiting = !waiting.is_finished();
+        let parted = Instant::now();
+        actor.stop_waiting_for_input();
+        let err = waiting
+            .join()
+            .unwrap()
+            .expect_err("parting must end recovery wait with clean refusal");
+        assert!(still_waiting);
+        assert_eq!(err, RECONNECTING_INPUT);
+        assert!(parted.elapsed() < ACKNOWLEDGEMENT_WAIT / 2);
+    });
+
+    let actor = RemoteActor::fixture();
+    {
+        let mut retiring = actor.0.retiring_inputs.lock().unwrap();
+        for sequence in 1..=journal::MAX_INPUTS as u64 {
+            retiring.push(InputIdentity {
+                sequence,
+                id: uuid::Uuid::new_v4(),
+                hash: [0; 32],
+            });
+        }
+    }
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| actor.enqueue(None, Command::Interrupt));
+        thread::sleep(Duration::from_millis(20));
+        let still_waiting = !waiting.is_finished();
+        let parted = Instant::now();
+        actor.stop_waiting_for_input();
+        let err = waiting
+            .join()
+            .unwrap()
+            .expect_err("parting must end retirement wait with clean refusal");
+        assert!(still_waiting);
+        assert_eq!(err, RETIRING_INPUT);
+        assert!(parted.elapsed() < ACKNOWLEDGEMENT_WAIT / 2);
+    });
+
+    let actor = RemoteActor::fixture();
+    let _first = actor.enqueue(None, Command::Refresh).unwrap();
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| actor.enqueue(None, Command::Interrupt));
+        thread::sleep(Duration::from_millis(20));
+        let still_waiting = !waiting.is_finished();
+        let parted = Instant::now();
+        actor.stop_waiting_for_input();
+        let err = waiting
+            .join()
+            .unwrap()
+            .expect_err("parting must end unsettled-input wait with clean refusal");
+        assert!(still_waiting);
+        assert_eq!(err, UNSETTLED_INPUT);
+        assert!(parted.elapsed() < ACKNOWLEDGEMENT_WAIT / 2);
+    });
 }
 /// #2242: an input the helper refused without a receipt fenced every
 /// later input of the conversation for good.

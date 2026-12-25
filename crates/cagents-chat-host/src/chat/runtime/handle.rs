@@ -2034,6 +2034,14 @@ impl Handle {
             Owner::Remote(remote) => remote.preserve(),
         }
     }
+    /// Ends waits to admit new inputs on a retained helper attachment, as when
+    /// this daemon hands over to a successor, so callers already waiting hear
+    /// that nothing was sent before the connection closes.
+    pub fn stop_waiting_for_input(&self) {
+        if let Owner::Remote(remote) = &self.0 {
+            remote.stop_waiting_for_input();
+        }
+    }
     /// Decides, before any close, whether it leaves running the work the
     /// provider had already detached from itself, such as a server a command
     /// started with `nohup`. Closes that have not decided stop it.

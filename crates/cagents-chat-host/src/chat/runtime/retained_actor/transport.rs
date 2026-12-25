@@ -816,7 +816,8 @@ struct Remote {
     notified_prompt_revision: std::sync::atomic::AtomicU64,
     input_sequence: Mutex<u64>,
     uncertain_input: Mutex<Option<UncertainInput>>,
-    /// Signalled when the uncertain input is settled.
+    /// Signalled when the uncertain input settles, input recovery clears,
+    /// retirement frees room, or the attachment stops waiting.
     input_settled: std::sync::Condvar,
     pending: Mutex<Vec<Pending>>,
     retiring_inputs: Mutex<Vec<InputIdentity>>,
@@ -826,6 +827,9 @@ struct Remote {
     retirement_unconfirmed: AtomicBool,
     notify: Arc<dyn Fn(Update) + Send + Sync>,
     stop: AtomicBool,
+    /// Set when this daemon is handing over to a successor, so callers
+    /// waiting to admit an input fail cleanly before the connection closes.
+    parting: AtomicBool,
     installed: AtomicBool,
     preserved: AtomicBool,
     /// Whether `close` asks the helper to spare the work the provider
@@ -1232,6 +1236,7 @@ impl RemoteActor {
             retirement_unconfirmed: AtomicBool::new(false),
             notify: Arc::new(|_| {}),
             stop: AtomicBool::new(false),
+            parting: AtomicBool::new(false),
             installed: AtomicBool::new(true),
             preserved: AtomicBool::new(false),
             spare_detached: AtomicBool::new(false),
@@ -2215,6 +2220,7 @@ impl RemoteActor {
             retirement_unconfirmed: AtomicBool::new(false),
             notify: Arc::new(notify),
             stop: AtomicBool::new(false),
+            parting: AtomicBool::new(false),
             installed: AtomicBool::new(false),
             preserved: AtomicBool::new(false),
             spare_detached: AtomicBool::new(false),
@@ -2314,7 +2320,13 @@ impl RemoteActor {
                     if resolves_retirement && answered {
                         actor.resolve_retirement_observation();
                     }
-                    retry_housekeeping |= actor.reconcile_terminal_inputs().is_err();
+                    let recovery_drained = match actor.reconcile_terminal_inputs() {
+                        Ok(drained) => drained,
+                        Err(_) => {
+                            retry_housekeeping = true;
+                            false
+                        }
+                    };
                     let identities: Vec<_> = actor
                         .0
                         .pending
@@ -2332,7 +2344,17 @@ impl RemoteActor {
                         }
                     }
                     actor.resolve_uncertain_input();
-                    retry_housekeeping |= actor.flush_input_retirements().is_err();
+                    match actor.flush_input_retirements() {
+                        Ok(emptied) => {
+                            if recovery_drained
+                                && emptied
+                                && actor.0.recovering_inputs.swap(false, Ordering::AcqRel)
+                            {
+                                actor.notify_input_settled();
+                            }
+                        }
+                        Err(_) => retry_housekeeping = true,
+                    }
                     actor.ask_for_due_reread();
                     let retry = if watch.is_none() {
                         Some(Duration::from_millis(50))
@@ -2655,6 +2677,7 @@ impl RemoteActor {
             .unwrap_or_else(|p| p.into_inner()) = Some(snapshot);
         self.0.stop.store(true, Ordering::Release);
         self.0.wake.notify();
+        self.notify_input_settled();
         self.abandon_replies();
         let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         let settled = state.completed_without_work();
@@ -2752,6 +2775,7 @@ impl RemoteActor {
         (self.0.notify)(Update::Presentation);
         self.0.stop.store(true, Ordering::Release);
         self.0.wake.notify();
+        self.notify_input_settled();
     }
     #[cfg(all(test, target_os = "linux"))]
     pub(in crate::chat::runtime) fn pinned_launch_directory(
