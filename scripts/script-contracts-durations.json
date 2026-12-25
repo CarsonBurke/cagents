@@ -117,6 +117,7 @@
   "local install head check": 3,
   "release metadata": 11,
   "release files": 4,
+  "older releases for patches": 2,
   "release signatures": [
     63,
     67
