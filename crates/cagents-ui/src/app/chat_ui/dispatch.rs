@@ -3136,8 +3136,8 @@ impl Cagents {
                 };
                 let answer_failed = match (&pending.request, &result) {
                     // A connection that went took the reply with it.
-                    (Some(request), Err(error)) => Some((
-                        request.clone(),
+                    (Some(_), Err(error)) => Some((
+                        pending.asked.clone(),
                         chat::failure::unacknowledged(error)
                             || !runtime.handle().is_some_and(|handle| handle.is_connected()),
                     )),
@@ -3160,15 +3160,7 @@ impl Cagents {
                                 std::mem::take(&mut pending.sent_attachments),
                             );
                         }
-                        if let Some(request) = &pending.request {
-                            runtime.answers.retain(|(id, _), _| id != request);
-                            runtime.doubtful_answers.remove(request);
-                            // One that was never sent belongs to another
-                            // question, which had this ID before a restart.
-                            runtime
-                                .saved_answers
-                                .retain(|answer| &answer.request != request || !answer.sent);
-                        }
+                        runtime.answer_accepted(&pending.asked);
                         runtime.refresh();
                         resave |= std::mem::take(&mut runtime.draft_echo_settled);
                         let snapshot = runtime.snapshot.clone();
@@ -3415,10 +3407,10 @@ impl Cagents {
                         None
                     }
                 };
-                if let Some((request, in_doubt)) = answer_failed
+                if let Some((questions, in_doubt)) = answer_failed
                     && let Some(runtime) = self.chat_runtime_mut(target)
                 {
-                    runtime.answer_failed(&request, in_doubt);
+                    runtime.answer_failed(&questions, in_doubt);
                     resave |= std::mem::take(&mut runtime.draft_echo_settled);
                 }
                 // Sent follow-ups were saved with the draft, so a restart

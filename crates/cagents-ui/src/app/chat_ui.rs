@@ -4767,8 +4767,8 @@ pub(super) struct Runtime {
     answers: view::Answers,
     /// Answers a window saved, whose question hasn't come back.
     saved_answers: Vec<crate::model::UnsentAnswer>,
-    /// The requests whose answer was sent and may have arrived.
-    doubtful_answers: HashSet<String>,
+    /// The questions whose answer was sent and may have arrived.
+    doubtful_answers: HashSet<unsent_answers::AskedField>,
     /// The pending requests whose refusal the reader is writing a note for.
     denial_notes: HashSet<String>,
     /// The card of each pending request.
@@ -4997,6 +4997,11 @@ const UNSENT_ATTACHMENT_BLOCKER: &str =
     "An attachment hasn't reached its chat's device. Retry or discard it in that chat first.";
 /// The same of a chat without a connection, whose pane offers neither.
 const UNCONNECTED_ATTACHMENT_BLOCKER: &str = "An attachment hasn't reached its chat's device, and that chat isn't connected. Close that chat first, or reconnect it to send the attachment.";
+/// The same of an answer begun to a question that asks for a secret.
+const SECRET_ANSWER_BLOCKER: &str =
+    "Submit or clear the secret answer you started first. Secrets aren't saved.";
+/// The same where the question is behind the chat's terminal.
+const PARKED_SECRET_ANSWER_BLOCKER: &str = "Switch the chat back from its terminal, then submit or clear the secret answer you started. Secrets aren't saved.";
 pub(super) use chat::compose::{COMPACT_COMMAND, PERMISSIONS_COMMAND, permissions_available};
 use chat::compose::{SlashInvocation, slash_invocation};
 
