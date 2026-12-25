@@ -20,11 +20,12 @@ use std::{
 
 use crate::{panes::ClientId, protocol::Event, transport::Channel};
 
-/// The most events that wait for a client. A window reads its events between
-/// drawing its frames, so one that stalls, or is stopped for a while, falls
-/// behind without being gone. A page's frames stop by themselves once its few
-/// buffers are out; what goes on is little, such as where an animated page is
-/// scrolled to. At sixty of those a second this is over four minutes.
+/// The most events that wait for a client. A window reads its events on a
+/// thread that never waits for its drawing, so only one that is stopped, or
+/// whose reading thread is stuck, falls behind. A page's frames stop by
+/// themselves once its few buffers are out; what goes on is little, such as
+/// where an animated page is scrolled to. At sixty of those a second this is
+/// over four minutes.
 const MAX_WAITING: usize = 16 * 1024;
 
 /// Every client since the host started.
