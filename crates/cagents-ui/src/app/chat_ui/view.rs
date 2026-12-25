@@ -3563,8 +3563,18 @@ impl Cagents {
                 "A new chat is starting with your message. Send it once it is ready."
                     .into()
             }
-            ViewTransition::Closing => {
+            // Closing a chat that couldn't open discards what was written, as
+            // the reader confirmed, and one its provider never named can't be
+            // opened again.
+            ViewTransition::Closing
+                if self.blocked_draft_discard(card).is_some()
+                    || runtime.return_session().launch.session_id.is_none() =>
+            {
                 "This chat is closing, so it can't take messages.".into()
+            }
+            ViewTransition::Closing => {
+                "This chat is closing, so it can't take messages. Your message is kept for when you open it again."
+                    .into()
             }
             ViewTransition::SessionChange => {
                 "This chat is being updated. Try sending in a moment; your message is kept."
