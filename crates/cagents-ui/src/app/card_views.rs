@@ -213,6 +213,9 @@ impl Cagents {
                 .into(),
             );
         }
+        if collapsed && let Some(left) = review.left_draft_notice(modal_open) {
+            main.push(left.map(in_review));
+        }
         let main = widget::column::with_children(main)
             .width(Length::Fill)
             .height(Length::Fill)

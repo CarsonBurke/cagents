@@ -3803,9 +3803,10 @@ fn a_step_past_a_files_changes_goes_to_the_next_file() {
     }
 }
 
-/// A step stays with a comment that has words in it, and says so.
+/// Every key goes on from a comment that has words in it. They stay with their
+/// file, and the page leads back to them.
 #[test]
-fn a_step_past_a_files_changes_leaves_no_comment_behind() {
+fn going_on_from_a_half_written_comment_leads_back_to_it() {
     use cosmic::iced::widget::text_editor;
     use discussion_ui::Action as Discussion;
 
@@ -3846,25 +3847,65 @@ fn a_step_past_a_files_changes_leaves_no_comment_behind() {
     );
     let write = text_editor::Action::Edit(text_editor::Edit::Insert('?'));
     discuss(&mut state, Discussion::Composer(write));
-    let said = step_change(&mut state, &mut runtime, true).expect("it says why it stays");
-    assert!(said.contains("c.rs"), "{said}");
-    assert_eq!(state.selected, Some(path("c.rs")));
-    assert_eq!(state.draft_path(), Some("c.rs"));
+    let leads_back = |state: &State| {
+        state
+            .left_draft_notice(false)
+            .map(element_texts)
+            .is_some_and(|texts| texts[0] == "Your comment on c.rs isn’t sent yet.")
+    };
+    assert!(!leads_back(&state), "it is on screen");
+    assert_eq!(step_change(&mut state, &mut runtime, true), None);
+    for key in [
+        None,
+        Some(Action::NextFile),
+        Some(Action::MarkViewedAndAdvance),
+    ] {
+        if let Some(key) = key {
+            let _ = state.apply_action(card, key, &mut runtime);
+        }
+        assert_eq!(state.selected, Some(path("d.rs")));
+        assert_eq!(state.draft_path(), Some("c.rs"));
+        assert!(leads_back(&state));
 
-    // At the list's end there is nothing to say.
-    assert_eq!(step_change(&mut state, &mut runtime, false), None);
+        let back = state.review_action(Discussion::ShowComposer);
+        let _ = state.apply_action(card, back, &mut runtime);
+        assert_eq!(state.selected, Some(path("c.rs")));
+        assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+        assert!(!leads_back(&state));
+        // The keyboard follows once there is a box to have it.
+        assert!(state.discussion.focus_waits);
+        drop(state.changes_read(&runtime));
+        assert!(state.discussion.focus_waits);
+        read_changes(&mut runtime);
+        drop(state.changes_read(&runtime));
+        assert!(!state.discussion.focus_waits);
+    }
 
     // Without words there is nothing to lose, or to stand in the way of a
     // comment on the next file.
     let erase = text_editor::Action::Edit(text_editor::Edit::Backspace);
     let action = state.review_action(Discussion::Composer(erase));
     let _ = state.apply_action(card, action, &mut runtime);
-    assert_eq!(step_change(&mut state, &mut runtime, true), None);
+    let _ = state.apply_action(card, Action::NextFile, &mut runtime);
     assert_eq!(state.selected, Some(path("d.rs")));
     assert_eq!(state.draft_path(), None);
-    let action = state.review_action(Discussion::BeginFile("d.rs".into()));
+    let action = state.review_action(Discussion::Begin(discussion::Anchor {
+        path: "d.rs".into(),
+        side: crate::github::ReviewDiffSide::Right,
+        start_line: 10,
+        line: 10,
+    }));
     let _ = state.apply_action(card, action, &mut runtime);
     assert_eq!(state.draft_path(), Some("d.rs"));
+    read_changes(&mut runtime);
+    // Its own change can come first.
+    for _ in 0..2 {
+        if state.selected == Some(path("d.rs")) {
+            step_change(&mut state, &mut runtime, true);
+        }
+    }
+    assert_eq!(state.selected, Some(path("e.rs")));
+    assert_eq!(state.draft_path(), None);
 }
 
 /// Going back can show another file, or this one as it was: neither is what
