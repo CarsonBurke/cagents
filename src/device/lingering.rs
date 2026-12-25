@@ -63,14 +63,21 @@ fn refusal(name: &str, host: &str, exit: Option<i32>, stderr: &[u8]) -> String {
             ssh_diagnostics::ssh_remedy(&reason, host)
         );
     }
+    // Its own words tell a policy from a missing `loginctl`, which end alike.
+    tracing::warn!(
+        device = name,
+        ?exit,
+        said = ?crate::process::readable_lines(stderr).collect::<Vec<_>>(),
+        "the device couldn't turn lingering on"
+    );
     // An administrator's own account isn't the one to name. Only the saved
     // address can say which is: nothing the device prints goes in a command.
     match account(host) {
         Some(account) => format!(
-            "{name} didn't allow it. Ask an administrator of {name} to run this there: `sudo {COMMAND} {account}`"
+            "{name} couldn't turn it on. Ask an administrator of {name} to run this there: `sudo {COMMAND} {account}`"
         ),
         None => format!(
-            "{name} didn't allow it. Ask an administrator of {name} to run this there, with the name of your account in place of ACCOUNT: `sudo {COMMAND} ACCOUNT`"
+            "{name} couldn't turn it on. Ask an administrator of {name} to run this there, with the name of your account in place of ACCOUNT: `sudo {COMMAND} ACCOUNT`"
         ),
     }
 }
@@ -115,7 +122,10 @@ mod tests {
             Some(1),
             b"Could not enable linger: Access denied\n",
         );
-        assert!(refused.starts_with("studio didn't allow it."), "{refused}");
+        assert!(
+            refused.starts_with("studio couldn't turn it on."),
+            "{refused}"
+        );
         assert!(
             refused.ends_with("`sudo loginctl enable-linger me`"),
             "{refused}"

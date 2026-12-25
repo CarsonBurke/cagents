@@ -75,8 +75,8 @@ reports a stopped one as stopped. Other commands start it unless you pass
 Choosing a device from the status-bar menu switches the current client after the
 new connection is ready; the control says **Switching to NAME…** meanwhile.
 Terminals and agents on the device you leave go on as they do when you close its
-window, described below. Each device row also has an open-in-a-new-window button for
-keeping local and remote clients open together.
+window, described below. Each device row also has an open-in-a-new-window button
+for keeping local and remote clients open together.
 
 Beside the control, the status bar shows the window's device's processor,
 memory and disk use, each as a ring and a percentage, read on that device by
@@ -404,10 +404,11 @@ files; the window says so and names the update that fixes it.
 Choose a device from the bottom-right device menu to switch the current window.
 The replacement connects successfully before the current client closes. The
 terminals and agents you leave go on as they do when you close the window. Save
-or discard editor changes and automation drafts before switching. If you have unsaved work when the connection finishes, the device
-opens in a separate window. Save your work and select **Finish switching** in
-the original window, or choose **Keep both windows**. Each device row also has
-an open-in-a-new-window button for opening a device alongside your current window.
+or discard editor changes and automation drafts before switching. If you have
+unsaved work when the connection finishes, the device opens in a separate
+window. Save your work and select **Finish switching** in the original window,
+or choose **Keep both windows**. Each device row also has an open-in-a-new-window
+button for opening a device alongside your current window.
 
 Choosing a device for a new chat keeps both windows open. Choosing again from
 the device's window brings forward the window you came from, or, in a device
