@@ -2413,8 +2413,19 @@ fn fast_mode_explains_preference_and_cooldown_without_protocol_terms() {
         disabled_reason: Some("sdk_opt_in_required".into()),
     };
     assert!(preference.changeable());
-    assert!(fast_mode_tooltip(&preference).starts_with("Enable faster responses"));
+    assert_eq!(
+        fast_mode_tooltip(&preference),
+        "Enable faster responses for subsequent turns. This can use more of your usage limit or cost more."
+    );
     assert!(!fast_mode_tooltip(&preference).contains("sdk"));
+    let default_off = crate::chat::FastMode {
+        state: crate::chat::FastModeState::Off,
+        disabled_reason: None,
+    };
+    assert_eq!(
+        fast_mode_tooltip(&default_off),
+        "Use the agent's faster mode for subsequent turns. It can use more of your usage limit or cost more."
+    );
     let cooldown = crate::chat::FastMode {
         state: crate::chat::FastModeState::Cooldown,
         disabled_reason: None,

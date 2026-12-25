@@ -746,7 +746,7 @@ impl RoutingReason {
                 let percent = |basis_points: &u16| (basis_points + 50) / 100;
                 let mut reason = if *safe {
                     format!(
-                        "most allowance likely to go unused: {}% left",
+                        "most of its usage limit likely to go unused: {}% left",
                         percent(remaining_basis_points)
                     )
                 } else {

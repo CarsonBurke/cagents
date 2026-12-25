@@ -4795,12 +4795,12 @@ fn fast_mode_tooltip(mode: &crate::chat::FastMode) -> String {
         return reason;
     }
     if mode.disabled_reason.is_some() {
-        "Enable faster responses for subsequent turns. This can use more allowance or cost more."
+        "Enable faster responses for subsequent turns. This can use more of your usage limit or cost more."
             .into()
     } else if mode.state == crate::chat::FastModeState::Cooldown {
         "Fast mode is temporarily cooling down. The agent will resume it when available; click to turn it off.".into()
     } else {
-        "Use the agent's faster mode for subsequent turns. It can use more allowance or cost more."
+        "Use the agent's faster mode for subsequent turns. It can use more of your usage limit or cost more."
             .into()
     }
 }

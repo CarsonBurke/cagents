@@ -649,7 +649,7 @@ impl State {
             // Said above while it holds; one that has lifted is no failure.
             chat::failure::FailureKind::AccountLimit => None,
             chat::failure::FailureKind::Authentication => Some("Sign-in required"),
-            chat::failure::FailureKind::NoAllowance => Some("No usage allowance"),
+            chat::failure::FailureKind::NoAllowance => Some("No usage available"),
             chat::failure::FailureKind::Capacity => Some("Provider at capacity"),
             chat::failure::FailureKind::Connection => Some("Connection interrupted"),
             chat::failure::FailureKind::Interrupted => Some("Interrupted"),
