@@ -921,13 +921,14 @@ pub fn resolve(request: &chat::Request, verdict: &Verdict) -> Result<Resolution,
     })
 }
 
-/// Whether `request` says that it can't show all it asks for, such as a patch
-/// too large to carry.
+/// Whether `request` asks for more than its description says, such as a patch
+/// too large to carry. A field this version doesn't know is there as it was
+/// sent, so whoever reads it judges it.
 fn asks_more_than_it_shows(request: &chat::Request) -> bool {
     request
         .subject
         .as_ref()
-        .is_some_and(|subject| !subject.is_whole())
+        .is_some_and(|subject| !subject.is_whole_in(&request.description))
 }
 
 /// Action IDs that answer more than this one request: a permission
@@ -936,7 +937,6 @@ fn asks_more_than_it_shows(request: &chat::Request) -> bool {
 const LASTING_ACTIONS: &[&str] = &[
     "allow_session",
     "acceptForSession",
-    "grant-turn",
     "grant-session",
     "acceptWithExecpolicyAmendment",
     chat::ALLOW_TOOL_IN_CHAT,
@@ -979,6 +979,42 @@ pub fn may_choose(request: &chat::Request, action: &chat::Choice) -> bool {
         Some(mode) => request.kind == chat::RequestKind::Plan && mode == "manual",
         None => true,
     }
+}
+
+/// Whether `action` is kept past the conversation that asked, as a rule its
+/// provider saves is. One with terms this version can't read counts as kept,
+/// as does any that says "always".
+pub fn outlasts_chat(action: &chat::Choice) -> bool {
+    if action
+        .description
+        .starts_with(chat::ACP_LASTING_DESCRIPTION)
+    {
+        return true;
+    }
+    let says_always = [&action.id, &action.label]
+        .iter()
+        .any(|words| words.to_ascii_lowercase().contains("always"));
+    let ends_with_it = matches!(
+        action.id.as_str(),
+        "allow_session" | "acceptForSession" | "grant-session" | chat::ALLOW_TOOL_IN_CHAT
+    ) || match action.description.as_str() {
+        // An ACP agent words its own options, and these say which kind one is.
+        // One it calls "always" isn't taken at that word.
+        chat::ACP_ALLOW_ONCE_DESCRIPTION => !says_always,
+        chat::ACP_REJECT_ONCE_DESCRIPTION => true,
+        _ => false,
+    } || action.label.ends_with(chat::FOR_THIS_CHAT)
+        || matches!(
+            action.label.as_str(),
+            "Allow once" | "Allow for session" | "Allow for this session" | "Grant for session"
+        );
+    !ends_with_it
+        && (LASTING_ACTIONS.contains(&action.id.as_str())
+            || says_always
+            || LASTING_WORDS
+                .iter()
+                .any(|words| action.label.starts_with(words))
+            || chat::decides_with_terms(action))
 }
 
 /// Whether the action `choice` is worded as one that lasts past its request.

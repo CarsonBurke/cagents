@@ -1359,10 +1359,12 @@ fn an_option_of_an_unknown_kind_is_the_persons_and_leaves_the_others_as_they_are
     assert_eq!(acp.answer_lasts(&request.id, "yes"), Some(false));
     assert_eq!(acp.answer_lasts(&request.id, "no"), Some(false));
     assert_eq!(acp.only_a_person_answers(&request), Some(false));
-    // None of a known kind allows it once.
+    // None of a known kind allows it once, and it can still be refused.
     let (acp, request) = asks(json!([wider, no]));
-    assert_eq!(acp.only_a_person_answers(&request), Some(true));
-    assert!(request.only_a_person_answers());
+    assert_eq!(acp.answer_lasts(&request.id, "w"), None);
+    assert_eq!(acp.answer_lasts(&request.id, "no"), Some(false));
+    assert_eq!(acp.only_a_person_answers(&request), Some(false));
+    assert!(!request.only_a_person_answers());
 }
 
 #[test]

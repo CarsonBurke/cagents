@@ -704,6 +704,41 @@ fn a_choice_that_lasts_is_the_persons_to_make_in_a_question_too() {
 }
 
 #[test]
+fn an_answer_kept_for_later_chats_is_told_from_one_that_ends_with_its_own() {
+    let described = |id: &str, label: &str, description: &str| chat::Choice {
+        description: description.into(),
+        ..choice(id, label)
+    };
+    for kept in [
+        choice(chat::ALLOW_TOOL_ALWAYS, chat::ALLOW_AND_REMEMBER),
+        described(
+            "decision-2",
+            "Always allow \u{201c}cargo test\u{201d}",
+            "Allows",
+        ),
+        described("decision-3", "Accept with file policy", "{}"),
+        choice("acceptAlways", "Accept always"),
+        described("7", "Yes, in this chat", chat::ACP_LASTING_DESCRIPTION),
+        described("7", "Always allow", chat::ACP_ALLOW_ONCE_DESCRIPTION),
+    ] {
+        assert!(outlasts_chat(&kept), "{kept:?}");
+    }
+    for ends in [
+        choice("allow", "Allow once"),
+        choice("allow_session", "Allow in this chat"),
+        choice("grant-turn", "Allow for this turn"),
+        choice(chat::ALLOW_TOOL_IN_CHAT, "Allow in this chat"),
+        described("decision-1", "Allow these 3 files in this chat", "Allows"),
+        described("decision-0", "Allow once", "Codex may also take this"),
+        choice("decline", "Deny"),
+        choice("approve:acceptEdits", "Approve"),
+        described("7", "Yes, this time", chat::ACP_ALLOW_ONCE_DESCRIPTION),
+    ] {
+        assert!(!outlasts_chat(&ends), "{ends:?}");
+    }
+}
+
+#[test]
 fn only_an_agent_that_can_only_read_may_answer_prompts() {
     let mode = read_only_mode(Provider::Codex).unwrap();
     Provider::Codex.check_permission_mode(mode).unwrap();
@@ -906,7 +941,7 @@ fn only_an_answer_to_its_request_alone_is_anyones_but_the_persons() {
     let request = approval();
     for lasts in [
         choice("allow_session", "Allow in this chat"),
-        choice("grant-turn", "Allow for this turn"),
+        choice("grant-session", "Allow in this chat"),
         choice(chat::ALLOW_TOOL_ALWAYS, chat::ALLOW_AND_REMEMBER),
         choice("acceptAlways", "Accept always"),
         described("7", "Yes, in this chat", chat::ACP_LASTING_DESCRIPTION),
@@ -924,6 +959,8 @@ fn only_an_answer_to_its_request_alone_is_anyones_but_the_persons() {
     }
     for once in [
         choice("allow", "Allow once"),
+        // The narrowest Codex offers for more access.
+        choice("grant-turn", "Allow for this turn"),
         choice("decline", "Deny"),
         described("7", "Yes, this time", chat::ACP_ALLOW_ONCE_DESCRIPTION),
     ] {
@@ -931,51 +968,35 @@ fn only_an_answer_to_its_request_alone_is_anyones_but_the_persons() {
     }
 }
 
+fn answer_with(action: &str) -> Verdict {
+    verdict(&format!(
+        r#"{{"prompts":[{{"ref":"P1","decision":"answer","action":"{action}","reason":"ok"}}]}}"#
+    ))
+}
+
 #[test]
 fn a_request_only_a_person_answers_takes_no_answer_of_an_automations() {
-    let described = |id: &str, label: &str, description: &str| chat::Choice {
-        description: description.into(),
-        ..choice(id, label)
-    };
-    let asks = |actions| chat::Request {
-        actions,
+    let saying = |subject| chat::Request {
+        subject: Some(Box::new(subject)),
         ..approval()
     };
-    let marked = chat::Request {
-        subject: Some(Box::new(chat::Subject {
-            notes: vec![chat::subject::PERSON_DECIDES.into()],
-            ..Default::default()
-        })),
-        ..approval()
-    };
-    let folder = asks(vec![
-        described(
-            "accept",
-            "Allow this folder in this chat",
-            chat::subject::ACCEPTS_FOLDER,
-        ),
-        choice("acceptForSession", "Allow in this chat"),
-        choice("decline", "Deny"),
-        choice("cancel", "Deny and stop the turn"),
-    ]);
-    let access = asks(vec![
-        choice("deny", "Deny"),
-        choice("grant-session", "Allow in this chat"),
-        choice("grant-turn", "Allow for this turn"),
-    ]);
-    // Codex's own IDs say nothing, so the label tells a refusal.
-    let positional = asks(vec![
-        described("decision-0", "Allow in this chat", "Allows"),
-        choice("decision-1", "Deny"),
-    ]);
-    for request in [marked, folder, access, positional] {
+    let marked = saying(chat::Subject {
+        notes: vec![chat::subject::PERSON_DECIDES.into()],
+        ..Default::default()
+    });
+    assert!(marked.is_marked_for_a_person());
+    let unknown = saying(chat::Subject {
+        unshown: chat::subject::UNKNOWN_KIND.into(),
+        ..Default::default()
+    });
+    assert!(!unknown.is_marked_for_a_person());
+    for request in [marked, unknown] {
         assert!(request.only_a_person_answers(), "{request:?}");
         for action in &request.actions {
-            let answered = verdict(&format!(
-                r#"{{"prompts":[{{"ref":"P1","decision":"answer","action":"{}","reason":"ok"}}]}}"#,
-                action.id
-            ));
-            assert!(resolve(&request, &answered).is_err(), "{action:?}");
+            assert!(
+                resolve(&request, &answer_with(&action.id)).is_err(),
+                "{action:?}"
+            );
         }
         let deferred =
             verdict(r#"{"prompts":[{"ref":"P1","decision":"defer","reason":"Yours."}]}"#);
@@ -1122,4 +1143,88 @@ fn a_message_from_another_agent_is_shown_with_its_sender_and_no_more() {
     assert!(text.starts_with("(Messages to the agent from others that aren't shown: 2.)\n"));
     assert_eq!(text.matches(", only its start)").count(), 3);
     assert!(text.contains("\n4x") && !text.contains("\n1x"));
+}
+
+/// A request that can't be allowed for itself alone can still be refused, and
+/// more access is given for the turn at most.
+#[test]
+fn a_request_with_no_way_to_allow_it_once_can_be_refused() {
+    let described = |id: &str, label: &str, description: &str| chat::Choice {
+        description: description.into(),
+        ..choice(id, label)
+    };
+    let asks = |actions| chat::Request {
+        actions,
+        ..approval()
+    };
+    let folder = asks(vec![
+        described(
+            "accept",
+            "Allow this folder in this chat",
+            chat::subject::ACCEPTS_FOLDER,
+        ),
+        choice("acceptForSession", "Allow in this chat"),
+        choice("decline", "Deny"),
+    ]);
+    let access = asks(vec![
+        choice("deny", "Deny"),
+        choice("grant-session", "Allow in this chat"),
+        choice("grant-turn", "Allow for this turn"),
+    ]);
+    // Codex's own IDs say nothing, so the label tells a refusal.
+    let positional = asks(vec![
+        described("decision-0", "Allow in this chat", "Allows"),
+        choice("decision-1", "Deny"),
+    ]);
+    for (request, action, outcome) in [
+        (&folder, "accept", None),
+        (&folder, "acceptForSession", None),
+        (&folder, "decline", Some(Outcome::Denied)),
+        (&access, "grant-session", None),
+        (&access, "grant-turn", Some(Outcome::Approved)),
+        (&access, "deny", Some(Outcome::Denied)),
+        (&positional, "decision-0", None),
+        (&positional, "decision-1", Some(Outcome::Denied)),
+    ] {
+        assert!(!request.only_a_person_answers(), "{request:?}");
+        let resolved = resolve(request, &answer_with(action)).ok();
+        assert_eq!(
+            resolved.map(|resolved| resolved.outcome),
+            outcome,
+            "{action}"
+        );
+    }
+}
+
+/// A field this version doesn't know is judged as it was sent, and only where
+/// all of it can be read.
+#[test]
+fn a_field_that_isnt_known_is_judged_where_it_is_shown() {
+    let asks = |unshown: &str, sent: &str, description: &str| {
+        let mut subject = chat::Subject {
+            unshown: unshown.into(),
+            ..Default::default()
+        };
+        subject.also_sent("Codex", sent);
+        chat::Request {
+            description: description.into(),
+            subject: Some(Box::new(subject)),
+            ..approval()
+        }
+    };
+    let sent = "retries: 3\nscope: everything";
+    let shown = format!("Run: make\n{sent}");
+    let outcome = |request: &chat::Request, action: &str| {
+        resolve(request, &answer_with(action)).unwrap().outcome
+    };
+    let request = asks("", sent, &shown);
+    assert!(!request.subject.as_ref().unwrap().is_whole());
+    assert_eq!(outcome(&request, "allow"), Outcome::Approved);
+    for part in [
+        asks("", sent, "Run: make\nretries: 3"),
+        asks("Codex didn't say which command.", sent, &shown),
+    ] {
+        assert_eq!(outcome(&part, "allow"), Outcome::Deferred, "{part:?}");
+        assert_eq!(outcome(&part, "deny"), Outcome::Denied, "{part:?}");
+    }
 }

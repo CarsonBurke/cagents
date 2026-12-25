@@ -9718,7 +9718,7 @@ fn asking(
 }
 
 /// Codex grants a permission for the rest of the turn, past this one
-/// request, so only refusing it is answered outside the conversation.
+/// request, so one tap outside the conversation only refuses it.
 #[test]
 fn a_codex_grant_for_the_turn_is_not_answered_outside_its_conversation() {
     let directory = tempfile::tempdir().unwrap();
@@ -9736,7 +9736,7 @@ fn a_codex_grant_for_the_turn_is_not_answered_outside_its_conversation() {
     ));
     assert!(matches!(
         handle.answer_pending(pending_answer(&request, "grant-turn")),
-        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_LASTING
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_NOT_PLAIN
     ));
     handle
         .answer_pending(pending_answer(&request, "deny"))
@@ -9773,14 +9773,12 @@ fn reviewed_answer(
     }
 }
 
-/// What Codex marks for a person, and what it offers no way to allow for the
-/// one request alone, no reviewer or agent answers, not even to refuse it. The
-/// conversation itself refuses them, however the answer got there.
+/// What Codex marks for a person, or asks for in a way this version doesn't
+/// know, no reviewer answers, and an agent sent as one may only refuse. The
+/// conversation itself checks, however the answer got there.
 #[test]
 fn only_the_person_answers_what_codex_leaves_to_a_person() {
     let command = "item/commandExecution/requestApproval";
-    let files = "item/fileChange/requestApproval";
-    let access = "item/permissions/requestApproval";
     let refused = |answered: Result<(), Rejection>| {
         assert!(
             matches!(
@@ -9810,29 +9808,9 @@ fn only_the_person_answers_what_codex_leaves_to_a_person() {
             "accept",
             "decline",
         ),
-        (
-            command,
-            json!({"command": "make", "availableDecisions": ["acceptForSession", "decline"]}),
-            "decision-0",
-            "decision-1",
-        ),
-        (files, json!({"grantRoot": "/work"}), "accept", "decline"),
-        // A folder in a form this version can't read is asked for all the same.
-        (
-            files,
-            json!({"grantRoot": {"paths": ["/"]}}),
-            "accept",
-            "decline",
-        ),
-        (
-            access,
-            json!({"permissions": {"network": true}}),
-            "grant-turn",
-            "deny",
-        ),
     ] {
         let directory = tempfile::tempdir().unwrap();
-        let (codex, request) = codex_asked(directory.path(), method, params);
+        let (codex, request) = codex_asked(directory.path(), method, params.clone());
         // What the daemon reads of the request says the same.
         assert!(request.only_a_person_answers(), "{request:?}");
         let (handle, _) = asking(codex, &request);
@@ -9847,11 +9825,11 @@ fn only_the_person_answers_what_codex_leaves_to_a_person() {
         for (action, declines) in [(allow, false), (decline, true)] {
             refused(handle.answer_reviewed(reviewed_answer(&request, Some(action), declines)));
             refused(handle.answer_by_agent(answer(action)));
-            assert_eq!(
-                handle.decline_answer(answer(action)).unwrap_err(),
-                crate::chat::PERSON_ONLY
-            );
         }
+        assert_eq!(
+            handle.decline_answer(answer(allow)).unwrap_err(),
+            NOT_A_DECLINE
+        );
         // Leaving it for the person only adds the reviewer's note.
         handle
             .answer_reviewed(reviewed_answer(&request, None, false))
@@ -9862,6 +9840,91 @@ fn only_the_person_answers_what_codex_leaves_to_a_person() {
         );
         handle.command(answer(allow)).unwrap();
         until(&handle, |snapshot| snapshot.requests.is_empty());
+
+        // Turning it down is open to any agent.
+        let (codex, request) = codex_asked(directory.path(), method, params);
+        let (handle, _) = asking(codex, &request);
+        let request = handle.requests()[0].clone();
+        handle
+            .decline_answer(pending_answer(&request, decline).answer)
+            .unwrap();
+        until(&handle, |snapshot| snapshot.requests.is_empty());
+    }
+}
+
+/// What Codex offers no way to allow for the one request alone, a reviewer and
+/// an agent may still refuse; more access they give for the turn at most.
+#[test]
+fn what_codex_cant_allow_once_can_be_refused_by_anyone_who_answers() {
+    let files = "item/fileChange/requestApproval";
+    for (method, params, allow, decline, for_the_turn) in [
+        (
+            "item/commandExecution/requestApproval",
+            json!({"command": "make", "availableDecisions": ["acceptForSession", "decline"]}),
+            "decision-0",
+            "decision-1",
+            None,
+        ),
+        (
+            files,
+            json!({"grantRoot": "/work"}),
+            "accept",
+            "decline",
+            None,
+        ),
+        // A folder in a form this version can't read is asked for all the same.
+        (
+            files,
+            json!({"grantRoot": {"paths": ["/"]}}),
+            "accept",
+            "decline",
+            None,
+        ),
+        (
+            "item/permissions/requestApproval",
+            json!({"permissions": {"network": true}}),
+            "grant-session",
+            "deny",
+            Some("grant-turn"),
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let ask = || {
+            let (codex, request) = codex_asked(directory.path(), method, params.clone());
+            assert!(!request.only_a_person_answers(), "{request:?}");
+            let (handle, _) = asking(codex, &request);
+            let request = handle.requests()[0].clone();
+            (handle, request)
+        };
+        let answer =
+            |request: &super::super::Request, action: &str| pending_answer(request, action).answer;
+        let (handle, request) = ask();
+        for refused in [
+            handle.answer_reviewed(reviewed_answer(&request, Some(allow), false)),
+            handle.answer_by_agent(answer(&request, allow)),
+        ] {
+            assert!(
+                matches!(
+                    &refused,
+                    Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_LASTING
+                ),
+                "{refused:?}"
+            );
+        }
+        handle
+            .answer_reviewed(reviewed_answer(&request, Some(decline), true))
+            .unwrap();
+        until(&handle, |snapshot| snapshot.requests.is_empty());
+        let (handle, request) = ask();
+        handle.answer_by_agent(answer(&request, decline)).unwrap();
+        until(&handle, |snapshot| snapshot.requests.is_empty());
+        if let Some(turn) = for_the_turn {
+            let (handle, request) = ask();
+            handle
+                .answer_reviewed(reviewed_answer(&request, Some(turn), false))
+                .unwrap();
+            until(&handle, |snapshot| snapshot.requests.is_empty());
+        }
     }
 }
 
@@ -9974,7 +10037,7 @@ fn only_the_person_answers_what_the_provider_does_not_know() {
             handle
                 .decline_answer(pending_answer(shown, action).answer)
                 .unwrap_err(),
-            crate::chat::PERSON_ONLY
+            NOT_A_DECLINE
         );
         assert_eq!(
             handle.snapshot(None).unwrap().requests,
@@ -10112,8 +10175,7 @@ fn provider_asked(
 
 /// The conversation shows a request under an id of its own, and each provider
 /// still reads the answer to it: a reviewer and an agent give one that holds
-/// for that request, and neither gives one that lasts
-/// or answers what is left to the person.
+/// for that request, and neither gives one that lasts.
 #[test]
 fn a_reviewer_and_an_agent_answer_each_provider_by_the_id_shown() {
     use crate::agent::Provider;
@@ -10168,29 +10230,23 @@ fn a_reviewer_and_an_agent_answer_each_provider_by_the_id_shown() {
         let declined = handle.decline_answer(pending_answer(&shown, refusal).answer);
         answered(&handle, declined.map_err(Rejection::Refused));
 
-        // One that can't be allowed for itself alone is the person's.
+        // One that can't be allowed for itself alone can still be refused.
         if lasting.is_none() {
             continue;
         }
-        let (adapter, mut asked) = provider_asked(provider, directory.path());
-        asked.actions.retain(|choice| choice.id != once);
-        let (handle, _) = asking(adapter, &asked);
-        let shown = handle.requests()[0].clone();
-        for refused in [
-            handle.answer_reviewed(reviewed_answer(&shown, Some(refusal), true)),
-            handle.answer_by_agent(pending_answer(&shown, refusal).answer),
-            handle
-                .decline_answer(pending_answer(&shown, refusal).answer)
-                .map_err(Rejection::Refused),
-        ] {
-            assert!(
-                matches!(
-                    &refused,
-                    Err(Rejection::Refused(reason)) if reason == crate::chat::PERSON_ONLY
-                ),
-                "{provider:?}: {refused:?}"
-            );
-        }
+        let only_lasting = || {
+            let (adapter, mut asked) = provider_asked(provider, directory.path());
+            asked.actions.retain(|choice| choice.id != once);
+            let (handle, _) = asking(adapter, &asked);
+            let shown = handle.requests()[0].clone();
+            (handle, shown)
+        };
+        let (handle, shown) = only_lasting();
+        let reviewed = handle.answer_reviewed(reviewed_answer(&shown, Some(refusal), true));
+        answered(&handle, reviewed);
+        let (handle, shown) = only_lasting();
+        let by_agent = handle.answer_by_agent(pending_answer(&shown, refusal).answer);
+        answered(&handle, by_agent);
     }
 }
 

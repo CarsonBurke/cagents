@@ -759,21 +759,19 @@ impl Adapter for Acp {
     }
 
     fn only_a_person_answers(&self, request: &crate::chat::Request) -> Option<bool> {
-        let mut allows_once = false;
         for choice in &request.actions {
             match &self.permissions.get(&request.id)?.asks {
-                // An option of a kind that isn't known is no way to allow it
-                // once, and takes nothing from one beside it that is.
+                // An option of a kind that isn't known takes nothing from
+                // one beside it that is.
                 Asks::Approval(options) => {
-                    let (_, kind) = options.iter().find(|(option, _)| *option == choice.id)?;
-                    allows_once |= kind == "allow_once";
+                    options.iter().find(|(option, _)| *option == choice.id)?;
                 }
                 Asks::Form { .. } => {
                     self.answer_lasts(&request.id, &choice.id)?;
                 }
             }
         }
-        Some(request.kind == RequestKind::Approval && !allows_once)
+        Some(false)
     }
 
     fn plain_answer(

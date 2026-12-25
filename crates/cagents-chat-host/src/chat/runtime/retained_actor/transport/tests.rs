@@ -5046,13 +5046,35 @@ fn an_answer_through_a_helper_that_shows_its_providers_ids_reaches_only_the_prom
             .input(None, command.clone(), false, true)
             .err()
             .as_deref(),
+        Some(chat::REVIEW_LASTING)
+    );
+    // It may turn the request down, which the helper checks that this does.
+    assert!(matches!(
+        actor.input(None, command.clone(), true, false),
+        Ok(InputPayload::Command {
+            decline_only: true,
+            by_agent: false,
+            ..
+        })
+    ));
+    assert_eq!(refusal(command), None);
+
+    // Nor one that its provider marks for a person, even for it alone.
+    let mut marked = asks("make install");
+    marked.subject = Some(Box::new(chat::Subject {
+        notes: vec![chat::subject::PERSON_DECIDES.into()],
+        ..Default::default()
+    }));
+    helper.script.lock().unwrap().unbound_requests = Some((vec![marked], BTreeMap::new()));
+    actor.refresh_state().unwrap();
+    let shown = actor.state().requests[0].id.clone();
+    assert_eq!(
+        actor
+            .input(None, answer(&shown, "accept"), false, true)
+            .err()
+            .as_deref(),
         Some(chat::PERSON_ONLY)
     );
-    assert_eq!(
-        actor.decline_answer(command.clone()).unwrap_err(),
-        chat::PERSON_ONLY
-    );
-    assert_eq!(refusal(command), None);
 }
 
 /// A helper says that it makes its requests' ids only when it does, so what

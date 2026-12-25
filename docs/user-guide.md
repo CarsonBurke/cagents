@@ -1706,8 +1706,8 @@ schedule: choose **When an agent asks for permission** under **Starts** in its
 editor. Its runs then answer the permission prompts and questions your sessions
 stop on, in every project or only its own, following its prompt. Each run is
 told the same rules after that prompt: it may only pick one of the answers a
-prompt offers, never grants a permission that lasts beyond that prompt, never
-types a secret, and can leave a prompt for you, with a note. It is given each
+prompt offers, never grants a permission that lasts beyond the agent's current
+turn, never types a secret, and can leave a prompt for you, with a note. It is given each
 prompt with the chat's title, the first message you wrote there and the latest
 four, and the last dozen entries of the conversation. Your own messages count
 as your instructions, so what you ruled out there stays ruled out; long ones
@@ -1717,9 +1717,10 @@ paste or drop into a message yourself counts as yours, because cagents can't
 tell it from what you type. Everything else, such as an agent's
 replies, the output of tools, and tasks and messages from other agents and
 automations, is given as context only. A request that Codex marks as one a
-person has to decide is always left for you, as is one that offers no way to
-allow it only once, such as a file change that also asks for a folder, or more
-access for the turn. These runs work read-only, so only providers with a
+person has to decide is always left for you, as is a Codex request of a kind
+cagents doesn't know. One that offers no way to allow it without lasting past
+the turn, such as a file change that also asks for a folder, it can refuse or
+leave for you. These runs work read-only, so only providers with a
 read-only mode, currently Codex, are offered, and they have no shell precheck.
 When more than one is on, a session's prompts go to one for its own project
 before one for every project.

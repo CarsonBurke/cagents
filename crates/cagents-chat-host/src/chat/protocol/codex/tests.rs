@@ -1740,7 +1740,16 @@ fn notification_old_completion_preserves_current_question_topic_and_error_state(
             .contains("Updated B migration question")
     );
     assert_eq!(state.requests.len(), 1);
-    assert_eq!(state.requests[0].id, "71");
+    assert!(
+        state.requests[0]
+            .fields
+            .iter()
+            .any(|field| [&field.label, &field.description]
+                .iter()
+                .any(|text| text.contains("Updated B migration question"))),
+        "{:?}",
+        state.requests[0]
+    );
     assert!(state.error.is_none());
     assert_eq!(state.activity(), crate::agent::ActivityState::Question);
 }

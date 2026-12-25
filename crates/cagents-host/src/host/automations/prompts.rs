@@ -2101,11 +2101,11 @@ mod tests {
         (session.unwrap().id(), request)
     }
 
-    /// An automation is given neither what only a person answers nor anything
-    /// of a session it is turned off for.
+    /// An automation is given what it can only refuse as well, and nothing of
+    /// a session it is turned off for.
     #[test]
-    fn a_request_the_person_must_answer_is_withheld_from_an_automation() {
-        if isolated("host::automations::prompts::tests::a_request_the_person_must_answer_is_withheld_from_an_automation").is_some() {
+    fn an_automation_is_given_what_it_can_only_refuse_but_nothing_it_is_off_for() {
+        if isolated("host::automations::prompts::tests::an_automation_is_given_what_it_can_only_refuse_but_nothing_it_is_off_for").is_some() {
             return;
         }
         let (host, request, path) = fixture();
@@ -2122,20 +2122,20 @@ mod tests {
         };
         spec.provider = crate::agent::Provider::Antigravity;
         let lasting = start(&host, &person, &lasting, "Ask permission");
-        let (lasting, only_theirs) = waiting(&host, lasting);
-        assert!(only_theirs.only_a_person_answers(), "{only_theirs:?}");
+        let (lasting, may_refuse) = waiting(&host, lasting);
+        assert!(!may_refuse.only_a_person_answers(), "{may_refuse:?}");
 
         let registry = agent_execution::registry(&host).unwrap();
         let answerers = [everywhere()];
         let (pending, withheld) = scan(&host, &registry, &answerers, &[]).unwrap();
-        assert_eq!(pending, [(answerers[0].id, ordinary, may_answer.clone())]);
-        assert_eq!(withheld, [(lasting, only_theirs.clone())]);
+        assert_eq!(pending.len(), 2);
+        assert!(pending.contains(&(answerers[0].id, ordinary, may_answer.clone())));
+        assert!(pending.contains(&(answerers[0].id, lasting, may_refuse.clone())));
+        assert!(withheld.is_empty(), "{withheld:?}");
 
         let (pending, withheld) = scan(&host, &registry, &answerers, &[ordinary]).unwrap();
-        assert!(pending.is_empty(), "{pending:?}");
-        assert_eq!(withheld.len(), 2);
-        assert!(withheld.contains(&(ordinary, may_answer)));
-        assert!(withheld.contains(&(lasting, only_theirs)));
+        assert_eq!(pending, [(answerers[0].id, lasting, may_refuse)]);
+        assert_eq!(withheld, [(ordinary, may_answer)]);
     }
 
     /// An automation reads what the person wrote as theirs, and what an agent

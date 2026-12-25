@@ -190,8 +190,8 @@ impl Adapter for Codex {
                 Some("decline" | "cancel") => false,
                 _ => true,
             },
-            // A grant lasts for the turn at least.
-            RequestKind::Permissions => action != "deny",
+            // One for the turn is the narrowest Codex offers here.
+            RequestKind::Permissions => choice["scope"] != "turn",
             RequestKind::Elicitation => terms::persistence(action).is_some(),
             RequestKind::Questions => false,
         })
@@ -199,16 +199,10 @@ impl Adapter for Codex {
 
     fn only_a_person_answers(&self, request: &crate::chat::Request) -> Option<bool> {
         let retained = self.requests.get(&request.id)?;
-        let mut allows_once = false;
         for choice in &request.actions {
-            let lasts = self.answer_lasts(&request.id, &choice.id)?;
-            allows_once |= !lasts && !self.answer_declines(&request.id, &choice.id);
+            self.answer_lasts(&request.id, &choice.id)?;
         }
-        let approval = matches!(
-            retained.kind,
-            RequestKind::Decision | RequestKind::Permissions
-        );
-        Some(retained.for_a_person || (approval && !allows_once))
+        Some(retained.for_a_person)
     }
 
     /// A command approval reads as `Run: <command>`, whole when it asks
