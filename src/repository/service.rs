@@ -649,17 +649,25 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         admin: &fs_safety::Root,
         cancellation: &CancellationToken,
     ) -> Result<WorktreeHeadLock, String> {
-        let lock = if self
-            .uses_files_ref_storage(worktree, cancellation)
+        let lock = match self
+            .ref_storage(worktree, cancellation)
             .map_err(|error| error.to_string())?
         {
-            GitFileLock::acquire_beneath(admin, OsStr::new("HEAD"))?
-        } else {
-            // The linked worktree's reftable stack owns its HEAD. Git locks
-            // the stack list, while the HEAD file is only a placeholder.
-            let stack = fs_safety::open_directory_beneath(admin, Path::new("reftable"))
-                .map_err(|error| error.to_string())?;
-            GitFileLock::acquire_beneath(&stack, OsStr::new("tables.list"))?
+            RefStorage::Files => GitFileLock::acquire_beneath(admin, OsStr::new("HEAD"))?,
+            RefStorage::Reftable => {
+                // The linked worktree's reftable stack owns its HEAD. Git locks
+                // the stack list, while the HEAD file is only a placeholder.
+                let stack = fs_safety::open_directory_beneath(admin, Path::new("reftable"))
+                    .map_err(|error| error.to_string())?;
+                GitFileLock::acquire_beneath(&stack, OsStr::new("tables.list"))?
+            }
+            RefStorage::Unsupported => {
+                return Err(
+                    "This repository uses an unsupported Git reference storage format, so nothing \
+                     was deleted."
+                        .into(),
+                );
+            }
         };
         Ok(WorktreeHeadLock(lock))
     }
