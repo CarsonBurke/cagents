@@ -73,8 +73,9 @@ reports a stopped one as stopped. Other commands start it unless you pass
 `--no-start`.
 
 Choosing a device from the status-bar menu switches the current client after the
-new connection is ready; the control says **Switching to NAME…** meanwhile. Its
-hosted jobs continue. Each device row also has an open-in-a-new-window button for
+new connection is ready; the control says **Switching to NAME…** meanwhile.
+Terminals and agents on the device you leave go on as they do when you close its
+window, described below. Each device row also has an open-in-a-new-window button for
 keeping local and remote clients open together.
 
 Beside the control, the status bar shows the window's device's processor,
@@ -401,9 +402,9 @@ way, and their paths on the device are pasted. A device running an older cagents
 files; the window says so and names the update that fixes it.
 
 Choose a device from the bottom-right device menu to switch the current window.
-The replacement connects successfully before the current client closes; daemon
-jobs continue. Save or discard editor changes and automation drafts before
-switching. If you have unsaved work when the connection finishes, the device
+The replacement connects successfully before the current client closes. The
+terminals and agents you leave go on as they do when you close the window. Save
+or discard editor changes and automation drafts before switching. If you have unsaved work when the connection finishes, the device
 opens in a separate window. Save your work and select **Finish switching** in
 the original window, or choose **Keep both windows**. Each device row also has
 an open-in-a-new-window button for opening a device alongside your current window.
@@ -423,6 +424,13 @@ be reached. It also offers **Try again**, the device's update or install when ve
 **Open on this computer**, which opens the window here and forgets the device.
 `cagents --device local ui` opens this computer's window without changing the
 record.
+
+When versions differ, that screen also says whether the device stops its
+terminals and chats soon after you disconnect. Where it does, **Let them keep
+running** runs the `loginctl enable-linger` above there for your account. A
+device that wants an administrator for that refuses, and the screen gives the
+command for one to run. This doesn't start the background service with the
+computer; for that, see [starting at boot](daemon.md#starting-at-boot).
 
 Clients on the same device and repository view (channel or worktree) share ordered pane IDs, titles, widths,
 and exact terminal/chat sessions. Creating, moving or closing a pane updates the
