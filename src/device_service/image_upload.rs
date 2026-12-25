@@ -364,28 +364,44 @@ pub fn send(
     let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
     // Every part goes over one connection, so the device knows the transfer
     // ended, and drops what it holds of it, once that connection closes.
-    let mut client = connect_for_transfer(device, failure_message)?;
-    let _connection = cancellation.register(&client)?;
+    let (mut client, _connection) = connect_for_transfer(device, cancellation, failure_message)?;
     send_with(bytes, name, provider, device, sent, |operation| {
+        if cancellation.0.is_cancelled() {
+            return Err(SendError::Refused("The transfer was cancelled.".into()));
+        }
         client
             .device_operation_until(operation, std::time::Instant::now() + TRANSFER_STALL)
-            .map_err(|error| part_failure(error, device, "image", failure_message))
+            .map_err(|error| {
+                if cancellation.0.is_cancelled() {
+                    SendError::Refused("The transfer was cancelled.".into())
+                } else {
+                    part_failure(error, device, "image", failure_message)
+                }
+            })
     })
 }
 
 /// A connection to the selected device for an attachment a person is
 /// sending. It is the connection of an explicit action: it dials the device
 /// even where a record of an earlier, unattended attempt says it was down,
-/// and it opens within the remote handshake budget or fails.
+/// and it opens within the remote handshake budget or fails. Cancelling
+/// `cancellation` closes it, from before its handshake for as long as the
+/// waker is held, so a device on a silent line is given up at once.
 #[cfg(feature = "ui")]
-pub(super) fn connect_for_transfer(
+pub(super) fn connect_for_transfer<'token>(
     device: &str,
+    cancellation: &'token crate::device_service::file_upload::Cancellation,
     refused: impl FnOnce(crate::device_service::Failure, &str) -> SendError,
-) -> Result<crate::control::ControlClient, SendError> {
+) -> Result<
+    (
+        crate::control::ControlClient,
+        crate::process::CancellationWaker<'token>,
+    ),
+    SendError,
+> {
     use crate::device_service::Failure;
-    crate::device_service::connect_described(
-        crate::agent_execution::Authority::from_environment(),
-        crate::control::daemon_autostart_disabled(),
+    crate::device_service::connect_unless_at(
+        &cancellation.0,
         || {
             crate::device::registry()
                 .primary()
@@ -395,9 +411,14 @@ pub(super) fn connect_for_transfer(
         crate::device_service::ready_client_for_explicit_action,
         failure,
     )
-    .map_err(|failure| match failure {
-        Failure::Failed(detail) => unreachable(device, &detail),
-        failure => refused(failure, device),
+    .map_err(|failure| {
+        if cancellation.0.is_cancelled() {
+            return SendError::Refused("The transfer was cancelled.".into());
+        }
+        match failure {
+            Failure::Failed(detail) => unreachable(device, &detail),
+            failure => refused(failure, device),
+        }
     })
 }
 
@@ -428,7 +449,8 @@ pub(super) fn part_failure(
         ));
     }
     match error {
-        ControlError::ConnectionClosed
+        ControlError::NotSent(_)
+        | ControlError::ConnectionClosed
         | ControlError::ConnectionRejected { .. }
         | ControlError::Frame(crate::terminal::ipc::FrameError::Io(_)) => SendError::Failed(
             format!("The connection to {device} ended while the {noun} was sent."),

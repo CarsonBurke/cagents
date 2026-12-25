@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
-use super::Registry;
+use super::{Registry, records::readable};
 use crate::automations::{
     Automation, Firing, LifecycleCause, LifecycleEvent, LifecyclePage, MAX_HISTORY_PAGE,
     MAX_LIFECYCLE_EVENTS, StartProblem,
@@ -252,21 +252,27 @@ fn read_page(
             |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
         )
         .map_err(|e| e.to_string())?;
-    let mut events = rows
-        .map(|row| {
-            let (sequence, record) = row.map_err(|e| e.to_string())?;
-            let mut event: LifecycleEvent =
-                serde_json::from_str(&record).map_err(|e| e.to_string())?;
-            if event.automation != id || event.actor != event.cause.actor() {
-                return Err("Stored lifecycle receipt identity is invalid".into());
-            }
-            event.sequence = sequence;
-            Ok(event)
+    let mut records = rows
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    let more = records.len() > limit;
+    records.truncate(limit);
+    // The next page goes on after the last row here, read or not.
+    let next = more.then(|| records.last().unwrap().0);
+    let events = records
+        .into_iter()
+        .filter_map(|(sequence, record)| {
+            let read = serde_json::from_str::<LifecycleEvent>(&record).map_err(|e| e.to_string());
+            let read = read.and_then(|mut event| {
+                if event.automation != id || event.actor != event.cause.actor() {
+                    return Err("Stored lifecycle receipt identity is invalid".into());
+                }
+                event.sequence = sequence;
+                Ok(event)
+            });
+            readable("automation_lifecycle", &sequence.to_string(), read)
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    let more = events.len() > limit;
-    events.truncate(limit);
-    let next = more.then(|| events.last().unwrap().sequence);
+        .collect();
     let creation_recorded: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM automation_lifecycle WHERE automation=?1

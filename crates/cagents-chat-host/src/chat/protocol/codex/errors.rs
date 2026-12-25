@@ -25,23 +25,31 @@ pub(super) fn error_report(error: &Value) -> String {
         text.push_str("\n\n");
         text.push_str(details);
     }
-    match error_code(&error["codexErrorInfo"]) {
+    // A turn's record names its fields and codes in snake case.
+    let info = error
+        .get("codexErrorInfo")
+        .unwrap_or(&error["codex_error_info"]);
+    match error_code(info) {
         Some(code) if !text.starts_with(NOT_INCLUDED) => codex_error_report(code, text),
         _ => text,
     }
 }
 
-/// What `codexErrorInfo` says for certain about the account and its model. A
-/// run can move to another account on it, so what another account may not mend
-/// keeps only its words: a rate limit passes within the minute, a budget set
-/// for an API key, project or organization has no reset, and the server that
-/// answers 401 may have been given another provider's key.
+/// What `codexErrorInfo`, or a record's `codex_error_info`, says for certain
+/// about the account and its model. A run can move to another account on it,
+/// so what another account may not mend keeps only its words: a rate limit
+/// passes within the minute, a budget set for an API key, project or
+/// organization has no reset, and the server that answers 401 may have been
+/// given another provider's key.
 fn error_code(info: &Value) -> Option<CodexErrorCode> {
     match info.as_str()? {
-        "usageLimitExceeded" => Some(CodexErrorCode::UsageLimit),
-        "serverOverloaded" | "flexUnavailable" | "policyCapacityUnavailable" => {
-            Some(CodexErrorCode::Overloaded)
-        }
+        "usageLimitExceeded" | "usage_limit_exceeded" => Some(CodexErrorCode::UsageLimit),
+        "serverOverloaded"
+        | "server_overloaded"
+        | "flexUnavailable"
+        | "flex_unavailable"
+        | "policyCapacityUnavailable"
+        | "policy_capacity_unavailable" => Some(CodexErrorCode::Overloaded),
         "unauthorized" => Some(CodexErrorCode::Unauthorized),
         _ => None,
     }

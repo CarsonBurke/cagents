@@ -5,7 +5,7 @@
 //! after the text, which then ends with the same ordered image list OMP is
 //! given, so a replayed history can tell which receipt each image was. Any
 //! other file, and an image that can't go inline or is past those the list
-//! captions, goes as a
+//! captions or a frame has room for, goes as a
 //! `resource_link`, which every ACP agent must accept; the agent reads it
 //! with its own tools.
 use super::super::image_references;
@@ -24,6 +24,8 @@ pub(super) fn build(
     attachments: &[Attachment],
     images_accepted: bool,
     max_image_bytes: u64,
+    // What the images may come to together, encoded.
+    mut room: usize,
     next_id: &mut dyn FnMut() -> String,
 ) -> Result<Prompt, String> {
     let ordered = image_references::ordered(text, attachments)?;
@@ -55,17 +57,18 @@ pub(super) fn build(
         let images_accepted = images_accepted && listed.len() < image_references::MAX_IMAGE_LIST;
         // Only an image whose header reads goes inline; a damaged one
         // would fail the turn.
+        let limit = max_image_bytes.min(super::super::file_references::encodes_within(room));
         let inline = if mime.is_some() && images_accepted {
-            super::super::file_references::read_inline_image(&path, max_image_bytes, u32::MAX)
+            super::super::file_references::read_inline_image(&path, limit, u32::MAX)
                 .map_err(|error| format!("Cannot attach {}: {error}", path.display()))?
         } else {
             None
         };
         match inline {
             Some((mime, bytes)) => {
-                images.push(
-                    json!({"type": "image", "mimeType": mime, "data": STANDARD.encode(&bytes)}),
-                );
+                let data = STANDARD.encode(&bytes);
+                room -= data.len();
+                images.push(json!({"type": "image", "mimeType": mime, "data": data}));
                 image_items.push(Item {
                     started_at: None,
                     id: next_id(),

@@ -830,10 +830,7 @@ fn stream(conversation: TerminalId) -> impl cosmic::iced::futures::Stream<Item =
                     if let Some(hangup) = held.lock().unwrap_or_else(|p| p.into_inner()).take() {
                         hangup.hang_up();
                     }
-                    let delay = watch_retry_delay(
-                        watched.as_ref().err(),
-                        crate::daemon_health::retry_delay(),
-                    );
+                    let refused = watched.as_ref().err().and_then(refusal_delay);
                     if let Err(error) = watched
                         && sender
                             .send_blocking(Watch::Lost {
@@ -844,7 +841,10 @@ fn stream(conversation: TerminalId) -> impl cosmic::iced::futures::Stream<Item =
                     {
                         break;
                     }
-                    std::thread::sleep(delay);
+                    match refused {
+                        Some(delay) => std::thread::sleep(delay),
+                        None => crate::daemon_health::wait_to_retry(|| sender.is_closed()),
+                    }
                 }
             });
         if let Err(error) = spawned {
@@ -865,19 +865,19 @@ fn stream(conversation: TerminalId) -> impl cosmic::iced::futures::Stream<Item =
     })
 }
 
-/// How long a reader of the daemon waits before connecting again after
-/// `error`: a refusal the daemon will repeat waits longer than the daemon's
-/// own `daemon_delay`, rather than asking again every few seconds.
-pub(in crate::app) fn watch_retry_delay(
-    error: Option<&crate::control::ControlError>,
-    daemon_delay: Duration,
-) -> Duration {
-    match error {
-        Some(crate::control::ControlError::Remote {
-            retryable: false, ..
-        }) => Duration::from_secs(30),
-        _ => daemon_delay,
-    }
+/// How long a reader of the daemon waits before connecting again after an
+/// `error` that is a refusal the daemon will repeat, rather than asking again
+/// every few seconds. After any other it waits for the daemon itself; see
+/// [`crate::daemon_health::wait_to_retry`].
+pub(in crate::app) fn refusal_delay(error: &crate::control::ControlError) -> Option<Duration> {
+    matches!(
+        error,
+        crate::control::ControlError::Remote {
+            retryable: false,
+            ..
+        }
+    )
+    .then_some(Duration::from_secs(30))
 }
 
 fn watch(

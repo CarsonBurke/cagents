@@ -388,6 +388,64 @@ fn choosing_a_device_again_names_the_window_already_open_there() {
     }
 }
 
+/// The device's window opens while this one asks whether to close although it
+/// couldn't be saved. The switch leaves that question up, and the banner has
+/// its own once the person keeps the window.
+#[test]
+fn a_switch_waits_for_the_question_about_a_window_that_could_not_be_saved() {
+    for changes in [false, true] {
+        // It has a pane, and nowhere to save it.
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let (publisher, _requests) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = publisher;
+        let window = window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert!(app.dialogs.close_save_error.is_some());
+
+        if changes {
+            app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+            assert!(
+                app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+                    id: crate::model::ChannelId::new(),
+                    title: "Lexer".into(),
+                })
+            );
+        }
+        let (opened, slot) = OpenedSwitch::fixture("fixture-device");
+        drop(app.update(Message::Device(Action::DeviceOpened {
+            device: "fixture-device".into(),
+            result: Ok(Some(opened)),
+            replace: true,
+            source_token: None,
+        })));
+        assert!(app.window_exit.exit.is_none(), "changes: {changes}");
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        assert!(app.dialogs.close_save_error.is_some());
+
+        // Kept, it can still be left for the device, by the person's word.
+        drop(app.update(Message::CancelTransientWorkClose));
+        assert!(app.dialogs.transient_work_close.is_none());
+        assert!(app.window_exit.exit.is_none());
+        assert_eq!(app.device_ui.ready_switch.as_ref().unwrap().slot, slot);
+        assert_eq!(app.device_switch_blocker(), None);
+        assert_eq!(app.changes_lost_by_switch().is_some(), changes);
+        drop(app.update(Message::Device(if changes {
+            Action::SwitchAnyway
+        } else {
+            Action::FinishSwitch
+        })));
+        drop(
+            app.update(Message::Device(Action::SwitchDestinationChecked {
+                slot,
+                result: Ok(true),
+                source_token: None,
+            })),
+        );
+        assert!(app.window_exit.exit.is_some(), "changes: {changes}");
+    }
+}
+
 #[test]
 fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window() {
     use super::super::tests::{editing_repository_app, repository_runtime};
@@ -444,6 +502,27 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
         Some("Finish saving or resolve your editor changes.")
     );
     assert_eq!(app.notices.recent().count(), 0);
+    // A screen reader hears the heading once, and what holds the switch as
+    // that changes.
+    let (heading, held) = app.device_switch_said();
+    assert!(
+        heading
+            .as_deref()
+            .is_some_and(|heading| heading.ends_with(" is open in another window"))
+    );
+    assert_eq!(
+        held.as_deref(),
+        Some("Finish saving or resolve your editor changes.")
+    );
+    app.device_ui.busy = true;
+    assert_eq!(
+        app.device_switch_said(),
+        (
+            heading,
+            Some("Wait for the device operation to finish.".to_owned())
+        )
+    );
+    app.device_ui.busy = false;
 
     // Selecting the same device again consults the retained switch, and says
     // why it can't finish.
@@ -492,6 +571,271 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
     assert!(app.core.main_window_id().is_none());
 }
 
+/// What a switch, or opening a device's window, was refused for now.
+fn switch_refusal(app: &Cagents) -> Option<&str> {
+    app.notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(NoticeKey::DeviceSwitch))
+        .map(|entry| entry.notice.message.as_str())
+}
+
+/// Each refusal is shown in Notices, and goes once what it names is over.
+#[test]
+fn a_refused_switch_says_why_until_that_is_over() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.device_ui.devices = vec!["fixture-device".into(), "other-device".into()];
+    let look = |app: &mut Cagents| drop(app.update(Message::Device(Action::Menu(false))));
+
+    app.device_ui.busy = true;
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert_eq!(
+        switch_refusal(&app),
+        Some("Wait for the current device operation to finish, then try again.")
+    );
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+    look(&mut app);
+    assert!(switch_refusal(&app).is_some(), "it is still under way");
+    app.device_ui.busy = false;
+    look(&mut app);
+    assert_eq!(switch_refusal(&app), None);
+
+    let (_, opened) = OpenedSwitch::target(
+        "fixture-device",
+        WindowOrigin {
+            name: "primary".into(),
+            takes_place: true,
+        },
+    );
+    app.device_ui.ready_switch = Some(opened);
+    drop(app.update(Message::Device(Action::Device(1))));
+    assert_eq!(
+        switch_refusal(&app),
+        Some("Finish switching or keep both windows before choosing another device.")
+    );
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+    drop(app.update(Message::Device(Action::KeepBothWindows)));
+    assert_eq!(switch_refusal(&app), None);
+
+    drop(app.update(Message::Device(Action::DeviceOpened {
+        device: "fixture-device".into(),
+        result: Err(OpenFailure::Other("Couldn't reach fixture-device.".into())),
+        replace: true,
+        source_token: None,
+    })));
+    look(&mut app);
+    assert_eq!(switch_refusal(&app), Some("Couldn't reach fixture-device."));
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(app.device_ui.busy(), "it tries again");
+    assert_eq!(switch_refusal(&app), None);
+}
+
+/// The window a switch opened hears that the first one is still open until the
+/// person decides, whichever comes first: their choice or its answer.
+#[test]
+fn keeping_both_windows_ends_the_report_that_one_waits() {
+    use std::io::Read as _;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let (_, opened) = OpenedSwitch::target(
+        "fixture-device",
+        WindowOrigin {
+            name: "primary".into(),
+            takes_place: true,
+        },
+    );
+    let slot = opened.slot.clone();
+    let waits = "Finish saving or resolve your editor changes.";
+    let report = |app: &mut Cagents| {
+        let (kept, mut heard) = std::os::unix::net::UnixStream::pair().unwrap();
+        heard.set_nonblocking(true).unwrap();
+        drop(app.update(Message::Device(Action::HeldWindowReported {
+            slot: slot.clone(),
+            report: Some(std::sync::Arc::new(crate::instance::HeldWindowReport::new(
+                kept,
+            ))),
+        })));
+        move || matches!(heard.read(&mut [0; 1]), Ok(0))
+    };
+    assert_eq!(app.held_window(waits), None, "nothing was opened");
+    app.device_ui.ready_switch = Some(opened);
+    let (told, held) = app.held_window(waits).expect("it says so");
+    assert_eq!(told, slot);
+    assert_ne!(
+        told, held.slot,
+        "it names this window, not the one it tells"
+    );
+    assert_eq!(
+        held,
+        crate::instance::HeldWindow {
+            slot: crate::instance::window_slot().to_owned(),
+            device: None,
+            reason: waits.into(),
+        }
+    );
+    let mut ended = report(&mut app);
+    assert!(!ended(), "it still waits");
+    assert_eq!(app.held_window(waits), None, "it is said once");
+    drop(app.update(Message::Device(Action::KeepBothWindows)));
+    assert!(ended());
+
+    let mut ended = report(&mut app);
+    assert!(ended(), "it was settled before the answer came");
+}
+
+/// The window switched to says which one is still open, why, and how to get to
+/// it, until that one closes or is kept.
+#[test]
+fn a_window_left_open_by_a_switch_is_named_until_it_lets_go() {
+    use crate::instance::{HeldWindow, HeldWindowNotice};
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let held = |device: Option<&str>| {
+        let (connection, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        HeldWindowNotice::new(
+            HeldWindow {
+                slot: "first".into(),
+                device: device.map(Into::into),
+                reason: "Finish saving or resolve your editor changes.".into(),
+            },
+            connection,
+        )
+    };
+    let said = |app: &Cagents| {
+        let entry = app
+            .notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::WindowStillOpen("first".into())))?;
+        let [show] = &app.entry_actions(entry)[..] else {
+            panic!("it offers one way there");
+        };
+        assert_eq!(show.label, "Show it");
+        assert!(matches!(
+            &show.message,
+            Message::Device(Action::ShowWindow(slot)) if slot == "first"
+        ));
+        Some(entry.notice.message.clone())
+    };
+    let earlier = held(None);
+    drop(app.update(Message::Device(Action::WindowHeld(earlier.clone()))));
+    assert_eq!(
+        said(&app).as_deref(),
+        Some(
+            "Your window on this computer is still open: Finish saving or resolve your editor changes."
+        )
+    );
+    let last = held(Some("fixture-device"));
+    drop(app.update(Message::Device(Action::WindowHeld(last.clone()))));
+    drop(app.update(Message::Device(Action::WindowReleased(earlier))));
+    assert_eq!(
+        said(&app).as_deref(),
+        Some(
+            "Your window on fixture-device is still open: Finish saving or resolve your editor changes."
+        ),
+        "what the window said since still holds"
+    );
+    drop(app.update(Message::Device(Action::WindowReleased(last.clone()))));
+    assert_eq!(said(&app), None);
+
+    // Showing one that has closed meanwhile finds that out.
+    drop(app.update(Message::Device(Action::WindowHeld(last))));
+    let shown = |result| {
+        Message::Device(Action::WindowShown {
+            slot: "first".into(),
+            result,
+        })
+    };
+    drop(app.update(shown(Ok(true))));
+    assert!(said(&app).is_some());
+    drop(app.update(shown(Ok(false))));
+    assert_eq!(said(&app), None);
+}
+
+/// Changes that a switch would lose hold it as other unfinished work does, so
+/// the window that opened hears of them, whether they are found when the device
+/// connects or when the person finishes the switch.
+#[tokio::test]
+async fn a_switch_held_by_lost_changes_is_reported_to_the_opened_window() {
+    use iced::futures::StreamExt as _;
+
+    for finishing in [false, true] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (publisher, _requests) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = publisher;
+        app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        assert!(
+            app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+                id: crate::model::ChannelId::new(),
+                title: "Lexer".into(),
+            })
+        );
+
+        let (opened, slot) = OpenedSwitch::fixture("fixture-device");
+        let action = if finishing {
+            app.device_ui.ready_switch = Some(opened);
+            Action::SwitchDestinationChecked {
+                slot: slot.clone(),
+                result: Ok(true),
+                source_token: None,
+            }
+        } else {
+            Action::DeviceOpened {
+                device: "fixture-device".into(),
+                result: Ok(Some(opened)),
+                replace: true,
+                source_token: None,
+            }
+        };
+        let task = app.update(Message::Device(action));
+        assert!(app.window_exit.exit.is_none());
+        assert!(app.device_ui.ready_switch.is_some());
+
+        // No window has this slot, so none takes the report.
+        let mut effects = iced::runtime::task::into_stream(task).expect("it is reported");
+        let told = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while let Some(effect) = effects.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(Message::Device(
+                    Action::HeldWindowReported { slot, .. },
+                ))) = effect
+                {
+                    return Some(slot);
+                }
+            }
+            None
+        })
+        .await
+        .expect("the report ends");
+        assert_eq!(told, Some(slot), "finishing: {finishing}");
+    }
+}
+
+/// A refusal to finish a switch that loses changes goes once none is lost.
+#[test]
+fn a_refusal_over_lost_changes_goes_with_them() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publisher;
+    app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+    app.core.set_main_window_id(Some(window::Id::unique()));
+    assert!(
+        app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+            id: crate::model::ChannelId::new(),
+            title: "Lexer".into(),
+        })
+    );
+    let (opened, _) = OpenedSwitch::fixture("fixture-device");
+    app.device_ui.ready_switch = Some(opened);
+
+    drop(app.update(Message::Device(Action::FinishSwitch)));
+    app.settle_device_switch();
+    assert_eq!(
+        app.device_ui.switch_refusal,
+        Some(SwitchRefusal::LosesChanges)
+    );
+    while requests.try_recv_request().is_ok() {}
+    app.settle_device_switch();
+    assert!(app.device_ui.switch_refusal.is_none());
+}
+
 #[test]
 fn finishing_with_a_closed_destination_preserves_the_source() {
     let mut app = super::super::tests::context_inspector_test_app(false);
@@ -525,6 +869,98 @@ fn finishing_with_a_closed_destination_preserves_the_source() {
             .message
             .contains("window on fixture-device closed")
     }));
+}
+
+/// The banner names what a switch loses before it connects. A window opened
+/// beside this one leaves it open, and asks nothing.
+#[test]
+fn a_switch_asks_about_lost_changes_before_it_connects() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publisher;
+    app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+    app.core.set_main_window_id(Some(window::Id::unique()));
+    app.device_ui.devices = vec!["fixture-device".into()];
+    let rename = |app: &mut Cagents, title: &str| {
+        assert!(
+            app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+                id: crate::model::ChannelId::new(),
+                title: title.into(),
+            })
+        );
+    };
+    let fail = |app: &mut Cagents, replace| {
+        drop(app.update(Message::Device(Action::DeviceOpened {
+            device: "fixture-device".into(),
+            result: Err(OpenFailure::Other("unreachable".into())),
+            replace,
+            source_token: None,
+        })));
+        assert!(!app.device_ui.busy());
+    };
+    rename(&mut app, "Lexer");
+
+    drop(app.update(Message::Device(Action::OpenDeviceWindow(0))));
+    assert!(app.device_ui.busy());
+    assert!(app.device_ui.asked_switch.is_none());
+    fail(&mut app, false);
+
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(!app.device_ui.busy(), "nothing connects yet");
+    assert_eq!(
+        app.device_ui.asked_switch.as_deref(),
+        Some("fixture-device")
+    );
+    let (heading, asked) = app.device_switch_said();
+    assert_eq!(heading.as_deref(), Some("Switch to fixture-device?"));
+    assert_eq!(asked, app.changes_lost_by_switch(), "it is said as shown");
+    drop(app.update(Message::Device(Action::StayOnDevice)));
+    assert!(app.device_ui.asked_switch.is_none());
+    assert_eq!(app.device_switch_said(), (None, None));
+    drop(app.update(Message::Device(Action::SwitchAnyway)));
+    assert!(!app.device_ui.busy());
+    assert!(
+        app.changes_lost_by_switch().is_some(),
+        "an answer without a question gives nothing up"
+    );
+
+    drop(app.update(Message::Device(Action::Device(0))));
+    drop(app.update(Message::Device(Action::SwitchAnyway)));
+    assert!(app.device_ui.asked_switch.is_none());
+    assert_eq!(app.device_ui.switching.as_deref(), Some("fixture-device"));
+    // A change made since asks for itself.
+    rename(&mut app, "Later");
+    let lost = app.changes_lost_by_switch().unwrap();
+    assert!(
+        lost.contains("“Later”") && !lost.contains("“Lexer”"),
+        "{lost}"
+    );
+    fail(&mut app, true);
+
+    // The answer was for the switch that failed: the next one asks about both.
+    // Sent meanwhile, they leave only the switch to go on with.
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(!app.device_ui.busy());
+    let lost = app.changes_lost_by_switch().unwrap();
+    assert!(
+        lost.contains("“Later”") && lost.contains("“Lexer”"),
+        "{lost}"
+    );
+    while requests.try_recv_request().is_ok() {}
+    assert!(app.changes_lost_by_switch().is_none());
+    drop(app.update(Message::Device(Action::FinishSwitch)));
+    assert_eq!(app.device_ui.switching.as_deref(), Some("fixture-device"));
+    fail(&mut app, true);
+
+    // The device can go from the list while the banner asks.
+    rename(&mut app, "Last");
+    drop(app.update(Message::Device(Action::Device(0))));
+    app.device_ui.devices.clear();
+    drop(app.update(Message::Device(Action::SwitchAnyway)));
+    assert!(!app.device_ui.busy());
+    assert!(app.device_ui.asked_switch.is_none());
+    // The answer went with that switch: the next one asks again.
+    assert!(app.changes_lost_by_switch().is_some());
 }
 
 #[test]
@@ -734,11 +1170,9 @@ fn saved_device_reload_failure_keeps_selection_and_allows_retry() {
     );
 }
 
-/// What the window last reported. An update files its report among the
-/// notices as it ends.
+/// What the window last reported.
 fn last_notice(app: &Cagents) -> Option<&str> {
-    let entry = app.notices.recent().next()?;
-    Some(entry.notice.message.as_str())
+    super::super::tests::last_notice(app).map(|notice| notice.message.as_str())
 }
 
 /// A device window's Files lists the device's checkout with its Git
@@ -828,6 +1262,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         remote_heads: Vec::new(),
         operation: None,
         upstream_replaced: 0,
+        upstream_others: None,
         created_base: None,
     };
     let read = source_control_ui::source_control_read(
@@ -1585,6 +2020,132 @@ fn picking_a_linked_checkout_does_not_replace_a_known_primary() {
     .unwrap();
     assert_eq!(result, navigation(main));
     assert_eq!(*read_paths.borrow(), [linked.as_path(), main]);
+}
+
+#[test]
+fn a_worktree_whose_folder_the_device_found_gone_offers_recreate() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_FOLDER_GONE";
+    const TEST: &str =
+        "app::device_ui::tests::a_worktree_whose_folder_the_device_found_gone_offers_recreate";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    crate::device::save(crate::device::Device {
+        name: "folder-gone-test".into(),
+        host: "build-host".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    crate::device::select(Some("folder-gone-test")).unwrap();
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let main = PathBuf::from("/srv/device-only/demo");
+    let linked = main.join(".worktrees/reporting");
+    let project_id = ProjectId::new();
+    *app.sidebar_model.projects = vec![SidebarProject::new(
+        project_id,
+        RepositoryId(project_id.as_uuid()),
+        "demo".into(),
+        main.join(".git"),
+        Vec::new(),
+        Vec::new(),
+    )];
+    let channel = crate::model::ChannelId::new();
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            title_source: crate::model::ChannelTitleSource::Manual,
+            id: channel,
+            project_id,
+            title: "Reporting".into(),
+            ordinal: 1,
+            shared: true,
+            cards: Vec::new(),
+            focused: None,
+            checkout: Some(linked.clone()),
+        });
+    let row = |path: &Path, branch: &str| crate::device_service::NavigationWorktree {
+        path: path.to_path_buf(),
+        branch: Some(format!("refs/heads/{branch}")),
+        ..Default::default()
+    };
+    let load = |app: &mut Cagents, generation, reporting| {
+        app.repository_load
+            .generations
+            .insert(project_id, generation);
+        drop(app.device_project_loaded(
+            project_id,
+            generation,
+            Ok(crate::device_service::Navigation {
+                repository: main.join(".git"),
+                worktrees: vec![row(&main, "main"), reporting],
+            }),
+        ));
+    };
+    let shown = |app: &Cagents| {
+        app.sidebar_model
+            .project(project_id)
+            .unwrap()
+            .worktrees
+            .iter()
+            .map(|worktree| worktree.path.clone())
+            .collect::<Vec<_>>()
+    };
+
+    // Git's word alone, all an older device has, doesn't say that the folder
+    // is gone.
+    let mut unsure = row(&linked, "feat/reporting");
+    unsure.prunable_reason = Some("gitdir file points to non-existent location".into());
+    load(&mut app, 1, unsure);
+    assert_eq!(shown(&app), [main.clone(), linked.clone()]);
+    assert_eq!(app.missing_checkout(channel), None);
+
+    // The device looked. This window never saw the branch the worktree was
+    // on last, which Git's record names.
+    let mut gone = row(&linked, "feat/charts");
+    gone.mark_folder_gone();
+    load(&mut app, 2, gone);
+    assert_eq!(shown(&app), [main.clone()]);
+    let missing = app.missing_checkout(channel).expect("missing");
+    assert!(missing.recreatable());
+    assert_eq!(missing.branch.as_deref(), Some("feat/charts"));
+    assert!(
+        app.durable.channels.iter().any(|kept| kept.id == channel),
+        "the channel stays"
+    );
+    drop(app.update(Message::MissingCheckout(
+        channel_ui::missing_checkout::Action::Recreate(channel),
+    )));
+    assert_eq!(
+        app.device_ui.pending,
+        Some(Operation::Git {
+            root: main.clone(),
+            operation: GitOperation::RecreateWorktree {
+                repository: main.join(".git"),
+                path: linked.clone(),
+                branch: Some("feat/charts".into()),
+            },
+        })
+    );
+
+    // Its folder is back, by whatever means.
+    load(&mut app, 3, row(&linked, "feat/charts"));
+    assert_eq!(shown(&app), [main, linked]);
+    assert_eq!(app.missing_checkout(channel), None);
 }
 
 #[test]
@@ -2483,7 +3044,7 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         SidebarAction::DismissWorktreeOperation(crate::model::OperationId::new()),
         SidebarAction::CancelDiscard,
         SidebarAction::CancelGitConfirmation,
-        SidebarAction::CancelPublish,
+        SidebarAction::CancelPublish { key: key.clone() },
     ] {
         assert_eq!(sidebar_route(&action), None, "{action:?}");
     }
@@ -2985,21 +3546,257 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     assert!(!app.recreating_device_worktree(&linked));
     load(&mut app, reload + 2, vec![row(&main, "main")]);
 
-    // A device that doesn't answer leaves Recreate to be tried again,
-    // with no dialog.
+    // A device that doesn't answer may have made it all the same: its
+    // project is read again to tell, with no dialog and no Recreate until
+    // then, since one more would find the folder in its way.
+    let said = |app: &Cagents| {
+        app.notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::DeviceRecreate(linked.clone())))
+            .map(|entry| entry.notice.message.clone())
+    };
+    let unanswered = |app: &mut Cagents| {
+        drop(app.update(Message::Device(Action::Recreated {
+            path: linked.clone(),
+            result: Err(Unanswered::Unreached(
+                "recreate-test isn't reachable right now.".into(),
+            )),
+        })));
+    };
+    let read = |app: &mut Cagents, result: Result<Vec<_>, ReadFailure>| {
+        let generation = app.repository_load.generations[&project_id];
+        drop(app.update(Message::DeviceProjectLoaded {
+            project_id,
+            generation,
+            result: result.map(|worktrees| crate::device_service::Navigation {
+                repository: main.join(".git"),
+                worktrees,
+            }),
+        }));
+    };
     recreate(&mut app);
-    reply(
-        &mut app,
-        Err(Unanswered::Unreached(
-            "recreate-test isn't reachable right now.".into(),
-        )),
-    );
+    // Its reads above were numbered by hand, so any number now is a new one's.
+    app.repository_load.generations.remove(&project_id);
+    unanswered(&mut app);
     assert!(!app.device_ui.open);
     assert!(!app.device_ui.busy);
+    let open = "recreate-test didn't say whether it recreated reporting. This updates once it \
+                answers.";
+    assert_eq!(said(&app).as_deref(), Some(open));
+    assert!(app.repository_load.generations.contains_key(&project_id));
+    assert_eq!(controls(&app), waiting);
+    // It wasn't made, so Recreate is offered again.
+    read(&mut app, Ok(vec![row(&main, "main")]));
     assert_eq!(
-        app.status.as_ref().map(|notice| notice.message.as_str()),
+        said(&app).as_deref(),
         Some("recreate-test didn't recreate reporting. Try again.")
     );
+    assert_eq!(controls(&app), offered);
+    // It was made, which the first read with the device back tells.
+    recreate(&mut app);
+    assert_eq!(said(&app), None);
+    unanswered(&mut app);
+    read(&mut app, Err(disconnected("reset")));
+    assert_eq!(said(&app).as_deref(), Some(open));
+    read(
+        &mut app,
+        Ok(vec![row(&main, "main"), row(&linked, "feat/reporting")]),
+    );
+    assert_eq!(
+        said(&app).as_deref(),
+        Some("Recreated the reporting worktree on feat/reporting.")
+    );
+    assert_eq!(app.missing_checkout(channel), None);
+    let generation = app.repository_load.generations[&project_id];
+    load(&mut app, generation + 1, vec![row(&main, "main")]);
+    assert_eq!(controls(&app), offered);
+
+    // Git lists it while it still checks its files out: the question stays
+    // open, and the project is listed again soon.
+    let due = |app: &mut Cagents| {
+        let due = app.device_ui.unanswered_recreations[&linked].due.unwrap();
+        let before = app.repository_load.generations[&project_id];
+        let wake = |app: &mut Cagents, due| {
+            drop(app.update(Message::Device(Action::RecreationDue {
+                path: linked.clone(),
+                due,
+            })));
+        };
+        wake(app, uuid::Uuid::new_v4());
+        assert_eq!(app.repository_load.generations[&project_id], before);
+        wake(app, due);
+        assert_ne!(app.repository_load.generations[&project_id], before);
+        // It was asked for once.
+        let asked = app.repository_load.generations[&project_id];
+        wake(app, due);
+        assert_eq!(app.repository_load.generations[&project_id], asked);
+    };
+    let locked = |reason: &str| {
+        vec![
+            row(&main, "main"),
+            crate::device_service::NavigationWorktree {
+                locked: true,
+                lock_reason: Some(reason.into()),
+                ..row(&linked, "feat/reporting")
+            },
+        ]
+    };
+    let half_made = || locked("initializing");
+    // Git has had all the time it gets since the worktree was first found
+    // unfinished.
+    let wait_out = |app: &mut Cagents| {
+        let asked = app
+            .device_ui
+            .unanswered_recreations
+            .get_mut(&linked)
+            .unwrap();
+        asked.unfinished_since = Some(
+            asked
+                .unfinished_since
+                .unwrap()
+                .checked_sub(UNFINISHED_RECREATION_LIMIT)
+                .unwrap(),
+        );
+    };
+    let whole = || vec![row(&main, "main"), row(&linked, "feat/reporting")];
+    let made_again = "Recreated the reporting worktree on feat/reporting.";
+    let still = "recreate-test is still recreating reporting. This updates once it's done.";
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(half_made()));
+    assert_eq!(said(&app).as_deref(), Some(still));
+    due(&mut app);
+    read(&mut app, Ok(whole()));
+    assert_eq!(said(&app).as_deref(), Some(made_again));
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+
+    // It was said not to be made just before Git began. A listing that has it
+    // takes that back.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    let denied = "recreate-test didn't recreate reporting. Try again.";
+    assert_eq!(said(&app).as_deref(), Some(denied));
+    due(&mut app);
+    read(&mut app, Ok(whole()));
+    assert_eq!(said(&app), None);
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+
+    // Git was stopped partway: after a while that is said, and the project is
+    // no longer listed for it. How often it was listed meanwhile, for
+    // whatever reason, changes neither that nor what is to come.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(half_made()));
+    let next = app.device_ui.unanswered_recreations[&linked].due;
+    assert!(next.is_some());
+    for _ in 0..20 {
+        read(&mut app, Ok(half_made()));
+    }
+    assert_eq!(said(&app).as_deref(), Some(still));
+    assert_eq!(app.device_ui.unanswered_recreations[&linked].due, next);
+    due(&mut app);
+    wait_out(&mut app);
+    read(&mut app, Ok(half_made()));
+    let stopped = said(&app).unwrap();
+    assert!(stopped.starts_with("recreate-test hasn't finished recreating reporting"));
+    assert!(stopped.contains(&format!(
+        "`git worktree remove -f -f {}` in a terminal in the project's main checkout on \
+         recreate-test. This deletes that folder and everything in it, including anything added \
+         since.",
+        linked.display()
+    )));
+    assert_eq!(app.device_ui.unanswered_recreations[&linked].due, None);
+    // Said once, though the project is still listed now and then.
+    app.resolve_notice(NoticeKey::DeviceRecreate(linked.clone()));
+    read(&mut app, Ok(half_made()));
+    assert_eq!(said(&app), None);
+    // Removed as it says to, it can be recreated again.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    assert_eq!(said(&app), None);
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+    assert_eq!(controls(&app), offered);
+
+    // It was finished after all: nobody is told to delete it any more.
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(half_made()));
+    wait_out(&mut app);
+    read(&mut app, Ok(half_made()));
+    assert!(said(&app).unwrap().contains("git worktree remove"));
+    read(&mut app, Ok(whole()));
+    assert_eq!(said(&app), None);
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+
+    // Git on the device says why it locks a worktree in its own language. It
+    // is waited for alike, but a lock that stays may be someone's, so no
+    // command deletes it.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(locked("initialisiere")));
+    assert_eq!(said(&app).as_deref(), Some(still));
+    due(&mut app);
+    wait_out(&mut app);
+    read(&mut app, Ok(locked("initialisiere")));
+    assert_eq!(
+        said(&app).as_deref(),
+        Some(
+            "The reporting worktree on recreate-test is still locked, so it may be incomplete. \
+             Check its files before you use it."
+        )
+    );
+    read(&mut app, Ok(whole()));
+    assert_eq!(said(&app), None);
+
+    // Recreating another worktree leaves this one's question open, and each
+    // listing answers both.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(half_made()));
+    let other = main.join(".worktrees/billing");
+    let said_of_other = |app: &Cagents| {
+        app.notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::DeviceRecreate(other.clone())))
+            .map(|entry| entry.notice.message.clone())
+    };
+    let mut second = missing;
+    second.path.clone_from(&other);
+    second.branch = Some("feat/billing".into());
+    drop(app.recreate_device_worktree(second));
+    drop(app.update(Message::Device(Action::Recreated {
+        path: other.clone(),
+        result: Err(Unanswered::Unreached(
+            "recreate-test isn't reachable right now.".into(),
+        )),
+    })));
+    assert_eq!(app.device_ui.unanswered_recreations.len(), 2);
+    assert_eq!(said(&app).as_deref(), Some(still));
+    let mut both = whole();
+    both.push(crate::device_service::NavigationWorktree {
+        locked: true,
+        lock_reason: Some("initializing".into()),
+        ..row(&other, "feat/billing")
+    });
+    read(&mut app, Ok(both));
+    assert_eq!(said(&app).as_deref(), Some(made_again));
+    assert_eq!(
+        said_of_other(&app).as_deref(),
+        Some("recreate-test is still recreating billing. This updates once it's done.")
+    );
+    let mut both = whole();
+    both.push(row(&other, "feat/billing"));
+    read(&mut app, Ok(both));
+    assert_eq!(
+        said_of_other(&app).as_deref(),
+        Some("Recreated the billing worktree on feat/billing.")
+    );
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+    read(&mut app, Ok(vec![row(&main, "main")]));
     assert_eq!(controls(&app), offered);
 
     // Any other refusal, such as the branch being checked out elsewhere,
@@ -3285,6 +4082,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     // The project menu's New channel asks for `NewChannel`, which the
     // test delivers itself, since it doesn't run the returned task.
     let channels = app.durable.channels.len();
+    app.notices.clear();
     drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
         project_id,
         worktree_id: None,
@@ -3294,7 +4092,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         !app.device_ui.open,
         "New channel must not open the device tools"
     );
-    assert!(app.status.is_none());
+    assert_eq!(last_notice(&app), None);
     drop(app.update(Message::Sidebar(SidebarAction::NewChannel { project_id })));
     assert!(
         !app.device_ui.open,
@@ -3580,8 +4378,10 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     })));
     assert!(app.project_ui.modal_open());
     app.status = None;
+    app.notices.clear();
+    app.project_ui.let_deletion_question_be_read();
     drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete)));
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     assert!(
         format!("{:?}", app.project_ui).contains("cagents can't save right now"),
         "{:?}",
@@ -3592,13 +4392,14 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     // Remove project asks first, as locally, and says the files stay
     // on the device; nothing opens the device tools.
     app.status = None;
+    app.notices.clear();
     drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
         project_id,
         worktree_id: None,
         command: sidebar::ProjectCommand::Remove,
     })));
     assert!(!app.device_ui.open);
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     assert!(app.project_ui.modal_open());
     assert_eq!(
         project_ui::files_stay(),
@@ -3608,7 +4409,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     // Its buttons answer it here rather than being refused as local work.
     drop(app.update(Message::ProjectUi(project_ui::Action::Dismiss)));
     assert!(!app.project_ui.modal_open());
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     // So does Delete on a selected project row.
     drop(app.update(Message::Sidebar(SidebarAction::DeleteRow(
         sidebar::SelectionRow::Project(project_id),
@@ -3627,7 +4428,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     })));
     drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmRemove)));
     assert!(!app.project_ui.modal_open());
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     assert!(app.project_ui.removing.contains_key(&main.join(".git")));
 
     // Removing it compares the device's paths as the device reported
@@ -3656,6 +4457,12 @@ fn linked_coordinates_preserve_unicode_boundaries_and_clamp_to_the_file() {
         state.content.cursor().position,
         text_editor::Position { line: 1, column: 3 }
     );
+    state.jump_to_fragment("L1-L2");
+    assert_eq!(
+        state.content.cursor().position,
+        text_editor::Position { line: 0, column: 0 }
+    );
+    assert_eq!(state.notice, None);
 }
 
 fn editor_revision(inode: u64) -> FileRevision {
@@ -3673,6 +4480,7 @@ fn acknowledge_editor_save(app: &mut Cagents, durability_error: Option<&str>) {
             revision: Some(editor_revision(generation + 10)),
             durability_error: durability_error.map(str::to_owned),
         })),
+        unsaved: None,
     }));
 }
 
@@ -3688,6 +4496,7 @@ fn loaded_file() -> Cagents {
             text: "original".into(),
             revision: Some(editor_revision(1)),
         })),
+        unsaved: None,
     }));
     assert!(!app.device_ui.dirty());
     app.device_ui.replace_content_text("unsaved draft");
@@ -3714,6 +4523,7 @@ fn files_reloads_the_file_a_copy_saved_by_its_whole_path() {
                 text: "notes".into(),
                 revision: Some(editor_revision(1)),
             })),
+            unsaved: None,
         }));
         assert!(!app.device_ui.busy);
 
@@ -4156,7 +4966,7 @@ fn unsaved_file_blocks_navigation_and_close_until_explicit_save_or_discard() {
     }
     let mut app = loaded_file();
     // Escape follows the application's shared modal cancellation path.
-    drop(app.cancel_form_dialog());
+    drop(app.dismiss_top_modal());
     assert!(app.device_ui.open);
     assert_eq!(app.device_ui.content.text(), "unsaved draft");
     drop(app.update_device(Action::DiscardChanges));
@@ -4429,6 +5239,7 @@ fn a_file_files_cannot_show_offers_this_computers_app() {
                 text: "notes".into(),
                 revision: Some(editor_revision(1)),
             })),
+            unsaved: None,
         }));
         drop(app.update_device(Action::Read("report.pdf".into())));
         // An editor read reports the daemon's refusal as its message
@@ -4436,6 +5247,7 @@ fn a_file_files_cannot_show_offers_this_computers_app() {
         drop(app.update_device(Action::EditorLoaded {
             generation: app.device_ui.generation,
             result: Err(refusal.message().into()),
+            unsaved: None,
         }));
         let refused = app.device_ui.refused.as_ref().expect("shown as refused");
         assert_eq!(refused.name, Path::new("report.pdf"));
@@ -4483,6 +5295,7 @@ fn a_file_files_cannot_show_offers_this_computers_app() {
                 text: "notes".into(),
                 revision: Some(editor_revision(1)),
             })),
+            unsaved: None,
         }));
         assert!(app.device_ui.refused.is_none());
         assert_eq!(app.device_ui.file.as_deref(), Some(Path::new("notes.txt")));
@@ -4493,6 +5306,7 @@ fn a_file_files_cannot_show_offers_this_computers_app() {
     drop(app.update_device(Action::EditorLoaded {
         generation: app.device_ui.generation,
         result: Err("No such file or directory (os error 2)".into()),
+        unsaved: None,
     }));
     assert!(app.device_ui.refused.is_none());
     assert_eq!(
@@ -4606,6 +5420,84 @@ fn a_failed_copy_withdraws_its_progress_from_the_window() {
     );
 }
 
+/// The process waits for a copy's read of the device, which can take half an
+/// hour for a large file, so closing the pane it was opened from ends that one
+/// and leaving the window ends them all.
+#[test]
+fn a_copy_ends_with_the_pane_that_asked_and_with_the_window() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.open_utility_card(CardKind::Automations));
+    let first = app.workspace.focused().unwrap();
+    drop(app.open_utility_card(CardKind::Work));
+    let second = app.workspace.focused().unwrap();
+    assert_ne!(first, second);
+    for (path, askers) in [
+        ("/remote/first.mkv", vec![first]),
+        ("/remote/both.mkv", vec![first, second]),
+        ("/remote/second.mkv", vec![second]),
+    ] {
+        for asker in askers {
+            drop(app.open_device_file_in_system(path.into(), Some(asker)));
+        }
+    }
+    let opened = |app: &Cagents, name: &str| {
+        let (id, open) = app
+            .external_opens
+            .device_file_opens
+            .iter()
+            .find(|(_, open)| open.source.path().ends_with(name))
+            .unwrap();
+        (*id, open.fetch.token())
+    };
+    let (closed, closed_read) = opened(&app, "first.mkv");
+    let (_, shared_read) = opened(&app, "both.mkv");
+    let (_, other_read) = opened(&app, "second.mkv");
+    let refresh = app.external_opens.copy_refreshes.token();
+
+    drop(app.update(Message::CloseCard(first)));
+    drop(app.update(Message::CommitClose(first)));
+    assert!(
+        !app.card_state(first)
+            .is_some_and(|state| state.existence.is_open())
+    );
+    assert!(closed_read.is_cancelled());
+    assert!(
+        !app.external_opens.device_file_opens.contains_key(&closed)
+            && !app.notices.has(NoticeKey::DeviceFileOpen(closed)),
+        "nothing says it is still on its way"
+    );
+    assert!(!shared_read.is_cancelled(), "the other pane asked too");
+    assert!(!other_read.is_cancelled() && !refresh.is_cancelled());
+
+    drop(app.close_application(None));
+    assert!(shared_read.is_cancelled() && other_read.is_cancelled());
+    assert!(refresh.is_cancelled());
+}
+
+/// A copy whose pane closes just as it arrives has nobody to open it, so it
+/// doesn't stay in the cache.
+#[tokio::test]
+async fn a_copy_that_arrives_after_its_pane_closed_is_removed() {
+    use cosmic::iced::futures::StreamExt as _;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let cache = tempfile::tempdir().unwrap();
+    let folder = cache.path().join("copy");
+    std::fs::create_dir(&folder).unwrap();
+    let copy = folder.join("video.mkv");
+    std::fs::write(&copy, "video").unwrap();
+    let task = app.device_file_fetched(
+        uuid::Uuid::new_v4(),
+        Ok(Box::new(super::file_ui::Fetched {
+            copy,
+            save_back: None,
+        })),
+    );
+    let mut stream = iced::runtime::task::into_stream(task).expect("the copy is removed");
+    while stream.next().await.is_some() {}
+    assert!(!folder.exists());
+    assert!(cache.path().exists());
+}
+
 fn fail_device_save(app: &mut Cagents, message: &str, outcome_unknown: bool) {
     drop(app.update_device(Action::SaveFailed {
         generation: app.device_ui.generation,
@@ -4627,6 +5519,7 @@ fn a_legacy_file_keeps_selection_but_cannot_be_edited_until_reopened() {
             text: "legacy text".into(),
             revision: None,
         })),
+        unsaved: None,
     }));
     drop(app.update_device(Action::Edit(text_editor::Action::SelectAll)));
     assert_eq!(
@@ -4648,6 +5541,7 @@ fn a_legacy_file_keeps_selection_but_cannot_be_edited_until_reopened() {
             text: "after upgrade".into(),
             revision: Some(editor_revision(1)),
         })),
+        unsaved: None,
     }));
     drop(app.update_device(Action::Edit(text_editor::Action::SelectAll)));
     drop(app.update_device(Action::Edit(text_editor::Action::Edit(
@@ -4735,7 +5629,7 @@ fn verification_can_recognize_a_prior_save_that_published_while_a_retry_was_wait
 
     assert_eq!(
         app.device_ui.unconfirmed_save.as_ref().unwrap().submissions,
-        HashSet::from([blake3::hash(b"unsaved draft")])
+        [blake3::hash(b"unsaved draft")]
     );
 
     drop(app.update_device(Action::Save));
@@ -4942,7 +5836,7 @@ fn device_windows_offer_to_resume_the_devices_conversations() {
         assert!(resume(&app.palette_entries()));
         assert!(
             chrome_ui::new_tab_choices()
-                .any(|(_, _, kind, _)| matches!(kind, chrome_ui::NewTab::Resume))
+                .any(|(_, kind, _)| matches!(kind, chrome_ui::NewTab::Resume))
         );
         let root = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -4973,8 +5867,7 @@ fn device_windows_offer_to_resume_the_devices_conversations() {
     let mut app = super::super::tests::context_inspector_test_app(false);
     assert!(resume(&app.palette_entries()));
     assert!(
-        chrome_ui::new_tab_choices()
-            .any(|(_, _, kind, _)| matches!(kind, chrome_ui::NewTab::Resume))
+        chrome_ui::new_tab_choices().any(|(_, kind, _)| matches!(kind, chrome_ui::NewTab::Resume))
     );
     // A device's folder exists there, not here: it is gone only once the
     // device says so.
@@ -5666,6 +6559,75 @@ fn a_created_device_worktree_waits_for_its_own_listing() {
     assert_eq!(app.active_workspace.as_deref(), Some(linked.as_path()));
 }
 
+/// Device tools delete a worktree the sidebar doesn't list yet in the same
+/// dialog as its row would, once the device has listed it. No name reaches
+/// Git unasked.
+#[test]
+fn a_device_worktree_named_before_its_listing_is_asked_about() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let project = ListedProject::install(&mut app);
+    let linked = project.main.join(".worktrees/topic");
+    let remove = |app: &mut Cagents, directory: &Path, name: &str| {
+        app.device_ui.open = true;
+        app.device_ui.busy = false;
+        app.device_ui.directory = directory.to_path_buf();
+        drop(app.update_device(Action::Git(GitOperation::RemoveWorktree {
+            name: name.into(),
+        })));
+        assert!(app.device_ui.pending.is_none(), "{name}");
+    };
+    let row = |path: &Path, branch: &str| crate::device_service::NavigationWorktree {
+        path: path.to_path_buf(),
+        branch: Some(format!("refs/heads/{branch}")),
+        ..Default::default()
+    };
+    let list = |app: &mut Cagents, worktrees| {
+        let generation = app.repository_load.generations[&project.id];
+        drop(app.device_project_loaded(
+            project.id,
+            generation,
+            Ok(crate::device_service::Navigation {
+                repository: project.key.clone(),
+                worktrees,
+            }),
+        ));
+        assert!(app.device_ui.entering.is_none());
+    };
+
+    // Neither a name that can't be one nor a folder that is no open project
+    // reads anything; the tools stay and say why.
+    for (directory, name) in [
+        (project.main.as_path(), "../topic"),
+        (Path::new("/srv/device-only/elsewhere"), "topic"),
+    ] {
+        remove(&mut app, directory, name);
+        assert!(app.device_ui.open, "{name}");
+        assert!(app.device_ui.notice.take().is_some(), "{name}");
+        assert!(app.device_ui.entering.is_none(), "{name}");
+    }
+
+    // A name the device doesn't list either is only said to be missing.
+    let workspace_before = app.active_workspace.clone();
+    remove(&mut app, &project.main, "topic");
+    assert!(!app.device_ui.open);
+    assert!(app.sidebar_model.project(project.id).unwrap().reloading);
+    list(&mut app, vec![row(&project.main, "main")]);
+    assert!(!app.project_ui.modal_open());
+    assert!(noticed(
+        &app,
+        "The device lists no worktree with this name in the project."
+    ));
+
+    remove(&mut app, &project.main, " topic ");
+    assert!(!app.project_ui.modal_open());
+    list(
+        &mut app,
+        vec![row(&project.main, "main"), row(&linked, "topic")],
+    );
+    assert!(app.project_ui.modal_open());
+    assert_eq!(app.active_workspace, workspace_before);
+}
+
 #[test]
 fn choosing_a_project_on_a_device_closes_once_the_project_opens() {
     const CHILD: &str = "CAGENTS_TEST_REMOTE_CHOOSE_PROJECT";
@@ -5951,8 +6913,17 @@ fn dismissing_the_device_menu_returns_to_its_control() {
         "already closed"
     );
     drop(app.update_device(Action::Menu(true)));
+    drop(app.update_chrome(chrome_ui::Action::Close));
+    assert!(!app.device_menu_open(), "a press outside");
+    drop(app.update_device(Action::Menu(true)));
     let task = app.update_device(Action::Menu(false));
-    assert_eq!(task_focuses(task, &control), (false, true), "outside");
+    assert_eq!(task_focuses(task, &control), (true, false), "its control");
+    let task = app.update_device(Action::Menu(false));
+    assert_eq!(
+        task_focuses(task, &control),
+        (false, true),
+        "already closed"
+    );
 }
 
 #[test]
@@ -6503,6 +7474,7 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
     // Lost before the window notices the outage: as far as it knows, the
     // device answers, so the failure is the project's.
     app.status = None;
+    app.notices.clear();
     lose(&mut app, website, 3);
     assert_eq!(
         stand_in(&app, website).as_deref(),
@@ -6513,12 +7485,12 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
     // notice saying the same is withdrawn.
     drop(app.update(away()));
     assert_eq!(stand_in(&app, website).as_deref(), Some("waiting: studio"));
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     // A read lost during the outage waits from the start, and raises no
     // notice beside the banner; the probe losing it again changes nothing.
     lose(&mut app, notes, 3);
     assert_eq!(stand_in(&app, notes).as_deref(), Some("waiting: studio"));
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     lose(&mut app, notes, 4);
     assert_eq!(stand_in(&app, notes).as_deref(), Some("waiting: studio"));
     // One project had been failing on its own before the outage.
@@ -6559,6 +7531,51 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
         stand_in(&app, second).as_deref(),
         Some("failed: Project directory is unavailable")
     );
+}
+
+/// What was said about a lost project before the window noticed the outage
+/// is taken back from the notices, where an earlier update filed it: the
+/// banner and the row say it now. Any other notice stands.
+#[test]
+fn the_outage_banner_withdraws_lost_projects_filed_notices() {
+    let (mut app, ids) = device_projects(&["website", "notes", "broken"]);
+    let [website, notes, broken] = ids[..] else {
+        unreachable!()
+    };
+    app.sidebar_model.device = Some("studio".into());
+    let failures = [
+        (
+            broken,
+            ReadFailure::Failed("Project directory is unavailable".into()),
+        ),
+        (website, disconnected("reset")),
+        (notes, disconnected("reset")),
+    ];
+    for (project_id, failure) in failures {
+        app.repository_load.generations.insert(project_id, 1);
+        drop(app.update(Message::DeviceProjectLoaded {
+            project_id,
+            generation: 1,
+            result: Err(failure),
+        }));
+    }
+    let filed = |app: &Cagents| {
+        (
+            [website, notes].map(|project| app.notices.has(NoticeKey::ProjectLost(project))),
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message == "Project directory is unavailable"),
+        )
+    };
+    assert_eq!(filed(&app), ([true, true], true));
+
+    drop(app.update(Message::DaemonHealth(
+        crate::daemon_health::State::Unreachable {
+            since: std::time::SystemTime::now(),
+        },
+    )));
+    assert_eq!(filed(&app), ([false, false], true));
+    assert!(app.status.is_none(), "{:?}", app.status);
 }
 
 /// Another project answering means the device is back, so a lost one is
@@ -6605,6 +7622,7 @@ fn dirty_tracks_edits_undo_save_and_reload_without_recomputing_on_reads() {
             text: "alpha\nbeta".into(),
             revision: Some(editor_revision(1)),
         })),
+        unsaved: None,
     }));
     assert!(!app.device_ui.dirty());
     assert_eq!(app.device_ui.dirty_recomputes, 0);
@@ -6666,6 +7684,7 @@ fn dirty_tracks_edits_undo_save_and_reload_without_recomputing_on_reads() {
             text: "alpha\nbeta?\ngamma".into(),
             revision: Some(editor_revision(3)),
         })),
+        unsaved: None,
     }));
     assert!(!app.device_ui.dirty());
     assert_eq!(app.device_ui.dirty_recomputes, after_save);
@@ -6852,4 +7871,327 @@ fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
         app.status.as_ref().unwrap().message,
         format!("Port {there} on links-test opens as port {here} on this computer.")
     );
+}
+
+/// Opens `file` of `directory`, which holds `text` on the device, as the
+/// worker that reads it answers.
+fn read_in_files(app: &mut Cagents, directory: &std::path::Path, file: &str, text: &str) {
+    app.device_ui.open = true;
+    app.device_ui.directory = directory.to_owned();
+    drop(app.update_device(Action::Read(file.into())));
+    let loaded = editor_loaded(
+        app.device_ui.generation,
+        &device_place(directory.join(file)),
+        Ok(editor::Loaded {
+            text: text.into(),
+            revision: Some(editor_revision(1)),
+        }),
+    );
+    drop(app.update_device(loaded));
+}
+
+fn type_in_files(app: &mut Cagents, typed: char) {
+    drop(app.update_device(Action::Edit(text_editor::Action::Edit(
+        text_editor::Edit::Insert(typed),
+    ))));
+}
+
+/// Waits until the open file's unsaved text is on disk.
+fn keep_files_edits(app: &mut Cagents) {
+    assert!(app.device_ui.copy_due);
+    let kept = app.update_device(Action::KeepUnsaved);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            use iced::futures::StreamExt as _;
+            let mut writes = iced::runtime::task::into_stream(kept).expect("a copy is written");
+            while writes.next().await.is_some() {}
+        });
+}
+
+/// Runs `edits` in a window of a device's that is then killed, and goes on in
+/// the next window of that device with the same copies. `None` where the test
+/// `name` ran in another process.
+fn after_a_killed_window(name: &str, edits: impl FnOnce()) -> Option<tempfile::TempDir> {
+    const COPIES: &str = "CAGENTS_TEST_UNSAVED_FILES_EDITS";
+    let choose_device = || {
+        crate::device::save(crate::device::Device {
+            name: "files-test".into(),
+            host: "build-host".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("files-test")).unwrap();
+    };
+    if let Some(copies) = std::env::var_os(COPIES) {
+        choose_device();
+        unsaved::keep_in(copies.into());
+        edits();
+        // SAFETY: a signal to this process, which nothing runs after.
+        unsafe { libc::raise(libc::SIGKILL) };
+        unreachable!("the window was killed");
+    }
+    if crate::repository_widget::test_support::isolated_test(name) {
+        return None;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    let killed = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(COPIES, copies.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&killed.status),
+        Some(libc::SIGKILL),
+        "{}",
+        String::from_utf8_lossy(&killed.stderr)
+    );
+    choose_device();
+    unsaved::keep_in(copies.path().to_owned());
+    Some(copies)
+}
+
+/// Unsaved edits in Files are there when the file is opened again after the
+/// window was killed, also once another form took the dialog's place and
+/// closed it over them.
+#[test]
+fn unsaved_edits_in_files_survive_a_kill() {
+    let Some(_copies) = after_a_killed_window(
+        "app::device_ui::tests::unsaved_edits_in_files_survive_a_kill",
+        type_in_files_behind_a_worktree_form,
+    ) else {
+        return;
+    };
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let project = ListedProject::install(&mut app);
+    let path = project.main.join("notes.txt");
+    let left = || unsaved::find_other_than("", None, &device_place(path.clone()));
+    assert_eq!(
+        unsaved::find_other_than("", None, &unsaved::Place::new(None, path.clone())),
+        None,
+        "this computer's file of that path isn't the one edited"
+    );
+    read_in_files(&mut app, &project.main, "notes.txt", "alpha");
+    assert_eq!(app.device_ui.content.text(), "!alpha");
+    assert!(app.device_ui.dirty());
+    assert_eq!(app.device_ui.edited_other, None);
+    // A save that fails leaves them to the next window.
+    drop(app.update_device(Action::Save));
+    drop(app.update_device(Action::SaveFailed {
+        generation: app.device_ui.generation,
+        failure: FileSaveFailure {
+            message: "The device is out of space.".into(),
+            outcome_unknown: false,
+        },
+    }));
+    assert!(app.device_ui.dirty());
+    assert!(left().is_some());
+    // Saved, they are nobody's edits any more.
+    drop(app.update_device(Action::Save));
+    assert!(left().is_some());
+    acknowledge_editor_save(&mut app, None);
+    assert!(!app.device_ui.dirty());
+    assert_eq!(left(), None);
+}
+
+/// Types into a file in Files, has the worktree form take its place and
+/// close it, and waits until the text is kept.
+fn type_in_files_behind_a_worktree_form() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let project = ListedProject::install(&mut app);
+    read_in_files(&mut app, &project.main, "notes.txt", "alpha");
+    type_in_files(&mut app, '!');
+    drop(app.open_device_branch_worktree(WorktreeSource {
+        project_id: project.id,
+        repository: project.key.clone(),
+        main: project.main.clone(),
+        base: "main".into(),
+        branch: "topic".into(),
+        folder: "topic".into(),
+        recreates: None,
+    }));
+    drop(app.update_device(Action::CreateWorktreeFromBranch));
+    drop(app.update_device(Action::Loaded {
+        generation: app.device_ui.generation,
+        result: Ok(Reply::WorktreeCreated {
+            path: project.main.join(".worktrees/topic"),
+        }),
+    }));
+    assert!(!app.device_ui.open && app.device_ui.dirty());
+    keep_files_edits(&mut app);
+}
+
+/// Text typed in Files while a save of it was on its way is an edit of what
+/// that save put on the device, and nothing to warn about.
+#[test]
+fn text_typed_in_files_during_a_save_goes_over_what_was_saved() {
+    let directory = std::path::Path::new("/remote/project");
+    let Some(_copies) = after_a_killed_window(
+        "app::device_ui::tests::text_typed_in_files_during_a_save_goes_over_what_was_saved",
+        || {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            read_in_files(&mut app, directory, "notes.txt", "alpha");
+            type_in_files(&mut app, '!');
+            drop(app.update_device(Action::Save));
+            type_in_files(&mut app, '?');
+            assert!(app.device_ui.saving());
+            keep_files_edits(&mut app);
+        },
+    ) else {
+        return;
+    };
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    read_in_files(&mut app, directory, "notes.txt", "!alpha");
+    assert_eq!(app.device_ui.content.text(), "!?alpha");
+    assert!(app.device_ui.dirty());
+    assert_eq!(app.device_ui.edited_other, None);
+}
+
+/// An update has the text of an open file on disk before the window goes, also
+/// what was typed a moment ago, and that of a file in Files which another form
+/// closed over. It waits for a save that is on its way.
+#[test]
+fn an_update_keeps_the_unsaved_text_of_open_files() {
+    use crate::repository_widget::RepositoryRuntime;
+    let directory = std::path::Path::new("/remote/project");
+    let Some(_copies) = after_a_killed_window(
+        "app::device_ui::tests::an_update_keeps_the_unsaved_text_of_open_files",
+        || {
+            let mut app = super::super::tests::context_inspector_test_app(true);
+            let state = tempfile::tempdir().unwrap();
+            super::super::tests::window_close::attach_writer(&mut app, state.path());
+            let card = app.workspace.focused().unwrap();
+            let pane = RepositoryRuntime::dirty_fixture(card);
+            app.cards
+                .insert(card, CardRuntime::Repository(Box::new(pane)));
+            read_in_files(&mut app, directory, "notes.txt", "alpha");
+            type_in_files(&mut app, '!');
+            app.device_ui.open = false;
+            let answer = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(super::super::tests::navigation_saves::prepare_update(
+                    &mut app,
+                ));
+            assert_eq!(answer, "ok");
+
+            app.window_exit.cancel_update_prepare();
+            app.device_ui.open = true;
+            drop(app.update_device(Action::Save));
+            app.device_ui.open = false;
+            assert!(app.device_ui.saving());
+            assert!(app.window_update_blocker().is_some());
+        },
+    ) else {
+        return;
+    };
+    let left =
+        |place: &unsaved::Place| unsaved::find_other_than("", None, place).map(|left| left.text);
+    assert_eq!(
+        left(&device_place(directory.join("notes.txt"))).as_deref(),
+        Some("!alpha")
+    );
+    let card = CardId::new();
+    let pane = RepositoryRuntime::dirty_fixture(card);
+    let path = pane
+        .descriptor
+        .worktree
+        .join(pane.selected_path().expect("the open file"));
+    assert_eq!(left(&device_place(path)).as_deref(), Some("unsaved\n"));
+}
+
+/// Edits of another version of the file say so until they are saved or
+/// discarded, also once the window that brought them back was killed too.
+#[test]
+fn files_says_that_the_file_is_not_the_version_that_was_edited() {
+    let directory = std::path::Path::new("/remote/project");
+    let Some(copies) = after_a_killed_window(
+        "app::device_ui::tests::files_says_that_the_file_is_not_the_version_that_was_edited",
+        || {
+            // It found edits of "older" and was killed before they were
+            // dealt with.
+            let copies = std::env::var_os("CAGENTS_TEST_UNSAVED_FILES_EDITS").unwrap();
+            let place = device_place(directory.join("notes.md"));
+            unsaved::leave_for_test(copies.as_ref(), &place, "older", "# Mine");
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            read_in_files(&mut app, directory, "notes.md", "newer");
+            type_in_files(&mut app, '!');
+            keep_files_edits(&mut app);
+        },
+    ) else {
+        return;
+    };
+    let older = blake3::hash(b"older");
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    read_in_files(&mut app, directory, "notes.md", "newer");
+    assert_eq!(app.device_ui.content.text(), "!# Mine");
+    assert!(app.device_ui.dirty() && app.device_ui.preview.is_some());
+    assert_eq!(app.device_ui.edited_other, Some(older));
+    // Neither being refused to leave nor editing on changes that.
+    drop(app.update_device(Action::Close));
+    type_in_files(&mut app, '?');
+    assert!(app.device_ui.open);
+    assert_eq!(app.device_ui.edited_other, Some(older));
+
+    drop(app.update_device(Action::DiscardChanges));
+    assert_eq!(app.device_ui.content.text(), "newer");
+    assert_eq!(app.device_ui.edited_other, None);
+    read_in_files(&mut app, directory, "notes.md", "newer");
+    assert_eq!(app.device_ui.content.text(), "newer");
+    assert!(!app.device_ui.dirty());
+
+    // Saved over the newer version, they are what the device holds.
+    let place = device_place(directory.join("kept.txt"));
+    unsaved::leave_for_test(copies.path(), &place, "older", "mine");
+    read_in_files(&mut app, directory, "kept.txt", "newer");
+    assert_eq!(app.device_ui.edited_other, Some(older));
+    drop(app.update_device(Action::Save));
+    acknowledge_editor_save(&mut app, None);
+    assert!(!app.device_ui.dirty());
+    assert_eq!(app.device_ui.edited_other, None);
+}
+
+/// A name that can't be used is said once typing pauses, and not at each key
+/// that makes it so or repairs it.
+#[test]
+fn a_device_name_that_cannot_be_used_is_said_once_typing_pauses() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.device_ui.open = true;
+    app.device_ui.configure = true;
+    let mut listener = super::super::tests::Listener::new();
+    let mut typed = |name: &str, millis| {
+        app.device_ui.config_name = name.to_owned();
+        listener.hears(app.device_dialog(), Duration::from_millis(millis))
+    };
+    let nothing: [&str; 0] = [];
+    assert_eq!(typed("", 1_000), nothing);
+    for name in ["build!", "build", "build!", "build!!"] {
+        assert_eq!(typed(name, 100), nothing, "{name}");
+    }
+    assert_eq!(
+        typed("build!!", 1_000),
+        ["Use up to 16 letters, digits, - or _."]
+    );
+    assert_eq!(typed("build", 100), nothing);
+}
+
+/// Staying on this device takes the question away with its buttons, and the
+/// keyboard goes back to the pane.
+#[test]
+fn staying_on_a_device_returns_the_keyboard_to_the_pane() {
+    use super::super::tests::Keyboard;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.update(Message::AccountUi(account_ui::Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let pane = app.workspace.focused().expect("the pane is open");
+    let pane = app.card_keyboard_focus(pane);
+    app.device_ui.asked_switch = Some("fixture-device".into());
+    let mut keyboard = Keyboard::new(&mut app);
+    // Its button goes with the banner, and leaves the keyboard nowhere.
+    keyboard.update(Message::Device(Action::StayOnDevice));
+    assert_eq!(keyboard.focused(), Some(pane));
 }

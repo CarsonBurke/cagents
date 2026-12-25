@@ -238,6 +238,8 @@ pub enum Concern {
 pub struct Summary {
     pub unread: usize,
     pub working: usize,
+    /// Those of `working` whose turn was asked to stop.
+    pub stopping: usize,
     /// Conversations whose last run went wrong, however; `crashed` and
     /// `cut_off` count those that did not simply fail.
     pub failed: usize,
@@ -251,6 +253,8 @@ pub struct Summary {
     pub approval: usize,
     pub plan: usize,
     pub question: usize,
+    /// Those of `question` that a web page asks rather than an agent.
+    pub pages: usize,
     pub limited: usize,
     /// Agents that do nothing themselves while something they left running
     /// goes on; see [`State::Background`].
@@ -269,6 +273,7 @@ impl Summary {
         Self {
             unread: usize::from(unread),
             working: usize::from(working),
+            stopping: 0,
             failed: usize::from(concern == Some(Concern::Failed)),
             crashed: 0,
             cut_off: 0,
@@ -277,6 +282,7 @@ impl Summary {
             approval: usize::from(activity == Some(ActivityState::Approval)),
             plan: usize::from(activity == Some(ActivityState::Plan)),
             question: usize::from(activity == Some(ActivityState::Question)),
+            pages: 0,
             limited: 0,
             background: usize::from(activity.is_some_and(ActivityState::runs_in_background)),
             left_running: usize::from(activity == Some(ActivityState::LeftRunning)),
@@ -286,9 +292,18 @@ impl Summary {
     /// A card of which `evidence` is known, with its unread news.
     pub fn of(evidence: Evidence, unread: bool, concern: Option<Concern>) -> Self {
         Self::card(evidence.activity, unread, concern)
+            .stopping(evidence.stopping)
             .failing(evidence.failure)
             .limited(evidence.limited)
             .requesting(evidence.requesting)
+    }
+
+    /// A card whose turn was asked to stop. It works until that turn ends.
+    pub fn stopping(mut self, stopping: bool) -> Self {
+        if stopping {
+            self.stopping = self.working;
+        }
+        self
     }
 
     /// A card whose last run went wrong and was not dealt with since, read or
@@ -325,6 +340,7 @@ impl Summary {
     pub fn limited(mut self, limited: bool) -> Self {
         if limited {
             self.working = 0;
+            self.stopping = 0;
             self.background = 0;
             self.left_running = 0;
             self.failed = 0;
@@ -343,6 +359,16 @@ impl Summary {
         if requesting {
             self.waiting = 1;
             self.approval = 1;
+        }
+        self
+    }
+
+    /// A browser pane whose page waits for the user to answer it.
+    pub fn page_asking(mut self, asking: bool) -> Self {
+        if asking {
+            self.waiting = 1;
+            self.question = 1;
+            self.pages = 1;
         }
         self
     }
@@ -409,6 +435,7 @@ impl Summary {
     pub fn without_work(self) -> Self {
         Self {
             working: 0,
+            stopping: 0,
             background: 0,
             left_running: 0,
             ..self
@@ -448,6 +475,7 @@ impl Summary {
     pub fn union(&mut self, other: Self) {
         self.unread = self.unread.max(other.unread);
         self.working = self.working.max(other.working);
+        self.stopping = self.stopping.max(other.stopping).min(self.working);
         self.failed = self.failed.max(other.failed);
         // As the kinds of wait below: one failure is told one way.
         self.crashed = self.crashed.max(other.crashed).min(self.failed);
@@ -465,6 +493,7 @@ impl Summary {
             .question
             .max(other.question)
             .min(self.waiting - self.approval - self.plan);
+        self.pages = self.pages.max(other.pages).min(self.question);
         self.limited = self.limited.max(other.limited);
         self.background = self.background.max(other.background);
         self.left_running = self
@@ -476,6 +505,7 @@ impl Summary {
     pub fn add(&mut self, other: Self) {
         self.unread += other.unread;
         self.working += other.working;
+        self.stopping += other.stopping;
         self.failed += other.failed;
         self.crashed += other.crashed;
         self.cut_off += other.cut_off;
@@ -484,6 +514,7 @@ impl Summary {
         self.approval += other.approval;
         self.plan += other.plan;
         self.question += other.question;
+        self.pages += other.pages;
         self.limited += other.limited;
         self.background += other.background;
         self.left_running += other.left_running;
@@ -494,15 +525,21 @@ impl Summary {
     /// wait and of failure stay a part of those left, so one `other` names
     /// without its kind is not said again by its kind.
     pub(super) fn without(self, other: Self) -> Self {
+        let working = self.working.saturating_sub(other.working);
         let waiting = self.waiting.saturating_sub(other.waiting);
         let approval = self.approval.saturating_sub(other.approval).min(waiting);
         let plan = self.plan.saturating_sub(other.plan).min(waiting - approval);
+        let question = self
+            .question
+            .saturating_sub(other.question)
+            .min(waiting - approval - plan);
         let failed = self.failed.saturating_sub(other.failed);
         let crashed = self.crashed.saturating_sub(other.crashed).min(failed);
         let background = self.background.saturating_sub(other.background);
         Self {
             unread: self.unread.saturating_sub(other.unread),
-            working: self.working.saturating_sub(other.working),
+            working,
+            stopping: self.stopping.saturating_sub(other.stopping).min(working),
             failed,
             crashed,
             cut_off: self
@@ -513,10 +550,8 @@ impl Summary {
             waiting,
             approval,
             plan,
-            question: self
-                .question
-                .saturating_sub(other.question)
-                .min(waiting - approval - plan),
+            question,
+            pages: self.pages.saturating_sub(other.pages).min(question),
             limited: self.limited.saturating_sub(other.limited),
             background,
             left_running: self
@@ -529,6 +564,7 @@ impl Summary {
     pub(super) fn remove(&mut self, other: Self) {
         self.unread -= other.unread;
         self.working -= other.working;
+        self.stopping -= other.stopping;
         self.failed -= other.failed;
         self.crashed -= other.crashed;
         self.cut_off -= other.cut_off;
@@ -537,9 +573,20 @@ impl Summary {
         self.approval -= other.approval;
         self.plan -= other.plan;
         self.question -= other.question;
+        self.pages -= other.pages;
         self.limited -= other.limited;
         self.background -= other.background;
         self.left_running -= other.left_running;
+    }
+
+    /// What the mark of `state` says where it stands for this summary alone.
+    /// One that is stopping has the mark of work, but is not called working.
+    pub fn label(self, state: State) -> &'static str {
+        if state == State::Working && self.stopping != 0 && self.stopping == self.working {
+            Standing::Stopping.words()
+        } else {
+            state.look().label
+        }
     }
 
     /// The summary in words, each count with its noun, so it reads on its
@@ -564,8 +611,16 @@ impl Summary {
             }
             parts.push(plan);
         }
-        if self.question != 0 {
-            parts.push(agents(self.question, State::Question));
+        let asking = self.question.saturating_sub(self.pages);
+        if asking != 0 {
+            parts.push(agents(asking, State::Question));
+        }
+        if self.pages != 0 {
+            parts.push(counted(
+                self.pages,
+                "web page",
+                &State::Question.in_sentence(),
+            ));
         }
         let unnamed = self
             .waiting
@@ -595,8 +650,16 @@ impl Summary {
                 "with unread updates of unknown outcome",
             ));
         }
-        if self.working != 0 {
-            parts.push(agents(self.working, State::Working));
+        let working = self.working.saturating_sub(self.stopping);
+        if working != 0 {
+            parts.push(agents(working, State::Working));
+        }
+        if self.stopping != 0 {
+            parts.push(counted(
+                self.stopping,
+                "agent",
+                &Standing::Stopping.in_sentence(),
+            ));
         }
         if self.unread != 0 {
             let plural = if self.unread == 1 { "" } else { "s" };
@@ -604,6 +667,64 @@ impl Summary {
         }
         if self.background != 0 {
             parts.push(agents(self.background, State::Background));
+        }
+        parts.join(", ")
+    }
+
+    /// The summary for a single pane (such as a workspace tab), without counts
+    /// or container nouns: `"Unread"` instead of `"1 unread chat"`, `"Working"`
+    /// instead of `"1 agent working"`.
+    pub fn pane_description(self) -> String {
+        let mut parts = Vec::new();
+        if self.approval != 0 {
+            parts.push(State::Approval.look().label);
+        }
+        if self.plan != 0 {
+            parts.push(State::Plan.look().label);
+        }
+        let asking = self.question.saturating_sub(self.pages);
+        if asking != 0 {
+            parts.push(State::Question.look().label);
+        }
+        if self.pages != 0 {
+            parts.push("Web page waiting for your answer");
+        }
+        let unnamed = self
+            .waiting
+            .saturating_sub(self.approval + self.plan + self.question);
+        if unnamed != 0 {
+            parts.push(State::Waiting.look().label);
+        }
+        for (count, failure) in [
+            (
+                self.failed.saturating_sub(self.crashed + self.cut_off),
+                Failure::Failed,
+            ),
+            (self.crashed, Failure::Crashed),
+            (self.cut_off, Failure::CutOff),
+        ] {
+            if count != 0 {
+                parts.push(failure.label());
+            }
+        }
+        if self.limited != 0 {
+            parts.push(State::Limited.look().label);
+        }
+        if self.unconfirmed != 0 {
+            parts.push(State::Unconfirmed.look().label);
+        }
+        let working = self.working.saturating_sub(self.stopping);
+        if working != 0 {
+            parts.push(State::Working.look().label);
+        }
+        if self.stopping != 0 {
+            parts.push(Standing::Stopping.words());
+        }
+        if self.unread != 0 {
+            parts.push("Unread");
+        }
+        if self.background != 0 {
+            parts.push(State::Background.look().label);
         }
         parts.join(", ")
     }
@@ -736,6 +857,30 @@ mod tests {
             ..Summary::default()
         };
         assert_eq!(one.without(unnamed), Summary::default());
+    }
+
+    /// One that is stopping still works, and is counted apart from those
+    /// nobody stopped.
+    #[test]
+    fn a_stopping_agent_is_work_under_its_own_name() {
+        let working = Summary::card(Some(ActivityState::Working), false, None);
+        let stopping = working.stopping(true);
+        assert_eq!(stopping.state(), Some(State::Working));
+        assert_eq!(stopping.in_progress(), 1);
+        assert_eq!(stopping.without_work(), Summary::default());
+        let idle = Summary::card(Some(ActivityState::Idle), false, None);
+        assert_eq!(idle.stopping(true), idle, "that stop is over");
+        let mut channel = stopping;
+        channel.add(working);
+        assert_eq!(channel.description(), "1 agent working, 1 agent stopping");
+        assert_eq!(channel.label(State::Working), "Working");
+        assert_eq!(channel.without(stopping), working);
+        assert_eq!(channel.without(working), stopping);
+        channel.remove(working);
+        assert_eq!(channel, stopping);
+        // Two panes of one conversation, of which one was told of the stop.
+        channel.union(working);
+        assert_eq!(channel.description(), "1 agent stopping");
     }
 
     /// Finished and unread is news, not something the person has to do.
@@ -1029,6 +1174,28 @@ mod tests {
         );
     }
 
+    /// A page that waits on its dialog has the mark of a question, and no
+    /// total calls it an agent.
+    #[test]
+    fn a_page_waiting_for_an_answer_is_marked_as_a_question_but_is_no_agent() {
+        let page = Summary::default().page_asking(true);
+        assert_eq!(page.state(), Some(State::Question));
+        assert!(page.waits_on_user() && page.needs_attention());
+        assert_eq!(page.description(), "1 web page waiting for your answer");
+        let agent = Summary::card(Some(ActivityState::Question), false, None);
+        let mut channel = agent;
+        channel.add(page);
+        assert_eq!(
+            channel.description(),
+            "1 agent waiting for your answer, 1 web page waiting for your answer"
+        );
+        assert_eq!(channel.without(agent), page);
+        assert_eq!(channel.without(page), agent);
+        channel.remove(page);
+        assert_eq!(channel, agent);
+        assert_eq!(Summary::default().page_asking(false), Summary::default());
+    }
+
     /// An agent that left something running is not one the user has to look
     /// at, so news, work and every mark of a problem stand before it; and
     /// its mark says what the state's own words say everywhere else.
@@ -1097,20 +1264,73 @@ mod tests {
                 for (limited, requesting) in
                     [(false, false), (false, true), (true, false), (true, true)]
                 {
-                    let evidence = Evidence {
-                        activity,
-                        requesting,
-                        failure,
-                        limited,
-                        ..Evidence::default()
-                    };
-                    assert_eq!(
-                        State::of_standing(evidence.standing()),
-                        Summary::of(evidence, false, None).state(),
-                        "{evidence:?}"
-                    );
+                    for stopping in [false, true] {
+                        let evidence = Evidence {
+                            activity,
+                            requesting,
+                            failure,
+                            limited,
+                            stopping,
+                            ..Evidence::default()
+                        };
+                        let standing = evidence.standing();
+                        let summary = Summary::of(evidence, false, None);
+                        assert_eq!(
+                            State::of_standing(standing),
+                            summary.state(),
+                            "{evidence:?}"
+                        );
+                        if matches!(standing, Standing::Working | Standing::Stopping) {
+                            assert_eq!(summary.label(State::Working), standing.words());
+                            assert_eq!(
+                                summary.description(),
+                                format!("1 agent {}", standing.in_sentence()),
+                                "{evidence:?}"
+                            );
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn pane_description_omits_counts_for_single_tabs() {
+        let unread = Summary {
+            unread: 1,
+            ..Summary::default()
+        };
+        assert_eq!(unread.description(), "1 unread chat");
+        assert_eq!(unread.pane_description(), "Unread");
+
+        let working_and_unread = Summary {
+            working: 1,
+            unread: 1,
+            ..Summary::default()
+        };
+        assert_eq!(working_and_unread.pane_description(), "Working, Unread");
+
+        let stopping = Summary {
+            working: 1,
+            stopping: 1,
+            ..Summary::default()
+        };
+        assert_eq!(stopping.pane_description(), "Stopping");
+
+        let failed = Summary {
+            failed: 1,
+            cut_off: 1,
+            unread: 1,
+            ..Summary::default()
+        };
+        assert_eq!(failed.pane_description(), "Cut off, Unread");
+
+        let page = Summary {
+            waiting: 1,
+            question: 1,
+            pages: 1,
+            ..Summary::default()
+        };
+        assert_eq!(page.pane_description(), "Web page waiting for your answer");
     }
 }

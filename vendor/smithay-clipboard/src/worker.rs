@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::io::Result;
 use std::marker::PhantomData;
 use std::time::Instant;
 
@@ -23,12 +24,15 @@ pub fn spawn<T: 'static + Send + Clone>(
     std::thread::Builder::new().name(name).spawn(move || worker_impl(display, rx_chan)).ok()
 }
 
+/// Told whether a store could set the selection.
+pub type StoreReply = Box<dyn FnOnce(Result<()>) + Send>;
+
 /// Clipboard worker thread command.
 pub enum Command<T> {
     /// Loads data for the first available mime type in the provided list.
     Load { allowed: Cow<'static, [MimeType]>, target: Target, deadline: Instant, reply: ReadReply },
-    /// Store Data with the given mime types.
-    Store(Box<dyn AsMimeTypes + Send>, Target),
+    /// Store Data with the given mime types, answering whoever asked.
+    Store(Box<dyn AsMimeTypes + Send>, Target, Option<StoreReply>),
     #[cfg(feature = "dnd")]
     /// Init DnD
     DndRequest(DndRequest<T>),
@@ -58,8 +62,11 @@ fn worker_impl<T: 'static + Clone>(connection: Connection, rx_chan: Channel<Comm
             if let channel::Event::Msg(event) = event {
                 match event {
                     Command::Exit => state.exit = true,
-                    Command::Store(data, target) => {
-                        state.store_selection(target, data);
+                    Command::Store(data, target, reply) => {
+                        let stored = state.store_selection(target, data);
+                        if let Some(reply) = reply {
+                            reply(stored);
+                        }
                     },
                     Command::Load { allowed, target, deadline, reply } => {
                         state.load(target, &allowed, deadline, reply);

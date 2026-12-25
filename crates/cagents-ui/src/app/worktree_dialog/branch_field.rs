@@ -77,29 +77,52 @@ impl WorktreeDialog {
         self.suggested = None;
     }
 
-    /// The branches offered under `field`, unless it names a Linear issue.
+    /// The field branches are offered under and those branches, unless it
+    /// names a Linear issue.
+    pub(super) fn offered(&self) -> Option<(WorktreeField, &[String])> {
+        self.suggested
+            .as_ref()
+            .filter(|_| self.checkout_notice.is_none())
+            .filter(|(field, _)| {
+                *field != WorktreeField::Branch || !self.draft.awaits_or_has_issue()
+            })
+            .map(|(field, names)| (*field, names.as_slice()))
+    }
+
+    /// The branches (and tags, for the Base field) offered under `field`.
     pub(super) fn suggestions(
         &self,
         field: WorktreeField,
         editable: bool,
     ) -> Option<Element<'_, Message>> {
-        let (_, names) = self
-            .suggested
-            .as_ref()
-            .filter(|(of, _)| *of == field && self.checkout_notice.is_none())
-            .filter(|_| field != WorktreeField::Branch || !self.draft.awaits_or_has_issue())?;
+        let (_, names) = self.offered().filter(|(of, _)| *of == field)?;
+        let is_tag = |name: &str| {
+            field == WorktreeField::Base && self.refs.as_ref().is_some_and(|refs| refs.is_tag(name))
+        };
+        let has_tags = names.iter().any(|name| is_tag(name));
+        let all_tags = has_tags && names.iter().all(|name| is_tag(name));
+        let heading = if all_tags {
+            "Tags"
+        } else if has_tags {
+            "Existing branches & tags"
+        } else {
+            "Existing branches"
+        };
         let rows = names.iter().enumerate().map(|(index, name)| {
-            crate::ui_controls::list_row(Some(Icon::Branch), name.as_str())
+            let mut row = crate::ui_controls::list_row(Some(Icon::Branch), name.as_str())
                 .id(widget::Id::from(format!(
                     "dialog.worktree.suggestion.{index}"
                 )))
                 .dense()
-                .on_press_maybe(editable.then(|| Message::PickWorktreeBranch(field, name.clone())))
-                .into()
+                .on_press_maybe(editable.then(|| Message::PickWorktreeBranch(field, name.clone())));
+            if is_tag(name) {
+                row = row.trailing(design::caption("tag"));
+            }
+            row.into()
         });
         Some(
             widget::column::with_capacity(names.len() + 1)
-                .push(design::caption("Existing branches"))
+                .push(design::caption(heading))
                 .extend(rows)
                 .into(),
         )
@@ -178,5 +201,39 @@ mod tests {
             dialog.edit(WorktreeField::Branch, text.into());
             assert_eq!(dialog.suggested, None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_tag_is_suggested_for_base_and_picks_cleanly() {
+        use crate::repository::test_fixture::git::{git, service};
+
+        let (root, mut dialog) = dialog();
+        git(root.path(), &["tag", "v1.2.0"]);
+        dialog.refs = Some(Box::new(
+            service()
+                .worktree_refs(root.path(), &CancellationToken::new())
+                .unwrap(),
+        ));
+
+        dialog.edit(WorktreeField::Branch, "v1".into());
+        assert_eq!(dialog.suggested, None, "tags are not offered as checkouts");
+
+        dialog.edit(WorktreeField::Base, "v1".into());
+        assert_eq!(
+            dialog.suggested,
+            Some((WorktreeField::Base, vec!["v1.2.0".into()]))
+        );
+        assert!(dialog.suggestions(WorktreeField::Base, true).is_some());
+        drop(dialog.pick_branch(WorktreeField::Base, "v1.2.0".into()));
+        assert_eq!(dialog.draft.base, "v1.2.0");
+        assert_eq!(dialog.suggested, None);
+
+        dialog.edit(WorktreeField::Branch, "hotfix".into());
+        assert_eq!(
+            dialog.outcome().map(|outcome| outcome.start),
+            Some(crate::repository::WorktreeStart::NewBranch {
+                base: "tag v1.2.0".into(),
+            })
+        );
     }
 }

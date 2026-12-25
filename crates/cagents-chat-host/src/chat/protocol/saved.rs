@@ -3,6 +3,8 @@ use crate::digest::sha256_hex;
 use crate::fs_safety::{self, ResolveError, Root};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashMap,
     ffi::{CString, OsStr, OsString},
@@ -79,9 +81,21 @@ impl Source {
     }
 }
 
+/// See [`super::save_facts_in_this_test`].
+#[cfg(any(test, feature = "test-support"))]
+pub(super) static IN_THIS_TEST: AtomicBool = AtomicBool::new(false);
+
+fn saves_nothing() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if IN_THIS_TEST.load(Ordering::Relaxed) {
+        return false;
+    }
+    cfg!(test) || crate::test_binary::is_test_binary()
+}
+
 pub(super) fn root() -> Option<PathBuf> {
     // Tests, including other crates' harnesses, supply their own private roots.
-    if cfg!(test) || crate::test_binary::is_test_binary() {
+    if saves_nothing() {
         return None;
     }
     Some(crate::instance::project_dirs()?.data_local_dir().to_owned())
