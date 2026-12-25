@@ -231,6 +231,9 @@ impl Runtime {
             Some(chat::SideQuestion::unavailable(provider))
         } else if self.snapshot.read_only_reason.is_some() {
             Some("This chat is read-only, so it can't answer a side question.".into())
+        } else if self.reconnects_quietly() {
+            // The pane shows no steps, as the chat is back in a moment.
+            Some("This chat is reconnecting by itself. Ask again in a moment.".into())
         } else if (self.provider_stopped() && !self.can_send_after_idle_resume())
             || self.disconnected
         {
@@ -272,9 +275,14 @@ impl Runtime {
 impl Cagents {
     /// Asks the draft's `/btw` question, beside whatever the conversation is
     /// doing. Nothing is queued: the answer does not wait for a turn.
+    ///
+    /// Unlike a message, it goes before its leaving the composer is on disk,
+    /// and nothing records it as on its way: no window after this one shows
+    /// its answer, so one opened after a kill does better to have it to ask
+    /// again.
     pub(super) fn ask_side_question(&mut self, target: Target) -> Task<Message> {
         let fresh_available = self.chat_offers_fresh_conversation(target.card);
-        let starting = self.chat_start_pending(target.card);
+        let starting = self.chat_start_refuses_sending(target.card);
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };

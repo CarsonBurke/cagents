@@ -15,6 +15,8 @@ pub use crate::pinned_process::PinnedProcess;
 pub use crate::pinned_process::{PeerCredentials, peer_credentials};
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod codex_temp;
+#[cfg(target_os = "linux")]
+pub mod for_good;
 pub mod holder_registry;
 #[cfg(feature = "host")]
 pub mod hosted_work;
@@ -77,6 +79,11 @@ use crate::{instance, terminal_ipc::SOCKET_FILE_NAME};
 /// How the daemon exits when only a newer release can use the saved projects and
 /// chats. Its reason goes to a standard error nobody reads.
 pub const NEWER_STORE_EXIT: u8 = 3;
+/// The process that starts the daemon again when it ends unasked, as its name
+/// and its first argument. Tools find the daemon by its process name, so this
+/// has another one. It stays the same in every version, since an update finds
+/// the supervisor of an older or newer one by it.
+pub const SUPERVISOR_NAME: &std::ffi::CStr = c"cagents-keeper";
 
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 const PRIVATE_FILE_MODE: u32 = 0o600;
@@ -274,6 +281,17 @@ impl RuntimePaths {
             lock: instance::daemon_lock_in(&base),
             directory,
         })
+    }
+
+    /// Whether no daemon has served here yet. The lock and the identity in it
+    /// outlive every daemon, but not the runtime directory, which goes at a
+    /// reboot and may go as its person logs out. Whoever starts a daemon can
+    /// have made the lock before it.
+    pub fn is_unserved(&self) -> bool {
+        match fs::symlink_metadata(&self.lock) {
+            Ok(lock) => lock.is_file() && lock.len() == 0,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
     }
 }
 
@@ -1704,6 +1722,10 @@ pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 }
 
 pub fn read_boot_id() -> io::Result<BootId> {
+    static CACHED: std::sync::OnceLock<BootId> = std::sync::OnceLock::new();
+    if let Some(boot) = CACHED.get() {
+        return Ok(boot.clone());
+    }
     let value = kernel_boot_id()?;
     let value = value.trim();
     if value.is_empty() || value.len() > 128 {
@@ -1712,7 +1734,9 @@ pub fn read_boot_id() -> io::Result<BootId> {
             "kernel boot ID is empty or implausibly long",
         ));
     }
-    Ok(BootId::new(value))
+    let boot = BootId::new(value);
+    let _ = CACHED.set(boot.clone());
+    Ok(boot)
 }
 
 /// The kernel's identifier for the current boot, which changes on every boot.

@@ -125,9 +125,6 @@ case $VARIANT in
         CHECKSUM_NAME=SHA256SUMS
         SIZE_NAME=cagents-$VERSION-sizes.txt
         EXTRA_DEPENDS=', libegl1'
-        # Keep for one release after retiring cagents-browserless so dpkg
-        # upgrades coordinate cleanly with any running browserless daemon.
-        OTHER_PACKAGE=cagents-browserless
         BINARIES="$BINARIES ceditor"
         ;;
     *) fail "unknown package variant: $VARIANT" ;;
@@ -791,8 +788,6 @@ for phase in preinst prerm; do
     sed \
         -e "s|@MODE@|$mode|g" \
         -e "s|@PACKAGE_NAME@|$PACKAGE_NAME|g" \
-        -e "s|@OTHER_PACKAGE@|$OTHER_PACKAGE|g" \
-        -e "s|@PROTOCOL_VERSION@|$PROTOCOL_VERSION|g" \
         "$ROOT_DIR/packaging/cagents-package-lifecycle" > "$DEB_ROOT/DEBIAN/$phase"
     chmod 0755 "$DEB_ROOT/DEBIAN/$phase"
 done

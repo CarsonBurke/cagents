@@ -187,7 +187,27 @@ impl Homes {
     pub fn mark_released(&self, provider: Provider, key: Uuid) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
 
-        crate::secure_file::prepare_private_directory(&self.provider_directory(provider))?;
+        self.mark_released_with_sync(provider, key, |file, directory| {
+            file.sync_all()?;
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(directory)?
+                .sync_all()
+        })
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn mark_released_with_sync(
+        &self,
+        provider: Provider,
+        key: Uuid,
+        sync: impl FnOnce(&fs::File, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let directory = self.provider_directory(provider);
+        crate::secure_file::prepare_private_directory(&directory)?;
         let marker = self.released_marker(provider, key);
         match fs::OpenOptions::new()
             .write(true)
@@ -196,16 +216,25 @@ impl Homes {
             .mode(0o600)
             .open(&marker)
         {
-            Ok(_) => Ok(()),
+            Ok(file) => sync(&file, &directory),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if fs::symlink_metadata(&marker)?.is_file() {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
+                if !fs::symlink_metadata(&marker)?.is_file() {
+                    return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "expected a regular released-home marker",
-                    ))
+                    ));
                 }
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                    .open(&marker)?;
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected a regular released-home marker",
+                    ));
+                }
+                sync(&file, &directory)
             }
             Err(error) => Err(error),
         }
@@ -1163,5 +1192,67 @@ mod tests {
         assert_eq!(fs::metadata(&unknown_home).unwrap().uid(), unsafe {
             libc::geteuid()
         });
+    }
+
+    #[test]
+    fn mark_released_syncs_marker_and_parent_directory_before_returning() {
+        let directory = tempfile::tempdir().unwrap();
+        let homes = Homes::at(directory.path().join("accounts"));
+        let key = Uuid::new_v4();
+        let mut synced_parent = None;
+        homes
+            .mark_released_with_sync(Provider::Claude, key, |file, parent| {
+                file.sync_all()?;
+                fs::File::open(parent)?.sync_all()?;
+                synced_parent = Some(parent.to_path_buf());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            synced_parent,
+            Some(directory.path().join("accounts/claude"))
+        );
+        assert!(homes.is_released(Provider::Claude, key));
+
+        let direct_key = Uuid::new_v4();
+        homes.mark_released(Provider::Codex, direct_key).unwrap();
+        homes.mark_released(Provider::Codex, direct_key).unwrap();
+        assert!(homes.is_released(Provider::Codex, direct_key));
+
+        let failed_key = Uuid::new_v4();
+        let error = homes
+            .mark_released_with_sync(Provider::Claude, failed_key, |_, _| {
+                Err(io::Error::other("injected sync failure"))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("injected sync failure"));
+
+        // Retrying after a sync failure hits AlreadyExists, reopens the regular
+        // marker, and must still invoke sync and propagate errors.
+        let retry_error = homes
+            .mark_released_with_sync(Provider::Claude, failed_key, |_, _| {
+                Err(io::Error::other("injected retry sync failure"))
+            })
+            .unwrap_err();
+        assert!(
+            retry_error
+                .to_string()
+                .contains("injected retry sync failure")
+        );
+
+        let mut retried_parent = None;
+        homes
+            .mark_released_with_sync(Provider::Claude, failed_key, |file, parent| {
+                file.sync_all()?;
+                fs::File::open(parent)?.sync_all()?;
+                retried_parent = Some(parent.to_path_buf());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            retried_parent,
+            Some(directory.path().join("accounts/claude"))
+        );
+        assert!(homes.is_released(Provider::Claude, failed_key));
     }
 }

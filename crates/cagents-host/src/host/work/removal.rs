@@ -48,7 +48,7 @@ pub(super) struct Subject {
 #[derive(Clone, Copy)]
 pub(super) enum Care<'a> {
     /// The person, or an agent with Full approvals, who saw its plan.
-    Accepted,
+    Accepted(super::super::worktree_removal::RemovalCaller),
     /// Nobody: this must still allow it once nothing new can start in the
     /// worktree, and Git's own check for changed and untracked files has to
     /// agree. It goes only while all in it is as this found it.
@@ -79,9 +79,14 @@ impl Handle {
         Ok(subject.plan(inspection))
     }
 
-    pub(super) fn remove(&self, host: &SharedHost, removal: &Removal) -> Result<Removed, String> {
+    pub(super) fn remove_for(
+        &self,
+        host: &SharedHost,
+        removal: &Removal,
+        caller: super::super::worktree_removal::RemovalCaller,
+    ) -> Result<Removed, String> {
         let subject = self.subject(host, &removal.scope, &removal.item)?;
-        self.remove_judged(host, &subject, removal, Care::Accepted)
+        self.remove_judged(host, &subject, removal, Care::Accepted(caller))
     }
 
     /// Removes the worktree of `subject` as `removal` asks, if it still is
@@ -95,9 +100,12 @@ impl Handle {
     ) -> Result<Removed, String> {
         use crate::worktree_cleanup::{FencedTarget, remove_fenced, survey_unless};
         let request = &subject.request;
-        let cancellation = match care {
-            Care::Accepted => &self.0.cancellation,
-            Care::Unattended { cancellation, .. } => cancellation,
+        let (cancellation, caller) = match care {
+            Care::Accepted(caller) => (&self.0.cancellation, caller),
+            Care::Unattended { cancellation, .. } => (
+                cancellation,
+                super::super::worktree_removal::RemovalCaller::Unknown,
+            ),
         };
         // From here no session starts inside the worktree.
         let reservation = super::super::worktree_removal::Reservation::install(host, &request.path)
@@ -105,10 +113,10 @@ impl Handle {
         if reservation.path() != request.path {
             return Err(CHANGED.into());
         }
-        reservation.ensure_unoccupied(host)?;
+        reservation.ensure_unoccupied_for(host, caller)?;
         reservation.ensure_no_processes()?;
         let allowed = match care {
-            Care::Accepted => None,
+            Care::Accepted(_) => None,
             Care::Unattended { allows, .. } => Some(allows()?),
         };
         let inspection =
@@ -134,7 +142,7 @@ impl Handle {
         let mut checked = Err(CHANGED.into());
         let removed = remove_fenced(
             target,
-            || reservation.ensure_unoccupied(host),
+            || reservation.ensure_unoccupied_for(host, caller),
             || {
                 // The reservation, not control admission, keeps sessions out,
                 // and holds off a daemon upgrade or shutdown until it is over.
@@ -148,7 +156,7 @@ impl Handle {
                     checked = Ok(found);
                     if removal.keep != Keep::Discard {
                         match care {
-                            Care::Accepted => discards::ensure_none_or_discard(&request.path),
+                            Care::Accepted(_) => discards::ensure_none_or_discard(&request.path),
                             Care::Unattended { .. } => discards::ensure_none(&request.path),
                         }?;
                     }
@@ -162,7 +170,7 @@ impl Handle {
                     )
                     .map_err(|error| match error {
                         ContentError::Changed => CHANGED.into(),
-                        ContentError::Abandoned(_) if matches!(care, Care::Accepted) => {
+                        ContentError::Abandoned(_) if matches!(care, Care::Accepted(_)) => {
                             format!("{error}. `--discard` {DISCARDING}")
                         }
                         error => error.to_string(),
@@ -174,7 +182,7 @@ impl Handle {
                 checked
             },
             |aside| super::super::worktree_removal::ensure_left(aside, &[]),
-            matches!(care, Care::Accepted),
+            matches!(care, Care::Accepted(_)),
         );
         if let Err(error) = removed {
             // What stopped it may be that the daemon is about to stop.
@@ -340,6 +348,33 @@ impl Handle {
             },
             merged_pull_request,
         ))
+    }
+
+    /// Fetches the remotes of every project `scope` covers and invalidates
+    /// their last full scan so a following fresh board read sees the updated
+    /// remote refs.
+    pub(in crate::host) fn fetch_scope(
+        &self,
+        host: &SharedHost,
+        scope: &Scope,
+    ) -> Result<(), String> {
+        let projects = self.resolve(host, scope)?;
+        for project in projects {
+            self.fetch(&project.repository)?;
+            {
+                let mut shared = self.shared();
+                if let Some(tracked) = shared.projects.get_mut(&project.repository) {
+                    tracked
+                        .pending
+                        .get_or_insert_with(Default::default)
+                        .references = true;
+                    tracked.last_full_scan = None;
+                    tracked.fetched_at_scan = tracked.scans_started;
+                }
+            }
+            self.0.scanner.notify();
+        }
+        Ok(())
     }
 
     fn fetch(&self, worktree: &Path) -> Result<(), String> {

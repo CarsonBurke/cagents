@@ -531,7 +531,7 @@ impl Runtime {
                 .outgoing()
                 .any(|outgoing| outgoing.in_transcript())
             || self.choosing_attachments()
-            || self.disconnected
+            || (self.disconnected && !self.reconnects_quietly())
             || self.provider_stopped()
         {
             return None;
@@ -2856,7 +2856,10 @@ impl Runtime {
                                 || snapshot.history_loading
                                 || self.paging() == Some(Page::Latest)
                                 || self.deferred_page == Some(HistoryNavigation::Latest)))
-                        || {
+                        || (edge != scroll::Edge::Start
+                            && self.scroll_memory.unread(self.selected_subagent.as_deref())
+                            && self.opening_pending(selected, content_width))
+                        || self.preparation.error().is_none() && {
                             let items = selected
                                 .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice());
                             match edge {
@@ -3195,10 +3198,7 @@ impl Runtime {
         if self.closed_elsewhere {
             content.push(self.closed_draft_controls(transitioning));
         } else if waiting_for_workspace
-            && (self.view_refused.is_some()
-                || self.capacity_refused()
-                || self.identity_refused()
-                || self.missing_cli_failed())
+            && (self.view_refused.is_some() || self.capacity_refused() || self.identity_refused())
         {
             content.push(design::caption(WAITING_FOR_WORKSPACE).into());
         } else if self.view_refused.is_some() {
@@ -3237,14 +3237,18 @@ impl Runtime {
                     .on_press_maybe(enabled.then(|| action(Action::MoveDraftToNewChat(target))))
                     .into(),
             );
-        } else if let Some(provider) = self
-            .missing_cli_provider()
-            .filter(|_| !waiting_for_account_home)
-        {
-            content.push(self.missing_cli_controls(provider, transitioning, missing_cli_action));
+        } else if let Some(provider) = self.missing_cli_provider() {
+            content.push(self.missing_cli_controls(
+                provider,
+                transitioning,
+                missing_cli_action,
+                waiting_for_account_home,
+                waiting_for_workspace,
+            ));
         } else if !waiting_for_account_home
             && (self.start_blocked.is_some()
-                || ((self.disconnected || (self.provider_stopped() && !self.silently_parked()))
+                || (((self.disconnected && !self.reconnects_quietly())
+                    || (self.provider_stopped() && !self.silently_parked()))
                     && self.auth_error().is_none()))
         {
             content.push(self.stopped_controls(

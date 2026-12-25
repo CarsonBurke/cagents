@@ -81,8 +81,10 @@ use continuity::*;
 pub use continuity::{
     OwnedCodexListener, is_account_recovery, is_confirmed_identity_update,
     is_first_stable_identity_update, is_prepared_resume, is_retained_resume_commit,
-    is_retained_resume_successor, is_unstarted_resume_successor, is_upgrade_identity_learning,
-    is_upgrade_recovery, recorded_codex_socket, runs_elsewhere, valid_acp_session_id,
+    is_retained_resume_successor, is_unnamed_successor, is_unstarted_resume_successor,
+    is_upgrade_identity_learning, is_upgrade_recovery, recorded_codex_socket,
+    requires_uuid_session_id, runs_elsewhere, supports_retained_json_lines, valid_acp_session_id,
+    valid_retained_session_id,
 };
 mod file_change;
 #[allow(unused_imports)]
@@ -513,10 +515,10 @@ impl Recovery {
     }
 }
 
-/// The daemon's refusal of a retained Claude conversation whose earlier
+/// The daemon's refusal of a retained conversation whose earlier
 /// process ended without recording its close. Only a later boot proves that
 /// process gone.
-pub const UNPROVEN_OWNER_REFUSAL: &str = "This conversation's earlier Claude process ended without recording its close, and cagents cannot prove that nothing else still holds the conversation, so nothing was started in its place. It can be reopened after you restart the computer it runs on.";
+pub const UNPROVEN_OWNER_REFUSAL: &str = "This conversation's earlier process ended without recording its close, and cagents cannot prove that nothing else still holds the conversation, so nothing was started in its place. It can be reopened after you restart the computer it runs on.";
 
 /// How the daemon's refusal begins for a conversation whose restart after an
 /// update failed and was stopped again. Nothing of it runs and nothing was
@@ -550,10 +552,14 @@ pub const OWNERSHIP_CHANGING: &str =
 
 impl StartFailure {
     /// Whether the daemon refused this only for the moment, because it is
-    /// still bringing the chat up ([`OWNERSHIP_CHANGING`]). An attach-only
-    /// attempt adds its own words after the daemon's.
+    /// still bringing the chat up ([`OWNERSHIP_CHANGING`]) or taking it over
+    /// from the daemon before it. An attach-only attempt adds its own words
+    /// after the daemon's.
     pub fn is_ownership_changing(&self) -> bool {
-        self.recovery == Recovery::Retry && self.message.starts_with(OWNERSHIP_CHANGING)
+        self.recovery == Recovery::Retry
+            && [OWNERSHIP_CHANGING, crate::terminal_ipc::DAEMON_TAKING_OVER]
+                .iter()
+                .any(|refusal| self.message.starts_with(refusal))
     }
 
     pub fn retry(message: impl Into<String>) -> Self {
@@ -1016,22 +1022,17 @@ impl Session {
             NativeContinuity::ReconnectOnly => true,
             NativeContinuity::RetainedClaudeActor { protocol } => {
                 *protocol == NativeContinuity::RETAINED_ACTOR_PROTOCOL
-                    && matches!(
-                        self.launch.provider,
-                        Provider::Claude | Provider::Omp | Provider::Antigravity | Provider::Muse
-                    )
+                    && supports_retained_json_lines(self.launch.provider)
                     && self.owned_codex_listener.is_none()
                     && self
                         .proof
                         .as_ref()
                         .is_some_and(crate::model::HostSessionProof::is_complete)
-                    && self.launch.session_id.as_ref().is_none_or(|id| {
-                        if self.launch.provider == Provider::Muse {
-                            !id.is_empty() && id.len() <= 1024
-                        } else {
-                            uuid::Uuid::parse_str(id).is_ok()
-                        }
-                    })
+                    && self
+                        .launch
+                        .session_id
+                        .as_ref()
+                        .is_none_or(|id| valid_retained_session_id(self.launch.provider, id))
             }
             NativeContinuity::Durable { provider_version } => {
                 self.owns_codex_listener()

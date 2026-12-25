@@ -1532,3 +1532,46 @@ fn duplicate_invalid_branch_pins_follow_the_exact_checkout() {
         Some("legacy-\u{fffd}".into());
     assert!(!tracked.live_pin(&key));
 }
+
+#[test]
+fn pre_fetch_in_flight_full_scan_does_not_mark_last_full_scan_fresh() {
+    let handle = polling_handle();
+    let repository = PathBuf::from("/repo");
+    let id = {
+        let mut shared = handle.shared();
+        let tracked = shared.track(&repository, "repo", 0, None);
+        tracked.scans_started = 2;
+        tracked.scanning = true;
+        tracked.last_full_scan = None;
+        tracked.fetched_at_scan = tracked.scans_started;
+        tracked.id
+    };
+
+    let job = |sequence| Job {
+        repository: repository.clone(),
+        id,
+        previous: None,
+        change: git_watch::Change::default(),
+        full: true,
+        in_use: Arc::default(),
+        hints: Arc::default(),
+        sequence,
+    };
+
+    // An in-flight full scan started before the fetch must not make
+    // `last_full_scan` fresh when it finishes afterwards.
+    handle.publish(job(2), Ok(scan::Local::default()));
+    assert!(
+        handle.shared().projects[&repository]
+            .last_full_scan
+            .is_none()
+    );
+
+    // A full scan started after the fetch marks `last_full_scan` fresh.
+    handle.publish(job(3), Ok(scan::Local::default()));
+    assert!(
+        handle.shared().projects[&repository]
+            .last_full_scan
+            .is_some()
+    );
+}

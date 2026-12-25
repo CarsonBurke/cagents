@@ -5,9 +5,9 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
-    Registry, automation_chat_detached, decode, encode, keep_channel, open_launch, read_automation,
-    read_definition, read_firing, settle_item, steward_queue, still_current, work_target,
-    write_automation, write_firing,
+    Registry, agent_over_stored, automation_chat_detached, decode, keep_channel, open_launch,
+    read_automation, read_definition, read_firing, settle_item, steward_queue, still_current,
+    work_target, write_automation, write_firing,
 };
 use crate::{
     agent_execution::{Accepted, Agent, Origin, Run, State},
@@ -80,7 +80,7 @@ impl Registry {
         )
         .map_err(|error| error.to_string())?;
         tx.execute(
-            "UPDATE agent_runs SET request=json_remove(request,'$.pre_launch_claim') WHERE id=?1",
+            "UPDATE agent_runs SET request=CASE WHEN json_valid(request) THEN json_remove(request,'$.pre_launch_claim') ELSE request END WHERE id=?1",
             [run.id.to_string()],
         )
         .map_err(|error| error.to_string())?;
@@ -212,7 +212,7 @@ impl Registry {
         agent.spec.account = Some(on.account.clone());
         tx.execute(
             "UPDATE agents SET record=?2 WHERE id=?1",
-            params![agent.id.to_string(), encode(&agent)?],
+            params![agent.id.to_string(), agent_over_stored(&tx, &agent)?],
         )
         .map_err(|error| error.to_string())?;
         firing.account = Some(on.clone());
@@ -246,7 +246,7 @@ impl Registry {
         agent.console = None;
         tx.execute(
             "UPDATE agents SET record=?2,session_id=NULL WHERE id=?1",
-            params![agent.id.to_string(), encode(&agent)?],
+            params![agent.id.to_string(), agent_over_stored(&tx, &agent)?],
         )
         .map_err(|error| error.to_string())?;
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])

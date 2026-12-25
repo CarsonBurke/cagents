@@ -271,7 +271,11 @@ fn an_agent_cut_off_is_told_of_unless_it_goes_on_by_itself() {
     let shown = [(source.id, CUT_OFF.to_owned())];
     assert_eq!(told(), shown);
 
-    registry.lock().unwrap().cut_off_agent_runs(now()).unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .cut_off_agent_runs(now(), |_| false)
+        .unwrap();
     assert_eq!(told(), shown, "nothing would start it");
     host.services().set_mailbox(Some(undriven(&host)));
     assert_eq!(told(), []);

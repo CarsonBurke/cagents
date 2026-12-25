@@ -147,7 +147,7 @@ impl PaneState {
 /// The panes whose inspectors the user opened or closed, or which started
 /// closed beside another on the same worktree, as a window view saves them.
 /// Every other pane follows the default.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Choices {
     pub(super) opened: Vec<CardId>,
@@ -321,19 +321,11 @@ impl PaneInspectors {
     /// cards `known` says still exist and can have an inspector.
     pub(super) fn choices(&self, known: impl Fn(CardId) -> bool) -> Choices {
         let mut choices = Choices::default();
-        let chosen = self
-            .panes
-            .iter()
-            .filter(|(_, pane)| pane.chosen)
-            .map(|(card, pane)| (*card, pane.open))
-            .chain(self.restored.iter().map(|(card, open)| (*card, *open)));
-        for (card, open) in chosen {
-            if known(card) {
-                if open {
-                    choices.opened.push(card);
-                } else {
-                    choices.closed.push(card);
-                }
+        for (card, open) in self.chosen(known) {
+            if open {
+                choices.opened.push(card);
+            } else {
+                choices.closed.push(card);
             }
         }
         for list in [&mut choices.opened, &mut choices.closed] {
@@ -341,6 +333,14 @@ impl PaneInspectors {
             list.dedup();
         }
         choices
+    }
+
+    fn chosen(&self, known: impl Fn(CardId) -> bool) -> impl Iterator<Item = (CardId, bool)> {
+        (self.panes.iter())
+            .filter(|(_, pane)| pane.chosen)
+            .map(|(card, pane)| (*card, pane.open))
+            .chain(self.restored.iter().map(|(card, open)| (*card, *open)))
+            .filter(move |(card, _)| known(*card))
     }
 
     /// Starts `copy`, a pane split from `source`, with `source`'s inspector
@@ -1183,6 +1183,17 @@ impl Cagents {
     pub(super) fn saved_inspector_choices(&self) -> Choices {
         self.pane_inspectors
             .choices(|card| self.keep_inspector_choice(card))
+    }
+
+    /// A number that stays the same while [`Self::saved_inspector_choices`]
+    /// does.
+    pub(super) fn inspector_choices_stamp(&self) -> u64 {
+        use std::hash::BuildHasher;
+        let hasher = foldhash::fast::FixedState::default();
+        (self
+            .pane_inspectors
+            .chosen(|card| self.keep_inspector_choice(card)))
+        .fold(0, |all, choice| all.wrapping_add(hasher.hash_one(choice)))
     }
 
     fn keep_inspector_choice(&self, card: CardId) -> bool {

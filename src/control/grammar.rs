@@ -469,6 +469,17 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: ChatCommand,
     },
+    /// Update cagents to its newest release.
+    #[command(
+        after_help = "Your chats, agents and terminals carry on. Windows close and open again. If the new version doesn't start, the one you have comes back."
+    )]
+    Update {
+        /// Update to this release instead of the newest.
+        version: Option<String>,
+        /// Go back to the version you had before.
+        #[arg(long, conflicts_with = "version")]
+        back: bool,
+    },
     /// Manage the background service, which keeps chats and terminals running.
     Daemon {
         #[command(subcommand)]
@@ -496,6 +507,11 @@ pub enum TopCommand {
         #[arg(help = "Detached update job ID.")]
         job_id: String,
     },
+    /// Go on with this version where a package manager put it over a running
+    /// one.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    FinishPackageUpgrade,
     /// Finish an accepted Linux application update after the updater exits.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -564,6 +580,10 @@ pub enum TopCommand {
         #[arg(help = "Link target current must still hold.")]
         expect_current: PathBuf,
     },
+    /// Answer another computer's questions about updating cagents here, one
+    /// JSON object per line (used by SSH).
+    #[command(hide = true)]
+    Network,
     /// Save, close and reopen every window with this installation's executables.
     #[command(hide = true)]
     RestartWindows {
@@ -1790,5 +1810,67 @@ mod tests {
                 command: CandidateCommand::Create { description, .. }
             } if description.description.as_deref() == Some("- item")
         ));
+    }
+    #[test]
+    fn agent_spawn_help_describes_directory_and_channel_defaults() {
+        let error = Cli::parse_arguments(["cagents", "agent", "spawn", "--help"]).unwrap_err();
+        assert_eq!(error.kind(), ClapErrorKind::DisplayHelp);
+        let help = error
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for expected in [
+            "defaults to the one containing the agent's directory, or --channel's project when --directory is omitted outside any open project",
+            "defaults to --worktree or --channel's bound worktree (unless --project names another project), else the current directory when inside the chosen project, else the --project path or the chosen project's main checkout",
+            "Without --directory, a channel bound to a worktree starts there unless --project names another project; without --project either, an unbound channel starts in its project's main checkout from outside any open project",
+        ] {
+            assert!(help.contains(expected), "missing {expected:?} in: {help}");
+        }
+    }
+
+    #[test]
+    fn work_rm_landed_accepts_fetch_and_still_rejects_single_item_flags() {
+        let parse = |arguments: &[&str]| {
+            Cli::parse_arguments(std::iter::once("cagents").chain(arguments.iter().copied()))
+        };
+        let parsed = parse(&["work", "rm", "--landed", "--fetch", "--dry-run"])
+            .expect("--landed --fetch --dry-run parses");
+        assert!(matches!(
+            parsed.command,
+            TopCommand::Work {
+                command: Some(WorkCommand::Rm(work::RemoveArgs {
+                    item: None,
+                    landed: true,
+                    fetch: true,
+                    dry_run: true,
+                    yes: false,
+                    ..
+                })),
+                ..
+            }
+        ));
+        let confirmed = parse(&["work", "rm", "--landed", "--fetch", "--yes"])
+            .expect("--landed --fetch --yes parses");
+        assert!(matches!(
+            confirmed.command,
+            TopCommand::Work {
+                command: Some(WorkCommand::Rm(work::RemoveArgs {
+                    item: None,
+                    landed: true,
+                    fetch: true,
+                    dry_run: false,
+                    yes: true,
+                    ..
+                })),
+                ..
+            }
+        ));
+        for refused in ["fix/login", "--snapshot", "--discard", "--token=abc"] {
+            assert!(
+                parse(&["work", "rm", "--landed", refused]).is_err(),
+                "--landed must still conflict with {refused}"
+            );
+        }
     }
 }

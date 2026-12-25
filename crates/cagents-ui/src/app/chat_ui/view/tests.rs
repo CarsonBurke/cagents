@@ -773,6 +773,211 @@ fn the_missing_provider_composer_note_offers_install_or_open_accounts() {
     );
 }
 
+#[test]
+fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace() {
+    use iced::advanced::{Layout, mouse};
+
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.replace_draft(text_editor::Content::with_text("Keep this draft"));
+    let message = "Claude Code isn't installed on this computer. Install it, then try again.";
+    runtime.error = Some(message.into());
+    runtime.missing_cli_failure = Some((Provider::Claude, message.into()));
+    runtime.refresh_failure_ui();
+
+    assert_eq!(runtime.missing_cli_provider(), Some(Provider::Claude));
+    assert_eq!(runtime.failure_ui.incidents.len(), 1);
+    assert!(
+        runtime.failure_ui.incidents[0].active_recovery,
+        "missing-CLI controls disclose the local error so the transcript leaves it out"
+    );
+
+    let renderer = crate::app::tests::headless_renderer();
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(640.0, 800.0));
+    let view = |waiting_for_account_home: bool,
+                waiting_for_workspace: bool,
+                missing_cli_action: MissingCliAction| {
+        runtime.view_with_resets(
+            None,
+            false,
+            true,
+            crate::settings::default_context_usage_display(),
+            crate::settings::ComposerStatusBar::default(),
+            &shortcuts,
+            viewport.width,
+            viewport.height,
+            0.0,
+            Place::default(),
+            true,
+            None,
+            vec![],
+            None,
+            None,
+            true,
+            None,
+            missing_cli_action,
+            waiting_for_account_home,
+            waiting_for_workspace,
+            None,
+            true,
+            None,
+            Vec::new(),
+            None,
+            1.0,
+        )
+    };
+
+    // Waiting for an Antigravity account home still keeps the missing-CLI
+    // error and its install action visible, without offering a blocked retry.
+    let mut element = view(true, false, MissingCliAction::Install { installing: false });
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let drawn = operated(&mut element, &mut tree, &node, &renderer, Texts::default()).0;
+    assert_eq!(
+        drawn.iter().filter(|line| line.as_str() == message).count(),
+        1,
+        "missing-CLI error must appear once while waiting for account home: {drawn:?}"
+    );
+    assert!(
+        button_bounds(&accessible, "Try again").is_none(),
+        "blocked retry stays hidden while waiting for account home"
+    );
+    let install = button_bounds(&accessible, "Install Claude Code")
+        .expect("install action remains available while waiting for account home");
+    let mut messages = vec![];
+    click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(install)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::AccountUi(crate::app::account_ui::Action::Install(
+                Provider::Claude
+            ))]
+        ),
+        "install button still triggers account install: {messages:?}"
+    );
+
+    // Even after Accounts detects the CLI as installed, waiting for the
+    // account home still keeps the error visible without a blocked retry.
+    let mut element = view(true, false, MissingCliAction::Installed);
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let drawn = operated(&mut element, &mut tree, &node, &renderer, Texts::default()).0;
+    assert_eq!(
+        drawn.iter().filter(|line| line.as_str() == message).count(),
+        1,
+        "missing-CLI error stays visible once installed while waiting for account home: {drawn:?}"
+    );
+    assert!(button_bounds(&accessible, "Open Accounts").is_some());
+    assert!(button_bounds(&accessible, "Try again").is_none());
+
+    // Waiting for a workspace keeps the missing-CLI error and install action
+    // visible while replacing Try again with the workspace wait notice.
+    let mut element = view(false, true, MissingCliAction::Install { installing: false });
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let drawn = operated(&mut element, &mut tree, &node, &renderer, Texts::default()).0;
+    assert_eq!(
+        drawn.iter().filter(|line| line.as_str() == message).count(),
+        1,
+        "missing-CLI error stays visible while waiting for workspace: {drawn:?}"
+    );
+    assert!(
+        drawn.iter().any(|line| line == WAITING_FOR_WORKSPACE),
+        "workspace wait caption replaces Try again: {drawn:?}"
+    );
+    assert!(button_bounds(&accessible, "Install Claude Code").is_some());
+    assert!(button_bounds(&accessible, "Try again").is_none());
+
+    // Outside those holds, normal missing-CLI controls offer Install and Try
+    // again without duplicating the error text in the transcript (#10711).
+    let mut element = view(
+        false,
+        false,
+        MissingCliAction::Install { installing: false },
+    );
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let drawn = operated(&mut element, &mut tree, &node, &renderer, Texts::default()).0;
+    assert_eq!(
+        drawn.iter().filter(|line| line.as_str() == message).count(),
+        1,
+        "normal missing-CLI view renders the error once without transcript duplication: {drawn:?}"
+    );
+    assert!(button_bounds(&accessible, "Install Claude Code").is_some());
+    assert!(button_bounds(&accessible, "Try again").is_some());
+}
+
+#[test]
+fn missing_cli_error_returns_to_transcript_when_closed_elsewhere() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let message = "Claude Code isn't installed on this computer. Install it, then try again.";
+    runtime.error = Some(message.into());
+    runtime.missing_cli_failure = Some((Provider::Claude, message.into()));
+    runtime.refresh_failure_ui();
+    assert!(runtime.failure_ui.incidents[0].active_recovery);
+
+    runtime.closed_elsewhere = true;
+    assert!(runtime.reconcile_failure_ui());
+    assert_eq!(runtime.missing_cli_provider(), None);
+    assert_eq!(runtime.failure_ui.incidents.len(), 1);
+    assert!(!runtime.failure_ui.incidents[0].active_recovery);
+
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let mut element = runtime.view_with_resets(
+        None,
+        false,
+        true,
+        crate::settings::default_context_usage_display(),
+        crate::settings::ComposerStatusBar::default(),
+        &shortcuts,
+        640.0,
+        800.0,
+        0.0,
+        Place::default(),
+        true,
+        None,
+        vec![],
+        None,
+        None,
+        true,
+        None,
+        MissingCliAction::Install { installing: false },
+        false,
+        false,
+        None,
+        true,
+        None,
+        Vec::new(),
+        None,
+        1.0,
+    );
+    let drawn = texts(&mut element, iced::Size::new(640.0, 800.0));
+    assert!(
+        drawn.iter().any(|line| line.contains(message)),
+        "closed-elsewhere transcript keeps the missing-CLI error visible: {drawn:?}"
+    );
+}
+
 type TextState = iced::advanced::widget::text::State<
     <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph,
 >;
@@ -5877,6 +6082,36 @@ fn a_conversation_opened_for_the_first_time_shows_its_messages_together() {
     // It is longer than the pane, and is read from its beginning.
     assert!(shown.contains("Reading paragraph 0000"), "{shown}");
     assert!(!shown.contains("Reading paragraph 0079"), "{shown}");
+}
+
+/// A chat that opens waits for no answer that is still being written, but one
+/// that opens at its end does: the answer can be longer than the pane.
+#[test]
+fn a_chat_left_at_its_end_waits_for_the_answer_that_is_being_written() {
+    let mut reader = NativeReader::new(&[]);
+    reader.publish(|snapshot| {
+        snapshot.items = vec![
+            Arc::new(said("asked", chat::Role::User, "Read it to me")),
+            Arc::new(cold_rich()),
+        ];
+    });
+    // Only now, as such an answer is prepared in the same update if it can be.
+    Arc::make_mut(&mut reader.runtime_mut().snapshot).busy = true;
+    assert!(reader.runtime().cache["cold-rich"].placeholder);
+    let memory = &reader.runtime().scroll_memory;
+    memory.request_edge(None, scroll::Edge::End);
+    assert!(memory.unread(None));
+
+    let mut frame = reader.fresh_frame();
+    redraw_at(&mut frame, std::time::Instant::now());
+    let waiting = reader_says(&frame);
+    assert!(!waiting.contains("Read it to me"), "{waiting}");
+    drop(frame);
+
+    reader.drain();
+    reader.lay_out();
+    let reading = reader.runtime().scroll_memory.reading(None).unwrap();
+    assert!(reading.at_end);
 }
 
 #[test]
@@ -17633,6 +17868,7 @@ fn what_others_sent_names_its_sender_and_can_only_be_removed() {
         (For::Usage, "Waiting for usage"),
         (For::Access, "Waiting. The agent can't take work now"),
         (For::Slot, "Waiting for an agent slot"),
+        (For::Newer, "Waiting for a cagents update"),
     ] {
         runtime.waiting_work = waiting_work::Waiting::of(vec![crate::chat::waiting_work::Entry {
             waits,

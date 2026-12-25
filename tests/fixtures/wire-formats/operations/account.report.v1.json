@@ -1,0 +1,31 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::AccountReport"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::AccountReportReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::AccountReport": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "query",
+          "Str"
+        ],
+        [
+          "archived",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::AccountReportReply": {
+      "Newtype": "Str"
+    }
+  }
+}
