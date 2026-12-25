@@ -105,14 +105,29 @@ use crate::{
     lsp::{LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit},
     model::{CardId, RepositoryView},
     repository::{
-        CancellationToken, ChangeArea, ChangeKind, ChangedPath, CommitSummary, ConflictKind,
-        DiffBasis, DiffContent, DiffSide, FileInventoryDigest, FileInventoryRead,
-        HISTORY_PAGE_SIZE, HistoryRequest, HistoryRevision, MAX_DIFF_SIDE_BYTES,
+        CancellationToken, ChangeArea, ChangeKind, ChangedPath, CommitSummary, Conflict,
+        ConflictKind, ConflictSide, DiffBasis, DiffContent, DiffSide, FileInventoryDigest,
+        FileInventoryRead, HISTORY_PAGE_SIZE, HistoryRequest, HistoryRevision, MAX_DIFF_SIDE_BYTES,
         MAX_FILE_INVENTORY_OUTPUT_BYTES, Oid, ProcessFailureKind, RepoPath, RepositoryError,
-        RepositoryService, RepositorySnapshot, StatusSnapshot, ValidatedRefName, WorkingFiles,
+        RepositoryService, RepositorySnapshot, ResolveConflictRequest, ShownConflict,
+        StatusSnapshot, ValidatedRefName, WorkingFiles,
     },
     ui_controls::{Icon, icon_button},
 };
+
+/// Whether what a pane shows leaves room for a review's comments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentRoom {
+    /// They show, or will once the comparison is read.
+    Shown,
+    /// Something else is shown in the comparison's place, such as a preview.
+    Covered,
+    /// The pane isn't on a file that would show them.
+    Elsewhere,
+    /// There is no comparison, or it couldn't be read, so there is nowhere to
+    /// show them.
+    Failed,
+}
 
 /// What [`RepositoryAction::StageHunk`] and
 /// [`RepositoryAction::StageLines`] ask of Git.
@@ -1017,6 +1032,13 @@ pub enum RepositoryAction {
         hunk: HunkRef,
         stage: bool,
     },
+    /// Makes one side of the conflict on screen, which was `shown`, the file.
+    /// Run by the host, as [`RepositoryRuntime::conflict_resolution`] says.
+    ResolveConflict {
+        card: CardId,
+        shown: Box<ShownConflict>,
+        keep: ConflictSide,
+    },
     /// [`Self::StageHunk`] for the changes among the selected lines alone;
     /// [`RepositoryRuntime::line_staging`] says what to run.
     StageLines {
@@ -1115,9 +1137,10 @@ pub enum RepositoryAction {
     RevealDiffTop {
         card: CardId,
     },
-    /// Scrolls the diff to a line of its new side, once it has loaded.
+    /// Scrolls the diff to a line of one of its sides, once it has loaded.
     RevealDiffLine {
         card: CardId,
+        side: crate::github::ReviewDiffSide,
         line: u32,
     },
     /// Reveals rows of a folded run of unchanged lines. `run` is the rows
@@ -1345,6 +1368,7 @@ impl RepositoryAction {
             | Self::CopyImage { card }
             | Self::StageSelected { card, .. }
             | Self::StageHunk { card, .. }
+            | Self::ResolveConflict { card, .. }
             | Self::StageLines { card, .. }
             | Self::RevertLines { card, .. }
             | Self::LinesRefused { card, .. }
@@ -3072,9 +3096,11 @@ pub enum DiffStart {
     Line(u32),
 }
 
-/// A position in the new-side source, shared by the editor and the diff.
+/// A position in the source, shared by the editor and the diff where it is
+/// on the new side.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SourceLineAnchor {
+    side: crate::github::ReviewDiffSide,
     /// One-based source line, as diff rows number it.
     line: u32,
     /// How far into that line, in line heights.

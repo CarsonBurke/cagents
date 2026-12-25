@@ -41,7 +41,7 @@ impl Cagents {
         };
         let from = self.comparison_opener(card);
         let reported = from.is_some_and(|from| from.reported);
-        let opener = from.and_then(|from| self.open_chat(from.chat));
+        let opener = from.and_then(|from| self.find_open_chat(from.chat));
         let to = opener
             .as_ref()
             .map(|(chat, _)| *chat)
@@ -119,7 +119,7 @@ impl Cagents {
         }
         let known = self
             .open_chat_of(workers)
-            .or_else(|| self.open_chat(opener?));
+            .or_else(|| self.find_open_chat(opener?));
         let to = known
             .as_ref()
             .map(|(chat, _)| *chat)
@@ -166,7 +166,7 @@ impl Cagents {
     }
 
     /// `card`, if it is a chat open in this window that can take a message.
-    fn open_chat(&self, card: CardId) -> Option<(CardId, chat::Session)> {
+    fn find_open_chat(&self, card: CardId) -> Option<(CardId, chat::Session)> {
         self.open_chats()
             .find(|(chat, _)| *chat == card)
             .map(|(chat, session)| (chat, session.clone()))

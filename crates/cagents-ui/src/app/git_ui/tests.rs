@@ -862,7 +862,11 @@ fn a_moved_project_says_so_on_its_row_and_is_read_no_more() {
     let snapshot = fixture(&root);
     let (mut app, project) = catalog_app(&snapshot);
     // The watcher noticed first, and the window said what it could.
-    app.status = Some(git_watch_unavailable(&project.name, "watch lost"));
+    app.status = Some(git_watch_unavailable(
+        project.id,
+        &project.name,
+        "watch lost",
+    ));
     fs::rename(&root, directory.path().join("moved")).unwrap();
 
     let action = finished_read(&mut app, project.id);
@@ -884,6 +888,50 @@ fn a_moved_project_says_so_on_its_row_and_is_read_no_more() {
         },
     );
     assert_eq!(app.start_git_reads().units(), 0, "it is still read");
+}
+
+/// What was said about a project before its folder was found gone is taken
+/// back from the notices, where earlier updates filed it. What was said
+/// about another project stands, even one of the same name.
+#[test]
+fn a_gone_projects_filed_git_notices_are_withdrawn() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, gone) = catalog_app(&fixture(&directory.path().join("gone")));
+    let other = install_git_project(&mut app, &fixture(&directory.path().join("other")));
+    assert_eq!(gone.name, other.name);
+    for project in [gone.id, other.id] {
+        app.apply_git_changes([(
+            project,
+            git_watch::Change {
+                error: Some("watch lost".into()),
+                ..Default::default()
+            },
+        )]);
+        app.report_status_notice();
+        drop(app.update(Message::GitUi(Action::Read {
+            project,
+            generation: 1,
+            result: Err("temporary Git error".into()),
+        })));
+    }
+    let filed = |app: &Cagents| {
+        [
+            NoticeKey::GitWatch(gone.id),
+            NoticeKey::GitStatus(gone.id),
+            NoticeKey::GitWatch(other.id),
+            NoticeKey::GitStatus(other.id),
+        ]
+        .map(|key| app.notices.has(key))
+    };
+    assert_eq!(filed(&app), [true; 4]);
+
+    drop(app.update(Message::GitUi(Action::Gone {
+        project: gone.id,
+        generation: 1,
+        reason: "No folder found at /gone".into(),
+    })));
+    assert_eq!(filed(&app), [false, false, true, true]);
+    assert!(app.status.is_none(), "{:?}", app.status);
 }
 
 /// A read that fails while the folder is there is tried again as ever, and
@@ -1892,6 +1940,105 @@ fn a_branch_s_pull_request_shows_its_newest_read() {
     assert_eq!(shown("me"), [Some(Shown::Merged), Some(Shown::Open)]);
     // Another account's read is its own.
     assert_eq!(shown("other"), [Some(Shown::Merged); 2]);
+}
+
+/// Its row offers to open it, not to create another, before GitHub is read
+/// again.
+#[test]
+fn a_created_pull_request_shows_at_once() {
+    use super::super::tests::{pull_request_completion, pull_request_test_dialog};
+    let directory = tempfile::tempdir().unwrap();
+    let (snapshot, key, found) = archived_fixture(directory.path());
+    let mut created = found.pull_request;
+    created.state.0 = "OPEN".into();
+    let create = |reading: bool, read_back: bool| {
+        let (mut app, project) = catalog_app(&snapshot);
+        apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+        archived_remote(&mut app, project.id, &key, Vec::new());
+        assert_eq!(attached_number(&app), None);
+        if reading {
+            // The future is never polled.
+            drop(app.github_read_task(project.id));
+        }
+        let mut dialog = pull_request_test_dialog();
+        dialog.project_id = project.id;
+        let answer = pull_request_completion(
+            &app,
+            &dialog,
+            Ok(PullRequestCreationOutcome::Created {
+                key: crate::github::PullRequestKey::new(key.clone(), created.number).unwrap(),
+                url: created.url.clone(),
+                pull_request: read_back.then(|| Box::new(created.clone())),
+                normalization_warning: None,
+            }),
+        );
+        drop(app.update(answer));
+        (app, project.id)
+    };
+
+    let (mut app, project) = create(false, true);
+    assert_eq!(attached_number(&app), Some(7));
+    assert_eq!(
+        app.sidebar_model.projects[0].display_pull_requests().len(),
+        1
+    );
+    assert!(app.pull_request_target(project, 7).is_some(), "it opens");
+    assert!(!app.refresh_ui.is_stale(project), "GitHub isn't asked");
+    // The next read of the checkout keeps it.
+    let read = read_worktree(&app, project);
+    drop(app.update_git(Action::Read {
+        project,
+        generation: 1,
+        result: Ok(Box::new(read.into())),
+    }));
+    assert_eq!(attached_number(&app), Some(7));
+
+    // A read that began before it existed answers without it.
+    let (app, project) = create(true, true);
+    assert_eq!(attached_number(&app), Some(7));
+    assert!(app.refresh_ui.is_stale(project));
+
+    // Created, but not read back.
+    let (app, project) = create(false, false);
+    assert_eq!(attached_number(&app), None);
+    assert!(app.refresh_ui.is_stale(project));
+}
+
+/// It is a row like the ones GitHub listed: what is seen of it since shows.
+#[test]
+fn a_created_pull_request_shows_that_it_merged() {
+    use crate::{sidebar::WorktreePullRequestState as Shown, work::Read};
+    let directory = tempfile::tempdir().unwrap();
+    let (snapshot, key, found) = archived_fixture(directory.path());
+    let mut created = found.pull_request;
+    created.state.0 = "OPEN".into();
+    let (mut app, project) = catalog_app(&snapshot);
+    apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+    drop(app.update_git(Action::Remote {
+        project: project.id,
+        generation: 1,
+        result: Ok(RemoteRead {
+            availability: GitHubAvailability::Ready {
+                repository_key: key,
+                pull_requests: Vec::new(),
+                read: Some(Read::new("me", 1)),
+            },
+            archived: ArchivedPrRefresh::default(),
+            binding: None,
+        }),
+    }));
+    let badge = |app: &Cagents| {
+        let row = &app.sidebar_model.projects[0].worktrees[0];
+        row.pull_request().and_then(|row| row.state)
+    };
+    drop(app.show_created_pull_request(project.id, Some(&created)));
+    assert_eq!(badge(&app), Some(Shown::Open));
+
+    let mut merged = created;
+    merged.state.0 = "MERGED".into();
+    merged.updated_at = "2026-01-02T00:00:00Z".into();
+    app.observe_pull_requests(|seen| seen.take_listed([(&merged, Some(Read::new("me", 2)))]));
+    assert_eq!(badge(&app), Some(Shown::Merged));
 }
 
 #[test]
