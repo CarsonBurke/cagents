@@ -11,8 +11,8 @@ use url::Url;
 use uuid::Uuid;
 
 pub use cagents_ids::{
-    AgentId, BootId, BrowserId, CardId, ChannelId, HostIncarnation, HostSessionId, MessageId,
-    OperationId, ProjectId, RunId, TerminalId, WorkspaceId, WorktreeId,
+    AgentId, BootId, BrowserId, CardId, ChannelId, HostIncarnation, HostSessionId, MIN_ID_PREFIX,
+    MessageId, OperationId, ProjectId, RunId, TerminalId, WorkspaceId, WorktreeId, id_prefix,
 };
 
 /// The kernel's identifier for the current boot, which changes on every boot.
@@ -78,12 +78,6 @@ pub enum Residency {
         typed_error: RuntimeError,
         retryable: bool,
     },
-}
-
-impl Residency {
-    pub fn is_renderable(&self) -> bool {
-        matches!(self, Self::Hot)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -166,6 +160,18 @@ pub struct LaunchRecipe {
     /// selected accounts must survive daemon restarts without saving credentials.
     #[serde(default)]
     pub unset_environment: BTreeSet<String>,
+}
+
+impl LaunchRecipe {
+    /// Whether both start one program the same way: everything that decides
+    /// what runs, and as whom, as every version writes it.
+    pub fn starts_the_same(&self, other: &Self) -> bool {
+        self.program == other.program
+            && self.arguments == other.arguments
+            && self.working_directory == other.working_directory
+            && self.environment == other.environment
+            && self.unset_environment == other.unset_environment
+    }
 }
 
 /// Environment values can carry credentials, so diagnostics name each variable
@@ -379,7 +385,7 @@ fn passwd_shell() -> Option<String> {
     }
 }
 
-fn is_valid_shell(candidate: &str) -> bool {
+pub(crate) fn is_valid_shell(candidate: &str) -> bool {
     let path = Path::new(candidate);
     if candidate.is_empty() || !path.is_absolute() {
         return false;
@@ -478,7 +484,8 @@ pub struct StoppingChat {
     #[serde(default)]
     pub title: String,
     /// Receipt to read when the daemon accepted or may have accepted the stop.
-    /// Legacy saves have no receipt and submit the outstanding close once.
+    /// Without one the stop was never sent; a later window offers it again
+    /// rather than send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_receipt: Option<uuid::Uuid>,
     /// Why the daemon refused to stop it. `None` while its answer is still
@@ -676,6 +683,11 @@ pub struct KeptChatDraft {
     /// Messages the conversation may already have: see [`UnconfirmedMessage`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconfirmed: Vec<UnconfirmedMessage>,
+    /// Whether the window that closed the chat still holds attachments its
+    /// device never received. They last no longer than that window, so
+    /// storage never says so.
+    #[serde(skip)]
+    pub unsent_attachments: bool,
     pub closed_at_unix_ms: i64,
 }
 
@@ -705,7 +717,7 @@ pub struct UnconfirmedMessage {
 pub struct MessageSending {
     pub key: crate::chat::DeliveryKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service: Option<HostSessionProof>,
+    pub service: Option<DaemonRun>,
     /// Whether what it was sent to went down before the conversation showed
     /// it, so that nothing has it unless the conversation does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -764,6 +776,7 @@ impl KeptChatDraft {
             && self.attachments.is_empty()
             && self.waiting.is_empty()
             && self.unconfirmed.is_empty()
+            && !self.unsent_attachments
     }
 
     pub fn has_saved_data(&self) -> bool {
@@ -891,6 +904,11 @@ pub struct SavedQueue {
     /// reopened card connects through.
     #[serde(default)]
     pub stopped: bool,
+    /// Which of `messages`, by ID, the reader had asked back when the answer
+    /// was lost. A queue that ends without one of them doesn't settle it: the
+    /// provider may have let go of it, and its text is nowhere else then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returning: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<RestoredQueue>,
 }
@@ -898,6 +916,14 @@ pub struct SavedQueue {
 impl SavedQueue {
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty() && self.restored.is_none()
+    }
+
+    /// Settles the messages against the queue their conversation ended with,
+    /// which names, by ID, all it still held. What is left was asked back and
+    /// isn't in it, so its text is nowhere else.
+    pub fn settle(&mut self, named: impl Fn(&str) -> bool) {
+        self.messages
+            .retain(|message| self.returning.contains(&message.id) && !named(&message.id));
     }
 }
 
@@ -939,6 +965,58 @@ impl HostSessionProof {
         !self.host_session_id.as_str().is_empty()
             && !self.boot_id.as_str().is_empty()
             && !self.host_incarnation.as_str().is_empty()
+    }
+}
+
+/// How many daemons, this one included, have taken over from each other since
+/// this boot's first. Read from and written with the daemon's lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DaemonTurn(std::num::NonZeroU64);
+
+impl DaemonTurn {
+    pub const FIRST: Self = Self(std::num::NonZeroU64::MIN);
+
+    /// The turn of the daemon that takes over from this one.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl std::fmt::Display for DaemonTurn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::str::FromStr for DaemonTurn {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse().map(Self)
+    }
+}
+
+/// One run of a daemon. Two runs that share a proof host the same sessions
+/// under the same names. Only the same run still has what a daemon keeps in
+/// memory alone: its counters, and what it would know had it arrived.
+///
+/// Never store or send this where a helper or a receipt compares a whole
+/// [`HostSessionProof`]; the turn goes beside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonRun {
+    #[serde(flatten)]
+    pub proof: HostSessionProof,
+    /// `None` for a daemon that names no turn. Those take a new proof at every
+    /// start, so the pair still tells their runs apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<DaemonTurn>,
+}
+
+impl From<HostSessionProof> for DaemonRun {
+    fn from(proof: HostSessionProof) -> Self {
+        Self { proof, turn: None }
     }
 }
 
@@ -1065,7 +1143,14 @@ impl TerminalSession {
             && *owned_codex_listener == other.owned_codex_listener
             && *recovery_origin == other.recovery_origin
             && *predecessor == other.predecessor
-            && *launch == other.launch
+            && launch.starts_the_same(&other.launch)
+    }
+
+    /// Whether both name one terminal as one service had it. A holder and a
+    /// service of another version may each know something of a terminal that
+    /// the other leaves out when it repeats it.
+    pub fn same_ownership(&self, other: &Self) -> bool {
+        self.same_terminal(other) && self.continuity.live_proof() == other.continuity.live_proof()
     }
 
     pub fn owns_codex_listener(&self) -> bool {
@@ -1348,10 +1433,6 @@ impl ChannelTitleSource {
     /// the channel's conversation.
     pub fn is_given(self) -> bool {
         matches!(self, Self::Manual | Self::Agent)
-    }
-
-    pub fn accepts(self, title: &str, suggested: Self) -> bool {
-        !suggested.is_given() && (title.is_empty() || suggested > self)
     }
 
     /// Refreshes from the same conversation only after its shared ownership has
@@ -2329,6 +2410,11 @@ pub struct WorkspaceState {
     pub schema_version: u32,
     pub id: WorkspaceId,
     pub generation: u64,
+    /// How many of the changes this window carries beside its database were
+    /// made before this was captured, which has them all. `None` in a window
+    /// that carries none. Storage notes it with the save.
+    #[serde(skip)]
+    pub carried: Option<u64>,
     pub existence: Existence,
     pub cards: Cards,
     pub focused: Option<CardId>,
@@ -2512,6 +2598,7 @@ impl Default for WorkspaceState {
             schema_version: 1,
             id: WorkspaceId::new(),
             generation: 0,
+            carried: None,
             existence: Existence::Open,
             cards: Cards::new(),
             focused: None,

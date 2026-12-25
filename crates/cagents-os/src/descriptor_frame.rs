@@ -147,20 +147,34 @@ pub fn send_json_with_fds_until(
     frame.extend_from_slice(&byte_order.encode(length));
     frame.extend_from_slice(&json.bytes);
 
+    send_with_fds_until(control, &frame, descriptors, deadline)
+}
+
+/// Sends `bytes`, which are not empty, with `descriptors` beside the first of
+/// them.
+pub(crate) fn send_with_fds_until(
+    control: &UnixStream,
+    bytes: &[u8],
+    descriptors: &[BorrowedFd<'_>],
+    deadline: Instant,
+) -> Result<(), String> {
+    if bytes.is_empty() || descriptors.len() > MAX_RIGHTS {
+        return Err("invalid descriptor frame bound".into());
+    }
     let mut ancillary = [0_u64; CONTROL_WORDS];
     let mut offset = 0;
-    while offset < frame.len() {
+    while offset < bytes.len() {
         remaining(deadline)?;
         let mut vector = libc::iovec {
-            iov_base: frame[offset..].as_ptr().cast_mut().cast(),
-            iov_len: frame.len() - offset,
+            iov_base: bytes[offset..].as_ptr().cast_mut().cast(),
+            iov_len: bytes.len() - offset,
         };
         let mut message: libc::msghdr = unsafe { zeroed() };
         message.msg_iov = &mut vector;
         message.msg_iovlen = 1;
         if offset == 0 && !descriptors.is_empty() {
-            let bytes = descriptors.len() * size_of::<RawFd>();
-            let space = unsafe { libc::CMSG_SPACE(bytes as _) } as usize;
+            let length = descriptors.len() * size_of::<RawFd>();
+            let space = unsafe { libc::CMSG_SPACE(length as _) } as usize;
             debug_assert!(space <= size_of_val(&ancillary));
             message.msg_control = ancillary.as_mut_ptr().cast();
             message.msg_controllen = space as _;
@@ -168,7 +182,7 @@ pub fn send_json_with_fds_until(
                 let header = libc::CMSG_FIRSTHDR(&message);
                 (*header).cmsg_level = libc::SOL_SOCKET;
                 (*header).cmsg_type = libc::SCM_RIGHTS;
-                (*header).cmsg_len = libc::CMSG_LEN(bytes as _) as _;
+                (*header).cmsg_len = libc::CMSG_LEN(length as _) as _;
                 let data = libc::CMSG_DATA(header).cast::<RawFd>();
                 for (index, descriptor) in descriptors.iter().enumerate() {
                     data.add(index).write_unaligned(descriptor.as_raw_fd());
@@ -265,6 +279,72 @@ fn take_rights(bytes: &[u8], descriptors: &mut Vec<OwnedFd>) -> Result<(), Strin
     }
 }
 
+/// Reads what has arrived without waiting for more: `None` while nothing has,
+/// 0 at the end. Every right that came along is added to `descriptors`.
+pub(crate) fn receive_now(
+    control: &UnixStream,
+    target: &mut [u8],
+    descriptors: &mut Vec<OwnedFd>,
+    ancillary_capacity: usize,
+) -> Result<Option<usize>, String> {
+    let mut ancillary = [0_u64; CONTROL_WORDS];
+    if ancillary_capacity > size_of_val(&ancillary) {
+        return Err("invalid ancillary capacity".into());
+    }
+    let mut vector = libc::iovec {
+        iov_base: target.as_mut_ptr().cast(),
+        iov_len: target.len(),
+    };
+    let mut message: libc::msghdr = unsafe { zeroed() };
+    message.msg_iov = &mut vector;
+    message.msg_iovlen = 1;
+    message.msg_control = ancillary.as_mut_ptr().cast();
+    message.msg_controllen = ancillary_capacity as _;
+    let count = loop {
+        let count = unsafe {
+            libc::recvmsg(
+                control.as_raw_fd(),
+                &mut message,
+                libc::MSG_DONTWAIT | RECEIVE_CLOEXEC,
+            )
+        };
+        if count >= 0 {
+            break count as usize;
+        }
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock => return Ok(None),
+            _ => return Err(format!("receive JSON frame: {error}")),
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let before = descriptors.len();
+    // `socklen_t` on Darwin, `usize` on Linux.
+    #[allow(clippy::unnecessary_cast)]
+    let received = message.msg_controllen as usize;
+    let control_length = received.min(ancillary_capacity);
+    let bytes =
+        unsafe { std::slice::from_raw_parts(ancillary.as_ptr().cast::<u8>(), control_length) };
+    let taken = take_rights(bytes, descriptors);
+    #[cfg(target_os = "macos")]
+    for descriptor in &descriptors[before..] {
+        crate::descriptor::set_close_on_exec(std::os::fd::AsFd::as_fd(descriptor))
+            .map_err(|error| format!("seal received descriptor: {error}"))?;
+    }
+    taken?;
+    if received > ancillary_capacity {
+        return Err("oversized descriptor frame ancillary data".into());
+    }
+    if message.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 {
+        return Err("truncated descriptor frame ancillary data".into());
+    }
+    Ok(Some(count))
+}
+
+/// Room for as many rights as one message can carry.
+pub(crate) const ANCILLARY_BYTES: usize = size_of::<[u64; CONTROL_WORDS]>();
+
 fn receive_part(
     control: &UnixStream,
     target: &mut [u8],
@@ -276,57 +356,11 @@ fn receive_part(
 ) -> Result<usize, String> {
     loop {
         remaining(deadline)?;
-        let mut ancillary = [0_u64; CONTROL_WORDS];
-        if ancillary_capacity > size_of_val(&ancillary) {
-            return Err("invalid ancillary capacity".into());
-        }
-        let mut vector = libc::iovec {
-            iov_base: target.as_mut_ptr().cast(),
-            iov_len: target.len(),
-        };
-        let mut message: libc::msghdr = unsafe { zeroed() };
-        message.msg_iov = &mut vector;
-        message.msg_iovlen = 1;
-        message.msg_control = ancillary.as_mut_ptr().cast();
-        message.msg_controllen = ancillary_capacity as _;
-        let count = unsafe {
-            libc::recvmsg(
-                control.as_raw_fd(),
-                &mut message,
-                libc::MSG_DONTWAIT | RECEIVE_CLOEXEC,
-            )
-        };
-        if count < 0 {
-            let error = io::Error::last_os_error();
-            match error.kind() {
-                io::ErrorKind::Interrupted => continue,
-                io::ErrorKind::WouldBlock => {
-                    ready(control, libc::POLLIN, deadline)?;
-                    continue;
-                }
-                _ => return Err(format!("receive JSON frame: {error}")),
-            }
-        }
         let before = descriptors.len();
-        // `socklen_t` on Darwin, `usize` on Linux.
-        #[allow(clippy::unnecessary_cast)]
-        let received = message.msg_controllen as usize;
-        let control_length = received.min(ancillary_capacity);
-        let bytes =
-            unsafe { std::slice::from_raw_parts(ancillary.as_ptr().cast::<u8>(), control_length) };
-        let taken = take_rights(bytes, descriptors);
-        #[cfg(target_os = "macos")]
-        for descriptor in &descriptors[before..] {
-            crate::descriptor::set_close_on_exec(std::os::fd::AsFd::as_fd(descriptor))
-                .map_err(|error| format!("seal received descriptor: {error}"))?;
-        }
-        taken?;
-        if received > ancillary_capacity {
-            return Err("oversized descriptor frame ancillary data".into());
-        }
-        if message.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 {
-            return Err("truncated descriptor frame ancillary data".into());
-        }
+        let Some(count) = receive_now(control, target, descriptors, ancillary_capacity)? else {
+            ready(control, libc::POLLIN, deadline)?;
+            continue;
+        };
         if (!allow_rights && descriptors.len() != before) || descriptors.len() > max_fds {
             return Err("unexpected or excess JSON frame descriptors".into());
         }
@@ -334,7 +368,7 @@ fn receive_part(
             return Err("EOF in JSON frame".into());
         }
         remaining(deadline)?;
-        return Ok(count as usize);
+        return Ok(count);
     }
 }
 
@@ -357,7 +391,7 @@ pub fn receive_json_with_fds_until<T: DeserializeOwned>(
         true,
         max_fds,
         deadline,
-        size_of::<[u64; CONTROL_WORDS]>(),
+        ANCILLARY_BYTES,
     )?;
     let mut offset = 1;
     while offset < header.len() {
@@ -368,7 +402,7 @@ pub fn receive_json_with_fds_until<T: DeserializeOwned>(
             false,
             max_fds,
             deadline,
-            size_of::<[u64; CONTROL_WORDS]>(),
+            ANCILLARY_BYTES,
         )?;
     }
     let length = byte_order.decode(header) as usize;
@@ -388,7 +422,7 @@ pub fn receive_json_with_fds_until<T: DeserializeOwned>(
             false,
             max_fds,
             deadline,
-            size_of::<[u64; CONTROL_WORDS]>(),
+            ANCILLARY_BYTES,
         )?;
     }
     let value =
@@ -831,7 +865,7 @@ mod tests {
                 true,
                 MAX_RIGHTS,
                 deadline(),
-                size_of::<[u64; CONTROL_WORDS]>(),
+                ANCILLARY_BYTES,
             ) {
                 Ok(count) => total += count,
                 Err(error) if error.contains("EOF") => break,

@@ -137,10 +137,23 @@ fn summary(firing: &Firing) -> Result<SkippedOccurrences, String> {
     Ok(value)
 }
 
+/// Whether `firing` stands for every time in a range, which nobody counted.
+/// An overlap or a full precheck that skipped one time has its count before
+/// anything is joined to it.
+fn is_uncounted_range(firing: &Firing) -> bool {
+    firing.skipped_occurrences.is_none()
+        && matches!(
+            firing.skip,
+            Some(SkipReason::Overlap | SkipReason::Capacity)
+        )
+}
+
 fn merge(tx: &Transaction<'_>, previous: &mut Firing, next: &Firing) -> Result<bool, String> {
     if previous.automation != next.automation
         || previous.revision != next.revision
         || previous.skip != next.skip
+        || is_uncounted_range(previous)
+        || is_uncounted_range(next)
         || !measured_skip(tx, previous)?
         || !measured_skip(tx, next)?
     {
@@ -231,46 +244,6 @@ pub(super) fn insert_or_coalesce(
     Ok(())
 }
 
-/// History from before groups has one row per occurrence, all ahead of a run
-/// still waiting for someone. Join them once with the rule that governs new
-/// skips; rows that remain apart stay eligible but merge nothing further.
-fn coalesce_ungrouped_skips(tx: &Transaction<'_>) -> Result<(), String> {
-    let ids = tx
-        .prepare(
-            "SELECT id FROM automation_firings
-             WHERE json_extract(record,'$.state')='skipped'
-               AND json_extract(record,'$.skipped_occurrences') IS NULL
-             ORDER BY rowid",
-        )
-        .map_err(|error| error.to_string())?
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|error| error.to_string())?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|error| error.to_string())?;
-    for id in ids {
-        let next: String = tx
-            .query_row(
-                "SELECT record FROM automation_firings WHERE id=?1",
-                [&id],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
-        let previous: Option<String> = tx
-            .query_row(
-                "SELECT p.record FROM automation_firings f
-                 JOIN automation_firings p ON p.id=f.previous_firing WHERE f.id=?1",
-                [&id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?;
-        if let Some(previous) = previous {
-            merge(tx, &mut decode(&previous)?, &decode(&next)?)?;
-        }
-    }
-    Ok(())
-}
-
 /// Coalesce only adjacent insertion-order rows after actual cleanup, including
 /// a newer consecutive group which could not merge while this owner was live.
 fn compact(tx: &Transaction<'_>, firing: &mut Firing) -> Result<(), String> {
@@ -340,6 +313,7 @@ pub(super) fn prune_revisions_sql(scoped: bool) -> String {
     )
 }
 
+#[cfg(test)]
 pub(super) fn prune(
     tx: &Transaction<'_>,
     automation: Option<Uuid>,
@@ -347,6 +321,26 @@ pub(super) fn prune(
     limit: usize,
 ) -> Result<(), String> {
     super::super::schema::require_current(tx)?;
+    prune_inner(tx, automation, now_ms, limit)
+}
+
+pub(super) fn prune_with_cache(
+    tx: &Transaction<'_>,
+    cookie_cache: &super::super::schema::CookieCache,
+    automation: Option<Uuid>,
+    now_ms: u64,
+    limit: usize,
+) -> Result<(), String> {
+    super::super::schema::require_current_with_cache(tx, cookie_cache)?;
+    prune_inner(tx, automation, now_ms, limit)
+}
+
+fn prune_inner(
+    tx: &Transaction<'_>,
+    automation: Option<Uuid>,
+    now_ms: u64,
+    limit: usize,
+) -> Result<(), String> {
     let limit = limit.max(1);
     let cutoff = now_ms.saturating_sub(REMOVED_TTL_MS);
     // Protected rows do not consume any settled-history slots. One latest
@@ -437,9 +431,8 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        super::super::schema::require_current(&tx)?;
-        coalesce_ungrouped_skips(&tx)?;
-        prune(&tx, None, now_ms, HISTORY_RETAINED_ROWS)?;
+        super::super::schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
+        prune_inner(&tx, None, now_ms, HISTORY_RETAINED_ROWS)?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -477,7 +470,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        super::super::schema::require_current(&tx)?;
+        super::super::schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
         let cutoff = now_ms.saturating_sub(REMOVED_TTL_MS);
         let ids=tx.prepare(&format!("SELECT a.id FROM automations a WHERE a.deleted_ms<?1 AND (
             EXISTS(SELECT 1 FROM automation_firings f JOIN automation_revisions r
@@ -489,7 +482,7 @@ impl Registry {
             .map_err(|e|e.to_string())?.query_map([cutoff],|row| row.get::<_,String>(0))
             .map_err(|e|e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?;
         for id in ids {
-            prune(
+            prune_inner(
                 &tx,
                 Some(
                     id.parse()
@@ -535,7 +528,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        super::super::schema::require_current(&tx)?;
+        super::super::schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
         let raw: Option<String> = tx
             .query_row(
                 "SELECT record FROM automation_firings WHERE id=?1",
@@ -571,7 +564,7 @@ impl Registry {
           ON CONFLICT(firing) DO UPDATE SET evidence=excluded.evidence WHERE revision=excluded.revision",
           params![id.to_string(),revision,evidence]).map_err(|e|e.to_string())?;
         compact(&tx, &mut firing)?;
-        prune(&tx, Some(firing.automation), now_ms, HISTORY_RETAINED_ROWS)?;
+        prune_inner(&tx, Some(firing.automation), now_ms, HISTORY_RETAINED_ROWS)?;
         tx.commit().map_err(|e| e.to_string())
     }
 }

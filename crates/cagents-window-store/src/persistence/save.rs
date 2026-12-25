@@ -30,6 +30,49 @@ const BROWSER_PAYLOAD_IDENTITY: PayloadIdentity = PayloadIdentity {
     payload_by_card: "SELECT browser_id FROM browser_restore WHERE card_id = ?1",
 };
 
+/// Which save of a workspace had which of the changes that its window carries
+/// beside the database; see `Carried`. Every save with them writes one, so a
+/// workspace stored at another generation was last saved without them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct CarriedMark {
+    pub(super) generation: u64,
+    pub(super) changes: u64,
+}
+
+impl CarriedMark {
+    fn key(workspace: &str) -> String {
+        format!("workspace:{workspace}:carried")
+    }
+
+    /// One that can't be read counts as none.
+    pub(super) fn read(connection: &Connection, workspace: &str) -> Result<Option<Self>> {
+        Ok(metadata(connection, &Self::key(workspace))?
+            .and_then(|mark| serde_json::from_str(&mark).ok()))
+    }
+
+    pub(super) fn write(self, transaction: &Transaction<'_>, workspace: &str) -> Result<()> {
+        set_metadata(transaction, &Self::key(workspace), &to_json(&self)?)
+    }
+
+    /// Keeps the mark with a save of `workspace` that isn't one of what its
+    /// window shows, and so has nothing to do with what is carried.
+    pub(super) fn follow(
+        transaction: &Transaction<'_>,
+        workspace: &str,
+        from: u64,
+        to: u64,
+    ) -> Result<()> {
+        match Self::read(transaction, workspace)? {
+            Some(mark) if mark.generation == from => Self {
+                generation: to,
+                ..mark
+            }
+            .write(transaction, workspace),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// `isolate_refused_cards` lets the window commit around an open card whose
 /// content storage refuses, as [`save_open_card`] describes; without it, such
 /// a card refuses the whole snapshot.
@@ -532,6 +575,14 @@ pub(super) fn save_workspace_transaction(
     } else {
         base.workspace
     };
+    // Also where nothing changed: what was carried may have come and gone.
+    if let Some(changes) = state.carried {
+        CarriedMark {
+            generation,
+            changes,
+        }
+        .write(transaction, &workspace_id)?;
+    }
     Ok(WorkspaceCommit {
         generation,
         card_generations,
@@ -722,15 +773,29 @@ pub(super) fn save_card(
         }
     }
 
+    let resurrection = || {
+        StoreError::InvalidState(Violation::new(
+            CARD_RESURRECTION,
+            format!("tombstoned card {card_id} cannot be resurrected"),
+        ))
+    };
+    // A chat an earlier snapshot only left out, as the pane of an automation's
+    // finished run is when its next run takes the place, was closed by nobody,
+    // so the window can show it again.
+    let returns = stored.is_some_and(|stored| {
+        card.existence.is_open()
+            && stored.snapshot_absence
+            && !stored.unreadable
+            && stored.kind == PersistedCardKind::Chat
+            && kind == PersistedCardKind::Chat
+    });
     if let Some(stored) = stored {
         if stored.existence == StoredExistence::Closed
             && !matches!(card.existence, Existence::Closed { .. })
+            && !returns
             && !(card.existence.is_open() && stored.snapshot_absence && stored.unreadable)
         {
-            return Err(StoreError::InvalidState(Violation::new(
-                CARD_RESURRECTION,
-                format!("tombstoned card {card_id} cannot be resurrected"),
-            )));
+            return Err(resurrection());
         }
         if expected != stored.generation {
             return Err(StoreError::StaleGeneration {
@@ -761,7 +826,16 @@ pub(super) fn save_card(
     if let CardKind::Chat(session) = &card.kind {
         // A conversation offered exactly as stored cannot have changed its
         // identity, so only a changed one is compared with the stored row.
-        validate_chat_identity(transaction, card.id, session, stored.filter(|_| !unchanged))?;
+        validate_chat_identity(transaction, card.id, session, stored.filter(|_| !unchanged))
+            // One returning with another conversation stays closed, which
+            // fails no save barrier, rather than being refused as an edit.
+            .map_err(|error| {
+                if returns && error.refuses_content() {
+                    resurrection()
+                } else {
+                    error
+                }
+            })?;
     }
     if unchanged {
         return Ok(SavedCard {
@@ -879,13 +953,9 @@ fn save_closed_card(
                 "storage refused a closed card's final content; storing its tombstone alone"
             );
             let generation = match stored {
-                Some(stored)
-                    if stored.snapshot_absence
-                        && stored.unreadable
-                        && is_explicit_close(&card.existence) =>
-                {
-                    // The user closed the projection before it could repair
-                    // this row. A later offer must respect that close.
+                Some(stored) if stored.snapshot_absence && is_explicit_close(&card.existence) => {
+                    // The user closed the projection before it could repair or
+                    // reopen this row. A later offer must respect that close.
                     write_card_tombstone(transaction, card.id, stored, &card.existence, timestamp)?
                 }
                 Some(stored) => {
@@ -938,6 +1008,12 @@ pub fn is_snapshot_absence(existence: &Existence) -> bool {
             if tombstone.operation_id.is_none()
                 && tombstone.reason.as_deref() == Some(SNAPSHOT_ABSENCE_REASON)
     )
+}
+
+/// Whether `card` is a chat the window left out of a snapshot. Nobody closed
+/// it, so it may be shown again under its own identity, and storage takes it.
+pub fn chat_may_return(card: &CardState) -> bool {
+    matches!(card.kind, CardKind::Chat(_)) && is_snapshot_absence(&card.existence)
 }
 
 pub(super) fn is_explicit_close(existence: &Existence) -> bool {

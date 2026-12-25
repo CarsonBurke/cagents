@@ -27,8 +27,8 @@ pub(in crate::host) use reconciliation::{
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use startup::startup_install_fixture;
 pub(super) use startup::{
-    ClosedStartup, OwnedCodexStartup, killed_startup_owners, local_startup_conflicts,
-    settle_ended_startups,
+    ClosedStartup, OwnedCodexStartup, forget_lost_startups, killed_startup_owners,
+    local_startup_conflicts, settle_ended_startups,
 };
 pub(in crate::host) use startup::{
     Startup, cancel_startups_for_exit, reconcile_startup_cleanup, release_abandoned_startups,
@@ -72,7 +72,7 @@ impl ExecutionOwner {
             return Err("Pending cleanup intent cannot commit execution or affected-run loss; evidence remains unacknowledged".into());
         }
         if owner.actor() != identity.instance
-            || owner.owner() != &identity.record
+            || !owner.owner().same_holder(&identity.record)
             || owner.scope() != scope
         {
             return Err("Retained execution changed its registered actor or captured account; evidence remains unacknowledged".into());
@@ -114,7 +114,6 @@ fn capture_execution_owner<'a>(
 
 /// The descriptor `persist_confirmed_identity` publishes for this attachment:
 /// its resident source with the conversation the helper itself confirmed.
-/// Read it before taking the Registry lock.
 fn confirmed_projection(handle: &Handle, source: &Session) -> Option<Session> {
     Some(projection(source, handle.confirmed_session_id()?))
 }
@@ -126,17 +125,32 @@ fn projection(source: &Session, confirmed: String) -> Session {
     projected
 }
 
+/// Locks the Registry for `require_execution_owner` and what it permits.
+fn lock_for_owner_check(
+    registry: &super::super::agent_execution::SharedRegistry,
+) -> std::sync::MutexGuard<'_, super::super::model::Registry> {
+    #[cfg(test)]
+    owner_check_fence::pass();
+    registry.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Recheck the exact captured row under the same Registry mutex as settlement.
 /// Revocation, mutation or retirement after helper recognition cannot authorize
 /// a durable run transition or the helper ACK that follows it. The single
 /// accepted change is a concurrent identity confirmation: it keeps every
 /// authority field and publishes exactly `confirmed`, the attachment's
 /// resident source with the conversation its helper confirmed.
+///
+/// `confirmed` is read after the row, under the caller's Registry lock. The
+/// attachment learns its conversation before that is published, so a row that
+/// just gained it always finds it here. Read before the lock, it could still
+/// be missing. It takes only the attachment's own state lock, under which
+/// nothing waits for the Registry.
 fn require_execution_owner(
     registry: &super::super::model::Registry,
     captured: Option<&ExecutionOwner>,
     execution: bool,
-    confirmed: Option<&Session>,
+    confirmed: impl FnOnce() -> Option<Session>,
 ) -> Result<(), String> {
     if !execution {
         return Ok(());
@@ -146,7 +160,7 @@ fn require_execution_owner(
         .native_actor_ownership(captured.0.actor())?
         .ok_or("Retained execution lost its durable ownership registration")?;
     let current = owner == captured.0
-        || confirmed.is_some_and(|confirmed| owner == captured.0.with_source(confirmed));
+        || confirmed().is_some_and(|confirmed| owner == captured.0.with_source(&confirmed));
     if !current || owner.is_pending() {
         return Err("Retained execution ownership changed after source authentication; evidence remains unacknowledged".into());
     }
@@ -318,19 +332,19 @@ impl AnswerSync {
 
     fn require_current(&self, host: &SharedHost) -> Result<(), String> {
         self.target.require_current(host)?;
-        let confirmed = self.target.confirmed_projection();
         require_execution_owner(
-            &self.registry.lock().unwrap_or_else(|p| p.into_inner()),
+            &lock_for_owner_check(&self.registry),
             self.owner.as_ref(),
             true,
-            confirmed.as_ref(),
+            || self.target.confirmed_projection(),
         )
     }
 
     fn require_committed_through(&self, through: u64) -> Result<(), String> {
-        let confirmed = self.target.confirmed_projection();
-        let registry = self.registry.lock().unwrap_or_else(|p| p.into_inner());
-        require_execution_owner(&registry, self.owner.as_ref(), true, confirmed.as_ref())?;
+        let registry = lock_for_owner_check(&self.registry);
+        require_execution_owner(&registry, self.owner.as_ref(), true, || {
+            self.target.confirmed_projection()
+        })?;
         let committed = registry.native_actor_committed_through(
             self.target.identity.instance,
             &self.target.identity.record,
@@ -467,10 +481,10 @@ fn persist_identity(
         .map(crate::agent_execution::HostedSession::Chat)
         .collect::<Vec<_>>();
     let (changed, registered) = {
-        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let mut registry = lock_for_owner_check(registry);
         // Publication replaces exactly the authenticated row. A concurrent
         // drain or close may already have published this same projection.
-        require_execution_owner(&registry, Some(&owner), true, Some(&projected))?;
+        require_execution_owner(&registry, Some(&owner), true, || Some(projected.clone()))?;
         let changed = registry.adopt_authenticated_agent_session(
             &aliases,
             &crate::agent_execution::HostedSession::Chat(projected.clone()),
@@ -534,11 +548,12 @@ fn drain(host: &SharedHost, id: TerminalId) -> Result<bool, String> {
             execution,
             &mut execution_owner,
         )?;
-        let confirmed = target.confirmed_projection();
         let required = target.required_identity(execution, None);
         let changed = {
-            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            require_execution_owner(&registry, owner, execution, confirmed.as_ref())?;
+            let mut registry = lock_for_owner_check(&registry);
+            require_execution_owner(&registry, owner, execution, || {
+                target.confirmed_projection()
+            })?;
             require_published_identity(&registry, identity.instance, required.as_deref())?;
             registry.commit_native_actor_loss(
                 identity.instance,
@@ -650,6 +665,37 @@ pub(in crate::host) mod drain_fence {
         let _ = reached.send(());
         // A dropped fence releases the drain; a forgotten one cannot hang it.
         let _ = release.recv_timeout(Duration::from_secs(60));
+    }
+}
+
+/// Test-only: runs an action on the thread about to lock the Registry for an
+/// owner check, so a test can publish between what came before and the lock.
+#[cfg(test)]
+mod owner_check_fence {
+    use std::cell::RefCell;
+
+    type Armed = (usize, Box<dyn FnOnce()>);
+    thread_local! {
+        static ARMED: RefCell<Option<Armed>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `action` before this thread's next owner check but `skipped`.
+    pub(super) fn arm(skipped: usize, action: impl FnOnce() + 'static) {
+        ARMED.set(Some((skipped, Box::new(action))));
+    }
+
+    /// Whether the action never ran. Either way none is armed after this.
+    pub(super) fn disarm() -> bool {
+        ARMED.take().is_some()
+    }
+
+    pub(super) fn pass() {
+        match ARMED.take() {
+            // The action may itself check an owner; it finds none armed.
+            Some((0, action)) => action(),
+            Some((skipped, action)) => ARMED.set(Some((skipped - 1, action))),
+            None => {}
+        }
     }
 }
 
@@ -832,6 +878,8 @@ fn commit_semantic_entry(
         Update::AttentionContext { evidence, content } => {
             NativeActorEvent::AttentionContext { evidence, content }
         }
+        // What an outcome of another version that can't be read is read as.
+        Update::Presentation => NativeActorEvent::Unread,
         _ => return Err("The retained semantic outbox contains an unsupported event".into()),
     };
     let execution = matches!(semantic, NativeActorEvent::Execution { .. });
@@ -847,15 +895,11 @@ fn commit_semantic_entry(
         execution_owner,
     )?;
     let authenticated = execution || execution_owner.is_some();
-    let confirmed = target.required_projection(required.as_ref());
     let (changed, automation) = {
-        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        require_execution_owner(
-            &registry,
-            execution_owner.as_ref(),
-            authenticated,
-            confirmed.as_ref(),
-        )?;
+        let mut registry = lock_for_owner_check(registry);
+        require_execution_owner(&registry, execution_owner.as_ref(), authenticated, || {
+            target.required_projection(required.as_ref())
+        })?;
         require_published_identity(&registry, target.identity.instance, required.as_deref())?;
         let changed = registry.commit_native_actor_event(
             target.identity.instance,
@@ -918,12 +962,11 @@ fn commit_semantic_entry(
         remember_failure(host, target, kind, sequence)?;
     }
     target.require_current(host)?;
-    let confirmed = target.confirmed_projection();
     require_execution_owner(
-        &registry.lock().unwrap_or_else(|p| p.into_inner()),
+        &lock_for_owner_check(registry),
         execution_owner.as_ref(),
         authenticated,
-        confirmed.as_ref(),
+        || target.confirmed_projection(),
     )?;
     target
         .handle
@@ -1809,8 +1852,10 @@ fn enroll_pending_for_start(
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let existing = registry.native_actor_ownership_for_start(identity.instance)?;
     let source = if let Some(existing) = &existing {
-        if existing.owner() != &identity.record
-            || (existing.source() != issued && !aliases.contains(existing.source()))
+        if !existing.owner().same_holder(&identity.record)
+            || !existing
+                .source()
+                .names_one_of(aliases.iter().chain([issued]))
             || existing.scope() != scope
         {
             return Err(
@@ -1848,8 +1893,10 @@ fn verify_workspace_reopening_adoption(
             .native_actor_ownership(identity.instance)?
             .filter(|registered| {
                 !registered.is_pending()
-                    && registered.owner() == &identity.record
-                    && (registered.source() == issued || aliases.contains(registered.source()))
+                    && registered.owner().same_holder(&identity.record)
+                    && registered
+                        .source()
+                        .names_one_of(aliases.iter().chain([issued]))
                     && registered.scope() == scope
             })
             .ok_or("The live helper lacks its exact installed workspace ownership")?;
@@ -2184,6 +2231,54 @@ pub(in crate::host) fn finish_interrupted_exit_of_for_start(
     }
 }
 
+/// Finishes a cleanup attachment whose helper retired after the attempt that
+/// attached it gave up, as when the helper outlasted that attempt's wait or its
+/// receipt could not be committed. The helper is gone, so nothing asks it
+/// again: its verified receipt proves the end, and committing that receipt is
+/// what lets the pane resume.
+///
+/// Returns false, changing nothing, unless `id` has such an attachment.
+pub(in crate::host) fn finish_retired_cleanup(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Result<bool, String> {
+    let (source, owner, target, proof) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = state
+            .chats
+            .get(&id)
+            .filter(|record| record.handle().is_close_only() && record.handle().is_completed())
+        else {
+            return Ok(false);
+        };
+        let Some(identity) = record.handle().actor_identity() else {
+            return Ok(false);
+        };
+        (
+            record.session(),
+            identity.record,
+            super::CloseTarget::from_record(record),
+            state.proof().clone(),
+        )
+    };
+    if !matches!(
+        Handle::inspect_retained_retirement(&owner, &proof)?,
+        RetirementInspection::Verified(_)
+    ) {
+        return Ok(false);
+    }
+    close_with_target(
+        host,
+        &source,
+        Some(owner),
+        Some(&target),
+        None,
+        Ending::Stopped,
+        restart_close_scope(host, id),
+    )?;
+    Ok(true)
+}
+
 /// Ends the exact hosted actor of `source` whose provider exited while this
 /// daemon kept running, as a stop rather than a close: its agent keeps its
 /// pane and channel and its final attention stays, as after a daemon stop.
@@ -2407,7 +2502,7 @@ fn restart_close_scope(host: &SharedHost, id: TerminalId) -> DetachedWork {
 }
 
 /// Whether `issued`'s paired CLI view has no worker here and its original
-/// holder left an exact close receipt, so cleanup may proceed without it.
+/// holder is proved to have released it, so cleanup may proceed without it.
 fn paired_view_proved_closed(
     host: &SharedHost,
     issued: &Session,
@@ -2432,7 +2527,7 @@ fn paired_view_proved_closed(
         .as_ref()
         .ok_or("The retained Claude pair lacks its issuing daemon proof")?;
     let role = crate::daemon::holder_registry::OriginalRole::authenticated(pair, original, proof)?;
-    crate::terminal::holder::cleanup::confirmed_owner_with_role(pair, proof, role.as_ref())
+    crate::terminal::holder::cleanup::proved_released(pair, proof, role.as_ref())
 }
 
 /// Proves that `issued`'s paired CLI view ended if its worker here completed,
@@ -2853,8 +2948,8 @@ fn restore_actor_inner(
         session.terminal = Some(Box::new(replacement.terminal.clone()));
     }
     // A paired CLI view whose worker is gone may have been closed by the
-    // exit that left this helper. Only its original holder's exact close
-    // receipt lets cleanup proceed without it; no terminal worker is touched.
+    // exit that left this helper, or killed. Only proof that its original
+    // holder released it lets cleanup proceed; no terminal worker is touched.
     let pair_closed = !publish_snapshot
         && paired_view_proved_closed(
             host,
@@ -3053,33 +3148,7 @@ fn restore_actor_inner(
         // window. Preserve those authorized subscriptions, rebasing their
         // notification fence onto the actual new attachment's generation.
         let previous = state.chats.get(&id).expect("replacement was validated");
-        let (prev_subscribers, prev_epochs): (BTreeMap<_, _>, BTreeMap<_, u64>) = {
-            let prev_stream = previous.stream();
-            (
-                prev_stream.subscribers.clone(),
-                prev_stream
-                    .observations
-                    .iter()
-                    .map(|(&client, obs)| (client, obs.epoch))
-                    .collect(),
-            )
-        };
-        let mut next_stream = record.stream();
-        next_stream.subscribers.extend(prev_subscribers);
-        next_stream.observations = next_stream
-            .subscribers
-            .keys()
-            .map(|&client| {
-                (
-                    client,
-                    Observation {
-                        epoch: prev_epochs.get(&client).copied().unwrap_or(0),
-                        after_generation,
-                        notified: false,
-                    },
-                )
-            })
-            .collect();
+        record.carry_subscribers(previous, after_generation);
     }
     // A retained actor can still carry its previous attachment's visibility.
     // Publish the new level under HostState before a client can change it.
@@ -3139,8 +3208,10 @@ fn verify_close_ownership(
             if ownership.actor() != identity.instance {
                 continue;
             }
-            if ownership.owner() != &identity.record
-                || (ownership.source() != source && !aliases.contains(ownership.source()))
+            if !ownership.owner().same_holder(&identity.record)
+                || !ownership
+                    .source()
+                    .names_one_of(aliases.iter().chain([source]))
                 || ownership.scope() != scope
             {
                 return Err("Close-only attachment changed its registered actor, source or captured account".into());
@@ -4062,11 +4133,7 @@ fn close_verified_unattached(
                 &receipt.proof,
                 proof,
             )?;
-            if !crate::terminal::holder::cleanup::confirmed_owner_with_role(
-                pair,
-                proof,
-                role.as_ref(),
-            )? {
+            if !crate::terminal::holder::cleanup::proved_released(pair, proof, role.as_ref())? {
                 return Err(
                     "The retired actor's exact paired terminal has no confirmed close proof".into(),
                 );
@@ -4118,7 +4185,7 @@ fn close_verified_unattached(
             }
             _ => return Err("Retained cleanup execution changed to another surface".into()),
         };
-        if source != &receipt.source && !receipt.previous_sources.contains(source) {
+        if !source.names_one_of(receipt.previous_sources.iter().chain([&receipt.source])) {
             return Err("Retained cleanup execution is outside the exact issued lineage".into());
         }
         if ending == Ending::Closed {
@@ -4327,11 +4394,12 @@ fn finish_close_inner(
             execution,
             &mut execution_owner,
         )?;
-        let confirmed = target.confirmed_projection();
         let required = target.required_identity(execution, None);
         let changed = {
-            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            require_execution_owner(&registry, owner, execution, confirmed.as_ref())?;
+            let mut registry = lock_for_owner_check(&registry);
+            require_execution_owner(&registry, owner, execution, || {
+                target.confirmed_projection()
+            })?;
             require_published_identity(&registry, identity.instance, required.as_deref())?;
             registry.commit_native_actor_loss(
                 identity.instance,
@@ -4374,6 +4442,7 @@ fn finish_close_inner(
                 Update::AttentionContext { evidence, content } => {
                     NativeActorEvent::AttentionContext { evidence, content }
                 }
+                Update::Presentation => NativeActorEvent::Unread,
                 _ => {
                     return Err(
                         "Closing actor journal contains an unsupported semantic event".into(),
@@ -4393,10 +4462,11 @@ fn finish_close_inner(
                 execution,
                 &mut execution_owner,
             )?;
-            let confirmed = target.required_projection(required.as_ref());
             let (changed, automation) = {
-                let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-                require_execution_owner(&registry, owner, execution, confirmed.as_ref())?;
+                let mut registry = lock_for_owner_check(&registry);
+                require_execution_owner(&registry, owner, execution, || {
+                    target.required_projection(required.as_ref())
+                })?;
                 require_published_identity(&registry, identity.instance, required.as_deref())?;
                 let changed = registry.commit_native_actor_event(
                     identity.instance,
@@ -4549,7 +4619,7 @@ fn require_retirement_matches(
         .ok_or("Final retirement lost its exact retained actor identity")?;
     let receipt = verified.receipt();
     if receipt.identity != identity
-        || (&receipt.source != source && !receipt.previous_sources.contains(source))
+        || !source.names_one_of(receipt.previous_sources.iter().chain([&receipt.source]))
         || receipt
             .launch_account_scope
             .as_ref()
@@ -4604,7 +4674,7 @@ pub(super) fn publish_reopened_authority(
             .native_actor_ownership(identity.instance)?
             .filter(|registered| {
                 !registered.is_pending()
-                    && registered.owner() == &identity.record
+                    && registered.owner().same_holder(&identity.record)
                     && registered.scope() == scope
             })
             .ok_or("The installed workspace ownership changed during reopen")?;

@@ -585,6 +585,7 @@ fn a_device_reads_github_through_its_checkouts_remotes() {
                 root,
                 GitHubRepoKey::new("github.com", None, "o", "r").unwrap()
             )],
+            remotes: Some(vec!["fork".into()]),
         })
     );
 }
@@ -1136,6 +1137,7 @@ fn a_delayed_repository_save_cannot_replace_the_bytes_acknowledged_by_either_edi
                     revision: base,
                     content_hash: Some(*blake3::hash(&bytes).as_bytes()),
                 },
+                unless_read_only: false,
                 content: content.into(),
             })
         };
@@ -1195,6 +1197,7 @@ fn a_delayed_repository_save_cannot_replace_the_bytes_acknowledged_by_either_edi
                 worktree: root.clone(),
                 path: path.clone(),
                 expected,
+                unless_read_only: false,
                 content: "a save from before revision checks".into(),
             });
             let error = execute(serde_json::to_string(&legacy).unwrap()).unwrap_err();
@@ -1230,6 +1233,7 @@ fn a_delayed_repository_save_cannot_replace_the_bytes_acknowledged_by_either_edi
                 revision: committed,
                 content_hash: Some(*blake3::hash(b"original").as_bytes()),
             },
+            unless_read_only: false,
             content: "next".into(),
         }))
         else {
@@ -1282,6 +1286,7 @@ fn a_save_does_not_wait_for_a_commit_in_its_worktree() {
                     revision,
                     content_hash: Some(*blake3::hash(&bytes).as_bytes()),
                 },
+                unless_read_only: false,
                 content: "edited".into(),
             }));
             saved.send(reply).unwrap();

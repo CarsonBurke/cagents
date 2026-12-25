@@ -49,7 +49,7 @@ WORKFLOWS = {
     ".github/workflows/rust-compile.yml": "Rust compile",
     ".github/workflows/rust.yml": "Rust",
     ".github/workflows/script-contracts.yml": "Script contracts",
-    ".github/workflows/script-contracts-more.yml": "Script contracts, more",
+    ".github/workflows/script-contracts-daily.yml": "Daily script contracts",
     ".github/workflows/mobile.yml": "Mobile app",
     ".github/workflows/pages.yml": "Deploy website to GitHub Pages",
     ".github/workflows/macos.yml": "macOS behavior",
@@ -60,11 +60,12 @@ RUST, COMPILES = ".github/workflows/rust.yml", ".github/workflows/rust-compile.y
 # What a job of theirs is called before its lane.
 LANE_JOBS = {RUST: "Rust ", COMPILES: "Compile "}
 # What starts the runs on main that count, where that isn't a push alone. The
-# website's and the Mac's are of main as it then is: the website's also by hand
-# or for a release, and the Mac's each night or by hand. `Rust compile` starts
-# Rust's at the commit it compiled; a push did before that.
+# website's, the Mac's and every script suite's are of main as it then is: the
+# website's also by hand or for a release, and the others each day or by hand.
+# `Rust compile` starts Rust's at the commit it compiled; a push did before that.
 EVENTS = {RUST: ("push", "workflow_run"),
           ".github/workflows/pages.yml": ("push", "workflow_dispatch"),
+          ".github/workflows/script-contracts-daily.yml": ("schedule", "workflow_dispatch"),
           ".github/workflows/macos.yml": ("schedule", "workflow_dispatch")}
 # The steps of its jobs that fail for the code, when no log says why.
 CODE_STEPS = {"Build and lint", "Test", "Check and lint every target", "Check the executable as it ships"}
@@ -96,19 +97,21 @@ ERROR_LINES = 12
 
 
 class Refused(Exception):
-    """GitHub did not answer; ask again no sooner than `retry_at`."""
+    """GitHub did not answer, or with no more than `body`; ask again no sooner than `retry_at`."""
 
-    def __init__(self, message, retry_at=0):
+    def __init__(self, message, retry_at=0, body=""):
         super().__init__(message)
         self.retry_at = retry_at
+        self.body = body
 
 
-def ask(path, *options):
-    """GitHub's answer to a read of PATH: its status, headers and body."""
+def ask(path, *options, limited=LIMITED, **more):
+    """GitHub's answer to a request for PATH, a read unless OPTIONS say otherwise: its status, headers and body.
+    One limited without saying until when is not repeated for the seconds LIMITED."""
     try:
         # A log has terminal escape sequences, which gh otherwise refuses.
         result = subprocess.run(["gh", "api", "--include", "--allow-escape-sequences", *options, path],
-                                capture_output=True, timeout=TIMEOUT)
+                                capture_output=True, timeout=TIMEOUT, **more)
     except subprocess.TimeoutExpired as error:
         raise Refused(f"{path} was not answered in {TIMEOUT} seconds") from error
     head, _, body = result.stdout.decode(errors="replace").replace("\r\n", "\n").partition("\n\n")
@@ -119,7 +122,7 @@ def ask(path, *options):
         raise Refused(result.stderr.decode(errors="replace").strip() or f"gh api exited {result.returncode}")
     status = int(status[1])
     if status in (403, 429):
-        raise Refused(f"{path}: HTTP {status}", limited_until(headers, body))
+        raise Refused(f"{path}: HTTP {status}", limited_until(headers, body, limited), body)
     return status, headers, body
 
 
@@ -128,14 +131,14 @@ def unless_still(etag):
     return ["-H", f"If-None-Match: {etag}"] if etag else []
 
 
-def limited_until(headers, body):
+def limited_until(headers, body, limited):
     """When a refused request may be repeated, as GitHub's answer says."""
     now = time.time()
     if (after := headers.get("retry-after", "")).isdecimal():
         return now + int(after)
     if headers.get("x-ratelimit-remaining") == "0" and headers.get("x-ratelimit-reset", "").isdecimal():
         return int(headers["x-ratelimit-reset"])
-    return now + LIMITED if "rate limit" in body.lower() else 0
+    return now + limited if "rate limit" in body.lower() else 0
 
 
 def fetch(path):

@@ -15,9 +15,17 @@ impl Fixture {
     /// same file, a deleted file and a new one.
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
-        let repository = root.join("project");
-        let worktree = root.join("feature tree");
+        let worktree = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("feature tree");
+        Self::at(directory, worktree)
+    }
+
+    fn at(directory: tempfile::TempDir, worktree: PathBuf) -> Self {
+        let repository = directory.path().canonicalize().unwrap().join("project");
+        let place = worktree.to_str().unwrap();
         std::fs::create_dir(&repository).unwrap();
         git(&repository, &["init", "-q", "-b", "main"]);
         std::fs::write(repository.join("kept"), "one\n").unwrap();
@@ -26,7 +34,7 @@ impl Fixture {
         git(&repository, &["commit", "-q", "-m", "Begin"]);
         git(
             &repository,
-            &["worktree", "add", "-q", "-b", "feature", "../feature tree"],
+            &["worktree", "add", "-q", "-b", "feature", place],
         );
         std::fs::write(worktree.join("kept"), "two\n").unwrap();
         git(&worktree, &["add", "kept"]);
@@ -43,6 +51,10 @@ impl Fixture {
 
     /// Keeps the worktree's work as a removal does, and removes it.
     fn remove(&self) -> String {
+        self.remove_keeping(&[])
+    }
+
+    fn remove_keeping(&self, abandoned: &[String]) -> String {
         let cancellation = CancellationToken::new();
         let request = Request {
             path: self.worktree.clone(),
@@ -53,12 +65,66 @@ impl Fixture {
             .unwrap()
             .token
             .unwrap();
-        let snapshot = analysis::snapshot(&request, &token, &cancellation).unwrap();
+        let snapshot = analysis::snapshot(&request, &token, abandoned, &cancellation).unwrap();
+        self.discard();
+        snapshot.refname
+    }
+
+    /// Removes the worktree and keeps nothing of it.
+    fn discard(&self) {
+        let place = self.worktree.to_str().unwrap();
+        git(&self.repository, &["worktree", "remove", "--force", place]);
+    }
+
+    /// Has Git make the worktree without files for a restore that locks it so.
+    fn add(&self, lock: &str) {
+        let place = self.worktree.to_str().unwrap();
         git(
             &self.repository,
-            &["worktree", "remove", "--force", "../feature tree"],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--no-checkout",
+                "--lock",
+                "--reason",
+                lock,
+                place,
+                "feature",
+            ],
         );
-        snapshot.refname
+    }
+
+    fn make_whole(&self, fill: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+        let make = |lock: &str, _: &Hold| {
+            self.add(lock);
+            Ok(())
+        };
+        let fill = |folder: &Path, _: &Hold| fill(folder);
+        crate::worktree_cleanup::make_whole(&self.repository, &self.worktree, make, fill)
+    }
+
+    /// Waits until nothing is left of what was cut short. Its files go behind
+    /// the caller's back.
+    fn assert_tidy(&self) {
+        let left = || {
+            let beside = std::fs::read_dir(self.worktree.parent().unwrap()).unwrap();
+            let records = self.repository.join(".git/cagents/removals");
+            beside
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().starts_with(".cagents-"))
+                .chain(
+                    std::fs::read_dir(records)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name()),
+                )
+                .collect::<Vec<_>>()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !left().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "{:?}", left());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     fn restore(&self, snapshot: &str) -> Result<Restored, String> {
@@ -110,6 +176,51 @@ fn a_removed_worktree_comes_back_as_it_was() {
     assert_eq!(text("kept"), "four\n");
 }
 
+/// Beside new files, without them and with nothing unsaved at all.
+#[test]
+fn commits_it_moved_away_from_change_nothing_else_and_can_be_found() {
+    let fixture = Fixture::new();
+    let ask = |arguments: &[&str]| {
+        read(&fixture.repository, arguments, &CancellationToken::new()).unwrap()
+    };
+    let moved_away_from = ["one", "two"].map(|message| {
+        git(
+            &fixture.repository,
+            &["commit", "-q", "--allow-empty", "-m", message],
+        );
+        let commit = ask(&["rev-parse", "HEAD"]);
+        git(&fixture.repository, &["reset", "-q", "--hard", "HEAD~1"]);
+        commit
+    });
+    let change: [&dyn Fn(); 3] = [
+        &|| {},
+        &|| std::fs::remove_dir_all(fixture.worktree.join("new")).unwrap(),
+        &|| git(&fixture.worktree, &["reset", "-q", "--hard"]),
+    ];
+    for change in change {
+        change();
+        let before = fixture.status();
+        let snapshot = fixture.remove_keeping(&moved_away_from);
+        let restored = fixture.restore(&snapshot).unwrap();
+        assert_eq!(restored.branch.as_deref(), Some("feature"));
+        assert_eq!(fixture.status(), before);
+        let kept = format!("{snapshot}^2^@");
+        let note = restored.note.unwrap();
+        assert!(note.contains(&format!("log '{kept}' --not HEAD")), "{note}");
+        let listed = read(
+            &fixture.worktree,
+            &["log", "--format=%H", &kept, "--not", "HEAD"],
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let mut listed = listed.lines().collect::<Vec<_>>();
+        listed.sort_unstable();
+        let mut expected = moved_away_from.each_ref().map(String::as_str);
+        expected.sort_unstable();
+        assert_eq!(listed, expected);
+    }
+}
+
 /// Repositories set up new worktrees from this hook, and what it makes would
 /// be in the way of the person's own files.
 #[test]
@@ -149,10 +260,11 @@ fn a_checkout_hook_and_whitespace_settings_change_nothing() {
 }
 
 /// The snapshot's commits stay whole, but its new file can't be read, so only
-/// the changes come back. What the message says to do then works.
+/// the changes could come back.
 #[test]
-fn a_half_finished_restore_says_how_to_start_over() {
+fn a_restore_that_fails_halfway_leaves_nothing_and_can_be_tried_again() {
     let fixture = Fixture::new();
+    let before = fixture.status();
     let snapshot = fixture.remove();
     let blob = read(
         &fixture.repository,
@@ -167,71 +279,453 @@ fn a_half_finished_restore_says_how_to_start_over() {
         .join(&blob[2..]);
     let aside = fixture.repository.join("aside");
     std::fs::rename(&object, &aside).unwrap();
-    let way_out = start_over(&fixture.repository, &fixture.worktree);
-    let error = fixture.restore(&snapshot).unwrap_err();
-    assert!(error.contains(&way_out), "{error}");
+    for _ in 0..2 {
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(error.contains("Nothing was restored"), "{error}");
+        assert!(error.contains(&snapshot), "{error}");
+        assert!(!fixture.worktree.exists());
+    }
     std::fs::rename(&aside, &object).unwrap();
-    let error = fixture.restore(&snapshot).unwrap_err();
-    assert!(error.contains(&way_out), "{error}");
-
-    let command = way_out.split('`').nth(1).unwrap();
-    let ran = std::process::Command::new("sh")
-        .args(["-c", command])
-        .status()
-        .unwrap();
-    assert!(ran.success(), "{command}");
     fixture.restore(&snapshot).unwrap();
-    assert!(fixture.worktree.join("new/file").exists());
+    assert_eq!(fixture.status(), before);
 }
 
-/// Only a worktree that holds nothing but its commit is taken away again.
+/// Nobody finds the worktree without its work, and what someone puts in its
+/// place meanwhile stays.
 #[test]
-fn undoing_a_restore_never_removes_what_someone_wrote() {
+fn a_worktree_is_only_there_once_it_is_whole() {
     let fixture = Fixture::new();
-    git(
-        &fixture.repository,
-        &["config", "status.showUntrackedFiles", "no"],
-    );
-    std::fs::create_dir_all(fixture.repository.join(".git/info")).unwrap();
-    std::fs::write(fixture.repository.join(".git/info/exclude"), "*.log\n").unwrap();
-    git(&fixture.worktree, &["reset", "-q", "--hard"]);
-    std::fs::remove_dir_all(fixture.worktree.join("new")).unwrap();
-    let head = || {
-        read(
+    let path = &fixture.worktree;
+    let snapshot = fixture.remove();
+    fixture
+        .make_whole(|folder| {
+            assert!(folder.join(".git").exists() && !path.exists());
+            // Asking again meanwhile, or a look at what was left, changes nothing.
+            let error = fixture.restore(&snapshot).unwrap_err();
+            assert!(error.contains("right now"), "{error}");
+            std::fs::write(folder.join("whole"), "").map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert!(path.join("whole").exists());
+    fixture.discard();
+    fixture
+        .make_whole(|_| {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("mine"), "").map_err(|error| error.to_string())
+        })
+        .unwrap_err();
+    assert!(path.join("mine").exists() && !path.join(".git").exists());
+    // It isn't taken for the worktree, and nothing holds the branch.
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(error.contains("Move it away"), "{error}");
+    std::fs::remove_dir_all(path).unwrap();
+    fixture.restore(&snapshot).unwrap();
+    assert!(path.join("new/file").exists());
+}
+
+#[test]
+fn what_takes_its_place_meanwhile_is_not_replaced() {
+    let fixture = Fixture::new();
+    let path = &fixture.worktree;
+    let before = fixture.status();
+    let snapshot = fixture.remove();
+    let other = fixture.repository.with_file_name("other");
+    std::fs::create_dir(&other).unwrap();
+    fixture
+        .make_whole(|_| std::fs::write(path, "mine").map_err(|error| error.to_string()))
+        .unwrap_err();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "mine");
+    std::fs::remove_file(path).unwrap();
+    fixture
+        .make_whole(|_| std::os::unix::fs::symlink(&other, path).map_err(|error| error.to_string()))
+        .unwrap_err();
+    assert_eq!(std::fs::read_link(path).unwrap(), other);
+    assert!(std::fs::read_dir(&other).unwrap().next().is_none());
+    std::fs::remove_file(path).unwrap();
+    // Nothing is lost with an empty folder.
+    fixture
+        .make_whole(|_| std::fs::create_dir(path).map_err(|error| error.to_string()))
+        .unwrap();
+    assert!(path.join(".git").exists());
+    fixture.discard();
+    fixture.restore(&snapshot).unwrap();
+    assert_eq!(fixture.status(), before);
+    fixture.assert_tidy();
+}
+
+/// What a killed daemon leaves is a record that nobody holds, which is also
+/// what unwinding leaves.
+#[test]
+fn a_restore_that_was_cut_short_can_be_done_again_from_the_same_snapshot() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Killed {
+        BeforeGit,
+        AfterGit,
+        BetweenFiles,
+        AfterFiles,
+    }
+    // Another test's Git would briefly inherit the lock of a restore cut short.
+    let test = std::thread::current();
+    let Some(_git) = crate::repository::isolated_git_test(test.name().unwrap()) else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let path = &fixture.worktree;
+    let before = fixture.status();
+    let snapshot = fixture.remove();
+    let cancellation = CancellationToken::new();
+    let from = origin(&fixture.repository, &snapshot, &cancellation).unwrap();
+    for killed in [
+        Killed::BeforeGit,
+        Killed::AfterGit,
+        Killed::BetweenFiles,
+        Killed::AfterFiles,
+    ] {
+        let die_if = |now: bool| {
+            if now {
+                std::panic::resume_unwind(Box::new("killed"));
+            }
+        };
+        let restoring = std::panic::AssertUnwindSafe(|| {
+            crate::worktree_cleanup::make_whole(
+                &fixture.repository,
+                path,
+                |lock, _| {
+                    die_if(killed == Killed::BeforeGit);
+                    fixture.add(lock);
+                    die_if(killed == Killed::AfterGit);
+                    Ok(())
+                },
+                |folder, hold| {
+                    if killed == Killed::BetweenFiles {
+                        std::fs::write(folder.join("kept"), "tw").unwrap();
+                        die_if(true);
+                    }
+                    populate(folder, hold, &from, &snapshot, &cancellation).unwrap();
+                    die_if(true);
+                    Ok(())
+                },
+            )
+        });
+        std::panic::catch_unwind(restoring).unwrap_err();
+        // Nobody takes it for the worktree, which holds none of its files.
+        assert!(!path.join("kept").exists(), "{killed:?}");
+        assert!(!path.join("new").exists(), "{killed:?}");
+
+        let restored = fixture.restore(&snapshot);
+        assert!(restored.is_ok(), "{killed:?}: {restored:?}");
+        assert_eq!(fixture.status(), before, "{killed:?}");
+        assert_eq!(
+            std::fs::read_to_string(path.join("new/file")).unwrap(),
+            "new\n"
+        );
+        fixture.assert_tidy();
+        fixture.discard();
+    }
+}
+
+/// Git fetches a submodule only when asked to. Which of its commits the
+/// worktree was on, and was about to be, comes back.
+#[test]
+fn the_commits_of_submodules_come_back() {
+    let fixture = Fixture::new();
+    let point = || {
+        let head = read(
             &fixture.worktree,
             &["rev-parse", "HEAD"],
             &CancellationToken::new(),
         )
-        .unwrap()
+        .unwrap();
+        git(
+            &fixture.worktree,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},sub"),
+            ],
+        );
     };
-    let origin = Origin {
-        path: fixture.worktree.clone(),
-        branch: None,
-        head: head(),
-    };
-    for name in ["notes", "x.log", "kept"] {
-        let path = fixture.worktree.join(name);
-        let before = std::fs::read(&path).ok();
-        std::fs::write(&path, "mine\n").unwrap();
-        assert!(undo(&fixture.repository, &origin).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"mine\n");
-        match before {
-            Some(before) => std::fs::write(&path, before).unwrap(),
-            None => std::fs::remove_file(&path).unwrap(),
-        }
-    }
-    git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+    std::fs::write(
+        fixture.worktree.join(".gitmodules"),
+        "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n",
+    )
+    .unwrap();
+    git(&fixture.worktree, &["add", ".gitmodules"]);
+    point();
+    git(&fixture.worktree, &["commit", "-q", "-m", "A submodule"]);
+    point();
+    std::fs::create_dir(fixture.worktree.join("sub")).unwrap();
+    git(
+        &fixture.repository,
+        &["config", "submodule.recurse", "true"],
+    );
+    let before = fixture.status();
+    assert!(before.contains(" 160000 160000 160000 "), "{before}");
+    let snapshot = fixture.remove();
+    fixture.restore(&snapshot).unwrap();
+    assert_eq!(fixture.status(), before);
+    let sub = fixture.worktree.join("sub");
+    assert!(std::fs::read_dir(sub).unwrap().next().is_none());
+}
+
+/// A snapshot holds what Git tracks or would add. Files it ignores are only
+/// named before a deletion, so a restore must not depend on them.
+#[test]
+fn ignored_files_come_back_if_they_were_added() {
+    let fixture = Fixture::new();
+    let path = |name: &str| fixture.worktree.join(name);
+    std::fs::write(path(".gitignore"), "*.log\n/notes\n").unwrap();
+    git(&fixture.worktree, &["add", ".gitignore"]);
     git(
         &fixture.worktree,
-        &["commit", "-q", "--allow-empty", "-m", "Mine"],
+        &["commit", "-q", "-m", "Ignore", "--", ".gitignore"],
     );
-    assert!(undo(&fixture.repository, &origin).is_err());
-    let committed = Origin {
-        head: head(),
-        ..origin
+    std::fs::write(path("added.log"), "added\n").unwrap();
+    git(&fixture.worktree, &["add", "-f", "added.log"]);
+    std::fs::write(path("other.log"), "other\n").unwrap();
+    // This one the commit ignores, but no longer the worktree.
+    std::fs::write(path(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(path("notes"), "notes\n").unwrap();
+    let before = fixture.status();
+    assert!(before.contains("? notes"), "{before}");
+    let snapshot = fixture.remove();
+    fixture.restore(&snapshot).unwrap();
+    assert_eq!(fixture.status(), before);
+    let text = |name: &str| std::fs::read_to_string(path(name)).unwrap();
+    assert_eq!(text("added.log"), "added\n");
+    assert_eq!(text("notes"), "notes\n");
+    assert!(!path("other.log").exists());
+}
+
+/// Its files take their place by a rename, which only works within a disk.
+#[test]
+fn a_worktree_on_another_disk_than_its_repository_comes_back() {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &Path| path.metadata().unwrap().dev();
+    let directory = tempfile::tempdir().unwrap();
+    let Some(disk) = ["/dev/shm", "/var/tmp"]
+        .into_iter()
+        .filter_map(|place| tempfile::tempdir_in(place).ok())
+        .find(|disk| device(disk.path()) != device(directory.path()))
+    else {
+        eprintln!("skipped: every folder for temporary files is on one disk");
+        return;
     };
-    undo(&fixture.repository, &committed).unwrap();
-    assert!(!fixture.worktree.exists());
+    let worktree = disk.path().canonicalize().unwrap().join("feature tree");
+    let fixture = Fixture::at(directory, worktree);
+    let before = fixture.status();
+    let snapshot = fixture.remove();
+    fixture.restore(&snapshot).unwrap();
+    assert_eq!(fixture.status(), before);
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.join("new/file")).unwrap(),
+        "new\n"
+    );
+    fixture.assert_tidy();
+}
+
+/// Nothing will ever take back a lock whose record is gone.
+#[test]
+fn a_lock_nobody_holds_is_left_to_the_person() {
+    let fixture = Fixture::new();
+    let snapshot = fixture.remove();
+    let git = |arguments: &[&str]| git(&fixture.repository, arguments);
+    for doing in ["restoring", "deleting"] {
+        let reason =
+            format!("cagents is {doing} this worktree (6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a47)");
+        git(&["worktree", "add", "-q", "../feature tree", "feature"]);
+        git(&["worktree", "lock", "--reason", &reason, "../feature tree"]);
+        // Git wouldn't move it before it is unlocked.
+        let error = fixture.restore(&snapshot).unwrap_err();
+        let (unlock, away) = (
+            error.find("worktree unlock -- "),
+            error.find("worktree move -- "),
+        );
+        assert!(unlock.is_some() && unlock < away, "{error}");
+        assert!(!error.contains("remove --force"), "{error}");
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(error.contains("worktree unlock -- "), "{error}");
+        assert!(!error.contains("right now"), "{error}");
+        git(&["worktree", "unlock", "../feature tree"]);
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(error.contains("worktree remove -- "), "{error}");
+        git(&["worktree", "remove", "../feature tree"]);
+    }
+    fixture.restore(&snapshot).unwrap();
+}
+
+/// What is in a later worktree is in no snapshot.
+#[test]
+fn a_later_worktree_is_moved_away_with_its_work() {
+    for locked in [false, true] {
+        let fixture = Fixture::new();
+        let snapshot = fixture.remove();
+        let git = |arguments: &[&str]| git(&fixture.repository, arguments);
+        git(&["worktree", "add", "-q", "../feature tree", "feature"]);
+        std::fs::write(fixture.worktree.join("later"), "only staged\n").unwrap();
+        git(&["-C", "../feature tree", "add", "later"]);
+        if locked {
+            git(&["worktree", "lock", "../feature tree"]);
+        }
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(!error.contains("worktree remove"), "{error}");
+        let commands = error
+            .split('`')
+            .filter(|part| part.starts_with("git ") && part.contains(" worktree "))
+            .collect::<Vec<_>>();
+        assert_eq!(commands.len(), 1 + usize::from(locked), "{error}");
+        for command in commands {
+            let command = command.replace("NEW-PATH", "../moved");
+            let done = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .current_dir(&fixture.repository)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(done.success(), "{command}");
+        }
+        let moved = fixture.repository.with_file_name("moved");
+        assert_eq!(
+            std::fs::read_to_string(moved.join("later")).unwrap(),
+            "only staged\n"
+        );
+        fixture.restore(&snapshot).unwrap();
+    }
+}
+
+/// The person must not be told to unlock or remove what only the record can
+/// put back, with files in it that no snapshot keeps.
+#[test]
+fn a_deletion_cagents_has_yet_to_undo_is_finished_first() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let snapshot = fixture.remove();
+    let git = |arguments: &[&str]| git(&fixture.repository, arguments);
+    git(&["worktree", "add", "-q", "../feature tree", "feature"]);
+    std::fs::write(fixture.worktree.join(".env"), "mine").unwrap();
+    let id = "6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a48";
+    let reason = format!("cagents is deleting this worktree ({id})");
+    git(&["worktree", "lock", "--reason", &reason, "../feature tree"]);
+    // As a daemon leaves it that was killed once the folder was set aside.
+    let common = fixture.repository.join(".git");
+    let admin = common.join("worktrees").join("feature-tree");
+    let metadata = std::fs::metadata(&admin).unwrap();
+    let made = metadata
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|time| (time.as_secs(), time.subsec_nanos()));
+    let record = serde_json::json!({
+        "version": 1,
+        "path": fixture.worktree.as_os_str().as_bytes(),
+        "admin": admin.as_os_str().as_bytes(),
+        "made": { "inode": metadata.ino(), "at": made },
+        "locks": [],
+    });
+    let records = common.join("cagents/removals");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(records.join(id), format!("{record}\n")).unwrap();
+    let hidden = format!(".cagents-deleted-{}", id.replace('-', ""));
+    let aside = fixture.worktree.with_file_name(&hidden);
+    // The disk it is on isn't there.
+    let elsewhere = common.join("elsewhere");
+    std::fs::rename(&fixture.worktree, &elsewhere).unwrap();
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(error.contains("still has to finish"), "{error}");
+    assert!(error.contains(&hidden), "{error}");
+    // Those commands are for a folder that is gone for good alone.
+    let (deleted, unlock) = (
+        error.find("If you deleted that folder"),
+        error.find("worktree unlock"),
+    );
+    assert!(deleted.is_some() && deleted < unlock, "{error}");
+    // What only the record holds is looked for once it is unlocked.
+    assert!(!error.contains("worktree remove"), "{error}");
+    // Now it is, and asking again doesn't wait for the next regular try.
+    std::fs::rename(&elsewhere, &aside).unwrap();
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(error.contains("is a worktree already"), "{error}");
+    assert!(!error.contains("worktree unlock"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.join(".env")).unwrap(),
+        "mine"
+    );
+    assert!(!admin.join("locked").exists() && !records.join(id).exists());
+}
+
+#[test]
+fn a_worktree_that_is_back_but_not_finished_names_a_next_step() {
+    let fixture = Fixture::new();
+    let snapshot = fixture.remove();
+    let git = |arguments: &[&str]| git(&fixture.repository, arguments);
+    let id = "6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a49";
+    let reason = format!("cagents is deleting this worktree ({id})");
+    git(&["worktree", "add", "-q", "../feature tree", "feature"]);
+    git(&["worktree", "lock", "--reason", &reason, "../feature tree"]);
+    let records = fixture.repository.join(".git/cagents/removals");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(records.join(id), "damaged").unwrap();
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(error.contains("is a worktree already"), "{error}");
+    // Trying again can't mend the record, but this ends it.
+    assert!(error.contains("Nothing was lost"), "{error}");
+    assert!(error.contains("worktree unlock"), "{error}");
+    git(&["worktree", "unlock", "../feature tree"]);
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(!error.contains("still has to finish"), "{error}");
+}
+
+#[test]
+fn a_folder_that_cannot_go_back_is_said_to_be_safe() {
+    let fixture = Fixture::new();
+    let snapshot = fixture.remove();
+    let git = |arguments: &[&str]| git(&fixture.repository, arguments);
+    let id = "6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a4b";
+    let reason = format!("cagents is deleting this worktree ({id})");
+    git(&["worktree", "add", "-q", "../feature tree", "feature"]);
+    git(&["worktree", "lock", "--reason", &reason, "../feature tree"]);
+    let records = fixture.repository.join(".git/cagents/removals");
+    std::fs::create_dir_all(&records).unwrap();
+    let hidden = format!(".cagents-deleted-{}", id.replace('-', ""));
+    let aside = fixture.worktree.with_file_name(hidden);
+    std::fs::rename(&fixture.worktree, &aside).unwrap();
+    for (record, said) in [
+        ("damaged", "its files are safe in"),
+        ("damaged\ndelete\n", "are to be deleted"),
+    ] {
+        std::fs::write(records.join(id), record).unwrap();
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(error.contains(said), "{error}");
+        let back = format!(
+            "`mv -- {} {}`",
+            crate::process::shell_quote(aside.to_str().unwrap()),
+            crate::process::shell_quote(fixture.worktree.to_str().unwrap())
+        );
+        assert!(error.contains(&back), "{error}");
+        assert!(error.contains("worktree unlock"), "{error}");
+        assert!(!error.contains("If you deleted"), "{error}");
+        assert!(aside.join("kept").exists());
+    }
+    // One that was being made may lack files, which are in the snapshot.
+    git(&["worktree", "unlock", "../feature tree"]);
+    let making = format!("cagents is restoring this worktree ({id})");
+    git(&["worktree", "lock", "--reason", &making, "../feature tree"]);
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(error.contains("still in the snapshot"), "{error}");
+    assert!(error.ends_with("try again"), "{error}");
+    assert!(
+        !error.contains("safe") && !error.contains("mv --"),
+        "{error}"
+    );
+    std::fs::rename(&aside, &fixture.worktree).unwrap();
+    git(&["worktree", "unlock", "../feature tree"]);
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(error.contains("is a worktree already"), "{error}");
+    assert!(!error.contains("still has to finish"), "{error}");
 }
 
 #[test]
@@ -263,7 +757,51 @@ fn a_worktree_is_made_only_where_it_was() {
     refused(&root.join("other"), "exists already");
     refused(&fixture.worktree, "is a worktree already");
     std::fs::rename(&fixture.worktree, root.join("moved")).unwrap();
-    refused(&fixture.worktree, "worktree remove -- ");
+    refused(&fixture.worktree, "git worktree repair");
+}
+
+/// The snapshot is of the worktree before it, so whoever does what the refusal
+/// says must still have what was staged in the later one.
+#[test]
+fn work_staged_in_a_later_worktree_whose_folder_is_gone_is_brought_back() {
+    for locked in [false, true] {
+        let fixture = Fixture::new();
+        let snapshot = fixture.remove();
+        let git = |arguments: &[&str]| git(&fixture.repository, arguments);
+        git(&["worktree", "add", "-q", "../feature tree", "feature"]);
+        std::fs::write(fixture.worktree.join("later"), "only staged\n").unwrap();
+        git(&["-C", "../feature tree", "add", "later"]);
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+        let follow = |refusal: &str, start: &str| {
+            let command = refusal
+                .lines()
+                .find(|line| line.starts_with(start))
+                .unwrap_or_else(|| panic!("no {start}: {refusal}"));
+            let done = std::process::Command::new("sh")
+                .args(["-c", command])
+                .current_dir(&fixture.repository)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(done.success(), "{command}");
+        };
+        if locked {
+            git(&["worktree", "lock", "../feature tree"]);
+            let error = fixture.restore(&snapshot).unwrap_err();
+            assert!(!error.contains("worktree remove"), "{error}");
+            follow(&error, "git worktree unlock ");
+        }
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(error.contains("still keeps staged changes"), "{error}");
+        assert!(error.contains(&snapshot), "{error}");
+        follow(&error, "mkdir -p ");
+        assert_eq!(
+            std::fs::read_to_string(fixture.worktree.join("later")).unwrap(),
+            "only staged\n"
+        );
+        assert!(fixture.status().contains("later"));
+    }
 }
 
 #[test]

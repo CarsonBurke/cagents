@@ -4,7 +4,7 @@
 //! saved: the daemon that starts the chat reads it from the settings.
 
 use super::*;
-use cagents::project_trust::{self, Decision, Place};
+use cagents::project_trust::{self, Brings, Decision, Place};
 
 /// A project's trust a draft waits on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,8 +15,11 @@ pub(in crate::app) struct Question {
     /// no longer asks this.
     directory: PathBuf,
     provider: Provider,
-    /// What trusting the project turns on, each in a few words.
-    brings: Vec<String>,
+    /// What trusting the project turns on.
+    brings: Brings,
+    /// Whether the folder is known to be the project's. The answer for one
+    /// that isn't is its own.
+    confirmed: bool,
     /// The draft's revision when its message was sent, to send it unchanged
     /// once another chat's answer settles this.
     revision: u64,
@@ -39,7 +42,8 @@ impl Question {
             return None;
         }
         let brings = project_trust::brings(launch.provider, recipe, &place);
-        (!brings.is_empty()).then(|| Self {
+        (!brings.is_nothing()).then(|| Self {
+            confirmed: place.confirmed(),
             project: place.project,
             directory: recipe.working_directory.clone(),
             provider: launch.provider,
@@ -56,6 +60,23 @@ impl Question {
     fn key(&self) -> String {
         self.project.to_string_lossy().into_owned()
     }
+}
+
+/// What the settings' list of projects depends on.
+#[derive(Clone, PartialEq)]
+struct Listed {
+    projects: Vec<crate::workspace_model::ModelProject>,
+    answers: std::collections::BTreeMap<String, bool>,
+    automatic: bool,
+}
+
+/// The settings' list of projects, worked out off the UI thread: whether one
+/// is off with a folder around it is for the disk to say.
+#[derive(Default)]
+pub(in crate::app) struct Answers {
+    read: Option<Listed>,
+    generation: u64,
+    listed: Vec<cagents_ui_settings::ProjectAnswer>,
 }
 
 /// A draft whose project was looked at, off the UI thread.
@@ -157,7 +178,8 @@ impl Cagents {
         {
             question.saving = Some(generation);
         }
-        save
+        // The pressed button is off from here, and gone once it is kept.
+        Task::batch([save, self.key_goes_to_composer(target.card)])
     }
 
     /// Sends the drafts whose answer a settings save of `generation` carried,
@@ -243,63 +265,248 @@ impl Cagents {
         })
     }
 
-    /// The projects the person added, with whether their chats trust each.
-    pub(in crate::app) fn project_trust_answers(&self) -> Vec<cagents_ui_settings::ProjectAnswer> {
-        let mut answers: Vec<_> = self
-            .workspace_model
-            .projects
-            .iter()
-            .map(|project| cagents_ui_settings::ProjectAnswer {
-                project: project.repository.to_string_lossy().into_owned(),
-                name: project.name.clone(),
-                trusted: self.settings.trusts_project(&project.repository) == Some(true),
-            })
-            .collect();
-        answers.sort_by(|a, b| {
-            (a.name.to_lowercase(), &a.project).cmp(&(b.name.to_lowercase(), &b.project))
+    /// The projects as the settings list them, by the last look at them.
+    pub(in crate::app) fn project_trust_answers(&self) -> &[cagents_ui_settings::ProjectAnswer] {
+        &self.settings_ui.project_trust.listed
+    }
+
+    /// Has the settings' list of projects read again when it is opened.
+    pub(in crate::app) fn forget_project_trust_answers(&mut self) {
+        self.settings_ui.project_trust.read = None;
+    }
+
+    /// Reads the settings' list of projects where it no longer says what the
+    /// person chose, while the settings are open. In a device's window they
+    /// list the device's.
+    pub(in crate::app) fn refresh_project_trust_answers(&mut self) -> Task<Message> {
+        if self.settings_ui.device_trust.is_some()
+            || self
+                .utility_card(&crate::model::CardKind::Settings)
+                .is_none()
+        {
+            return Task::none();
+        }
+        let current = self.settings_ui.project_trust.read.as_ref();
+        if current.is_some_and(|read| {
+            read.projects == self.workspace_model.projects
+                && read.answers == self.settings.project_trust
+                && read.automatic == self.settings.trust_projects_in_chats
+        }) {
+            return Task::none();
+        }
+        let projects = self.workspace_model.projects.clone();
+        let state = &mut self.settings_ui.project_trust;
+        state.read = Some(Listed {
+            projects: projects.clone(),
+            answers: self.settings.project_trust.clone(),
+            automatic: self.settings.trust_projects_in_chats,
         });
-        answers
+        state.generation += 1;
+        let generation = state.generation;
+        let settings = self.settings.clone();
+        cosmic::task::future(async move {
+            let answers =
+                tokio::task::spawn_blocking(move || listed_projects(&projects, &settings)).await;
+            action(Action::ProjectTrustListed(generation, answers.ok()))
+        })
+    }
+
+    pub(super) fn project_trust_listed(
+        &mut self,
+        generation: u64,
+        answers: Option<Vec<cagents_ui_settings::ProjectAnswer>>,
+    ) {
+        let state = &mut self.settings_ui.project_trust;
+        if state.generation == generation
+            && let Some(answers) = answers
+        {
+            state.listed = answers;
+        }
     }
 
     /// The card that asks draft `runtime`'s question, where its agent's other
     /// requests are shown.
     pub(super) fn project_trust_card<'a>(&self, runtime: &Runtime) -> Option<Element<'a, Message>> {
-        let question = runtime.project_trust.as_ref().filter(|question| {
-            runtime.choosing() && question.asks_about(&runtime.session.launch)
-        })?;
-        Some(question.view(runtime.target, self.project_trust_name(&question.project)))
+        let question = runtime.trust_question()?;
+        let project = &question.project;
+        Some(match self.listed_project_name(project) {
+            Some(name) => question.view(runtime.target, name, name),
+            // The whole path tells it from another of the same name, and takes
+            // long to hear.
+            None => {
+                let checkout = crate::workspace_model::primary_checkout(project);
+                let folder = checkout.file_name().unwrap_or(checkout.as_os_str());
+                question.view(
+                    runtime.target,
+                    &checkout.to_string_lossy(),
+                    &folder.to_string_lossy(),
+                )
+            }
+        })
+    }
+
+    /// What the settings call the project recorded under `project`.
+    pub(in crate::app) fn trust_row_name(&self, project: &Path) -> String {
+        row_name(&self.workspace_model.projects, project)
     }
 
     /// What the sidebar calls the project recorded under `project`.
-    fn project_trust_name(&self, project: &Path) -> String {
-        let listed = self
-            .workspace_model
+    fn listed_project_name(&self, project: &Path) -> Option<&str> {
+        self.workspace_model
             .projects
             .iter()
             .find(|listed| listed.repository == project)
-            .map(|listed| listed.name.clone());
-        listed.unwrap_or_else(|| {
-            crate::workspace_model::primary_checkout(project)
-                .display()
-                .to_string()
-        })
+            .map(|listed| listed.name.as_str())
     }
 }
 
+/// The answer that leaves the project's settings off.
+fn refusal_id(card: CardId) -> widget::Id {
+    card_control_id(card, "chat-trust-refusal")
+}
+
+impl Runtime {
+    /// The question the draft waits on, while it is still about where the
+    /// draft would start.
+    fn trust_question(&self) -> Option<&Question> {
+        self.project_trust
+            .as_ref()
+            .filter(|question| self.choosing() && question.asks_about(&self.session.launch))
+    }
+
+    /// Where the keyboard goes to answer it: never onto trusting the project.
+    pub(super) fn trust_refusal(&self) -> Option<widget::Id> {
+        self.trust_question()
+            .filter(|question| question.saving.is_none())
+            .map(|_| refusal_id(self.target.card))
+    }
+}
+
+fn listed_name(projects: &[crate::workspace_model::ModelProject], project: &Path) -> String {
+    projects
+        .iter()
+        .find(|listed| listed.repository == project)
+        .map_or_else(
+            || {
+                crate::workspace_model::primary_checkout(project)
+                    .display()
+                    .to_string()
+            },
+            |listed| listed.name.clone(),
+        )
+}
+
+fn row_name(projects: &[crate::workspace_model::ModelProject], project: &Path) -> String {
+    let name = listed_name(projects, project);
+    // Its main folder, where it has one, isn't trusted along with it:
+    // Git's own files don't lead there from the repository.
+    let apart = crate::workspace_model::primary_checkout(project) == project
+        && projects.iter().any(|listed| {
+            listed.repository == project && listed.kind == crate::model::ProjectKind::Git
+        });
+    if apart {
+        format!("{name} (worktrees only)")
+    } else {
+        name
+    }
+}
+
+/// `projects`, those the person added, with whether their chats trust each,
+/// and the folders they answered for that belong to none of these.
+fn listed_projects(
+    projects: &[crate::workspace_model::ModelProject],
+    settings: &AppSettings,
+) -> Vec<cagents_ui_settings::ProjectAnswer> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let answer = |folder: &Path| {
+        let (trusted, off_with) =
+            project_trust::listed(folder, projects, home.as_deref(), settings);
+        cagents_ui_settings::ProjectAnswer {
+            project: folder.to_string_lossy().into_owned(),
+            name: row_name(projects, folder),
+            trusted,
+            off_with: off_with.map(|folder| project_trust::shown(&folder)),
+        }
+    };
+    let folders = settings
+        .project_trust
+        .keys()
+        .map(Path::new)
+        .filter(|folder| !projects.iter().any(|project| project.repository == *folder));
+    let mut answers: Vec<_> = projects
+        .iter()
+        .map(|project| project.repository.as_path())
+        .chain(folders)
+        .map(answer)
+        .collect();
+    answers.sort_by(|a, b| {
+        (a.name.to_lowercase(), &a.project).cmp(&(b.name.to_lowercase(), &b.project))
+    });
+    answers
+}
+
 impl Question {
-    fn view<'a>(&self, target: Target, project: String) -> Element<'a, Message> {
+    /// What trusting the project would allow, as far as it can be told.
+    fn asks(&self) -> String {
+        let provider = self.provider.label();
+        let mut asks = if self.brings.found.is_empty() {
+            format!("What it brings can let {provider} run commands without asking you.")
+        } else {
+            format!(
+                "It brings {}, which can let {provider} run commands without asking you.",
+                listed(&self.brings.found)
+            )
+        };
+        for sentence in self
+            .brings
+            .unread()
+            .as_deref()
+            .into_iter()
+            .chain(["Trust it only if you trust who wrote it."])
+        {
+            asks.push(' ');
+            asks.push_str(sentence);
+        }
+        asks
+    }
+
+    /// What the answer does and which folder it is for.
+    fn explains(&self) -> String {
+        let folder = if self.confirmed {
+            ""
+        } else {
+            "cagents can’t confirm which project this folder belongs to, so your answer is for this folder only. "
+        };
+        format!(
+            "{folder}Without trust, {} starts and leaves off what it brings. You can change your answer in Settings, under Projects.",
+            self.provider.label()
+        )
+    }
+
+    /// The card that asks about `project`, which is heard as `spoken`.
+    fn view<'a>(&self, target: Target, project: &str, spoken: &str) -> Element<'a, Message> {
         let answer = |trusted| {
             self.saving
                 .is_none()
                 .then_some(Message::ChatUi(Action::AnswerProjectTrust(target, trusted)))
         };
+        let title = format!("Trust {project}?");
+        // One region, so that what each answer does is heard after the
+        // question and never without it.
+        let said = crate::interaction::said(
+            card_control_id(target.card, "chat-trust-said"),
+            Some(format!(
+                "Trust {spoken}? {} {}",
+                self.asks(),
+                self.explains()
+            )),
+        );
         let heading = widget::row::with_children(vec![
             crate::sidebar::attention_mark(
                 crate::sidebar::AttentionState::Approval,
                 design::ROW_ICON_SIZE,
             ),
-            design::heading(format!("Trust {project}?"))
-                .live(iced_accessibility::accesskit::Live::Polite)
+            widget::column::with_children(vec![design::heading(title).into(), said])
                 .width(Length::Fill)
                 .into(),
         ])
@@ -310,6 +517,7 @@ impl Question {
                 .on_press_maybe(answer(true))
                 .into(),
             crate::ui_controls::button::secondary("Don’t trust")
+                .id(refusal_id(target.card))
                 .on_press_maybe(answer(false))
                 .into(),
         ])
@@ -317,18 +525,10 @@ impl Question {
         widget::container(
             widget::column::with_children(vec![
                 heading.into(),
-                design::body(format!(
-                    "It brings {}, which can let {} run commands without asking you. Trust it only if you trust who wrote it.",
-                    listed(&self.brings),
-                    self.provider.label()
-                ))
-                .into(),
-                design::caption(format!(
-                    "Without trust, {} starts and leaves them off. You can change your answer in Settings, under Projects.",
-                    self.provider.label()
-                ))
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .into(),
+                design::body(self.asks()).into(),
+                design::caption(self.explains())
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .into(),
                 buttons.into(),
             ])
             .spacing(space::S)

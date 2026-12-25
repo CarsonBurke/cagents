@@ -8,7 +8,10 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -35,6 +38,10 @@ use crate::{
 
 pub use crate::project_sessions::SavedSessionOwner;
 pub use crate::repository::{PendingOperation, PendingOperationStatus};
+#[cfg(feature = "ui")]
+pub use carried::{Carried, CarriedBarrier, CarriedKey, CarriedState};
+#[cfg(feature = "ui")]
+pub(crate) use damaged::{is_damaged, replace_damaged};
 pub use project_owners::{add_saved_owners, read_project_session_owners};
 #[cfg(feature = "ui")]
 pub use pull_request_memory::{PullRequestMemoryStore, RememberedList};
@@ -1048,6 +1055,9 @@ pub struct StateStore {
     path: PathBuf,
     boot_id: BootId,
     recovery: RecoveryReport,
+    /// Whether the saved window view is one this build can't read and has
+    /// not kept a copy of; see [`Self::keep_unread_window_view`].
+    unread_window_view: AtomicBool,
 }
 
 impl StateStore {
@@ -1106,10 +1116,51 @@ impl StateStore {
         Ok(())
     }
 
+    /// The generation `workspace` is stored at, and what the save that made it
+    /// says of [`Carried`].
+    #[cfg(feature = "ui")]
+    fn carried_mark(&self, workspace: WorkspaceId) -> Result<(u64, Option<CarriedMark>)> {
+        let mut inner = self.lock_inner()?;
+        ensure_open(&inner)?;
+        // Both of the same save.
+        let transaction = inner.connection.transaction()?;
+        let workspace = workspace.to_string();
+        let generation = transaction
+            .query_row(
+                "SELECT generation FROM workspaces WHERE workspace_id = ?1",
+                [&workspace],
+                |row| row.get(0),
+            )
+            .optional()?
+            .map_or(Ok(0), |generation| {
+                i64_to_u64(generation, "stored generation")
+            })?;
+        Ok((generation, CarriedMark::read(&transaction, &workspace)?))
+    }
+
+    #[cfg(feature = "ui")]
+    fn set_carried_mark(&self, workspace: WorkspaceId, mark: CarriedMark) -> Result<()> {
+        let mut inner = self.lock_inner()?;
+        ensure_open(&inner)?;
+        let transaction = inner
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        mark.write(&transaction, &workspace.to_string())?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn load_window_view(&self) -> Result<Option<String>> {
         let inner = self.lock_inner()?;
         ensure_open(&inner)?;
         metadata(&inner.connection, "window_view_v1")
+    }
+
+    /// Says that this build can't read the saved window view. The next save
+    /// keeps it beside the one that replaces it, or saves nothing. Only the
+    /// latest such view is kept.
+    pub fn keep_unread_window_view(&self) {
+        self.unread_window_view.store(true, Ordering::Release);
     }
 
     pub fn load_dismissed_update(&self) -> Result<Option<String>> {
@@ -1138,8 +1189,19 @@ impl StateStore {
         let transaction = inner
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if self.unread_window_view.load(Ordering::Acquire) {
+            // Copied by SQLite, since it may not even be text to read.
+            transaction.execute(
+                "INSERT INTO metadata (key, value)
+                 SELECT 'unread_window_view_v1', value FROM metadata
+                 WHERE key = 'window_view_v1'
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )?;
+        }
         set_metadata(&transaction, "window_view_v1", value)?;
         transaction.commit()?;
+        self.unread_window_view.store(false, Ordering::Release);
         Ok(())
     }
     pub fn open(path: impl AsRef<Path>, boot_id: BootId) -> Result<Self> {
@@ -1184,6 +1246,7 @@ impl StateStore {
             path: path.to_path_buf(),
             boot_id,
             recovery,
+            unread_window_view: AtomicBool::new(false),
         })
     }
 
@@ -1458,6 +1521,7 @@ impl StateStore {
         )?
         .generation;
         let generation = next_generation(base.workspace, "workspace", workspace)?;
+        CarriedMark::follow(&transaction, &workspace_id, base.workspace, generation)?;
         transaction.execute(
             "UPDATE workspaces SET generation=?1,updated_at_unix_ms=?2 WHERE workspace_id=?3",
             params![
@@ -2163,6 +2227,7 @@ impl StateStore {
         }
         set_metadata(&transaction, &receipt_key, &digest)?;
         let next = next_generation(generation, "workspace", copy.workspace)?;
+        CarriedMark::follow(&transaction, &workspace, generation, next)?;
         transaction.execute("UPDATE workspaces SET generation = ?1, updated_at_unix_ms = ?2 WHERE workspace_id = ?3", params![u64_to_i64(next, "workspace generation")?, now_unix_ms(), &workspace])?;
         let mut card_generations = existing
             .into_iter()
@@ -2674,6 +2739,7 @@ impl StateStore {
             schema_version: manifest.schema_version,
             id: manifest.id,
             generation: manifest.generation,
+            carried: None,
             existence: manifest.existence,
             cards: cards.into(),
             focused: manifest.focused,

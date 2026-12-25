@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::model::TerminalId;
+use crate::{model::TerminalId, terminal_ipc::capabilities::read_hello};
 
 #[test]
 fn command_run_refuses_an_unavailable_command_without_launching() {
@@ -959,6 +959,12 @@ fn a_device_mention_stops_its_blocked_git_read_when_the_peer_disconnects() {
             Err(error) => panic!("the admitted read never opened its Git config: {error}"),
         }
     };
+    // A terminal can close meanwhile, which takes the gate this way.
+    let gate = control_gate(&host);
+    let closing = gate.exclusive_when_free_until(Instant::now() + Duration::from_secs(5));
+    assert!(closing.is_some(), "a blocked read holds the gate");
+    drop(closing);
+
     // Git cannot finish reading this included file while the writer remains
     // open. Closing the client must release its server before that happens.
     drop(stream);
@@ -1857,6 +1863,55 @@ fn close_waits_beside_other_clients_input_instead_of_ahead_of_it() {
     assert_eq!(retention_pin_generation(&host, id), Ok(None));
 }
 
+fn close_wait(budget: Duration) -> CloseWait {
+    let started = Instant::now();
+    CloseWait {
+        fence: "test",
+        started,
+        deadline: started + budget,
+    }
+}
+
+#[test]
+fn a_close_whose_terminal_ended_past_its_deadline_still_finishes() {
+    let (host, _directory, session, handle) = retention_client_host("close-slow-end");
+    let id = session.id;
+    let source = host.lock().unwrap().terminals[&id].session.clone();
+    let pin = retention_pin_generation(&host, id);
+    let mut close = reserve_terminal_close(&host, id, &handle, &source, None, pin, None).unwrap();
+    handle.shutdown().unwrap();
+    close.deadline = Instant::now();
+    finish_terminal_close(&host, close).unwrap();
+    assert!(!host.lock().unwrap().terminals.contains_key(&id));
+}
+
+#[test]
+fn a_close_fence_refuses_while_a_request_holds_the_gate() {
+    let (host, _directory, session, _handle) = retention_client_host("close-held-gate");
+    let gate = control_gate(&host);
+    let request = gate.shared();
+    let refusal = close_fence(
+        &host,
+        &gate,
+        session.id,
+        close_wait(Duration::from_millis(50)),
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(refusal.retryable);
+    drop(request);
+    // Free again, the same fence is granted.
+    assert!(
+        close_fence(
+            &host,
+            &gate,
+            session.id,
+            close_wait(Duration::from_secs(10))
+        )
+        .is_ok()
+    );
+}
+
 #[test]
 fn a_close_refused_after_removing_its_pin_can_retry() {
     let (host, _directory, session, handle) = retention_client_host("close-refused");
@@ -1873,7 +1928,7 @@ fn a_close_refused_after_removing_its_pin_can_retry() {
     handle.shutdown().unwrap();
     let gate = control_gate(&host);
     let slow_request = gate.shared();
-    let refusal = close_fence(&host, &gate, id, Instant::now()).unwrap_err();
+    let refusal = close_fence(&host, &gate, id, close_wait(Duration::ZERO)).unwrap_err();
     assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
     assert!(refusal.retryable);
     drop(slow_request);
@@ -4851,6 +4906,134 @@ fn a_resuming_connect_delivers_live_events_after_each_terminal_replay() {
         ]
     );
     drop(stream);
+    server.join().unwrap();
+}
+
+/// A daemon that took over the sessions counts their events anew, so what a
+/// client saw of an earlier one's says nothing about this one's.
+#[test]
+fn positions_from_an_earlier_turn_resume_from_the_start() {
+    use crate::{
+        model::{DaemonRun, DaemonTurn},
+        terminal::TerminalEvent,
+        terminal_ipc::write_frame,
+    };
+
+    let (proof, _) = panic_test_host("resume-across-turns");
+    let turn = DaemonTurn::FIRST.next();
+    let host = Arc::new(crate::host::state::HostLock::new(HostState::new(
+        DaemonRun {
+            proof: proof.clone(),
+            turn: Some(turn),
+        },
+    )));
+    let (terminal_id, _worker) = replay_terminal(&host);
+    crate::host::state::record_event(
+        &Arc::downgrade(&host),
+        terminal_id,
+        TerminalEvent::ConversationTitleChanged("Said since".into()),
+    );
+    // A client that names no turn is taken at its word.
+    for (positions_from, news) in [
+        (Some(DaemonTurn::FIRST), true),
+        (Some(turn), false),
+        (None, false),
+    ] {
+        let (mut client, peer) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        let shared = Arc::clone(&host);
+        let server = thread::spawn(move || serve_fixture_user(peer, 1, shared));
+        let connect = ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: vec![ResumeCursor {
+                    terminal_id,
+                    generation: 0,
+                    event_sequence: 1,
+                }],
+            },
+        };
+        let offer = Trailer {
+            turn: positions_from,
+            ..Trailer::default()
+        };
+        write_frame(&mut client, &offer.with_frame(connect)).unwrap();
+        let hello = read_hello::<ServerEnvelope>(&mut client, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.turn, Some(turn));
+        assert!(matches!(
+            hello.envelope.message,
+            ServerMessage::Response { response: ServerResponse::Connected { resumed, .. } }
+                if resumed.len() == 1
+        ));
+        let mut reader = FrameCodec::new(MAX_FRAME_BYTES);
+        let mut told = false;
+        loop {
+            let frame: ServerEnvelope = reader.read(&mut client).unwrap().unwrap();
+            match frame.message {
+                ServerMessage::Event { sequence: 1, .. } => told = true,
+                ServerMessage::Synchronized { .. } => break,
+                ServerMessage::TerminalWorker { .. } | ServerMessage::Snapshot { .. } => {}
+                other => panic!("unexpected resume frame: {other:?}"),
+            }
+        }
+        assert_eq!(told, news, "{positions_from:?}");
+        drop(client);
+        server.join().unwrap();
+    }
+}
+
+/// Only the run a message was sent to can say that it never came.
+#[test]
+fn a_later_turn_of_the_same_daemon_does_not_deny_a_message() {
+    use crate::{
+        chat::{
+            DeliveryKey,
+            runtime::Deliveries,
+            sent::{Became, Question},
+        },
+        control::ControlClient,
+        model::{DaemonRun, DaemonTurn},
+    };
+
+    let (proof, _) = panic_test_host("message-across-turns");
+    let earlier = DaemonRun {
+        proof: proof.clone(),
+        turn: Some(DaemonTurn::FIRST),
+    };
+    let state = HostState::new(DaemonRun {
+        proof,
+        turn: Some(DaemonTurn::FIRST.next()),
+    });
+    state
+        .services
+        .set_chat_deliveries(Some(Arc::new(Deliveries::in_memory().unwrap())));
+    let host = Arc::new(crate::host::state::HostLock::new(state));
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || serve_fixture_user(peer, 1, host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let current = client.run().clone();
+    assert_eq!(current.turn, Some(DaemonTurn::FIRST.next()));
+    let unnumbered = DaemonRun {
+        turn: None,
+        ..current.clone()
+    };
+    for (service, became) in [
+        (earlier, Became::Unknown),
+        (unnumbered, Became::Unknown),
+        (current, Became::NotSent),
+    ] {
+        let question = Question {
+            key: DeliveryKey::new_v4(),
+            service,
+        };
+        assert_eq!(client.chat_sent(question).unwrap(), became);
+    }
+    drop(client);
     server.join().unwrap();
 }
 

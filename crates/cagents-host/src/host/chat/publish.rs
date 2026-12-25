@@ -193,6 +193,7 @@ pub(super) fn start_publishing(
         source.as_ref(),
         retrying,
         replacing_login,
+        reconnect.is_some(),
     )?;
     if let Some(pane) = reconnect.and_then(|reconnect| reconnect.pane.as_ref()) {
         require_direct_resume_pane(host, pane)?;
@@ -719,6 +720,15 @@ pub(super) fn start_publishing(
             effort.as_deref(),
         );
     }
+    // The issued descriptor stays as it is: this start alone names the switch.
+    let assumes_sandbox = process_launch.provider == Provider::Antigravity
+        && super::super::agent_execution::sandbox::keep(
+            host,
+            [session.id, requested_source.id],
+            process_launch.session_id.as_deref(),
+            &mut process_launch.recipe,
+        )
+        .map_err(retryable_unavailable)?;
     let (mut spec, mut adapter) = if let Some(owned_socket) = owned_socket {
         chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
     } else if source.is_some() {
@@ -757,7 +767,8 @@ pub(super) fn start_publishing(
         execution.is_some(),
         &mut spec,
         adapter.as_mut(),
-    );
+    )
+    .map_err(error)?;
     let remote = retained_actor::enabled(session.launch.provider, &spec.transport);
     if direct_resume.is_some()
         && (remote
@@ -827,9 +838,13 @@ pub(super) fn start_publishing(
             .map(|(_, opened)| opened.directory.as_ref()),
     )?;
     let mut initial = adapter.initialize_for_start().map_err(setup_error)?;
-    initial
-        .events
-        .extend(untrusted.clone().map(chat::Event::Item));
+    initial.events.extend(
+        untrusted
+            .clone()
+            .into_iter()
+            .chain(assumes_sandbox.then(super::super::agent_execution::sandbox::notice))
+            .map(chat::Event::Item),
+    );
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     if terminate_source && source.is_none() {
         return Err(error("Source termination requires an exact host proof"));
@@ -877,7 +892,11 @@ pub(super) fn start_publishing(
                     "Chat already owns work; attach instead of starting another writer",
                 ));
             }
-            validate_proof(session.proof.as_ref(), state.proof())?;
+            // A reconnect names the earlier daemon's process, which it has
+            // proved ended, and only a saved transcript can stand here then.
+            if reconnect.is_none() || !record.handle().is_read_only_history() {
+                validate_proof(session.proof.as_ref(), state.proof())?;
+            }
             if record.session().launch.provider != session.launch.provider
                 || record.session().launch.recipe != session.launch.recipe
                 || record.handle().session_id() != session.launch.session_id
@@ -1356,11 +1375,14 @@ pub(super) fn start_publishing(
                 .unwrap_or_else(|| retryable_unavailable(message))
         })?;
         if let Some(reconnect) = reconnect {
+            let patience = reconnect.patience;
+            #[cfg(test)]
+            let patience = codex_reconnect::confirming(patience);
             let confirmed = confirm_saved_conversation(
                 &handle,
                 reconnect.thread(),
                 true,
-                Instant::now() + crate::upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
+                Instant::now() + patience,
                 || {
                     crate::daemon::termination_requested()
                         || host
@@ -1500,6 +1522,20 @@ pub(super) fn start_publishing(
                     (**terminal).clone(),
                 ));
             }
+            // This start has reserved the chat's ID until it is published, so
+            // no other can take the run up meanwhile. One that did would have
+            // left a live session, which is neither the reader nor the ended
+            // one, so adoption refuses.
+            if source.is_none()
+                && let Ok(registry) = super::super::agent_execution::registry(host)
+                && let Some(finished) = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .finished_run_source(&requested_source)
+                    .map_err(retryable_unavailable)?
+            {
+                aliases.push(crate::agent_execution::HostedSession::Chat(finished));
+            }
             session = retained_actor::publish_authenticated_source_for_start(
                 host,
                 &handle,
@@ -1521,6 +1557,9 @@ pub(super) fn start_publishing(
             .actor_identity()
             .map_or(execution_instance, |identity| identity.instance);
         let _ = owner_instance.set(execution_instance);
+        if let Some(previous) = host.chat_presentation().handle(id) {
+            handle.continue_from(previous.seen_generation());
+        }
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down() || require_unreserved_terminals(&state, &session).is_err() {
             let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
@@ -1586,6 +1625,7 @@ pub(super) fn start_publishing(
             .filter(|(_, _, origin)| login_registry.is_some() && origin.is_some())
             .and_then(|_| {
                 super::super::agent_execution::current_chat_limit(
+                    host,
                     record.session().launch.provider,
                     &record.handle(),
                 )
@@ -1770,12 +1810,16 @@ pub(super) fn start_publishing(
             let _ = record.handle().close();
             return Err(retryable_unavailable(failure));
         }
+        if let Some(previous) = state.chats.get(&id) {
+            record.carry_subscribers(previous, installed_handle.observe_next_update());
+        }
         let retired = state.chats.insert(id, record);
         if let Some(previous) = &retired {
             host.exited_queue_archive()
                 .forget_resident(previous.execution_instance());
-            // A phone that watched the paused provider is not attached to
-            // this one, and attaches again when told.
+            state.chat_presentation.announce_changed(id);
+            // A phone's watch ends with the provider it was made for, and the
+            // phone attaches again when told.
             state.mobile_chat_ended(id);
         }
         state.chat_added(id);

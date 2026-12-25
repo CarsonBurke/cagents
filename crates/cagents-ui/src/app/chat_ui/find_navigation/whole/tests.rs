@@ -818,3 +818,85 @@ fn the_list_keeps_its_height_until_a_longer_text_has_an_answer() {
     reply(&mut whole, answer(100, 0, &[97], true));
     assert_eq!(whole.rows(), 1);
 }
+
+#[test]
+fn listed_authors_tracks_only_authors_in_the_current_listing() {
+    let by = |at: u64, author| Match {
+        author,
+        ..found(at)
+    };
+    let authors = |whole: &Whole| whole.listed_authors().iter().collect::<Vec<_>>();
+
+    let mut whole = Whole::default();
+    assert!(authors(&whole).is_empty());
+
+    whole.begin();
+    whole.list_steps(false);
+    whole.set_origin(Some((95, 99)));
+    show(&mut whole, 80..100, 100, &[]);
+
+    // Older-daemon matches without an author leave the set empty.
+    let mut part = answer(100, 60, &[], false);
+    part.matches = vec![by(90, None)];
+    reply(&mut whole, part);
+    assert!(authors(&whole).is_empty());
+
+    // Incremental older answer (`list_from`) adds listed authors while skipping
+    // unlisted steps and output while `said_only` is active.
+    let mut part = answer(60, 30, &[], false);
+    part.matches = vec![
+        by(55, Some(Author::Output)),
+        by(50, Some(Author::Person)),
+        by(40, Some(Author::Step)),
+    ];
+    reply(&mut whole, part);
+    assert_eq!(authors(&whole), [Author::Person]);
+
+    // Revealing steps adds Step and Output; hiding them drops both again.
+    whole.list_steps(true);
+    assert_eq!(
+        authors(&whole),
+        [Author::Person, Author::Step, Author::Output]
+    );
+    whole.list_steps(false);
+    assert_eq!(authors(&whole), [Author::Person]);
+
+    // A later older batch adds Agent.
+    let mut rest = answer(30, 0, &[], true);
+    rest.matches = vec![by(10, Some(Author::Agent))];
+    reply(&mut whole, rest);
+    assert_eq!(authors(&whole), [Author::Person, Author::Agent]);
+
+    // Shifting preserves listed authors.
+    whole.shift(5);
+    assert_eq!(authors(&whole), [Author::Person, Author::Agent]);
+
+    // Restarting keeps only the current match's author.
+    assert_eq!(whole.go(), Some(95));
+    whole.step(false);
+    assert_eq!(whole.go(), Some(55));
+    whole.restart();
+    assert_eq!(authors(&whole), [Author::Person]);
+
+    // Clearing and beginning a new search empty the set.
+    whole.begin();
+    assert!(authors(&whole).is_empty());
+    let agent_row = Arc::new(Row {
+        author: Some(Author::Agent),
+        ..Row::default()
+    });
+    whole.window(
+        Window {
+            items: 80..100,
+            newest: true,
+            oldest: false,
+        },
+        (80..100).map(|at| (name(at), at)).collect(),
+        vec![(97, name(97), agent_row)],
+    );
+    assert_eq!(authors(&whole), [Author::Agent]);
+    show(&mut whole, 80..100, 100, &[]);
+    assert!(authors(&whole).is_empty());
+    whole.clear();
+    assert!(authors(&whole).is_empty());
+}

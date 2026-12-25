@@ -26,6 +26,7 @@ impl Cagents {
                 Arc::make_mut(&mut self.durable)
                     .kept_chat_drafts
                     .remove(&origin);
+                self.chat_ui.kept_attachments.remove(&origin);
             }
             runtime.show(true);
             runtime.refresh();
@@ -346,15 +347,8 @@ impl Cagents {
                 // while it was busy only once it is free. Sending
                 // again no longer applies: the provider's own report
                 // and the way back to it stand instead.
-                if runtime.snapshot.exited
-                    && runtime
-                        .error
-                        .as_deref()
-                        .is_some_and(chat::failure::answers_one_send)
-                {
-                    runtime.error = None;
-                }
                 if runtime.snapshot.exited {
+                    runtime.withdraw_send_answer();
                     runtime.side_question_stopped();
                 }
                 let settle_part =
@@ -460,6 +454,11 @@ impl Cagents {
                     refresh_login,
                     if reported_limit || signed_out {
                         self.refresh_alternates(target)
+                    } else {
+                        Task::none()
+                    },
+                    if new_limit {
+                        self.await_limit_answer(target)
                     } else {
                         Task::none()
                     },
@@ -763,6 +762,23 @@ impl Cagents {
         // A confirmed update holds new turns: the prompt waits in
         // the queue like any other until the update is installed.
         if runtime.holds_composer_prompt(mode, held_for_update) {
+            // What waits goes as words, which a command sent outright isn't.
+            if mode == PromptMode::Send
+                && matches!(
+                    slash_invocation(&runtime.composer.text(), &runtime.snapshot),
+                    Some(SlashInvocation::Command(_) | SlashInvocation::Compact)
+                )
+            {
+                return self.decline_send(
+                    target,
+                    SendRefusal::SubmissionRejected,
+                    if held_for_update {
+                        "This chat is about to be updated. Use this command once that is done."
+                    } else {
+                        "Send or remove the messages waiting here first, then use this command."
+                    },
+                );
+            }
             let id = runtime.next_written;
             runtime.next_written += 1;
             let text = runtime.composer.text().trim_end().to_owned();
@@ -840,10 +856,11 @@ impl Cagents {
     /// Takes the reader to the end of the conversation, where the message
     /// they just sent and its answer appear. What arrives without their
     /// asking leaves them where they are reading.
-    pub(super) fn follow_sent_message(&mut self, target: Target) -> Task<Message> {
+    pub(in crate::app::chat_ui) fn follow_sent_message(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.let_go_of_kept_place();
         if runtime.selected_subagent.is_some() {
             // The message is in the main transcript: it waits there for the
             // reader's return, and the subagent's keeps their place.
@@ -950,6 +967,7 @@ impl Cagents {
             runtime.session.terminal = Some(Box::new(terminal.clone()));
         }
         let session = runtime.session.clone();
+        let chat = session.id;
         if preserve {
             // Save the confirmed thread and console for local conversion.
             // The daemon publishes the managed pane's final surface.
@@ -961,6 +979,8 @@ impl Cagents {
         }
         let kept = self.keep_chat_on_terminal_return(target.card, terminal.id, None);
         if !preserve {
+            // The words of its answers are with what was kept, which comes back.
+            self.forget_unsent_answers(target.card, chat);
             self.stash_unsent_chat(target.card);
         }
         if preserve && let Some(CardRuntime::Chat(mut runtime)) = self.cards.remove(&target.card) {
@@ -982,10 +1002,14 @@ impl Cagents {
         // the transition receipt independently of this UI attachment.
         let task = self.finish_chat_terminal_handoff(target.card, terminal);
         self.chat_forget(target.card);
-        if kept && !close {
+        if kept != KeptWork::Nothing && !close {
             self.report_notice(TransientNotice::success(
                 Raised::Asked,
-                "Unsent chat work kept. Switch back to chat or use Resume chat after closing the terminal.",
+                if kept == KeptWork::UntilWindowCloses {
+                    "Unsent chat work kept. Attachments that weren't sent are kept until this window closes. Switch back to chat or use Resume chat after closing the terminal."
+                } else {
+                    "Unsent chat work kept. Switch back to chat or use Resume chat after closing the terminal."
+                },
             ));
         }
         if close {
@@ -1025,6 +1049,22 @@ impl Cagents {
             return Task::none();
         }
         let current_layout = scroll.history_layout() == Some(runtime.history_layout());
+        if let Some(reached_end) = runtime.kept_place.as_ref().map(|kept| kept.reached_end) {
+            // Nothing is loaded beside rows kept over a reconnect. Moving
+            // among them is what the next step looks for. Going on past their
+            // end leads to the newest messages only where they were those:
+            // what comes after any others loads with the reader's place.
+            if direction.is_some() {
+                runtime.find_navigation.cancel();
+            }
+            if current_layout {
+                runtime.scroll = scroll;
+                if reached_end && direction == Some(view::Page::Newer) && scroll.at_bottom() {
+                    return self.handle_chat_action(Action::Latest(target));
+                }
+            }
+            return Task::none();
+        }
         let hold_requested = !runtime.window_held
             && runtime.visible.load(Ordering::Relaxed)
             && direction.is_some()

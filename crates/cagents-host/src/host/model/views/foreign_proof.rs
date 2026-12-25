@@ -76,6 +76,72 @@ impl Registry {
     }
 }
 
+/// `pane`, new to the store, showing the conversation its agent last went on
+/// in, and the session it named, when the pane names a session of an earlier
+/// daemon that the agent has moved on from. A window can still hold that
+/// session: an agent that was cut off is reopened without one. Only the one
+/// open agent of that lineage counts, in exactly the session its record holds.
+/// That can be an earlier daemon's too: the agent went on under it and has had
+/// nothing to do since the `serving` one replaced it.
+pub(super) fn reopened_agent_pane(
+    db: &Connection,
+    pane: &crate::workspace_model::views::Pane,
+    serving: Option<&HostSessionProof>,
+) -> Result<
+    Option<(
+        crate::workspace_model::views::Pane,
+        crate::model::TerminalId,
+    )>,
+    String,
+> {
+    use crate::agent_execution::HostedSession;
+    let CardKind::Chat(named) = &pane.kind else {
+        return Ok(None);
+    };
+    let (Some(serving), Some(proof)) = (serving, named.proof.as_ref()) else {
+        return Ok(None);
+    };
+    if proof == serving || !proof.is_complete() {
+        return Ok(None);
+    }
+    let Some(agent) = super::super::lineage::open_agent_in(db, named.id)? else {
+        return Ok(None);
+    };
+    let Some(HostedSession::Chat(current)) = agent.session else {
+        return Ok(None);
+    };
+    if !shows_resumed(named, &current)
+        || (current.id != named.id
+            && !Registry::predecessors_in(db, current.id)?.contains(&named.id))
+    {
+        return Ok(None);
+    }
+    let previous = named.id;
+    Ok(Some((
+        crate::workspace_model::views::Pane {
+            kind: CardKind::Chat(current),
+            ..pane.clone()
+        },
+        previous,
+    )))
+}
+
+/// Whether `pane`, new to the store, shows a chat under the proof of a daemon
+/// other than the `serving` one, and not as an open agent's record holds it.
+/// The agent's own process may be shown before it is reopened, which then
+/// moves the pane along.
+pub(super) fn unvouched_chat(
+    db: &Connection,
+    pane: &crate::workspace_model::views::Pane,
+    serving: &HostSessionProof,
+) -> Result<bool, String> {
+    let CardKind::Chat(chat) = &pane.kind else {
+        return Ok(false);
+    };
+    Ok(chat.proof.as_ref().is_some_and(|proof| proof != serving)
+        && !pane_agent(db, pane)?.is_some_and(|agent| current_agent_process(&agent, pane)))
+}
+
 /// Whether `pane` shows the chat `live` is, under the proof of a daemon that
 /// served this boot's data beside the `serving` one and no longer does, so
 /// that it can show `live` itself. Every field that names the conversation

@@ -146,6 +146,8 @@ impl<E: ProcessExecutor> StatusService<E> {
         lease: &Arc<fs::File>,
         cancellation: &CancellationToken,
     ) -> Result<(Snapshot, Option<RateLimit>), StatusError> {
+        key.validate_plain()
+            .map_err(|error| StatusError::Message(error.to_string()))?;
         let repository = format!("repos/{}/{}", key.repository.owner, key.repository.name);
         let get = |endpoint: String| {
             if cancellation.is_cancelled() {
@@ -227,7 +229,8 @@ pub(crate) fn reported(detail: &str) -> String {
     }
 }
 
-fn classify_failure(stdout: &[u8], stderr: &[u8], resource: &str) -> Option<RateLimit> {
+/// The rate limit a request that failed met, by what speaks of one.
+pub(crate) fn classify_failure(stdout: &[u8], stderr: &[u8], resource: &str) -> Option<RateLimit> {
     let body = response_body(stdout);
     let headers = String::from_utf8_lossy(&stdout[..stdout.len() - body.len()]);
     // Partial GraphQL data may contain arbitrary titles and check names. Only
@@ -238,6 +241,8 @@ fn classify_failure(stdout: &[u8], stderr: &[u8], resource: &str) -> Option<Rate
             value.get("message").unwrap_or(&serde_json::Value::Null),
             value.get("errors").unwrap_or(&serde_json::Value::Null)
         ),
+        // JSON cut short, as when the read was cancelled, is still mostly data.
+        Err(_) if body.trim_ascii_start().starts_with(b"{") => String::new(),
         Err(_) => String::from_utf8_lossy(body).into_owned(),
     };
     RateLimit::classify_for(
@@ -555,6 +560,24 @@ pub fn read(key: &PullRequestKey, cancellation: &CancellationToken) -> Result<Re
     )
 }
 
+#[cfg(test)]
+pub(crate) fn read_with_gh(
+    root: &Path,
+    credentials: &str,
+    key: &PullRequestKey,
+    gh: &Path,
+    cancellation: &CancellationToken,
+) -> Result<Report, String> {
+    read_with(
+        root,
+        credentials,
+        key,
+        &StatusService::system(gh),
+        cancellation,
+        || Ok(()),
+    )
+}
+
 pub fn state_root() -> Result<PathBuf, String> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .filter(|path| !path.is_empty())
@@ -846,7 +869,7 @@ fn read_with<E: ProcessExecutor>(
     cancellation: &CancellationToken,
     verify_credentials: impl FnOnce() -> Result<(), String>,
 ) -> Result<Report, String> {
-    key.validate().map_err(|error| error.to_string())?;
+    key.validate_plain().map_err(|error| error.to_string())?;
     i32::try_from(key.number).map_err(|_| "The pull request number exceeds GitHub's Int range")?;
     private_directory(root).map_err(|error| error.to_string())?;
     let name = target_name(credentials, key);
@@ -1672,6 +1695,57 @@ mod tests {
     }
 
     #[test]
+    fn non_plain_repository_components_are_rejected_before_any_request() {
+        let root = private_tempdir();
+        exhaust_graphql(root.path(), "account");
+        let fixture = Fixture::new(Vec::new());
+        let service = StatusService::new("gh", fixture.clone());
+        let cancellation = CancellationToken::new();
+        let lease = Arc::new(
+            crate::user_runtime::owned_lock(
+                &root.path().join("lease.lock"),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+            .unwrap()
+            .try_clone()
+            .unwrap(),
+        );
+        for (owner, name) in [
+            ("Owner", "Repo?foo=bar"),
+            ("Owner", "Repo#frag"),
+            ("Owner", "Repo%2f.."),
+            ("Owner", "Repo name"),
+            ("Owner?x=1", "Repo"),
+            ("Owner#x", "Repo"),
+            ("Owner%20x", "Repo"),
+            ("Owner x", "Repo"),
+        ] {
+            let key = PullRequestKey::new(
+                GitHubRepoKey::new("status-test.invalid", None, owner, name).unwrap(),
+                42,
+            )
+            .unwrap();
+            assert!(
+                read_with(
+                    root.path(),
+                    "account",
+                    &key,
+                    &service,
+                    &cancellation,
+                    || Ok(())
+                )
+                .is_err(),
+                "{owner}/{name}"
+            );
+            assert!(
+                service.fetch_rest(&key, &lease, &cancellation).is_err(),
+                "fetch_rest {owner}/{name}"
+            );
+        }
+        assert_eq!(fixture.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn a_rest_rate_limit_ends_the_read_and_pauses_only_rest() {
         let root = private_tempdir();
         let graphql_reset = exhaust_graphql(root.path(), "account");
@@ -2454,6 +2528,16 @@ mod tests {
             b"GraphQL: Forbidden",
             "graphql",
         ).is_none());
+        // Nor does one cut short, though its headers and another page still do.
+        let cut = br#"{"data":{"repository":{"pullRequest":{"title":"Fix API rate limit exceeded"#;
+        assert!(classify_failure(cut, b"", "graphql").is_none());
+        let refused = [
+            b"HTTP/2.0 403 Forbidden\r\nRetry-After: 60\r\n\r\n".as_slice(),
+            cut.as_slice(),
+        ]
+        .concat();
+        assert!(classify_failure(&refused, b"", "graphql").is_some());
+        assert!(classify_failure(b"<p>secondary rate limit</p>", b"", "graphql").is_some());
     }
 
     #[test]

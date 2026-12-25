@@ -9,11 +9,14 @@ impl Acp {
     ) -> Result<prompt::Prompt, String> {
         let mut next = 0;
         let base = self.next_item;
+        // What waits can come to share this message's frame.
+        let (_, held) = self.held_for_agent();
         let prompt = prompt::build(
             text,
             attachments,
             self.images == Some(true),
             self.profile.max_image_bytes,
+            super::super::file_references::MAX_INLINE_IMAGES.saturating_sub(held),
             &mut || {
                 next += 1;
                 format!("acp:{}", base + next)
@@ -58,6 +61,8 @@ impl Acp {
                     self.accepts_turn()?;
                 }
                 let prompt = self.prompt(&text, &attachments)?;
+                // Behind a command that left the queue held, this message
+                // lets it go.
                 let step = match mode {
                     // What a stop or a refusal held in the queue was written
                     // first, so it goes first, in the same prompt.
@@ -88,6 +93,7 @@ impl Acp {
                         step
                     }
                 };
+                self.queue_held = false;
                 Ok(step)
             }
             Command::Slash { command } => {
@@ -98,6 +104,8 @@ impl Acp {
                     format!("/{text}")
                 };
                 let id = self.item_id();
+                // Only a message lets go of what a stop or a refusal held.
+                let held = self.queue_held;
                 let step = self.start_turn(
                     vec![json!({"type": "text", "text": text})],
                     vec![Item {
@@ -115,6 +123,7 @@ impl Acp {
                 if let Some(turn) = &mut self.turn {
                     turn.command = true;
                 }
+                self.queue_held = held;
                 Ok(step)
             }
             Command::Compact if self.compacts() => self.command(Command::Slash {
@@ -125,20 +134,22 @@ impl Acp {
             )),
             Command::Interrupt => {
                 let mut step = Step::default();
-                let Some(turn) = self
-                    .turn
-                    .as_mut()
-                    .filter(|turn| turn.phase != TurnPhase::Cancelling)
-                else {
-                    // Stopped again, what was written since waits too.
-                    self.send_after_stop(false, &mut step);
+                let Some(turn) = &mut self.turn else {
                     return Ok(step);
                 };
-                turn.phase = TurnPhase::Cancelling;
+                let again = std::mem::replace(&mut turn.phase, TurnPhase::Cancelling)
+                    == TurnPhase::Cancelling;
+                // A cancel has no reply, so one the agent let pass shows only
+                // in the turn going on: each Stop sends its own.
                 step.writes.push(rpc::notification(
                     "session/cancel",
                     json!({"sessionId": self.session.as_deref().unwrap_or_default()}),
                 ));
+                if again {
+                    // What was written since waits too.
+                    self.send_after_stop(false, &mut step);
+                    return Ok(step);
+                }
                 self.cancel_requests(
                     "Stopped before it was answered",
                     self.profile.cancel_stops_background,
@@ -265,7 +276,10 @@ impl Acp {
                     {
                         return Err(format!("{label} does not offer the mode {mode:?}."));
                     }
-                    // The new process records the choice once it confirms it.
+                    if mode != BYPASS {
+                        self.save_awaited_mode(&mode)?;
+                    }
+                    // The new process records Always proceed once it runs so.
                     self.restart_to = Some(mode);
                     if self.restart_waits() {
                         step.events.extend(self.restart_status());
@@ -285,6 +299,14 @@ impl Acp {
                 }
                 self.chosen_mode = Some(mode.clone());
                 if self.bypass {
+                    self.save_antigravity_mode(BYPASS, &mut step);
+                    // The conversation can have left the mode that goes with
+                    // the switch, as `/plan` does; choosing again returns.
+                    let own = crate::agent::antigravity::BYPASS_SESSION_MODE;
+                    if self.config.offers_mode(own) && self.config.current_mode() != Some(own) {
+                        self.settings.push_back(Setting::Mode(own.into()));
+                        self.advance_settings(&mut step);
+                    }
                     return Ok(step);
                 }
                 let own = self.profile.own_mode(&mode).to_owned();
@@ -449,7 +471,9 @@ impl Acp {
                     // starts the next turn, and the rest follow it.
                     self.begin_held_turn(vec![queued], &mut step);
                 } else {
-                    // During one, it goes first when the turn ends.
+                    // During one, it goes first when the turn ends, though
+                    // the turn is a command that left the queue held.
+                    self.queue_held = false;
                     self.queued.insert(0, queued);
                     self.queue_changed(&mut step);
                 }
@@ -563,6 +587,11 @@ impl Adapter for Acp {
         }
     }
 
+    fn unread_prompts(&self) -> chat::UnreadPrompts {
+        // Its queue lists those too.
+        chat::UnreadPrompts::Known(Vec::new())
+    }
+
     fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
         Some(
             self.staged_queue
@@ -650,10 +679,24 @@ impl Adapter for Acp {
         self.setting_in_flight
             || !self.settings.is_empty()
             || self.restart_to.is_some()
+            || self.reply_pending()
+    }
+
+    fn mode_pending(&self) -> bool {
+        self.restart_to.is_some()
             || self
-                .pending
-                .values()
-                .any(|pending| !matches!(pending, Pending::ListTitle { .. }))
+                .settings
+                .iter()
+                .any(|setting| matches!(setting, Setting::Mode(_)))
+            || self.pending.values().any(|pending| {
+                matches!(
+                    pending,
+                    Pending::Setting {
+                        setting: Setting::Mode(_),
+                        ..
+                    }
+                )
+            })
     }
 
     fn outcome_pending(&self) -> bool {
@@ -698,16 +741,39 @@ impl Adapter for Acp {
             })
     }
 
-    fn answer_lasts(&self, request_id: &str, action: &str) -> bool {
-        // An option remembered from now on, either way, by its kind.
-        self.permissions
-            .get(request_id)
-            .is_some_and(|permission| match &permission.asks {
-                Asks::Approval(options) => options
-                    .iter()
-                    .any(|(option, kind)| option == action && kind.ends_with("_always")),
-                Asks::Form { .. } => false,
-            })
+    fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
+        match &self.permissions.get(request_id)?.asks {
+            // Remembered from now on or not, by the option's kind; one of a
+            // kind the protocol doesn't have says neither.
+            Asks::Approval(options) => {
+                let (_, kind) = options.iter().find(|(option, _)| option == action)?;
+                match kind.as_str() {
+                    "allow_once" | "reject_once" => Some(false),
+                    "allow_always" | "reject_always" => Some(true),
+                    _ => None,
+                }
+            }
+            // One that can't be shown can only be skipped.
+            Asks::Form { form, .. } => {
+                (action == "decline" || (action == "accept" && form.is_some())).then_some(false)
+            }
+        }
+    }
+
+    fn only_a_person_answers(&self, request: &crate::chat::Request) -> Option<bool> {
+        for choice in &request.actions {
+            match &self.permissions.get(&request.id)?.asks {
+                // An option of a kind that isn't known takes nothing from
+                // one beside it that is.
+                Asks::Approval(options) => {
+                    options.iter().find(|(option, _)| *option == choice.id)?;
+                }
+                Asks::Form { .. } => {
+                    self.answer_lasts(&request.id, &choice.id)?;
+                }
+            }
+        }
+        Some(false)
     }
 
     fn plain_answer(

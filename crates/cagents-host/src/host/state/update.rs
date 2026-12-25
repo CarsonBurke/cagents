@@ -751,6 +751,12 @@ impl HostState {
     /// restarts the saved conversation the same way it does after any daemon
     /// restart. A durable owner is different while its server is still live or
     /// holds an active turn, and only an explicit close can release it.
+    ///
+    /// Claude's helper outlives its provider, holding the transcript, the
+    /// queue and what the provider left running. The exit preserves it like
+    /// any other helper, and the next daemon finds it stopped as this one did,
+    /// so it stands in the way of nothing. One that can't be reached can't be
+    /// preserved.
     pub(in crate::host) fn provider_ended(
         &self,
         id: TerminalId,
@@ -761,16 +767,40 @@ impl HostState {
         };
         let hold = record.handle().work_hold();
         let idle = !record.handle().update_activity().0 && !hold.turn && hold.subagents.is_empty();
-        record.handle().is_completed()
-            && !record.handle().is_read_only_history()
-            && !record.returning_terminal()
-            && !self.native_closing.contains_key(&id)
-            && (reconnects(&record.session().native_continuity)
+        let helper_remains = record.handle().is_remote()
+            && record
+                .handle()
+                .native_continuity()
+                .is_supported_retained_actor()
+            && !record.handle().is_close_only()
+            && !record.handle().lost_helper()
+            && !record.handle().is_out_of_reach();
+        let nothing_remains = || {
+            (reconnects(&record.session().native_continuity)
                 || record.session().owns_codex_listener()
                 || idle)
-            && (reconnects(&record.handle().native_continuity())
-                || record.handle().provider_parked()
-                || idle)
+                && (reconnects(&record.handle().native_continuity())
+                    || record.handle().provider_parked()
+                    || idle)
+                && matches!(
+                    super::super::chat::has_native_owner(&record.session()),
+                    Ok(false)
+                )
+        };
+        record.handle().is_completed()
+            && !record.handle().is_read_only_history()
+            // Opened again, it would go on by itself before its permission mode
+            // is back. This can go once opening it names the sandbox and the
+            // approvals, and pauses its goal.
+            && !record.handle().may_begin_when_reopened()
+            // Nor can it be given a mode where the last one isn't known.
+            && !super::super::agent_execution::continuation::ended_mode_unknown(
+                &record.session(),
+                &record.handle(),
+            )
+            && !record.returning_terminal()
+            && !self.native_closing.contains_key(&id)
+            && (helper_remains || nothing_remains())
             // A terminal still running under this conversation is checkpointed
             // from the chat's confirmed identity, which a stopped actor no
             // longer vouches for.
@@ -782,10 +812,6 @@ impl HostState {
                 .paired_terminal
                 .as_ref()
                 .is_none_or(|terminal| terminal.is_completed())
-            && matches!(
-                super::super::chat::has_native_owner(&record.session()),
-                Ok(false)
-            )
     }
 
     #[cfg(test)]
@@ -831,12 +857,12 @@ impl HostState {
         if !self.native_closing.is_empty() {
             impact
                 .blockers
-                .push("Wait for native provider cleanup to finish.".into());
+                .push(crate::update::impact::SESSION_CLOSING.into());
         }
         if !self.spawning.is_empty() || !self.chat_spawning.is_empty() {
             impact
                 .blockers
-                .push("Wait for starting sessions to finish opening.".into());
+                .push(crate::update::impact::SESSION_OPENING.into());
         }
         if self
             .chat_handoffs

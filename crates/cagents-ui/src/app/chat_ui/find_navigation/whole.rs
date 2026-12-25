@@ -36,7 +36,7 @@ pub(in crate::app::chat_ui) struct Hit {
 impl Hit {
     /// Whether the person or the agent wrote it. What an older daemon says
     /// nothing of is taken for theirs, so that it is not passed over.
-    fn said(&self) -> bool {
+    pub(in crate::app::chat_ui) fn said(&self) -> bool {
         self.row.author.is_none_or(Author::said)
     }
 }
@@ -168,12 +168,45 @@ pub struct Ask {
     pub after: Duration,
 }
 
+/// Which kinds of authors appear among the listed matches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::app::chat_ui) struct Authors(u8);
+
+impl Authors {
+    const ALL: [Author; 4] = [Author::Person, Author::Agent, Author::Step, Author::Output];
+
+    const fn bit(author: Author) -> u8 {
+        1 << match author {
+            Author::Person => 0,
+            Author::Agent => 1,
+            Author::Step => 2,
+            Author::Output => 3,
+        }
+    }
+
+    fn insert(&mut self, author: Author) {
+        self.0 |= Self::bit(author);
+    }
+
+    fn contains(self, author: Author) -> bool {
+        self.0 & Self::bit(author) != 0
+    }
+
+    pub(in crate::app::chat_ui) fn iter(self) -> impl Iterator<Item = Author> {
+        Self::ALL
+            .into_iter()
+            .filter(move |author| self.contains(*author))
+    }
+}
+
 #[derive(Debug, Default)]
 pub(in crate::app::chat_ui) struct Whole {
     hits: BTreeMap<u64, Hit>,
     /// The places of the matches that are counted and stepped through, from
     /// the newest.
     listed: Vec<u64>,
+    /// Which kinds of authors appear among `listed`.
+    listed_authors: Authors,
     /// Changes whenever a match or its place in `listed` does.
     listing: u64,
     /// How many of the matches the person or the agent wrote, rather than a
@@ -368,6 +401,45 @@ impl Whole {
         self.show_from(start);
         self.return_to_match();
     }
+    /// Whether the reader is at a row, though it may have to be found again.
+    pub(super) fn at_row(&self) -> bool {
+        self.current().is_some() || self.found_before().is_some()
+    }
+    /// The search that started over, where it goes back to a match.
+    fn found_before(&self) -> Option<&Again> {
+        (self.again.as_ref()).filter(|again| again.current.is_some())
+    }
+    fn awaited(&self) -> Option<Want> {
+        self.found_before().map_or(self.want, |again| again.want)
+    }
+    /// Whether the match the reader goes to is still to be found.
+    pub(super) fn awaits(&self) -> bool {
+        self.awaited().is_some()
+    }
+    /// Whether that is a newer one than theirs, where they stepped to it.
+    pub(super) fn awaited_step(&self) -> Option<bool> {
+        match self.awaited()? {
+            Want::Next => Some(true),
+            Want::Previous => Some(false),
+            Want::First | Want::Nearest => None,
+        }
+    }
+    /// Has the reader stay at their row, to go to a match in it.
+    pub(super) fn stay_at_row(&mut self) {
+        let start = self.shown().start;
+        self.into_steps = false;
+        self.unreached = false;
+        if let Some(again) = self.again.as_mut().filter(|again| again.current.is_some()) {
+            again.want = Some(Want::Nearest);
+            return;
+        }
+        self.want = None;
+        if let Some(at) = self.current {
+            self.origin = Some(Some((at, at)));
+        }
+        self.show_from(start);
+        self.return_to_match();
+    }
     /// Takes the match the reader is at, which they may have scrolled away
     /// from, or the first one where they are at none, once it is known.
     pub(super) fn take(&mut self) {
@@ -383,7 +455,7 @@ impl Whole {
         }
     }
     /// Whether the reader is at no match yet, and may still come to one.
-    pub(super) fn awaits_first(&self) -> bool {
+    pub(in crate::app::chat_ui) fn awaits_first(&self) -> bool {
         self.current.is_none() && (self.want.is_some() || !self.settled())
     }
     /// Has the current match brought in view where the list or a smaller pane
@@ -401,6 +473,7 @@ impl Whole {
     /// Lists the matches anew.
     fn list(&mut self) {
         self.listed.clear();
+        self.listed_authors = Authors::default();
         self.said = 0;
         self.list_from(None);
     }
@@ -412,6 +485,9 @@ impl Whole {
             self.said += usize::from(said);
             if said || !self.said_only {
                 self.listed.push(*at);
+                if let Some(author) = hit.row.author {
+                    self.listed_authors.insert(author);
+                }
             }
         }
         self.keep_row();
@@ -1117,6 +1193,10 @@ impl Whole {
     /// How many matches are listed.
     pub(in crate::app::chat_ui) fn len(&self) -> usize {
         self.listed.len()
+    }
+    /// Which kinds of authors appear among the listed matches.
+    pub(in crate::app::chat_ui) fn listed_authors(&self) -> Authors {
+        self.listed_authors
     }
     /// How many matches the person or the agent wrote, and how many are in
     /// commands and their output.

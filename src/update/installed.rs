@@ -2,8 +2,8 @@
 use super::*;
 use crate::digest::{DigestWriter, hex};
 
-const DAEMON_BINARY: &str = "cagentsd";
-const UI_BINARY: &str = "cagents-ui";
+pub(super) const DAEMON_BINARY: &str = "cagentsd";
+pub(super) const UI_BINARY: &str = "cagents-ui";
 const DICTATION_BINARY: &str = "cagents-dictate";
 // Earlier handoff readers stamp the first three programs in this order.
 pub(super) const PROGRAMS: &[&str] = &["cagents", UI_BINARY, DAEMON_BINARY, DICTATION_BINARY];
@@ -188,7 +188,7 @@ pub(super) struct Stamp(Vec<BinaryStamp>);
 type BinaryStamp = (u64, u64, u64, i64, i64, i64, i64);
 
 impl Stamp {
-    fn open_ui(&self, root: &Path) -> Result<File, UpdateError> {
+    pub(super) fn open_ui(&self, root: &Path) -> Result<File, UpdateError> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -352,14 +352,20 @@ pub(super) fn perform(
     };
     let root = candidate.root();
     let layout = locate(&crate::process::current_executable()?)?;
-    let (source_protocol, _) = source::inspect_identity(None)?;
-    // Retain the exact installation boundary even for an older source.
-    let source_owner = installed_daemon_owner(&layout)?;
     if layout.version_root != root {
         return Err(invalid(
             "the installed candidate changed; inspect the installation again",
         ));
     }
+    #[cfg(target_os = "linux")]
+    if let Some(replaced) =
+        takeover::replace(state, job, &layout, takeover::Fence::Acquired).transpose()
+    {
+        return replaced;
+    }
+    let (source_protocol, _) = source::inspect_identity(None)?;
+    // Retain the exact installation boundary even for an older source.
+    let source_owner = installed_daemon_owner(&layout)?;
     let selection = Selection::capture(&layout)?;
     set_phase(
         state,
@@ -405,7 +411,8 @@ pub(super) fn perform(
         .and_then(|name| name.to_str())
         .ok_or_else(unsupported_install)?;
     let context = ReviewContext::capture(selected_version, window_owner_bin)?;
-    let mut verified_native_startup: Option<bool> = None;
+    // Only a check that passed is kept: without windows there is none yet.
+    let mut verified_native_startup = false;
     let (confirmed, inspection, (mut recovery, mut guard)) = confirm_and_inspect_panes(
         state,
         job,
@@ -417,6 +424,8 @@ pub(super) fn perform(
         },
         |observe, job, confirmed, drain| {
             let mut recovery = recovery::Context::default();
+            // Recorded again once the windows stand still; one that can't be
+            // recorded ends the update before it asks anything of them.
             recovery.capture(state, job)?;
             let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
             // The launch fence now holds new work, as the drain did until here.
@@ -427,22 +436,17 @@ pub(super) fn perform(
             }
             #[cfg(target_os = "linux")]
             guard.capture_window_displays()?;
-            let native_startup_verified = match verified_native_startup {
-                Some(verified) => verified,
-                None => {
-                    let verified = windows::verify_candidate(
-                        state,
-                        job,
-                        guard.has_running_windows()?,
-                        &cancellation,
-                        || before.open_ui(root),
-                        #[cfg(target_os = "linux")]
-                        guard.window_displays(),
-                    )?;
-                    verified_native_startup = Some(verified);
-                    verified
-                }
-            };
+            if !verified_native_startup {
+                verified_native_startup = windows::verify_candidate(
+                    state,
+                    job,
+                    guard.has_running_windows()?,
+                    &cancellation,
+                    || before.open_ui(root),
+                    #[cfg(target_os = "linux")]
+                    guard.window_displays(),
+                )?;
+            }
             set_phase(
                 state,
                 job,
@@ -452,8 +456,13 @@ pub(super) fn perform(
             confirmation::check_before_window_preparation(state, job, || {
                 confirmation::check_window_checkpoint(terminal, confirmed)
             })?;
-            let prepared_slots = guard.prepare_windows(Duration::from_secs(45))?;
-            if native_startup_verified {
+            let prepared_slots = prepare_windows(
+                state,
+                job,
+                |waits| guard.prepare_windows_waiting(WINDOW_WAIT, waits),
+                |state, job| recovery.capture(state, job),
+            )?;
+            if verified_native_startup {
                 windows::remember_slots(
                     state,
                     job,
@@ -1083,7 +1092,7 @@ fn replace_owned_editor_link(link: &Path, previous: &Path, target: &Path) -> io:
 }
 
 #[cfg(target_os = "linux")]
-fn publish_local_editor_launchers(candidate: &InstallLayout) -> Result<(), UpdateError> {
+pub(super) fn publish_local_editor_launchers(candidate: &InstallLayout) -> Result<(), UpdateError> {
     let binary = candidate.version_root.join("bin/ceditor");
     if !entry_exists(&binary)? {
         return Ok(());
@@ -1763,20 +1772,20 @@ const STARTUP_REASON_LIMIT: usize = 400;
 /// than pipes: a descendant that inherited a pipe could hold it open after the
 /// command exits, and this coordinator must return through its fences once the
 /// command itself has been waited.
-struct StartupOutput {
+pub(super) struct StartupOutput {
     stdout: File,
     stderr: File,
 }
 
 impl StartupOutput {
-    fn create(state: &Path) -> io::Result<Self> {
+    pub(super) fn create(state: &Path) -> io::Result<Self> {
         Ok(Self {
             stdout: tempfile::tempfile_in(state)?,
             stderr: tempfile::tempfile_in(state)?,
         })
     }
 
-    fn attach(&self, command: &mut Command) -> io::Result<()> {
+    pub(super) fn attach(&self, command: &mut Command) -> io::Result<()> {
         command
             .stdout(self.stdout.try_clone()?)
             .stderr(self.stderr.try_clone()?);
@@ -1785,7 +1794,7 @@ impl StartupOutput {
 
     /// Copies both streams, bounded, into `log` and returns the command's own
     /// account of a failure: its JSON error message, else its last stderr line.
-    fn record(self, log: &mut impl Write) -> Option<String> {
+    pub(super) fn record(self, log: &mut impl Write) -> Option<String> {
         let stdout = bounded_text(self.stdout);
         let stderr = bounded_text(self.stderr);
         for (name, text) in [("stdout", &stdout), ("stderr", &stderr)] {
@@ -1852,7 +1861,11 @@ fn failure_reason(stderr: &str) -> Option<String> {
 /// Readiness never turns a failed startup command into success, but when the
 /// installed daemon owns the runtime anyway the user must not be told that the
 /// update did not take effect.
-fn startup_failure(error: &io::Error, reason: Option<&str>, successor_runs: bool) -> UpdateError {
+pub(super) fn startup_failure(
+    error: &io::Error,
+    reason: Option<&str>,
+    successor_runs: bool,
+) -> UpdateError {
     fn sentence(text: &str) -> String {
         let text = text.trim_end();
         if text.ends_with(['.', '!', '?', '…']) {

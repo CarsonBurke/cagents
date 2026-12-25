@@ -49,6 +49,14 @@ impl AgentProcess {
             start: self.start,
         }
     }
+
+    /// Whether its arguments name this conversation, which they still do
+    /// after `/clear` or `/resume` has taken it to another.
+    pub fn launched_into(&self, conversation: uuid::Uuid) -> bool {
+        named_conversations(&self.recovery)
+            .into_iter()
+            .any(|named| uuid::Uuid::parse_str(named).ok() == Some(conversation))
+    }
 }
 
 #[cfg(feature = "host")]
@@ -135,7 +143,6 @@ const CONFIRMED: u8 = 3;
 const UNCONFIRMED_REPORT_HINT: &str = r#"{"version":4}"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AgentResumeHint {
     version: u8,
     recipe: LaunchRecipe,
@@ -632,17 +639,20 @@ impl ProcessView {
                 arguments: bounded_read(root.join("cmdline"), MAX_OBSERVED_ARGV_BYTES)?,
                 directory: fs::read_link(root.join("cwd")).ok()?,
                 environment: self.environment(),
+                rewritten: false,
             }),
             #[cfg(target_os = "macos")]
             &Self::Darwin(pid) => {
                 let observed = crate::process::inspect::arguments(pid).ok()?;
                 let arguments = observed.command_line();
+                let rewritten = observed.rewritten;
                 let environment = process_environment(observed);
                 (arguments.len() <= MAX_OBSERVED_ARGV_BYTES).then_some(())?;
                 Some(ProcessLaunch {
                     arguments,
                     directory: crate::process::inspect::working_directory(pid).ok()?,
                     environment,
+                    rewritten,
                 })
             }
         }
@@ -699,7 +709,9 @@ impl ProcessView {
 #[cfg(all(feature = "host", target_os = "macos"))]
 fn process_environment(observed: crate::process::inspect::Arguments) -> Option<Vec<u8>> {
     // XNU can return valid argv and withhold the entire environment for
-    // restricted executables. Empty bytes cannot establish account settings.
+    // restricted executables, and a process that wrote over its arguments has
+    // none that can be told apart. Empty bytes cannot establish account
+    // settings.
     if observed.environment.is_empty() {
         return None;
     }
@@ -747,6 +759,9 @@ struct ProcessLaunch {
     arguments: Vec<u8>,
     directory: std::path::PathBuf,
     environment: Option<Vec<u8>>,
+    /// Whether the process wrote over its arguments, so that they are a name
+    /// it chose and not how it was started. Only Darwin can tell.
+    rewritten: bool,
 }
 
 #[cfg(feature = "host")]
@@ -1599,6 +1614,16 @@ pub fn fresh_native_environment(
             .filter(|(name, value)| fresh_environment_key(provider, name, value, persistable))
             .collect()
     };
+    // The daemon asks the shell again as it starts this, so a window opened
+    // from the menu leaves out the answer it got earlier.
+    #[cfg(target_os = "linux")]
+    if !crate::device::is_remote()
+        && let Some(path) = environment.get_mut("PATH")
+        && let Some(launcher) = crate::account::probe::login_path::path_before_window()
+        && let Ok(launcher) = launcher.into_string()
+    {
+        *path = launcher;
+    }
     normalize_temporary_environment(&mut environment);
     environment
 }
@@ -1936,6 +1961,7 @@ fn read_process_launch(
         arguments: bytes,
         directory: working_directory,
         environment: environ,
+        rewritten,
     } = view.launch()?;
     let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
     let mut argv = bytes
@@ -2013,6 +2039,11 @@ fn read_process_launch(
         exact = None;
     }
     let recognized = Provider::recognize_launch(&raw);
+    // An agent's own name says neither which conversation it has open nor
+    // with which options.
+    if rewritten && recognized.is_some() {
+        return None;
+    }
     let native_agent = Provider::from_program(&raw.program).is_some();
     let forwarding_launcher = Provider::is_interpreter(&raw.program)
         && recognized.is_some_and(Provider::forwards_to_native_child);
@@ -2254,7 +2285,8 @@ pub enum ObservedProgram {
 }
 
 /// What the process `pid` started at `start` runs, or `None` when it could
-/// not be read completely or is no longer the process that started then.
+/// not be read completely, wrote over its arguments or is no longer the
+/// process that started then.
 #[cfg(feature = "host")]
 pub fn observed_program(pid: i32, start: u64) -> Option<ObservedProgram> {
     let view = ProcessView::native(pid);
@@ -2266,7 +2298,11 @@ pub fn observed_program(pid: i32, start: u64) -> Option<ObservedProgram> {
         arguments,
         directory,
         environment,
+        rewritten,
     } = view.launch()?;
+    if rewritten {
+        return None;
+    }
     let arguments = arguments.strip_suffix(&[0]).unwrap_or(&arguments);
     let mut argv = arguments
         .split(|byte| *byte == 0)

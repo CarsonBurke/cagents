@@ -124,6 +124,7 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         schema_version: 1,
         id: WorkspaceId::new(),
         generation: 0,
+        carried: None,
         existence: Existence::Open,
         cards: vec![CardState {
             id: card_id,
@@ -2237,6 +2238,16 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
         }],
         automations: vec![crate::automations::UnsentAutomation {
             base: Some((uuid::Uuid::from_u128(5), 2)),
+            saved: crate::automations::builtin::default(
+                crate::automations::builtin::MERGED_WORKTREES,
+                crate::agent_execution::Target {
+                    repository: "/work/app".into(),
+                    directory: "/work/app".into(),
+                    placement: None,
+                },
+            )
+            .map(Box::new),
+            replaces: true,
             builtin: None,
             name: "Morning review".into(),
             prompt: "Read the failed checks.".into(),
@@ -2451,6 +2462,7 @@ fn kept_chat_drafts_survive_a_restart() {
         closed_at_unix_ms: at,
         returned_terminal: None,
         unconfirmed: Vec::new(),
+        unsent_attachments: false,
     };
     let returned = KeptChatDraft {
         returned_terminal: Some(returned_terminal),
@@ -3178,6 +3190,7 @@ fn waiting_messages_are_saved_for_open_chats_and_absent_keys_read_empty() {
         }),
         messages: vec![message],
         stopped: false,
+        returning: vec!["asked back".into()],
         restored: None,
     };
     workspace.chat_waiting_messages.insert(chat, queue.clone());
@@ -9437,6 +9450,95 @@ fn an_unrestored_card_stays_open_until_a_later_copy_replaces_it() {
         .find(|card| card.id == broken.id)
         .expect("the replaced card restores");
     assert_eq!(card.kind, broken.kind);
+}
+
+#[test]
+fn a_chat_left_out_of_a_snapshot_returns_under_its_own_identity() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite3");
+    let boot_id = boot("chat-boot");
+    let store = StateStore::open(&path, boot_id.clone()).unwrap();
+    let (mut workspace, chat) = agent_workspace(crate::agent::Provider::Claude);
+    let card = workspace.cards[0].id;
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+    workspace.cards[0].kind = CardKind::Chat(chat.clone());
+    lane.save(&store, &workspace).unwrap();
+    let mut omitted = workspace.clone();
+    omitted.cards.clear();
+    omitted.focused = None;
+    lane.save(&store, &omitted).unwrap();
+    let absent = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(chat_may_return(&absent.cards[0]));
+
+    // It may not return as another conversation, and that fails like any other
+    // offer of a closed card.
+    let mut other = chat;
+    other.id = TerminalId::new();
+    other.terminal = None;
+    let mut replaced = workspace.clone();
+    replaced.cards[0].kind = CardKind::Chat(other);
+    assert!(card_refusal(lane.save(&store, &replaced), card).resurrects_closed_card());
+
+    workspace.chat_drafts.insert(card, "send this back".into());
+    let commit = lane.save(&store, &workspace).unwrap();
+    assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+    drop(store);
+    let store = StateStore::open(&path, boot_id).unwrap();
+    let returned = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(returned.cards[0].existence.is_open());
+    assert_eq!(returned.cards[0].kind, workspace.cards[0].kind);
+    assert_eq!(returned.chat_drafts[&card], "send this back");
+
+    // A close the person made is final.
+    workspace.cards[0].existence = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
+    workspace.focused = None;
+    workspace.chat_drafts.clear();
+    lane.save(&store, &workspace).unwrap();
+    assert!(!chat_may_return(&workspace.cards[0]));
+    workspace.cards[0].existence = Existence::Open;
+    assert!(card_refusal(lane.save(&store, &workspace), card).resurrects_closed_card());
+}
+
+#[test]
+fn closing_a_returned_chat_storage_refused_is_still_a_close() {
+    let directory = tempdir().unwrap();
+    let store =
+        StateStore::open(directory.path().join("state.sqlite3"), boot("chat-boot")).unwrap();
+    let (mut workspace, chat) = agent_workspace(crate::agent::Provider::Claude);
+    let card = workspace.cards[0].id;
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+    workspace.cards[0].kind = CardKind::Chat(chat.clone());
+    lane.save(&store, &workspace).unwrap();
+    let mut omitted = workspace.clone();
+    omitted.cards.clear();
+    omitted.focused = None;
+    lane.save(&store, &omitted).unwrap();
+
+    let mut other = chat;
+    other.id = TerminalId::new();
+    other.terminal = None;
+    workspace.cards[0].kind = CardKind::Chat(other);
+    assert!(card_refusal(lane.save(&store, &workspace), card).resurrects_closed_card());
+    workspace.focused = None;
+    workspace.cards[0].existence = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
+    lane.save(&store, &workspace).unwrap();
+    let closed = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(!closed.cards[0].existence.is_open());
+    assert!(!chat_may_return(&closed.cards[0]));
 }
 
 #[test]

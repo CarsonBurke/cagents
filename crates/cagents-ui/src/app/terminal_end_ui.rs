@@ -7,6 +7,7 @@
 //! it does the card fall back to saying so.
 
 use super::account_ui::{InstallEnd, SignInEnd, sign_in_name};
+use super::start_ui::clone::{self, CloneEnd, clone_end, clone_name};
 use super::*;
 use crate::account::login::sign_in_provider;
 use cagents_terminal_client::HostedTerminalHandle;
@@ -20,11 +21,11 @@ const RETAINED_ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
 /// a host that stays unreachable either.
 const RETAINED_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
-/// How long after a process ends Enter on its final screen is still taken as
-/// typing meant for the process. A command's Enter can arrive a moment after
-/// the process exits -- the reader typed ahead, or pressed it twice -- and
-/// must not launch a new one.
-const ENTER_RELAUNCH_GRACE_MS: i64 = 750;
+/// How long after a window sees a process end Enter on its final screen is
+/// still taken as typing meant for the process. A command's Enter can arrive
+/// a moment after the process exits -- the reader typed ahead, or pressed it
+/// twice -- and must not launch a new one.
+const ENTER_RELAUNCH_GRACE: Duration = Duration::from_millis(750);
 
 /// How long a program's last output and anything it started get to end after
 /// it, before the pane says that something still runs.
@@ -80,6 +81,10 @@ pub(super) enum TerminalRelaunch {
     InstallAgain,
     /// The agent an install was to bring is looked for again.
     LookAgain,
+    /// The repository a clone brought opens as a project.
+    OpenProject,
+    /// A clone that didn't work runs again.
+    CloneAgain,
     /// A sign-in that worked goes back to the conversation it was for.
     BackToChat,
     /// A sign-in that worked, or that another one has settled, with no
@@ -96,7 +101,8 @@ impl TerminalRelaunch {
             Self::Restart => "Restart",
             Self::NewTerminal => "Open new terminal",
             Self::SignInAgain => "Try signing in again",
-            Self::InstallAgain => "Try again",
+            Self::InstallAgain | Self::CloneAgain => "Try again",
+            Self::OpenProject => "Open project",
             Self::LookAgain => "Check again",
             Self::BackToChat => "Back to chat",
             Self::Done => "Done",
@@ -128,6 +134,8 @@ impl TerminalRelaunch {
             ),
             Self::SignInAgain => "Start this sign-in over".into(),
             Self::InstallAgain => "Run this install again".into(),
+            Self::OpenProject => "Open the cloned folder as a project".into(),
+            Self::CloneAgain => "Run this clone again".into(),
             Self::LookAgain => "See whether it is there now, without installing again".into(),
             Self::BackToChat => "Close this and go back to the chat you signed in for".into(),
             Self::Done => "Close this tab".into(),
@@ -146,8 +154,15 @@ impl TerminalRelaunch {
             | Self::Choose
             | Self::Restart
             | Self::SignInAgain
-            | Self::InstallAgain => Message::RetryCard(card),
-            Self::LookAgain => Message::Start(super::start_ui::Action::CheckAgain(None)),
+            | Self::InstallAgain
+            | Self::CloneAgain => Message::RetryCard(card),
+            Self::OpenProject => Message::Start(super::start_ui::Action::Clone(
+                clone::Action::OpenProject(card),
+            )),
+            Self::LookAgain => Message::Start(super::start_ui::Action::CheckAgain {
+                provider: None,
+                account: None,
+            }),
             Self::BackToChat | Self::Done => {
                 Message::AccountUi(super::account_ui::Action::LeaveSignIn(card))
             }
@@ -237,6 +252,33 @@ impl TerminalEndReport {
                 format!("Couldn't check whether {name} was installed"),
                 "Not checked",
                 TerminalOutcome::Unknown,
+            ),
+        };
+        self.headline = headline;
+        self.status = status.to_owned();
+        self.outcome = outcome;
+    }
+
+    /// Says of a clone what became of the repository. Without its final screen,
+    /// what there was to look at first is only known by running it again.
+    fn settle_clone(&mut self, folder: &Path, end: CloneEnd, screen_is_gone: bool) {
+        let name = clone_name(folder);
+        let (headline, status, outcome) = match end {
+            CloneEnd::Cloned => (format!("Cloned {name}"), "Finished", TerminalOutcome::Clean),
+            CloneEnd::LookFirst if screen_is_gone => (
+                format!("{name} is in its folder. Try again to check it"),
+                "May be incomplete",
+                TerminalOutcome::Unknown,
+            ),
+            CloneEnd::LookFirst => (
+                format!("{name} is in its folder"),
+                "Look above",
+                TerminalOutcome::Unknown,
+            ),
+            CloneEnd::Failed => (
+                format!("{name} wasn't cloned"),
+                "Not finished",
+                TerminalOutcome::Failed,
             ),
         };
         self.headline = headline;
@@ -377,8 +419,10 @@ fn attach_retained(
     Ok(Some(TerminalSurface::from(handle)))
 }
 
-fn enter_relaunches(ended_at_unix_ms: i64, now_unix_ms: i64) -> bool {
-    now_unix_ms.saturating_sub(ended_at_unix_ms) >= ENTER_RELAUNCH_GRACE_MS
+/// Whether Enter was meant for the final screen of a terminal this window saw
+/// end at `seen`. One that had ended before the window showed it has none.
+fn enter_relaunches(seen: Option<Instant>, now: Instant) -> bool {
+    seen.is_none_or(|seen| now.duration_since(seen) >= ENTER_RELAUNCH_GRACE)
 }
 
 /// Where a terminal action originated, including the launch in that pane.
@@ -641,6 +685,18 @@ fn footer_surface(content: Element<'_, Message>) -> Element<'_, Message> {
 }
 
 impl Cagents {
+    /// Whether the card says that it can't show `session`'s final screen.
+    fn final_screen_is_gone(&self, session: &TerminalSession) -> bool {
+        matches!(
+            self.terminal_recovery.retained_outputs.get(&session.id),
+            Some(
+                RetainedOutput::Discarded
+                    | RetainedOutput::Missing { .. }
+                    | RetainedOutput::Attaching { again: Some(_) }
+            )
+        )
+    }
+
     /// The primary action an ended terminal's card offers.
     pub(super) fn terminal_relaunch(
         &self,
@@ -663,6 +719,15 @@ impl Cagents {
                 InstallEnd::Installed => TerminalRelaunch::Done,
                 InstallEnd::Missing => TerminalRelaunch::InstallAgain,
                 InstallEnd::Looking | InstallEnd::Unknown => TerminalRelaunch::LookAgain,
+            };
+        }
+        if let Some((_, end)) = clone_end(session) {
+            return match end {
+                CloneEnd::LookFirst if self.final_screen_is_gone(session) => {
+                    TerminalRelaunch::CloneAgain
+                }
+                CloneEnd::Cloned | CloneEnd::LookFirst => TerminalRelaunch::OpenProject,
+                CloneEnd::Failed => TerminalRelaunch::CloneAgain,
             };
         }
         if self.completed_terminal_has_native_owner(card) {
@@ -692,13 +757,25 @@ impl Cagents {
         self.ended_terminal(card).is_some() && chat_ui::conversion(session).is_ok()
     }
 
+    /// Records that this window has just seen `card`'s terminal end, if it has
+    /// ended. When the end was is another matter: a device says that by its
+    /// own clock, which can be off from this computer's by minutes.
+    pub(super) fn terminal_end_seen(&mut self, card: CardId) {
+        let Some(terminal) = self.ended_terminal(card).map(|session| session.id) else {
+            return;
+        };
+        let now = Instant::now();
+        let seen = &mut self.terminal_recovery.ends_seen;
+        seen.retain(|_, seen| !enter_relaunches(Some(*seen), now));
+        seen.insert(terminal, now);
+    }
+
     /// Relaunches an ended terminal from Enter on its final screen, unless the
     /// key followed the end too closely to have been meant for it.
     pub(super) fn relaunch_from_ended_screen(&mut self, card: CardId) -> Task<Message> {
         let settled = self.ended_terminal(card).is_some_and(|session| {
-            terminal_end_report(session)
-                .at_unix_ms
-                .is_none_or(|at| enter_relaunches(at, unix_millis()))
+            let seen = self.terminal_recovery.ends_seen.get(&session.id);
+            enter_relaunches(seen.copied(), Instant::now())
         });
         let Some(relaunch) = self
             .ended_terminal(card)
@@ -720,6 +797,7 @@ impl Cagents {
                 self.account_ui.look_again();
                 self.locate_accounts()
             }
+            TerminalRelaunch::OpenProject => self.open_clone(card),
             _ => self.retry_card(card),
         }
     }
@@ -875,6 +953,10 @@ impl Cagents {
         if let Some((provider, end)) = install {
             report.settle_install(provider, end);
         }
+        let clone = clone_end(session);
+        if let Some((folder, end)) = clone {
+            report.settle_clone(folder, end, self.final_screen_is_gone(session));
+        }
         let ended_time = report
             .at_unix_ms
             .filter(|at| *at > 0)
@@ -895,6 +977,8 @@ impl Cagents {
                     "sign-in".to_owned()
                 } else if install.is_some() {
                     "install".to_owned()
+                } else if clone.is_some() {
+                    "clone".to_owned()
                 } else {
                     terminal_process_name(session).into_owned()
                 },
@@ -1236,6 +1320,7 @@ mod tests {
         let (mut app, card, terminal) = restored_ended_card();
         drop(app.attach_retained_outputs([card]));
         app.status = None;
+        app.notices.clear();
         let _ = app.update(Message::RetainedTerminalAttached {
             card,
             terminal,
@@ -1248,7 +1333,7 @@ mod tests {
         assert!(matches!(app.cards.get(&card), Some(CardRuntime::Completed)));
         // The end is already reported in the card; a missing old screen is
         // not an error the reader has to acknowledge.
-        assert!(app.status.is_none());
+        assert_eq!(crate::app::tests::last_notice(&app), None);
     }
 
     #[test]
@@ -1386,10 +1471,7 @@ mod tests {
         session.launch.arguments = arguments.iter().map(|arg| (*arg).into()).collect();
         session.resume_hint =
             Some(serde_json::json!({"version": version, "recipe": session.launch}).to_string());
-        // Long enough ago that Enter on its final screen was meant for it.
-        let mut exit = terminal_exit(0, None);
-        exit.occurred_at_unix_ms = 1;
-        transition_terminal_to_relaunchable(session, exit);
+        transition_terminal_to_relaunchable(session, terminal_exit(0, None));
         (app, card, terminal)
     }
 
@@ -1481,14 +1563,48 @@ mod tests {
         assert_eq!(session.id, terminal);
     }
 
+    /// Whatever the clock that timed the end says: a device's can run ahead of
+    /// this computer's, or behind it.
     #[test]
     fn enter_typed_ahead_of_the_end_does_not_relaunch() {
-        assert!(!enter_relaunches(10_000, 10_000));
-        assert!(!enter_relaunches(
-            10_000,
-            10_000 + ENTER_RELAUNCH_GRACE_MS - 1
-        ));
-        assert!(enter_relaunches(10_000, 10_000 + ENTER_RELAUNCH_GRACE_MS));
+        const HOUR_MS: i64 = 60 * 60 * 1000;
+        // Its command can't run again, so relaunching opens a new terminal.
+        let arguments = [
+            "--resume",
+            "a1b2c3d4-1111-4111-8111-123456789abc",
+            "--unknown",
+        ];
+        for clock_off_by in [-HOUR_MS, 0, HOUR_MS] {
+            let (mut app, card, terminal) = ended_claude(&arguments, 2);
+            let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+                panic!("terminal fixture");
+            };
+            let mut exit = terminal_exit(0, None);
+            exit.occurred_at_unix_ms += clock_off_by;
+            transition_terminal_to_relaunchable(session, exit);
+            let before = app.durable.cards.len();
+
+            app.terminal_end_seen(card);
+            drop(app.relaunch_from_ended_screen(card));
+            assert_eq!(app.durable.cards.len(), before, "{clock_off_by}");
+
+            let seen = app.terminal_recovery.ends_seen.get_mut(&terminal).unwrap();
+            *seen = seen.checked_sub(ENTER_RELAUNCH_GRACE).unwrap();
+            drop(app.relaunch_from_ended_screen(card));
+            assert_eq!(app.durable.cards.len(), before + 1, "{clock_off_by}");
+        }
+    }
+
+    /// The final screen's own report repeats an end this window already has.
+    #[test]
+    fn an_end_is_first_seen_once() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        app.retire_ended_terminal(card, 1, None, false);
+        assert_eq!(app.terminal_recovery.ends_seen.len(), 1);
+        app.terminal_recovery.ends_seen.clear();
+        app.retire_ended_terminal(card, 1, None, false);
+        assert!(app.terminal_recovery.ends_seen.is_empty());
     }
 
     #[test]

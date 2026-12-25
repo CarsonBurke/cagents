@@ -38,6 +38,8 @@ DIR holds one private user. Its path must be short (sockets live below it).
                        --no-child, --ignore-term, --no-init, --exit-mid-turn,
                        --uncarryable, --unreachable, --reopen-existing-only,
                        --new-terminal-after-restore, --natural-idle,
+                       --close-while-waiting, --terminals-in-handover,
+                       --kill-holder-in-handover, --confirm-twice,
                        --successor-fault sqlite|fence,
                        --expect-terminal-restart-failure (before example).
                        See run --help.
@@ -382,6 +384,7 @@ cmd_update() {
             --in-app) in_app=1; shift ;;
             --require-working) pty_args+=(--require-working); shift ;;
             --require-idle) pty_args+=(--require-idle --review-root "$root" --review-output "$root/reviews/natural-idle"); shift ;;
+            --settle) pty_args+=(--settle "${2?}"); shift 2 ;;
             --answer) answer=${2?}; shift 2 ;;
             --working) working=${2?}; shift 2 ;;
             --stop) stop=${2?}; shift 2 ;;

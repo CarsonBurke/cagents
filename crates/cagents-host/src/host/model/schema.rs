@@ -1,26 +1,36 @@
 //! Admission for the published registry format. This module owns no runtime
-//! authority. Each published format is admitted before its migrations run.
+//! authority. Each published format is admitted before its migrations run, and
+//! what a later release keeps beside it is [left alone](additions).
 //!
 //! Admission serializes cooperating SQLite connections to the existing file.
 //! The read transaction is not a physical identity proof for a separately
 //! opened connection if an external actor replaces the database pathname.
 
-use super::{BUSY_TIMEOUT, FILE_MODE, SCHEMA_VERSION};
+mod additions;
+
+use super::{ADDITIONS_SCHEMA, BUSY_TIMEOUT, FILE_MODE, SCHEMA_VERSION};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, config::DbConfig};
 use std::{
+    collections::BTreeSet,
     fs::OpenOptions,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{Mutex, OnceLock},
 };
 
-// Schema 71 has 154 named objects, the most yet. Keep room to diagnose a small
-// layout mismatch and read one extra row to detect oversized input.
-const MAX_SCHEMA_OBJECTS: usize = 156;
+// Schema 73 has 154 named objects, and later releases keep theirs beside them.
+// Read one extra row to detect oversized input.
+const MAX_SCHEMA_OBJECTS: usize = 1024;
 
 /// The oldest schema whose layout is held to its published one before a writer
 /// opens the store.
 const OLDEST_PUBLISHED: u32 = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdmittedLayout {
+    Complete,
+    Legacy,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Inspection {
@@ -29,8 +39,9 @@ struct Inspection {
     objects: Layout,
 }
 
-/// Each schema object's type, name, table and definition.
-type Layout = Vec<(String, String, String, Sql)>;
+/// A schema object's type, name, table and definition.
+type Object = (String, String, String, Sql);
+type Layout = Vec<Object>;
 
 /// A definition, equal to another with the same [`tokens`]. Identical text has
 /// identical tokens, so only text that differs is tokenized. One that has no
@@ -66,7 +77,7 @@ pub(super) fn connect(path: &Path, readonly: bool) -> Result<Connection, String>
     Ok(db)
 }
 
-pub(super) fn open(path: &Path) -> Result<Connection, String> {
+pub(super) fn open(path: &Path) -> Result<(Connection, i64), String> {
     prepare_file(path)?;
     open_existing(path)
 }
@@ -80,7 +91,7 @@ pub(super) fn open_readonly(path: &Path) -> Result<Connection, String> {
 
 /// The caller pins this check and its reads in the same SQLite transaction.
 pub(super) fn require_published_snapshot(db: &Connection) -> Result<(), String> {
-    require_open_layout(&inspect(db)?)
+    require_open_layout(&inspect(db)?).map(drop)
 }
 
 pub(super) fn prepare_file(path: &Path) -> Result<(), String> {
@@ -125,7 +136,16 @@ pub(super) fn prepare_file(path: &Path) -> Result<(), String> {
     }
 }
 
-fn open_existing(path: &Path) -> Result<Connection, String> {
+fn has_metadata(db: &Connection) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = 0)",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn open_existing(path: &Path) -> Result<(Connection, i64), String> {
     reject_unjournaled_layout(path)?;
     // A read transaction pins rollback-journal inspection until writer
     // admission. A hot journal must fail here, before a RW connection can
@@ -135,9 +155,18 @@ fn open_existing(path: &Path) -> Result<Connection, String> {
     let inspected = inspect(&pin)?;
     // Every admitted published layout remains exact after later migrations.
     // Refuse damage before opening a writer can recreate missing objects.
-    require_openable(&inspected)?;
+    let admitted_layout = require_openable(&inspected)?;
     checkpoint("inspected")?;
     let mut db = connect(path, false)?;
+    // SQLite silently falls back to read-only when opening a 0o400 database
+    // file with SQLITE_OPEN_READ_WRITE, and BEGIN IMMEDIATE downgrades to a
+    // read transaction on read-only btrees. Reject before mutating permissions.
+    if db
+        .is_readonly(rusqlite::MAIN_DB)
+        .map_err(|e| e.to_string())?
+    {
+        return Err("workspace registry is read-only".into());
+    }
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
         .map_err(|e| e.to_string())?;
     if db
@@ -174,18 +203,45 @@ fn open_existing(path: &Path) -> Result<Connection, String> {
     pin.commit().map_err(|e| e.to_string())?;
     drop(reader);
     checkpoint("admitted")?;
-    super::migrate_through(&tx, inspected.version, SCHEMA_VERSION)?;
-    super::command_rollback::restore(&tx, path)?;
-    require_layout(&inspect(&tx)?.objects)?;
-    // Also forces the rollback-mode EXCLUSIVE write before commit for an
-    // already-current store. No future writer can enter the conversion gap.
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-        .map_err(|e| e.to_string())?;
+    let fast_current = !convert
+        && inspected.version == SCHEMA_VERSION
+        && admitted_layout == AdmittedLayout::Complete
+        && has_metadata(&tx)?
+        && super::command_rollback::has_no_custody(&tx)?;
+    let mut cookie = if fast_current {
+        inspected.cookie
+    } else {
+        super::migrate_through(&tx, inspected.version, SCHEMA_VERSION)?;
+        additions::add(&tx)?;
+        super::command_rollback::restore(&tx, path)?;
+        let current = inspect(&tx)?;
+        require_layout(&current.objects)?;
+        // An already-current store takes the write only to force the rollback-mode
+        // EXCLUSIVE lock before commit. No future writer can enter the conversion
+        // gap.
+        if convert || inspected.version != SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(|e| e.to_string())?;
+        }
+        current.cookie
+    };
+    let other = additions::note_opening(&tx)?;
     // Path-based chmod does not open/close an additional database descriptor.
     // External namespace replacement is outside this same-file admission scope.
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(FILE_MODE))
-        .map_err(|e| e.to_string())?;
+    if std::fs::symlink_metadata(path)
+        .map_err(|e| e.to_string())?
+        .permissions()
+        .mode()
+        & 0o7777
+        != FILE_MODE
+    {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(FILE_MODE))
+            .map_err(|e| e.to_string())?;
+    }
     tx.commit().map_err(|e| e.to_string())?;
+    if let Some(build) = other {
+        tracing::info!(%build, "another build of cagents had the workspace registry last");
+    }
     checkpoint("committed")?;
     if convert {
         // Keep the actual rollback-mode EXCLUSIVE lock acquired above, but
@@ -211,13 +267,13 @@ fn open_existing(path: &Path) -> Result<Connection, String> {
         }
         // End the exclusive-lock lifetime only after persistent configuration.
         let release = db.transaction().map_err(|e| e.to_string())?;
-        require_current(&release)?;
+        cookie = validate_current(&release)?;
         release.commit().map_err(|e| e.to_string())?;
     }
     if let Err(error) = super::command_rollback::clear_restored(&mut db, path) {
         tracing::warn!(%error, "could not remove restored command archive");
     }
-    Ok(db)
+    Ok((db, cookie))
 }
 
 /// The oldest schema this version can convert a store back to.
@@ -248,17 +304,28 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
         return Ok(None);
     }
     let mut db = connect(path, false)?;
+    // SQLite silently falls back to read-only when opening a 0o400 database
+    // file with SQLITE_OPEN_READ_WRITE, and BEGIN IMMEDIATE downgrades to a
+    // read transaction on read-only btrees. Reject before mutating permissions.
+    if db
+        .is_readonly(rusqlite::MAIN_DB)
+        .map_err(|e| e.to_string())?
+    {
+        return Err("workspace registry is read-only".into());
+    }
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
         .map_err(|e| e.to_string())?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let inspected = inspect(&tx)?;
-    require_tokens(&inspected.objects)?;
-    let version = inspected.version;
+    let version: u32 = tx
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    // Also one that only a newer release than this one can convert.
     if version <= target {
         return Ok(None);
     }
+    let inspected = inspect(&tx)?;
     if target < OLDEST_DOWNGRADE {
         return Err(format!(
             "workspace registry schema {version} can be converted back only as far as schema \
@@ -270,12 +337,28 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
-            // An older daemon knows no steward queue.
-            71 => super::steward_queue::downgrade(&tx)?,
+            // An older daemon opens a store only with exactly the tables it
+            // knows, and would start what waits for a later version. A store
+            // that no daemon of this schema opened yet lacks its tables.
+            73 => {
+                additions::add(&tx)?;
+                super::execution::holds::downgrade(&tx)?;
+                additions::remove(&tx)?;
+            }
+            // An older daemon keeps no sandbox setting with an agent, nor what
+            // started it.
+            72 => super::execution::sandbox::downgrade(&tx)?,
+            // An older daemon knows no steward queue, and never takes back that
+            // a run's subagents are still at work.
+            71 => {
+                super::automations::settle_unsent(&tx, true)?;
+                super::automations::settle_subagents(&tx)?;
+                super::steward_queue::downgrade(&tx)?;
+            }
             // An older daemon lets no automation's run wait for a sign-in, or
             // unsent, and sends no notice of a session that can't be released.
             70 => {
-                super::automations::settle_unsent(&tx)?;
+                super::automations::settle_unsent(&tx, false)?;
                 super::automation_sign_ins::downgrade(&tx)?;
                 super::automation_notifications::downgrade(&tx)?;
             }
@@ -540,7 +623,7 @@ fn reject_unjournaled_layout(path: &Path) -> Result<(), String> {
 
 fn inspect(db: &Connection) -> Result<Inspection, String> {
     let version: u32 = db
-        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .pragma_query_value(Some("main"), "user_version", |r| r.get(0))
         .map_err(|e| e.to_string())?;
     if version > SCHEMA_VERSION {
         return Err(format!(
@@ -548,7 +631,7 @@ fn inspect(db: &Connection) -> Result<Inspection, String> {
         ));
     }
     let cookie = db
-        .pragma_query_value(None, "schema_version", |r| r.get(0))
+        .pragma_query_value(Some("main"), "schema_version", |r| r.get(0))
         .map_err(|e| e.to_string())?;
     let mut statement = db.prepare("SELECT type,name,tbl_name,CASE WHEN length(CAST(sql AS BLOB))<=65536 THEN sql END FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name LIMIT ?1").map_err(|e| e.to_string())?;
     let rows = statement
@@ -577,59 +660,144 @@ fn inspect(db: &Connection) -> Result<Inspection, String> {
     })
 }
 
-fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> {
+struct PublishedVersion {
+    complete: OnceLock<Result<Layout, String>>,
+    legacy_kind: OnceLock<Result<Layout, String>>,
+}
+
+impl PublishedVersion {
+    const fn new() -> Self {
+        Self {
+            complete: OnceLock::new(),
+            legacy_kind: OnceLock::new(),
+        }
+    }
+}
+
+fn published_version(version: u32) -> Result<&'static PublishedVersion, String> {
     const COUNT: usize = (SCHEMA_VERSION - OLDEST_PUBLISHED + 1) as usize;
-    static PUBLISHED: [OnceLock<Result<(Layout, Layout), String>>; COUNT] =
-        [const { OnceLock::new() }; COUNT];
-    let published = version
+    static PUBLISHED: [PublishedVersion; COUNT] = [const { PublishedVersion::new() }; COUNT];
+    version
         .checked_sub(OLDEST_PUBLISHED)
         .and_then(|index| PUBLISHED.get(index as usize))
-        .ok_or_else(|| format!("unsupported published registry layout {version}"))?;
-    published
+        .ok_or_else(|| format!("unsupported published registry layout {version}"))
+}
+
+fn published_complete_layout(version: u32) -> Result<&'static Layout, String> {
+    published_version(version)?
+        .complete
+        .get_or_init(|| {
+            let mut reference = Connection::open_in_memory().map_err(|e| e.to_string())?;
+            let tx = reference.transaction().map_err(|e| e.to_string())?;
+            reference_migration(&tx, version)?;
+            Ok(inspect(&tx)?.objects)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn published_legacy_kind_layout(version: u32) -> Result<&'static Layout, String> {
+    published_version(version)?
+        .legacy_kind
         .get_or_init(|| {
             let mut reference = Connection::open_in_memory().map_err(|e| e.to_string())?;
             let tx = reference.transaction().map_err(|e| e.to_string())?;
             // Derive the baseline from the same published bodies, without future
             // DDL. The unversioned project-kind upgrade predates header admission.
             reference_migration(&tx, version)?;
-            let complete = inspect(&tx)?.objects;
             tx.execute_batch("ALTER TABLE projects DROP COLUMN kind;")
                 .map_err(|e| e.to_string())?;
-            Ok((complete, inspect(&tx)?.objects))
+            Ok(inspect(&tx)?.objects)
         })
         .as_ref()
         .map_err(Clone::clone)
 }
 
 fn require_layout(objects: &Layout) -> Result<(), String> {
-    let (complete, _) = published_layouts(SCHEMA_VERSION)?;
-    require_one_of(&[complete], objects, SCHEMA_VERSION)
+    let complete = published_complete_layout(SCHEMA_VERSION)?;
+    if layout_matches(complete, objects, SCHEMA_VERSION, true)? {
+        return Ok(());
+    }
+    require_tokens(objects)?;
+    Err(format!(
+        "workspace registry layout does not match published schema {SCHEMA_VERSION}"
+    ))
 }
 
-fn require_open_layout(actual: &Inspection) -> Result<(), String> {
-    let (complete, legacy_kind) = published_layouts(actual.version)?;
-    require_one_of(&[complete, legacy_kind], &actual.objects, actual.version)
+fn require_open_layout(actual: &Inspection) -> Result<AdmittedLayout, String> {
+    let complete = published_complete_layout(actual.version)?;
+    if layout_matches(complete, &actual.objects, actual.version, true)? {
+        return Ok(AdmittedLayout::Complete);
+    }
+    if actual.version >= ADDITIONS_SCHEMA
+        && layout_matches(complete, &actual.objects, actual.version, false)?
+    {
+        return Ok(AdmittedLayout::Legacy);
+    }
+    let legacy_kind = published_legacy_kind_layout(actual.version)?;
+    if layout_matches(legacy_kind, &actual.objects, actual.version, false)? {
+        return Ok(AdmittedLayout::Legacy);
+    }
+    require_tokens(&actual.objects)?;
+    Err(format!(
+        "workspace registry layout does not match published schema {}",
+        actual.version
+    ))
 }
 
 /// Refuses a store that must not reach a writer. One older than the published
 /// layouts has none to match; its migrations and the final layout decide.
-fn require_openable(actual: &Inspection) -> Result<(), String> {
+fn require_openable(actual: &Inspection) -> Result<AdmittedLayout, String> {
     if actual.version < OLDEST_PUBLISHED {
-        return require_tokens(&actual.objects);
+        require_tokens(&actual.objects)?;
+        return Ok(AdmittedLayout::Legacy);
     }
     require_open_layout(actual)
 }
 
-fn require_one_of(published: &[&Layout], actual: &Layout, version: u32) -> Result<(), String> {
-    if published.contains(&actual) {
-        return Ok(());
+/// `added` is whether the store must have every one of this release's
+/// [`additions`], as it does once this release has opened it.
+fn layout_matches(
+    published: &Layout,
+    actual: &Layout,
+    version: u32,
+    added: bool,
+) -> Result<bool, String> {
+    if version < ADDITIONS_SCHEMA {
+        Ok(*published == *actual)
+    } else {
+        let additions = additions::layout()?;
+        Ok(has_layout(published, &additions, actual, added))
     }
-    require_tokens(actual)?;
-    Err(format!(
-        "workspace registry layout does not match published schema {version}"
-    ))
 }
 
+/// Whether `actual` has all of `published`, and of `additions` all or, unless
+/// they are `added`, those it has, and nothing else on the tables of either.
+/// What it has on other tables is a later release's.
+fn has_layout(published: &Layout, additions: &Layout, actual: &Layout, added: bool) -> bool {
+    let order = |object: &&Object| (object.0.clone(), object.1.clone());
+    let mut expected = published
+        .iter()
+        .chain(additions.iter().filter(|addition| {
+            added
+                || actual
+                    .iter()
+                    .any(|object| object.0 == addition.0 && object.1 == addition.1)
+        }))
+        .collect::<Vec<_>>();
+    expected.sort_by_cached_key(order);
+    // SQLite keeps the name of a trigger's table as it was written.
+    let table = |object: &Object| object.2.to_ascii_lowercase();
+    let known = published
+        .iter()
+        .chain(additions)
+        .map(table)
+        .collect::<BTreeSet<_>>();
+    actual
+        .iter()
+        .filter(|object| known.contains(&table(object)))
+        .eq(expected)
+}
 /// SQLite keeps definitions that [`tokens`] cannot read, such as one whose
 /// comment holds an apostrophe. Matching a published layout rules them out;
 /// wherever a store isn't matched to one, this must.
@@ -682,7 +850,9 @@ pub(super) fn require_legacy_views(db: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn require_current(db: &Connection) -> Result<(), String> {
+pub(super) type CookieCache = std::cell::Cell<Option<i64>>;
+
+pub(super) fn validate_current(db: &Connection) -> Result<i64, String> {
     let actual = inspect(db)?;
     if actual.version != SCHEMA_VERSION {
         return Err(format!(
@@ -690,7 +860,53 @@ pub(super) fn require_current(db: &Connection) -> Result<(), String> {
             actual.version
         ));
     }
-    require_layout(&actual.objects)
+    require_layout(&actual.objects)?;
+    Ok(actual.cookie)
+}
+
+#[cfg(test)]
+pub(super) fn require_current(db: &Connection) -> Result<(), String> {
+    validate_current(db).map(drop)
+}
+
+pub(super) fn require_current_with_cache(
+    db: &Connection,
+    cache: &CookieCache,
+) -> Result<(), String> {
+    if db.is_autocommit() {
+        let snapshot = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let result = require_current_in_snapshot(&snapshot, cache, true);
+        if result.is_ok() {
+            snapshot.commit().map_err(|e| e.to_string())?;
+        }
+        return result;
+    }
+    require_current_in_snapshot(db, cache, false)
+}
+
+fn require_current_in_snapshot(
+    db: &Connection,
+    cache: &CookieCache,
+    seed_cache: bool,
+) -> Result<(), String> {
+    if let Some(cached) = cache.get() {
+        let version: u32 = db
+            .pragma_query_value(Some("main"), "user_version", |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if version == SCHEMA_VERSION {
+            let cookie: i64 = db
+                .pragma_query_value(Some("main"), "schema_version", |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            if cookie == cached {
+                return Ok(());
+            }
+        }
+    }
+    let cookie = validate_current(db)?;
+    if seed_cache {
+        cache.set(Some(cookie));
+    }
+    Ok(())
 }
 
 // Tokenize, rather than deleting substrings: a column named
@@ -761,6 +977,15 @@ fn tokens(sql: &str) -> Result<Vec<String>, String> {
         out.pop();
     }
     Ok(out)
+}
+
+/// The store this release leaves, for a test that keeps it in memory.
+#[cfg(test)]
+pub(super) fn create(tx: &Transaction<'_>) -> Result<(), String> {
+    super::migrate_through(tx, 0, SCHEMA_VERSION)?;
+    additions::add(tx)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(|error| error.to_string())
 }
 
 fn reference_migration(tx: &Transaction<'_>, target: u32) -> Result<(), String> {
