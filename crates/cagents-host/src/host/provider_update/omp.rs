@@ -11,7 +11,7 @@ use url::Url;
 
 use crate::account::{probe, provider_install::managed::Method};
 
-use super::release::{fetch, verify_file};
+use super::release::{Patience, fetch, verify_file};
 
 const RELEASES: &str =
     "https://build.stencil.so/api/products/omp/latest/linux-x86_64?channel=stable";
@@ -40,7 +40,15 @@ impl Source {
 
     pub(super) async fn release(&self, stage: &Path) -> Result<(Version, Artifact), String> {
         let metadata = stage.join("release.json");
-        fetch(&self.curl, RELEASES, &metadata, 64 * 1024, 15, false).await?;
+        fetch(
+            &self.curl,
+            RELEASES,
+            &metadata,
+            64 * 1024,
+            Patience::Seconds(15),
+            false,
+        )
+        .await?;
         parse_release(&metadata)
     }
 
@@ -55,7 +63,7 @@ impl Source {
             artifact.download.as_str(),
             &binary,
             artifact.size,
-            180,
+            Patience::Release,
             false,
         )
         .await

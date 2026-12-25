@@ -65,8 +65,11 @@ const ANSWER_CONFIRMATION: Duration = Duration::from_secs(15);
 /// A complete paged inventory shares this budget, even while every page advances.
 const TERMINAL_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the daemon lets a provider binary download while it keeps moving.
+pub const RELEASE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Maintenance can download and verify a full provider binary before replying.
-const PROVIDER_MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const PROVIDER_MAINTENANCE_TIMEOUT: Duration =
+    RELEASE_DOWNLOAD_TIMEOUT.saturating_add(Duration::from_secs(5 * 60));
 // Match the window's attachment budget, which gives the daemon time to
 // publish and acknowledge a newly started holder.
 const TERMINAL_SPAWN_REPLY_TIMEOUT: Duration =
