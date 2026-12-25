@@ -166,7 +166,7 @@ fn a_codex_that_may_have_a_key_is_not_offered_a_sign_in() {
         "{buttons:?}"
     );
     assert!(
-        texts.contains(&"Installed, reports no sign-in".to_owned()),
+        texts.contains(&"Ready (doesn't report sign-in)".to_owned()),
         "{texts:?}"
     );
 }
