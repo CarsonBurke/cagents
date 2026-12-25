@@ -130,11 +130,11 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs.admit.result == 'success'", build)
         self.assertIn("needs: [admit, build, build-macos, build-macos-fallback, files]", sign)
         self.assertIn("needs.files.result == 'success'", sign)
-        self.assertIn("needs: [admit, build, build-macos, build-macos-fallback]", files)
+        self.assertIn("needs: [admit, qualify, build, build-macos, build-macos-fallback]", files)
         self.assertNotIn("RELEASE_SIGNING_KEY", files)
+        self.assertIn("github.event_name == 'push'", sign.split("    steps:", 1)[0])
         for job in (files, sign):
-            self.assertIn("github.event_name == 'push'", job)
-            self.assertIn("needs.admit.result == 'success'", job)
+            self.assertIn("needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'", job)
             self.assertIn("needs.build.result == 'success'", job)
             self.assertIn("(needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')", job)
         self.assertIn("COMMIT: ${{ needs.admit.outputs.commit }}", sign)
@@ -193,7 +193,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertNotIn("GITHUB_SHA", workflow())
         chosen = "${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}"
         for name, job in release_jobs.items():
-            if name in ("build-linux-shard", "build", "build-macos-shard", "build-macos", "build-macos-fallback"):
+            if name in ("build-linux-shard", "build", "build-macos-shard", "build-macos", "build-macos-fallback", "files"):
                 with self.subTest(job=name):
                     self.assertRegex(job, r"(?m)^    needs: \[admit, qualify\b")
                     self.assertIn("needs.qualify.result == 'success'", job)
@@ -204,7 +204,7 @@ class ReleaseWorkflow(unittest.TestCase):
                         self.assertTrue(key.endswith("-" + chosen), key)
         self.assertIn(f"REF: {chosen}", release_jobs["build-linux-shard"])
         self.assertIn(f"REF: {chosen}", release_jobs["build"])
-        for name in ("build-macos-shard", "build-macos", "build-macos-fallback"):
+        for name in ("build-macos-shard", "build-macos", "build-macos-fallback", "files"):
             self.assertIn(f"COMMIT: {chosen}", release_jobs[name])
 
     def test_prepared_bundles_keep_signing_on_the_existing_tagged_run_path(self):
@@ -456,6 +456,10 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertLess(files.index("scripts/release-files make"), files.index("scripts/release-files check"))
         self.assertNotIn("secrets.", files)
         self.assertNotIn("environment:", files)
+        # Without an ID the download takes every artifact of the run.
+        self.assertIn("        if: needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success'\n",
+                      files.split("- name: Take the verified Apple Silicon assets\n", 1)[1].split("      - name:", 1)[0])
+        self.assertIn("        if: github.event_name == 'push'\n", files.split("- name: Keep the file lists", 1)[1])
         self.assertIn("artifact-ids: ${{ needs.files.outputs.artifact_id }}", sign)
         self.assertIn('--files "$RUNNER_TEMP/files"', sign)
         self.assertLess(sign.index("scripts/release-metadata assemble"), sign.index("RELEASE_SIGNING_KEY:"))
@@ -1397,6 +1401,25 @@ class ReleaseActions(unittest.TestCase):
         self.write_linux_fixture(complete, sha)
         result = self.run_step(step, sha, REF=sha, DIST=str(self.root / "complete"), BUNDLE=str(complete))
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_file_lists_are_made_and_checked_of_the_archives_the_run_has(self):
+        sha = self.git("rev-parse", "HEAD")
+        self.write_linux_fixture(self.root / "linux-dist", sha)
+        self.tool(self.repo / "scripts/release-files", '#!/bin/bash\nprintf "%s\\n" "$*" >> "$RUNNER_TEMP/files.log"\n')
+        archives = [str(self.root / f"linux-dist/cagents-{VERSION}-{TARGET}.tar.gz"),
+                    str(self.root / f"macos-dist/cagents-{VERSION}-aarch64-apple-darwin.tar.gz")]
+        # A tag's run is told its version; one that qualifies a commit reads it from the bundle.
+        for admitted, macos, count in ((VERSION, "success", 2), ("", "success", 2), ("", "skipped", 1)):
+            with self.subTest(admitted=admitted, macos=macos):
+                result = self.run_step("Make and check the file lists and pieces", sha, ADMITTED_VERSION=admitted, MACOS=macos)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                source = f"--source-commit {sha} --protocol 218"
+                files, taken = self.root / "files", " ".join(archives[:count])
+                self.assertEqual((self.root / "files.log").read_text().splitlines(),
+                                 [f"make {source} --output {files} {taken}", f"check {source} --files {files} {taken}"])
+                self.assertEqual("::notice::This run has no Apple Silicon archive" in result.stdout, count == 1)
+                files.rmdir()
+                (self.root / "files.log").unlink()
 
     def test_macos_packages_the_exact_source_and_version_for_tags_and_dispatch(self):
         packager = self.repo / "scripts/package-macos"
