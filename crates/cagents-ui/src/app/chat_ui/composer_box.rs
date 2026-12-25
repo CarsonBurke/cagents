@@ -338,7 +338,7 @@ impl Cagents {
         self.dismiss_chat_picker();
         // Nobody sees any more that it listens.
         if let Some(session) = self.dictation_listening(target) {
-            self.dictation_stop(target, session, None);
+            self.dictation_stop(session, None);
         }
         self.quick_chat.shown = false;
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {

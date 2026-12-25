@@ -2473,6 +2473,7 @@ impl Cagents {
                     && !cached.image_unreadable
                 {
                     cached.image_unreadable = true;
+                    cached.image_passing = unreadable.passing();
                     cached.image_error = Some(unreadable.preview());
                 }
             }

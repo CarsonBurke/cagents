@@ -15905,8 +15905,8 @@ fn clipboard_png() -> clipboard_image::Image {
     clipboard_image::Image::try_from((bytes, "image/png".to_owned())).unwrap()
 }
 
-/// A pasted image on its way to a device, with a Send waiting for it.
-fn waiting_device_paste(
+/// A pasted image on its way to a device.
+fn loading_device_paste(
     app: &mut Cagents,
     target: Target,
 ) -> attachment_inserts::Work<draft_input::Image> {
@@ -15916,6 +15916,15 @@ fn waiting_device_paste(
         .attachment_inserts
         .keep_source(job.id(), attachment_inserts::Source::Image(clipboard_png()));
     let _ = app.handle_chat_ui(Action::AttachmentProgress(job.id(), 0, 4 << 20));
+    job
+}
+
+/// A pasted image on its way to a device, with a Send waiting for it.
+fn waiting_device_paste(
+    app: &mut Cagents,
+    target: Target,
+) -> attachment_inserts::Work<draft_input::Image> {
+    let job = loading_device_paste(app, target);
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(
         runtime
@@ -16050,6 +16059,53 @@ fn cancelling_a_stuck_device_transfer_keeps_the_draft_and_its_image() {
     assert!(runtime.attachment_inserts.unsent.is_none());
     assert_eq!(runtime.composer.text(), "Look at this ");
     assert_eq!(runtime.attachment_loading_caption(), None);
+}
+
+/// A dictated message waits for its last words before it waits for its image.
+/// Stopped or failed by then, the transfer keeps the Send for Retry too.
+#[test]
+fn a_dictated_send_goes_with_the_image_a_device_is_sent_again() {
+    use dictation::tests::{SESSION, final_text, hear, listen_in, stopped};
+
+    if !on_fixture_device("a_dictated_send_goes_with_the_image_a_device_is_sent_again") {
+        return;
+    }
+    let _admission = attachment_draft::test_admission();
+    for cancelled in [true, false] {
+        let (mut app, card, target) = draft_app();
+        listen_in(&mut app, card, SESSION, "Look at", 7);
+        let job = loading_device_paste(&mut app, target);
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert!(chat_runtime(&app, card).has_deferred_dictation_send());
+        drop(app.update(Message::ChatUi(if cancelled {
+            Action::CancelAttachmentTransfers(target)
+        } else {
+            Action::ImageSaved(
+                job,
+                Err(clipboard_image::StagingError::Failed(
+                    "fixture stopped responding while the image was sent.".into(),
+                )),
+            )
+        })));
+        hear(&mut app, final_text("this"));
+        hear(&mut app, stopped(SESSION));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "nothing goes without the image");
+        assert_eq!(runtime.composer.text().trim_end(), "Look at this");
+        let unsent = runtime.attachment_inserts.unsent.as_ref().unwrap();
+        assert_eq!(unsent.send, Some(PromptMode::Send));
+        assert!(
+            unsent
+                .caption()
+                .ends_with("The image wasn't sent, so neither was your message.")
+        );
+
+        drop(app.update(Message::ChatUi(Action::RetryUnsentAttachments(target))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachment_inserts.count(), 1);
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
+        drop(app.update(Message::ChatUi(Action::CancelAttachmentTransfers(target))));
+    }
 }
 
 /// One image can fail while another is still on its way. Both are said, and

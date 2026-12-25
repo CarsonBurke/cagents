@@ -1606,7 +1606,7 @@ impl Cagents {
                 let stop = if action.is_edit()
                     && let Some(id) = self.dictation_listening(target)
                 {
-                    self.dictation_stop(target, id, None);
+                    self.dictation_stop(id, None);
                     dictation::focus_composer(target)
                 } else {
                     Task::none()

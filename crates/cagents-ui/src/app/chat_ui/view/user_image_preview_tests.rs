@@ -833,22 +833,26 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
     drop(app.handle_chat_ui(open));
     assert!(app.external_opens.stored_image_opens.contains_key(&digest));
 
-    // The copy turned out to be gone: the preview stops offering it and
-    // says why.
-    let images::Viewed::Unreadable(missing) = images::missing_for_test(&reference) else {
-        unreachable!()
-    };
-    drop(app.stored_image_kept(
-        "Image 29".into(),
-        reference,
-        Err(images::StoredCopyFailure::Unreadable(missing)),
-    ));
-    let CardRuntime::Chat(runtime) = &app.cards[&target.card] else {
-        unreachable!()
-    };
-    let cached = &runtime.cache[&item.id];
-    assert!(cached.image_unreadable);
-    assert!(!images::openable(&item, cached));
+    // The copy turned out to be gone, or the device didn't send it: the
+    // preview stops offering it, and offers to read it again only where that
+    // may help.
+    for (unreadable, passing) in [
+        (images::Unreadable::missing("Image 29"), false),
+        (images::Unreadable::unsent("Image 29"), true),
+    ] {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let cached = runtime.cache.edit().get_mut(&item.id).unwrap();
+        cached.image_unreadable = false;
+        drop(app.stored_image_kept(
+            "Image 29".into(),
+            reference.clone(),
+            Err(images::StoredCopyFailure::Unreadable(unreadable)),
+        ));
+        let cached = &app.chat_runtime(target).unwrap().cache[&item.id];
+        assert!(cached.image_unreadable);
+        assert_eq!(cached.image_passing, passing);
+        assert!(!images::openable(&item, cached));
+    }
 }
 
 /// A preview whose stored copy couldn't be read says so and offers no other

@@ -1330,7 +1330,7 @@ impl Runtime {
     ) {
         let id = receipt.id();
         let source = self.attachment_inserts.sources.remove(&id);
-        let send = self.attachment_inserts.admission.pending_send_mode();
+        let send = self.attachment_send_mode();
         let Some(applying) = self.attachment_inserts.admission.begin_apply(receipt) else {
             return;
         };
@@ -1343,7 +1343,8 @@ impl Runtime {
             // transfer, may take it again: keep what it was made from, and
             // say so where the transfer was shown, with a way to retry.
             if let Some(source) = source.filter(|_| resendable(&error)) {
-                let send = cleanup.retry.take().and(send);
+                self.cancel_deferred_dictation_send();
+                cleanup.retry = None;
                 self.cleanup_attachment_input(cleanup);
                 self.drop_attempt_note();
                 self.attachment_inserts.keep_unsent(
@@ -1390,21 +1391,29 @@ impl Runtime {
         }
     }
 
+    /// How the Send that takes what is loading was asked to go, if one waits:
+    /// for the attachments, or for the last dictated words before them.
+    fn attachment_send_mode(&self) -> Option<PromptMode> {
+        self.attachment_inserts
+            .admission
+            .pending_send_mode()
+            .or_else(|| self.dictated_send_mode())
+    }
+
     /// Stops every attachment still loading, and the Send waiting for them.
     /// The draft stays as it is, and what a device transfer was made from
     /// stays to be sent again.
     pub(super) fn cancel_attachment_transfers(&mut self) {
-        let send = self.attachment_inserts.admission.pending_send_mode();
+        let send = self.attachment_send_mode();
+        self.cancel_deferred_send();
         let mut sources = Vec::new();
         for id in self.attachment_inserts.admission.staging_ids() {
-            let mut cleanup = self.attachment_inserts.admission.cancel(id);
-            cleanup.retry = None;
+            let cleanup = self.attachment_inserts.admission.cancel(id);
             if let Some(source) = self.attachment_inserts.sources.remove(&id) {
                 sources.push(source);
             }
             self.cleanup_attachment_input(cleanup);
         }
-        self.attachment_inserts.admission.cancel_send();
         if sources.is_empty() && send.is_some() {
             // Nothing is left to send again but the message itself.
             self.renew_standing(composer_note::Standing::SendAgain, SEND_AGAIN);
@@ -1667,7 +1676,7 @@ impl Cagents {
         if !insertion.text.is_empty()
             && let Some(dictation) = self.dictation_listening(target)
         {
-            self.dictation_stop(target, dictation, None);
+            self.dictation_stop(dictation, None);
         }
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
