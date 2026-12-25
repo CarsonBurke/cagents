@@ -463,6 +463,7 @@ while IFS= read -r frame; do
                   [ "$attempts" -lt 1000 ] || exit 1
                   sleep 0.01
                 done
+                printf '{"type":"user","uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","session_id":"%s","promptSource":"system","turnOrigin":"task_notification","origin":{"kind":"task-notification"},"message":{"role":"user","content":"<task-notification><task-id>limited-agent</task-id><status>completed</status><summary>Agent finished</summary><result>Done</result></task-notification>"}}\n' "$session"
                 printf '{"type":"stream_event","uuid":"report-start","event":{"type":"message_start","message":{"id":"report-message","usage":{"input_tokens":7}}}}\n'
                 failed=false
                 said=Read

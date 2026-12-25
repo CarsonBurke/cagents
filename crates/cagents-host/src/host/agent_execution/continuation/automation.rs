@@ -452,7 +452,7 @@ impl Continuations {
             .map(|account| account.id());
         let point = snapshot
             .as_ref()
-            .and_then(|snapshot| ResumePoint::capture(session.launch.provider, snapshot))
+            .and_then(|snapshot| ResumePoint::last_sent(session.launch.provider, snapshot))
             .or_else(|| ResumePoint::saved(&session.launch));
         let kept = match &snapshot {
             Some(snapshot) => Kept::of(snapshot),
