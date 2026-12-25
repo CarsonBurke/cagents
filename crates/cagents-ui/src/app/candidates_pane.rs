@@ -593,7 +593,7 @@ impl Cagents {
         self.sidebar_model.device.is_none()
             && !(self.sidebar_model.projects.iter())
                 .find(|project| project.repository == repository)
-                .is_some_and(|project| self.project_is_elsewhere(project.id))
+                .is_some_and(|project| self.project_elsewhere(project.id))
     }
 
     /// Opens a worktree from the list, and says so when that changes nothing
@@ -639,7 +639,7 @@ impl Cagents {
         let project = (self.sidebar_model.projects.iter())
             .find(|project| project.repository == card.project)?
             .id;
-        if self.project_is_elsewhere(project) {
+        if self.project_elsewhere(project) {
             return None;
         }
         let pane = self.pull_requests_card(&card.project);
