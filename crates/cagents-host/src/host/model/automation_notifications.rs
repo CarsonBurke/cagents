@@ -113,8 +113,8 @@ pub(super) fn retire_before(
         "DELETE FROM automation_notifications WHERE automation=?1 AND sequence<?2",
         params![automation.to_string(), sequence],
     )
-    .map(|_| ())
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    super::automation_sign_ins::withdrawn(tx, automation)
 }
 
 fn validate(event: &LifecycleEvent) -> Result<(), String> {
