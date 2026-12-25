@@ -176,7 +176,10 @@ impl Adapter for Omp {
             || self.history_recovery_deadline.is_some())
             && matches!(&command, Command::Answer { request_id, .. }
                 if self.requests.contains_key(request_id));
-        if !self.ready && !answers_pending {
+        // A turn can run in a session whose history waits for it to end, as
+        // after an extension moved OMP to a new one. Stopping needs neither.
+        let stops_turn = self.started && command == Command::Interrupt;
+        if !self.ready && !answers_pending && !stops_turn {
             if command == Command::Refresh && self.started && self.history_retry.is_some() {
                 self.history_recovery_deadline
                     .get_or_insert(Instant::now() + HISTORY_RECOVERY_TIMEOUT);
