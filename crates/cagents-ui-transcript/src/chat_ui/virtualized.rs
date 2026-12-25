@@ -448,35 +448,6 @@ pub fn column<'a, Message: 'static>(
     vertical(Rows::Explicit(rows), DescriptorStamp::fresh(), window, None)
 }
 
-pub fn column_with_stamp<'a, Message: 'static>(
-    rows: Vec<Row<'a, Message>>,
-    stamp: DescriptorStamp,
-    window: Window,
-) -> Element<'a, Message> {
-    vertical(Rows::Explicit(rows), stamp, window, None)
-}
-
-/// A vertical column backed by a cached descriptor table shared across frames.
-/// Only rows mounted near the viewport invoke `build`.
-pub fn shared_column<'a, Message: 'static>(
-    descriptors: Rc<Vec<Descriptor>>,
-    stamp: DescriptorStamp,
-    window: Window,
-    build: impl Fn(usize, u64) -> Element<'a, Message> + 'a,
-) -> Element<'a, Message> {
-    vertical(
-        Rows::Shared(SharedRows {
-            descriptors,
-            build: Rc::new(build),
-            window: 0..0,
-            mounted: Vec::new(),
-        }),
-        stamp,
-        window,
-        None,
-    )
-}
-
 /// Brackets redraw events sent to the intersecting rows, including when
 /// none of them intersects the viewport.
 ///
@@ -507,6 +478,7 @@ pub fn observed_column<'a, Message: 'static>(
 
 /// Like [`observed_column`], backed by a shared descriptor table and monotonic
 /// [`DescriptorStamp`] so unchanged frames skip descriptor rebuilds and scans.
+/// Only rows mounted near the viewport invoke `build`.
 pub fn observed_shared_column<'a, Message: 'static>(
     descriptors: Rc<Vec<Descriptor>>,
     stamp: DescriptorStamp,

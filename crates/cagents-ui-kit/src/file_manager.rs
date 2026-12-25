@@ -681,7 +681,7 @@ async fn fallback_from_portal(
         ashpd::Error::Portal(_) => false,
         _ => true,
     };
-    open_system_url_with_opener_tracked(url, opener)
+    open_system_url_with_opener(url, opener)
         .await
         .map(|()| Opened::WithApplication)
         .map_err(|failure| OpenFailure {
@@ -690,29 +690,19 @@ async fn fallback_from_portal(
         })
 }
 
-pub async fn open_system_url_with_opener(
-    url: &Url,
-    opener: tokio::process::Command,
-) -> Result<(), String> {
-    open_system_url_with_opener_tracked(url, opener)
-        .await
-        .map_err(OpenFailure::into_message)
-}
-
-async fn open_system_url_with_opener_tracked(
+/// Hands `url` to `opener`, which Linux does only after the portal failed.
+#[cfg(target_os = "linux")]
+async fn open_system_url_with_opener(
     url: &Url,
     mut opener: tokio::process::Command,
 ) -> Result<(), OpenFailure> {
     let presented = SanitizedLocation::from(url);
-    // Linux reaches the opener with a link only after the portal failed.
-    let failed = if cfg!(target_os = "linux") {
-        "desktop portal could not open"
-    } else {
-        "could not open"
-    };
     opener.arg(url.as_str());
     run_opener(opener).await.map_err(|failure| OpenFailure {
-        message: format!("{failed} {presented}; system opener {}", failure.message),
+        message: format!(
+            "desktop portal could not open {presented}; system opener {}",
+            failure.message
+        ),
         ..failure
     })
 }
@@ -1082,5 +1072,47 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn system_opener_failure_redaction_contract() {
+        let raw =
+            "https://alice:password@example.test:8443/private%20path?oauth=secret#access-token";
+        let url = Url::parse(raw).unwrap();
+        // Execute a stable interpreter, not a newly written executable whose
+        // write descriptor a parallel test's fork may still hold (ETXTBSY).
+        // The URL stays a separate argument; the failing opener receives its
+        // authoritative contents even though presentation must redact them.
+        let mut opener = tokio::process::Command::new("/bin/sh");
+        opener
+            .args([
+                "-c",
+                "[ \"$1\" = \"$EXPECTED_URI\" ] || exit 43; printf '%s\\n' \"$1\" >&2; exit 42",
+                "test-opener",
+            ])
+            .env("EXPECTED_URI", raw);
+        let error = open_system_url_with_opener(&url, opener)
+            .await
+            .unwrap_err()
+            .into_message();
+
+        assert!(
+            error.contains("https://example.test:8443/private%20path"),
+            "{error}"
+        );
+        assert!(error.contains("system opener exited"), "{error}");
+        assert!(error.contains("42"), "{error}");
+        for sensitive in [
+            "alice",
+            "password",
+            "oauth",
+            "secret",
+            "access-token",
+            "?",
+            "#",
+        ] {
+            assert!(!error.contains(sensitive), "leaked {sensitive:?}: {error}");
+        }
     }
 }

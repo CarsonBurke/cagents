@@ -14,6 +14,9 @@ fonts, metadata, decorations, Bidi levels, x/y positions and original source-byt
 mapping. Generated cluster ranges are checked before UTF-8 slicing. There is no
 unsafe code or public arbitrary layout-cache injection. Projection buffers are
 read-only display products; edits/resizes require rebuilding from the source.
+A LayoutProjection offers only what the application takes from it, source_maps
+and into_buffer: its other accessors, and LayoutSnapshot's visual_line_count,
+had no caller but tests and were removed.
 
 Why an additive dependency API is required: BufferLine owns private shape/layout
 caches, Paragraph.buffer is immutable, and shape_until_scroll culls physical
@@ -223,7 +226,7 @@ device pixel whenever a row scrolled past the top. `Buffer` now has an
 top; `LayoutRunIter` accumulates line tops from it in the snapshot's order, so
 projected `line_top` and `line_y` equal the snapshot's bit for bit and
 `Buffer::hit` takes paragraph coordinates. The buffer's height and overscan
-still measure from its first line. `LayoutProjection::top` is unchanged.
+still measure from its first line.
 Covered by `tests/projection_line_origin.rs` (run through
 `cagents-cosmic-text-contracts`, `mise run test:contracts`) and,
 in cagents-ui, `projected_lines_land_on_the_same_device_pixels_at_any_first_row`.

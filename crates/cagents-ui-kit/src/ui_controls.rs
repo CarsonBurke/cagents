@@ -67,9 +67,9 @@ pub use crate::moment::{Calendar, Recent, recorded_ms, timestamp_ms};
 pub use yielding::yielding;
 
 pub use display::{
-    COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,
-    count_badge, count_badge_width_bound, count_pill, display_path, filter_count_badge,
-    home_folder, on_accent_color, path_from_home, sentence, time_caption,
+    COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, change_counts, comment_card, count_badge,
+    count_badge_width_bound, count_pill, display_path, filter_count_badge, home_folder,
+    on_accent_color, path_from_home, sentence, time_caption,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gauge::activity_animates;
@@ -83,8 +83,8 @@ pub use icon::{
 };
 pub use icon_button::{
     FOCUS_RING_REACH, IconButton, activity_button, control_style, counted, floating_control_style,
-    focus_ring, focus_ring_within, hover_fill, icon_button, outlined_control_style, pressed_fill,
-    ring_clip, segmented_controls, selected_fill, sunken_control_style, toolbar_actions,
+    focus_ring, focus_ring_within, hover_fill, icon_button, pressed_fill, ring_clip,
+    segmented_controls, selected_fill, sunken_control_style, toolbar_actions,
 };
 pub use labeled_controls::labeled_controls;
 pub use labelled::labelled;
@@ -109,12 +109,11 @@ pub use popover::{
     surface_popover, take_left,
 };
 pub use pull_request_state::{
-    CLOSED_HOLDS_FOR_MS, ChecksSummary, HeadMark, Holds, OPEN_HOLDS_FOR_MS, ReferenceKind,
-    ReferenceState, UNPULLED_LABEL, UNPUSHED_LABEL, WorktreePullRequestState, check_state_glyph,
-    check_state_label, check_state_look, checks_glyph, named_reference_state_glyph,
-    pull_request_review_glyph, pull_request_state_glyph, reference_state_glyph,
-    reference_state_words, review_label, review_look, uncommitted_glyph, uncommitted_label,
-    unpulled_glyph, unpushed_glyph,
+    ChecksSummary, HeadMark, Holds, OPEN_HOLDS_FOR_MS, ReferenceKind, ReferenceState,
+    UNPULLED_LABEL, UNPUSHED_LABEL, WorktreePullRequestState, check_state_label, check_state_look,
+    checks_glyph, named_reference_state_glyph, pull_request_review_glyph, pull_request_state_glyph,
+    reference_state_glyph, reference_state_words, review_label, review_look, uncommitted_glyph,
+    uncommitted_label,
 };
 pub use reserved::{reserved, reserving};
 pub use responsive::responsive;

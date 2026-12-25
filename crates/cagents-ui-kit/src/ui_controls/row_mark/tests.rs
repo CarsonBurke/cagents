@@ -5,7 +5,7 @@ use crate::ui_controls::{
 use cosmic::{
     iced::{
         Color,
-        advanced::{clipboard, renderer::Headless, widget::operation::focusable},
+        advanced::{clipboard, renderer::Headless},
         runtime::{
             UserInterface,
             user_interface::{self, Cache},
@@ -14,7 +14,10 @@ use cosmic::{
     },
     widget,
 };
-use iced_accessibility::accesskit::{Node, NodeId, Role, Toggled, TreeId};
+use iced_accessibility::{
+    A11yId,
+    accesskit::{Node, NodeId, Role, Toggled, TreeId},
+};
 use std::time::{Duration, Instant};
 
 const ROW: f32 = 48.0;
@@ -43,12 +46,6 @@ struct Rows {
     ready: bool,
     /// Whether a row shows its tile while the pointer is anywhere on it.
     hover: bool,
-    /// Whether the marks are Tab stops.
-    stops: bool,
-}
-
-fn stop(index: usize) -> Id {
-    Id::new(format!("mark-{index}"))
 }
 
 impl Rows {
@@ -86,9 +83,6 @@ impl Rows {
         if self.hover {
             mark = mark.region(&over);
         }
-        if self.stops {
-            mark = mark.id(stop(index));
-        }
         let content = widget::row::with_children(vec![
             mark.into(),
             widget::Space::new().width(Length::Fill).into(),
@@ -120,7 +114,6 @@ impl Window {
                 first: CheckState::Unchecked,
                 ready: true,
                 hover: true,
-                stops: false,
             },
             cache: None,
             renderer: headless_renderer(),
@@ -233,7 +226,7 @@ impl Window {
 }
 
 #[test]
-fn a_row_shows_its_glyph_until_it_is_pointed_at_checked_or_has_the_keyboard() {
+fn a_row_shows_its_glyph_until_it_is_pointed_at_or_checked() {
     let mut window = Window::new(SHOWN);
     assert!(window.shows_glyph(0) && window.shows_glyph(1));
     window.point(200.0, 60.0);
@@ -243,13 +236,6 @@ fn a_row_shows_its_glyph_until_it_is_pointed_at_checked_or_has_the_keyboard() {
     assert!(!window.shows_glyph(0));
     window.point(200.0, 400.0);
     assert!(!window.shows_glyph(0), "checked, wherever the pointer is");
-    assert!(window.shows_glyph(1));
-
-    window.rows.stops = true;
-    window.with(|ui, renderer, _| {
-        ui.operate(renderer, &mut focusable::focus::<()>(stop(2)));
-    });
-    assert!(!window.shows_glyph(2), "the keyboard is on the third");
     assert!(window.shows_glyph(1));
 }
 
@@ -352,16 +338,33 @@ fn every_row_is_announced_as_a_checkbox_whether_or_not_its_tile_is_drawn() {
         assert_eq!((bounds.width(), bounds.height()), (30.0, f64::from(ROW)));
     }
 
-    window.rows.stops = true;
-    let marks = window.announced();
-    assert!(marks.iter().all(|mark| mark.supports_action(Action::Focus)));
     let click = ActionRequest {
         action: Action::Click,
         target_tree: TreeId::ROOT,
         target_node: NodeId(0),
         data: None,
     };
-    let (heard, _) = window.send(Event::A11y(stop(3), click));
+    let heard = window.with(|ui, renderer, pointer| {
+        let tree = ui.a11y_nodes(pointer);
+        let mark = tree
+            .root()
+            .iter()
+            .chain(tree.children())
+            .find(|node| node.node().label() == Some("Select 3"))
+            .expect("the fourth row's mark");
+        let A11yId::Widget(id) = mark.id().clone() else {
+            panic!("a mark is a widget");
+        };
+        let mut heard = Vec::new();
+        ui.update(
+            &[Event::A11y(id, click)],
+            pointer,
+            renderer,
+            &mut clipboard::Null,
+            &mut heard,
+        );
+        heard
+    });
     assert_eq!(heard, [Heard::Press(3)]);
 }
 

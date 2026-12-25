@@ -165,12 +165,6 @@ impl<Message: 'static> HoverCard<Message> {
         self.dismissed
     }
 
-    /// Whether the pointer is on the card, which a press there must not
-    /// close.
-    pub fn holds_pointer(&self) -> bool {
-        self.on_card
-    }
-
     /// The pointer is off the part at `now`.
     pub fn pointer_left(&mut self, now: Instant) {
         if !self.on_card {
@@ -788,7 +782,7 @@ mod tests {
         let mut card = HoverCard::<()>::new(start);
         card.on_card = true;
         card.pointer_left(start + OPEN_DELAY);
-        assert!(card.holds_pointer());
+        assert!(card.on_card);
         assert!(!card.closes(start + OPEN_DELAY + LEAVE_GRACE * 4));
     }
 

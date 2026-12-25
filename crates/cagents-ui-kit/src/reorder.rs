@@ -50,14 +50,12 @@ pub fn handle<'a, Message: 'a>(
     })
 }
 
-/// Wrap content *inside* its horizontal scrollable. Alt mode lets a pane be
-/// dragged from anywhere; tab mode starts only at a marked title handle.
+/// Wrap content *inside* its horizontal scrollable. A drag starts only at a
+/// title marked with [`handle`].
 pub fn strip<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     items: Vec<Item>,
-    alt: bool,
     enabled: bool,
-    scroll: Option<Box<dyn Fn(f32) -> Message + 'a>>,
     select: impl Fn(CardId) -> Message + 'a,
     dropped: impl Fn(CardId, Option<CardId>) -> Message + 'a,
 ) -> Element<'a, Message> {
@@ -65,9 +63,7 @@ pub fn strip<'a, Message: 'a>(
         content: content.into(),
         kind: Kind::Strip {
             items,
-            alt,
             enabled,
-            scroll,
             select: Box::new(select),
             dropped: Box::new(dropped),
         },
@@ -123,9 +119,7 @@ enum Kind<'a, Message> {
     },
     Strip {
         items: Vec<Item>,
-        alt: bool,
         enabled: bool,
-        scroll: Option<Box<dyn Fn(f32) -> Message + 'a>>,
         select: Box<dyn Fn(CardId) -> Message + 'a>,
         dropped: Box<dyn Fn(CardId, Option<CardId>) -> Message + 'a>,
     },
@@ -136,7 +130,6 @@ struct Reorder<'a, Message> {
 }
 #[derive(Default)]
 struct State {
-    modifiers: keyboard::Modifiers,
     drag: Option<Drag>,
     suppress_release: bool,
     channel_drag: Option<ChannelDrag>,
@@ -616,20 +609,12 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
         }
         if let Kind::Strip {
             items,
-            alt,
             enabled,
-            scroll,
             select,
             dropped,
         } = &self.kind
         {
             let state = tree.state.downcast_mut::<State>();
-            if let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event {
-                state.modifiers = *modifiers;
-            }
-            if matches!(event, Event::Window(window::Event::Unfocused)) {
-                state.modifiers = keyboard::Modifiers::empty();
-            }
             let cancel = !enabled
                 || matches!(event, Event::Window(window::Event::Unfocused))
                 || matches!(
@@ -638,8 +623,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
                         key: keyboard::Key::Named(keyboard::key::Named::Escape),
                         ..
                     })
-                )
-                || (*alt && !state.modifiers.alt());
+                );
             if cancel && state.drag.take().is_some() {
                 state.suppress_release = true;
                 shell.request_redraw();
@@ -662,15 +646,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
             // A tab dragged past the last one onto the control pinned after
             // the tabs, which lies outside their scrollable, is still over
             // the strip.
-            let pinned = if *alt {
-                0.0
-            } else {
-                crate::tab_strip::PINNED_WIDTH
-            };
             let dragged = cursor.land().position().filter(|point| {
                 clipped.is_some_and(|bounds| {
                     Rectangle {
-                        width: bounds.width + pinned,
+                        width: bounds.width + crate::tab_strip::PINNED_WIDTH,
                         ..bounds
                     }
                     .contains(*point)
@@ -679,8 +658,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
             // Dropped there it goes last, whichever tabs are scrolled beneath
             // that end of the strip.
             let successor = |drag: &Drag| {
-                let past = !*alt
-                    && clipped.is_some_and(|bounds| drag.position.x >= bounds.x + bounds.width);
+                let past = clipped.is_some_and(|bounds| drag.position.x >= bounds.x + bounds.width);
                 if past {
                     None
                 } else {
@@ -697,24 +675,17 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
                     .position()
                     .filter(|point| clipped.is_some_and(|bounds| bounds.contains(*point)))
             {
-                let source = if *alt {
-                    let x = point.x - layout.bounds().x;
-                    items
-                        .iter()
-                        .find(|item| x >= item.start && x <= item.start + item.width)
-                        .map(|item| item.id)
-                } else {
-                    let mut hit = Hit { point, found: None };
-                    self.content.as_widget_mut().operate(
-                        &mut tree.children[0],
-                        layout,
-                        renderer,
-                        &mut hit,
-                    );
-                    hit.found
-                        .filter(|id| items.iter().any(|item| item.id == *id))
-                };
-                if let Some(source) = source {
+                let mut hit = Hit { point, found: None };
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    &mut hit,
+                );
+                if let Some(source) = hit
+                    .found
+                    .filter(|id| items.iter().any(|item| item.id == *id))
+                {
                     state.drag = Some(Drag {
                         source,
                         origin: point,
@@ -778,18 +749,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
                 }
                 // A wheel while held must reach the enclosing scrollable so
                 // users can move to tabs beyond the visible strip.
-                if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event {
-                    if let Some(scroll) = scroll {
-                        let (x, y, scale) = match *delta {
-                            mouse::ScrollDelta::Lines { x, y } => (x, y, 60.0),
-                            mouse::ScrollDelta::Pixels { x, y } => (x, y, 1.0),
-                        };
-                        let movement = if x == 0.0 { y } else { x } * scale;
-                        let offset = viewport.x - layout.bounds().x;
-                        let maximum = (layout.bounds().width - viewport.width).max(0.0);
-                        shell.publish(scroll((offset - movement).clamp(0.0, maximum)));
-                        shell.capture_event();
-                    }
+                if matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. })) {
                     return;
                 }
             }
@@ -979,7 +939,6 @@ mod tests {
         Select(CardId),
         Close(CardId),
         Drop(CardId, Option<CardId>),
-        Scroll(f32),
         Move(CardId, ChannelId),
     }
 
@@ -1058,7 +1017,7 @@ mod tests {
         }
     }
 
-    fn tabs(ids: &[CardId], alt: bool) -> Element<'static, Action> {
+    fn tabs(ids: &[CardId]) -> Element<'static, Action> {
         let row = widget::row::with_children(ids.iter().map(|&id| {
             crate::tab_strip::middle_click_close(
                 widget::row::with_children(vec![
@@ -1091,9 +1050,7 @@ mod tests {
                     width: 80.0,
                 })
                 .collect(),
-            alt,
             true,
-            alt.then(|| Box::new(Action::Scroll) as Box<dyn Fn(f32) -> Action>),
             Action::Select,
             Action::Drop,
         );
@@ -1115,7 +1072,7 @@ mod tests {
         node: layout::Node,
     }
     impl Surface {
-        fn new(ids: &[CardId], alt: bool) -> Self {
+        fn new(ids: &[CardId]) -> Self {
             let renderer = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1126,7 +1083,7 @@ mod tests {
                     Some("tiny-skia"),
                 ))
                 .unwrap();
-            let mut element = tabs(ids, alt);
+            let mut element = tabs(ids);
             let mut tree = Tree::new(element.as_widget());
             let node = element.as_widget_mut().layout(
                 &mut tree,
@@ -1202,7 +1159,7 @@ mod tests {
     #[test]
     fn the_insertion_marker_waits_for_the_drag_to_rest_but_the_drop_does_not() {
         let ids = [CardId::new(), CardId::new()];
-        let mut surface = Surface::new(&ids, false);
+        let mut surface = Surface::new(&ids);
         let redraw = |surface: &mut Surface, at, x| {
             surface.event(Event::Window(window::Event::RedrawRequested(at)), x)
         };
@@ -1246,7 +1203,7 @@ mod tests {
             start: index as f32 * 80.0,
             width: 80.0,
         });
-        let mut surface = Surface::new(&ids, false);
+        let mut surface = Surface::new(&ids);
         // After each move: what the frame then draws, and what one draws once
         // the drag has rested there.
         let rest = |surface: &mut Surface, x| {
@@ -1273,7 +1230,7 @@ mod tests {
         for (allowed, scroll) in [(false, 0.0), (true, 0.0), (true, 80.0)] {
             let ids = [CardId::new(), CardId::new(), CardId::new(), CardId::new()];
             let channel = ChannelId::new();
-            let mut surface = Surface::new(&ids, false);
+            let mut surface = Surface::new(&ids);
             let target = channel_target(
                 widget::button::custom(widget::Space::new())
                     .width(120)
@@ -1283,7 +1240,7 @@ mod tests {
                 true,
             );
             surface.element = channel_scope(
-                widget::row::with_children(vec![target, tabs(&ids, false)]),
+                widget::row::with_children(vec![target, tabs(&ids)]),
                 widget::Id::new("reorder.test"),
                 1,
                 true,
@@ -1329,7 +1286,7 @@ mod tests {
                 true,
             );
             channel_scope(
-                widget::row::with_children(vec![target, tabs(&ids, false)]),
+                widget::row::with_children(vec![target, tabs(&ids)]),
                 widget::Id::new("reorder.test"),
                 generation,
                 true,
@@ -1337,7 +1294,7 @@ mod tests {
                 Action::Move,
             )
         };
-        let mut surface = Surface::new(&ids, false);
+        let mut surface = Surface::new(&ids);
         surface.element = make(1);
         surface.tree = Tree::new(surface.element.as_widget());
         surface.node = surface.element.as_widget_mut().layout(
@@ -1365,7 +1322,7 @@ mod tests {
         use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
 
         let ids = [CardId::new(), CardId::new()];
-        let mut renderer = Surface::new(&ids, false).renderer;
+        let mut renderer = Surface::new(&ids).renderer;
         let moved = |x| {
             Event::Mouse(mouse::Event::CursorMoved {
                 position: Point::new(x, 15.0),
@@ -1376,7 +1333,7 @@ mod tests {
 
         for rebuild in [false, true] {
             let mut ui = UserInterface::build(
-                tabs(&ids, false),
+                tabs(&ids),
                 Size::new(160.0, 30.0),
                 Cache::new(),
                 &mut renderer,
@@ -1391,7 +1348,7 @@ mod tests {
                     &mut messages,
                 );
                 ui = UserInterface::build(
-                    tabs(&ids, false),
+                    tabs(&ids),
                     Size::new(160.0, 30.0),
                     ui.into_cache(),
                     &mut renderer,
@@ -1429,7 +1386,7 @@ mod tests {
         // A complete click must also retain its target when the pointer moves
         // elsewhere before the window dispatches the pending input.
         let mut ui = UserInterface::build(
-            tabs(&ids, false),
+            tabs(&ids),
             Size::new(160.0, 30.0),
             Cache::new(),
             &mut renderer,
@@ -1467,7 +1424,7 @@ mod tests {
             ),
         ] {
             let mut ui = UserInterface::build(
-                tabs(&ids, false),
+                tabs(&ids),
                 Size::new(160.0, 30.0),
                 Cache::new(),
                 &mut renderer,
@@ -1483,7 +1440,7 @@ mod tests {
             assert_eq!(messages, expected);
             messages.clear();
             ui = UserInterface::build(
-                tabs(&ids, false),
+                tabs(&ids),
                 Size::new(160.0, 30.0),
                 ui.into_cache(),
                 &mut renderer,
@@ -1505,7 +1462,7 @@ mod tests {
             // the supplied position at the enter itself, after the cached
             // leave has already protected the preceding stale click.
             ui = UserInterface::build(
-                tabs(&ids, false),
+                tabs(&ids),
                 Size::new(160.0, 30.0),
                 ui.into_cache(),
                 &mut renderer,
@@ -1530,7 +1487,7 @@ mod tests {
     #[test]
     fn clicks_below_threshold_select_and_close_controls_do_not_arm_a_drag() {
         let ids = [CardId::new(), CardId::new(), CardId::new()];
-        let mut surface = Surface::new(&ids, false);
+        let mut surface = Surface::new(&ids);
         assert!(surface.press(10.0).is_empty());
         assert!(surface.moved(14.0).is_empty());
         assert_eq!(surface.release(14.0), vec![Action::Select(ids[0])]);
@@ -1551,7 +1508,7 @@ mod tests {
     #[test]
     fn scrolled_drag_uses_content_coordinates_and_wheel_reaches_offscreen_tabs() {
         let ids = [CardId::new(), CardId::new(), CardId::new(), CardId::new()];
-        let mut surface = Surface::new(&ids, false);
+        let mut surface = Surface::new(&ids);
         surface.scroll(80.0);
         assert!(surface.press(10.0).is_empty());
         assert!(surface.moved(20.0).is_empty());
@@ -1570,35 +1527,7 @@ mod tests {
     }
 
     #[test]
-    fn alt_pane_drag_reserves_content_only_with_alt_and_scrolls_while_held() {
-        let ids = [CardId::new(), CardId::new(), CardId::new(), CardId::new()];
-        let mut surface = Surface::new(&ids, true);
-        assert!(surface.press(70.0).is_empty());
-        assert_eq!(surface.release(70.0), vec![Action::Close(ids[0])]);
-        surface.event(
-            Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::ALT)),
-            70.0,
-        );
-        assert!(surface.press(70.0).is_empty());
-        assert!(surface.moved(80.0).is_empty());
-        assert_eq!(
-            surface.event(
-                Event::Mouse(mouse::Event::WheelScrolled {
-                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -80.0 }
-                }),
-                80.0
-            ),
-            vec![Action::Scroll(80.0)]
-        );
-        surface.scroll(80.0);
-        assert_eq!(
-            surface.release(140.0),
-            vec![Action::Drop(ids[0], Some(ids[3]))]
-        );
-    }
-
-    #[test]
-    fn blur_escape_modifier_release_and_removed_targets_cancel_drag() {
+    fn blur_escape_and_removed_targets_cancel_drag() {
         let ids = [CardId::new(), CardId::new(), CardId::new()];
         let escape = Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -1610,40 +1539,16 @@ mod tests {
             repeat: false,
         });
         for cancel in [Event::Window(window::Event::Unfocused), escape] {
-            let mut surface = Surface::new(&ids, false);
+            let mut surface = Surface::new(&ids);
             surface.press(10.0);
             surface.moved(140.0);
             assert!(surface.event(cancel, 140.0).is_empty());
             assert!(surface.release(140.0).is_empty());
         }
-        let mut surface = Surface::new(&ids, true);
-        surface.event(
-            Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::ALT)),
-            10.0,
-        );
+        let mut surface = Surface::new(&ids);
         surface.press(10.0);
         surface.moved(140.0);
-        surface.event(
-            Event::Keyboard(keyboard::Event::ModifiersChanged(
-                keyboard::Modifiers::empty(),
-            )),
-            140.0,
-        );
-        assert!(surface.release(140.0).is_empty());
-        surface.event(
-            Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::ALT)),
-            70.0,
-        );
-        surface.press(70.0);
-        surface.event(Event::Window(window::Event::Unfocused), 70.0);
-        // Alt can be released in another window without this widget seeing a
-        // modifier event. A fresh plain press must reach the native control.
-        assert!(surface.press(70.0).is_empty());
-        assert_eq!(surface.release(70.0), vec![Action::Close(ids[0])]);
-        let mut surface = Surface::new(&ids, false);
-        surface.press(10.0);
-        surface.moved(140.0);
-        let mut replacement = tabs(&ids[..2], false);
+        let mut replacement = tabs(&ids[..2]);
         surface.tree.diff(replacement.as_widget_mut());
         surface.element = replacement;
         assert!(surface.release(140.0).is_empty());
@@ -1680,7 +1585,7 @@ mod tests {
                 target
             };
             let base = channel_scope(
-                widget::row::with_children(vec![target, tabs(&ids, false)]),
+                widget::row::with_children(vec![target, tabs(&ids)]),
                 Id::new("reorder.test"),
                 generation,
                 !modal,
@@ -1704,7 +1609,7 @@ mod tests {
         };
         let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
         let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
-        let mut renderer = Surface::new(&ids, false).renderer;
+        let mut renderer = Surface::new(&ids).renderer;
         for (modal, retained) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut ui = UserInterface::build(
                 make(1, false, retained),

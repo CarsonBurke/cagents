@@ -10,8 +10,9 @@ file.
 
 - PR1316 source9fb2ae2c0da9c1991440efbdc05f3747d401bd2c adds immutable
   consuming full-context LayoutSnapshot/projection APIs. Its buffer.rs,
-  buffer_line.rs and layout_snapshot.rs bytes remain exact, as do snapshot
-  exports and source maps. This union therefore DOES have an additive public
+  buffer_line.rs and layout_snapshot.rs bytes were exact at the union, as
+  were snapshot exports and source maps; LOCAL_CHANGES.md records what has
+  changed since, including the accessors removed for want of a caller. This union therefore DOES have an additive public
   API relative to upstream. LOCAL_CHANGES.md records the need and boundaries.
 - Issue1473/PR1483 peer ecfe42e7c30d9c26dd780cbe9fd2f2dde4570f19 backports
   cosmic-text PR535 head0c5d9c507798bcb779e5fbdb48ae339face06f9c, plus its
