@@ -55,6 +55,9 @@ pub enum Request {
         revision: u64,
         enabled: bool,
         confirmed: bool,
+        /// See [`Request::shown_command`].
+        #[serde(skip)]
+        shown_command: Option<u64>,
     },
     Remove {
         id: Uuid,
@@ -65,6 +68,9 @@ pub enum Request {
         execution_revision: u64,
         request: Uuid,
         confirmed: bool,
+        /// See [`Request::shown_command`].
+        #[serde(skip)]
+        shown_command: Option<u64>,
     },
     Cancel {
         id: Uuid,
@@ -127,6 +133,31 @@ pub enum Request {
 }
 
 impl Request {
+    /// For a request that agrees to runs which follow a saved command, the
+    /// revision of the command whose instructions the person was shown. They
+    /// agreed to those, so the daemon refuses it once the command says
+    /// something else.
+    ///
+    /// Carried only by [`crate::terminal_ipc::named::AutomationJson`]: the
+    /// positional layout older peers read has no place for it.
+    pub fn shown_command(&self) -> Option<u64> {
+        match self {
+            Self::SetEnabled { shown_command, .. } | Self::RunNow { shown_command, .. } => {
+                *shown_command
+            }
+            _ => None,
+        }
+    }
+
+    pub fn shown_command_mut(&mut self) -> Option<&mut Option<u64>> {
+        match self {
+            Self::SetEnabled { shown_command, .. } | Self::RunNow { shown_command, .. } => {
+                Some(shown_command)
+            }
+            _ => None,
+        }
+    }
+
     pub fn definition_mut(&mut self) -> Option<&mut Definition> {
         match self {
             Self::Create { definition }
@@ -748,16 +779,24 @@ pub struct CommandChoice {
     /// fills it in.
     #[serde(default)]
     pub name: String,
+    /// The command's revision whose instructions the definition holds. The
+    /// daemon fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     /// What it asks for, when it asks for anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
+    /// The question [`Self::input`] answers, as the command put it. Once the
+    /// command asks something else, that is no answer to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
 }
 
 impl CommandChoice {
     /// Whether both run the same command on the same input, however it is
     /// called now.
     pub fn same_run_as(&self, other: &Self) -> bool {
-        self.id == other.id && self.input == other.input
+        self.id == other.id && self.input == other.input && self.question == other.question
     }
 }
 
@@ -1691,7 +1730,9 @@ mod tests {
         runs.command = Some(CommandChoice {
             id: Uuid::from_u128(7),
             name: "Tidy up".into(),
+            revision: Some(1),
             input: None,
+            question: None,
         });
         runs.validate().unwrap();
         assert!(!runs.same_execution_as(&plain));

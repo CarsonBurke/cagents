@@ -291,6 +291,7 @@ impl Fixture {
             execution_revision: automation.execution_revision,
             request,
             confirmed: true,
+            shown_command: None,
         })? {
             Response::Firing(value) => Ok(*value),
             _ => Err("run-now omitted its accepted firing".into()),
@@ -404,6 +405,7 @@ impl Fixture {
             revision: created.revision,
             enabled: true,
             confirmed: true,
+            shown_command: None,
         })?
         else {
             return Err("enable omitted its definition".into());
@@ -589,6 +591,7 @@ impl Fixture {
                     revision: automation.revision,
                     enabled: false,
                     confirmed: false,
+                    shown_command: None,
                 })?
                 else {
                     return Err("cleanup disable failed".into());

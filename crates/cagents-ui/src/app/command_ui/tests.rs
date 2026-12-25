@@ -161,3 +161,32 @@ fn a_new_commands_name_keeps_the_keyboard_in_a_pane_already_open() {
     window.run(task);
     assert_eq!(window.focused(), Some(crate::command_ui::name_id()));
 }
+
+/// While the automations that run a command are read again, what was read
+/// before isn't said, and an answer to an earlier read doesn't stand in.
+#[test]
+fn only_the_newest_read_says_which_automations_run_a_command() {
+    let mut app = app();
+    let command = uuid::Uuid::new_v4();
+    let answer = |names: &[&str]| {
+        let names: Vec<_> = names.iter().map(|&name| name.to_owned()).collect();
+        Arc::new(Ok(Users::from([(command, names)])))
+    };
+    let _ = app.read_command_users();
+    let first = app.commands.users_read;
+    let _ = app.update_commands(Action::Users(first, answer(&[])));
+    assert_eq!(app.commands.users(command), Some(&[][..]));
+
+    let _ = app.read_command_users();
+    assert_eq!(app.commands.users(command), None);
+    let _ = app.update_commands(Action::Users(first, answer(&[])));
+    assert_eq!(app.commands.users(command), None);
+    let newest = app.commands.users_read;
+    let _ = app.update_commands(Action::Users(newest, answer(&["Nightly"])));
+    assert_eq!(app.commands.users(command).unwrap(), ["Nightly"]);
+
+    let _ = app.read_command_users();
+    let failed = Arc::new(Err("daemon down".into()));
+    let _ = app.update_commands(Action::Users(app.commands.users_read, failed));
+    assert_eq!(app.commands.users(command), None);
+}

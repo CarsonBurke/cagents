@@ -1989,7 +1989,7 @@ impl Cagents {
                 }
                 if let crate::commands::Change::Edit { command, .. } = command.change
                     && let Some(warning) =
-                        crate::command_ui::unattended_warning(self.commands.users(command))
+                        crate::commands::Followers::of(self.commands.users(command)).unattended()
                 {
                     rows.push(
                         design::caption(shown.line(warning))

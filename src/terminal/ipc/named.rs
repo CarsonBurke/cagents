@@ -397,7 +397,7 @@ impl Operation for AutomationWithVisibility {
 #[derive(Serialize, Deserialize)]
 pub struct AutomationJson {
     pub authority: crate::agent_execution::Authority,
-    #[serde(with = "automation_reply_json")]
+    #[serde(with = "automation_request_json")]
     pub operation: crate::automations::Request,
 }
 
@@ -509,6 +509,49 @@ mod v1_pane {
         deserializer: D,
     ) -> Result<T, D::Error> {
         crate::terminal_ipc::decoding_from(PROTOCOL, || T::deserialize(deserializer))
+    }
+}
+
+/// [`automation_reply_json`] for a request, with what its positional layout
+/// has no place for; see [`crate::automations::Request::shown_command`].
+mod automation_request_json {
+    use crate::automations::Request;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+    use serde_json::Value;
+
+    const SHOWN_COMMAND: &str = "shown_command";
+
+    /// The fields of the request in `json`, which names its kind outside them.
+    fn fields(json: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
+        json.as_object_mut()?.values_mut().next()?.as_object_mut()
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        request: &Request,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let Some(shown) = request.shown_command() else {
+            return super::automation_reply_json::serialize(request, serializer);
+        };
+        let mut json = serde_json::to_value(request).map_err(ser::Error::custom)?;
+        if let Some(fields) = fields(&mut json) {
+            fields.insert(SHOWN_COMMAND.into(), shown.into());
+        }
+        json.to_string().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Request, D::Error> {
+        let json = String::deserialize(deserializer)?;
+        let mut request: Request = serde_json::from_str(&json).map_err(de::Error::custom)?;
+        if let Some(shown) = request.shown_command_mut() {
+            let mut json: Value = serde_json::from_str(&json).map_err(de::Error::custom)?;
+            *shown = fields(&mut json)
+                .and_then(|fields| fields.get(SHOWN_COMMAND))
+                .and_then(Value::as_u64);
+        }
+        Ok(request)
     }
 }
 
@@ -1742,7 +1785,7 @@ impl NamedEnvelope {
             request_id,
             proof,
             name: capability.name().to_owned(),
-            payload: postcard::to_stdvec(&payload)?,
+            payload: postcard::to_allocvec(&payload)?,
         })
     }
 
@@ -3058,6 +3101,41 @@ mod tests {
         }
     }
 
+    /// The command revision a person was shown travels with what they agreed
+    /// to, and only there.
+    #[test]
+    fn a_shown_command_travels_in_the_json_request_alone() {
+        use crate::automations::Request;
+        let run = |shown_command| Request::RunNow {
+            id: uuid::Uuid::from_u128(1),
+            execution_revision: 2,
+            request: uuid::Uuid::from_u128(3),
+            confirmed: true,
+            shown_command,
+        };
+        let enable = |shown_command| Request::SetEnabled {
+            id: uuid::Uuid::from_u128(1),
+            revision: 2,
+            enabled: true,
+            confirmed: true,
+            shown_command,
+        };
+        for (shown, plain) in [(run(Some(7)), run(None)), (enable(Some(7)), enable(None))] {
+            for operation in [&shown, &plain] {
+                let bytes = postcard::to_allocvec(&AutomationJson {
+                    authority: crate::agent_execution::Authority::default(),
+                    operation: operation.clone(),
+                })
+                .unwrap();
+                let read: AutomationJson = postcard::from_bytes(&bytes).unwrap();
+                assert_eq!(read.operation, *operation);
+            }
+            let bytes = postcard::to_allocvec(&shown).unwrap();
+            assert_eq!(bytes, postcard::to_allocvec(&plain).unwrap());
+            assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), plain);
+        }
+    }
+
     #[test]
     fn automation_json_frames_match_the_recording() {
         use crate::automations::{
@@ -3588,7 +3666,7 @@ mod tests {
             serde_json::to_value(&outcome).unwrap(),
             serde_json::json!({"Failed": "Claude Code could not read usage just now"})
         );
-        let sent = postcard::to_stdvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
+        let sent = postcard::to_allocvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
         let AccountCheckReply(read) = postcard::from_bytes(&sent.unwrap()).unwrap();
         assert_eq!(read.into_outcome(), outcome);
     }
@@ -3860,7 +3938,7 @@ mod tests {
             (crate::device_trust::RelayReach::Hooked, 3u8),
         ] {
             let reply = RelayReply::Replied { reach, waits: true };
-            let encoded = postcard::to_stdvec(&reply).unwrap();
+            let encoded = postcard::to_allocvec(&reply).unwrap();
             assert_eq!(encoded, vec![3, wire_index, 1]);
             assert_eq!(postcard::from_bytes::<RelayReply>(&encoded).unwrap(), reply);
         }

@@ -610,6 +610,7 @@ struct DraftValues {
     prompt: String,
     command: Option<Uuid>,
     command_input: String,
+    command_question: Option<String>,
     shell: String,
 }
 
@@ -671,6 +672,8 @@ pub struct Draft {
     command_name: String,
     /// What that command asks for.
     command_input: String,
+    /// The question that answers, as the command put it.
+    command_question: Option<String>,
     /// Whether the person has put the cursor somewhere in the prompt.
     cursor_placed: bool,
     shell: text_editor::Content<cosmic::Renderer>,
@@ -726,6 +729,7 @@ impl Draft {
             command: None,
             command_name: String::new(),
             command_input: String::new(),
+            command_question: None,
             cursor_placed: false,
             shell: text_editor::Content::new(),
             targets: targets.to_vec(),
@@ -843,6 +847,10 @@ impl Draft {
             .as_ref()
             .and_then(|command| command.input.clone())
             .unwrap_or_default();
+        self.command_question = definition
+            .command
+            .as_ref()
+            .and_then(|command| command.question.clone());
         self.builtin = definition.builtin.clone();
         self.precheck = definition.precheck.is_some();
         if let Some(precheck) = &definition.precheck {
@@ -960,6 +968,7 @@ impl Draft {
             prompt: self.prompt.text(),
             command: self.command,
             command_input: self.command_input.clone(),
+            command_question: self.command_question.clone(),
             shell: self.shell.text(),
         }
     }
@@ -1039,6 +1048,16 @@ impl Draft {
         self.command.filter(|_| self.takes_command())
     }
 
+    /// The answer to `question`, which the chosen command asks: none while
+    /// what is here answers something it asked before.
+    fn command_answer(&self, question: &str) -> &str {
+        if self.command_question.as_deref() == Some(question) {
+            &self.command_input
+        } else {
+            ""
+        }
+    }
+
     /// The saved command `id` as its runs would follow it: on what is typed
     /// here, where it asks for something. One no longer among `commands`
     /// stays as it was saved.
@@ -1054,15 +1073,20 @@ impl Draft {
                 .ok_or_else(|| "That command was removed. Choose another".into());
         };
         let input = match &command.input_label {
-            Some(label) if self.command_input.trim().is_empty() => {
-                return Err(format!("Fill in “{label}”, which the command asks for"));
-            }
-            Some(_) => Some(self.command_input.clone()),
+            Some(label) => match self.command_answer(label) {
+                answer if answer.trim().is_empty() => {
+                    return Err(format!("Fill in “{label}”, which the command asks for"));
+                }
+                answer => Some(answer.to_owned()),
+            },
             None => None,
         };
         Ok(CommandChoice {
             id,
             name: command.name.clone(),
+            // The daemon says which it saved.
+            revision: None,
+            question: command.input_label.clone(),
             input,
         })
     }
@@ -4155,14 +4179,19 @@ impl State {
                         .map(|listed| listed.name.clone())
                         .unwrap_or_default();
                     // What one command asks for says nothing to another.
-                    draft.command_input = command
-                        .and_then(|id| draft.saved_command(id)?.input.clone())
+                    let saved = command.and_then(|id| draft.saved_command(id)).cloned();
+                    (draft.command_input, draft.command_question) = saved
+                        .map(|saved| (saved.input.unwrap_or_default(), saved.question))
                         .unwrap_or_default();
                 }
             }
             Action::CommandInput(input) => {
                 if let Some(draft) = &mut self.draft {
                     draft.command_input = input;
+                    draft.command_question = draft
+                        .command
+                        .and_then(|id| self.commands.iter().find(|listed| listed.id == id))
+                        .and_then(|listed| listed.input_label.clone());
                 }
             }
             Action::Prompt(action) => {
@@ -4182,6 +4211,12 @@ impl State {
                     // It is about what the person has gone on from.
                     self.notice = None;
                     self.sequence = self.sequence.wrapping_add(1);
+                    // They agree to the command as it reads here.
+                    let shown_command = automation
+                        .definition
+                        .command
+                        .as_ref()
+                        .and_then(|command| command.revision);
                     let (request, question) = match action {
                         Action::Enable => (
                             Request::SetEnabled {
@@ -4189,6 +4224,7 @@ impl State {
                                 revision: automation.revision,
                                 enabled: true,
                                 confirmed: true,
+                                shown_command,
                             },
                             Question::EnableAutomation,
                         ),
@@ -4205,6 +4241,7 @@ impl State {
                                     .map(|(_, request)| *request)
                                     .unwrap_or_else(Uuid::new_v4),
                                 confirmed: true,
+                                shown_command,
                             },
                             Question::RunAutomationNow,
                         ),
@@ -4233,6 +4270,7 @@ impl State {
                             revision: automation.revision,
                             enabled: false,
                             confirmed: false,
+                            shown_command: None,
                         },
                     );
                 }

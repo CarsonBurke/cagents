@@ -184,8 +184,13 @@ impl Definition {
 
     /// The instructions for a run nobody is there to start, in `project` and
     /// on nothing but `input`, which a command that no longer asks for any
-    /// goes without.
-    pub fn render_unattended(&self, project: &Path, input: Option<&str>) -> Result<String, String> {
+    /// goes without. `question` is what `input` answers.
+    pub fn render_unattended(
+        &self,
+        project: &Path,
+        input: Option<&str>,
+        question: Option<&str>,
+    ) -> Result<String, String> {
         if self.uses_repository() {
             return Err(
                 "its instructions name {{repo}}, which only a run you start yourself can fill in"
@@ -194,12 +199,23 @@ impl Definition {
         }
         let asks = self.input_label.as_deref();
         let input = input.filter(|_| asks.is_some());
-        if let Some(label) = asks
-            && input.is_none()
-        {
-            return Err(format!(
-                "it asks for \"{label}\", and the automation has nothing for that"
-            ));
+        if let Some(label) = asks {
+            if input.is_none() {
+                return Err(format!(
+                    "it asks for \"{label}\", and the automation has nothing for that. Fill it in under Edit"
+                ));
+            }
+            // An answer to another question isn't one to this.
+            if question != Some(label) {
+                return Err(match question {
+                    Some(question) => format!(
+                        "it now asks for \"{label}\", and the automation has an answer only for \"{question}\". Fill in \"{label}\" under Edit"
+                    ),
+                    None => format!(
+                        "it now asks for \"{label}\", which it didn't when the automation was saved. Fill it in under Edit"
+                    ),
+                });
+            }
         }
         self.render_prompt(None, None, project, input, None)
     }

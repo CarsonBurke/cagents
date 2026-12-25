@@ -226,11 +226,12 @@ fn process_user(
             revision,
             enabled: value,
             confirmed,
+            shown_command,
         } => {
             if value {
                 handle()?;
             }
-            let automation = enabled(host, id, revision, value, confirmed)?;
+            let automation = enabled(host, id, revision, value, confirmed, shown_command)?;
             if !value {
                 // A run of it that waits to go on no longer does.
                 agent_execution::mailbox::wake(host);
@@ -246,11 +247,13 @@ fn process_user(
             execution_revision,
             request,
             confirmed,
+            shown_command,
         } => Response::Firing(Box::new(handle()?.run_now(
             id,
             execution_revision,
             request,
             confirmed,
+            shown_command,
         )?)),
         Request::Cancel { id, firing } => {
             handle()?.cancel(id, firing)?;
@@ -527,19 +530,20 @@ pub(in crate::host) fn keep_what_older_peers_lack(
     let Request::Edit { id, definition, .. } = operation else {
         return;
     };
-    let Ok(saved) = agent_execution::registry(host).and_then(|registry| {
-        registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .automation(*id)
+    let Ok((saved, shown)) = agent_execution::registry(host).and_then(|registry| {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        Ok((
+            registry.automation(*id)?.definition,
+            registry.shown_automation(*id)?.definition,
+        ))
     }) else {
         return;
     };
-    let saved = saved.definition;
     if definition.session_mode == SessionMode::Reuse && saved.session_mode == SessionMode::Reuse {
         definition.reuse_minutes = definition.reuse_minutes.or(saved.reuse_minutes);
     }
-    if definition.command.is_none() && definition.prompt == saved.prompt {
+    if definition.command.is_none() && [&saved.prompt, &shown.prompt].contains(&&definition.prompt)
+    {
         definition.command = saved.command;
     }
 }
@@ -613,6 +617,7 @@ pub(super) fn enabled(
     revision: u64,
     enabled: bool,
     confirmed: bool,
+    shown_command: Option<u64>,
 ) -> Result<Automation, String> {
     let registry = agent_execution::registry(host)?;
     let (automation, identity) = registry
@@ -640,6 +645,9 @@ pub(super) fn enabled(
         None
     };
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if enabled {
+        registry.require_shown_command(id, shown_command)?;
+    }
     if automation.definition.when.is_event() {
         registry.set_event_automation_enabled(id, revision, enabled, confirmed, now)
     } else {

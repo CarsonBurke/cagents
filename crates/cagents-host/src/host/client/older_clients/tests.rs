@@ -446,6 +446,7 @@ fn a_request_answered_with_a_firing_is_turned_away_before_it_changed() {
         execution_revision: 0,
         request: Uuid::nil(),
         confirmed: true,
+        shown_command: None,
     })));
     assert!(!client.admits_request(&asking(Request::History {
         id: None,

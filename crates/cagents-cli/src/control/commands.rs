@@ -4,8 +4,8 @@
 use super::*;
 use cagents::agent_execution::mailbox::Message;
 use cagents::commands::{
-    Accepts, Change, Command, CreatedBy, Definition, HistoryCursor, ProposalState, Request,
-    Response, Run, RunError, RunOutcome, RunRequest, Subject, SubjectKind,
+    Accepts, Change, Command, CreatedBy, Definition, Followers, HistoryCursor, ProposalState,
+    Request, Response, Run, RunError, RunOutcome, RunRequest, Subject, SubjectKind,
 };
 use uuid::Uuid;
 
@@ -13,6 +13,10 @@ trait Transport {
     fn send(&mut self, request: Request, deadline: Option<Instant>) -> Result<Response, AppError>;
 
     fn read_wait_mail(&mut self, deadline: Instant) -> Result<Vec<Message>, AppError>;
+
+    /// What the automations that run `command` are called, or `None` when
+    /// that can't be told here.
+    fn automations_running(&mut self, command: Uuid) -> Option<Vec<String>>;
 }
 
 struct Connection<'a> {
@@ -43,6 +47,12 @@ impl Transport for Connection<'_> {
         }
         let authority = self.context.authority.clone();
         super::agents::read_wait_mail(self.client()?, &authority, deadline).map_err(request_error)
+    }
+
+    fn automations_running(&mut self, command: Uuid) -> Option<Vec<String>> {
+        let authority = self.context.authority.clone();
+        let mut commands = self.client().ok()?.automations_by_command(authority).ok()?;
+        Some(commands.remove(&command).unwrap_or_default())
     }
 }
 
@@ -265,7 +275,28 @@ fn execute_with(
         };
         retry_error(error, &hint, details)
     })?;
-    output(name, response, page.as_ref())
+    // Whoever weighs an agent's change is told where it goes on by itself.
+    let changes = match &response {
+        Response::Proposal(proposal) => match (proposal.change, proposal.state) {
+            (
+                Change::Edit { command, .. },
+                ProposalState::Pending | ProposalState::Approved { .. },
+            ) => Some(command),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut output = output(name, response, page.as_ref())?;
+    if let Some(command) = changes {
+        let automations = transport.automations_running(command);
+        if let Some(warning) = Followers::of(automations.as_deref()).unattended() {
+            output.human.push('\n');
+            output.human.push_str(&warning);
+        }
+        // Null where it can't be told.
+        output.data["automations"] = json!(automations);
+    }
+    Ok(output)
 }
 
 /// The command definition in the file at `path`, refusing a field commands

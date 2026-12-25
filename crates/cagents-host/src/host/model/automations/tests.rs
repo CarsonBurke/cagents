@@ -5141,7 +5141,9 @@ fn runs_a_command(
     definition.command = Some(CommandChoice {
         id: command.id,
         name: String::new(),
+        revision: None,
         input: input.map(str::to_owned),
+        question: None,
     });
     let created = registry
         .create_automation(definition, 100, test_identity())
@@ -5181,9 +5183,18 @@ fn a_command_gives_a_run_its_instructions_and_no_permission() {
         "editing a command saves nothing here"
     );
 
-    // What it would do now is what the person reads before enabling it.
+    // What it would do now is what the person reads before enabling it, and
+    // what they read before is nothing to agree to any more.
     let shown = registry.shown_automation(automation.id).unwrap();
     assert_eq!(shown.definition.prompt, "Rewrite the parser");
+    let revision = |automation: &Automation| automation.definition.command.as_ref()?.revision;
+    assert_eq!(revision(&automation), Some(command.revision));
+    let require = |shown| registry.require_shown_command(automation.id, shown);
+    let stale = require(revision(&automation)).unwrap_err();
+    assert!(stale.contains("\"Rewrite\" was changed"), "{stale}");
+    let unseen = require(None).unwrap_err();
+    assert!(unseen.contains("--command-revision"), "{unseen}");
+    require(revision(&shown)).unwrap();
     assert_eq!(shown.definition.agent, agreed);
 
     let claim = run_by_hand(&mut registry, automation.id, 200);
@@ -5380,4 +5391,50 @@ fn a_command_an_older_version_dropped_is_not_followed() {
     assert_eq!(claim.firing.command, None);
     let detail = registry.automation_run_detail(claim.firing.id).unwrap();
     assert_eq!(detail.prompt.as_deref(), Some("Tidy up"));
+}
+
+/// An answer to one question isn't given to another the command asks later:
+/// the run says which question changed, and nothing starts until it is
+/// answered.
+#[test]
+fn an_answer_is_not_given_to_another_question() {
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, command) = runs_a_command(
+        &mut registry,
+        definition,
+        saved_command("Look at {{input}}", Some("Branch")),
+        Some("main"),
+    );
+    let choice = automation.definition.command.as_ref().unwrap();
+    assert_eq!(choice.question.as_deref(), Some("Branch"));
+    registry
+        .edit_command(
+            Uuid::new_v4(),
+            command.id,
+            command.revision,
+            saved_command("Delete {{input}}", Some("Branch to delete")),
+        )
+        .unwrap();
+
+    let claim = run_by_hand(&mut registry, automation.id, 200);
+    assert!(claim.accepted.is_none());
+    let why = registry
+        .automation_firing(claim.firing.id)
+        .unwrap()
+        .diagnostic
+        .unwrap();
+    assert!(why.contains("asks for \"Branch to delete\""), "{why}");
+    assert!(why.contains("only for \"Branch\""), "{why}");
+
+    let paused = registry.automation(automation.id).unwrap();
+    assert!(!paused.enabled);
+    let mut answered = paused.definition.clone();
+    let choice = answered.command.as_mut().unwrap();
+    choice.input = Some("old".into());
+    choice.question = Some("Branch to delete".into());
+    let answered = registry
+        .edit_automation(paused.id, paused.revision, answered, 300, test_identity())
+        .unwrap();
+    assert_eq!(answered.definition.prompt, "Delete old");
+    assert!(!answered.enabled);
 }

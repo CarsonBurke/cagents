@@ -19,6 +19,10 @@ where
     fn read_wait_mail(&mut self, _deadline: Instant) -> Result<Vec<Message>, AppError> {
         Ok(Vec::new())
     }
+
+    fn automations_running(&mut self, _command: Uuid) -> Option<Vec<String>> {
+        Some(vec!["Nightly".into()])
+    }
 }
 
 fn execute_with(
@@ -694,6 +698,65 @@ fn proposal_review_shows_requested_and_capped_permission_settings() {
     assert!(human.contains("on-request/workspace-write"));
     assert_eq!(data["proposal"]["requested"]["input_label"], "Focus");
     assert_eq!(data["proposal"]["created_ms"], 123);
+}
+
+/// Reading or approving an agent's change to a command names the automations
+/// that go on to follow it with nobody there.
+#[test]
+fn a_changed_command_names_the_automations_that_follow_it() {
+    use cagents::{agent_execution::Lineage, commands::Proposal, model::TerminalId};
+
+    let command = Uuid::from_u128(1);
+    let id = Uuid::from_u128(2).to_string();
+    let approved = ProposalState::Approved {
+        target: command,
+        revision: 5,
+    };
+    let edit = Change::Edit {
+        command,
+        revision: 4,
+    };
+    for (words, change, state, names) in [
+        (
+            vec!["proposals", id.as_str()],
+            edit,
+            ProposalState::Pending,
+            true,
+        ),
+        (
+            vec!["approve", id.as_str(), "--revision", "1"],
+            edit,
+            approved,
+            true,
+        ),
+        (
+            vec!["proposals", id.as_str()],
+            Change::Create,
+            ProposalState::Pending,
+            false,
+        ),
+    ] {
+        let definition = saved(command).definition;
+        let output = execute_with(
+            arguments(&words),
+            |_| unreachable!(),
+            |_, _| {
+                Ok(Response::Proposal(Box::new(Proposal {
+                    id: Uuid::from_u128(2),
+                    revision: 1,
+                    owner: Lineage(TerminalId::new()),
+                    change,
+                    definition: definition.clone(),
+                    state,
+                    requested: definition.clone(),
+                    created_ms: 123,
+                })))
+            },
+        )
+        .unwrap();
+        assert_eq!(output.human.contains("“Nightly”"), names, "{words:?}");
+        assert_eq!(output.data.get("automations").is_some(), names);
+    }
 }
 
 /// #7395: a full page of runs ends with the whole command for the next, and

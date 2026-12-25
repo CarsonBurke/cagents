@@ -259,7 +259,7 @@ impl Draft {
             part = part.push(form_row(
                 label,
                 widget::container(
-                    crate::ui_controls::field::text("", &self.command_input)
+                    crate::ui_controls::field::text("", self.command_answer(label))
                         .name(label)
                         .on_input(Action::CommandInput),
                 )

@@ -2077,17 +2077,45 @@ impl Registry {
     pub(crate) fn shown_automation(&self, id: Uuid) -> Result<Automation, String> {
         let mut automation = self.automation(id)?;
         if let Some(choice) = &mut automation.definition.command
-            && let Ok((name, instructions)) = command_instructions(
+            && let Ok(now) = command_instructions(
                 &self.db,
                 choice,
                 &automation.definition.agent.target.directory,
             )?
         {
-            choice.name = name;
-            automation.definition.prompt = instructions;
+            choice.name = now.name;
+            choice.revision = Some(now.revision);
+            automation.definition.prompt = now.instructions;
         }
         self.explain_pause(&mut automation);
         Ok(automation)
+    }
+
+    /// Refuses to go on where automation `id` runs a saved command that says
+    /// something other than what the person who agreed to it was `shown`: the
+    /// revision of the command they read. One that can't run at all is left
+    /// to say so itself. What is agreed to is taken up under the same hold of
+    /// the registry, so that no edit comes between.
+    pub(crate) fn require_shown_command(&self, id: Uuid, shown: Option<u64>) -> Result<(), String> {
+        let definition = self.automation(id)?.definition;
+        let Some(choice) = &definition.command else {
+            return Ok(());
+        };
+        let Ok(now) = command_instructions(&self.db, choice, &definition.agent.target.directory)?
+        else {
+            return Ok(());
+        };
+        match shown {
+            Some(shown) if shown == now.revision => Ok(()),
+            Some(_) => Err(format!(
+                "The saved command \"{}\" was changed after you read it here. Read what it says now, then try again.",
+                now.name
+            )),
+            None => Err(format!(
+                "This automation runs the saved command \"{}\", now at revision {}. Read what it says, then confirm with --command-revision {}.",
+                now.name, now.revision, now.revision
+            )),
+        }
     }
 
     /// Adds to `automation`, read for a reply, why the system paused it.
@@ -2302,6 +2330,7 @@ impl Registry {
         require_revision(&automation, expected_revision)?;
         definition.visibility = definition.visibility.or(automation.definition.visibility);
         definition.settle_account(Some(&automation.definition));
+        settle_question(&tx, &mut definition);
         fill_in_command(&tx, &mut definition, Some(&automation.definition))?;
         // A place saved earlier may have closed since; the next run replaces it.
         let (chosen, saved) = (
@@ -2671,7 +2700,8 @@ pub(super) fn set_enabled_in(
         if automation.blocked.is_some() {
             return Err("Resolve the interrupted run before enabling this automation".into());
         }
-        // What the person was shown, and what an older version would run.
+        // Kept with it for what can't follow a command, such as an older
+        // version. `require_shown_command` held it to what the person read.
         fill_in_command(tx, &mut automation.definition, None)?;
     }
     // A start claimed while it was last enabled is void. A run started by hand
@@ -2732,6 +2762,7 @@ pub(super) fn create_automation_with_id(
     let target_identity = target_identity.into();
     definition.validate()?;
     crate::automations::builtin::check(&definition)?;
+    settle_question(tx, &mut definition);
     fill_in_command(tx, &mut definition, None)?;
     definition
         .visibility
@@ -3876,9 +3907,9 @@ fn accept_firing(
     });
     let instructions = match followed {
         Some(choice) => match command_instructions(tx, choice, &launch.target.directory)? {
-            Ok((name, instructions)) => {
-                firing.command = Some(name);
-                Cow::Owned(instructions)
+            Ok(now) => {
+                firing.command = Some(now.name);
+                Cow::Owned(now.instructions)
             }
             Err(why) => {
                 firing.command = Some(choice.name.clone());
@@ -4029,16 +4060,23 @@ fn accept_firing(
     }
 }
 
+/// A saved command as an automation's run would follow it now.
+struct CommandNow {
+    name: String,
+    revision: u64,
+    instructions: String,
+}
+
 /// What the saved command `choice` names is called and tells an agent in
 /// `directory` to do, or why no automation can run it as it is.
 fn command_instructions(
     db: &Connection,
     choice: &CommandChoice,
     directory: &std::path::Path,
-) -> Result<Result<(String, String), String>, String> {
+) -> Result<Result<CommandNow, String>, String> {
     use crate::commands::RunError;
     let command = match super::commands::read_live(db, choice.id) {
-        Ok(record) => record.command.definition,
+        Ok(record) => record.command,
         Err(RunError::CommandUnavailable { .. }) => {
             return Ok(Err(format!(
                 "The saved command \"{}\" was removed. Choose another for this automation.",
@@ -4047,10 +4085,40 @@ fn command_instructions(
         }
         Err(error) => return Err(error.to_string()),
     };
-    Ok(command
-        .render_unattended(directory, choice.input.as_deref())
-        .map(|instructions| (command.name.clone(), instructions))
-        .map_err(|why| format!("The saved command \"{}\" can't run: {why}", command.name)))
+    let (revision, definition) = (command.revision, command.definition);
+    Ok(
+        match definition.render_unattended(
+            directory,
+            choice.input.as_deref(),
+            choice.question.as_deref(),
+        ) {
+            Ok(instructions) => Ok(CommandNow {
+                name: definition.name,
+                revision,
+                instructions,
+            }),
+            Err(why) => Err(format!(
+                "The saved command \"{}\" can't run: {why}.",
+                definition.name
+            )),
+        },
+    )
+}
+
+/// Records which question of its command `definition`, as it is being saved,
+/// has an answer for, where whoever saves it doesn't say: the one asked now.
+fn settle_question(db: &Connection, definition: &mut Definition) {
+    let Some(choice) = &mut definition.command else {
+        return;
+    };
+    if choice.input.is_none() {
+        choice.question = None;
+    } else if choice.question.is_none()
+        // A command that can't be read is refused as it is filled in.
+        && let Ok(record) = super::commands::read_live(db, choice.id)
+    {
+        choice.question = record.command.definition.input_label;
+    }
 }
 
 /// Has `definition` hold what the saved command it runs is called and says
@@ -4065,9 +4133,10 @@ fn fill_in_command(
         return Ok(());
     };
     match command_instructions(db, choice, &definition.agent.target.directory)? {
-        Ok((name, instructions)) => {
-            choice.name = name;
-            definition.prompt = instructions;
+        Ok(now) => {
+            choice.name = now.name;
+            choice.revision = Some(now.revision);
+            definition.prompt = now.instructions;
         }
         Err(why) => {
             let Some((saved, prompt)) = saved
@@ -4077,6 +4146,7 @@ fn fill_in_command(
                 return Err(why);
             };
             choice.name.clone_from(&saved.name);
+            choice.revision = saved.revision;
             definition.prompt.clone_from(prompt);
         }
     }

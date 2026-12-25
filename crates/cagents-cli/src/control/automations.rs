@@ -111,6 +111,9 @@ pub(super) fn execute_with_context(
             if let Some(command) = &automation.definition.command {
                 human.push_str("\nruns the saved command ");
                 human.push_str(&command.name);
+                if let Some(revision) = command.revision {
+                    human.push_str(&format!(" at command revision {revision}"));
+                }
             }
             if let Some(why) = automation
                 .paused_because
@@ -534,6 +537,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             id,
             revision,
             confirm,
+            command_revision,
         } => (
             "automation.enable",
             Request::SetEnabled {
@@ -541,6 +545,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 revision,
                 enabled: true,
                 confirmed: confirm,
+                shown_command: command_revision,
             },
         ),
         AutomationCommand::Disable { id, revision } => (
@@ -550,6 +555,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 revision,
                 enabled: false,
                 confirmed: false,
+                shown_command: None,
             },
         ),
         AutomationCommand::Remove { id, revision } => {
@@ -560,6 +566,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             execution_revision,
             request_id,
             confirm,
+            command_revision,
         } => (
             "automation.run_now",
             Request::RunNow {
@@ -567,6 +574,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 execution_revision,
                 request: request_id,
                 confirmed: confirm,
+                shown_command: command_revision,
             },
         ),
         AutomationCommand::Cancel { id, firing } => {
@@ -1150,8 +1158,12 @@ mod tests {
                 execution_revision: 7,
                 request: retry.parse().unwrap(),
                 confirmed: true,
+                shown_command: None,
             }
         );
+        arguments.extend(["--command-revision", "4"]);
+        let (_, shown) = request(parse(&arguments).unwrap()).unwrap();
+        assert_eq!(shown.shown_command(), Some(4));
     }
 
     #[test]

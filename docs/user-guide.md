@@ -1496,7 +1496,10 @@ Under **Instructions** you can choose a [saved command](#saved-commands) instead
 of writing them. Each run then follows the command as it is when the run starts,
 and the run's page names it. Only the instructions come from the command: the
 agent, its account and its permissions are the automation's own, so editing the
-command never lets the automation do more. A command that runs on a pull request
+command never lets the automation do more. **Enable** and **Run now** agree to
+the command as the page shows it: if it was changed since, nothing starts until
+you have read what it says now. An answer to what a command asks counts only for
+that question. A command that runs on a pull request
 or an issue, or whose instructions name `{{repo}}`, can't run this way. If the
 command is removed or starts asking for something the automation doesn't give it,
 the next run doesn't start, and the automation pauses and says why.
@@ -1718,11 +1721,15 @@ cagents automation create --definition automation.json
 cagents automation show AUTOMATION_ID
 cagents automation enable AUTOMATION_ID --revision REVISION --confirm
 cagents automation run-now AUTOMATION_ID --execution-revision EXECUTION_REVISION --request-id REQUEST_UUID --confirm
+cagents automation enable AUTOMATION_ID --revision REVISION --command-revision COMMAND_REVISION --confirm
 cagents automation history
 cagents automation history AUTOMATION_ID --limit 50
 cagents automation audit AUTOMATION_ID --limit 50
 cagents automation run FIRING_ID
 ```
+
+For an automation that runs a saved command, `enable` and `run-now` also take the
+command's revision that `show` gave, so that what you agree to is what you read.
 
 **Show changes** in an automation's details, or `automation audit`, lists committed
 management changes and system pause, block and recovery receipts.

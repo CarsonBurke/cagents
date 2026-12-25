@@ -181,6 +181,53 @@ impl ControlClient {
         Ok(reply)
     }
 
+    /// What the automations that run each saved command are called. Refused
+    /// where only some of them could be read, which would read as nobody.
+    pub fn automations_by_command(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<std::collections::BTreeMap<uuid::Uuid, Vec<String>>, ControlError> {
+        use crate::automations::MAX_HISTORY_PAGE;
+        use crate::terminal_ipc::{ProtocolErrorCode, capabilities::Capability};
+
+        if authority.token().is_some() || !self.supports(Capability::AutomationJson) {
+            return Err(ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                message: "Not every automation that runs a saved command can be listed here".into(),
+                retryable: false,
+            });
+        }
+        let mut commands = std::collections::BTreeMap::<_, Vec<_>>::new();
+        let mut after = None;
+        loop {
+            let response = self.automation_with_visibility(
+                authority.clone(),
+                Request::List {
+                    after,
+                    limit: MAX_HISTORY_PAGE,
+                },
+            )?;
+            let Response::Listed(rows) = response else {
+                return Err(ControlError::UnexpectedMessage {
+                    expected: "automation list",
+                    actual: "another automation reply",
+                });
+            };
+            after = rows
+                .last()
+                .filter(|_| rows.len() >= MAX_HISTORY_PAGE)
+                .map(|row| row.id);
+            for row in rows {
+                if let Some(command) = row.command {
+                    commands.entry(command).or_default().push(row.name);
+                }
+            }
+            if after.is_none() {
+                return Ok(commands);
+            }
+        }
+    }
+
     pub fn automation_until(
         &mut self,
         authority: crate::agent_execution::Authority,

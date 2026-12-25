@@ -8069,11 +8069,13 @@ fn an_automation_can_follow_a_saved_command() {
     let choice = definition.command.clone().unwrap();
     assert_eq!(choice.id, Uuid::from_u128(2));
     assert_eq!(choice.input.as_deref(), Some("flaky tests"));
+    assert_eq!(choice.question.as_deref(), Some("Focus"));
 
     // The daemon fills in what the command says, and it is the same save.
     let mut kept = definition.clone();
     kept.prompt = "Look into: flaky tests".into();
-    kept.command.as_mut().unwrap().name = "Look into it".into();
+    let saved = kept.command.as_mut().unwrap();
+    (saved.name, saved.revision) = ("Look into it".into(), Some(3));
     assert!(definition.saved_as(&kept));
 
     // What starts it may need instructions of its own.
@@ -8084,4 +8086,55 @@ fn an_automation_can_follow_a_saved_command() {
     // What was asked of one command isn't said to another.
     state.update(Action::Command(Some(Uuid::from_u128(1))));
     assert_eq!(state.draft.as_ref().unwrap().command_input, "");
+}
+
+/// What was answered to one question is no answer to the next one: the form
+/// asks again rather than show it under a label it was never typed for.
+#[test]
+fn a_command_that_asks_something_else_is_answered_again() {
+    let command = |label: &str| commands::Summary {
+        id: Uuid::from_u128(2),
+        revision: 1,
+        name: "Look into".into(),
+        description: String::new(),
+        accepts: Accepts::Nothing,
+        input_label: Some(label.into()),
+        providers: Vec::new(),
+        created_by: commands::CreatedBy::User,
+        updated_at: 0,
+        last_run_at: None,
+    };
+    let (mut state, _) = editing(None, None);
+    state.set_commands(&[command("Focus")]);
+    state.update(Action::Command(Some(Uuid::from_u128(2))));
+    state.update(Action::CommandInput("flaky tests".into()));
+    let draft = state.draft.as_ref().unwrap();
+    assert_eq!(draft.command_answer("Focus"), "flaky tests");
+
+    state.set_commands(&[command("Branch to delete")]);
+    let draft = state.draft.as_ref().unwrap();
+    assert_eq!(draft.command_answer("Branch to delete"), "");
+    assert!(state.update(Action::Save).is_none());
+    let error = state.error.as_deref().unwrap();
+    assert!(error.contains("Branch to delete"), "{error}");
+}
+
+/// Enabling or running an automation agrees to its command as the page showed
+/// it, so the request names that revision.
+#[test]
+fn consent_names_the_command_revision_that_was_shown() {
+    for (action, confirms) in [(Action::Enable, "enable"), (Action::RunNow, "run")] {
+        let (mut state, _) = editing(None, None);
+        state.draft = None;
+        state.selected.as_mut().unwrap().definition.command = Some(CommandChoice {
+            id: Uuid::from_u128(2),
+            name: "Look into".into(),
+            revision: Some(7),
+            input: None,
+            question: None,
+        });
+        state.update(action);
+        let request = &state.confirmation.as_ref().expect(confirms).request;
+        assert_eq!(request.shown_command(), Some(7), "{confirms}");
+    }
 }

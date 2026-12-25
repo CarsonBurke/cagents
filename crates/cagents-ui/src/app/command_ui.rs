@@ -10,6 +10,9 @@ use crate::command_ui::{Catalog, Effect};
 use crate::commands::{MAX_PAGE, Request, Response, Summary};
 use crate::model::AgentId;
 
+/// What the automations that run each saved command are called.
+type Users = std::collections::BTreeMap<uuid::Uuid, Vec<String>>;
+
 #[derive(Default)]
 pub(super) struct Commands {
     pub(super) rows: Vec<Summary>,
@@ -18,8 +21,11 @@ pub(super) struct Commands {
     /// after it, rather than racing it.
     pub(super) reading: bool,
     pub(super) stale: bool,
-    /// The automations that run each command, by name, once read.
-    users: Option<std::collections::BTreeMap<uuid::Uuid, Vec<String>>>,
+    /// The automations that run each command, once the newest read of them
+    /// has answered.
+    users: Option<Users>,
+    /// Numbers the reads of `users`, so that an older answer is told apart.
+    users_read: u64,
     pub(super) pane: crate::command_ui::State,
 }
 
@@ -42,7 +48,7 @@ pub enum Action {
     Changed,
     Read(Arc<Result<Vec<Summary>, String>>),
     /// Which automations run each command was read.
-    Users(Arc<Result<std::collections::BTreeMap<uuid::Uuid, Vec<String>>, String>>),
+    Users(u64, Arc<Result<Users, String>>),
     Pane(crate::command_ui::Action),
 }
 
@@ -96,40 +102,14 @@ fn read_catalog() -> Result<Vec<Summary>, String> {
 }
 
 /// The names of the automations that run each saved command.
-fn read_users() -> Result<std::collections::BTreeMap<uuid::Uuid, Vec<String>>, String> {
-    use crate::automations::{MAX_HISTORY_PAGE, Request, Response};
+fn read_users() -> Result<Users, String> {
     let activity = Activity::ViewAutomations;
     let context = transport::Context::capture();
     let scoped = context.is_scoped();
-    let mut client = context.connect_existing_for(activity)?;
-    let mut users = std::collections::BTreeMap::<_, Vec<_>>::new();
-    let mut after = None;
-    loop {
-        let request = Request::List {
-            after,
-            limit: MAX_HISTORY_PAGE,
-        };
-        let Response::Listed(rows) = client
-            .request_with_visibility(request)
-            .map_err(|error| request_failure::message(error, activity, scoped))?
-        else {
-            return Err(
-                "The background service answered the automation list with something else".into(),
-            );
-        };
-        after = rows
-            .last()
-            .filter(|_| rows.len() >= MAX_HISTORY_PAGE)
-            .map(|row| row.id);
-        for row in rows {
-            if let Some(command) = row.command {
-                users.entry(command).or_default().push(row.name);
-            }
-        }
-        if after.is_none() {
-            return Ok(users);
-        }
-    }
+    context
+        .connect_existing_for(activity)?
+        .automations_by_command()
+        .map_err(|error| request_failure::message(error, activity, scoped))
 }
 
 /// Runs a saved-command request off the UI thread, on a connection that may
@@ -152,7 +132,7 @@ pub(super) fn send(request: Request) -> iced::Task<Result<Response, request_fail
 
 fn background<T: Send + 'static>(
     read: fn() -> Result<T, String>,
-    done: fn(Arc<Result<T, String>>) -> Action,
+    done: impl Fn(Arc<Result<T, String>>) -> Action + Send + 'static,
 ) -> Task<Message> {
     iced::Task::future(async move {
         tokio::task::spawn_blocking(read)
@@ -205,7 +185,8 @@ impl Cagents {
                 };
                 Task::batch([reread, self.command_pane_effect(effect)])
             }
-            Action::Users(result) => {
+            Action::Users(read, _) if read != self.commands.users_read => Task::none(),
+            Action::Users(_, result) => {
                 self.commands.users = match &*result {
                     Ok(users) => Some(users.clone()),
                     Err(error) => {
@@ -248,9 +229,13 @@ impl Cagents {
         }
     }
 
-    /// Reads which automations run each command, behind what is shown.
-    pub(super) fn read_command_users(&self) -> Task<Message> {
-        background(read_users, Action::Users)
+    /// Reads which automations run each command, behind what is shown. What
+    /// was read before no longer counts: until this answers, nobody knows.
+    pub(super) fn read_command_users(&mut self) -> Task<Message> {
+        self.commands.users = None;
+        self.commands.users_read += 1;
+        let read = self.commands.users_read;
+        background(read_users, move |result| Action::Users(read, result))
     }
 
     fn refresh_command_choices(&mut self) {

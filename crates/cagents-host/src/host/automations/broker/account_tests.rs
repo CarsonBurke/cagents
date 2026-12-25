@@ -950,6 +950,7 @@ fn a_scheduled_run_that_waits_ends_when_its_automation_is_paused() {
             revision,
             enabled: false,
             confirmed: true,
+            shown_command: None,
         },
     )
     .unwrap();
@@ -1305,6 +1306,7 @@ fn a_merges_run_that_could_not_start_is_sent_after_a_restart() {
         automation.revision,
         true,
         true,
+        None,
     )
     .unwrap();
     let merge = crate::automations::merges::Merge {

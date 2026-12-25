@@ -483,7 +483,7 @@ fn a_built_in_added_at_a_git_directory_is_not_enabled_without_its_checkout() {
     assert_eq!(added.definition.agent.target.directory, key);
     assert!(!added.enabled);
     assert_eq!(
-        service::enabled(&host, added.id, added.revision, true, true).unwrap_err(),
+        service::enabled(&host, added.id, added.revision, true, true, None).unwrap_err(),
         crate::project_location::NO_MAIN_CHECKOUT
     );
     assert!(!reviewer(&host).enabled);
