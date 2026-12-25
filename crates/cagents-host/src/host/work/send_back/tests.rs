@@ -482,7 +482,7 @@ fn a_message_the_mailbox_kept_counts_though_a_restart_cut_its_send_short() {
         };
         let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
         let mut registry = registry.lock().unwrap();
-        registry.keep_relayed_message(&message).unwrap();
+        registry.keep_message_once(&message).unwrap();
     }
     fixture.look(61);
     assert_eq!(fixture.message(7, Problem::Conflict), None);
@@ -584,7 +584,7 @@ fn a_message_that_waits_for_an_agent_that_ended_needs_the_person() {
             [agent.to_string()],
         )
         .unwrap();
-    let kept = registry.lock().unwrap().keep_relayed_message(&message);
+    let kept = registry.lock().unwrap().keep_message_once(&message);
     kept.unwrap();
 
     let look = |fixture: &mut Fixture, now| {
@@ -611,6 +611,29 @@ fn a_message_that_waits_for_an_agent_that_ended_needs_the_person() {
     assert_eq!(given, Ok(1));
     let (row, _) = look(&mut fixture, at(62));
     assert_eq!(row, Some(SendBack::Sent));
+}
+
+/// What it is told is the next try of an agent that failed. One whose helper
+/// is lost may have something running still, and takes no message.
+#[test]
+fn an_agent_that_failed_is_told_unless_nobody_can_reach_it() {
+    for lost in [false, true] {
+        let mut fixture = Fixture::new(conflicting());
+        let (chat, _helper) = fixture.daemon.scripted(FIRST);
+        let (agent, session) = fixture.agent(FIRST, &Origin::User, chat.clone());
+        fixture.pushes(session, FIRST, "me", "fix/login");
+        fixture.daemon.work.handed_over(agent);
+        let host = &fixture.daemon.host;
+        let source = host.lock().unwrap().chats[&session].current_session();
+        unfinished::failed(host, &source);
+        if lost {
+            chat.fixture_lose_helper();
+        }
+        assert_eq!(fixture.holder_state(), Standing::Failed);
+        fixture.look(61);
+        let told = fixture.message(7, Problem::Conflict).is_some();
+        assert_eq!(told, !lost);
+    }
 }
 
 /// An agent that works again reports to the one that started it, which would
@@ -670,7 +693,7 @@ fn a_damaged_message_holds_back_only_its_own_pull_request() {
     let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
     let path = {
         let mut registry = registry.lock().unwrap();
-        registry.keep_relayed_message(&message).unwrap();
+        registry.keep_message_once(&message).unwrap();
         registry.path().to_owned()
     };
     let changed = rusqlite::Connection::open(path)
@@ -960,6 +983,66 @@ fn a_conflict_that_is_gone_by_then_is_not_sent() {
     fixture.watcher = watcher(&fixture.forge);
     fixture.look(63);
     assert_eq!(fixture.message(7, Problem::Conflict), None);
+}
+
+#[test]
+fn a_check_that_fails_for_one_event_and_passes_for_another_is_told_of_twice_at_most() {
+    let failed_at = |head: &str| {
+        let mut failed = run("test", "FAILURE");
+        failed["event"] = "pull_request".into();
+        let mut passed = run("test", "SUCCESS");
+        passed["event"] = "push".into();
+        passed["startedAt"] = "2026-11-01T00:01:00Z".into();
+        json!({"headRefOid": head, "statusCheckRollup": [failed, passed]})
+    };
+    // The commits #7's agent was told of the check at. No send is settled.
+    let told = |fixture: &Fixture| {
+        let name = ["github.com/me/repo#7".to_owned()];
+        let mut told = fixture
+            .daemon
+            .work
+            .store(|store| store.told(&name))
+            .unwrap();
+        let told = told.remove(&name[0]).unwrap_or_default();
+        assert!(told.iter().all(|told| !told.settled));
+        told.into_iter().map(|told| told.head).collect::<Vec<_>>()
+    };
+    // The agent reads what it was told at `head`.
+    let reads = |fixture: &Fixture, agent, head: &str, minute| {
+        let session = fixture.agent_record(agent).session.unwrap().id();
+        let problems = BTreeSet::from([check("test")]);
+        let id = message_id("github.com/me/repo#7", head, &problems);
+        let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        assert!(registry.deliver_message(id, session, at(minute)).unwrap());
+    };
+
+    let mut fixture = Fixture::new(failed_at("abc"));
+    let agent = fixture.handed_over();
+    fixture.look(61);
+    assert_eq!(told(&fixture), ["abc"]);
+    reads(&fixture, agent, "abc", 63);
+    fixture.look(65);
+    assert_eq!(told(&fixture), ["abc"]);
+    assert_eq!(fixture.row(7), Some(SendBack::Sent));
+
+    fixture.says(failed_at("def"));
+    fixture.list(70);
+    fixture.look(71);
+    assert_eq!(told(&fixture), ["abc", "def"]);
+    reads(&fixture, agent, "def", 73);
+
+    fixture.says(failed_at("fed"));
+    fixture.list(80);
+    fixture.look(81);
+    assert_eq!(told(&fixture), ["abc", "def"]);
+    assert_eq!(
+        fixture.row(7),
+        Some(SendBack::Fails {
+            check: "test".into(),
+            tries: 2
+        })
+    );
 }
 
 #[test]

@@ -368,48 +368,12 @@ fn a_lone_problem_names_its_project_and_a_scope_shows_only_its_own() {
 }
 
 #[test]
-fn a_failed_pins_warning_lasts_until_the_next_choice() {
-    let mut state = State::default();
-    connected(&mut state, 1, rate_limited(2));
-    let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
-    let Some(Effect::Pin { ticket, .. }) =
-        state.update(Action::Pin(card.clone(), Some(Column::Stale)))
-    else {
-        panic!("pin")
-    };
-    state.update(Action::Pinned(
-        ticket,
-        Err("The daemon did not save the pin".into()),
-    ));
-    assert_eq!(
-        state.error.as_deref(),
-        Some("The daemon did not save the pin")
-    );
-    let Some(Effect::Pin { ticket, .. }) = state.update(Action::Pin(card, Some(Column::Stale)))
-    else {
-        panic!("pin again")
-    };
-    assert!(state.error.is_none(), "choosing again clears the warning");
-    state.update(Action::Pinned(ticket, Ok(state.version.clone().unwrap())));
-    assert!(state.error.is_none());
-}
-
-#[test]
 fn in_a_narrow_window_the_count_keeps_its_room() {
     let mut state = State::default();
     connected(&mut state, 1, rate_limited(16));
     state.update(Action::Watched(
         state.watch_generation(),
         Watch::Lost("the daemon closed the socket".into()),
-    ));
-    let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
-    let Some(Effect::Pin { ticket, .. }) = state.update(Action::Pin(card, Some(Column::Stale)))
-    else {
-        panic!("pin")
-    };
-    state.update(Action::Pinned(
-        ticket,
-        Err("The daemon did not save the pin".into()),
     ));
     let laid_out = laid_out(state.status().unwrap(), 400.0);
     let bounds = |wanted: &str| {
@@ -426,10 +390,9 @@ fn in_a_narrow_window_the_count_keeps_its_room() {
             "{fixed:?} in {laid_out:?}"
         );
     }
-    // The summary fades in what is left, and the error beside it too.
+    // The summary fades in what is left.
     let summary = bounds(&format!("Pull requests may be out of date: {RATE_LIMIT}"));
     assert!(summary.width > 0.0, "{laid_out:?}");
-    assert!(bounds("The daemon did not save the pin").width > 0.0);
 
     // Disconnection is shown as a dedicated stale notice beneath the status row
     // so it keeps full width and Try again without crowding the count.
@@ -552,6 +515,41 @@ fn scope_and_query_filter_cards_and_a_closed_project_leaves_scope() {
     );
     watched(&mut state, 2, board(vec![item("fix/login", "redact")]));
     assert_eq!(state.scope, None);
+}
+
+/// A lane whose cards the filter hides says that none match, never that there
+/// is no such work.
+#[test]
+fn a_filtered_lane_does_not_claim_there_is_no_such_work() {
+    let mut state = State::default();
+    let mut review = item("feat/board", "cagents");
+    review.column = Column::InReview;
+    connected(
+        &mut state,
+        1,
+        board(vec![review, item("fix/login", "cagents")]),
+    );
+    let drawn = |state: &State| texts(state.board_view(1600.0));
+    let says = |drawn: &[String], text: &str| drawn.iter().any(|drawn| drawn == text);
+    let unfiltered = drawn(&state);
+    assert!(says(&unfiltered, empty_lane(Column::Stale)));
+    assert!(!says(&unfiltered, "No matches"));
+
+    state.update(Action::Filter(SearchEvent::Input("login".into())));
+    let some = drawn(&state);
+    assert_eq!(
+        some.iter().filter(|text| *text == "No matches").count(),
+        Column::ALL.len() - 1,
+        "{some:?}"
+    );
+    for column in Column::ALL {
+        assert!(!says(&some, empty_lane(column)), "{some:?}");
+    }
+
+    state.update(Action::Filter(SearchEvent::Input("nowhere".into())));
+    let none = drawn(&state);
+    assert!(says(&none, "No cards match"), "{none:?}");
+    assert!(!says(&none, "No matches"), "{none:?}");
 }
 
 /// Each focusable control the header lays out `width` wide, by id.
@@ -819,13 +817,15 @@ fn a_refused_pin_returns_the_card() {
     else {
         panic!("pin")
     };
-    state.update(Action::Pinned(
-        ticket,
-        Err("the Work board store is unavailable".into()),
+    assert!(matches!(
+        state.update(Action::Pinned(
+            ticket,
+            Err("the Work board store is unavailable".into()),
+        )),
+        Some(Effect::PinFailed(error)) if error == "the Work board store is unavailable"
     ));
     let shown = state.item(&card).unwrap();
     assert_eq!((shown.column, shown.pinned), (Column::InProgress, false));
-    assert!(state.error.is_some());
 }
 
 #[test]
@@ -855,7 +855,10 @@ fn a_refused_pin_preserves_the_confirmed_pin_and_derived_state() {
         (Column::Stale, true, Column::InProgress)
     );
 
-    state.update(Action::Pinned(ticket, Err("Permission denied".into())));
+    assert!(matches!(
+        state.update(Action::Pinned(ticket, Err("Permission denied".into()))),
+        Some(Effect::PinFailed(_))
+    ));
     let shown = state.item(&card).unwrap();
     assert_eq!(
         (shown.column, shown.pinned, shown.derived),
@@ -863,7 +866,6 @@ fn a_refused_pin_preserves_the_confirmed_pin_and_derived_state() {
     );
     assert!(Arc::ptr_eq(state.confirmed.as_ref().unwrap(), &confirmed));
     assert!(Arc::ptr_eq(state.board.as_ref().unwrap(), &confirmed));
-    assert!(state.error.is_some());
 }
 
 #[test]
@@ -909,7 +911,6 @@ fn pin_replies_respect_card_pane_and_publication_order() {
     else {
         panic!("latest pin")
     };
-    assert!(state.error.is_none());
     assert!(
         state
             .update(Action::Pinned(old, Err("duplicate".into())))
@@ -951,7 +952,6 @@ fn an_old_failure_cannot_settle_a_new_selection_of_the_same_column() {
         })
     ));
     assert_eq!(state.item(&card).unwrap().column, Column::Stale);
-    assert!(state.error.is_none());
 }
 
 #[test]
@@ -1003,7 +1003,6 @@ fn stale_work_actions_cannot_retarget_a_destination_or_reopened_pane() {
     ));
     state.update(Action::Scope(Some(card.project)));
     assert!(state.scope.is_none());
-    assert!(state.error.is_none());
     assert_eq!(state.visible().count(), 1);
 }
 
@@ -1409,6 +1408,7 @@ fn session(
         title: None,
         state,
         background: None,
+        standing: None,
     }
 }
 
@@ -1470,6 +1470,72 @@ fn a_card_says_which_command_its_agent_left_running() {
         ActivityState::Approval,
     ));
     assert!(matches!(Leading::of(&card), Leading::Waiting(_)));
+}
+
+/// An agent that stopped is not idle on its card, and a shell is not an idle
+/// agent. The mark of the card's agents shows it, so that the card's own
+/// glyph still says who is at work, or how the pull request stands.
+#[test]
+fn a_card_says_that_its_agent_stopped() {
+    use crate::agent::{
+        Provider,
+        standing::{Failure, Standing},
+    };
+    let agent = |id, state, standing| crate::work::Session {
+        standing: Some(standing),
+        ..session(id, Some(Provider::Claude), state)
+    };
+    let failed = agent(1, ActivityState::Idle, Standing::Failed(Failure::Crashed));
+    let limited = agent(2, ActivityState::Working, Standing::Limited);
+    let working = agent(3, ActivityState::Working, Standing::Working);
+    for (session, words) in [
+        (&failed, "Crashed"),
+        (&limited, "Out of usage"),
+        (&working, "Working"),
+        (
+            &agent(4, ActivityState::Working, Standing::Stopping),
+            "Stopping",
+        ),
+        (
+            &agent(5, ActivityState::Idle, Standing::NotConnected),
+            "Not connected",
+        ),
+        (
+            &session(6, Some(Provider::Claude), ActivityState::Unknown),
+            "Running",
+        ),
+        (
+            &session(7, Some(Provider::Claude), ActivityState::Idle),
+            "Idle",
+        ),
+        (&session(8, None, ActivityState::Unknown), "No agent seen"),
+        // One this build has no name for still says what it does.
+        (&session(9, None, ActivityState::Working), "Working"),
+    ] {
+        assert_eq!(session_state(session, 0), words);
+    }
+
+    let mut state = State::default();
+    let mut card = item("feat/search", "atlas");
+    card.sessions = vec![limited.clone(), failed.clone()];
+    assert!(matches!(Leading::of(&card), Leading::Branch));
+    card.sessions.insert(0, working);
+    assert!(matches!(Leading::of(&card), Leading::Working));
+    assert_eq!(
+        urgent_sessions(&card)
+            .iter()
+            .map(|session| session.id)
+            .collect::<Vec<_>>(),
+        [terminal(1), terminal(2), terminal(3)]
+    );
+    connected(&mut state, 1, board(vec![card.clone()]));
+    let (_, names) = card_words(&state, &card);
+    assert!(
+        names
+            .iter()
+            .any(|name| name.starts_with("Focus Claude") && name.contains(", Crashed; ")),
+        "{names:?}"
+    );
 }
 
 /// A checkout whose HEAD is detached is called by its folder, which says

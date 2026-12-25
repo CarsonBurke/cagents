@@ -70,7 +70,7 @@
           <ul class="points">
             <li><h3>Its state in one row</h3><p>Branch or pull request, uncommitted changes, commits ahead and behind, checks and review.</p></li>
             <li><h3>Open it from anywhere</h3><p><span class="keys" data-platform="linux"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd></span><span class="keys" data-platform="mac" hidden><kbd aria-label="Command Shift E">⌘⇧E</kbd></span> opens the pane from wherever you are.</p></li>
-            <li><h3>Status in the sidebar</h3><p>Worktrees in the sidebar show their pull request's title and checks, and whether an agent is working, waiting or has news.</p></li>
+            <li><h3>Status on every worktree</h3><p>Rows in the Worktrees pane show their pull request's title and checks, and whether an agent is working, waiting for you or has failed.</p></li>
           </ul>
         </div>
         <div class="stage">
@@ -104,7 +104,7 @@
           <details><summary>Does it need GitHub?</summary><p>No. Worktrees and the board work with any Git repository. Pull request status, checks and review need the GitHub CLI, gh, signed in.</p></details>
           <details><summary>Will cagents change my .gitignore?</summary><p>No. It hides new worktrees with your clone's own Git exclude file, which isn't committed.</p></details>
           <details><summary>Can removing a worktree lose my work?</summary><p>Not your uncommitted changes or commits, unless you ask. Removal stops when they would be lost; <code>--snapshot</code> keeps them first, and only <code>--discard</code> deletes them. Files Git ignores, such as <code>.env</code> or <code>node_modules</code>, go with the worktree.</p></details>
-          <details><summary>Does it work with Linear?</summary><p>Yes. Create a worktree from a Linear issue ID or link, and linked issues show on their cards. Showing linked issues needs a Linear API key in <code>LINEAR_API_KEY</code>; creating a worktree from an issue doesn't.</p></details>
+          <details><summary>Does it work with Linear?</summary><p>Yes. Create a worktree from a Linear issue ID or link, and linked issues show on their cards. Showing linked issues needs a Linear API key, saved with <code>cagents linear key set</code> or, on a Mac, set in <code>LINEAR_API_KEY</code>; creating a worktree from an issue doesn't.</p></details>
         </div>
       </section>
 

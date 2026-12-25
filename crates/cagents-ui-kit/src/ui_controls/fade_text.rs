@@ -411,18 +411,6 @@ impl<'a> FadeText<'a> {
         self
     }
 
-    /// A single-line caption inside a control that already has an accessible
-    /// name. Take its drawing budget before preparing any widget text.
-    pub(super) fn control_caption<Message: 'a>(
-        content: Cow<'a, str>,
-        limit: Option<usize>,
-    ) -> Element<'a, Message> {
-        let (content, cut) = control_preview(content, limit);
-        Self::caption(content)
-            .class(cosmic::theme::Text::Default)
-            .into_faded(cut, AccessibleName::ParentControl)
-    }
-
     fn into_faded<Message: 'a>(self, cut: bool, name: AccessibleName) -> Element<'a, Message> {
         use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
         let wraps = self.lines > 1;
@@ -507,46 +495,23 @@ fn one_line(content: Cow<'_, str>) -> Cow<'_, str> {
     )
 }
 
-/// Limit a control caption without normalizing all of a long first line.
-fn control_preview(content: Cow<'_, str>, limit: Option<usize>) -> (Cow<'_, str>, bool) {
-    if let Some((end, _)) = limit.and_then(|limit| content.grapheme_indices(true).nth(limit)) {
-        let prefix = &content[..end];
-        // Leading space or an early line break can change what fits after
-        // normalization. A word still on this line after the cut proves
-        // its trailing space won't be removed by normalization.
-        let rest_of_line = content[end..]
-            .trim_start_matches(|ch: char| ch.is_whitespace() && !matches!(ch, '\n' | '\r'));
-        if !prefix.starts_with(char::is_whitespace)
-            && !prefix.contains(['\n', '\r'])
-            && rest_of_line.starts_with(|ch: char| !ch.is_whitespace())
-        {
-            return (kept_prefix(content, end), true);
-        }
-    }
-    within(one_line(content), limit)
-}
-
 /// `content` held to `limit` grapheme clusters, and whether any were cut. A cut
 /// leaves no trailing space for the fade to spend itself on.
 fn within(content: Cow<'_, str>, limit: Option<usize>) -> (Cow<'_, str>, bool) {
     let Some((end, _)) = limit.and_then(|limit| content.grapheme_indices(true).nth(limit)) else {
         return (content, false);
     };
-    (kept_prefix(content, end), true)
-}
-
-fn kept_prefix(content: Cow<'_, str>, end: usize) -> Cow<'_, str> {
-    match content {
+    let kept = match content {
         Cow::Borrowed(text) => Cow::Borrowed(text[..end].trim_end()),
         Cow::Owned(text) => Cow::Owned(text[..end].trim_end().to_owned()),
-    }
+    };
+    (kept, true)
 }
 
 enum AccessibleName {
     Text,
     /// The whole text, when a budget cut what is drawn of it.
     Full(String),
-    ParentControl,
 }
 
 struct Faded<'a, Message> {
@@ -1055,7 +1020,6 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
         match (&self.name, self.line.as_widget().id()) {
-            (AccessibleName::ParentControl, _) => iced_accessibility::A11yTree::default(),
             (AccessibleName::Full(name), Some(id)) => paragraph_node(layout, name, id),
             _ => self
                 .line
@@ -1345,29 +1309,6 @@ mod tests {
         assert_eq!(last.top, 0.0, "{last:?}");
         assert!(last.ink.1 > last.ink.0, "{last:?}");
         assert_eq!(size.height, 2.0 * design::LINE_BODY);
-    }
-
-    #[test]
-    fn control_captions_match_the_standard_single_line_fade() {
-        for content in [
-            "Review the release checklist",
-            "Review      the release checklist",
-            "  Review the release checklist",
-            "  Review the release checklist\nNext line",
-            "Review     \r\n  the release checklist",
-            "Review     \r\n  ",
-            "Review \n \n the release checklist",
-            "Review e\u{301} 👩‍💻 العربية",
-        ] {
-            for limit in (0..=32).map(Some).chain([None]) {
-                let expected = within(one_line(content.into()), limit);
-                assert_eq!(
-                    control_preview(content.into(), limit),
-                    expected,
-                    "{content:?}, {limit:?}"
-                );
-            }
-        }
     }
 
     /// A budget cuts what is drawn, not what a screen reader is told.

@@ -224,6 +224,26 @@ fn ignoring_whitespace_hides_a_reindent_and_counts_its_lines() {
     assert_eq!(model.inline_text(&model.inline_rows[2]), "\tlet  b = 2;  ");
 }
 
+/// The layouts number their rows differently after a changed line, and count
+/// the same hidden changes in the same lines.
+#[test]
+fn hidden_whitespace_is_counted_within_a_run_in_both_layouts() {
+    let model = build_unspaced("a\nb\nold\nc\nd\ne\n", "  a\nb\nnew\nc\n  d\n  e\n");
+    assert_eq!(model.hidden_whitespace(), 3);
+    for mode in [DiffMode::Inline, DiffMode::Split] {
+        let [first, last] = model.unchanged_runs(mode) else {
+            panic!("one changed line lies between two runs");
+        };
+        let hidden = |run, rows| model.hidden_whitespace_in(mode, run, &rows);
+        assert_eq!(hidden(0, first.clone()), 1, "{mode:?}");
+        assert_eq!(hidden(0, first.start + 1..first.end), 0, "{mode:?}");
+        assert_eq!(hidden(1, last.clone()), 2, "{mode:?}");
+        assert_eq!(hidden(1, last.start..last.end - 1), 1, "{mode:?}");
+    }
+    let exact = build_diff("a\n", "a\n");
+    assert_eq!(exact.hidden_whitespace_in(DiffMode::Inline, 0, &(0..1)), 0);
+}
+
 #[test]
 fn ignoring_whitespace_keeps_joined_words_blank_lines_and_other_spaces() {
     for (before, after, added) in [

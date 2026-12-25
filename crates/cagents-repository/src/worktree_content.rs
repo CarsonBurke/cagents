@@ -165,6 +165,17 @@ impl std::fmt::Display for Operation {
     }
 }
 
+/// What an unfinished operation leaves in a worktree's Git directory.
+pub const OPERATIONS: [(&str, Operation); 7] = [
+    ("MERGE_HEAD", Operation::Merge),
+    ("rebase-merge", Operation::Rebase),
+    ("rebase-apply", Operation::Rebase),
+    ("CHERRY_PICK_HEAD", Operation::CherryPick),
+    ("REVERT_HEAD", Operation::Revert),
+    ("BISECT_LOG", Operation::Bisect),
+    ("sequencer", Operation::Sequencer),
+];
+
 /// Where snapshots live. Shared by every worktree, unlike `refs/worktree/`.
 pub const SNAPSHOT_REFS: &str = "refs/cagents/snapshots/";
 

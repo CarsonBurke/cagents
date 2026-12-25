@@ -5,6 +5,7 @@ use crate::account::{
 };
 use crate::agent::Provider;
 use crate::chat;
+use crate::interaction::{Ends, ListStep};
 use crate::model::{ConfirmedQueueSource, ExitedQueueKey};
 use crate::persistence::SavedConversation;
 use cagents_conversation_history::{
@@ -14,14 +15,13 @@ use cagents_conversation_history::{
 use cosmic::iced::futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+mod heard;
 mod view;
 
 /// Conversations read before the first found ones are listed, so the newest
 /// appear at once, and between later listings.
 const FIRST_BATCH: usize = 64;
 const BATCH: usize = 512;
-/// Rows Page Up and Page Down move the selection by.
-const PAGE_STEP: usize = 8;
 /// A conversation written to this recently may still be running elsewhere.
 /// Not said of a conversation an agent lists: whether something holds it is
 /// known instead.
@@ -40,7 +40,11 @@ pub(super) struct State {
     on_page: bool,
     generation: u64,
     pub(super) query: String,
+    /// What was said of it, beyond what the rows keep.
+    listening: heard::Listening,
     rows: Vec<Row>,
+    /// What this window's terminals held when the listing began.
+    in_terminals: HashSet<(Identity, PathBuf)>,
     /// Indices of the rows the query and scope admit, best first.
     visible: Vec<usize>,
     /// How many rows the query admits at each reach, for the scope choice.
@@ -244,8 +248,8 @@ struct Row {
     open: bool,
     /// Whether it is open in another window, which this one can't go to.
     elsewhere: bool,
-    /// Whether a process outside this window holds the conversation now, by
-    /// its agent's lock on it.
+    /// Whether some process holds the conversation now, by its agent's lock
+    /// on it: another program, another window, or a chat still closing here.
     held: bool,
     /// Where it ran, as the reader knows it: its project, then its branch
     /// or worktree.
@@ -373,6 +377,15 @@ impl Row {
 
     fn model(&self) -> Option<&str> {
         self.summary.as_deref()?.model.as_deref()
+    }
+
+    /// The ID its provider keeps the conversation under.
+    fn conversation(&self) -> Option<&str> {
+        match &self.source {
+            Source::Saved(entry) => entry.session.launch.session_id.as_deref(),
+            Source::Found(found) => Some(found.id()),
+            Source::Listed { id, .. } => Some(id),
+        }
     }
 }
 
@@ -514,6 +527,8 @@ pub enum Action {
     Indexed(u64, Progress),
     /// What an agent answered when asked for its conversations.
     Listed(Box<Listened>),
+    /// What the daemon heard said of the search, by the question's number.
+    Heard(u64, heard::Answer),
     Resume(CardId),
     TranscriptChecked {
         generation: u64,
@@ -1115,23 +1130,15 @@ impl Cagents {
         if *key == Named::Tab && !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
             return Some(self.step_resume_reach(modifiers.shift()));
         }
-        if !modifiers.is_empty() {
-            return None;
-        }
         let state = &mut self.resume_ui;
-        let selected = state.selected_index();
-        let target = match key {
-            Named::ArrowDown => selected + 1,
-            Named::ArrowUp => selected.saturating_sub(1),
-            Named::PageDown => selected + PAGE_STEP,
-            Named::PageUp => selected.saturating_sub(PAGE_STEP),
-            _ => return None,
-        };
-        state.selected = state
-            .visible
-            .len()
-            .checked_sub(1)
-            .map(|last| target.min(last));
+        let step = ListStep::pressed_in_field(event, state.query.is_empty())?;
+        state.selected = view::ROWS.step(
+            step,
+            Some(state.selected_index()),
+            state.visible.len(),
+            state.results.view_or(view::FIRST_VIEW),
+            Ends::Stop,
+        );
         Some(self.reveal_resume_selection())
     }
 
@@ -1334,6 +1341,7 @@ impl Cagents {
         Some(Task::batch([
             iced::widget::operation::focus(focus_id()).map(cosmic::Action::App),
             listing,
+            self.listen(),
         ]))
     }
 
@@ -1376,6 +1384,7 @@ impl Cagents {
         }
         state.generation = state.generation.wrapping_add(1);
         state.query.clear();
+        state.listening.clear();
         state.rows.clear();
         state.visible.clear();
         state.seeds = Arc::from([]);
@@ -1565,8 +1574,9 @@ impl Cagents {
             }
             Action::Query(query) => {
                 self.resume_ui.query = query;
+                let listening = self.listen();
                 self.refilter_resume();
-                self.reveal_resume_selection()
+                Task::batch([self.reveal_resume_selection(), listening])
             }
             Action::Reach(reach) => {
                 if let Some(scope) = &mut self.resume_ui.scope {
@@ -1610,6 +1620,7 @@ impl Cagents {
                 task
             }
             Action::Listed(listened) => self.resume_listed(*listened),
+            Action::Heard(question, answer) => self.resume_heard(question, answer),
             Action::Resume(card) => {
                 if !self.resume_listed_somewhere() || self.refuse_busy_resume() {
                     return Task::none();
@@ -1944,6 +1955,7 @@ impl Cagents {
                     .iter()
                     .map(|seed| self.resume_account_label(seed))
                     .collect();
+                self.resume_ui.in_terminals = self.conversations_in_terminals();
                 let asked_from = self.resume_ui.asked_from;
                 let mut rows = Vec::with_capacity(entries.len());
                 for (entry, identity) in entries {
@@ -1955,8 +1967,16 @@ impl Cagents {
                     let place =
                         self.resume_place(&entry.session.launch.recipe.working_directory, None);
                     let elsewhere = self.open_outside_window(&entry);
+                    // Choosing a kept queue opens a new draft, not the
+                    // conversation the terminal is running.
+                    let in_terminal = self.recoverable_queued_draft(&entry).is_none()
+                        && self.open_in_terminal(
+                            &identity,
+                            &entry.session.launch.recipe.working_directory,
+                        );
                     let mut row = Row::saved(entry, account, place);
                     row.elsewhere = elsewhere;
+                    row.open |= in_terminal;
                     // The store keeps the conversation's own title; show the
                     // pane's display name (including cross-window names and
                     // channel/agent titles) instead (#7854).
@@ -2057,7 +2077,14 @@ impl Cagents {
                     let account = self.resume_ui.seed_accounts[found.seed].clone();
                     let place =
                         self.resume_place(found.directory(), found.summary.branch.as_deref());
-                    rows.push(Row::found(found, provider, account, place));
+                    let identity = (
+                        provider,
+                        Some(found.id().to_owned()),
+                        self.resume_ui.seed_homes[found.seed].1.clone(),
+                    );
+                    let mut row = Row::found(found, provider, account, place);
+                    row.open = self.open_in_terminal(&identity, &row.directory);
+                    rows.push(row);
                 }
                 let state = &mut self.resume_ui;
                 state.rows.extend(rows);
@@ -2314,6 +2341,7 @@ impl Cagents {
             let place = self.resume_place(&listed.directory, None);
             let mut row = Row::listed(card, seed, listed, provider, account.clone(), place);
             row.held = held;
+            row.open = self.open_in_terminal(&key, &row.directory);
             rows.push(row);
         }
         let state = &mut self.resume_ui;
@@ -2331,8 +2359,13 @@ impl Cagents {
         let chosen = selected
             .as_ref()
             .and_then(|selection| selection.position(state.rows.iter()));
-        let (visible, counts) =
-            resume_matches(&state.rows, &state.query, state.scope.as_ref(), chosen);
+        let (visible, counts) = resume_matches(
+            &state.rows,
+            &state.query,
+            &state.listening,
+            state.scope.as_ref(),
+            chosen,
+        );
         state.visible = visible;
         state.counts = counts;
         state.selected = selected.and_then(|selection| {
@@ -2377,6 +2410,13 @@ impl Cagents {
                     ),
                 })
             })
+            // Said only of a search.
+            .chain(
+                state
+                    .listening
+                    .unheard()
+                    .filter(|_| !state.query.trim().is_empty()),
+            )
             .fold(Vec::new(), |mut lines, line| {
                 // An unreachable device is said once, not once per agent,
                 // nor again beside the listing's own failure.
@@ -2397,10 +2437,44 @@ impl Cagents {
         let state = &mut self.resume_ui;
         state.results.reset();
         state.selected = None;
-        let (visible, counts) =
-            resume_matches(&state.rows, &state.query, state.scope.as_ref(), None);
+        let (visible, counts) = resume_matches(
+            &state.rows,
+            &state.query,
+            &state.listening,
+            state.scope.as_ref(),
+            None,
+        );
         state.visible = visible;
         state.counts = counts;
+    }
+
+    /// The conversations this window's open terminals hold, which choosing
+    /// one of their rows goes to, each with the directory it runs in.
+    fn conversations_in_terminals(&self) -> HashSet<(Identity, PathBuf)> {
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| self.holds_conversation(card))
+            .filter_map(|card| {
+                let CardKind::Terminal(terminal) = &card.kind else {
+                    return None;
+                };
+                let launch = chat_ui::conversion(terminal).ok()?.launch;
+                let id = launch.session_id.as_deref()?;
+                Some((
+                    identity(launch.provider, Some(id), &launch.recipe),
+                    launch.recipe.working_directory,
+                ))
+            })
+            .collect()
+    }
+
+    /// Whether a terminal of this window held `conversation` in `directory`
+    /// when the listing began.
+    fn open_in_terminal(&self, conversation: &Identity, directory: &Path) -> bool {
+        let terminals = &self.resume_ui.in_terminals;
+        !terminals.is_empty()
+            && terminals.contains(&(conversation.clone(), directory.to_path_buf()))
     }
 
     /// Whether `entry` is open where this window can't go to it, so that
@@ -2439,27 +2513,38 @@ impl Cagents {
         session: &chat::Session,
         accepts: impl Fn(&CardState) -> bool,
     ) -> Option<CardId> {
+        // Two chats their agent hasn't named yet, on the same account and in
+        // the same folder, are not one conversation.
+        let same = |current: &chat::Session| {
+            same_conversation(current, session)
+                && (session.launch.session_id.is_some() || current.id == session.id)
+        };
         self.durable
             .cards
             .iter()
             .find(|card| {
                 accepts(card)
-                    && card.existence.is_open()
-                    && !self.chat_awaiting_admission(card.id)
-                    // A closed pane a shared view put back, kept out of sight
-                    // until it goes, holds nothing to go to.
-                    && !self.returned_close_is_hidden(card.id)
+                    && self.holds_conversation(card)
                     && match &card.kind {
-                        CardKind::Chat(current) => same_conversation(current, session),
+                        CardKind::Chat(current) => same(current),
                         CardKind::Terminal(terminal) => {
-                            !self.only_relaunches(card.id)
-                                && chat_ui::conversion(terminal)
-                                    .is_ok_and(|current| same_conversation(&current, session))
+                            chat_ui::conversion(terminal).is_ok_and(|current| same(&current))
                         }
                         _ => false,
                     }
             })
             .map(|card| card.id)
+    }
+
+    /// Whether `card` is an open pane that holds the conversation it names,
+    /// rather than one that waits for it, goes, or could only start it again.
+    fn holds_conversation(&self, card: &CardState) -> bool {
+        card.existence.is_open()
+            && !self.chat_awaiting_admission(card.id)
+            // A closed pane a shared view put back, kept out of sight until
+            // it goes, holds nothing to go to.
+            && !self.returned_close_is_hidden(card.id)
+            && !(matches!(card.kind, CardKind::Terminal(_)) && self.only_relaunches(card.id))
     }
 
     /// The other open pane that holds the conversation `card` holds, or which
@@ -2752,6 +2837,10 @@ impl Cagents {
         entry: SavedConversation,
         destination: PathBuf,
     ) -> Task<Message> {
+        if let Some(reason) = self.missing_checkout_reason(&destination) {
+            self.resume_error(reason);
+            return Task::none();
+        }
         let session = match self.new_draft_session(entry.session.launch.provider, destination) {
             Ok(session) => session,
             Err(error) => {
@@ -2915,11 +3004,22 @@ impl Cagents {
         if let Some(task) = self.defer_retiring_conversation(&entry, read_history) {
             return task;
         }
+        // One whose stop couldn't be sent yet keeps running instead, and
+        // reopens as that.
+        if !read_history && let Some(kept) = self.keep_running_to_reopen(&entry.session) {
+            let reopened = self.resume_saved_conversation_checked(entry, read_history);
+            return Task::batch([kept, reopened]);
+        }
         // A conversation still stopping after its pane closed reopens on a
         // pane put in place now, which attaches once it has stopped rather
         // than beside the provider being ended.
         if let Some(task) = self.reopen_while_closing(&entry, read_history) {
             return task;
+        }
+        if !read_history && let Some(running) = self.agent_left_without_pane(&entry.session) {
+            return self
+                .place_resumed_conversation(entry, running, None, false)
+                .1;
         }
         let session = &entry.session;
         if read_history {
@@ -2945,6 +3045,34 @@ impl Cagents {
         let session = unprepared_resume(entry.session.clone());
         self.place_resumed_conversation(entry, session, None, false)
             .1
+    }
+
+    /// The conversation of `session` as an open agent still runs it, where the
+    /// agent's own pane was closed without stopping it, as a pane that couldn't
+    /// confirm its agent's session is. No view gives such an agent a pane
+    /// again, and a second process on its conversation is refused, so
+    /// resuming goes to the one that runs.
+    pub(super) fn agent_left_without_pane(&self, session: &chat::Session) -> Option<chat::Session> {
+        use crate::agent_execution::{HostedSession, Origin};
+        session.launch.session_id.as_ref()?;
+        self.workspace_model.agents.iter().find_map(|agent| {
+            let Some(HostedSession::Chat(running)) = &agent.session else {
+                return None;
+            };
+            (!agent.closed
+                && agent.console.is_none()
+                && !matches!(agent.origin, Origin::Automation { .. })
+                && self
+                    .shared_views
+                    .closed
+                    .contains(&CardId::from_uuid(agent.id.as_uuid()))
+                && running
+                    .proof
+                    .as_ref()
+                    .is_some_and(crate::model::HostSessionProof::is_complete)
+                && same_conversation(running, session))
+            .then(|| running.clone())
+        })
     }
 
     fn resume_while_workspace_held(&mut self, entry: &SavedConversation) -> Option<Task<Message>> {
@@ -2981,12 +3109,17 @@ impl Cagents {
 
     fn reveal_resume_card(&mut self, card: CardId, session: &chat::Session) -> Task<Message> {
         let (revealed, task) = self.reveal_conversation_card(card, session);
-        if revealed {
-            self.close_resume();
-        } else {
+        if !revealed {
             self.report_conversation_scope_refusal();
+            return task;
         }
-        task
+        self.close_resume();
+        // While the workspace reopens, its saved copy may yet replace this
+        // one and bring the kept text back: it stays kept until then.
+        if self.workspace_write_held() {
+            return task;
+        }
+        Task::batch([task, self.return_kept_text(card)])
     }
 
     /// Selects where the open `card` is and focuses it.
@@ -3247,6 +3380,18 @@ impl Cagents {
                         } else {
                             return Err(crate::control::ControlError::Connect(error).to_string());
                         }
+                    }
+                    // A person asked for this chat, so a stopped service on
+                    // this computer starts for it, as for any other chat.
+                    Err(crate::control::ControlError::Connect(error))
+                        if !direct_history
+                            && local.is_some()
+                            && matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                            ) =>
+                    {
+                        connect_local(&socket)?
                     }
                     Err(error) => return Err(error.to_string()),
                 };
@@ -3675,6 +3820,7 @@ impl Cagents {
             }
             if !draft.is_empty() {
                 drafts.insert(card, draft);
+                self.move_kept_attachments(source, card);
             }
         }
     }
@@ -3691,18 +3837,19 @@ impl Cagents {
         self.update_resume(Action::Prepared(card, attempt, result, None))
     }
 
-    /// Puts a pane in place beside `beside` for `session`, as a reopen does
-    /// while the service prepares it.
+    /// Puts a pane in place beside `beside` for `session`, whose pane
+    /// `closed` closed, as a reopen does while the service prepares it.
     #[cfg(test)]
     pub(super) fn place_reopening_beside(
         &mut self,
         beside: CardId,
+        closed: CardId,
         session: chat::Session,
     ) -> CardId {
         let reopening = Reopening {
             attempt: 0,
             entry: SavedConversation {
-                card: CardId::new(),
+                card: closed,
                 title: "Reopened".into(),
                 session: session.clone(),
                 open: false,
@@ -3952,6 +4099,7 @@ impl Cagents {
         // reopening needs.
         state.rows = Vec::new();
         state.visible = Vec::new();
+        state.listening.clear();
         state.selected = None;
         state.preview = None;
         state.seeds = Arc::from([]);
@@ -3983,12 +4131,13 @@ fn missing_transcript_withdrawn(title: &str) -> String {
     format!("“{title}” can't be resumed because its saved Claude transcript is missing.")
 }
 
-/// The rows `query` matches, best first, among those `scope` admits, and how
-/// many it matches at each reach. The row `chosen` stays listed though chats
-/// that have the word were found since.
+/// The rows `query` matches by what they keep or what was `heard`, best first,
+/// among those `scope` admits, and how many it matches at each reach. The row
+/// `chosen` stays listed though chats that have the word were found since.
 fn resume_matches(
     rows: &[Row],
     query: &str,
+    heard: &heard::Listening,
     scope: Option<&Scope>,
     chosen: Option<usize>,
 ) -> (Vec<usize>, [usize; 3]) {
@@ -3996,7 +4145,10 @@ fn resume_matches(
     let mut ranked = rows
         .iter()
         .enumerate()
-        .filter_map(|(index, row)| Some((query.fit(&row.keys)?, index)))
+        .filter_map(|(index, row)| {
+            let fit = query.fit_told(&row.keys, heard.told(row, &query))?;
+            Some((fit, index))
+        })
         .collect::<Vec<_>>();
     let chosen = ranked
         .iter()

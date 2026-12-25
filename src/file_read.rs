@@ -128,6 +128,8 @@ impl OpenFailure {
                 not_found,
                 already_exists,
                 write_refused,
+                // Reading renames nothing.
+                no_exclusive_rename: false,
             },
         }
     }

@@ -20,7 +20,8 @@ import subprocess
 
 # What runs every lane's build and tests, on any machine. scripts/cargo-gate and
 # what it uses are not here: how they behave is theirs to test, not a lane's.
-LANE_SCRIPTS = {"scripts/cargo-lane", "scripts/cargo_warnings.py", "scripts/lane_manifest.py"}
+LANE_SCRIPTS = {"scripts/cargo-lane", "scripts/cargo_tests.py", "scripts/cargo_warnings.py",
+                "scripts/lane_manifest.py"}
 # Scripts used on behalf of Rust that does not name them, by that source.
 OTHERS = {"scripts/cargo-host-test-helper.py": {"crates/cagents-host/tests/support/cli.rs"}}
 LITERAL = re.compile(r'"(?:[\w./-]*/)?(scripts/[\w./-]*[\w-])"')

@@ -1,12 +1,10 @@
 //! Cross-process disk caches for GitHub forge reads (`gh repo view`, sidebar
-//! listings, branch-head resolutions, PR checks, and numbered PR/issue lookups).
+//! listings, branch-head resolutions, and numbered PR/issue lookups).
 //!
 //! Shared across `cagentsd`, `cagents-ui`, `ceditor`, and `cagents-cli` via
 //! `polling::shared_root()` so multiple processes polling the same checkouts
 //! do not repeat identical GraphQL/REST queries.
-use super::{
-    GitHubRepoKey, PullRequest, PullRequestCheck, PullRequestKey, SidebarListing, numbered::Issue,
-};
+use super::{GitHubRepoKey, PullRequest, SidebarListing, numbered::Issue};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -58,14 +56,6 @@ const BRANCH_HEADS: CacheSpec = CacheSpec {
     max_bytes: 2 * 1024 * 1024,
 };
 
-const PR_CHECKS: CacheSpec = CacheSpec {
-    cache_file: "pr-checks.json",
-    lock_file: "pr-checks.lock",
-    temp_prefix: ".pr-checks.",
-    max_entries: 256,
-    max_bytes: 1024 * 1024,
-};
-
 const NUMBERED_ITEMS: CacheSpec = CacheSpec {
     cache_file: "numbered-items.json",
     lock_file: "numbered-items.lock",
@@ -88,15 +78,6 @@ pub(super) struct CachedBranchHead {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct CachedPrChecks {
-    pub(super) recorded_at: u64,
-    pub(super) expires_at: u64,
-    #[serde(default)]
-    pub(super) pull_request_key: Option<String>,
-    pub(super) checks: Vec<PullRequestCheck>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
 pub(super) enum CachedNumberedValue {
     PullRequest(Box<PullRequest>),
     Issue(Box<Issue>),
@@ -108,6 +89,18 @@ pub(super) struct CachedNumbered {
     pub(super) recorded_at: u64,
     pub(super) expires_at: u64,
     pub(super) value: CachedNumberedValue,
+    /// The last read that got no answer, since the one kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) missed: Option<MissedRead>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct MissedRead {
+    pub(super) at: u64,
+    /// How long it waited.
+    pub(super) wait_ms: u64,
+    /// How many have missed in a row, it included.
+    pub(super) count: u32,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -304,31 +297,6 @@ where
             break bytes;
         }
     };
-    if payload.len() as u64 > spec.max_bytes {
-        return Ok(());
-    }
-    write_atomic_private(root, spec.temp_prefix, &path, &payload)
-}
-
-fn prune_cache<T: Serialize + DeserializeOwned>(
-    root: &Path,
-    spec: &CacheSpec,
-    retain: impl Fn(&T) -> bool,
-) -> io::Result<()> {
-    let path = root.join(spec.cache_file);
-    if !path.exists() {
-        return Ok(());
-    }
-    let _lock = CacheLock::acquire(root, spec.lock_file, libc::LOCK_EX)?;
-    let Some(mut cache) = read_versioned_cache::<T>(&path, spec.max_bytes) else {
-        return Ok(());
-    };
-    let before = cache.entries.len();
-    cache.entries.retain(|_, entry| retain(entry));
-    if cache.entries.len() == before {
-        return Ok(());
-    }
-    let payload = serde_json::to_vec(&cache).map_err(io::Error::other)?;
     if payload.len() as u64 > spec.max_bytes {
         return Ok(());
     }
@@ -555,81 +523,6 @@ pub(super) fn record_branch_heads(
     )
 }
 
-/// Computes an opaque SHA-256 identity key for `(repository, number)` used to
-/// invalidate cached check runs for a pull request without writing cleartext
-/// repository names to disk.
-pub(super) fn pull_request_identity_fingerprint(repository: &GitHubRepoKey, number: u64) -> String {
-    let mut hasher = Sha256::new();
-    update_bytes(&mut hasher, b"cagents-pr-identity-v1");
-    hash_repo(&mut hasher, repository);
-    update_bytes(&mut hasher, &number.to_le_bytes());
-    finish_hex(hasher)
-}
-
-/// Computes an opaque SHA-256 key over credential fingerprint, pull request
-/// identity, `updatedAt`, and `headRefOid` so `cagentsd`, `cagents-ui`,
-/// `ceditor`, and `cagents-cli` share PR check results across processes.
-pub(super) fn checks_fingerprint(
-    credential: &str,
-    pull_request: &PullRequestKey,
-    updated_at: &str,
-    head_oid: &str,
-) -> String {
-    let mut hasher = Sha256::new();
-    update_bytes(&mut hasher, b"cagents-pr-checks-v1");
-    update_bytes(&mut hasher, credential.as_bytes());
-    hash_repo(&mut hasher, &pull_request.repository);
-    update_bytes(&mut hasher, &pull_request.number.to_le_bytes());
-    update_bytes(&mut hasher, updated_at.as_bytes());
-    update_bytes(&mut hasher, head_oid.as_bytes());
-    finish_hex(hasher)
-}
-
-/// Looks up a shared PR check-run entry written by another process if still
-/// fresh at `now_unix`.
-pub(super) fn lookup_checks(root: &Path, key: &str, now_unix: u64) -> Option<CachedPrChecks> {
-    lookup_entry(root, &PR_CHECKS, key, |entry: &CachedPrChecks| {
-        entry.expires_at > now_unix
-    })
-}
-
-/// Persists a PR check-run entry into `root`, pruning expired entries and
-/// keeping newer concurrent writes intact.
-pub(super) fn record_checks(
-    root: &Path,
-    key: String,
-    entry: CachedPrChecks,
-    now_unix: u64,
-) -> io::Result<()> {
-    update_bounded_cache(
-        root,
-        &PR_CHECKS,
-        vec![(key, entry)],
-        |existing| existing.expires_at > now_unix,
-        |existing, incoming| existing.recorded_at > incoming.recorded_at,
-        |item| (item.recorded_at, item.expires_at),
-    )
-}
-
-/// Evicts every shared check-run cache entry belonging to `(repository, number)`
-/// (plus any expired or legacy untagged entries) so manual refreshes and retries
-/// across processes observe fresh CI status immediately.
-pub(super) fn invalidate_checks(
-    root: &Path,
-    repository: &GitHubRepoKey,
-    number: u64,
-    now_unix: u64,
-) -> io::Result<()> {
-    let target = pull_request_identity_fingerprint(repository, number);
-    prune_cache::<CachedPrChecks>(root, &PR_CHECKS, |entry| {
-        entry.expires_at > now_unix
-            && entry
-                .pull_request_key
-                .as_deref()
-                .is_some_and(|key| key != target)
-    })
-}
-
 /// Computes an opaque SHA-256 key over credential fingerprint, repository
 /// identity, and item number so `cagentsd`, `cagents-ui`, `ceditor`, and
 /// `cagents-cli` share `#N` PR/issue lookups across processes.
@@ -643,6 +536,23 @@ pub(super) fn numbered_fingerprint(
     update_bytes(&mut hasher, credential.as_bytes());
     hash_repo(&mut hasher, repository);
     update_bytes(&mut hasher, &number.to_le_bytes());
+    finish_hex(hasher)
+}
+
+/// As [`numbered_fingerprint`], for a pull request whose checks were listed
+/// at `head_oid`. Listings that don't list them write under its number alone.
+pub(super) fn listed_checks_fingerprint(
+    credential: &str,
+    repository: &GitHubRepoKey,
+    number: u64,
+    head_oid: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    update_bytes(&mut hasher, b"cagents-listed-checks-v1");
+    update_bytes(&mut hasher, credential.as_bytes());
+    hash_repo(&mut hasher, repository);
+    update_bytes(&mut hasher, &number.to_le_bytes());
+    update_bytes(&mut hasher, head_oid.as_bytes());
     finish_hex(hasher)
 }
 
@@ -791,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_branch_head_and_checks_caches_round_trip_and_expire() {
+    fn shared_branch_head_cache_round_trips_and_expires() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("gh-cache");
         let repo = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
@@ -821,68 +731,6 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].as_ref().unwrap().recorded_at, 100);
         assert!(lookup_branch_heads(&root, &[bh_key], 400)[0].is_none());
-
-        let pr_key = PullRequestKey {
-            repository: repo.clone(),
-            number: 42,
-        };
-        let ck_key = checks_fingerprint("cred-a", &pr_key, "2026-12-18T00:00:00Z", "abc123");
-        record_checks(
-            &root,
-            ck_key.clone(),
-            CachedPrChecks {
-                recorded_at: 100,
-                expires_at: 130,
-                pull_request_key: Some(pull_request_identity_fingerprint(&repo, 42)),
-                checks: Vec::new(),
-            },
-            100,
-        )
-        .unwrap();
-        assert_eq!(
-            std::fs::metadata(root.join(PR_CHECKS.cache_file))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        assert!(lookup_checks(&root, &ck_key, 120).is_some());
-        assert!(lookup_checks(&root, &ck_key, 130).is_none());
-
-        // Cross-process invalidation evicts matching PR entries without disturbing other PRs.
-        let other_pr = PullRequestKey {
-            repository: repo.clone(),
-            number: 99,
-        };
-        let other_ck = checks_fingerprint("cred-a", &other_pr, "2026-12-18T00:00:00Z", "def456");
-        record_checks(
-            &root,
-            ck_key.clone(),
-            CachedPrChecks {
-                recorded_at: 200,
-                expires_at: 500,
-                pull_request_key: Some(pull_request_identity_fingerprint(&repo, 42)),
-                checks: Vec::new(),
-            },
-            200,
-        )
-        .unwrap();
-        record_checks(
-            &root,
-            other_ck.clone(),
-            CachedPrChecks {
-                recorded_at: 200,
-                expires_at: 500,
-                pull_request_key: Some(pull_request_identity_fingerprint(&repo, 99)),
-                checks: Vec::new(),
-            },
-            200,
-        )
-        .unwrap();
-        invalidate_checks(&root, &repo, 42, 210).unwrap();
-        assert!(lookup_checks(&root, &ck_key, 210).is_none());
-        assert!(lookup_checks(&root, &other_ck, 210).is_some());
     }
 
     #[test]
@@ -970,6 +818,7 @@ mod tests {
                     recorded_at: 100,
                     expires_at: 400,
                     value: CachedNumberedValue::PullRequest(Box::new(detailed.clone())),
+                    missed: None,
                 },
             )],
             100,
@@ -998,6 +847,7 @@ mod tests {
                     recorded_at: 110,
                     expires_at: 410,
                     value: CachedNumberedValue::PullRequest(Box::new(sparse_same_rev)),
+                    missed: None,
                 },
             )],
             110,

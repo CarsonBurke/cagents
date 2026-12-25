@@ -13,7 +13,7 @@ pub(in crate::app) enum SidebarRoute {
         project_id: ProjectId,
         worktree_id: Option<crate::model::WorktreeId>,
     },
-    /// A checkout's pull request opens on its forge, or one is created by
+    /// A checkout's pull request opens in this window, or one is created by
     /// the device's gh.
     PullRequest {
         project_id: ProjectId,
@@ -143,6 +143,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::CancelMutation { .. }
         | SidebarAction::ToggleGitOutput { .. }
         | SidebarAction::CopyGitOutput { .. }
+        | SidebarAction::CopyCommand { .. }
         | SidebarAction::OpenPublish { .. }
         | SidebarAction::PublishRemoteChanged { .. }
         | SidebarAction::PublishBranchChanged { .. }
@@ -320,6 +321,9 @@ pub enum Action {
         source_token: Option<String>,
     },
     FinishSwitch,
+    /// Finishes the switch although changes the background service hasn't
+    /// taken are lost.
+    SwitchAnyway,
     KeepBothWindows,
     SwitchDestinationChecked {
         slot: String,
@@ -335,6 +339,22 @@ pub struct OpenedSwitch {
     pub(super) device: String,
     pub(super) slot: String,
     pub(super) origin: Option<String>,
+}
+
+#[cfg(test)]
+impl OpenedSwitch {
+    /// A window found ready on `device`, and its slot.
+    pub(in crate::app) fn fixture(device: &str) -> (Self, String) {
+        let (_, opened) = Self::target(
+            device,
+            WindowOrigin {
+                name: "primary".into(),
+                takes_place: true,
+            },
+        );
+        let slot = opened.slot.clone();
+        (opened, slot)
+    }
 }
 
 /// The name this window shares with its counterparts on other devices, which

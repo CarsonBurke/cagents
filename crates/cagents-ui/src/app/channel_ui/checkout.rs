@@ -38,6 +38,18 @@ impl super::State {
     }
 }
 
+/// Where a new pane opens when the window may show a worktree's strip, which
+/// takes none.
+#[must_use]
+pub(in crate::app) enum NewPanePlace {
+    /// In the view the window shows, which is unchanged.
+    Shown,
+    /// In the checkout's channel, which the window now shows.
+    Channel(Task<Message>),
+    /// Nowhere, for the reason the window's notice gives.
+    Refused,
+}
+
 struct ExpectedCheckout {
     project: ProjectId,
     birth: Option<i64>,
@@ -200,48 +212,69 @@ impl Cagents {
 
     /// Moves out of a legacy worktree strip into the checkout's channel when
     /// opening a new pane, since a registered worktree's view refuses new
-    /// panes (`WORKTREE_VIEW_CLOSED`). Returns `Some(task)` when a channel was
-    /// entered, or `None` when the window is already in a channel/slots, has
-    /// no registry, or the directory belongs to no registered project checkout.
+    /// panes (`WORKTREE_VIEW_CLOSED`). The panes on screen come along when
+    /// `directory` is the checkout the strip shows, so the new pane opens
+    /// beside them. The window stays as it is when it is already in a
+    /// channel/slots, has no registry, or the directory belongs to no
+    /// registered project checkout.
     pub(in crate::app) fn open_checkout_channel_for_new_pane(
         &mut self,
         directory: &Path,
-    ) -> Option<Task<Message>> {
+    ) -> NewPanePlace {
         if self.durable.active_channel.is_some()
             || self.slots_shown()
             || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
         {
-            return None;
+            return NewPanePlace::Shown;
         }
         let root = self
             .refresh_worktree_owners(Some(directory))
             .expect("a selected directory resolves to a root");
-        let (project_id, checkout) = self.checkout_at(&root, None)?;
+        let Some((project_id, checkout)) = self.checkout_at(&root, None) else {
+            return NewPanePlace::Shown;
+        };
         if self.awaiting_device_checkouts(project_id) {
-            return None;
+            return NewPanePlace::Shown;
+        }
+        let panes = if self.active_workspace.as_deref() == Some(directory) {
+            self.unshared_strip_panes()
+        } else {
+            Vec::new()
+        };
+        if !panes.is_empty() && self.daemon_health_ui.health.unavailable() {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "cagents can't reach its background service. Try again once it reconnects.",
+            ));
+            return NewPanePlace::Refused;
         }
         if let Err(error) = self.worktree_protections.protect_next(&root) {
             self.status = Some(super::super::worktree_ui::worktree_hold_notice(error));
-            return None;
+            return NewPanePlace::Refused;
         }
         let (id, created) = match self.channel_for_checkout(project_id, checkout.as_deref()) {
             Some(id) => (id, false),
             None => {
                 let title = self.new_checkout_channel_title(project_id, &root, checkout.as_deref());
-                let id = self.create_channel(
+                let Some(id) = self.create_channel(
                     project_id,
                     title,
                     crate::model::ChannelTitleSource::Manual,
                     checkout,
-                )?;
+                ) else {
+                    return NewPanePlace::Refused;
+                };
                 (id, true)
             }
         };
-        let task = self.show_channel(id, DurableChange::Content);
+        if self.channel_directory(id).is_none() {
+            return NewPanePlace::Shown;
+        }
+        let shown = self.show_channel_with_strip_panes(id, panes);
         if created {
             self.persist();
         }
-        (self.durable.active_channel == Some(id)).then_some(task)
+        NewPanePlace::Channel(shown)
     }
 
     /// The project listing the checkout at `root`, and which of its checkouts
@@ -252,10 +285,10 @@ impl Cagents {
     ///
     /// The checkout is resolved as the daemon resolves a channel's, so the
     /// answer is the form the registry records and every window compares: a
-    /// submodule's main checkout, which the rows cannot tell from a linked
-    /// worktree, is still the main checkout, and a worktree reached through a
-    /// symlink is still the one worktree. Opening a checkout is a user's
-    /// action, so the few small reads this takes stay out of the view.
+    /// submodule's main checkout is the main one, also under the key panes were
+    /// once saved with, and a worktree reached through a symlink is still the
+    /// one worktree. Opening a checkout is a user's action, so the few small
+    /// reads this takes stay out of the view.
     fn checkout_at(
         &self,
         root: &Path,
@@ -269,10 +302,14 @@ impl Cagents {
                 super::super::worktree_ui::project_main_checkout(project)
             }
         };
+        // Panes from before the main checkout was found name the key instead.
+        let is_main = |project: &SidebarProject, main: &Path| {
+            main == root || (project.is_relocated() && project.repository == root)
+        };
         let (project, main) = if let Some(expected) = expected_project {
             let project = self.sidebar_model.project(expected)?;
             let main = main_checkout(project);
-            if main != root
+            if !is_main(project, &main)
                 && !project
                     .worktrees
                     .iter()
@@ -289,7 +326,7 @@ impl Cagents {
                 }
                 None => self.sidebar_model.projects.iter().find_map(|project| {
                     let main = main_checkout(project);
-                    (main == root).then_some((project, main))
+                    is_main(project, &main).then_some((project, main))
                 })?,
             }
         };
@@ -297,7 +334,10 @@ impl Cagents {
             // Device navigation has already checked the rows on their owner.
             // The registry uses None for the main checkout, wherever Git keeps
             // that checkout's metadata.
-            return Some((project.id, (main != root).then(|| root.to_path_buf())));
+            return Some((
+                project.id,
+                (!is_main(project, &main)).then(|| root.to_path_buf()),
+            ));
         }
         // A Git directory kept elsewhere, as a submodule's is, names none of
         // its rows, so which row is its main checkout rests on their order,
@@ -1594,6 +1634,19 @@ mod tests {
         pane
     }
 
+    /// An editor on a file in `folder`, as opening the file makes it.
+    fn file_pane(folder: &Path) -> CardState {
+        let mut pane = strip_pane(folder);
+        pane.kind = CardKind::Repository(crate::model::RepositoryView {
+            project: ProjectId::new(),
+            repository: folder.to_path_buf(),
+            worktree: folder.to_path_buf(),
+            selected_file: Some("main.rs".into()),
+            reveal: None,
+        });
+        pane
+    }
+
     impl Fixture {
         /// The window holds the daemon's model, so adoption may run.
         fn connect(&mut self) {
@@ -1750,6 +1803,56 @@ mod tests {
             assert_eq!((joined.title.as_str(), &joined.checkout), ("", &None));
             assert_eq!(joined.cards, vec![pane.id]);
         }
+    }
+
+    /// A pane saved while a submodule's Git directory stood for its main
+    /// checkout belongs to that checkout, whose folder is now its own.
+    #[test]
+    fn a_strip_pane_in_a_separate_git_directory_joins_the_main_checkout() {
+        let mut fixture = fixture();
+        let main = fixture.main.path().canonicalize().unwrap();
+        let kept = tempfile::tempdir().unwrap();
+        let key = kept.path().canonicalize().unwrap().join("metadata");
+        git(
+            &main,
+            &[
+                "init",
+                "--quiet",
+                "--separate-git-dir",
+                key.to_str().unwrap(),
+            ],
+        );
+        let project = &mut fixture.app.sidebar_model.projects[0];
+        project.repository.clone_from(&key);
+        project.primary = Some(main.clone());
+        let pane = strip_pane(&key);
+        Arc::make_mut(&mut fixture.app.durable).cards = vec![pane.clone()].into();
+        drop(fixture.app.refresh_sidebar_worktree_panes());
+        assert_eq!(
+            fixture.app.checkout_at(&key, None),
+            Some((fixture.project, None))
+        );
+        assert_eq!(
+            fixture.app.checkout_at(&key, Some(fixture.project)),
+            Some((fixture.project, None))
+        );
+        assert_eq!(
+            fixture.app.checkout_at(&main, None),
+            Some((fixture.project, None))
+        );
+        fixture.connect();
+
+        fixture.app.adopt_strip_cards();
+
+        let [channel] = &fixture.app.durable.channels[..] else {
+            panic!("one channel");
+        };
+        assert_eq!(channel.checkout, None);
+        assert_eq!(channel.cards, vec![pane.id]);
+        let CardKind::Terminal(session) = &fixture.app.card_state(pane.id).unwrap().kind else {
+            unreachable!();
+        };
+        assert_eq!(session.launch.working_directory, key, "left as saved");
     }
 
     /// An automation's unnamed channel in the main checkout, such as the
@@ -2605,6 +2708,515 @@ mod tests {
         assert!(fixture.cards(channel).is_empty(), "the daemon holds it");
     }
 
+    /// A window on the linked worktree's strip, which shows two terminals
+    /// started from a shell with the first one focused. The worktree's named
+    /// channel holds a pane of its own, saved between them.
+    struct OnStrip {
+        fixture: Fixture,
+        linked: PathBuf,
+        shown: [CardState; 2],
+        channel: ChannelId,
+        own: CardId,
+        requests: crate::app::workspace_model_sync::TestModelRequests,
+    }
+
+    impl OnStrip {
+        fn new() -> Self {
+            use crate::workspace_model::views::{Pane, Scope, View};
+            let mut fixture = fixture();
+            let linked = fixture.linked.path().to_path_buf();
+            let own = strip_pane(&linked);
+            let channel = fixture.channel(1, Some(&linked));
+            let durable = Arc::make_mut(&mut fixture.app.durable);
+            durable.cards = vec![own.clone()].into();
+            durable.channels[0].cards = vec![own.id];
+            let scope = Scope::Channel(channel);
+            let listed = Pane::from_card(&own, None).unwrap();
+            let mut model = registry(&fixture);
+            model.channels.push(registry_channel(&fixture, channel));
+            model.views.push(View {
+                revision: 1,
+                panes: vec![listed.clone()],
+                ..View::empty(scope.clone())
+            });
+            assert!(fixture.app.install_workspace_model_snapshot(model));
+            fixture.app.shared_views.initialize(scope, vec![listed]);
+            fixture.app.channel_ui.strip_adoption_pending = false;
+            let shown = [strip_pane(&linked), strip_pane(&linked)];
+            let (publisher, requests) = crate::app::workspace_model_sync::test_model_channel();
+            fixture.app.workspace_model_tx = publisher;
+            let mut on_strip = Self {
+                fixture,
+                linked,
+                shown,
+                channel,
+                own: own.id,
+                requests,
+            };
+            on_strip.show();
+            on_strip
+        }
+
+        /// Puts the two terminals in the strip and the window on them.
+        fn show(&mut self) {
+            let app = &mut self.fixture.app;
+            let [first, second] = &self.shown;
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.cards.insert(0, first.clone());
+            durable.cards.push(second.clone());
+            // As a terminal started from a shell is: no view lists it.
+            app.retain_local_pane(first.id);
+            app.retain_local_pane(second.id);
+            drop(app.select_worktree(self.linked.clone(), false));
+            drop(app.focus_workspace_card(first.id));
+            app.status = None;
+            self.assert_on_strip();
+        }
+
+        fn assert_on_strip(&self) {
+            let app = &self.fixture.app;
+            let [first, second] = &self.shown;
+            assert_eq!(app.durable.active_channel, None);
+            assert_eq!(app.active_workspace.as_ref(), Some(&self.linked));
+            assert_eq!(
+                app.workspace.order().collect::<Vec<_>>(),
+                [first.id, second.id]
+            );
+            assert_eq!(app.workspace.focused(), Some(first.id));
+        }
+
+        /// The window shows the channel with the two terminals in it.
+        fn assert_moved(&self, case: &str) {
+            let app = &self.fixture.app;
+            assert_eq!(app.durable.active_channel, Some(self.channel), "{case}");
+            let cards = self.fixture.cards(self.channel);
+            for pane in &self.shown {
+                assert!(cards.contains(&pane.id), "{case}");
+            }
+            assert!(
+                app.status
+                    .as_ref()
+                    .is_none_or(|notice| !notice.message.contains("back where they were")),
+                "{case}"
+            );
+        }
+
+        /// Leaves the checkout without a channel, so + makes one.
+        fn remove_channel(&mut self) {
+            let app = &mut self.fixture.app;
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.channels.clear();
+            durable.cards.retain(|card| card.id != self.own);
+            app.workspace_model.channels.clear();
+            app.workspace_model.views.clear();
+            app.refresh_sidebar_channels();
+        }
+
+        fn open_terminal(&mut self) -> CardId {
+            let app = &mut self.fixture.app;
+            drop(app.update(Message::NewTerminal));
+            app.workspace
+                .focused()
+                .expect("the new terminal is focused")
+        }
+
+        /// The daemon refuses `new`, just opened in the channel.
+        fn refuse(&mut self, new: CardId) {
+            use crate::app::workspace_model_sync::ModelUpdate;
+            use crate::workspace_model::{
+                ModelEdit,
+                views::{Change, Scope},
+            };
+            let app = &mut self.fixture.app;
+            app.publish_view_changes();
+            let operation = std::iter::from_fn(|| self.requests.try_recv_request().ok())
+                .find_map(|request| match request.edit {
+                    ModelEdit::ChangeView {
+                        scope: Scope::Channel(id),
+                        operation,
+                        change: Change::Insert { pane, .. },
+                        ..
+                    } if id == self.channel && pane.id == new => Some(operation),
+                    _ => None,
+                })
+                .expect("the new pane is asked of the daemon");
+            drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+                scope: Scope::Channel(self.channel),
+                operation,
+                error: "the pane limit is reached".into(),
+            }));
+        }
+
+        fn close(&mut self, id: CardId) {
+            let durable = Arc::make_mut(&mut self.fixture.app.durable);
+            let card = durable.cards.iter_mut().find(|card| card.id == id).unwrap();
+            card.existence = Existence::Closed {
+                tombstone: crate::model::Tombstone {
+                    operation_id: None,
+                    closed_at_unix_ms: 1,
+                    reason: Some("user closed".into()),
+                },
+            };
+        }
+    }
+
+    /// The + of a worktree's strip opens in the worktree's channel, and the
+    /// panes on screen go there with it, whichever kind of pane is new.
+    #[test]
+    fn a_new_pane_takes_the_strips_panes_into_the_channel_with_it() {
+        type Open = fn(&mut Cagents) -> Task<Message>;
+        let entries: &[(&str, Open)] = &[
+            ("terminal", |app| app.update(Message::NewTerminal)),
+            ("editor", |app| app.update(Message::NewEditor)),
+            ("chat", |app| {
+                app.new_native_chat(crate::agent::Provider::Codex, None)
+            }),
+            #[cfg(target_os = "linux")]
+            ("browser", |app| {
+                app.add_browser(url::Url::parse("https://example.com").unwrap())
+            }),
+        ];
+        for (name, open) in entries {
+            let mut on_strip = OnStrip::new();
+            let [first, second] = on_strip.shown.clone();
+            let own = on_strip.own;
+
+            drop(open(&mut on_strip.fixture.app));
+
+            let cards = on_strip.fixture.cards(on_strip.channel);
+            let app = &on_strip.fixture.app;
+            assert_eq!(
+                app.durable.active_channel,
+                Some(on_strip.channel),
+                "{name}: {:?}",
+                app.status
+            );
+            let new = app.workspace.focused().expect("the new pane is focused");
+            assert!(![own, first.id, second.id].contains(&new), "{name}");
+            assert_eq!(
+                app.workspace.order().collect::<Vec<_>>(),
+                [own, first.id, new, second.id],
+                "{name}: beside the pane it was opened from"
+            );
+            for pane in [&first, &second] {
+                // What is saved, which another start of the window shows.
+                assert!(cards.contains(&pane.id), "{name}");
+                let saved = app.card_state(pane.id).unwrap();
+                assert_eq!(saved.kind, pane.kind, "{name}: the same program");
+                assert!(saved.existence.is_open(), "{name}");
+                // Where undoing its closing puts it.
+                assert!(
+                    matches!(
+                        app.closed_pane_destination(pane.id),
+                        Some(WorkspaceDestination::Channel(id)) if id == on_strip.channel
+                    ),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// The daemon refusing the new pane puts the others back where they were,
+    /// with its reason. The channel keeps the pane that couldn't open.
+    #[test]
+    fn a_refused_new_pane_puts_the_strips_panes_back() {
+        let mut on_strip = OnStrip::new();
+        let new = on_strip.open_terminal();
+
+        on_strip.refuse(new);
+
+        on_strip.assert_on_strip();
+        assert_eq!(
+            on_strip.fixture.cards(on_strip.channel),
+            [on_strip.own, new]
+        );
+        let notice = on_strip.fixture.app.status.as_ref().expect("it says why");
+        assert!(
+            notice.message.contains("back where they were"),
+            "{}",
+            notice.message
+        );
+        assert_eq!(notice.details.as_deref(), Some("the pane limit is reached"));
+    }
+
+    /// The same when the checkout had no channel and the daemon refuses the
+    /// one made for the new pane.
+    #[test]
+    fn a_refused_new_channel_puts_the_strips_panes_back() {
+        use crate::app::workspace_model_sync::ModelUpdate;
+        let mut on_strip = OnStrip::new();
+        on_strip.remove_channel();
+        let app = &mut on_strip.fixture.app;
+        drop(app.update(Message::NewTerminal));
+        let made = app.durable.active_channel.expect("a channel is made");
+        assert_ne!(made, on_strip.channel);
+        assert_eq!(app.workspace.order().count(), 3);
+
+        drop(
+            app.apply_workspace_model_update(ModelUpdate::ChannelCreationRefused {
+                channel: made,
+                error: "the project was closed".into(),
+            }),
+        );
+
+        on_strip.assert_on_strip();
+        let notice = on_strip.fixture.app.status.as_ref().expect("it says why");
+        assert_eq!(notice.details.as_deref(), Some("the project was closed"));
+    }
+
+    /// The same when the daemon refuses to take over the channel's panes.
+    #[test]
+    fn a_refused_view_of_the_channel_puts_the_strips_panes_back() {
+        use crate::app::workspace_model_sync::ModelUpdate;
+        use crate::workspace_model::views::Scope;
+        let mut on_strip = OnStrip::new();
+        let scope = Scope::Channel(on_strip.channel);
+        let app = &mut on_strip.fixture.app;
+        app.shared_views = crate::app::shared_views::State::for_workspace(&app.durable);
+        app.workspace_model.views.clear();
+        on_strip.open_terminal();
+        let app = &mut on_strip.fixture.app;
+        app.publish_view_changes();
+        let attempt = app.shared_views.seed_attempts[&scope];
+
+        drop(app.apply_workspace_model_update(ModelUpdate::SeedRefused {
+            scope,
+            attempt,
+            error: "the panes couldn't be stored".into(),
+        }));
+
+        on_strip.assert_on_strip();
+        let notice = on_strip.fixture.app.status.as_ref().expect("it says why");
+        assert_eq!(
+            notice.details.as_deref(),
+            Some("the panes couldn't be stored")
+        );
+    }
+
+    /// Once the daemon lists the new pane the move is over. A later refusal of
+    /// the channel, as from a daemon that lost its data, moves nothing.
+    #[test]
+    fn an_accepted_new_pane_ends_the_strips_move() {
+        use crate::app::workspace_model_sync::ModelUpdate;
+        use crate::workspace_model::views::{Pane, Scope};
+        let mut on_strip = OnStrip::new();
+        let new = on_strip.open_terminal();
+        let app = &mut on_strip.fixture.app;
+        let mut model = app.workspace_model.clone();
+        model.sequence += 1;
+        let revision = model.sequence;
+        let view = model
+            .views
+            .iter_mut()
+            .find(|view| view.scope == Scope::Channel(on_strip.channel))
+            .unwrap();
+        view.revision = revision;
+        view.panes
+            .push(Pane::from_card(app.card_state(new).unwrap(), None).unwrap());
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
+            ModelUpdate::Read(model),
+        ))));
+        drop(app.focus_workspace_card(on_strip.shown[0].id));
+
+        drop(
+            app.apply_workspace_model_update(ModelUpdate::ChannelCreationRefused {
+                channel: on_strip.channel,
+                error: "the project was closed".into(),
+            }),
+        );
+
+        on_strip.assert_moved("a later refusal");
+    }
+
+    /// A pane opened later in the channel isn't the one the others moved for,
+    /// when that one never opened.
+    #[test]
+    fn a_later_pane_is_not_taken_for_one_that_never_opened() {
+        let mut on_strip = OnStrip::new();
+        let linked = on_strip.linked.clone();
+        let app = &mut on_strip.fixture.app;
+        assert!(matches!(
+            app.open_checkout_channel_for_new_pane(&linked),
+            NewPanePlace::Channel(_)
+        ));
+        // The update that would have opened the pane ends without it.
+        drop(app.update(Message::Frame(std::time::Instant::now())));
+
+        let later = on_strip.open_terminal();
+        on_strip.refuse(later);
+
+        on_strip.assert_moved("a later pane");
+    }
+
+    /// A refusal doesn't take the person out of what they are doing.
+    #[test]
+    fn a_refused_new_pane_leaves_a_window_in_use_where_it_is() {
+        type Use = fn(&mut OnStrip);
+        let uses: [(&str, Use); 2] = [
+            ("another pane of the channel", |on_strip| {
+                drop(on_strip.fixture.app.focus_workspace_card(on_strip.own));
+            }),
+            ("held for an update", |on_strip| {
+                on_strip.fixture.app.window_exit.update_prepared = true;
+            }),
+        ];
+        for (case, start) in uses {
+            let mut on_strip = OnStrip::new();
+            let new = on_strip.open_terminal();
+            start(&mut on_strip);
+            let focused = on_strip.fixture.app.workspace.focused();
+
+            on_strip.refuse(new);
+
+            on_strip.assert_moved(case);
+            assert_eq!(on_strip.fixture.app.workspace.focused(), focused, "{case}");
+        }
+
+        // A new chat goes on in this window when it can't be shared.
+        let mut on_strip = OnStrip::new();
+        let app = &mut on_strip.fixture.app;
+        drop(app.new_native_chat(crate::agent::Provider::Codex, None));
+        let chat = app.workspace.focused().unwrap();
+        app.publish_view_changes();
+        app.cards.insert(chat, crate::app::CardRuntime::Loading);
+        crate::app::chat_ui::leave_unsent_for_test(app, chat, "half a question");
+        on_strip.refuse(chat);
+        on_strip.assert_moved("a chat being written");
+    }
+
+    /// Panes that stay in a channel the daemon refused are only in this
+    /// window, which says so, and the new terminal doesn't wait for good.
+    #[test]
+    fn a_refused_channel_whose_panes_stay_says_why() {
+        use crate::app::workspace_model_sync::ModelUpdate;
+        let mut on_strip = OnStrip::new();
+        on_strip.remove_channel();
+        let new = on_strip.open_terminal();
+        let app = &mut on_strip.fixture.app;
+        on_strip.channel = app.durable.active_channel.expect("a channel is made");
+        app.window_exit.update_prepared = true;
+        app.status = None;
+
+        drop(
+            app.apply_workspace_model_update(ModelUpdate::ChannelCreationRefused {
+                channel: on_strip.channel,
+                error: "the project was closed".into(),
+            }),
+        );
+
+        on_strip.assert_moved("the channel is refused");
+        let app = &on_strip.fixture.app;
+        assert!(app.shared_views.refused_creations.contains_key(&new));
+        let notice = app.status.as_ref().expect("it says why");
+        assert!(
+            notice.message.contains("only in this window"),
+            "{}",
+            notice.message
+        );
+        assert_eq!(notice.details.as_deref(), Some("the project was closed"));
+    }
+
+    /// The pane the person is in stays in front as it goes back.
+    #[test]
+    fn a_pane_in_use_goes_back_in_front() {
+        let mut on_strip = OnStrip::new();
+        let new = on_strip.open_terminal();
+        let second = on_strip.shown[1].id;
+        drop(on_strip.fixture.app.focus_workspace_card(second));
+
+        on_strip.refuse(new);
+
+        let app = &on_strip.fixture.app;
+        assert_eq!(app.durable.active_channel, None);
+        assert_eq!(app.workspace.focused(), Some(second));
+    }
+
+    /// Only panes still open in the channel go back, and with none left the
+    /// window doesn't go to an empty strip.
+    #[test]
+    fn panes_closed_before_a_refusal_do_not_go_back() {
+        let mut on_strip = OnStrip::new();
+        let new = on_strip.open_terminal();
+        let [first, second] = on_strip.shown.each_ref().map(|pane| pane.id);
+        on_strip.close(first);
+        on_strip.refuse(new);
+        let app = &on_strip.fixture.app;
+        assert_eq!(app.durable.active_channel, None);
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), [second]);
+
+        let mut on_strip = OnStrip::new();
+        let new = on_strip.open_terminal();
+        for pane in on_strip.shown.each_ref().map(|pane| pane.id) {
+            on_strip.close(pane);
+        }
+        on_strip.refuse(new);
+        // The save that ends a refusal drops closed panes from the channel.
+        assert_eq!(
+            on_strip.fixture.cards(on_strip.channel),
+            [on_strip.own, new]
+        );
+        let app = &on_strip.fixture.app;
+        assert_eq!(app.durable.active_channel, Some(on_strip.channel));
+        assert!(
+            app.status
+                .as_ref()
+                .is_none_or(|notice| !notice.message.contains("back where they were"))
+        );
+    }
+
+    /// An editor the daemon refuses has only the window to say so, also when
+    /// the strip can't be held and the panes stay in the channel.
+    #[test]
+    fn a_refused_editor_is_told_of_when_the_strip_cannot_be_held() {
+        let mut on_strip = OnStrip::new();
+        let runtime = tempfile::tempdir().unwrap();
+        let app = &mut on_strip.fixture.app;
+        drop(app.update(Message::NewEditor));
+        let editor = app.workspace.focused().unwrap();
+        drop(app.focus_workspace_card(on_strip.shown[0].id));
+        app.status = None;
+        app.worktree_protections = Default::default();
+        app.worktree_protections
+            .use_fixture_runtime(runtime.path().into());
+        let _removing =
+            crate::worktree_cleanup::fixture_protection(runtime.path(), &on_strip.linked, true)
+                .unwrap();
+
+        on_strip.refuse(editor);
+
+        on_strip.assert_moved("not held");
+        let notice = on_strip.fixture.app.status.as_ref().expect("it is told of");
+        assert!(
+            notice.message.contains("is open only in this window"),
+            "{}",
+            notice.message
+        );
+    }
+
+    /// With the daemon out of reach nothing opens and nothing moves.
+    #[test]
+    fn a_new_pane_waits_when_the_daemon_is_out_of_reach() {
+        let mut on_strip = OnStrip::new();
+        let app = &mut on_strip.fixture.app;
+        app.daemon_health_ui.health = crate::daemon_health::State::Unreachable {
+            since: std::time::SystemTime::UNIX_EPOCH,
+        };
+
+        drop(app.update(Message::NewTerminal));
+
+        on_strip.assert_on_strip();
+        let app = &on_strip.fixture.app;
+        assert_eq!(app.durable.cards.len(), 3);
+        assert_eq!(on_strip.fixture.cards(on_strip.channel), [on_strip.own]);
+        assert!(
+            app.notices
+                .entries
+                .iter()
+                .any(|entry| entry.notice.message.contains("background service")),
+            "it says why"
+        );
+    }
+
     /// A channel whose worktree is no longer listed says so and offers to
     /// make it again where it was, on the branch this window last saw there.
     /// The channel's own name is not taken for the branch.
@@ -2728,6 +3340,163 @@ mod tests {
             fixture.app.sidebar_focus(),
             crate::sidebar::SidebarFocus::Repository { worktree: gone }
         );
+    }
+
+    /// An editor names the worktree its file is from, which may still be
+    /// there when its channel's own isn't: its inspector shows that
+    /// worktree's changes, not that the channel's was removed. A terminal in
+    /// the same channel, and an editor whose own worktree is gone or can't
+    /// be confirmed, still say so.
+    #[test]
+    fn an_editor_in_a_removed_worktrees_channel_shows_its_own_worktree() {
+        use super::super::super::pull_request_ui::WorkScope;
+        let mut fixture = fixture();
+        let linked = fixture.linked.path().to_path_buf();
+        let gone = PathBuf::from("/nonexistent/feature-two");
+        let missing = fixture.channel(1, Some(&gone));
+        let held = fixture.channel(2, Some(&linked));
+        let shown = file_pane(&linked);
+        let stale = file_pane(&gone);
+        let unlisted = file_pane(Path::new("/nonexistent/feature-three"));
+        let terminal = strip_pane(&linked);
+        let refused = file_pane(&linked.join("src"));
+        let durable = Arc::make_mut(&mut fixture.app.durable);
+        for (id, cards) in [
+            (missing, vec![shown.id, stale.id, unlisted.id, terminal.id]),
+            (held, vec![refused.id]),
+        ] {
+            durable
+                .channels
+                .iter_mut()
+                .find(|channel| channel.id == id)
+                .unwrap()
+                .cards = cards;
+        }
+        durable.active_channel = Some(missing);
+        durable.focused = Some(shown.id);
+        durable.cards = vec![
+            shown.clone(),
+            stale.clone(),
+            unlisted.clone(),
+            terminal.clone(),
+            refused.clone(),
+        ]
+        .into();
+        // The registry holds the second channel's worktree, though it is
+        // listed.
+        fixture.app.shared_views.refused_saved_checkouts.insert(
+            crate::workspace_model::views::Scope::Channel(held),
+            crate::app::shared_views::CheckoutRefusal::Failed {
+                error: "not confirmed".into(),
+                present: true,
+            },
+        );
+        fixture.app.workspace = Cagents::rebuild_workspace(&fixture.app.durable);
+        drop(fixture.app.workspace.resize_viewport(1600.0));
+        fixture.app.index_cards();
+        drop(fixture.app.refresh_sidebar_worktree_panes());
+
+        assert_eq!(
+            fixture.app.work_summary(shown.id).scope,
+            WorkScope::Focus,
+            "the editor's worktree is listed"
+        );
+        for (pane, of) in [
+            (&stale, missing),
+            (&unlisted, missing),
+            (&terminal, missing),
+            (&refused, held),
+        ] {
+            assert!(
+                matches!(
+                    fixture.app.work_summary(pane.id).scope,
+                    WorkScope::Removed(ref removed) if removed.channel == of
+                ),
+                "{:?}",
+                pane.kind
+            );
+        }
+
+        // The channel still binds nothing; the editor's inspector pins its
+        // own worktree over that.
+        assert_eq!(
+            fixture.app.sidebar_focus(),
+            crate::sidebar::SidebarFocus::Removed
+        );
+        fixture.app.open_pane_inspector_now(shown.id);
+        assert_eq!(fixture.app.inspector_panel_pin(), Some(linked));
+    }
+
+    /// An editor names its file's folder, so its inspector shows the listed
+    /// checkout around that: the nearest one, and never the repository around
+    /// a nested worktree that is gone.
+    #[test]
+    fn an_editors_inspector_shows_the_worktree_around_its_file() {
+        use super::super::super::pull_request_ui::WorkScope;
+        let mut fixture = fixture();
+        let main = fixture.main.path().to_path_buf();
+        let nested = main.join(".worktrees/nested");
+        let gone = main.join(".worktrees/gone");
+        let project = fixture.project;
+        let worktrees = |app: &mut Cagents, change: &dyn Fn(&mut Vec<SidebarWorktree>)| {
+            let row = app
+                .sidebar_model
+                .projects
+                .iter_mut()
+                .find(|row| row.id == project)
+                .unwrap();
+            change(&mut row.worktrees);
+            drop(app.refresh_sidebar_worktree_panes());
+        };
+        let row =
+            SidebarWorktree::from_durable(WorktreeId::new(), nested.clone(), Some("nested".into()));
+        worktrees(&mut fixture.app, &|rows: &mut Vec<SidebarWorktree>| {
+            rows.push(row.clone());
+        });
+        let missing = fixture.channel(1, Some(&gone));
+        let in_main = file_pane(&main.join("src/app"));
+        let in_nested = file_pane(&nested.join("src"));
+        let in_gone = file_pane(&gone.join("src"));
+        let panes = [in_main.id, in_nested.id, in_gone.id];
+        let durable = Arc::make_mut(&mut fixture.app.durable);
+        durable
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == missing)
+            .unwrap()
+            .cards = panes.to_vec();
+        durable.active_channel = Some(missing);
+        durable.focused = Some(in_main.id);
+        durable.cards = vec![in_main.clone(), in_nested.clone(), in_gone.clone()].into();
+        fixture.app.workspace = Cagents::rebuild_workspace(&fixture.app.durable);
+        drop(fixture.app.workspace.resize_viewport(1600.0));
+        fixture.app.index_cards();
+
+        // What the panels are pinned to and what the inspector acts on.
+        let shows = |app: &mut Cagents, card: CardId, worktree: Option<&Path>| {
+            drop(app.workspace.focus(card));
+            app.open_pane_inspector_now(card);
+            app.sync_pane_inspectors();
+            let scope = app.work_summary(card).scope;
+            assert_eq!(scope == WorkScope::Focus, worktree.is_some(), "{scope:?}");
+            assert_eq!(app.inspector_panel_pin().as_deref(), worktree);
+            assert_eq!(
+                app.pane_worktree_key(card, &scope)
+                    .map(|key| key.canonical_path)
+                    .as_deref(),
+                worktree
+            );
+        };
+        shows(&mut fixture.app, in_main.id, Some(&main));
+        shows(&mut fixture.app, in_nested.id, Some(&nested));
+        shows(&mut fixture.app, in_gone.id, None);
+
+        // Removed while the window is open, it is gone too.
+        worktrees(&mut fixture.app, &|rows: &mut Vec<SidebarWorktree>| {
+            rows.retain(|row| row.path != nested);
+        });
+        shows(&mut fixture.app, in_nested.id, None);
+        shows(&mut fixture.app, in_main.id, Some(&main));
     }
 
     /// A listing records each worktree's branch, so it outlives the worktree.

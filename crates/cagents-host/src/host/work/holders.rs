@@ -180,8 +180,9 @@ impl Handle {
         else {
             return;
         };
-        let touches = touches::of(found, &recipe.working_directory, &self.0.cancellation);
-        let (false, Some(lineage)) = (touches.is_empty(), lineage(host, session)) else {
+        let touches = touches::of(found, &recipe.working_directory, &self.0.cancellation)
+            .filter(|touches| !touches.is_empty());
+        let (Some(touches), Some(lineage)) = (touches, lineage(host, session)) else {
             return;
         };
         let live = agent_execution::live_session(host, session);
@@ -443,11 +444,14 @@ impl Observer {
         if reading.positions.is_empty() {
             return reading.more;
         }
-        let touches = touches::of(
+        let Some(touches) = touches::of(
             &reading.found,
             &conversation.directory,
             &work.0.cancellation,
-        );
+        ) else {
+            // The daemon is stopping. The next one reads this again.
+            return false;
+        };
         match work.store(|store| store.save_work(*row, &reading.positions, &touches)) {
             Some(changed) => {
                 if changed {

@@ -6,12 +6,16 @@ use crate::device_folders::{DeviceFolders, DeviceSession};
 use crate::repository::SnapshotDigest;
 use std::ops::ControlFlow;
 
-/// The initial interval while Changes or Files is visible on a device.
+/// The initial interval while Changes or Files is visible on a device that
+/// does not report its changes, or not yet.
 const DEVICE_SOURCE_READ_FOCUSED: Duration = Duration::from_secs(3);
 const DEVICE_SOURCE_READ_UNFOCUSED: Duration = Duration::from_secs(15);
 const DEVICE_SOURCE_READ_IDLE: Duration = Duration::from_secs(30);
 /// How often it tries again after a read failed.
 const DEVICE_SOURCE_READ_FAILED: Duration = Duration::from_secs(30);
+/// How often it reads what a device reports the changes of, for what no
+/// watcher sees, such as a new ignored file.
+const DEVICE_SOURCE_READ_WATCHED: Duration = Duration::from_secs(5 * 60);
 
 /// Additional worktree source-control models kept live for open inspectors
 /// viewing worktrees other than the window's primary bound worktree
@@ -54,7 +58,9 @@ impl InspectorSources {
         Some((entry.model, needs_reload))
     }
 
-    pub(super) fn store_demoted(&mut self, key: ActiveWorktreeKey, model: SourceControlModel) {
+    pub(super) fn store_demoted(&mut self, key: ActiveWorktreeKey, mut model: SourceControlModel) {
+        // The panel's next binding refuses the page this one waits for.
+        model.abandon_history_page();
         if let Some(existing) = self.entries.remove(&key)
             && let Some(cancel) = existing.cancel
         {
@@ -190,12 +196,12 @@ impl Cagents {
             Err(error) => {
                 self.replace_source_control(SourceControlModel::failed(key, error));
                 self.cancel_branch_changes();
-                // A device's Changes are only read on a timer, so a device
-                // that could not be read once is tried again later.
-                if crate::device::is_remote() {
-                    self.schedule_device_source_read();
-                }
-                return ControlFlow::Continue(Task::none());
+                // A device that could not be read once is tried again later.
+                return ControlFlow::Continue(if crate::device::is_remote() {
+                    self.schedule_device_source_read()
+                } else {
+                    Task::none()
+                });
             }
         };
         let Some(snapshot) = model.source_snapshot().cloned() else {
@@ -237,17 +243,14 @@ impl Cagents {
         {
             return self.reload_source_control(&key);
         }
-        // With no watcher on a device's files, its shown Changes or Files
-        // are read again on a timer instead.
         if crate::device::is_remote() {
-            self.schedule_device_source_read();
+            return self.schedule_device_source_read();
         }
         Task::none()
     }
 
-    /// Settles a read of a folder project. A device's folder has no watcher,
-    /// so it is listed again on the timer that keeps a device's Changes
-    /// current, slowing down while it stays as it was.
+    /// Settles a read of a folder project, which a device keeps current as
+    /// it does its Changes.
     pub(super) fn device_folder_read(&mut self, changed: bool) -> Task<Message> {
         if !crate::device::is_remote() {
             return Task::none();
@@ -256,19 +259,26 @@ impl Cagents {
             .source_reload
             .read_finished(Instant::now(), changed);
         self.refresh_ui.device_source_poll.finished(changed);
-        self.schedule_device_source_read();
-        Task::none()
+        self.schedule_device_source_read()
     }
 
-    /// Owes the shown Changes or Files of a device's checkout another read,
-    /// unless a read or a change is under way that reads it anyway. Quiet
-    /// checkouts gradually give the device more time between reads.
-    fn schedule_device_source_read(&mut self) {
+    /// Has the device report changes to the shown Changes or Files, and owes
+    /// them another read for when it doesn't: soon at first, then less often
+    /// while nothing changes, and rarely once it reports.
+    pub(super) fn schedule_device_source_read(&mut self) -> Task<Message> {
         if !self.workspace_shown() {
             self.reset_device_source_poll();
             self.refresh_ui.source_reload.forget();
-            return;
+            self.refresh_ui.device_source_watch.release();
+            return Task::none();
         }
+        let watch = self.follow_device_sources();
+        self.owe_device_source_read();
+        watch
+    }
+
+    /// Unless a read or a change is under way that reads it anyway.
+    fn owe_device_source_read(&mut self) {
         if self.refresh_ui.source_cancel.is_some() || self.refresh_ui.source_reload.due().is_some()
         {
             return;
@@ -281,10 +291,9 @@ impl Cagents {
         else {
             return;
         };
-        // A folder project's filter walks up to DEVICE_FOLDER_SEARCH_FOLDERS
-        // folders on the device. Its results stand until the filter changes
-        // or the window regains focus rather than being walked again each
-        // poll.
+        // A folder project's filter searches all of it. Its results stand
+        // until the filter changes or the window regains focus rather than
+        // being searched for again each time.
         if source
             .folder_listing()
             .is_some_and(|listing| !listing.query.is_empty())
@@ -293,6 +302,8 @@ impl Cagents {
         }
         let wait = if matches!(source.data_state, sidebar::SidebarDataState::Error(_)) {
             DEVICE_SOURCE_READ_FAILED
+        } else if self.refresh_ui.device_source_watch.reports() {
+            DEVICE_SOURCE_READ_WATCHED
         } else {
             self.refresh_ui
                 .device_source_poll
@@ -301,10 +312,9 @@ impl Cagents {
         self.refresh_ui.source_reload.poll(Instant::now() + wait);
     }
 
-    /// Searches a device's folder once typing in its filter pauses. Each
-    /// search asks the device for up to [`DEVICE_FOLDER_SEARCH_FOLDERS`](crate::device_folders::DEVICE_FOLDER_SEARCH_FOLDERS)
-    /// folders, so one per keystroke would keep it listing for queries
-    /// already replaced. The panel shows it is searching meanwhile.
+    /// Searches a device's folder once typing in its filter pauses, so that
+    /// it isn't kept searching for queries already replaced. The panel shows
+    /// it is searching meanwhile.
     pub(super) fn settle_device_folder_search(&mut self, key: &ActiveWorktreeKey) {
         if !self.source_control_is_bound(key) {
             return;
@@ -344,6 +354,9 @@ impl Cagents {
                 .is_some_and(|listing| !listing.query.is_empty())
         {
             self.refresh_ui.source_reload.poll(now);
+        } else if self.refresh_ui.device_source_watch.reports() {
+            // What is shown is current, or its read is owed already.
+            return;
         }
         let delay = if regained_focus {
             Duration::ZERO
@@ -757,6 +770,7 @@ impl Cagents {
             }
         };
         self.sidebar_state.retain_picked_changes(&entry.model);
+        self.sidebar_state.adopt_operation_message(&entry.model);
         if let Some(status) = status {
             self.apply_worktree_status(&key, &status);
         }
@@ -1203,6 +1217,7 @@ mod tests {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            upstream_others: None,
             created_base: None,
         }
     }
@@ -1705,6 +1720,54 @@ mod tests {
         assert!(app.refresh_ui.source_cancel.is_none());
     }
 
+    /// The base branch shows its history in place of the Branch view it isn't
+    /// offered. An open inspector loads that as it does a chosen History,
+    /// rather than saying nobody has.
+    #[test]
+    fn a_clean_base_branch_loads_the_history_it_shows() {
+        use super::super::context_sections::{Section, WorkspaceView};
+
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().expect("fixture has a focused card");
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        app.context_sections.workspace_view = WorkspaceView::SourceControl;
+        app.context_sections.set_open(Section::Workspace, true);
+        drop(app.rebind_source_control());
+        let key = app.sidebar_state.active_worktree().cloned().expect("bound");
+        app.cancel_source_read();
+        let clean = |branch| {
+            let mut snapshot = snapshot();
+            snapshot.status.entries.clear();
+            let mut source = SourceControlModel::ready(key.clone(), &snapshot);
+            source.head_oid = Some("1".repeat(40).into());
+            source.branch_changes = branch;
+            source
+        };
+        app.sidebar_state.apply(&SidebarAction::SetChangesTab {
+            key: key.clone(),
+            tab: sidebar::ChangesTab::Branch,
+        });
+        app.sidebar_model.source_control = Some(clean(sidebar::BranchChanges::OnBase));
+        drop(app.rebind_source_control());
+        assert!(
+            !source(&app).history_requested(),
+            "nothing is loaded for a closed inspector"
+        );
+
+        drop(app.update(Message::TogglePaneInspector(card)));
+        app.settle_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert!(source(&app).history_requested());
+
+        // A Branch view with something to say stays, and loads no history.
+        app.sidebar_model.source_control = Some(clean(sidebar::BranchChanges::Unavailable(
+            "Waiting for a branch read",
+        )));
+        drop(app.rebind_source_control());
+        assert!(!source(&app).history_requested());
+    }
+
     /// An unchanged answer stands as is for Changes. For Files it rebuilds
     /// from the kept snapshot with the ignored listing cleared, because the
     /// worker lists ignored folders again and the digest never covered
@@ -1788,6 +1851,31 @@ mod tests {
         sources.entries.get_mut(&key_b).unwrap().dirty = true;
         let (_, needs_reload) = sources.take_model(&key_b).expect("promoted");
         assert!(needs_reload);
+    }
+
+    /// The page a demoted model waits for is refused when it arrives, so the
+    /// inspector still showing it has to be free to ask again.
+    #[test]
+    fn demoting_a_model_forgets_the_history_page_it_waits_for() {
+        let mut sources = InspectorSources::default();
+        let key = ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/wt"),
+        };
+        let mut first = SourceControlModel::ready(key.clone(), &snapshot());
+        first.mark_history_requested();
+        sources.store_demoted(key.clone(), first);
+        let model = &sources.entries[&key].model;
+        assert!(!model.history_loading && !model.history_requested());
+
+        // A later page is asked for again by its button, not by itself.
+        let mut later = SourceControlModel::ready(key.clone(), &snapshot());
+        later.append_history(&[]);
+        later.mark_history_requested();
+        sources.store_demoted(key.clone(), later);
+        let model = &sources.entries[&key].model;
+        assert!(!model.history_loading && model.history_requested());
     }
 
     #[test]

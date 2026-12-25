@@ -280,18 +280,17 @@ impl Cagents {
             }
         }
         self.register_channel_card(id);
-        let update = match self.workspace.add_card(
-            WorkspaceCard::new(id, title, CardWidth::Fraction(width))
-                .expect("utility card has a valid width"),
-            index,
-            true,
-        ) {
-            Ok(update) => update,
-            Err(error) => {
-                self.report_strip_error(StripAttempt::Open, Some(id), &error);
-                return Task::none();
-            }
-        };
+        let update =
+            match self
+                .workspace
+                .add_card(WorkspaceCard::from_saved(id, &title, width), index, true)
+            {
+                Ok(update) => update,
+                Err(error) => {
+                    self.report_strip_error(StripAttempt::Open, Some(id), &error);
+                    return Task::none();
+                }
+            };
         // Leaving a channel takes nothing out of its view, which never held
         // the pane: this moves only where the window shows it.
         self.apply_viewport(update, true, DurableChange::Navigation)
@@ -750,10 +749,15 @@ impl Cagents {
     }
 
     /// Commits the pane's drafts when focus leaves it, so an edit is never
-    /// left pending behind a pane the user has moved on from.
+    /// left pending behind a pane the user has moved on from. A change
+    /// reported as saved is old news on leaving the pane or coming back.
     pub(super) fn flush_settings_on_blur(&mut self) -> Task<Message> {
         let focused = self.settings_card_focused();
-        let blurred = std::mem::replace(&mut self.settings_ui.pane_focused, focused) && !focused;
+        let was_focused = std::mem::replace(&mut self.settings_ui.pane_focused, focused);
+        if was_focused != focused {
+            self.settings_ui.dismiss_saved();
+        }
+        let blurred = was_focused && !focused;
         if blurred {
             self.flush_settings_drafts()
         } else {
@@ -1373,13 +1377,17 @@ impl Cagents {
         self.settings_persistence.kept_copy = None;
         let (_, write_blocked) = self.settings_persistence.before_reset.take()?;
         self.settings_write_blocked = write_blocked;
+        let new_chats = self.new_chat_defaults();
         let previous = std::mem::replace(&mut self.settings, settings?);
         self.refresh_settings_draft();
-        Some(self.synchronize_settings(&previous))
+        let effects = self.synchronize_settings(&previous);
+        let chats = self.new_chat_defaults_changed(&new_chats);
+        Some(Task::batch([effects, chats]))
     }
 
     pub(super) fn reset_settings_keeping(&mut self, kept: Option<PathBuf>) -> Task<Message> {
         self.settings_persistence.kept_copy = kept;
+        let new_chats = self.new_chat_defaults();
         let previous = std::mem::take(&mut self.settings);
         // A second reset asked for while the first is still being saved goes
         // back to what was there before either.
@@ -1393,7 +1401,8 @@ impl Cagents {
         let save = self.save_settings_task(true);
         self.refresh_settings_feedback();
         let effects = self.synchronize_settings(&previous);
-        Task::batch([save, effects])
+        let chats = self.new_chat_defaults_changed(&new_chats);
+        Task::batch([save, effects, chats])
     }
 }
 

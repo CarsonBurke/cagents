@@ -1,5 +1,9 @@
 use super::*;
-use view::{resume_reaches, resume_warning};
+use cagents_conversation_history::{
+    remote::Unheard,
+    wire::{Heard, Messages, Passage},
+};
+use view::{Search, resume_reaches, resume_warning};
 
 /// As a scan finds conversations, the counts climb, and the segments
 /// keep their place rather than shuffling along the bar.
@@ -2118,7 +2122,7 @@ fn the_keyboard_scrolls_the_list_it_builds_to_the_selection() {
         press(&mut app, keyboard::key::Named::PageDown);
     }
     let selected = app.resume_ui.selected_index();
-    assert_eq!(selected, 320);
+    assert_eq!(selected, 40 * view::ROWS.page(viewport));
     let scroll = app.resume_ui.results.offset();
     let top = view::ROWS.top(selected);
     assert!(
@@ -2706,18 +2710,12 @@ fn recovering_an_inert_queue_checkpoints_the_exact_origin_across_reload() {
         app.durable.returned_chat_queues[&entry.card][&key],
         Some(inert)
     );
-    let now = unix_millis();
+    // The record of returning it ages out with the entry it is kept on.
     let drafts = &mut Arc::make_mut(&mut app.durable).kept_chat_drafts;
-    for index in 0..=crate::model::KeptChatDraft::LIMIT {
-        drafts.insert(
-            CardId::new(),
-            crate::model::KeptChatDraft {
-                text: format!("independent draft {index}"),
-                closed_at_unix_ms: now + index as i64,
-                ..Default::default()
-            },
-        );
-    }
+    let kept = drafts
+        .get_mut(&entry.card)
+        .expect("the returned queue leaves its receipt");
+    kept.closed_at_unix_ms -= crate::model::KeptChatDraft::RETENTION_MS + 1;
     let snapshot = app.persistent_workspace();
     let boot = crate::model::BootId::new("fixture-boot");
     let path = directory.path().join("state.sqlite3");
@@ -2736,10 +2734,6 @@ fn recovering_an_inert_queue_checkpoints_the_exact_origin_across_reload() {
 
     let store = crate::persistence::StateStore::open(&path, boot).unwrap();
     let read = store.load_workspace(snapshot.id, None).unwrap().unwrap();
-    assert_eq!(
-        read.kept_chat_drafts.len(),
-        crate::model::KeptChatDraft::LIMIT
-    );
     assert!(!read.kept_chat_drafts.contains_key(&entry.card));
     assert_eq!(read.returned_chat_queues[&entry.card][&key], None);
     let original = store
@@ -2862,6 +2856,55 @@ fn direct_history_resume_starts_an_ordinary_successor_when_the_local_daemon_is_s
             assert!(app.reopen_failed(card), "{case}");
             assert!(!app.chat_start_began(card), "{case}");
         }
+    }
+}
+
+/// Reopening a chat whose agent the service may still hold starts a stopped
+/// service on this computer. A device's service isn't this one's to start.
+#[test]
+fn a_kept_chat_reopened_while_the_local_service_is_stopped_starts_it() {
+    for local in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = crate::daemon::RuntimePaths {
+            directory: directory.path().into(),
+            socket: directory.path().join("daemon.sock"),
+            lock: directory.path().join("cagentsd.lock"),
+        };
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.resume_saved_conversation(retained(directory.path())));
+        let (card, _) = reopening(&app);
+        assert!(!app.resume_ui.reopening[&card].direct_history);
+
+        let (asked, started) = std::sync::mpsc::channel();
+        let expected = paths.socket.clone();
+        let task = app.prepare_reopening_at(
+            card,
+            move || Ok((paths.socket.clone(), local.then_some(paths))),
+            move |socket| {
+                asked.send(socket.to_path_buf()).unwrap();
+                Err("The service did not start".into())
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut output = iced::runtime::task::into_stream(task).unwrap();
+        let message = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), output.next())
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        let iced::runtime::Action::Output(cosmic::Action::App(Message::ResumeConversation(action))) =
+            message
+        else {
+            panic!("expected the result of the preparation");
+        };
+        drop(app.update_resume(action));
+        assert_eq!(started.try_recv().ok(), local.then_some(expected));
+        assert!(app.reopen_failed(card));
+        assert!(!app.chat_start_began(card));
     }
 }
 
@@ -3347,10 +3390,11 @@ fn the_keyboard_reaches_every_row() {
         (0..120).map(|_| saved(directory.path())).collect(),
     );
     assert_eq!(app.resume_ui.visible.len(), 120);
-    for _ in 0..12 {
+    let page = view::ROWS.page(view::FIRST_VIEW);
+    for _ in 0..10 {
         press(&mut app, Named::PageDown);
     }
-    assert_eq!(app.resume_ui.selected_index(), 12 * PAGE_STEP);
+    assert_eq!(app.resume_ui.selected_index(), 10 * page);
     while app.resume_ui.selected_index() < 110 {
         press(&mut app, Named::ArrowDown);
     }
@@ -3359,10 +3403,18 @@ fn the_keyboard_reaches_every_row() {
     }
     assert_eq!(app.resume_ui.selected_index(), 119, "and stops at the last");
     press(&mut app, Named::PageUp);
-    assert_eq!(app.resume_ui.selected_index(), 119 - PAGE_STEP);
+    assert_eq!(app.resume_ui.selected_index(), 119 - page);
     press(&mut app, Named::ArrowDown);
     press(&mut app, Named::ArrowUp);
-    assert_eq!(app.resume_ui.selected_index(), 119 - PAGE_STEP);
+    assert_eq!(app.resume_ui.selected_index(), 119 - page);
+    // With nothing typed, Home and End are the list's; with text, the field's.
+    press(&mut app, Named::Home);
+    assert_eq!(app.resume_ui.selected_index(), 0);
+    press(&mut app, Named::End);
+    assert_eq!(app.resume_ui.selected_index(), 119);
+    app.resume_ui.query = "typed".into();
+    press(&mut app, Named::Home);
+    assert_eq!(app.resume_ui.selected_index(), 119);
 }
 
 /// Focus stays in the search while the keys move the selection, so the
@@ -3453,7 +3505,10 @@ fn the_search_names_the_chosen_conversation_to_assistive_technologies() {
     press(&mut app, Named::PageDown);
     press(&mut app, Named::PageDown);
     press(&mut app, Named::ArrowDown);
-    assert_eq!(app.resume_ui.selected_index(), 2 * PAGE_STEP + 1);
+    assert_eq!(
+        app.resume_ui.selected_index(),
+        2 * view::ROWS.page(400.0) + 1
+    );
     check(&app);
 }
 
@@ -3605,9 +3660,149 @@ fn an_empty_list_denies_no_chat_while_chats_are_still_being_read() {
     );
 
     app.resume_ui.indexing = None;
+    assert_eq!(
+        app.resume_empty_reason(),
+        "No chats match “zzzz” yet. Still looking…"
+    );
+    hears(&mut app, Vec::new(), false);
     assert_eq!(app.resume_empty_reason(), "No chats match “zzzz”.");
     let _ = app.update_resume(Action::Query(String::new()));
     assert_eq!(app.resume_empty_reason(), "No chats in shop yet.");
+}
+
+/// Choosing a chat that runs in a terminal of this window goes to that
+/// terminal, so its row says it is open, however the row was found. One whose
+/// agent ended there is not.
+#[test]
+fn a_chat_running_in_a_terminal_here_is_listed_as_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = saved(directory.path());
+    let mut seed = entry.session.clone();
+    seed.launch.session_id = None;
+    let mut transcript = found(directory.path(), "Found", 5);
+    let mut summary = (*transcript.summary).clone();
+    summary.id = entry.session.launch.session_id.clone().unwrap();
+    transcript.summary = Arc::new(summary);
+    let recipe = entry.session.launch.terminal_recipe().unwrap();
+    let source = crate::app::terminal_session_with_id(recipe, TerminalId::new());
+    drop(app.insert_terminal_card(source, None));
+    let terminal = app.workspace.focused().unwrap();
+    app.cards.insert(terminal, CardRuntime::Completed);
+    app.set_presence(terminal, Exposure::Visible, Residency::Hibernated);
+
+    for ended in [false, true] {
+        if ended {
+            let CardKind::Terminal(session) = &mut app.card_state_mut(terminal).unwrap().kind
+            else {
+                unreachable!();
+            };
+            session.continuity = TerminalContinuity::Exited {
+                last_exit: crate::model::TerminalExit {
+                    code: Some(0),
+                    signal: None,
+                    occurred_at_unix_ms: 1,
+                },
+            };
+        }
+        assert_eq!(
+            app.existing_conversation_card(&entry.session, None),
+            (!ended).then_some(terminal)
+        );
+        for from_history in [false, true] {
+            let generation = reopen(&mut app);
+            let entries = if from_history {
+                Vec::new()
+            } else {
+                vec![entry.clone()]
+            };
+            let _ = app.update_resume(Action::Indexed(
+                generation,
+                Progress::saved(entries, vec![seed.clone()]),
+            ));
+            if from_history {
+                let _ = app.update_resume(Action::Indexed(
+                    generation,
+                    Progress::Found {
+                        conversations: vec![transcript.clone()],
+                        titles: Vec::new(),
+                        matched: Vec::new(),
+                        read: 1,
+                    },
+                ));
+            }
+            let [row] = &app.resume_ui.rows[..] else {
+                panic!("one row lists the chat")
+            };
+            assert_eq!(row.open, !ended, "from history: {from_history}");
+            assert!(!row.elsewhere);
+        }
+    }
+}
+
+/// Choosing a chat whose waiting messages were kept opens them as a new draft,
+/// so its row doesn't say open while a terminal runs the conversation itself.
+#[test]
+fn a_kept_queue_is_not_listed_as_open_beside_its_running_terminal() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let kept = retained(directory.path());
+    let queued = chat::QueuedMessage::new("archived".into(), "Review the saved change".into());
+    assert!(app.keep_reopened_queue(
+        kept.card,
+        &kept.session,
+        &chat::ExitedQueue {
+            messages: vec![queued],
+            account_scope: None,
+            confirmed_session: kept.session.launch.session_id.clone(),
+        },
+    ));
+    let ordinary = saved(directory.path());
+    let recipe = ordinary.session.launch.terminal_recipe().unwrap();
+    let source = crate::app::terminal_session_with_id(recipe, TerminalId::new());
+    drop(app.insert_terminal_card(source, None));
+    let terminal = app.workspace.focused().unwrap();
+    app.cards.insert(terminal, CardRuntime::Completed);
+    app.set_presence(terminal, Exposure::Visible, Residency::Hibernated);
+
+    let mut seed = ordinary.session.clone();
+    seed.launch.session_id = None;
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![kept.clone(), ordinary.clone()], vec![seed]),
+    ));
+    let open = |card| {
+        app.resume_ui
+            .rows
+            .iter()
+            .find(|row| row.card == card)
+            .expect("both are listed")
+            .open
+    };
+    assert!(!open(kept.card));
+    assert!(open(ordinary.card));
+}
+
+/// Two chats in one folder that their agent hasn't named are two chats:
+/// reopening one never goes to the other.
+#[test]
+fn an_unnamed_chat_is_open_only_in_its_own_pane() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let open = super::super::chat_ui::tests::live_chat_in(
+        &mut app,
+        Provider::Claude,
+        directory.path(),
+        None,
+    );
+    let CardKind::Chat(unnamed) = app.card_state(open).unwrap().kind.clone() else {
+        unreachable!()
+    };
+    assert_eq!(app.existing_conversation_card(&unnamed, None), Some(open));
+    let mut other = unnamed;
+    other.id = TerminalId::new();
+    assert_eq!(app.existing_conversation_card(&other, None), None);
 }
 
 /// Resuming a chat another window has open is refused, so its row says where
@@ -3657,7 +3852,7 @@ fn search_ranks_the_title_over_what_was_said_over_a_loose_match() {
         row("Unrelated", "", 0),
     ];
     let titles = |rows: &[Row], query: &str| {
-        let (visible, _) = resume_matches(rows, query, None, None);
+        let (visible, _) = resume_matches(rows, query, &heard::Listening::default(), None, None);
         visible
             .into_iter()
             .map(|index| rows[index].title.clone())
@@ -3715,24 +3910,15 @@ fn a_loose_match_is_listed_only_when_no_chat_has_the_word() {
         roots: vec![here.into()],
         worktree: None,
     };
+    let matches = |rows: &[Row], query: &str, scope: Option<&Scope>| {
+        resume_matches(rows, query, &heard::Listening::default(), scope, None)
+    };
     let mut rows = vec![row(here, "Port a rewrite")];
-    assert_eq!(
-        resume_matches(&rows, "port", Some(&scope), None),
-        (vec![0], [0, 1, 1])
-    );
-    assert_eq!(
-        resume_matches(&rows, "prt", Some(&scope), None),
-        (vec![0], [0, 1, 1])
-    );
+    assert_eq!(matches(&rows, "port", Some(&scope)), (vec![0], [0, 1, 1]));
+    assert_eq!(matches(&rows, "prt", Some(&scope)), (vec![0], [0, 1, 1]));
     rows.push(row(there, "Read the prt file"));
-    assert_eq!(
-        resume_matches(&rows, "prt", Some(&scope), None),
-        (vec![], [0, 0, 1])
-    );
-    assert_eq!(
-        resume_matches(&rows, "prt", None, None),
-        (vec![1], [0, 0, 1])
-    );
+    assert_eq!(matches(&rows, "prt", Some(&scope)), (vec![], [0, 0, 1]));
+    assert_eq!(matches(&rows, "prt", None), (vec![1], [0, 0, 1]));
 }
 
 /// The row the reader chose stays the one Enter resumes when a chat that has
@@ -3788,6 +3974,233 @@ fn a_chosen_loose_match_stays_chosen_when_a_chat_with_the_word_arrives() {
     let _ = app.update_resume(Action::Reach(Reach::Everywhere));
     assert_eq!(listed(&app), ["Open a prt file", "Read the prt file"]);
     assert_eq!(app.resume_ui.counts, [0, 1, 2]);
+}
+
+/// An open picker listing a chat for each of `titles`, the newest first.
+fn searching(directory: &Path, titles: &[&str]) -> Cagents {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    app.resume_ui.rows = titles
+        .iter()
+        .zip((1..=100).rev())
+        .map(|(title, at)| {
+            let found = found(directory, title, at);
+            Row::found(found, Provider::Claude, String::new(), "project".into())
+        })
+        .collect();
+    app.refilter_resume();
+    app
+}
+
+/// `line` as said by the agent in the chat titled `title`, which has all of a
+/// query of `words` words.
+fn said_in(app: &Cagents, title: &str, words: u32, line: &str) -> Heard {
+    let mut rows = app.resume_ui.rows.iter();
+    let row = rows.find(|row| row.title == title).unwrap();
+    Heard {
+        provider: row.provider,
+        conversation: row.conversation().unwrap().into(),
+        words: (1 << words) - 1,
+        whole: true,
+        together: true,
+        passages: vec![Passage {
+            by_reader: false,
+            text: line.into(),
+        }],
+    }
+}
+
+fn hears(app: &mut Cagents, heard: Vec<Heard>, reading: bool) {
+    let messages = Messages {
+        heard,
+        read: 50,
+        total: 100,
+        reading,
+        failed: false,
+    };
+    let question = app.resume_ui.listening.question();
+    let _ = app.update_resume(Action::Heard(question, Ok(messages)));
+}
+
+fn listed(app: &Cagents) -> Vec<&str> {
+    let state = &app.resume_ui;
+    let rows = state.visible.iter().map(|&index| &state.rows[index]);
+    rows.map(|row| row.title.as_str()).collect()
+}
+
+/// The rows keep the start of what was asked and the last reply. The daemon
+/// tells of the rest a moment after the reader stops typing.
+#[test]
+fn a_chat_is_found_by_what_was_said_in_the_middle_of_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Sweep warnings", "Port a rewrite"]);
+    let _ = app.update_resume(Action::Query("Marmalade".into()));
+    let earlier = app.resume_ui.listening.question();
+    let _ = app.update_resume(Action::Query("Marmalade  clause".into()));
+    assert!(listed(&app).is_empty());
+    assert!(app.resume_ui.listening.pending());
+
+    let line = "It is the marmalade clause that fails";
+    let told = said_in(&app, "Port a rewrite", 2, line);
+    let late = Messages {
+        heard: vec![said_in(&app, "Sweep warnings", 2, "marmalade")],
+        ..Messages::default()
+    };
+    let _ = app.update_resume(Action::Heard(earlier, Ok(late)));
+    assert!(listed(&app).is_empty(), "the reader has typed past it");
+
+    hears(&mut app, vec![told], false);
+    assert_eq!(listed(&app), ["Port a rewrite"]);
+    assert!(!app.resume_ui.listening.pending());
+    let state = &app.resume_ui;
+    let row = state.selected_row().unwrap();
+    let search = Search::of(state).unwrap();
+    assert_eq!(search.passage(row).as_deref(), Some(line));
+    let summary = row.summary.as_deref().unwrap();
+    assert_eq!(
+        search.said_beside(row, summary, &[]),
+        Some((false, line.to_owned()))
+    );
+    assert_eq!(search.said_beside(row, summary, &[line]), None);
+
+    // Until the next answer, what was told answers for itself.
+    let _ = app.update_resume(Action::Query("clause that".into()));
+    assert_eq!(listed(&app), ["Port a rewrite"]);
+    let _ = app.update_resume(Action::Query("clause that passes".into()));
+    assert!(listed(&app).is_empty());
+    let _ = app.update_resume(Action::Query(String::new()));
+    assert_eq!(listed(&app), ["Sweep warnings", "Port a rewrite"]);
+}
+
+/// More is found while the daemon still reads, but the chat the reader has
+/// highlighted stays the one Enter opens.
+#[test]
+fn what_is_heard_later_does_not_move_the_choice() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Sweep warnings", "Port a rewrite"]);
+    let _ = app.update_resume(Action::Query("clause".into()));
+    let first = said_in(&app, "Port a rewrite", 1, "a clause");
+    let second = said_in(&app, "Sweep warnings", 1, "another clause");
+    hears(&mut app, vec![first.clone()], true);
+    assert_eq!(listed(&app), ["Port a rewrite"]);
+    let listening = &app.resume_ui.listening;
+    assert!(listening.pending());
+    assert_eq!(
+        listening.progress().as_deref(),
+        Some("still reading chats, 50%")
+    );
+
+    hears(&mut app, vec![first, second.clone()], false);
+    assert_eq!(listed(&app), ["Port a rewrite", "Sweep warnings"]);
+    let chosen = app.resume_ui.selected_row().unwrap();
+    assert_eq!(chosen.title, "Port a rewrite");
+    assert_eq!(app.resume_ui.listening.progress(), None);
+
+    let asked = app.resume_ui.listening.question();
+    let _ = app.update_resume(Action::Close);
+    let late = Messages {
+        heard: vec![second],
+        ..Messages::default()
+    };
+    let _ = app.update_resume(Action::Heard(asked, Ok(late)));
+    assert!(!app.resume_ui.open);
+    assert!(!app.resume_ui.listening.pending());
+}
+
+/// The best is on top when the answer comes at once. Once the reader can have
+/// looked at the list, the row they see highlighted keeps its place and the
+/// best come right after it.
+#[test]
+fn an_answer_ranks_the_chats_around_the_one_highlighted() {
+    let directory = tempfile::tempdir().unwrap();
+    let titles = ["Sweep warnings", "Port a rewrite", "Part of the plan"];
+    let mut app = searching(directory.path(), &titles);
+    let chosen = |app: &Cagents| app.resume_ui.selected_row().unwrap().title.clone();
+    let told = |title| said_in(&app, title, 1, "ask claude");
+    let (port, part) = (told(titles[1]), told(titles[2]));
+    let late = part.clone();
+    // The agent of all three.
+    let _ = app.update_resume(Action::Query("claude".into()));
+    assert_eq!(listed(&app), titles);
+    // At once, however slow the test runs.
+    app.resume_ui.listening.typed = Some(Instant::now() + std::time::Duration::from_secs(60));
+    hears(&mut app, vec![part.clone()], true);
+    assert_eq!(listed(&app), [titles[2], titles[0], titles[1]]);
+    assert_eq!(chosen(&app), titles[2]);
+
+    hears(&mut app, vec![port.clone(), part], true);
+    assert_eq!(listed(&app), [titles[2], titles[1], titles[0]]);
+    assert_eq!(chosen(&app), titles[2]);
+    press(&mut app, keyboard::key::Named::ArrowDown);
+    press(&mut app, keyboard::key::Named::ArrowDown);
+    hears(&mut app, vec![port.clone()], false);
+    assert_eq!(listed(&app), [titles[1], titles[2], titles[0]]);
+    assert_eq!(chosen(&app), titles[0]);
+
+    // An answer that took long finds the reader looking at the list.
+    let _ = app.update_resume(Action::Query("claud".into()));
+    assert_eq!(chosen(&app), titles[1]);
+    app.resume_ui.listening.typed = None;
+    hears(&mut app, vec![late], false);
+    assert_eq!(listed(&app), [titles[1], titles[2], titles[0]]);
+    assert_eq!(chosen(&app), titles[1]);
+}
+
+/// What was found stays listed while the daemon can't be asked.
+#[test]
+fn a_question_that_failed_keeps_what_was_heard() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Sweep warnings", "Port a rewrite"]);
+    let _ = app.update_resume(Action::Query("clause".into()));
+    let told = said_in(&app, "Port a rewrite", 1, "a clause");
+    hears(&mut app, vec![told.clone()], true);
+    let question = app.resume_ui.listening.question();
+    let _ = app.update_resume(Action::Heard(question, Err(Unheard::Failed)));
+    assert_eq!(listed(&app), ["Port a rewrite"]);
+    assert_eq!(app.resume_unlisted().len(), 1);
+    hears(&mut app, vec![told], false);
+    assert_eq!(listed(&app), ["Port a rewrite"]);
+    assert!(app.resume_unlisted().is_empty());
+}
+
+#[test]
+fn a_search_that_could_not_hear_everything_says_so() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Sweep warnings"]);
+    let _ = app.update_resume(Action::Query("sweep".into()));
+    let question = app.resume_ui.listening.question();
+    let _ = app.update_resume(Action::Heard(question, Err(Unheard::Outdated)));
+    assert_eq!(listed(&app), ["Sweep warnings"]);
+    assert_eq!(
+        app.resume_unlisted(),
+        ["Only titles and excerpts were searched. Restart cagents to search every message."]
+    );
+    let _ = app.update_resume(Action::Query(String::new()));
+    assert!(app.resume_unlisted().is_empty(), "nothing is searched");
+
+    let _ = app.update_resume(Action::Query("sweep".into()));
+    let question = app.resume_ui.listening.question();
+    let _ = app.update_resume(Action::Heard(question, Err(Unheard::Failed)));
+    assert_eq!(
+        app.resume_unlisted(),
+        ["Messages couldn't be searched just now. Trying again…"]
+    );
+    assert!(
+        app.resume_ui.listening.question() > question,
+        "it is asked again"
+    );
+
+    let _ = app.update_resume(Action::Query("sweep warnings".into()));
+    let question = app.resume_ui.listening.question();
+    let failed = Messages {
+        failed: true,
+        ..Messages::default()
+    };
+    let _ = app.update_resume(Action::Heard(question, Ok(failed)));
+    assert_eq!(
+        app.resume_unlisted(),
+        ["Some messages couldn't be searched, so chats may be missing."]
+    );
 }
 
 #[test]
@@ -4179,7 +4592,9 @@ fn an_agent_lists_its_conversations_and_says_which_are_held() {
     // Active this very moment, but held by nothing: no warning.
     assert_eq!(
         resume_warning(&state.rows[0], now, false).as_deref(),
-        Some("Antigravity has it open in another window or terminal now.")
+        Some(
+            "Antigravity is using this chat now, perhaps in another terminal. Resuming it may not work until that ends."
+        )
     );
     assert_eq!(resume_warning(&state.rows[1], now, false), None);
     let outside = state.rows[0].card;

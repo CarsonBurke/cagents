@@ -362,6 +362,39 @@ fn an_agent_is_stopping_only_while_its_stopped_turn_runs() {
     assert_eq!(chat.standing(), Standing::Working);
 }
 
+/// A phone reads the list again only when told to, and a subagent that works
+/// on keeps the activity as it was.
+#[test]
+fn a_phone_is_told_when_a_stop_is_asked_and_when_the_stopped_turn_ends() {
+    use crate::terminal_ipc::MobileWatch;
+    let chat = Helped::new();
+    chat.reports(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+        script.turn = 4;
+    });
+    let _phone = chat.host.lock().unwrap().register_client(1);
+    chat.host.watch_mobile(1, MobileWatch::Sessions).unwrap();
+    let read = || {
+        chat.host
+            .watchers()
+            .mobile_snapshot_started(1, MobileWatch::Sessions)
+    };
+    let told = || chat.host.watchers().mobile_pending(1);
+    read();
+    assert!(!told());
+    crate::host::unfinished::stopping(&chat.host, Some(chat.source.id), &chat.handle, || Ok(()))
+        .unwrap();
+    assert!(told());
+    read();
+    chat.reports(|script| {
+        script.busy = false;
+        script.prompts += 1;
+    });
+    assert!(told());
+    assert_eq!(chat.standing(), Standing::Working);
+}
+
 /// A confirmation to stop the daemon can name what would be lost.
 #[test]
 fn the_daemon_names_the_commands_its_chats_have_running() {

@@ -135,7 +135,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
         ),
         ViewTransition::Connecting => "Connecting to this chat…".into(),
         ViewTransition::Resuming => "Resuming chat…".into(),
-        ViewTransition::Returning => "Returning this chat to its terminal…".into(),
+        ViewTransition::Returning => "Opening this chat in a terminal…".into(),
         ViewTransition::Closing => "Closing this chat…".into(),
         ViewTransition::WaitingForWorkspace => WAITING_FOR_WORKSPACE.into(),
         _ => "Updating this chat…".into(),
@@ -1141,25 +1141,29 @@ impl MainTranscriptShell {
         .center_x(Length::Fill);
         crate::ui_memory::gate(crate::context_tree::keep(
             (self.target, None::<String>),
-            selection::transcript_virtualized(
-                scroll::transcript_observed_with_aliases(
-                    transcript,
+            selection::with_menu(
+                selection::transcript_virtualized(
+                    scroll::transcript_observed_with_aliases(
+                        transcript,
+                        self.target,
+                        None,
+                        Vec::new(),
+                        self.follow_end,
+                        self.aliases.clone(),
+                        self.observed_scroll.clone(),
+                        self.scroll_memory.clone(),
+                        self.restoration_pending,
+                        self.preparing.clone(),
+                        self.find_intent.clone(),
+                        self.history.clone(),
+                    ),
                     self.target,
                     None,
-                    Vec::new(),
-                    self.follow_end,
-                    self.aliases.clone(),
-                    self.observed_scroll.clone(),
-                    self.scroll_memory.clone(),
-                    self.restoration_pending,
-                    self.preparing.clone(),
-                    self.find_intent.clone(),
-                    self.history.clone(),
+                    self.catalog.clone(),
+                    self.request_context,
+                    self.bookmark.clone(),
                 ),
                 self.target,
-                None,
-                self.catalog.clone(),
-                self.request_context,
                 self.bookmark.clone(),
             ),
         ))
@@ -2501,28 +2505,6 @@ fn submit_chord(
     }
 }
 
-/// The editing binding for a word-wise delete chord, or `None` for any other
-/// press.
-///
-/// The default bindings map Ctrl+Backspace (Option+Backspace on macOS) to
-/// deleting one character, so the chord every other text field on the
-/// desktop uses to remove a word silently did the same thing as Backspace
-/// alone. Selecting the word first and then deleting the selection is how the
-/// editor already removes a range, so this needs no new editing primitive.
-/// Delete is included because the two directions are one habit, and on macOS
-/// Command deletes to the line's edge, as it does in every Mac text field.
-fn word_delete(press: &text_editor::KeyPress) -> Option<text_editor::Binding<Message>> {
-    if !matches!(press.status, text_editor::Status::Focused { .. }) {
-        return None;
-    }
-    let motion =
-        crate::repository_widget::text_editor::deletion_motion(press.modifiers, &press.key)?;
-    Some(text_editor::Binding::Sequence(vec![
-        text_editor::Binding::Select(motion),
-        text_editor::Binding::Backspace,
-    ]))
-}
-
 /// `binding`, noting first what it copies or cuts from the composer, with the
 /// images its references name, so a paste into another draft brings them along.
 fn noting_copy(
@@ -3387,7 +3369,7 @@ fn noted_refusal(request: &chat::Request) -> Option<&chat::Choice> {
 pub(super) fn denial_noted(request: &chat::Request, answers: &Answers) -> bool {
     answers
         .get(&(request.id.clone(), chat::DENIAL_NOTE.to_owned()))
-        .is_some_and(|values| values.iter().any(|value| !value.trim().is_empty()))
+        .is_some_and(|value| !value.typed.trim().is_empty())
 }
 
 /// The box a refusal's note is written in.
@@ -3492,7 +3474,6 @@ impl Cagents {
     }
 
     /// Whether `card`'s composer is drawn read-only now.
-    #[cfg(test)]
     pub(in crate::app) fn chat_composer_read_only(&self, card: CardId) -> bool {
         let transitioning = !matches!(self.chat_pane_transition(card), ViewTransition::Idle);
         matches!(
@@ -3571,7 +3552,7 @@ impl Cagents {
                     .into()
             }
             ViewTransition::Returning => {
-                "This chat is going back to its terminal, so it can't take messages here. Your message is kept for when you open it in chat again."
+                "This chat is opening in a terminal, so it can't take messages here. Your message is kept for when you open it in chat again."
                     .into()
             }
             // Start a new conversation closes this one and takes the draft
@@ -3736,6 +3717,7 @@ impl Cagents {
                 runtime
                     .continuing
                     .set(self.chat_ui.continuing_on.contains_key(&card));
+                runtime.has_keyboard.set(self.card_holds_keyboard(card));
                 runtime.left_unfinished(self.left_unfinished(&runtime.session));
                 let reset_controls = self.chat_reset_controls(
                     runtime.session.launch.provider,
@@ -4401,7 +4383,7 @@ fn earlier_history_view(target: Target, loading: bool, blocked: bool) -> Element
 }
 
 /// What a reader has typed or picked so far, keyed by request and field.
-pub(super) type Answers = HashMap<(String, String), Vec<String>>;
+pub(super) type Answers = HashMap<(String, String), FieldValue>;
 
 /// One thing a question asks for: its own prompt, the answers the
 /// provider offered for it, and a box for an answer of the reader's own
@@ -4425,7 +4407,7 @@ fn field_view<'a>(
     with_keys: bool,
 ) -> Element<'a, Message> {
     let field = &request.fields[index];
-    let values = answers.get(&(request.id.clone(), field.id.clone()));
+    let answer = answers.get(&(request.id.clone(), field.id.clone()));
     let mut rows: Vec<Element<'a, Message>> = Vec::new();
     if !field.label.is_empty() {
         rows.push(
@@ -4452,7 +4434,7 @@ fn field_view<'a>(
         );
     }
     for (offered, choice) in field.choices.iter().enumerate() {
-        let selected = values.is_some_and(|values| values.contains(&choice.id));
+        let selected = answer.is_some_and(|answer| answer.chosen.contains(&choice.id));
         let mut label: Vec<Element<'a, Message>> = vec![
             design::body(choice.label.as_str())
                 .width(Length::Fill)
@@ -4515,17 +4497,8 @@ fn field_view<'a>(
             crate::interaction::radio(control, selected)
         });
     }
-    // A field that takes one of its answers and nothing else gets no box to
-    // type in: it would only collect an answer the agent refuses.
-    if !field.choices_only || field.choices.is_empty() {
-        let typed = values
-            .and_then(|values| {
-                values
-                    .iter()
-                    .find(|value| !field.choices.iter().any(|choice| &choice.id == *value))
-            })
-            .map(String::as_str)
-            .unwrap_or("");
+    if field_value::takes_typed(field) {
+        let typed = answer.map_or("", |answer| answer.typed.as_str());
         let request_id = request.id.clone();
         let field_id = field.id.clone();
         // Claude uses the whole question as the field ID and the label as a
@@ -4821,7 +4794,11 @@ fn question_choice_id(
 }
 
 /// The box for an answer of the reader's own to a question's `field`.
-fn question_text_id(target: Target, request: &chat::Request, field: usize) -> widget::Id {
+pub(super) fn question_text_id(
+    target: Target,
+    request: &chat::Request,
+    field: usize,
+) -> widget::Id {
     widget::Id::new(format!("chat.{}.{}.{field}", target.card, request.id))
 }
 
@@ -4837,11 +4814,11 @@ pub(super) fn question_start_id(
         .iter()
         .enumerate()
         .find(|(_, field)| field.id != chat::DENIAL_NOTE)?;
-    let chosen = answers.get(&(request.id.clone(), field.id.clone()));
+    let answer = answers.get(&(request.id.clone(), field.id.clone()));
     let choice = field
         .choices
         .iter()
-        .position(|choice| chosen.is_some_and(|chosen| chosen.contains(&choice.id)))
+        .position(|choice| answer.is_some_and(|answer| answer.chosen.contains(&choice.id)))
         .or_else(|| (!field.choices.is_empty()).then_some(0));
     Some(match choice {
         Some(choice) => question_choice_id(target, request, index, choice),

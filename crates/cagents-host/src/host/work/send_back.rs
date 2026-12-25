@@ -629,8 +629,15 @@ impl<E: ProcessExecutor> Watcher<E> {
                 || standing == Standing::Closed
                 || matches!(
                     standing,
-                    Standing::Idle | Standing::Scheduled | Standing::Exited
-                ) && !waiting.contains(lineage)
+                    Standing::Idle
+                        | Standing::Scheduled
+                        | Standing::Exited
+                        // What it is told is its next try.
+                        | Standing::Failed
+                        | Standing::Crashed
+                        | Standing::CutOff
+                ) && !sessions.is_silent(*lineage)
+                    && !waiting.contains(lineage)
                     && !agent.session.as_ref().is_some_and(held)
                     && registry.unfinished_agent_runs(agent.id)?.is_empty();
             if rests {
@@ -852,7 +859,7 @@ fn post(
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .keep_relayed_message(message)
+        .keep_message_once(message)
         .map_err(|error| error.to_string())?;
     work.store(|store| store.posted(message.id));
     mailbox::wake(host);

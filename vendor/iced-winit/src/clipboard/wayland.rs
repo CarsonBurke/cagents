@@ -14,7 +14,9 @@ use winit::{
     window::Window,
 };
 
-use super::{ControlSender, Kind, ReadResult, report_error};
+use super::{
+    ControlSender, Kind, ReadResult, WriteError, WriteResult, report_error,
+};
 
 pub(super) struct Clipboard(smithay_clipboard::Clipboard<DndSurface>);
 
@@ -93,6 +95,32 @@ impl Clipboard {
             Kind::Standard => self.0.store(contents),
             Kind::Primary => self.0.store_primary(contents),
         }
+    }
+
+    pub(super) fn write_result(
+        &self,
+        contents: String,
+        reply: impl FnOnce(WriteResult) + Send + 'static,
+    ) {
+        self.write_data_result(Text(contents), reply);
+    }
+
+    pub(super) fn write_data_result<
+        D: smithay_clipboard::mime::AsMimeTypes + Send + 'static,
+    >(
+        &self,
+        contents: D,
+        reply: impl FnOnce(WriteResult) + Send + 'static,
+    ) {
+        self.0.store_async(contents, move |result| {
+            reply(result.map_err(|error| {
+                if error.kind() == io::ErrorKind::NotConnected {
+                    return WriteError::Unfocused;
+                }
+                log::warn!("Could not write to the clipboard: {error}");
+                WriteError::Refused
+            }));
+        });
     }
 
     pub(super) fn start_dnd<D: mime::AsMimeTypes + Send + 'static>(

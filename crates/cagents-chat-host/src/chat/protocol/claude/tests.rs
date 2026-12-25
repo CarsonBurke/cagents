@@ -2618,6 +2618,33 @@ fn a_tool_call_reads_whole_only_as_its_single_argument() {
     assert_eq!(read("Edit", json!({"file_path":"src/app.rs"})).1, 0);
 }
 
+/// Another model answering in the chosen one's place is said by name, where
+/// Claude Code gives it.
+#[test]
+fn a_refusal_answered_by_another_model_names_it() {
+    for (fallback, named) in [
+        (json!("claude-other-5"), "claude-other-5"),
+        (Value::Null, "a fallback model"),
+    ] {
+        let mut adapter = Claude::default();
+        let step = adapter
+            .receive(
+                json!({"type":"system","subtype":"model_refusal_fallback","uuid":"switch",
+                "original_model":"claude-chosen-5","fallback_model":fallback}),
+            )
+            .unwrap();
+        assert!(
+            step.events
+                .iter()
+                .any(|event| matches!(event, Event::Item(Item {
+                role: Role::System, content: ItemContent::Text { text, .. }, ..
+            }) if text.ends_with(&format!("is answering with {named}.")))),
+            "{:?}",
+            step.events
+        );
+    }
+}
+
 #[test]
 fn permission_denials_preserve_exact_input_and_advisory_reason() {
     let mut adapter = Claude::default();
@@ -15321,6 +15348,7 @@ fn vcs_notifications_do_not_interrupt_pending_permission_controls() {
             .all(|event| matches!(event, Event::Session { .. }))
             && quiet.writes.is_empty()
     );
+    assert!(adapter.mode_pending());
     let mode = adapter
         .receive(reply(
             change.writes[0]["request_id"].as_str().unwrap(),
@@ -15332,6 +15360,7 @@ fn vcs_notifications_do_not_interrupt_pending_permission_controls() {
             |event| matches!(event, Event::PermissionMode(Some(mode)) if mode == "acceptEdits")
         )
     );
+    assert!(!adapter.mode_pending());
     let approved = adapter
         .command(Command::Answer {
             request_id: "approve-edit".into(),
@@ -19587,6 +19616,78 @@ fn a_stopped_turn_stays_interrupted_once_its_last_decision_is_answered() {
     assert_eq!(last_status(&idle), Some((false, chat::TURN_INTERRUPTED)));
 }
 
+/// A Stop pressed while only a background agent's question is open stops no
+/// turn: the next one, sent with the question still open, works and stops as
+/// usual.
+#[test]
+fn a_stop_beside_an_open_question_never_stops_the_next_turn() {
+    // Claude Code can also say that it waits for the answer, and a courier's
+    // message that an earlier stopped turn took in can still be listed.
+    for (says_so, taken_in) in [(false, false), (true, false), (false, true)] {
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            ..Claude::default()
+        };
+        let first = adapter
+            .send_prompt("first".into(), vec![], PromptMode::Send)
+            .unwrap();
+        let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+        adapter
+            .receive(lifecycle(&first.writes[0]["uuid"], "started"))
+            .unwrap();
+        adapter
+            .receive(approval("background-1", "Bash", json!({"command":"true"})))
+            .unwrap();
+        adapter
+            .receive(json!({"type":"result","uuid":"done","subtype":"success","is_error":false}))
+            .unwrap();
+        if says_so {
+            adapter
+                .receive(json!({"type":"system","subtype":"session_state_changed","state":"requires_action"}))
+                .unwrap();
+        }
+        if taken_in {
+            adapter
+                .submit_prompt("peer".into(), vec![], PromptMode::Steer, true, None)
+                .unwrap();
+            for submission in adapter.submissions.values_mut() {
+                submission.released = true;
+            }
+        }
+        let stop = adapter.command(Command::Interrupt).unwrap();
+        assert_eq!(stop.writes[0]["request"]["subtype"], "interrupt");
+        let accepted = adapter
+            .receive(reply(
+                stop.writes[0]["request_id"].as_str().unwrap(),
+                json!({"still_queued":[]}),
+            ))
+            .unwrap();
+        for step in [&stop, &accepted] {
+            assert_ne!(
+                last_status(step).map(|(_, detail)| detail),
+                Some(chat::TURN_STOPPING),
+                "{says_so} {taken_in}"
+            );
+        }
+
+        let next = adapter
+            .send_prompt("next".into(), vec![], PromptMode::Queue)
+            .unwrap();
+        let started = adapter
+            .receive(lifecycle(&next.writes[0]["uuid"], "started"))
+            .unwrap();
+        assert_eq!(
+            last_status(&started),
+            Some((true, WORKING)),
+            "{says_so} {taken_in}"
+        );
+        let stop = adapter.command(Command::Interrupt).unwrap();
+        assert_eq!(stop.writes[0]["request"]["subtype"], "interrupt");
+        assert_eq!(last_status(&stop), Some((true, chat::TURN_STOPPING)));
+    }
+}
+
 /// An adapter whose turn the reader stopped, acknowledged and settled.
 fn stopped_and_settled() -> Claude {
     let mut adapter = Claude {
@@ -22054,6 +22155,11 @@ fn a_queued_attachment_past_the_retained_room_goes_by_path() {
             .iter()
             .any(|attached| *attached == path)
     );
+    // `/clear` leaves the message queued, so it may still read the file.
+    adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    assert!(adapter.attached_files.contains(&path));
 }
 
 /// A path longer than Claude takes as a document's title gives the title

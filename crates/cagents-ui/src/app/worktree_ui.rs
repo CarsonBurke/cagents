@@ -688,6 +688,9 @@ pub(super) struct WorktreePathIndex {
     /// Every worktree row at each path: a path listed under two projects is a
     /// row of both.
     rows: HashMap<PathBuf, Vec<(ProjectId, WorktreeId)>>,
+    /// Paths whose worktree row went away, so a file left in one is never
+    /// taken for the repository's around it. One listed again is a row first.
+    former: HashSet<PathBuf>,
     /// Counts rebuilds, so what is derived from the maps can tell they moved.
     generation: u64,
 }
@@ -721,8 +724,20 @@ fn path_sources<'a>(
                 project.repository.as_path(),
             )
         });
+        // Panes from before the main checkout was found started in the key.
+        let main = project
+            .is_relocated()
+            .then(|| project.primary_worktree())
+            .and_then(|primary| project.worktrees.iter().find(|row| row.path == primary))
+            .map(|row| {
+                (
+                    PathSource::Worktree(project.id, row.id, row.checkout_birth_time()),
+                    project.repository.as_path(),
+                )
+            });
         folder
             .into_iter()
+            .chain(main)
             .chain(project.worktrees.iter().map(|worktree| {
                 (
                     PathSource::Worktree(project.id, worktree.id, worktree.checkout_birth_time()),
@@ -798,6 +813,11 @@ impl WorktreePathIndex {
                 }
             }
         }
+        for (source, path, _) in &previous {
+            if matches!(source, PathSource::Worktree(..)) && !self.rows.contains_key(path) {
+                self.former.insert(path.clone());
+            }
+        }
         changed
     }
 
@@ -838,6 +858,25 @@ impl WorktreePathIndex {
             self.first_row(ancestor)
                 .map(|(project, _)| (project, ancestor))
         })
+    }
+
+    /// The listed checkout holding `directory`, as [`Self::checkout_of`]
+    /// finds it, but none for a directory in a worktree nested there that is
+    /// gone: one no longer listed, or one `retired` knows.
+    pub(super) fn checkout_holding(
+        &self,
+        directory: &Path,
+        retired: impl Fn(&Path) -> bool,
+    ) -> Option<&Path> {
+        for ancestor in directory.ancestors() {
+            if let Some((checkout, _)) = self.first_row.get_key_value(ancestor) {
+                return Some(checkout);
+            }
+            if self.former.contains(ancestor) || retired(ancestor) {
+                return None;
+            }
+        }
+        None
     }
 
     /// Every worktree row at `path`.
@@ -921,6 +960,57 @@ pub(super) fn worktree_state(
         }),
         existence,
     }
+}
+
+/// Closes the saved row at `project`'s key, which stood for its main checkout
+/// until that was found elsewhere and got a row of its own. The record stays,
+/// so the panes that name the key still belong to this project.
+pub(super) fn retired_key_row(project: &SidebarProject) -> Option<WorktreeState> {
+    let row = project
+        .worktrees
+        .iter()
+        .find(|row| row.path == project.repository)?;
+    Some(WorktreeState {
+        id: row.id,
+        project_id: project.id,
+        generation: 0,
+        path: row.path.clone(),
+        branch: row.branch.clone(),
+        existence: main_checkout_found(),
+    })
+}
+
+fn main_checkout_found() -> Existence {
+    project_ui::removed_existence("main checkout found in its own folder")
+}
+
+/// As [`retired_key_row`], for the restored records of projects whose main
+/// checkout already has a row, returning the ones that changed so they can be
+/// saved.
+pub(super) fn retire_key_rows(
+    projects: &[ProjectState],
+    worktrees: &mut [WorktreeState],
+) -> Vec<WorktreeState> {
+    projects
+        .iter()
+        .filter(|project| project.existence.is_open())
+        .filter_map(|project| {
+            let open =
+                |row: &WorktreeState| row.project_id == project.id && row.existence.is_open();
+            repository_load::saved_primary(
+                project,
+                worktrees
+                    .iter()
+                    .filter(|row| open(row))
+                    .map(|row| row.path.as_path()),
+            )?;
+            let row = worktrees
+                .iter_mut()
+                .find(|row| open(row) && row.path == project.repository)?;
+            row.existence = main_checkout_found();
+            Some(row.clone())
+        })
+        .collect()
 }
 
 /// How a record closes when its checkout left the disk by some other hand: a
@@ -1307,6 +1397,9 @@ impl Cagents {
             }
             return;
         };
+        if let Some(moved) = &mut self.channel_ui.strip_move {
+            moved.note_opened(id, card);
+        }
         let durable = Arc::make_mut(&mut self.durable);
         if let Some(channel) = durable.channels.iter_mut().find(|channel| channel.id == id) {
             if !channel.cards.contains(&card) {
@@ -1324,7 +1417,9 @@ impl Cagents {
     /// its panes too, and the new one with them, when no worktree claims
     /// the directory, as home keeps such panes. An empty window, or a pane
     /// that home cannot hold, opens the directory's view.
-    pub(super) fn new_pane_view(&mut self, directory: &Path) -> Task<Message> {
+    ///
+    /// `None` when the pane can't open now, which the window's notice explains.
+    pub(super) fn new_pane_view(&mut self, directory: &Path) -> Option<Task<Message>> {
         let allow_channel_redirect = self.shared_views.creating_default.is_none();
         self.new_pane_view_with_redirect(directory, allow_channel_redirect)
     }
@@ -1333,31 +1428,36 @@ impl Cagents {
         &mut self,
         directory: &Path,
         allow_channel_redirect: bool,
-    ) -> Task<Message> {
+    ) -> Option<Task<Message>> {
         if self.durable.active_channel.is_some() || self.slots_shown() {
-            return Task::none();
+            return Some(Task::none());
         }
+        // A registered worktree's legacy strip (such as one opened to show
+        // an adopted terminal) refuses new panes; enter its channel, taking
+        // the panes on screen along, so the new pane opens beside them there
+        // instead of failing (#7781). Automatic default/ephemeral panes stay
+        // in the strip they were requested for.
         if let Some(active) = self.active_workspace.clone() {
-            // A registered worktree's legacy strip (such as one opened to show
-            // an adopted terminal) refuses new panes; enter its channel so the
-            // new pane opens there instead of failing (#7781). Automatic
-            // default/ephemeral panes stay in the strip they were requested for.
-            if allow_channel_redirect
-                && let Some(task) = self.open_checkout_channel_for_new_pane(&active)
-            {
-                return task;
+            if allow_channel_redirect {
+                return match self.open_checkout_channel_for_new_pane(&active) {
+                    channel_ui::NewPanePlace::Shown => Some(Task::none()),
+                    channel_ui::NewPanePlace::Channel(scope) => Some(scope),
+                    channel_ui::NewPanePlace::Refused => None,
+                };
             }
-            return Task::none();
+            return Some(Task::none());
         }
         if self.workspace.order().next().is_some() && self.worktree_scope_for(directory).is_none() {
-            return Task::none();
+            return Some(Task::none());
         }
-        if allow_channel_redirect
-            && let Some(task) = self.open_checkout_channel_for_new_pane(directory)
-        {
-            return task;
+        if allow_channel_redirect {
+            match self.open_checkout_channel_for_new_pane(directory) {
+                channel_ui::NewPanePlace::Shown => {}
+                channel_ui::NewPanePlace::Channel(scope) => return Some(scope),
+                channel_ui::NewPanePlace::Refused => return None,
+            }
         }
-        self.select_worktree(directory.to_owned(), false)
+        Some(self.select_worktree(directory.to_owned(), false))
     }
 
     /// Files `card`, just opened while the window shows `view`, in that
@@ -1474,8 +1574,12 @@ impl Cagents {
         {
             // Choosing the channel already open still means going to it: the
             // keyboard returns to its focused pane unless something inside
-            // that pane already holds it.
+            // that pane already holds it. A change nobody asked for chose
+            // nothing, and gives it only where nothing in the window has it.
             return match self.workspace.focused() {
+                Some(_) if self.shows_unasked().is_some() => {
+                    self.focus_pane_keyboard_on_activation()
+                }
                 Some(card) if self.card_holds_keyboard(card) => {
                     self.focus_pane_keyboard_after_press(card)
                 }
@@ -1996,11 +2100,16 @@ impl Cagents {
                         .is_some_and(|physical| {
                             self.worktree_protections.protects_path(&active, physical)
                         });
-                if self.history_workspace() == Some(selected) && worktree_is_missing(&active) {
-                    return self.show_worktree_strip(active, false, DurableChange::Content, true);
-                }
-                self.show_resolved_worktree(active, false, DurableChange::Content, protected)
-                    .1
+                let missing_history =
+                    self.history_workspace() == Some(selected) && worktree_is_missing(&active);
+                self.unasked(|app| {
+                    if missing_history {
+                        app.show_worktree_strip(active, false, DurableChange::Content, true)
+                    } else {
+                        app.show_resolved_worktree(active, false, DurableChange::Content, protected)
+                            .1
+                    }
+                })
             });
         let followed = self.adopt_strip_cards_and_follow();
         let followup = if std::mem::take(&mut self.channel_ui.queued_background_worktree_owners)
@@ -2604,7 +2713,10 @@ impl Cagents {
             return self.install_slots_strip(strip, change);
         }
         self.slots_ui.installed = false;
-        self.install_strip(Self::rebuild_workspace(&scoped), offset, change)
+        let strip = Self::rebuild_workspace(&scoped);
+        self.input_focus.awaiting_pane =
+            (strip.focused().is_none() && self.shows_unasked().is_none()).then(Instant::now);
+        self.install_strip(strip, offset, change)
     }
 
     /// Replaces the strip with `strip`, scrolled to `offset` or else to its
@@ -2778,8 +2890,9 @@ impl Cagents {
             .projects
             .iter()
             .filter_map(|project| {
-                let root = crate::workspace_model::primary_checkout(&project.repository);
+                let root = project.primary_worktree();
                 if !removed.starts_with(root)
+                    && !removed.starts_with(&project.repository)
                     && !project
                         .worktrees
                         .iter()
@@ -2810,7 +2923,12 @@ impl Cagents {
         let removed_scope = self.durable.active_worktree.clone().filter(|scope| {
             let catalogued = self.known_worktree_roots.contains(scope);
             (!worktree_directory_available(scope) && (has_saved_view || catalogued))
-                || (catalogued && self.sidebar_model.worktree_at(scope).is_none())
+                // A Git directory whose checkout was found gives way to it.
+                || (catalogued
+                    && self
+                        .sidebar_model
+                        .worktree_at(scope)
+                        .is_none_or(|key| key.canonical_path != *scope))
         });
         if let Some(scope) = &removed_scope {
             // Retained panes keep their former boundary instead of falling

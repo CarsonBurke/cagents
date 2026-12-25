@@ -26,6 +26,9 @@ pub(super) struct Notes {
     attempt: Option<(String, Answers)>,
     /// Whether that thing was sending the draft.
     pub(super) declined: bool,
+    /// The draft, by its revision, that didn't go because its chat didn't
+    /// connect, where the pane says so elsewhere than here.
+    unconnected: Option<u64>,
     /// The attachment insert the try started, which the note outlasts:
     /// what lands answers the same try (see [`Runtime::completing`]).
     insert: Option<draft_input::InputId>,
@@ -79,6 +82,8 @@ pub(super) enum Cause {
     Sending(u64),
     /// The provider isn't running.
     ProviderStopped,
+    /// Earlier messages are being loaded to find the reader's own in.
+    FindingOwnMessage,
 }
 
 /// A state of the pane the composer tells of until it ends.
@@ -94,6 +99,10 @@ pub(super) enum Standing {
     /// changed under it. The message stays for the reader to send again,
     /// which ends it, as taking the draft away does.
     SendAgain,
+    /// An attachment for the draft couldn't be saved while these others were
+    /// loading. Writing on doesn't bring it, nor do they; one started since
+    /// that lands ends it, as do a send and Dismiss.
+    Unattached(Vec<draft_input::InputId>),
     /// What this new chat starts with in place of the person's choices for
     /// new chats. Picking the agent, model or permissions for it ends what
     /// that settles, as does the choice being offered again.
@@ -115,7 +124,7 @@ impl Standing {
     /// together.
     fn rank(&self) -> u8 {
         match self {
-            Self::Unshared | Self::Held(_) | Self::SendAgain => 0,
+            Self::Unshared | Self::Held(_) | Self::SendAgain | Self::Unattached(_) => 0,
             Self::Replaced(_) => Self::REPLACED_RANK,
             Self::Unlisted { .. } => 2,
         }
@@ -225,9 +234,30 @@ impl Runtime {
             .map(|(note, _)| note.as_str())
     }
 
-    /// Whether the draft as it stands was sent and turned away.
-    pub(super) fn send_was_declined(&self) -> bool {
-        self.composer_notes.declined && self.attempt_note().is_some()
+    /// Why the draft as it stands was turned away when it was sent, didn't go
+    /// because its chat didn't connect, or is to be sent again.
+    pub(super) fn declined_send_note(&self) -> Option<&str> {
+        let declined = self.composer_notes.declined && self.attempt_note().is_some();
+        let again = || {
+            self.composer_notes
+                .standing
+                .iter()
+                .any(|(state, _)| matches!(state, Standing::SendAgain) && self.still(state))
+        };
+        (declined || again())
+            .then(|| self.composer_note())
+            .flatten()
+            .or_else(|| {
+                (self.composer_notes.unconnected == Some(self.revision))
+                    .then_some(draft_start::NOT_CONNECTED_NOT_SENT)
+            })
+    }
+
+    /// Records that the draft didn't go because its chat didn't connect,
+    /// without saying it at the composer, where something else is said or
+    /// the pane's own card does.
+    pub(super) fn mark_unconnected_send(&mut self) {
+        self.composer_notes.unconnected = Some(self.revision);
     }
 
     /// Says why something just tried at the composer didn't happen. It
@@ -239,10 +269,18 @@ impl Runtime {
         self.composer_notes.insert = None;
     }
 
+    /// Takes back `note`, said of an earlier try: another one got it done.
+    pub(super) fn withdraw_attempt(&mut self, note: &str) {
+        self.composer_notes
+            .attempt
+            .take_if(|(attempt, _)| attempt == note);
+    }
+
     /// Says why a try got nothing done because of `cause`, for as long as
     /// that lasts: Stop pressed again while the first stop is on its way.
     pub(super) fn note_while(&mut self, cause: Cause, note: impl Into<String>) {
         self.composer_notes.attempt = Some((note.into(), Answers::While(cause)));
+        self.composer_notes.declined = false;
         self.composer_notes.insert = None;
     }
 
@@ -250,6 +288,7 @@ impl Runtime {
     /// so what is typed meanwhile leaves it to be read.
     pub(super) fn note_waiting_message(&mut self, note: impl Into<String>) {
         self.composer_notes.attempt = Some((note.into(), Answers::Waiting));
+        self.composer_notes.declined = false;
         self.composer_notes.insert = None;
     }
 
@@ -350,6 +389,14 @@ impl Runtime {
         let notes = &mut self.composer_notes;
         notes.standing.retain(|(held, _)| held != state);
         notes.dismissed.retain(|dismissed| dismissed != state);
+    }
+
+    /// Attachment `landed` is in the draft. Started after another couldn't be
+    /// saved, it is the person's answer to that.
+    pub(super) fn end_unattached(&mut self, landed: draft_input::InputId) {
+        self.composer_notes.standing.retain(|(state, _)| {
+            !matches!(state, Standing::Unattached(loading) if !loading.contains(&landed))
+        });
     }
 
     /// Says that the draft just put back here may have been sent already:
@@ -491,7 +538,11 @@ impl Runtime {
     /// the same states.
     pub(super) fn dismiss_composer_note(&mut self) {
         if self.attempt_note().is_some() {
-            self.composer_notes.attempt = None;
+            let note = self.composer_notes.attempt.take();
+            // Where they are is where they want to stay.
+            if let Some((_, Answers::While(Cause::FindingOwnMessage))) = note {
+                self.stay_from_own_message();
+            }
         } else if self.shows_maybe_sent() {
             self.composer_notes.sent = None;
         } else {
@@ -526,20 +577,31 @@ impl Runtime {
         self.composer_notes.attempt = None;
     }
 
+    /// Puts away what answered an earlier send, such as a refused account
+    /// switch, once sending again is under way or no longer the way on.
+    pub(super) fn withdraw_send_answer(&mut self) {
+        self.error
+            .take_if(|error| chat::failure::answers_one_send(error));
+        self.composer_notes
+            .attempt
+            .take_if(|(note, _)| chat::failure::answers_one_send(note));
+    }
+
     /// Whether what a note about `cause` says is still so.
     fn lasts(&self, cause: Cause) -> bool {
         match cause {
             Cause::Stopping => self.commands.stopping(),
-            Cause::Recalling => !self.recalling.is_empty(),
+            Cause::Recalling => self.awaits_recall(),
             Cause::Sending(id) => self.followup_sending(id),
             Cause::ProviderStopped => self.provider_stopped(),
+            Cause::FindingOwnMessage => self.loads_for_own_message(),
         }
     }
 
     /// Whether `state` still holds of this pane.
     fn still(&self, state: &Standing) -> bool {
         match state {
-            Standing::Unshared => true,
+            Standing::Unshared | Standing::Unattached(_) => true,
             // Once they are on their way, they could be sent after all.
             Standing::Held(ids) => {
                 !self.followups_sending()

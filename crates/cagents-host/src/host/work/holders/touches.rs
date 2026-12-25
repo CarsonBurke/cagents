@@ -24,10 +24,10 @@ use std::{
     ffi::OsStr,
     os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-/// How long Git may take to say what a checkout ignores.
+/// How long Git may take in all to say which of the files edited it ignores.
 const IGNORED_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Pull request `number` of `repository`.
@@ -57,12 +57,14 @@ fn address(repository: &RepoKeyOrd) -> String {
 /// What `found` says a conversation started in `directory` worked on, once
 /// for each thing, way of working on it and time. Being named is not work.
 ///
-/// Git is run once for each checkout that files were edited in.
+/// Git is run once for each checkout that files were edited in. `None` once
+/// cancelled: Git may not have said what it ignores, so what this found is
+/// not to be saved.
 pub(super) fn of(
     found: &[Found],
     directory: &Path,
     cancellation: &CancellationToken,
-) -> Vec<Touch> {
+) -> Option<Vec<Touch>> {
     let mut places = Places {
         directory,
         checkouts: HashMap::new(),
@@ -93,15 +95,19 @@ pub(super) fn of(
             None => touches.push(touch),
         }
     }
+    let deadline = Instant::now() + IGNORED_TIMEOUT;
     for (root, edits) in edits {
         let files = edits.iter().flat_map(|(_, files)| files).collect();
-        let ignored = ignored(&root, &files, cancellation);
+        let ignored = ignored(&root, &files, deadline, cancellation);
         touches.extend(
             edits
                 .into_iter()
                 .filter(|(_, files)| !files.iter().all(|file| ignored.contains(file)))
                 .map(|(touch, _)| touch),
         );
+    }
+    if cancellation.is_cancelled() {
+        return None;
     }
     let mut merged = BTreeMap::<(String, Relation, u64), Touch>::new();
     for touch in touches {
@@ -111,17 +117,22 @@ pub(super) fn of(
             .and_modify(|touch| touch.by_subagent &= by_subagent)
             .or_insert(touch);
     }
-    merged.into_values().collect()
+    Some(merged.into_values().collect())
 }
 
 /// Which of `files`, named from the checkout at `root`, Git would leave out
 /// of a commit. One it tracks isn't, whatever the ignore rules say of it, and
-/// where Git can't tell none is.
+/// where Git can't tell by `deadline` none is.
 fn ignored(
     root: &Path,
     files: &BTreeSet<&PathBuf>,
+    deadline: Instant,
     cancellation: &CancellationToken,
 ) -> HashSet<PathBuf> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return HashSet::new();
+    }
     // `./` keeps a leading `:` from reading as pathspec magic.
     const HERE: &[u8] = b"./";
     let mut input = Vec::new();
@@ -134,7 +145,7 @@ fn ignored(
     let command = git
         .git_read(root, ["check-ignore", "-z", "--stdin"])
         .stdin(input)
-        .timeout(IGNORED_TIMEOUT);
+        .timeout(left);
     // It exits with status 1 when it ignores none of them.
     match git.run(&command, cancellation) {
         Ok(output) if output.success => output
@@ -168,6 +179,9 @@ struct Places<'a> {
 #[derive(Clone)]
 struct Checkout {
     root: PathBuf,
+    /// Whether the way from there to the directory asked about goes through a
+    /// symlink.
+    linked: bool,
     project: String,
     /// The branch checked out, and since when.
     branch: Option<(String, u64)>,
@@ -202,7 +216,8 @@ impl Places<'_> {
     }
 
     /// The checkout that an edit changed files in, and those files, named
-    /// from there. `None` for any other work.
+    /// from there. `None` for any other work, and for files beyond a symlink:
+    /// Git can't say whether it ignores those, and asked, says no more of any.
     fn edited(&mut self, signal: &Signal, origin: &Origin) -> Option<(PathBuf, Vec<PathBuf>)> {
         let Reference::CurrentBranch { directory } = &signal.reference else {
             return None;
@@ -212,7 +227,14 @@ impl Places<'_> {
         }
         let directory =
             super::super::conversations::normalize(&self.place(origin, directory.as_deref()));
-        let root = self.checkout(&directory)?.root;
+        let Checkout {
+            root,
+            linked: false,
+            ..
+        } = self.checkout(&directory)?
+        else {
+            return None;
+        };
         let within = directory.strip_prefix(&root).ok()?;
         let files = origin.files.iter().map(|name| within.join(name)).collect();
         Some((root, files))
@@ -258,6 +280,10 @@ impl Places<'_> {
                 let head = git.private.join("HEAD");
                 Some(Checkout {
                     root: root.to_owned(),
+                    linked: directory
+                        .ancestors()
+                        .take_while(|within| *within != root)
+                        .any(Path::is_symlink),
                     project: git.common.to_str()?.to_owned(),
                     branch: std::fs::metadata(&head)
                         .ok()

@@ -19,7 +19,7 @@ use crate::{
         issues_probe_path, remote_repository_key,
     },
     repository::{CancellationToken, RemoteRecord, RepositoryService},
-    work::{CheckOutcome, Read},
+    work::Read,
 };
 
 /// The user's most recently updated pull requests, in any state.
@@ -819,6 +819,7 @@ fn read(
         &gh,
         &target.checked_out,
         memory,
+        freshness,
         &mut snapshot,
         |worktree, branch| crate::github::worktree_head_repository(worktree, branch, cancellation),
         cancellation,
@@ -832,11 +833,15 @@ fn read(
 /// for, so a project's finished branches cost one lookup each, ever. Branches
 /// never asked about at their commit go first, then those asked longest ago:
 /// a project with more branches without a pull request than a few polls can
-/// ask about would otherwise ask about the first of them forever.
+/// ask about would otherwise ask about the first of them forever. A refresh
+/// asks again about all but what merged at the very commit, which nothing
+/// undoes, those shown with an open pull request first and those GitHub left
+/// unanswered last.
 fn look_up_others<E: crate::repository::ProcessExecutor>(
     gh: &GitHubService<E>,
     checked_out: &[(PathBuf, String, String)],
     memory: &mut Memory,
+    freshness: Freshness,
     snapshot: &mut Snapshot,
     head_repository: impl Fn(&std::path::Path, &str) -> Option<GitHubRepoKey>,
     cancellation: &CancellationToken,
@@ -850,6 +855,7 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
             .any(|(_, name, oid)| name == branch && oid == head)
     });
     let mut unsettled = std::mem::take(&mut memory.unsettled);
+    let refresh = freshness == Freshness::Fresh;
     // Branches the listing doesn't cover and no standing lookup answers, a
     // batch of them per poll; the rest wait their turn.
     let mut due = Vec::new();
@@ -878,8 +884,12 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
             }
         }
         let fresh = memory.others.get(branch).filter(|(at, head, found)| {
+            let found = found.as_ref().map(|(found, _)| found);
             head == oid
-                && match found.as_ref().map(|(found, _)| found.state.0.as_str()) {
+                && match found.map(|found| found.state.0.as_str()) {
+                    _ if refresh => found.is_some_and(|found| {
+                        found.state.0 == "MERGED" && found.head_ref_oid == *oid
+                    }),
                     Some("MERGED") => true,
                     Some("CLOSED") => at.elapsed() < OTHERS_CLOSED_FOR,
                     Some(_) => at.elapsed() < OTHERS_FOUND_FOR,
@@ -906,7 +916,20 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
         }
     }
     // Stable, so branches alike keep the order of their worktrees.
-    due.sort_by_key(|(asked, ..)| *asked);
+    due.sort_by_key(|(asked, _, branch, _)| {
+        let shown_open = snapshot
+            .others
+            .get(*branch)
+            .is_some_and(|found| found.state.0 == "OPEN");
+        // Asked about apart, one GitHub keeps failing on would take every
+        // refresh for itself. Those wait their turn among themselves.
+        let unanswered = memory.unanswered.contains_key(*branch);
+        (
+            refresh && unanswered,
+            refresh && !unanswered && !shown_open,
+            *asked,
+        )
+    });
     let mut ask = Vec::new();
     let mut waiting = false;
     // One branch GitHub can't answer fails its whole batch, so those it left
@@ -938,7 +961,11 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
     if !ask.is_empty() {
         let reading = crate::github::Reading::start();
         let among = ask.len();
-        let answers = gh.resolve_branch_heads(&snapshot.repository, &ask, cancellation);
+        let answers = if refresh {
+            gh.refresh_branch_heads(&snapshot.repository, &ask, cancellation)
+        } else {
+            gh.resolve_branch_heads(&snapshot.repository, &ask, cancellation)
+        };
         let read = reading.finish();
         for (head, answer) in ask.into_iter().zip(answers) {
             let found = match answer {
@@ -1069,8 +1096,8 @@ fn list_other_checks<E: crate::repository::ProcessExecutor>(
 /// read again: what its description says, whether the same commit merges, and
 /// the list of its checks while they are that commit's and come to the same.
 /// A list that lacks some could lack the one that failed, which only the
-/// summary would then say, and one that shows no failure under GitHub's
-/// `FAILURE` can't say what failed since.
+/// summary would then say, as it would what a list that doesn't show why they
+/// come to that leaves out.
 fn keep_details(found: &mut PullRequest, held: &PullRequest) {
     if found.number != held.number {
         return;
@@ -1088,13 +1115,7 @@ fn keep_details(found: &mut PullRequest, held: &PullRequest) {
         && summed.is_some()
         && summed == held.status_check_state
         && !held.has_unlisted_checks()
-        && (!matches!(
-            summed.as_ref().map(|state| state.0.as_str()),
-            Some("FAILURE" | "ERROR")
-        ) || matches!(
-            held.check_outcome(),
-            Some(CheckOutcome::Failing | CheckOutcome::Cancelled)
-        ))
+        && held.lists_its_verdict()
     {
         found
             .status_check_rollup
@@ -1552,6 +1573,7 @@ mod tests {
                 &gh,
                 &checked_out,
                 memory,
+                Freshness::Watched,
                 &mut snapshot,
                 |_, _| Some(key("me")),
                 &cancellation,
@@ -1575,7 +1597,10 @@ mod tests {
             let open = &snapshot.others[&format!("open-{number}")];
             assert_eq!(open.check_summaries().len(), 2);
             // Of its description, only what a card says is kept.
-            assert_eq!(open.summary.as_deref(), Some("What it does."));
+            assert_eq!(
+                open.summary.as_deref(),
+                Some("What it does. The rest of it.")
+            );
             assert_eq!(open.body, None);
         }
         // Finished ones stand however long; the open ones and the branch
@@ -1596,6 +1621,16 @@ mod tests {
         memory: &mut Memory,
         listed: Vec<PullRequest>,
     ) -> Snapshot {
+        look_up_as(gh, checked_out, memory, Freshness::Watched, listed)
+    }
+
+    fn look_up_as(
+        gh: &GitHubService<Others>,
+        checked_out: &[(PathBuf, String, String)],
+        memory: &mut Memory,
+        freshness: Freshness,
+        listed: Vec<PullRequest>,
+    ) -> Snapshot {
         let mut snapshot = Snapshot {
             repository: key("me"),
             remotes: vec![key("me")],
@@ -1609,6 +1644,7 @@ mod tests {
             gh,
             checked_out,
             memory,
+            freshness,
             &mut snapshot,
             |_, _| Some(key("me")),
             &CancellationToken::new(),
@@ -1727,6 +1763,86 @@ mod tests {
         assert!(gone.others.is_empty() && gone.others_read.is_empty());
     }
 
+    /// What someone merged, reopened or opened since shows on a refresh,
+    /// however lately its branch was asked about, and an open one's branch
+    /// isn't kept waiting by any number without a pull request.
+    #[test]
+    fn a_refresh_asks_again_about_all_but_what_merged() {
+        let executor = Arc::new(Others::default());
+        let gh = GitHubService::new("gh", executor.clone());
+        let batch = crate::github::BRANCH_HEAD_BATCH;
+        let checked_out = checkouts(
+            (0..batch)
+                .map(|index| format!("none-{index}"))
+                .chain(["merged-1".to_owned()]),
+        );
+        let mut memory = Memory::default();
+        for _ in 0..2 {
+            look_up(&gh, &checked_out, &mut memory, vec![]);
+        }
+        // It was still open when it was asked about.
+        let (.., found) = memory.others.get_mut("merged-1").unwrap();
+        found.as_mut().unwrap().0.state = RemoteValue("OPEN".into());
+        let state = |snapshot: Snapshot| snapshot.others["merged-1"].state.0.clone();
+        assert_eq!(
+            state(look_up(&gh, &checked_out, &mut memory, vec![])),
+            "OPEN"
+        );
+        executor.requests.lock().unwrap().clear();
+        let refresh = |memory: &mut Memory, branches: &[(PathBuf, String, String)]| {
+            let snapshot = look_up_as(&gh, branches, memory, Freshness::Fresh, vec![]);
+            let requests = std::mem::take(&mut *executor.requests.lock().unwrap());
+            (snapshot, requests)
+        };
+        let (snapshot, requests) = refresh(&mut memory, &checked_out);
+        assert_eq!(state(snapshot), "MERGED");
+        assert_eq!(requests, [format!("lookup {batch}")]);
+
+        let merged = checkouts(["merged-1".to_owned()]);
+        assert!(refresh(&mut memory, &merged).1.is_empty());
+
+        // Neither one that was closed, nor none at all, stands.
+        for closed in [true, false] {
+            let open = checkouts(["open-2".to_owned()]);
+            let mut memory = Memory::default();
+            look_up(&gh, &open, &mut memory, vec![]);
+            let (.., found) = memory.others.get_mut("open-2").unwrap();
+            if closed {
+                found.as_mut().unwrap().0.state = RemoteValue("CLOSED".into());
+            } else {
+                *found = None;
+            }
+            let (snapshot, _) = refresh(&mut memory, &open);
+            assert_eq!(snapshot.others["open-2"].state.0, "OPEN");
+        }
+    }
+
+    #[test]
+    fn a_branch_github_keeps_failing_on_does_not_take_every_refresh() {
+        let gh = GitHubService::new("gh", Arc::new(Others::default()));
+        let mut open = look_up(
+            &gh,
+            &checkouts(["open-2".to_owned()]),
+            &mut Memory::default(),
+            vec![],
+        );
+        let shown = open.others.remove("open-2").unwrap();
+        let checked_out = checkouts(["stuck-1", "merged-1"].map(str::to_owned));
+        let mut memory = Memory::default();
+        memory.others.insert(
+            "stuck-1".into(),
+            (Instant::now(), "a".into(), Some((shown, None))),
+        );
+        let mut refresh = || look_up_as(&gh, &checked_out, &mut memory, Freshness::Fresh, vec![]);
+        // Together, then the one that fails alone, then the other.
+        for _ in 0..2 {
+            assert!(!refresh().others.contains_key("merged-1"));
+        }
+        let snapshot = refresh();
+        assert_eq!(snapshot.others["merged-1"].state.0, "MERGED");
+        assert_eq!(snapshot.others["stuck-1"].state.0, "OPEN");
+    }
+
     #[test]
     fn an_outage_ends_the_quick_polls() {
         let mut memory = Memory {
@@ -1832,6 +1948,7 @@ mod tests {
                 &gh,
                 &checked_out,
                 &mut memory,
+                Freshness::Watched,
                 &mut snapshot,
                 |_, _| Some(key("me")),
                 &CancellationToken::new(),
@@ -1880,6 +1997,7 @@ mod tests {
                 &gh,
                 &[("/w/open-2".into(), "open-2".into(), head.into())],
                 memory,
+                Freshness::Watched,
                 &mut snapshot,
                 |_, _| Some(key("me")),
                 &CancellationToken::new(),
@@ -1992,6 +2110,7 @@ mod tests {
                 &gh,
                 &checked_out,
                 &mut memory,
+                Freshness::Watched,
                 &mut snapshot,
                 |_, _| Some(key("me")),
                 &CancellationToken::new(),
@@ -3143,7 +3262,7 @@ mod tests {
     }
 
     #[test]
-    fn a_held_list_that_passes_never_stands_for_a_failure() {
+    fn a_held_list_that_passes_never_stands_for_anything_else() {
         let with = |context: &str, state: &str| {
             let mut open = pull_request(7, "feature", "a", "OPEN", "2026-10-03T00:00:00Z");
             open.status_check_rollup = Some(
@@ -3154,18 +3273,29 @@ mod tests {
             );
             open
         };
-        // GitHub said FAILURE of the held list too, whose one check passed.
-        for (state, kept) in [("SUCCESS", false), ("FAILURE", true), ("CANCELLED", true)] {
+        // GitHub said the same of the held list, also where its one check
+        // passed.
+        for (verdict, state, kept) in [
+            ("FAILURE", "SUCCESS", false),
+            ("FAILURE", "FAILURE", true),
+            ("FAILURE", "CANCELLED", true),
+            ("PENDING", "SUCCESS", false),
+            ("PENDING", "PENDING", true),
+            ("EXPECTED", "SUCCESS", false),
+        ] {
             let mut held = with("ci", state);
-            held.status_check_state = Some(RemoteValue("FAILURE".into()));
-            let mut found = with("All checks", "FAILURE");
+            held.status_check_state = Some(RemoteValue(verdict.into()));
+            let mut found = with("All checks", verdict);
             keep_details(&mut found, &held);
             assert_eq!(
                 found.status_check_rollup == held.status_check_rollup,
                 kept,
-                "{state}"
+                "{state} under {verdict}"
             );
-            assert_ne!(found.check_outcome(), Some(CheckOutcome::Passing));
+            assert_ne!(
+                found.check_outcome(),
+                Some(crate::work::CheckOutcome::Passing)
+            );
         }
     }
 

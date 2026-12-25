@@ -7,7 +7,7 @@ use std::{
 
 use super::{forge, scan, sizes::Sizes, store::Ticket};
 use crate::{
-    agent::{ActivityState, Provider, background::Background},
+    agent::{ActivityState, Provider, background::Background, standing::Standing},
     model::TerminalId,
     work::{
         Activity, ActivitySource, Board, Column, Forge, Head, Item, ItemKey, LinearTicket, Project,
@@ -23,6 +23,9 @@ pub(super) struct LiveSession {
     pub title: Option<String>,
     pub state: ActivityState,
     pub background: Option<Background>,
+    /// What it is doing by everything known of it, so that a change of only
+    /// that sends the board again.
+    pub standing: Option<Standing>,
     pub directory: PathBuf,
 }
 
@@ -216,6 +219,7 @@ fn project_items(
                     title: session.title.clone(),
                     state: session.state,
                     background: session.background.clone(),
+                    standing: session.standing,
                 })
                 .collect();
             item.last_activity = crate::work::last_activity(
@@ -288,20 +292,40 @@ fn project_items(
         }
     }
 
-    // The user's open pull requests whose branch exists only on the forge.
+    // The user's open pull requests no card shows yet: their branch exists
+    // only on the forge, or the local one of that name belongs to another.
     if let Some(snapshot) = project.snapshot {
-        let local_names = project.local.map(|local| &local.branch_names);
-        for pull_request in &snapshot.pull_requests {
+        let shown = items
+            .iter()
+            .filter_map(|item| Some(item.pull_request.as_ref()?.number))
+            .collect::<BTreeSet<_>>();
+        let mut unshown = snapshot
+            .pull_requests
+            .iter()
+            .filter(|listed| listed.state.0 == "OPEN" && !shown.contains(&listed.number))
+            .collect::<Vec<_>>();
+        // The listing's order moves with every change; which of two goes by
+        // the branch's name alone doesn't.
+        unshown.sort_by_key(|listed| listed.number);
+        for pull_request in unshown {
             let name = &pull_request.head_ref_name;
-            if pull_request.state.0 != "OPEN"
-                || carded.contains(name)
-                || local_names.is_some_and(|names| names.contains(name))
-            {
-                continue;
-            }
-            carded.insert(name.clone());
+            // One from a fork isn't the local branch's, which may yet have a
+            // card of its own.
+            let taken = carded.contains(name)
+                || project
+                    .local
+                    .is_some_and(|local| local.branch_names.contains(name))
+                    && !snapshot
+                        .of_branch(name)
+                        .any(|own| own.number == pull_request.number);
+            let key = if taken {
+                format!("{name}:{}", pull_request.number)
+            } else {
+                carded.insert(name.clone());
+                name.clone()
+            };
             let mut item = new_item(
-                ItemKey::Branch(name.clone()),
+                ItemKey::Branch(key),
                 Some(crate::work::branch_display(&crate::work::branch_name(name))),
             );
             item.pull_request = Some(board_pull_request(project, snapshot, pull_request, false));
@@ -330,7 +354,7 @@ fn describe(item: &mut Item, local: &scan::Local, summary: Option<String>, sizes
     item.size = own.and_then(|own| sizes.get(&own.span)?.size());
 }
 
-/// The pull request of `branch`, with the first sentence of its description.
+/// The pull request of `branch`, with what its description opens with.
 fn pull_request_for(
     project: &ProjectView<'_>,
     local: &scan::Local,
@@ -678,6 +702,73 @@ mod tests {
         assert_eq!(board.projects[0].name, "repo");
     }
 
+    /// The cards of open pull requests: number, key and whether it has a
+    /// worktree.
+    fn open(board: &Board) -> BTreeSet<(u64, String, bool)> {
+        board
+            .items
+            .iter()
+            .filter_map(|item| {
+                let shown = item.pull_request.as_ref()?;
+                (shown.state == PullRequestState::Open).then(|| {
+                    (
+                        shown.number,
+                        item.key.storage_key(),
+                        item.worktree.is_some(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_open_pull_request_has_a_card_though_its_branch_name_has_another() {
+        let mut fixture = fixture();
+        let numbered = |number, branch: &str, oid: &str| {
+            let mut opened = pull_request(branch, oid, "OPEN", false);
+            opened.number = number;
+            opened
+        };
+        let from_fork = |number, branch: &str| {
+            let mut opened = serde_json::to_value(numbered(number, branch, "fork")).unwrap();
+            opened["headRepositoryOwner"]["login"] = "fork".into();
+            serde_json::from_value::<crate::github::PullRequest>(opened).unwrap()
+        };
+        fixture.snapshot.pull_requests.extend([
+            // The next one of a branch whose last merged at the local commit:
+            // one without a worktree and one with.
+            numbered(20, "merged-plain", "newer"),
+            numbered(21, "landed", "newer"),
+            // One of a fork that no remote here names.
+            from_fork(22, "main"),
+            // Two of one branch that is only on GitHub.
+            numbered(24, "into-two", "t"),
+            numbered(23, "into-two", "t"),
+        ]);
+        let board = fixture.board();
+        let card = |number, key: &str, worktree| (number, format!("branch:{key}"), worktree);
+        assert_eq!(
+            open(&board),
+            BTreeSet::from([
+                card(7, "feature", true),
+                card(10, "remote-only", false),
+                card(20, "merged-plain", false),
+                card(21, "landed:21", false),
+                card(22, "main:22", false),
+                card(23, "into-two", false),
+                card(24, "into-two:24", false),
+            ])
+        );
+        assert_eq!(column(&board, "landed"), Some(Column::Landed));
+        let named = board
+            .items
+            .iter()
+            .find(|item| item.label() == "landed:21")
+            .unwrap();
+        assert_eq!(named.branch.as_deref(), Some("landed"));
+        assert!(named.head.is_none() && named.comparison.is_none());
+    }
+
     #[test]
     fn a_card_says_what_it_does_in_the_best_words_there_are() {
         let mut fixture = fixture();
@@ -832,6 +923,7 @@ mod tests {
             title: Some("fix".into()),
             state: ActivityState::Working,
             background: None,
+            standing: None,
             directory: "/repo/.worktrees/landed/src".into(),
         });
         fixture.sessions.push(LiveSession {
@@ -840,6 +932,7 @@ mod tests {
             title: None,
             state: ActivityState::Unknown,
             background: None,
+            standing: None,
             directory: "/repo/docs".into(),
         });
         let board = fixture.board();
@@ -862,6 +955,7 @@ mod tests {
             title: None,
             state: ActivityState::Idle,
             background: None,
+            standing: None,
             directory: "/repo".into(),
         });
         assert_eq!(
@@ -869,6 +963,28 @@ mod tests {
             Some(Column::InProgress),
             "an agent in the primary checkout gives it a card"
         );
+    }
+
+    /// A failure that is only recorded changes nothing the provider reports,
+    /// and moves no card, but whoever shows the board has to hear of it.
+    #[test]
+    fn a_board_differs_once_its_agents_standing_does() {
+        use crate::agent::standing::Failure;
+        let mut fixture = fixture();
+        fixture.sessions.push(LiveSession {
+            id: TerminalId::new(),
+            provider: Some(Provider::Claude),
+            title: None,
+            state: ActivityState::Idle,
+            background: None,
+            standing: Some(Standing::Idle),
+            directory: "/repo/.worktrees/landed".into(),
+        });
+        let idle = fixture.board();
+        fixture.sessions[0].standing = Some(Standing::Failed(Failure::Failed));
+        let failed = fixture.board();
+        assert_ne!(idle.without_read_times(), failed.without_read_times());
+        assert_eq!(column(&idle, "landed"), column(&failed, "landed"));
     }
 
     #[test]
@@ -1011,13 +1127,32 @@ mod tests {
             assert_eq!(checks.passed, 100, "{state}");
             assert_eq!(checks.outcome(), Some(expected), "{state}");
         }
-        // A complete listing is its own verdict: GitHub's state calls a
-        // cancelled check a failure, which the board keeps distinct.
+        // Nor does a complete listing hide what GitHub says beyond it.
         pr.status_check_count = Some(100);
+        for (state, expected) in [
+            ("FAILURE", CheckOutcome::Failing),
+            ("EXPECTED", CheckOutcome::Pending),
+            ("SUCCESS", CheckOutcome::Passing),
+        ] {
+            pr.status_check_state = Some(crate::github::RemoteValue(state.into()));
+            let checks = pr.to_work(true).checks.unwrap();
+            assert_eq!(checks.outcome(), Some(expected), "{state}");
+        }
+        // GitHub's state calls a cancelled check a failure, which the board
+        // keeps distinct.
+        let cancelled = serde_json::json!({
+            "__typename": "CheckRun", "name": "lint", "status": "COMPLETED",
+            "conclusion": "CANCELLED",
+        });
+        pr.status_check_rollup
+            .as_mut()
+            .unwrap()
+            .push(serde_json::from_value(cancelled).unwrap());
+        pr.status_check_count = Some(101);
         pr.status_check_state = Some(crate::github::RemoteValue("FAILURE".into()));
         assert_eq!(
             pr.to_work(true).checks.unwrap().outcome(),
-            Some(CheckOutcome::Passing)
+            Some(CheckOutcome::Cancelled)
         );
     }
 

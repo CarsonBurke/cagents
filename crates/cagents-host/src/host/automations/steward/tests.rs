@@ -146,6 +146,7 @@ fn an_item_waits_while_an_agent_is_in_the_middle_of_work_in_its_worktree() {
             title: None,
             state,
             background: None,
+            standing: None,
         });
         occupied(&board(vec![card]), &its)
     };
@@ -193,6 +194,21 @@ fn a_pull_request_that_may_have_merged_since_it_was_read_waits_but_a_branch_does
     let open = read(Some(PullRequestState::Open));
     assert_eq!(open, Look::Wait(Some(GITHUB_UNREAD)));
     assert!(matches!(read(None), Look::Work(_)));
+}
+
+#[test]
+fn only_an_open_pull_request_is_taken_for_the_one_a_run_opened() {
+    let marked = waiting("fix", None).item;
+    let known = |state| opened(&board(vec![card("fix", state)]), &marked);
+    let noted = waiting("fix", Some("https://github.com/o/r/pull/6")).item;
+    let open = board(vec![card("fix", Some(PullRequestState::Open))]);
+    assert_eq!(opened(&open, &noted).as_deref(), Some(ADDRESS));
+    assert_eq!(
+        known(Some(PullRequestState::Open)).as_deref(),
+        Some(ADDRESS)
+    );
+    assert_eq!(known(Some(PullRequestState::Merged)), None);
+    assert_eq!(known(None), None);
 }
 
 #[test]

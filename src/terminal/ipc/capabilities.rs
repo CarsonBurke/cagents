@@ -92,6 +92,10 @@ pub enum Capability {
     WorktreeCreation,
     EndCodexForChat,
     AgentStandings,
+    WatchFiles,
+    SearchFiles,
+    SendOnce,
+    ChatReopens,
 }
 
 impl Capability {
@@ -175,6 +179,10 @@ impl Capability {
         Self::WorktreeCreation,
         Self::EndCodexForChat,
         Self::AgentStandings,
+        Self::WatchFiles,
+        Self::SearchFiles,
+        Self::SendOnce,
+        Self::ChatReopens,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -260,6 +268,10 @@ impl Capability {
             Self::WorktreeCreation => "device.worktree.creation.v1",
             Self::EndCodexForChat => "terminal.end_codex_for_chat.v1",
             Self::AgentStandings => "agent.standing.v1",
+            Self::WatchFiles => "device.files.watch.v1",
+            Self::SearchFiles => "device.files.search.v1",
+            Self::SendOnce => "agent.send_once.v1",
+            Self::ChatReopens => "chat.reopens.v1",
         }
     }
 

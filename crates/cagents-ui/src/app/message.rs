@@ -333,6 +333,8 @@ pub enum Message {
     },
     TerminationRequested,
     CancelTransientWorkClose,
+    /// Closes the window whose panes and drafts couldn't be saved.
+    CloseWithoutSaving,
     ReturnToDeviceBeforeClose,
     ReturnToAutomationBeforeClose,
     DiscardAutomationAndClose(u64),
@@ -340,6 +342,7 @@ pub enum Message {
     DiscardCommandAndClose(u64),
     ReturnToFeedbackBeforeClose,
     DiscardFeedbackAndClose(u64),
+    DiscardUnsentChangesAndClose(u64),
     /// iced has removed a window, and winit has queued its destruction.
     WindowClosed(window::Id),
     NewWindow,
@@ -578,6 +581,13 @@ pub enum Message {
         reference: cagents::chat::ImageReference,
         result: Result<PathBuf, chat_ui::images::StoredCopyFailure>,
     },
+    /// A page an agent showed was checked against its card before it opens:
+    /// its copy's path, or why it can't be opened.
+    PageChecked {
+        shown: crate::artifact::Shown,
+        destination: LinkOpenDestination,
+        result: Result<PathBuf, crate::artifact::kept::NotKept>,
+    },
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
     ExternalUrlOpened(Result<file_manager::Opened, String>),
@@ -772,8 +782,11 @@ pub enum Message {
         generation: u64,
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
+    /// Opens the page of a pull request that was just created, once no dialog
+    /// is in the way.
+    OpenCreatedPullRequest(Url),
     RestorePullRequestDialog {
-        dialog: PullRequestDialog,
+        dialog: Box<PullRequestDialog>,
         generation: u64,
     },
     CancelDialog,
@@ -878,6 +891,7 @@ pub enum Message {
     UpdateUi(update_ui::Action),
     UpdateResume(update_resume::Action),
     MovedPane(pane_follow::Action),
+    Landing(keyboard_focus::LandingEvent),
     WorktreeRestore(worktree_restore::Action),
     NoticeRow(notice_row::Action),
     MissingCheckout(channel_ui::missing_checkout::Action),

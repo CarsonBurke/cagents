@@ -146,6 +146,37 @@ impl Daemon {
         )
     }
 
+    /// A Claude chat in `conversation` whose helper process a script plays. It
+    /// is up and idle, and can be told what cagents itself sends.
+    pub(in crate::host::work) fn scripted(
+        &self,
+        conversation: &str,
+    ) -> (Chat, crate::chat::runtime::ScriptedHelper) {
+        let source = crate::chat::Session {
+            id: TerminalId::new(),
+            proof: Some(self.host.proof().clone()),
+            terminal: None,
+            native_continuity: crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+            owned_codex_listener: None,
+            launch: crate::chat::Launch {
+                provider: Provider::Claude,
+                recipe: LaunchRecipe::shell("/".into()).unwrap(),
+                session_id: Some(conversation.to_owned()),
+                draft_model: None,
+            },
+        };
+        let (mut chat, helper) =
+            Chat::fixture_scripted(&source, Err("fixture has no account".into()));
+        chat.fixture_opens_frames();
+        {
+            let mut script = helper.script.lock().unwrap();
+            script.confirmed_session = Some(conversation.to_owned());
+            script.session_id = Some(conversation.to_owned());
+        }
+        chat.refresh_retained_state().unwrap();
+        (chat, helper)
+    }
+
     pub(in crate::host::work) fn host_chat(
         &self,
         provider: Provider,
@@ -806,6 +837,34 @@ fn a_session_that_started_another_conversation_has_moved_on() {
     assert_eq!(daemon.makers(), [session]);
 }
 
+/// Its provider reports a chat idle before it has come up and after it failed
+/// all the same.
+#[test]
+fn a_holder_is_idle_only_when_nothing_says_otherwise() {
+    let mut daemon = Daemon::new();
+    let (chat, helper) = daemon.scripted(FIRST);
+    let reports = |starting, failure: Option<&str>| {
+        let mut script = helper.script.lock().unwrap();
+        script.starting = starting;
+        script.failure = failure.map(str::to_owned);
+        drop(script);
+        chat.refresh_retained_state().unwrap();
+    };
+    let session = daemon.host_chat(
+        Provider::Claude,
+        FIRST,
+        &daemon.root.join("app"),
+        chat.clone(),
+    );
+    append(&daemon.claude(FIRST), &pushed(1));
+    daemon.turn(session);
+    assert_eq!(daemon.holder().state, Standing::Idle);
+    reports(true, None);
+    assert_eq!(daemon.holder().state, Standing::Starting);
+    reports(false, Some("The provider refused the request"));
+    assert_eq!(daemon.holder().state, Standing::Failed);
+}
+
 #[test]
 fn a_closed_sessions_work_goes_with_its_conversation() {
     let mut daemon = Daemon::new();
@@ -1051,6 +1110,33 @@ fn an_edit_counts_when_git_cannot_say_what_is_ignored() {
     assert_eq!(daemon.makers(), [reviewer, maker]);
 }
 
+/// Git refuses to say anything of a file beyond a symlink, or of what it was
+/// asked about after it.
+#[test]
+fn an_edit_through_a_symlink_does_not_make_ignored_ones_count() {
+    let (daemon, [_, reviewer]) = pushed_then_wrote("review.notes", |daemon| {
+        let elsewhere = daemon.root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let linked = daemon.login().join("linked");
+        std::os::unix::fs::symlink(elsewhere, &linked).unwrap();
+        append(&daemon.claude(SECOND), &wrote(3, &linked.join("login.rs")));
+    });
+    let holder = daemon.holder();
+    assert_eq!((holder.session, holder.last_at_unix_ms), (reviewer, at(3)));
+}
+
+/// Git, stopped with the daemon, doesn't say what is ignored.
+#[test]
+fn what_a_stopping_daemon_reads_is_left_to_the_next() {
+    let (mut daemon, [maker, _]) = pushed_then_wrote("review.notes", |daemon| {
+        daemon.work.0.cancellation.cancel();
+    });
+    assert!(daemon.makers().is_empty());
+    daemon.restart();
+    daemon.settle();
+    assert_eq!(daemon.makers(), [maker]);
+}
+
 #[test]
 fn an_ignored_and_a_real_file_changed_together_count() {
     let mut daemon = Daemon::new();
@@ -1134,9 +1220,9 @@ fn a_push_through_an_ssh_alias_counts() {
 
 #[test]
 fn work_the_daemon_recorded_itself_counts_too() {
-    let daemon = Daemon::new();
+    let mut daemon = Daemon::new();
     let session = daemon.open(Provider::Muse, "recorded");
-    let found = Found {
+    let found = [Found {
         signal: crate::pull_request_signals::Signal {
             reference: crate::pull_request_signals::Reference::Branch {
                 repository: None,
@@ -1150,8 +1236,13 @@ fn work_the_daemon_recorded_itself_counts_too() {
             at_unix_ms: Some(at(1)),
             ..Default::default()
         },
-    };
-    daemon.work.save_recorded(&daemon.host, session, &[found]);
+    }];
+    // Stopping, it leaves this to the next one, which finds it again.
+    daemon.work.0.cancellation.cancel();
+    daemon.work.save_recorded(&daemon.host, session, &found);
+    assert_eq!(daemon.holder_of("fix/login"), None);
+    daemon.restart();
+    daemon.work.save_recorded(&daemon.host, session, &found);
     assert_eq!(daemon.holder().session, session);
 }
 

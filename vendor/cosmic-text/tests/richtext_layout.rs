@@ -408,24 +408,32 @@ fn inline_box_keeps_its_room_in_a_right_to_left_paragraph() {
 fn rich_text_lines_and_endings_add_up_to_the_text() {
     let mut font_system = FontSystem::new();
     let mut buffer = Buffer::new(&mut font_system, Metrics::new(20.0, 25.0));
-    let text = "a\u{2029}日本\u{85}b\rc\nd\u{1c}e";
-    buffer.set_rich_text(
-        [(text, Attrs::new())],
-        &Attrs::new(),
-        Shaping::Advanced,
-        None,
-    );
-    let mut start = 0;
-    let mut lines = Vec::new();
-    for line in &buffer.lines {
-        lines.push(line.text());
-        assert_eq!(
-            text.get(start..start + line.text().len()),
-            Some(line.text())
+    for (text, expected) in [
+        (
+            "a\u{2029}日本\u{85}b\rc\nd\u{1c}e",
+            &["a", "日本", "b", "c", "d", "e"][..],
+        ),
+        // Text that is all ASCII is split another way.
+        ("a\r\n\r\nb\nc", &["a", "", "b", "c"][..]),
+    ] {
+        buffer.set_rich_text(
+            [(text, Attrs::new())],
+            &Attrs::new(),
+            Shaping::Advanced,
+            None,
         );
-        start += line.text().len() + line.ending().as_str().len();
+        let mut start = 0;
+        let mut lines = Vec::new();
+        for line in &buffer.lines {
+            lines.push(line.text());
+            assert_eq!(
+                text.get(start..start + line.text().len()),
+                Some(line.text())
+            );
+            start += line.text().len() + line.ending().as_str().len();
+        }
+        assert_eq!(lines, expected);
     }
-    assert_eq!(lines, ["a", "日本", "b", "c", "d", "e"]);
 }
 
 // Plain text ends a line only at CR and LF, so one line can hold paragraphs

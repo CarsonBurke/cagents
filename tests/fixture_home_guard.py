@@ -922,6 +922,7 @@ class Inventory(unittest.TestCase):
             "content.py": "invented strings and in-memory content",
             "determinism.py": "in-memory deterministic random streams and formatting",
             "profiles.py": "in-memory workload definitions",
+            "scenes.py": "invented projects and conversations, in memory",
             "workspace.py": "in-memory plan construction",
         }
         paths = {path.name for path in (ROOT / "scripts/fixture_workspace").glob("*.py")}

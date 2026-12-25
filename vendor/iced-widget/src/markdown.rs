@@ -72,6 +72,12 @@ pub const OPTIONS: pulldown_cmark::Options =
         .union(pulldown_cmark::Options::ENABLE_STRIKETHROUGH)
         .union(pulldown_cmark::Options::ENABLE_TASKLISTS);
 
+/// The extensions that read front matter, for a whole file.
+pub const FRONT_MATTER: pulldown_cmark::Options =
+    pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS.union(
+        pulldown_cmark::Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS,
+    );
+
 /// A [`String`] representing a [URI] in a Markdown document
 ///
 /// [URI]: https://en.wikipedia.org/wiki/Uniform_Resource_Identifier
@@ -651,8 +657,7 @@ fn parse_with<'a>(
         markdown,
         OPTIONS
             | if front_matter {
-                pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-                    | pulldown_cmark::Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS
+                FRONT_MATTER
             } else {
                 pulldown_cmark::Options::empty()
             },
