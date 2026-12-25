@@ -1930,6 +1930,17 @@ off or on discards the workspace crates' incremental state once. Dependencies,
 commands that already pass `-Z` options, and a `RUSTC_BOOTSTRAP` you set
 yourself are left as they are.
 
+An incremental compile that generates code also gets `-Ccodegen-units=8192`.
+Rustc gives each module's code units of its own and reuses the units of
+modules that haven't changed, but above its default of 256 it merges the
+smallest, and an edit that changes their sizes merges them differently. The
+root crate has more modules than that. The higher limit leaves nothing to
+merge: measured once on fw16, taking eight merges at a time cost the shared
+library 103 CPU-seconds instead of 128 and the host tests 286 instead of 344,
+while a one-line edit cost about the same either way.
+A profile that sets `codegen-units`, a check, a dependency and a compile
+without incremental state keep what Cargo passes.
+
 #### Compiled units shared between slots
 
 The same wrapper asks a store beside the slots,
@@ -4703,7 +4714,10 @@ once the windows are ready.
 A failed Prepared update retains its original census and selected target.
 Use the exact `daemon recover-update --checkpoint ... --yes` command printed by
 that target; an old `current` executable cannot recover Prepared. A retry must
-resolve the retained job before capturing a fresh source inventory.
+resolve the retained job before capturing a fresh source inventory. The daemon
+that recovered starts no courier, schedules, automations or Work board, so that
+nothing begins a turn before the recovery is verified; `cagents daemon restart`
+afterwards starts them, as the recovery's report says.
 
 A partial recovery claim with no settled outcome is intentionally not retryable.
 The claim may have transferred owner custody before the process exited; it is

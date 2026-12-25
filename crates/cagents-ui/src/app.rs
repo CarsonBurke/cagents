@@ -2691,6 +2691,7 @@ impl Application for Cagents {
             task
         };
         self.cancel_stale_terminal_transfers();
+        self.sync_device_protections();
         self.cancel_stale_device_opens();
         // An agent can come to wait, or be answered, without owing the
         // projection that names the window.
@@ -2710,6 +2711,7 @@ impl Application for Cagents {
             Some(focus) => Task::batch([task, focus]),
             None => task,
         };
+        self.explain_first_send_holds();
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
         self.note_shell();
@@ -2833,6 +2835,8 @@ fn spawn_browser(
             opener: None,
             typing: None,
             address_error: false,
+            unverified: false,
+            cut_off: false,
             cursor: None,
             handle,
             ime: None,
