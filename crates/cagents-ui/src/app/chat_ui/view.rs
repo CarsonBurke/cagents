@@ -1693,6 +1693,9 @@ fn history_key(
 const TASK_CHARS: usize = 160;
 /// How much of a child's name its row and its tooltip say.
 pub(super) const CHILD_LABEL_CHARS: usize = 80;
+/// How much of a failed child's task, and of its error, a screen reader is
+/// told on the control that counts the failures.
+const FAILURE_SPOKEN_CHARS: usize = 160;
 
 /// How much of a waiting message is handed to its row to be laid out. One
 /// line never shows more, and a hundred entries of sixteen kibibytes each
