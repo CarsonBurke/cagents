@@ -1848,6 +1848,9 @@ impl Actor {
             || !self.output.is_empty()
             || self.adapter.compaction_pending()
             || self.adapter.first_model_pending()
+            // Closed now, the provider could go on with what was stopped the
+            // next time it opens the conversation.
+            || self.adapter.stop_unconfirmed()
         {
             UpdateReadiness::Unready
         } else if state.holds_work() {
