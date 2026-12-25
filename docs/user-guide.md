@@ -1665,9 +1665,12 @@ One item is taken at a time unless you raise **At once**, to at most 8. An
 item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
 One marked **Steward and merge** whose run finished without merging its pull
-request says **Finished · not merged**. Hovering over a finished row shows the
-last thing its agent said, and what it had left running, which stops when the run's
-chat closes.
+request says **Finished · not merged**, or **Finished · no pull request found** where
+GitHub was read since and none was found from its branch. One opened by another
+account can take half an hour to show. A run's chat closes when the run ends, which
+stops what its agent left running; the row then says **Finished · background work
+stopped**. Hovering over a row whose run ended shows what was stopped and the last
+thing its agent said, or why the run failed.
 
 Answer a run's question in its chat, or with `cagents agent requests` and `cagents
 agent answer`; other items go on meanwhile, with at most 8 runs open. An item waits

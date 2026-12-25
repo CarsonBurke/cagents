@@ -3276,6 +3276,48 @@ fn a_row_says_where_its_work_is_in_the_steward_queue() {
     assert!(!row_name(&state).contains("steward"));
 }
 
+/// Work that was to be merged says that no pull request was found from its
+/// branch once GitHub was read after its run ended.
+#[test]
+fn a_row_to_be_merged_says_that_no_pull_request_was_found_for_it() {
+    use crate::steward_ui::test_support::entry;
+    use steward::{Mode, Queue, State as Stage};
+    let item = branch("atlas", "a", "First", 1);
+    let detached = Item {
+        key: work::ItemKey::Worktree("/trees/atlas-a".into()),
+        ..item.clone()
+    };
+    let name = |item: &Item, forge: work::Forge| {
+        let mut done = entry(ItemRef::of(item), Stage::Done);
+        done.mode = Mode::Merge;
+        done.finished_at_unix_ms = Some(NOW);
+        let mut board = board(&["atlas"], vec![item.clone()]);
+        board.projects[0].forge = forge;
+        let mut state = viewing(board, Vec::new());
+        state.set_steward(Some(Arc::new(Queue {
+            entries: vec![done],
+        })));
+        row_name(&state)
+    };
+    let synced = |at_unix_ms| work::Forge::Synced {
+        at_unix_ms,
+        error: None,
+    };
+    let known = "Finished · no pull request found in the steward queue";
+    let unknown = "Finished in the steward queue";
+    let later = NOW + 5 * 60_000;
+    for (item, forge, said) in [
+        (&item, synced(later), known),
+        (&item, synced(NOW), unknown),
+        (&item, work::Forge::Pending, unknown),
+        (&item, work::Forge::NotGitHub, unknown),
+        (&detached, synced(later), unknown),
+    ] {
+        let name = name(item, forge);
+        assert!(name.contains(said), "{name}");
+    }
+}
+
 #[test]
 fn a_menu_opened_on_one_of_several_selected_rows_marks_them_all() {
     let items = [
