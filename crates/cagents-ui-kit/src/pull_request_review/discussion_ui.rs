@@ -364,6 +364,8 @@ pub(super) struct DiscussionState {
     /// A write may have changed the pending comments since they were read.
     rewritten: bool,
     drafts_saved: bool,
+    /// Something was typed since the last save of the drafts.
+    pub(super) typed: bool,
     /// Fences asynchronous anchor mapping to the draft and destination it read.
     composer_revision: u64,
     /// The version of the saved drafts what is written here comes from.
@@ -412,6 +414,7 @@ impl Default for DiscussionState {
             loading: false,
             rewritten: false,
             drafts_saved: true,
+            typed: false,
             composer_revision: 0,
             cache_version: None,
             cache_text: None,
@@ -464,6 +467,12 @@ impl DiscussionState {
     /// Whether a draft is saved as being sent, or is about to be.
     pub(super) fn has_receipt(&self) -> bool {
         self.receipt.is_some()
+    }
+
+    /// Whether to save what was typed. While a save is under way it waits, so
+    /// that the review isn't written out for every key.
+    pub(super) fn typing_is_due(&self) -> bool {
+        self.typed && self.saving.is_empty()
     }
 
     pub(super) fn has_local_work(&self) -> bool {
@@ -600,6 +609,10 @@ impl State {
     }
 
     pub(super) fn drafts_cache_saved(&mut self) {
+        // What was typed meanwhile is saved next.
+        if self.discussion.typed {
+            return;
+        }
         self.discussion.drafts_saved = true;
         self.drop_unsaved_notice();
     }
@@ -1033,21 +1046,22 @@ impl State {
         ) {
             self.discussion.composer_revision = self.discussion.composer_revision.wrapping_add(1);
         }
-        if text_edit
-            || matches!(
-                &action,
-                Action::Cancel
-                    | Action::Undo
-                    | Action::HandedOver(_)
-                    | Action::Finished { .. }
-                    | Action::Settle { .. }
-                    | Action::Event(_)
-                    | Action::Begin(_)
-                    | Action::BeginFile(_)
-                    | Action::Reply(_)
-                    | Action::Edit(_)
-            )
-        {
+        if text_edit {
+            self.discussion.typed = true;
+            self.discussion.drafts_saved = false;
+        } else if matches!(
+            &action,
+            Action::Cancel
+                | Action::Undo
+                | Action::HandedOver(_)
+                | Action::Finished { .. }
+                | Action::Settle { .. }
+                | Action::Event(_)
+                | Action::Begin(_)
+                | Action::BeginFile(_)
+                | Action::Reply(_)
+                | Action::Edit(_)
+        ) {
             self.cache_dirty = true;
             self.discussion.drafts_saved = false;
         }

@@ -669,10 +669,10 @@ fn an_edit_in_a_draft_dirties_the_review_cache() {
     let typed = text_editor::Action::Edit(text_editor::Edit::Insert('x'));
 
     for action in [Action::Composer(typed.clone()), Action::Summary(typed)] {
-        state.cache_dirty = false;
+        state.discussion.typed = false;
         state.discussion.drafts_saved = true;
         drop(state.update_discussion(action));
-        assert!(state.cache_dirty);
+        assert!(state.discussion.typed);
         assert!(!state.discussion.drafts_saved);
     }
 
@@ -687,6 +687,41 @@ fn an_edit_in_a_draft_dirties_the_review_cache() {
             .contains('x')
     );
     assert!(state.discussion.summary.text().contains('x'));
+}
+
+/// Typing goes on while the review is written out, which takes the longer the
+/// larger it is, so one save follows for all that was typed meanwhile.
+#[tokio::test]
+async fn what_is_typed_during_a_save_is_saved_once_after_it() {
+    use super::super::Action as ReviewAction;
+    use reanchor_receipt_tests::outputs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let mut state = ready();
+    state.cache = Some(store.clone());
+    let key = state.snapshot().unwrap().key;
+    let begun = state.update(ReviewAction::Discussion(Action::Begin(anchor())));
+    let mut answers = outputs(begun).await;
+    assert_eq!(answers.len(), 1);
+    for typed in ["Why ", "read ", "it twice?"] {
+        let typed = text_editor::Edit::Paste(Arc::new(typed.into()));
+        let typed = Action::Composer(text_editor::Action::Edit(typed));
+        let task = state.update(ReviewAction::Discussion(typed));
+        assert!(outputs(task).await.is_empty(), "a save is under way");
+    }
+
+    let next = state.update(answers.remove(0));
+    assert!(state.waits_for_draft(), "what was typed isn't saved yet");
+    let mut answers = outputs(next).await;
+    assert_eq!(answers.len(), 1);
+    let done = state.update(answers.remove(0));
+    assert!(outputs(done).await.is_empty());
+    assert!(!state.waits_for_draft());
+    assert_eq!(state.cache_save_error, None);
+    let saved = store.load(&key).unwrap().unwrap().drafts.unwrap();
+    assert_eq!(saved.composer.unwrap().body, "Why read it twice?");
 }
 
 #[test]

@@ -1205,9 +1205,14 @@ impl State {
     fn persist_cache(&mut self) -> ActionTask {
         // A draft saved as being sent stays so until GitHub answers, and a
         // save that overtook that one would have it refused.
-        if self.discussion.has_receipt() || !std::mem::take(&mut self.cache_dirty) {
+        if self.discussion.has_receipt() {
             return ActionTask::none();
         }
+        let typed = self.discussion.typing_is_due();
+        if !std::mem::take(&mut self.cache_dirty) && !typed {
+            return ActionTask::none();
+        }
+        self.discussion.typed = false;
         let (Some(cache), Some(mut snapshot)) = (self.cache.clone(), self.snapshot()) else {
             return ActionTask::none();
         };
