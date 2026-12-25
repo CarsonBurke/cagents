@@ -7,6 +7,15 @@ fn transfer_row(children: Vec<Element<'_, Message>>) -> Element<'_, Message> {
         .into()
 }
 
+/// The footer's controls for the conversation's account and agent, each absent
+/// where it is hidden or there is nothing to choose.
+#[derive(Default)]
+pub(super) struct SessionControls<'a> {
+    pub(super) account: Option<Element<'a, Message>>,
+    pub(super) model: Option<Element<'a, Message>>,
+    pub(super) permissions: Option<Element<'a, Message>>,
+}
+
 impl Runtime {
     /// The page of history this conversation is waiting on, if any.
     pub(in crate::app::chat_ui) fn paging(&self) -> Option<Page> {
@@ -752,7 +761,7 @@ impl Runtime {
     ) -> Option<(Element<'_, Message>, Option<Element<'_, Message>>)> {
         let target = self.target;
         let snapshot = &self.snapshot;
-        let rows = self.composer_action_rows(transitioning);
+        let rows = self.composer_action_rows(transitioning, waiting_for_workspace);
         if rows.is_empty() && !self.composer_menu_searchable() {
             return None;
         }
@@ -770,7 +779,7 @@ impl Runtime {
             let content: Element<'_, Message> = if self.branch_picker {
                 // Until the fork points are listed, the ones shown are the
                 // last listing's, and nothing forks while that is asked.
-                let enabled = self.can_fork(transitioning) && !waiting_for_workspace;
+                let enabled = self.can_fork(transitioning, waiting_for_workspace);
                 let mut choices: Vec<Element<'_, Message>> = Vec::new();
                 let codex = self.session.launch.provider == Provider::Codex;
                 choices.push(design::heading("Fork chat").into());
@@ -844,21 +853,24 @@ impl Runtime {
     ) -> Element<'_, Message> {
         let target = self.target;
         let snapshot = &self.snapshot;
-        let entries = self.composer_menu(transitioning);
-        // Enter in the search takes the first entry that can be pressed, so
-        // while the search has the keyboard that row shows the key. Once the
-        // keyboard moves into the rows, the row it is on is filled and Enter
-        // takes that one instead; without a search it opens there.
+        let entries = self.composer_menu(transitioning, waiting_for_workspace);
+        let controls = self.composer_menu_controls(&entries);
+        // Enter in the search takes the row it marks, which Up and Down move,
+        // so while the search has the keyboard that row is filled and shows
+        // the key. Once the keyboard moves into the rows, the row it is on is
+        // filled and Enter takes that one instead; without a search it opens
+        // there.
         let searchable = self.composer_menu_searchable();
         let chosen = (searchable && self.composer_search_focused)
-            .then(|| entries.iter().position(|(_, enabled)| *enabled))
+            .then(|| self.composer_menu_choice(&entries, &controls))
             .flatten();
+        let marked = chosen.map(|index| controls[index].clone());
         let rows: Vec<Element<'_, Message>> = entries
             .into_iter()
+            .zip(controls)
             .enumerate()
-            .map(|(index, (entry, enabled))| match entry {
+            .map(|(index, ((entry, enabled), control))| match entry {
                 MenuEntry::Row(row) => {
-                    let enabled = enabled && !(waiting_for_workspace && row == ComposerRow::Fork);
                     let pressed = enabled.then(|| action(self.composer_row_action(row)));
                     let (icon, label, description, name): (_, Cow<'_, str>, Cow<'_, str>, _) =
                         match row {
@@ -935,10 +947,10 @@ impl Runtime {
                     };
                     let lead = MenuLead::Column(Some(icon));
                     let mut button = menu_row(lead, label.clone(), description, None, current)
-                        .id(card_control_id(target.card, row.id()))
+                        .id(control)
                         .on_press_maybe(pressed);
                     button = button.name(name.map_or(label, Cow::Borrowed));
-                    button.into()
+                    Element::from(button)
                 }
                 MenuEntry::Named(name) => {
                     let insertion = name.insertion.clone().into_owned();
@@ -953,39 +965,58 @@ impl Runtime {
                         },
                     )
                         .name(format!("{kind}: {}", name.label()))
+                        .id(control)
                         .on_press_maybe(
                             enabled.then(|| action(Action::ComposerName(target, insertion))),
                         )
                         .into()
                 }
             })
+            .enumerate()
+            .map(|(index, row)| {
+                crate::ui_controls::listbox::option(row, chosen == Some(index))
+            })
             .collect();
         let empty = rows.is_empty();
         // The rows scroll beneath the search field inside the popover.
         let list = crate::interaction::overflow_fade_y(
-            widget::scrollable(crate::ui_controls::pointer_moves_focus(
-                widget::column::with_children(rows)
-                    .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+            widget::scrollable(crate::ui_controls::listbox::listbox(
+                crate::ui_controls::pointer_moves_focus(
+                    widget::column::with_children(rows)
+                        .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                ),
+                card_option_id(target.card, COMPOSER_OPTIONS),
+                "Actions, commands and skills",
             ))
+            .id(card_control_id(target.card, COMPOSER_ROWS))
             .height(Length::Shrink),
             design::component_base,
         );
         let mut content: Vec<Element<'_, Message>> = Vec::new();
         if searchable {
-            content.push(
-                crate::ui_controls::field::search(
-                    "Search actions, commands and skills",
-                    self.composer_actions_query.as_str(),
-                )
-                .id(card_control_id(target.card, COMPOSER_SEARCH))
-                .width(Length::Fill)
-                .on_input(move |query| action(Action::ComposerActionsQuery(target, query)))
-                .on_focus(action(Action::ComposerSearchFocus(target, true)))
-                .on_unfocus(action(Action::ComposerSearchFocus(target, false)))
-                // Enter takes the first match that can be pressed.
-                .on_submit(move |_| action(Action::ComposerActionsSubmit(target)))
-                .into(),
-            );
+            let search = crate::ui_controls::field::search(
+                "Search actions, commands and skills",
+                self.composer_actions_query.as_str(),
+            )
+            .id(card_control_id(target.card, COMPOSER_SEARCH))
+            .width(Length::Fill)
+            .on_input(move |query| action(Action::ComposerActionsQuery(target, query)))
+            .on_focus(action(Action::ComposerSearchFocus(target, true)))
+            .on_unfocus(action(Action::ComposerSearchFocus(target, false)))
+            // The keyboard stays here while the arrows move the mark, so
+            // the search names the marked row to a screen reader.
+            .combobox(card_option_id(target.card, COMPOSER_OPTIONS), marked)
+            .on_submit(move |_| action(Action::ComposerActionsSubmit(target)));
+            content.push(crate::interaction::focused_key(search, move |event| {
+                let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+                    return None;
+                };
+                match MenuKey::of(key, *modifiers)? {
+                    MenuKey::Down => Some(action(Action::ComposerActionsStep(target, false))),
+                    MenuKey::Up => Some(action(Action::ComposerActionsStep(target, true))),
+                    _ => None,
+                }
+            }));
         }
         if empty {
             content.push(
@@ -1029,15 +1060,14 @@ impl Runtime {
         shortcuts: &crate::settings::KeyboardShortcuts,
         fit: FooterFit,
         status_bar: crate::settings::ComposerStatusBar,
-    ) -> (Vec<Element<'a, Message>>, Vec<Element<'a, Message>>) {
+    ) -> SessionControls<'a> {
         let target = self.target;
         let snapshot = &self.snapshot;
-        let mut context: Vec<Element<'a, Message>> = Vec::new();
-        let mut controls: Vec<Element<'a, Message>> = Vec::new();
+        let mut controls = SessionControls::default();
         if (status_bar.account || self.account_picker)
             && let Some(accounts) = accounts
         {
-            context.push(self.account_picker(accounts, transitioning, shortcuts, fit));
+            controls.account = Some(self.account_picker(accounts, transitioning, shortcuts, fit));
         }
         let draft = self.is_draft();
         if (status_bar.model || self.model_picker.is_some())
@@ -1058,19 +1088,29 @@ impl Runtime {
                 own.and_then(|offer| advertised_default(offer.models, offer.catalog)),
                 default_effort,
             );
-            if transitioning {
-                controls.push(bounded(
-                    footer_cell(
+            controls.model = Some(if transitioning {
+                // Named as the picker names it, so it doesn't change for the
+                // moment this takes.
+                if fit == FooterFit::Tight {
+                    let tip = format!("Model: {label}");
+                    crate::interaction::tooltip_above(
+                        footer_cell(
+                            crate::ui_controls::FadeText::caption(without_default(label))
+                                .limit(fit.label_limit())
+                                .least(FOOTER_NAME_LEAST),
+                        ),
+                        tip,
+                    )
+                } else {
+                    let cell = footer_cell(
                         crate::ui_controls::FadeText::caption(label.clone())
                             .limit(fit.label_limit()),
-                    ),
-                    &label,
-                    "Model",
-                    fit.label_limit(),
-                ));
+                    );
+                    bounded(cell, &label, "Model", fit.label_limit())
+                }
             } else {
-                controls.push(self.model_picker(label, offers, default_footer, shortcuts, fit));
-            }
+                self.model_picker(label, offers, default_footer, shortcuts, fit)
+            });
         }
         if (status_bar.permissions || self.permission_picker)
             && !snapshot.capabilities.permission_modes.is_empty()
@@ -1102,8 +1142,8 @@ impl Runtime {
             } else {
                 format!("Choose permissions, now {label}")
             };
-            if transitioning {
-                controls.push(footer_cell(design::caption(label)));
+            controls.permissions = Some(if transitioning {
+                footer_cell(crate::ui_controls::FadeText::caption(label))
             } else {
                 let open = self.permission_picker;
                 let anchor = widget::button::custom(
@@ -1129,7 +1169,7 @@ impl Runtime {
                 .class(crate::ui_controls::control_style(open, None))
                 .padding(CONTROL_PADDING)
                 .on_press(action(Action::PermissionPicker(target, !open)));
-                controls.push(crate::interaction::menu_tooltip_above(
+                crate::interaction::menu_tooltip_above(
                     anchor,
                     crate::workspace_widget::shortcut_tooltip_named(
                         crate::workspace_widget::GlobalShortcut::ChatPermissions,
@@ -1137,10 +1177,10 @@ impl Runtime {
                         "Choose permissions",
                     ),
                     open,
-                ));
-            }
+                )
+            });
         }
-        (context, controls)
+        controls
     }
 
     /// A draft can explicitly pin its account. Started conversations display
@@ -1168,7 +1208,7 @@ impl Runtime {
                 // Cut to a budget, and left out where the room left would
                 // show only a faded sliver of it.
                 name.limit(fit.label_limit())
-                    .least(ACCOUNT_NAME_LEAST)
+                    .least(FOOTER_NAME_LEAST)
                     .into()
             }
         };
@@ -1499,11 +1539,11 @@ impl Runtime {
             shortcuts,
             "Choose a model",
         );
-        // The tightest footer shows the provider's icon alone, and says the
-        // model on hover.
-        let named = fit != FooterFit::Tight;
+        // The tightest footer cuts the name to the room it has, so it always
+        // says the whole of it here.
+        let tight = fit == FooterFit::Tight;
         let limit = fit.label_limit();
-        let mut tooltip = if !named || label.chars().count() > limit {
+        let mut tooltip = if tight || label.chars().count() > limit {
             tip.row(crate::interaction::TipRow::new("Model", label.to_string()))
         } else {
             tip
@@ -1515,26 +1555,24 @@ impl Runtime {
         {
             tooltip = tooltip.note(format!("{choice} applies from the next turn."));
         }
+        // Cut, "Default (Opus" would spend its room on the word that says
+        // least.
+        let drawn = if tight { without_default(label) } else { label };
         let anchor = widget::button::custom(
-            widget::row::with_children(
-                std::iter::once(
-                    widget::icon(crate::ui_controls::provider_icon(
-                        self.session.launch.provider,
-                    ))
-                    .size(design::COMPACT_ICON_SIZE)
-                    .into(),
-                )
-                .chain(named.then(|| {
-                    crate::ui_controls::FadeText::caption(label)
+            widget::row::with_children([
+                widget::icon(crate::ui_controls::provider_icon(
+                    self.session.launch.provider,
+                ))
+                .size(design::COMPACT_ICON_SIZE)
+                .into(),
+                crate::ui_controls::trailing(
+                    crate::ui_controls::FadeText::caption(drawn)
                         .limit(limit)
-                        .into()
-                }))
-                .chain(std::iter::once(
-                    widget::icon(Icon::ChevronDown.handle())
-                        .size(design::COMPACT_ICON_SIZE)
-                        .into(),
-                )),
-            )
+                        .least(FOOTER_NAME_LEAST),
+                    widget::icon(Icon::ChevronDown.handle()).size(design::COMPACT_ICON_SIZE),
+                    step::GAP_XS,
+                ),
+            ])
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center),
         )

@@ -210,7 +210,7 @@ impl State {
         // Preparing goes to GitHub and Git first, so the person may have moved
         // on by the time the offer arrives.
         Question::UseExistingCheckout.focus_task_after(
-            self.question_ids.checkout.clone(),
+            self.question_ids.more.clone(),
             self.question_ids.offer_dismiss.clone(),
             self.question_ids.offer_confirm.clone(),
         )
@@ -231,13 +231,13 @@ impl State {
     }
 
     /// The existing-checkout offer's dismissal and committing action, and
-    /// Check out pull request, which asks it.
+    /// the header's menu, whose Check out pull request asks it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn existing_checkout_ids(&self) -> (widget::Id, widget::Id, widget::Id) {
         (
             self.question_ids.offer_dismiss.clone(),
             self.question_ids.offer_confirm.clone(),
-            self.question_ids.checkout.clone(),
+            self.question_ids.more.clone(),
         )
     }
 
@@ -257,9 +257,10 @@ impl State {
                         Some("Cancellation requested; waiting for the checkout outcome.".into());
                 } else {
                     self.existing_checkout.reset();
-                    // Back to Check out pull request, which asked, so the next
-                    // key lands somewhere rather than on a control now gone.
-                    return iced::widget::operation::focus(self.question_ids.checkout.clone());
+                    // Back to the menu Check out pull request is in, which
+                    // asked, so the next key lands somewhere rather than on a
+                    // control now gone.
+                    return iced::widget::operation::focus(self.question_ids.more.clone());
                 }
             }
             Action::Confirm => {

@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 mod arrive;
 mod heard;
+mod unsent;
 mod view;
 
 /// Conversations read before the first found ones are listed, so the newest
@@ -238,7 +239,7 @@ enum ReopenStage {
     Failed,
     /// Another pane opened the conversation meanwhile, so this one closes
     /// as though it had never been put in place: it is not recorded as
-    /// closed, and leaves the kept draft where it was.
+    /// closed, and what was kept goes to that pane instead.
     Superseded,
 }
 
@@ -262,6 +263,8 @@ struct Row {
     /// What its transcript says, once read.
     summary: Option<Arc<scan::Summary>>,
     bytes: Option<u64>,
+    /// What was not sent when it closed, which going back to it puts back.
+    unsent: Option<unsent::Unsent>,
     keys: Keys,
     /// What makes it the conversation it is, for one cagents saved, so a
     /// listing of the same conversation is matched to it.
@@ -304,6 +307,7 @@ impl Row {
             place,
             summary: None,
             bytes: None,
+            unsent: None,
             keys: Keys::default(),
             identity: None,
             source: Source::Saved(Box::new(entry)),
@@ -326,6 +330,7 @@ impl Row {
             place,
             summary: Some(found.summary.clone()),
             bytes: Some(found.bytes),
+            unsent: None,
             keys: Keys::default(),
             identity: None,
             source: Source::Found(found),
@@ -358,6 +363,7 @@ impl Row {
             place,
             summary: None,
             bytes: None,
+            unsent: None,
             keys: Keys::default(),
             identity: None,
             source: Source::Listed {
@@ -378,6 +384,26 @@ impl Row {
             &self.directory,
             self.summary.as_deref(),
         );
+        for words in self.unsent.iter().flat_map(|unsent| &unsent.words) {
+            self.keys.add_said(words);
+        }
+    }
+
+    /// Whether its first message was never sent, so that it has no
+    /// conversation yet.
+    fn never_started(&self) -> bool {
+        matches!(&self.source, Source::Saved(entry)
+            if entry.session.launch.session_id.is_none())
+    }
+
+    /// Whether choosing it copies its unsent words, as the chat is open in
+    /// another window and they are kept in this one.
+    fn copies_unsent_words(&self) -> bool {
+        self.elsewhere
+            && self
+                .unsent
+                .as_ref()
+                .is_some_and(|unsent| !unsent.messages.is_empty())
     }
 
     fn model(&self) -> Option<&str> {
@@ -1420,6 +1446,9 @@ impl Cagents {
             .kept_chat_drafts
             .iter()
             .filter_map(|(id, draft)| {
+                if unsent::expired(draft) {
+                    return None;
+                }
                 if let Some(proof) = draft.confirmed_waiting.as_ref() {
                     let key = proof.receipt_key();
                     if !draft.waiting.is_empty()
@@ -1438,11 +1467,19 @@ impl Cagents {
                         return Some((entry, key));
                     }
                 }
-                draft.returned_terminal?;
-                self.kept_chat_entry(*id)
-                    .filter(|entry| entry.session.launch.session_id.is_some())
-                    .map(|entry| (entry, None))
+                let entry = self.kept_chat_entry(*id)?;
+                self.offers_unsent_work(&entry).then_some((entry, None))
             })
+            .collect();
+        // One conversation can have closed more than once. The row with its
+        // unsent work stands for it, while a queue is offered beside it.
+        let kept: Vec<_> = recovery_rows
+            .iter()
+            .filter(|(entry, _)| {
+                entry.session.launch.session_id.is_some()
+                    && self.recoverable_queued_draft(entry).is_none()
+            })
+            .map(|(entry, _)| entry.session.clone())
             .collect();
         let accounts = self.resume_catalog_accounts();
         // A device window reads the device's histories, which its daemon
@@ -1510,15 +1547,36 @@ impl Cagents {
                             });
                         }
                     }
+                    // What was kept of a conversation now open in another
+                    // window waits: it can't open here as well.
+                    let elsewhere = |session: &chat::Session| {
+                        entries.iter().any(|entry| {
+                            entry.open
+                                && same_conversation(&entry.session, session)
+                                && !current.iter().any(|card| card.id == entry.card)
+                        })
+                    };
+                    recovery_rows.retain(|(row, _)| {
+                        !kept.iter().any(|kept| kept.id == row.session.id)
+                            || !elsewhere(&row.session)
+                    });
                 }
                 let recovery_ids: HashSet<_> =
                     recovery_rows.iter().map(|(row, _)| row.card).collect();
+                let mut unread = None;
                 if !recovery_rows.is_empty() {
-                    if saved.is_err() {
+                    if let Err(error) = &mut saved {
+                        unread = Some(std::mem::take(error));
                         saved = Ok(Vec::new());
                     }
                     let entries = saved.as_mut().expect("recovery rows provide a catalog");
-                    entries.retain(|entry| !recovery_ids.contains(&entry.card));
+                    entries.retain(|entry| {
+                        !recovery_ids.contains(&entry.card)
+                            && (entry.open
+                                || !kept
+                                    .iter()
+                                    .any(|kept| same_conversation(kept, &entry.session)))
+                    });
                     entries.extend(recovery_rows.into_iter().map(|(row, _)| row));
                 }
                 let seeds = accounts
@@ -1543,6 +1601,11 @@ impl Cagents {
                     &cancel,
                     |progress| sender.send_blocking(progress).is_ok(),
                 );
+                // Listing what this window keeps does not hide that the rest
+                // could not be read.
+                if let Some(error) = unread {
+                    let _ = sender.send_blocking(Progress::Failed(error));
+                }
             });
         if let Err(error) = spawned {
             self.resume_ui.error = Some(format!("Could not look for chats: {error}"));
@@ -1761,13 +1824,38 @@ impl Cagents {
         let Some(row) = self.resume_ui.rows.iter().find(|row| row.card == card) else {
             return Task::none();
         };
+        let gone = "This chat can no longer be resumed.";
+        let never_started = row.never_started();
+        let missing = self.resume_ui.missing.contains(&row.directory);
         let Some(entry) = self.resume_row_entry(row) else {
-            self.resume_error("This chat can no longer be resumed.");
+            self.resume_error(gone);
             return Task::none();
         };
-        let read_history = entry.session.launch.reads_history_once_gone()
-            && self.resume_ui.missing.contains(&row.directory);
-        self.resume_ui.destination = arrive::Destination::of(&self.resume_ui, row);
+        let destination = arrive::Destination::of(&self.resume_ui, row);
+        // This window can't go to that chat, but it has the words.
+        if self.open_outside_window(&entry)
+            && let Some(copied) = self.copy_unsent_words(&entry)
+        {
+            return copied;
+        }
+        self.resume_ui.destination = destination;
+        // An agent not known to have stopped may still send what waited, and
+        // a stopped one's queue may have gone back in another window, so the
+        // paths below settle those first.
+        let unsettled = self.recoverable_queued_draft(&entry).is_some()
+            || self.has_background_close(&entry.session);
+        if !unsettled && self.offers_unsent_work(&entry) {
+            return self.reopen_kept_chat(entry);
+        }
+        if never_started {
+            // Without its unsent message there is nothing to go back to.
+            if !unsettled {
+                self.resume_error(gone);
+                return Task::none();
+            }
+            return self.resume_saved_conversation(entry);
+        }
+        let read_history = entry.session.launch.reads_history_once_gone() && missing;
         self.resume_saved_conversation_with_intent(entry, read_history)
     }
 
@@ -1970,7 +2058,9 @@ impl Cagents {
                 let asked_from = self.resume_ui.asked_from;
                 let mut rows = Vec::with_capacity(entries.len());
                 for (entry, identity) in entries {
-                    if Some(entry.card) == asked_from {
+                    // Where the person already is, unless a pane they closed
+                    // left something for it: going to it brings that back.
+                    if Some(entry.card) == asked_from && self.unsent_work(&entry).is_none() {
                         self.resume_ui.hidden = Some(identity);
                         continue;
                     }
@@ -2005,7 +2095,21 @@ impl Cagents {
                         row.title = name.to_owned();
                         row.index();
                     }
-                    row.identity = Some(identity);
+                    if let Source::Saved(entry) = &row.source
+                        && let Some(unsent) = self.unsent_work(entry)
+                    {
+                        // Nothing else tells chats never started apart.
+                        if row.never_started()
+                            && crate::workspace_model::is_unnamed_chat(&row.title, row.provider)
+                            && let Some(beginning) = unsent.beginning()
+                        {
+                            row.title = beginning;
+                        }
+                        row.unsent = Some(unsent);
+                        row.index();
+                    }
+                    // Each chat never started is its own.
+                    row.identity = (!row.never_started()).then_some(identity);
                     rows.push(row);
                 }
                 let state = &mut self.resume_ui;
@@ -2750,6 +2854,13 @@ impl Cagents {
         if !entry.session.is_unstarted() || self.has_background_close(&entry.session) {
             return self.resume_saved_conversation(entry);
         }
+        if let Some(home @ channel_ui::ClosedCardHome::Pending(_)) =
+            self.closed_card_home(entry.card)
+        {
+            return self
+                .defer_channel_reopen(home, channel_ui::Reopen::Pane(entry.card))
+                .unwrap_or_else(Task::none);
+        }
         let mut session = entry.session.clone();
         session.id = TerminalId::new();
         self.place_resumed_conversation(entry, session, None, false)
@@ -2763,6 +2874,12 @@ impl Cagents {
             .clone()
             .filter(|path| device.is_some() || path.is_dir())
         else {
+            if self.resume_ui.open {
+                self.resume_error(
+                    "This chat’s folder is gone. Open a project first, then open the chat again.",
+                );
+                return Task::none();
+            }
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 "The chat’s folder is gone. Open a channel, then use Reopen closed pane to recover its unsent work there.",
@@ -3006,15 +3123,7 @@ impl Cagents {
                 .is_some_and(|kept| kept.session.id == entry.session.id);
         // Includes a pane still being reopened for this conversation. A
         // detached reader cannot take custody of an explicitly reopened draft.
-        if let Some(card) = self.existing_conversation_card_where(&entry.session, |card| {
-            let CardKind::Chat(session) = &card.kind else {
-                return true;
-            };
-            !recover_draft
-                || !self.durable.local_only_cards.contains(&card.id)
-                || !(self.reopen_awaits_stop_for_history(card.id)
-                    || self.chat_only_holds_history(card.id, session))
-        }) {
+        if let Some(card) = self.conversation_holder(&entry.session, recover_draft) {
             return self.reveal_resume_card(card, &entry.session);
         }
         let local_pending = self.pending_here(&entry);
@@ -3138,11 +3247,6 @@ impl Cagents {
             return task;
         }
         self.close_resume();
-        // While the workspace reopens, its saved copy may yet replace this
-        // one and bring the kept text back: it stays kept until then.
-        if self.workspace_write_held() {
-            return task;
-        }
         Task::batch([task, self.return_kept_text(card)])
     }
 
@@ -3295,16 +3399,21 @@ impl Cagents {
             .keys()
             .filter_map(|origin| self.direct_queue_release(*origin))
             .collect::<Vec<_>>();
+        let mut written = Task::none();
         if let Some(account) = account
             && self.restore_attested_reopened_queues(card, recipient, account)
         {
             self.persist();
+            // What was written beside those messages waited for them.
+            if self.workspace.focused() == Some(card) {
+                written = self.return_kept_text(card);
+            }
         }
-        Task::batch(
-            releases
-                .into_iter()
-                .map(|release| self.release_saved_direct_queue(card, Some(release))),
-        )
+        let released = releases
+            .into_iter()
+            .map(|release| self.release_saved_direct_queue(card, Some(release)))
+            .collect::<Vec<_>>();
+        Task::batch(released.into_iter().chain([written]))
     }
 
     /// Puts the pane of a conversation the service must prepare in place at
@@ -3737,13 +3846,18 @@ impl Cagents {
         }
         // Showing the other pane may leave this strip, which then can no
         // longer take this pane's close from its widget.
-        let (_, reveal) = self.reveal_conversation_card(existing, session);
+        let (revealed, reveal) = self.reveal_conversation_card(existing, session);
+        let written = if revealed {
+            self.return_kept_text(existing)
+        } else {
+            Task::none()
+        };
         let close = if self.workspace.order().any(|id| id == card) {
             self.close_card_unasked(card)
         } else {
             self.retire_offstrip_card(card)
         };
-        Task::batch([reveal, close])
+        Task::batch([reveal, written, close])
     }
 
     /// Starts the prepared `session` in the pane put in place for it, which
