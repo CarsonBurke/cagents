@@ -1508,6 +1508,69 @@ pub fn diff_added_source_lines(
     Ok(additions)
 }
 
+/// The most lines [`moved_line`] compares: it answers a click, on the
+/// thread that draws.
+const MAX_MOVED_LINES: usize = 100_000;
+
+/// The number in `to` of the line that is `line` (one-based) in `from`, or of
+/// the one in its place when it is gone. Between two texts that differ over
+/// more lines than are worth comparing, a line keeps its number.
+pub fn moved_line(from: &str, to: &str, line: u32) -> u32 {
+    let above = line.saturating_sub(1) as usize;
+    let same = |(old, new): &(&str, &str)| old == new;
+    if from == to {
+        return line;
+    }
+    let start = from.lines().zip(to.lines()).take_while(same).count();
+    if start > above {
+        return line;
+    }
+    let (old, new) = (from.lines().count(), to.lines().count());
+    // An editor has an empty line after the last one.
+    if above > old {
+        return line;
+    }
+    let below = from
+        .lines()
+        .rev()
+        .zip(to.lines().rev())
+        .take(old.min(new) - start)
+        .take_while(same)
+        .count();
+    let number = |index: usize| u32::try_from(index + 1).unwrap_or(line);
+    if old - above <= below {
+        return number(new - (old - above));
+    }
+    // Only what lies between the first difference and the last can have moved
+    // apart.
+    let (removed, added) = (old - below - start, new - below - start);
+    if removed + added > MAX_MOVED_LINES {
+        return line;
+    }
+    let mut input = InternedInput::default();
+    input.update_before(from.lines().skip(start).take(removed));
+    input.update_after(to.lines().skip(start).take(added));
+    let Ok(diff) = line_diff(&input, &CancellationToken::new()) else {
+        return line;
+    };
+    let at = above - start;
+    // Where the last hunk above the line ends, on both sides.
+    let mut passed = (0, 0);
+    for hunk in diff.hunks() {
+        let before = hunk.before.start as usize..hunk.before.end as usize;
+        let after = hunk.after.start as usize..hunk.after.end as usize;
+        if at < before.start {
+            break;
+        }
+        if at < before.end {
+            let place = after.start + (at - before.start).min(after.len().saturating_sub(1));
+            return number((start + place).min(new.saturating_sub(1)));
+        }
+        passed = (before.end, after.end);
+    }
+    number(start + passed.1 + at - passed.0)
+}
+
 #[derive(Debug)]
 pub struct Cancelled;
 

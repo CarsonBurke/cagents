@@ -479,14 +479,13 @@ impl RepositoryRuntime {
         })
     }
 
-    /// The line of the file to open the editor at, where the pane has one.
-    fn editor_line(&self) -> Option<usize> {
+    /// The comparison's line to open the editor at, where the pane has one.
+    fn line_to_edit(&self) -> Option<u32> {
         if !self.can_apply_markdown_mode(false) || self.current_disk_comparison().is_some() {
             return None;
         }
         let row = self.selection()?.ends().0.row;
-        let line = self.diff_model()?.new_line_at_row(self.diff_mode, row)?;
-        Some(self.editor_line_for_source(line) + 1)
+        self.diff_model()?.new_line_at_row(self.diff_mode, row)
     }
 
     /// Why "Open in editor" can't be used.
@@ -517,7 +516,8 @@ impl RepositoryRuntime {
             DiffTextCommand::StageLines | DiffTextCommand::RevertLines => None,
             DiffTextCommand::OpenInEditor => {
                 return self
-                    .editor_line()
+                    .line_to_edit()
+                    .map(|line| self.editor_line_for_comparison(line) + 1)
                     .and_then(|line| self.go_to_line(card, line, None))
                     .unwrap_or_else(Task::none);
             }
@@ -581,7 +581,7 @@ impl RepositoryRuntime {
             nothing,
         );
         let editor = nothing.or_else(|| {
-            self.editor_line()
+            self.line_to_edit()
                 .is_none()
                 .then(|| self.editor_line_refusal())
         });

@@ -1,4 +1,5 @@
 use super::*;
+use crate::diff_view::moved_line;
 use crate::github::ReviewDiffSide;
 
 impl RepositoryRuntime {
@@ -249,7 +250,8 @@ impl RepositoryRuntime {
     /// Each comparison names the commit it was taken at, so this compares
     /// that with the `HEAD` the installed list last read rather than
     /// remembering moves: one skipped while a save or a choice was in
-    /// progress is caught on the next read.
+    /// progress is caught on the next read, and one made while the reader's
+    /// place awaits its rows once they are in.
     pub(super) fn refresh_head_basis(&mut self, card: CardId) -> Task<RepositoryAction> {
         let previous = self.diff_basis.clone();
         let Some(Some(head)) = self.list_head.clone() else {
@@ -282,6 +284,7 @@ impl RepositoryRuntime {
         }
         if named == head
             || opened_directly
+            || self.place_awaits_rows()
             || self.head_refresh.as_ref().is_some_and(|attempt| {
                 attempt.head == head && (attempt.running || attempt.basis == previous)
             })
@@ -503,6 +506,18 @@ impl RepositoryRuntime {
         self.pending_start = self.pending_start.or(unsettled);
         let identity = self.next_identity(card, path);
         self.request_diff(identity, basis, old_path)
+    }
+
+    /// Whether the reader's place in the comparison is a row number that only
+    /// the rows still being read give a line. In another comparison the same
+    /// number is another line.
+    pub(super) fn place_awaits_rows(&self) -> bool {
+        self.pending_diff_anchor
+            .is_some_and(|anchor| anchor.row.is_some() && !anchor.first_change)
+            && matches!(
+                self.diff_state(&self.diff_basis),
+                Some(DiffState::Loading { .. })
+            )
     }
 
     /// Keeps the rows on screen while `basis`, another comparison of the same
@@ -909,7 +924,11 @@ impl RepositoryRuntime {
     }
 
     pub(super) fn capture_diff_viewport(&mut self) {
-        let index = self.diff_mode_index();
+        self.viewports.diff[self.diff_mode_index()] = self.lasting_diff_viewport();
+    }
+
+    /// Where the reader is in the comparison, for coming back to it.
+    pub(super) fn lasting_diff_viewport(&self) -> Option<DiffViewportAnchor> {
         let anchor = self.current_diff_viewport();
         // Rows still on screen from before whitespace was ignored, or shown
         // again, are not those of the comparison this place is for.
@@ -917,7 +936,7 @@ impl RepositoryRuntime {
             || self.diff_model().is_none_or(|model| {
                 model.ignored_whitespace.is_some() == self.diff_ignore_whitespace
             });
-        self.viewports.diff[index] = lasts.then_some(anchor);
+        lasts.then_some(anchor)
     }
 
     pub(super) fn apply_diff_viewport(&mut self, anchor: DiffViewportAnchor) {
@@ -1074,6 +1093,42 @@ impl RepositoryRuntime {
         )
     }
 
+    /// The buffer's text, for finding a comparison's lines in it. `None`
+    /// where there is no buffer, or one too large to be compared.
+    fn compared_buffer(&self) -> Option<String> {
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        let snapshot = document.content.text_snapshot();
+        (snapshot.len() as u64 <= MAX_DIFF_SIDE_BYTES)
+            .then(|| snapshot.without_cached_text().to_string_uncached())
+    }
+
+    /// The editor line showing new-side line `line` (one-based) of the
+    /// comparison on screen. That side is the index's or a commit's as often
+    /// as the buffer's, which may have been edited since.
+    pub(super) fn editor_line_for_comparison(&self, line: u32) -> usize {
+        let line = match (self.diff_model(), self.compared_buffer()) {
+            (Some(model), Some(buffer)) => moved_line(&model.after, &buffer, line),
+            _ => line,
+        };
+        self.editor_line_for_source(line)
+    }
+
+    /// The new-side line of the comparison on screen that is line `line`
+    /// (one-based) of the buffer.
+    fn comparison_line(&self, line: u32) -> u32 {
+        // The live comparison is of the buffer, and is made again when that
+        // has changed.
+        if self.diff_basis == DiffBasis::IndexToWorktree {
+            return line;
+        }
+        match (self.diff_model(), self.compared_buffer()) {
+            (Some(model), Some(buffer)) => moved_line(&buffer, &model.after, line),
+            _ => line,
+        }
+    }
+
     pub(super) fn editor_line_height(&self) -> f32 {
         self.editor_font_size * self.line_height
     }
@@ -1084,9 +1139,12 @@ impl RepositoryRuntime {
         }
         // Rows have not yet placed the line Diff was entered from: return
         // to exactly that line. The editor has no lines of the old side.
-        let pending = self.pending_diff_source.take();
+        let pending = self
+            .pending_diff_source
+            .take()
+            .filter(|source| source.side == ReviewDiffSide::Right);
         let source = pending
-            .filter(|source| source.side == ReviewDiffSide::Right)
+            .map(|source| (self.editor_line_for_source(source.line), source))
             .or_else(|| {
                 let Some(diff_layout::Anchor::Row { row, fraction }) =
                     self.current_diff_viewport().row
@@ -1094,16 +1152,18 @@ impl RepositoryRuntime {
                     return None;
                 };
                 let line = self.diff_model()?.new_line_at_row(self.diff_mode, row)?;
-                Some(SourceLineAnchor {
+                let source = SourceLineAnchor {
                     side: ReviewDiffSide::Right,
                     line,
+                    in_buffer: false,
                     fraction,
                     horizontal: self.live_diff_horizontal(),
-                })
+                };
+                Some((self.editor_line_for_comparison(line), source))
             });
-        if let Some(source) = source {
+        if let Some((line, source)) = source {
             self.viewports.editor = text_editor::ScrollPosition {
-                line: self.editor_line_for_source(source.line),
+                line,
                 vertical: source.fraction as f32 * self.editor_line_height(),
                 horizontal: source.horizontal,
             };
@@ -1124,6 +1184,7 @@ impl RepositoryRuntime {
         self.pending_diff_source = Some(SourceLineAnchor {
             side: ReviewDiffSide::Right,
             line: self.source_for_editor_line(position.line),
+            in_buffer: true,
             fraction: f64::from((position.vertical / self.editor_line_height()).clamp(0.0, 1.0)),
             horizontal: position.horizontal,
         });
@@ -1148,9 +1209,14 @@ impl RepositoryRuntime {
         let Some(source) = self.pending_diff_source else {
             return false;
         };
+        let source_line = if source.in_buffer {
+            self.comparison_line(source.line)
+        } else {
+            source.line
+        };
         let Some(row) = self.diff_model().and_then(|model| match source.side {
-            ReviewDiffSide::Left => model.row_at_old_line(self.diff_mode, source.line),
-            ReviewDiffSide::Right => model.row_at_new_line(self.diff_mode, source.line),
+            ReviewDiffSide::Left => model.row_at_old_line(self.diff_mode, source_line),
+            ReviewDiffSide::Right => model.row_at_new_line(self.diff_mode, source_line),
         }) else {
             return false;
         };
@@ -1163,7 +1229,7 @@ impl RepositoryRuntime {
                 ReviewDiffSide::Left => old,
                 ReviewDiffSide::Right => new,
             };
-            line == Some(source.line)
+            line == Some(source_line)
         });
         let fraction = if own_line {
             source.fraction
@@ -1719,7 +1785,7 @@ pub(super) fn source_line_for_preview_block(
 }
 
 /// The row of `to`, a newer comparison of the same file, that shows what `row`
-/// of `from` does, or the first row after it when that line is gone. Rows are
+/// of `from` does, or what came in its place when that line is gone. Rows are
 /// followed by their old line while both compare against the same text, and
 /// otherwise by their line in the file itself.
 fn followed_row(from: &DiffModel, to: &DiffModel, mode: DiffMode, row: usize) -> usize {
@@ -1748,26 +1814,4 @@ fn followed_row(from: &DiffModel, to: &DiffModel, mode: DiffMode, row: usize) ->
                 .is_some_and(|shown| shown >= line)
         })
         .unwrap_or(rows)
-}
-
-/// The number in `to` of the line that is `line` (one-based) in `from`. An edit
-/// above or below only moves it. One around it leaves its number.
-fn moved_line(from: &str, to: &str, line: u32) -> u32 {
-    let above = line.saturating_sub(1) as usize;
-    let same = |(old, new): &(&str, &str)| old == new;
-    if from == to || from.lines().zip(to.lines()).take_while(same).count() > above {
-        return line;
-    }
-    let (old, new) = (from.lines().count(), to.lines().count());
-    let below = from
-        .lines()
-        .rev()
-        .zip(to.lines().rev())
-        .take_while(same)
-        .count();
-    if old.saturating_sub(above) <= below {
-        u32::try_from(new + above + 1 - old).unwrap_or(line)
-    } else {
-        line
-    }
 }
