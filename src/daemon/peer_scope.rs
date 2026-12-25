@@ -160,7 +160,8 @@ pub fn hosted_ancestry(socket: &UnixStream, peer: PeerCredentials) -> io::Result
     Err(io::Error::other("the peer's ancestry is too deep"))
 }
 
-fn is_host(process: &PinnedProcess) -> io::Result<bool> {
+/// Whether `process` runs as a daemon or as a holder of one of its sessions.
+pub(super) fn is_host(process: &PinnedProcess) -> io::Result<bool> {
     // The ancestor can be a retained holder launched by an earlier daemon.
     // A normal login ancestor such as sshd can deny executable lookup, so
     // also recognize the dedicated daemon and holder kernel process names.

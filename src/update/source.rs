@@ -7,7 +7,7 @@ mod turns;
 pub(super) use interrupts::Interrupts;
 pub(super) use turns::TurnReview;
 
-use super::{UpdateError, impact, invalid};
+use super::{UpdateError, floor_display::can_be_resumed, impact, invalid};
 use crate::{
     control::{ChatCloseError, ControlClient, ControlError},
     model::{HostSessionProof, TerminalId},
@@ -685,13 +685,25 @@ impl Client {
 
     /// Ends one listed conversation through the source's own authenticated
     /// close: attached, as any client the source did not open must be, and
-    /// answered only once the source confirms its provider's teardown.
+    /// answered only once the source confirms its provider's teardown. The
+    /// person can resume a recorded one after the update, so that one keeps its
+    /// schedule.
     pub(crate) fn close_chat(
         &mut self,
         session: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, ChatCloseError<UpdateError>> {
-        self.verified()
-            .map_err(ChatCloseError::not_sent)?
+        let client = self.verified().map_err(ChatCloseError::not_sent)?;
+        // Nothing could run or end the schedule of one that can't be resumed.
+        // A source that predates this ends the schedule, as it always has.
+        if can_be_resumed(&session) {
+            client
+                .request_named_until(
+                    crate::terminal_ipc::named::ChatReopens { chat: session.id },
+                    Instant::now() + SOURCE_ATTEMPT_ALLOWANCE,
+                )
+                .map_err(|error| ChatCloseError::not_sent(invalid(error.to_string())))?;
+        }
+        client
             .close_chat_with_snapshot_tracked(session)
             .map_err(|failure| ChatCloseError {
                 error: invalid(failure.error.to_string()),

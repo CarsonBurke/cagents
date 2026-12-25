@@ -448,7 +448,7 @@ pub(super) fn perform(
             confirmation::check_before_window_preparation(state, job, || {
                 confirmation::check_window_checkpoint(terminal, confirmed)
             })?;
-            let prepared_slots = guard.prepare_windows(Duration::from_secs(45))?;
+            let prepared_slots = prepare_windows(state, job, &mut guard)?;
             if verified_native_startup {
                 windows::remember_slots(
                     state,

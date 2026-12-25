@@ -935,6 +935,46 @@ fn observe_records(
     Ok(records)
 }
 
+/// What this boot's records name.
+#[cfg(feature = "host")]
+#[derive(Debug, Default)]
+pub(super) struct Registered {
+    pub holders: Vec<Process>,
+    /// Those whose holder has died. Its session can run on.
+    pub orphaned: Vec<Record>,
+    /// A record could not be read. No daemon can adopt a session by it, but
+    /// its holder can still run.
+    pub unread: bool,
+}
+
+/// What the records under `runtime` name, of every kind and version.
+#[cfg(feature = "host")]
+pub(super) fn holders(runtime: &Path) -> io::Result<Registered> {
+    let boot = crate::daemon::read_boot_id()?;
+    let mut registered = Registered::default();
+    for kind in [Kind::Terminal, Kind::Native] {
+        let Some(entries) = observed_directory(&runtime.join(kind.directory_name()))? else {
+            continue;
+        };
+        for path in discovery_paths(entries) {
+            match read(&path?) {
+                Ok(record) if record.boot == boot => {
+                    if record.holder.exited() {
+                        registered.orphaned.push(record);
+                    } else {
+                        registered.holders.push(record.holder);
+                    }
+                }
+                Ok(_) => {}
+                // Its holder removed it meanwhile.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => registered.unread = true,
+            }
+        }
+    }
+    Ok(registered)
+}
+
 /// The running process that holds a record for this terminal, for a caller
 /// that holds no authority over the registry. Unlike discovery this creates and
 /// removes nothing. Holders don't carry the terminal's environment markers, so

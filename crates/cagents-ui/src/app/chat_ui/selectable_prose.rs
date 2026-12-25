@@ -1372,8 +1372,7 @@ impl Selectable {
             .is_some_and(|stop| stop.tip.is_some());
         let enter = !shift && *key == keyboard::Key::Named(Named::Enter);
         let space = !shift && matches!(key.as_ref(), keyboard::Key::Character(" "));
-        let menu = *key == keyboard::Key::Named(Named::ContextMenu)
-            || (shift && *key == keyboard::Key::Named(Named::F10));
+        let menu = crate::interaction::is_menu_key(key, modifiers);
         if !(enter || (has_card && (space || menu))) {
             return;
         }
