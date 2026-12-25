@@ -424,6 +424,18 @@ fn a_question_is_its_first_question_wherever_the_provider_puts_it() {
         assert_eq!(summary(&claude).as_deref(), Some("Pick one"));
     }
 
+    let mut claude_one = request(
+        RequestKind::Question,
+        "Claude question",
+        CLAUDE_SINGLE_QUESTION_WAITING,
+    );
+    claude_one.fields = vec![Field {
+        id: "Pick one".into(),
+        ..field("Database?", "Pick one")
+    }];
+    assert_eq!(summary(&claude_one).as_deref(), Some("Pick one"));
+    assert!(claude_one.summary(None, None).unwrap().whole);
+
     let mut codex = request(
         RequestKind::Question,
         "Codex questions",

@@ -2443,11 +2443,14 @@ impl Cagents {
             "Edit the settings file".into(),
             Message::Palette(Action::OpenSettingsFile),
         ));
-        entries.push((
-            "Next failed chat".into(),
-            super::decision_inbox::failed_detail(self.sidebar_state.decisions()).into(),
-            Message::Sidebar(SidebarAction::NextFailed),
-        ));
+        let decisions = self.sidebar_state.decisions();
+        if decisions.failed > 0 {
+            entries.push((
+                "Next failed chat".into(),
+                super::decision_inbox::failed_detail(decisions).into(),
+                Message::Sidebar(SidebarAction::NextFailed),
+            ));
+        }
         let unread = self.sidebar_state.unread_updates().len();
         if unread > 0 {
             entries.push((
@@ -2552,9 +2555,8 @@ impl Cagents {
                 focused.is_some_and(|card| self.chat_control_opens(card, command))
             }
             Command::Dictate => crate::dictation::available(),
-            Command::FilterAttention | Command::ToggleCheckouts => {
-                !self.sidebar_model.projects.is_empty()
-            }
+            Command::FilterAttention => !self.sidebar_model.projects.is_empty(),
+            Command::ToggleCheckouts => self.has_git_project(),
             Command::FocusProjectSearch => {
                 sidebar::search_is_reachable(&self.sidebar_model, self.projects_sidebar_mode())
             }
@@ -2607,6 +2609,14 @@ impl Cagents {
             Command::SearchFiles => self.file_search_pane().is_some(),
             _ => true,
         }
+    }
+
+    /// Whether any open project is a Git repository with checkouts to show or hide.
+    fn has_git_project(&self) -> bool {
+        self.sidebar_model
+            .projects
+            .iter()
+            .any(|project| project.kind == ProjectKind::Git)
     }
 
     /// The pane a Focus pane shortcut goes to, if the window shows as many.
@@ -3447,7 +3457,7 @@ impl Cagents {
             Command::Dictate => self.dictate_focused(None),
             Command::ToggleProjects => self.update_chrome(chrome_ui::Action::ToggleProjects),
             Command::FilterAttention => self.toggle_attention_filter(),
-            Command::ToggleCheckouts if self.sidebar_model.projects.is_empty() => Task::none(),
+            Command::ToggleCheckouts if !self.has_git_project() => Task::none(),
             Command::ToggleCheckouts => {
                 self.dispatch(Message::Sidebar(SidebarAction::ToggleCheckouts))
             }

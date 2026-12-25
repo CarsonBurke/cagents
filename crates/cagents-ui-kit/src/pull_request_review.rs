@@ -249,6 +249,9 @@ pub struct Loaded {
     pub discussion_stamp: Option<String>,
     /// Whether it can be merged and what stands against that, if GitHub said.
     pub merging: Option<crate::github::merging::Standing>,
+    /// Whose credentials read `pull_request`, when known and unchanged across
+    /// the load. `None` for remote devices and credential switches.
+    pub reader: Option<u64>,
 }
 
 /// The state of the load that owns the file list.
@@ -2330,6 +2333,25 @@ impl State {
                             });
                         self.loaded_snapshot = Some(loaded.clone());
                         self.adopt(&loaded);
+                        if let Some(reader) = loaded.reader
+                            && let Some(target) = &mut self.target
+                        {
+                            let read_at = self.load_asked_ms;
+                            let read = crate::work::Read {
+                                at_unix_ms: read_at,
+                                reader,
+                                checks_at_unix_ms: 0,
+                            };
+                            self.observed_reads
+                                .push((Arc::clone(&target.pull_request), Some(read)));
+                            if self.pull_requests.show_target(
+                                &mut target.pull_request,
+                                Some(reader),
+                                read_at,
+                            ) {
+                                self.cache_dirty = true;
+                            }
+                        }
                         self.look_for_pictures_again();
                         let comparing = self.start_comparisons();
                         if unchanged_conversation {
@@ -2864,13 +2886,21 @@ impl State {
         self.search_request.error = None;
     }
 
-    /// Shows each browser row as the newest credential-scoped read the window
-    /// has seen, while keeping browser checks tied to the browser's own read.
+    /// Shows each browser row and any loaded review target as the newest
+    /// credential-scoped read the window has seen, while keeping browser
+    /// checks tied to the browser's own read and the review target's head tied
+    /// to its loaded diff.
     pub fn show_pull_requests(
         &mut self,
         seen: &Arc<crate::pull_request_observations::Observations>,
     ) {
         self.pull_requests.clone_from(seen);
+        if let (Some(target), Some(loaded)) = (&mut self.target, &self.loaded_snapshot) {
+            let read_at = self.shown_as_of_ms.unwrap_or(self.load_asked_ms);
+            if seen.show_target(&mut target.pull_request, loaded.reader, read_at) {
+                self.cache_dirty = true;
+            }
+        }
         if let ListState::Ready(rows) = &mut self.list {
             for row in rows.iter_mut() {
                 if seen.show_browser(row) {
@@ -2894,8 +2924,8 @@ impl State {
         }
     }
 
-    /// Pull requests read by the browser since the caller last drained them,
-    /// paired with their credential-scoped [`crate::work::Read`].
+    /// Pull requests read by the browser or open review since the caller last
+    /// drained them, paired with their credential-scoped [`crate::work::Read`].
     pub fn take_observed_reads(&mut self) -> Vec<(Arc<PullRequest>, Option<crate::work::Read>)> {
         std::mem::take(&mut self.observed_reads)
     }
@@ -5712,6 +5742,7 @@ fn load_review(
 ) -> Result<Loaded, String> {
     let key = PullRequestKey::new(target.repository.clone(), target.pull_request.number)
         .map_err(|error| error.to_string())?;
+    let reader_before = api.reader();
     // The context query fences the expensive Git lane. Unchanged revisions
     // need only fresh viewed/conversation data, never another fetch or diff.
     let initial = api
@@ -5730,7 +5761,7 @@ fn load_review(
             .metadata
             .as_ref()
             .map(|metadata| metadata.updated_at.clone());
-        if let Some(metadata) = initial.metadata {
+        let reader = if let Some(metadata) = initial.metadata {
             pull_request.title = metadata.title;
             pull_request.body = metadata.body;
             pull_request.state = metadata.state;
@@ -5739,7 +5770,10 @@ fn load_review(
             pull_request.head_ref_name = metadata.head_ref_name;
             pull_request.updated_at = metadata.updated_at;
             pull_request.review_decision = metadata.review_decision;
-        }
+            reader_before.filter(|before| api.reader() == Some(*before))
+        } else {
+            None
+        };
         return Ok(Loaded {
             context: initial.context,
             pull_request,
@@ -5750,6 +5784,7 @@ fn load_review(
             },
             next_file_cursor: page.next_cursor,
             merging: initial.merging,
+            reader,
             ..previous.clone()
         });
     }
@@ -5820,6 +5855,7 @@ fn load_review(
             Err(error) => return Err(error.to_string()),
         }
     };
+    let reader = reader_before.filter(|before| api.reader() == Some(*before));
     let entries = git
         .range_diff_entries(
             &target.worktree,
@@ -5840,6 +5876,7 @@ fn load_review(
         entries,
         discussion_stamp,
         merging,
+        reader,
     })
 }
 
@@ -6225,6 +6262,7 @@ pub mod test_support {
         Loaded {
             discussion_stamp: None,
             merging: None,
+            reader: None,
             pull_request: pull_request(1),
             context: ReviewContext {
                 pull_request_id: "PR_1".into(),

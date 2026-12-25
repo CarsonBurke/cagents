@@ -1749,8 +1749,11 @@ impl State {
             | Action::CommentBox(_)
             | Action::Cancel => {}
             Action::PostComment => {
+                if self.discussion.asking || self.comment_of_another().is_some() {
+                    return ActionTask::none();
+                }
                 let body = self.discussion.comment.text();
-                if body.trim().is_empty() || self.comment_of_another().is_some() {
+                if body.trim().is_empty() {
                     return ActionTask::none();
                 }
                 if let Some(authority) = self.authority() {
@@ -2000,7 +2003,7 @@ impl State {
     pub fn is_asking(&self, target: &ReviewTarget) -> bool {
         self.discussion.asking
             && self.target.as_ref().is_some_and(|shown| {
-                shown.repository == target.repository
+                shown.repository.same_repository(&target.repository)
                     && shown.pull_request.number == target.pull_request.number
             })
     }
@@ -2091,11 +2094,17 @@ impl State {
                 self.discussion.busy && self.discussion.sent == Some(cache::Sent::Comment),
             )
             .on_press_maybe(
-                (written && another.is_none() && self.can_mutate_discussion())
-                    .then_some(Action::PostComment),
+                (written
+                    && another.is_none()
+                    && !self.discussion.asking
+                    && self.can_mutate_discussion())
+                .then_some(Action::PostComment),
             );
         let post: Element<'_, Action> = match &self.context {
             Some(_) if another.is_some() => post.into(),
+            Some(_) if self.discussion.asking && self.can_mutate_discussion() => {
+                crate::interaction::disabled_tooltip(post, "Wait for the agent chat to open")
+            }
             Some(context) if self.can_mutate_discussion() => crate::interaction::tooltip(
                 post,
                 format!(
