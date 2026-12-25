@@ -1872,4 +1872,80 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn work_help_and_parser_cover_started_column_alias() {
+        use crate::work::Column;
+
+        let help_text = |arguments: &[&str]| {
+            let error = Cli::parse_arguments(
+                std::iter::once("cagents")
+                    .chain(arguments.iter().copied())
+                    .chain(["--help"]),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), ClapErrorKind::DisplayHelp);
+            error
+                .to_string()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        for command in [&["work"][..], &["work", "pin"][..]] {
+            let help = help_text(command);
+            assert!(
+                help.contains("active, started (or in-progress), in-review, landed or stale"),
+                "{command:?}: {help}"
+            );
+        }
+
+        for (raw, expected) in [
+            ("active", Column::Active),
+            ("started", Column::InProgress),
+            ("in-progress", Column::InProgress),
+            ("in_progress", Column::InProgress),
+            ("in-review", Column::InReview),
+            ("in_review", Column::InReview),
+            ("landed", Column::Landed),
+            ("stale", Column::Stale),
+        ] {
+            let listed = Cli::parse_arguments(["cagents", "work", "--column", raw])
+                .unwrap_or_else(|error| panic!("--column {raw}: {error}"));
+            assert!(
+                matches!(
+                    listed.command,
+                    TopCommand::Work {
+                        command: None,
+                        list: work::WorkListArgs {
+                            column: Some(column),
+                            ..
+                        },
+                    } if column == expected
+                ),
+                "--column {raw}"
+            );
+
+            let pinned = Cli::parse_arguments(["cagents", "work", "pin", "fix/login", raw])
+                .unwrap_or_else(|error| panic!("pin {raw}: {error}"));
+            assert!(
+                matches!(
+                    pinned.command,
+                    TopCommand::Work {
+                        command: Some(WorkCommand::Pin { column, .. }),
+                        ..
+                    } if column == expected
+                ),
+                "pin {raw}"
+            );
+        }
+
+        let invalid = Cli::parse_arguments(["cagents", "work", "--column", "bogus"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            invalid.contains("active, started (or in-progress), in-review, landed, stale"),
+            "{invalid}"
+        );
+    }
 }

@@ -96,8 +96,7 @@ impl FromStr for Column {
             .find(|column| column.as_str() == normalized)
             .ok_or_else(|| {
                 format!(
-                    "unknown column `{value}`; expected one of {}",
-                    Self::ALL.map(Self::as_str).join(", ")
+                    "unknown column `{value}`; expected one of active, started (or in-progress), in-review, landed, stale"
                 )
             })
     }
