@@ -614,7 +614,7 @@ impl Runtime {
     /// Whether what a note about `cause` says is still so.
     fn lasts(&self, cause: Cause) -> bool {
         match cause {
-            Cause::Stopping => self.commands.stopping(),
+            Cause::Stopping => self.stopping(),
             Cause::Recalling => self.awaits_recall(),
             Cause::Sending(id) => self.followup_sending(id),
             Cause::ProviderStopped => self.provider_stopped(),

@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::written::Shown;
 use crate::{
-    automations::prompts::{MAX_DETAILS_BYTES, MAX_PROMPTS_PER_TURN, PromptRef},
+    automations::prompts::{self as shared, MAX_DETAILS_BYTES, MAX_PROMPTS_PER_TURN, PromptRef},
     chat::{self, runtime::names_one_prompt},
     host::model::automation_prompts::{RequestDigest, SettledRequest},
     model::TerminalId,
@@ -100,12 +100,22 @@ pub(super) enum Claim {
 /// A prompt waiting in a session, with the automation it goes to.
 pub(super) type Routed = (Uuid, TerminalId, chat::Request);
 
+/// How a settled prompt is remembered in memory.
+#[derive(Debug, PartialEq)]
+enum Kept {
+    /// Restored from `automation_prompt_settled` or settled while running.
+    Settled(SettledRequest),
+    /// Seeded on startup from `automation_prompt_decisions` so a restarted
+    /// daemon never re-reviews or re-answers an already-decided prompt.
+    Decided { prompt: String, summary: String },
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Ledger {
     prompts: BTreeMap<Key, Tracked>,
     /// Prompts no automation will take up, and when they were settled. Kept
     /// whether or not the session shows it, until [`SETTLED_RETENTION_MS`].
-    settled: BTreeMap<Key, (SettledRequest, u64)>,
+    settled: BTreeMap<Key, (Kept, u64)>,
     /// Those kept under an ID an update changed that a prompt shown under
     /// another was found to be, and when the first was.
     renamed: BTreeMap<Key, u64>,
@@ -117,6 +127,18 @@ pub(super) struct Ledger {
 
 fn keyed((session, request): (TerminalId, chat::Request)) -> (Key, chat::Request) {
     ((session, request.id.clone()), request)
+}
+
+/// Whether `shown` is the prompt remembered as `kept` under the ID it has now.
+fn is_kept(kept: &Kept, shown: &chat::Request) -> bool {
+    match kept {
+        Kept::Settled(request) => is_settled(request, shown),
+        Kept::Decided { prompt, summary } => {
+            names_one_prompt(&shown.id)
+                || (shared::title(shown) == *prompt
+                    && (summary.is_empty() || shared::summary(shown) == *summary))
+        }
+    }
 }
 
 /// Whether `shown` is the prompt that was settled as `kept` under the ID it
@@ -223,7 +245,25 @@ impl Ledger {
     ) {
         for (key, request, at_ms) in settled {
             let at_ms = at_ms.max(now_ms.saturating_sub(SETTLED_RETENTION_MS / 2));
-            self.settled.insert(key, (request, at_ms));
+            self.settled.insert(key, (Kept::Settled(request), at_ms));
+        }
+    }
+
+    /// Seeds prompts that already have a committed decision before startup so
+    /// a restarted daemon never re-reviews or re-answers them, without
+    /// overwriting a full settled record from `automation_prompt_settled`.
+    pub(super) fn restore_decided(
+        &mut self,
+        decided: impl IntoIterator<Item = (Key, String, String, u64)>,
+        now_ms: u64,
+    ) {
+        for (key, prompt, summary, at_ms) in decided {
+            if self.settled.contains_key(&key) {
+                continue;
+            }
+            let at_ms = at_ms.max(now_ms.saturating_sub(SETTLED_RETENTION_MS / 2));
+            self.settled
+                .insert(key, (Kept::Decided { prompt, summary }, at_ms));
         }
     }
 
@@ -242,14 +282,17 @@ impl Ledger {
                 }
                 self.prompts.remove(&key);
             }
+            let incoming = Kept::Settled(request);
             let keep_existing = self
                 .settled
                 .get(&key)
                 .is_some_and(|(existing, existing_at)| {
-                    *existing_at > at_ms || (*existing == request && *existing_at >= at_ms)
+                    matches!(existing, Kept::Settled(_))
+                        && (*existing_at > at_ms
+                            || (*existing == incoming && *existing_at >= at_ms))
                 });
             if !keep_existing {
-                self.settled.insert(key, (request, at_ms));
+                self.settled.insert(key, (incoming, at_ms));
             }
         }
     }
@@ -295,15 +338,15 @@ impl Ledger {
         };
         self.settled
             .retain(|key, (request, at_ms)| match shown(key) {
-                Some(current) if is_settled(request, current) => {
+                Some(current) if is_kept(request, current) => {
                     // Kept fresh in the store too, which forgets by age and
                     // needs only this version's digest of what is shown again.
                     let as_kept_now = matches!(
                         request,
-                        SettledRequest::Digest(kept) if kept.is_of_this_version()
+                        Kept::Settled(SettledRequest::Digest(kept)) if kept.is_of_this_version()
                     );
                     if !as_kept_now || now_ms.saturating_sub(*at_ms) >= SETTLED_RETENTION_MS / 2 {
-                        *request = SettledRequest::of(current);
+                        *request = Kept::Settled(SettledRequest::of(current));
                         *at_ms = now_ms;
                         newly_settled.push((key.clone(), current.clone()));
                     }
@@ -319,8 +362,10 @@ impl Ledger {
                 continue;
             }
             self.prompts.remove(&key);
-            self.settled
-                .insert(key.clone(), (SettledRequest::of(&request), now_ms));
+            self.settled.insert(
+                key.clone(),
+                (Kept::Settled(SettledRequest::of(&request)), now_ms),
+            );
             newly_settled.push((key, request));
         }
         for (key, (owner, request)) in pending {
@@ -357,7 +402,7 @@ impl Ledger {
         self.renamed.retain(|key, since_ms| {
             // It was another prompt after all, and is still waiting itself.
             if let (Some(current), Some((kept, _))) = (shown.get(key), settled.get(key))
-                && is_settled(kept, current)
+                && is_kept(kept, current)
             {
                 return false;
             }
@@ -380,6 +425,9 @@ impl Ledger {
                 .range((key.0, String::new())..)
                 .take_while(|((session, _), _)| *session == key.0)
                 .filter(|(kept_key, (kept, _))| {
+                    let Kept::Settled(kept) = kept else {
+                        return false;
+                    };
                     !shown.contains_key(kept_key) && may_be_settled(&kept_key.1, kept, request)
                 })
                 .map(|(kept, _)| kept.clone())
@@ -394,8 +442,10 @@ impl Ledger {
                 }
                 self.renamed.entry(kept).or_insert(now_ms);
             }
-            self.settled
-                .insert(key.clone(), (SettledRequest::of(request), now_ms));
+            self.settled.insert(
+                key.clone(),
+                (Kept::Settled(SettledRequest::of(request)), now_ms),
+            );
             newly_settled.push((key.clone(), request.clone()));
         }
         newly_settled
@@ -415,12 +465,14 @@ impl Ledger {
             let known = self
                 .settled
                 .get(&key)
-                .is_some_and(|(kept, _)| is_settled(kept, &request));
+                .is_some_and(|(kept, _)| is_kept(kept, &request));
             if known || self.prompts.contains_key(&key) {
                 continue;
             }
-            self.settled
-                .insert(key.clone(), (SettledRequest::of(&request), now_ms));
+            self.settled.insert(
+                key.clone(),
+                (Kept::Settled(SettledRequest::of(&request)), now_ms),
+            );
             settled.push((key, request));
         }
         settled
@@ -628,13 +680,15 @@ impl Ledger {
     pub(super) fn claim(&mut self, key: &Key, expected: &chat::Request, now_ms: u64) -> Claim {
         if self.is_current(key, expected) {
             let tracked = self.prompts.remove(key).expect("current");
-            self.settled
-                .insert(key.clone(), (SettledRequest::of(&tracked.request), now_ms));
+            self.settled.insert(
+                key.clone(),
+                (Kept::Settled(SettledRequest::of(&tracked.request)), now_ms),
+            );
             Claim::Current
         } else if self
             .settled
             .get(key)
-            .is_some_and(|(request, _)| is_settled(request, expected))
+            .is_some_and(|(request, _)| is_kept(request, expected))
         {
             Claim::Settled
         } else {
@@ -651,8 +705,10 @@ impl Ledger {
             .is_some_and(|tracked| tracked.request == *expected);
         if waiting {
             self.prompts.remove(key);
-            self.settled
-                .insert(key.clone(), (SettledRequest::of(expected), now_ms));
+            self.settled.insert(
+                key.clone(),
+                (Kept::Settled(SettledRequest::of(expected)), now_ms),
+            );
         }
         waiting
     }
@@ -676,8 +732,10 @@ impl Ledger {
             false
         });
         for (key, request) in &settled {
-            self.settled
-                .insert(key.clone(), (SettledRequest::of(request), now_ms));
+            self.settled.insert(
+                key.clone(),
+                (Kept::Settled(SettledRequest::of(request)), now_ms),
+            );
         }
         (turn, settled)
     }

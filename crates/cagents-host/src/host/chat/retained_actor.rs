@@ -3091,15 +3091,10 @@ fn restore_actor_inner(
     } else {
         BTreeMap::from([(client, observation)])
     };
-    let launched_sandbox = crate::agent_execution::permission::Ceiling::conversation_launch_sandbox(
-        session.launch.provider,
-        &session.launch.recipe,
-    );
-    let stream = super::presentation::ChatStream::shared_with_sandbox(
+    let stream = super::presentation::ChatStream::shared(
         handle.clone(),
         identity.instance,
         &session,
-        launched_sandbox,
         subscribers,
         observations,
     );
@@ -3172,7 +3167,7 @@ fn restore_actor_inner(
     // Publish the new level under HostState before a client can change it.
     handle.set_visible(record.any_visible());
     let retired = state.chats.insert(id, record);
-    state.chat_added(id);
+    state.chat_reattached(id);
     state.upgrade_chats.insert(id, previous_sources);
     #[cfg(target_os = "linux")]
     if workspace_reopening {

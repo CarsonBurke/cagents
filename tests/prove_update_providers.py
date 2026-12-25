@@ -177,6 +177,50 @@ class TheCounts(unittest.TestCase):
         self.assertEqual(work[0].reply, "Completed prompt T-1 in 6 steps.")
         self.assertEqual(providers.asked_work("Nothing to count"), [])
 
+    def test_asked_work_parses_mail_send_and_reply_frames(self):
+        relay = providers.asked_work(
+            "Relay mail to agy-1 [torture-prompt: P-1 steps=2 sleep=0.4 "
+            "send-mail-to=agy-1 mail-token=SM-1]"
+        )
+        self.assertEqual(len(relay), 1)
+        self.assertEqual((relay[0].kind, relay[0].token, relay[0].send_mail_to,
+                          relay[0].mail_token, relay[0].side_effect_done),
+                         ("prompt", "P-1", "agy-1", "SM-1", False))
+        self.assertEqual(
+            relay[0].side_effect_command("12345678-aaaa-bbbb"),
+            ("session_mail_sent", ["send", "agy-1", "Relay from 12345678 [torture-mail: SM-1]"],
+             "cagents send agy-1 ..."),
+        )
+        relay[0].side_effect_done = True
+        self.assertIsNone(relay[0].side_effect_command("12345678-aaaa-bbbb"))
+
+        batched = (
+            "[cagents message from the user]\n"
+            "First [torture-mail: M-1] reply-back=R-1\n"
+            '[Reply in a shell: cagents reply 11111111-1111-1111-1111-111111111111 "…"]\n\n'
+            "[cagents message from the user]\n"
+            "Second [torture-mail: M-2]\n"
+            '[Reply in a shell: cagents reply 22222222-2222-2222-2222-222222222222 "…"]\n\n'
+            "From user (run `cagents reply 33333333-3333-3333-3333-333333333333`):\n"
+            "Third [torture-mail: M-3] reply-back=R-3\n"
+        )
+        mail_work = providers.asked_work(batched)
+        self.assertEqual(
+            [(w.kind, w.token, w.reply_msg_id, w.reply_token, w.side_effect_done) for w in mail_work],
+            [
+                ("mail", "M-1", "11111111-1111-1111-1111-111111111111", "R-1", False),
+                ("mail", "M-2", "22222222-2222-2222-2222-222222222222", None, False),
+                ("mail", "M-3", "33333333-3333-3333-3333-333333333333", "R-3", False),
+            ],
+        )
+        self.assertEqual(
+            mail_work[0].side_effect_command("abcdef12-0000"),
+            ("mail_reply_sent",
+             ["reply", "11111111-1111-1111-1111-111111111111", "Reply from abcdef12 [torture-reply: R-1]"],
+             "cagents reply 11111111-1111-1111-1111-111111111111 ..."),
+        )
+        self.assertIsNone(mail_work[1].side_effect_command("abcdef12-0000"))
+
     def test_every_message_that_asks_to_go_on_is_recognised(self):
         constants = chat_constants()
         self.assertIn("CONTINUE_AFTER_CUT", constants)
@@ -321,13 +365,103 @@ class Approvals:
         self.assertEqual(answered["behavior"], behavior)
 
 
+class MailSideEffects:
+    """Mail send and reply-back side effects retry across transient failures and run once across cut/resume."""
+
+    def install_fake_cagents(self, *, sleep_sec=0.0):
+        calls_log = self.root / "work/cagents-calls.jsonl"
+        fail_once = self.root / "work/fail-once"
+        script = self.root / "bin/cagents"
+        script.write_text(
+            "#!/usr/bin/python3\n"
+            "import json, os, sys, time\n"
+            f"sleep_sec = {sleep_sec!r}\n"
+            "if sleep_sec > 0:\n"
+            "    time.sleep(sleep_sec)\n"
+            f"fail_once = {str(fail_once)!r}\n"
+            "if os.path.exists(fail_once):\n"
+            "    os.unlink(fail_once)\n"
+            '    print("daemon is not running", file=sys.stderr)\n'
+            "    sys.exit(1)\n"
+            f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            'print(json.dumps({"ok": True}))\n',
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return calls_log, fail_once
+
+    def read_cagents_calls(self, calls_log):
+        if not calls_log.exists():
+            return []
+        return [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_session_mail_retries_and_stays_idempotent_across_cut(self):
+        calls_log, fail_once = self.install_fake_cagents()
+        self.open()
+
+        fail_once.touch()
+        self.prompt("Relay [torture-prompt: A steps=3 sleep=0.25 send-mail-to=peer-2 mail-token=SM-1]")
+        self.await_event("session_mail_sent", "SM-1")
+        self.until(lambda: "step-1-A" in self.outputs(), lambda: f"no step 1: {self.outputs()}")
+        self.cut()
+        self.reopen()
+        self.assertEqual(self.prompt(CUT_OFF)(), "completed")
+
+        sent_rows = [row for row in self.ledger() if row.get("event") == "session_mail_sent"]
+        self.assertEqual(len(sent_rows), 1)
+        self.assertEqual(sent_rows[0]["token"], "SM-1")
+        self.assertEqual(sent_rows[0]["source_token"], "A")
+        self.assertEqual(sent_rows[0]["target"], "peer-2")
+        self.assertEqual(sent_rows[0]["provider"], self.provider)
+        self.assertEqual(sent_rows[0]["returncode"], 0)
+        self.assertEqual(self.events("A").count("prompt_done"), 1)
+
+        calls = self.read_cagents_calls(calls_log)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:4], ["--json", "--no-start", "send", "peer-2"])
+        self.assertIn("[torture-mail: SM-1]", calls[0][4])
+
+    def test_mail_reply_retries_and_stays_idempotent_across_cut(self):
+        calls_log, fail_once = self.install_fake_cagents()
+        self.open()
+
+        fail_once.touch()
+        msg_id = "11111111-1111-1111-1111-111111111111"
+        mail_frame = (
+            "[cagents message from the user]\n"
+            "Need reply [torture-mail: UM-1] reply-back=REP-1\n"
+            f'[Reply in a shell: cagents reply {msg_id} "…"]'
+        )
+        self.prompt(mail_frame)
+        self.await_event("mail_reply_sent", "REP-1")
+        self.until(lambda: "step-1-UM-1" in self.outputs(), lambda: f"no mail step 1: {self.outputs()}")
+        self.cut("UM-1", "mail_cut")
+        self.reopen()
+        self.assertEqual(self.prompt(CUT_OFF)(), "completed")
+
+        reply_rows = [row for row in self.ledger() if row.get("event") == "mail_reply_sent"]
+        self.assertEqual(len(reply_rows), 1)
+        self.assertEqual(reply_rows[0]["token"], "REP-1")
+        self.assertEqual(reply_rows[0]["source_token"], "UM-1")
+        self.assertEqual(reply_rows[0]["reply_to"], msg_id)
+        self.assertEqual(reply_rows[0]["provider"], self.provider)
+        self.assertEqual(reply_rows[0]["returncode"], 0)
+        self.assertEqual(self.events("UM-1").count("mail_done"), 1)
+
+        calls = self.read_cagents_calls(calls_log)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:4], ["--json", "--no-start", "reply", msg_id])
+        self.assertIn("[torture-reply: REP-1]", calls[0][4])
+
+
 class LinesConversation(Conversations):
     """A provider that lives as long as its pipe."""
 
-    def cut(self):
+    def cut(self, token="A", expected="prompt_cut"):
         self.client.process.stdin.close()
         self.assertEqual(self.client.process.wait(WAIT), 0)
-        self.assertEqual(self.events("A")[-1], "prompt_cut")
+        self.assertEqual(self.events(token)[-1], expected)
 
     def launch(self, *arguments):
         process = self.start(self.program, *arguments, stdin=subprocess.PIPE,
@@ -343,7 +477,7 @@ class LinesConversation(Conversations):
         self.assertEqual(self.events("A"), ["prompt_start"])
 
 
-class AcpConversation(LinesConversation, Approvals):
+class AcpConversation(LinesConversation, Approvals, MailSideEffects):
     @staticmethod
     def answers(frame, identifier):
         return frame.get("id") == identifier and "method" not in frame
@@ -425,6 +559,20 @@ class AcpConversation(LinesConversation, Approvals):
 
     def await_step(self, number):
         self.until(lambda: len(self.outputs()) >= number, lambda: f"too few steps: {self.outputs()}")
+
+    def test_stop_cancels_in_flight_cagents_side_effect(self):
+        self.install_fake_cagents(sleep_sec=10.0)
+        self.open()
+        ended = self.prompt(
+            "Relay [torture-prompt: P-C steps=1 sleep=0.05 send-mail-to=peer-2 mail-token=SM-C]"
+        )
+        self.await_event("prompt_start", "P-C")
+        time.sleep(0.15)
+        began = time.monotonic()
+        self.stop()
+        self.assertEqual(ended(), "stopped")
+        self.assertLess(time.monotonic() - began, 3.0)
+        self.assertEqual([row for row in self.ledger() if row.get("event") == "session_mail_sent"], [])
 
 
 class AntigravityTests(AcpConversation, PrivateRoot):
@@ -603,7 +751,7 @@ class CodexClient(Lines):
         self.socket.close()
 
 
-class CodexTests(Conversations, Approvals, PrivateRoot):
+class CodexTests(Conversations, Approvals, MailSideEffects, PrivateRoot):
     providers, provider = ("codex",), "codex"
 
     def serve(self):
@@ -634,7 +782,7 @@ class CodexTests(Conversations, Approvals, PrivateRoot):
         return self.client.request({"method": "thread/resume", "params": {"threadId": self.session}})[
             "result"]
 
-    def cut(self):
+    def cut(self, *_args):
         """The app server outlives its clients, so only its own end cuts a turn."""
         self.server.kill()
         self.server.wait()
@@ -778,6 +926,26 @@ class CodexTests(Conversations, Approvals, PrivateRoot):
         self.client.send({"id": self.asked()["id"], "result": {"decision": "cancel"}})
         self.assertEqual(ended(), "stopped")
         self.check_approval("cancelled", ["prompt_stopped"])
+
+    def test_reconnecting_client_is_not_blocked_during_cagents_side_effect(self):
+        self.install_fake_cagents(sleep_sec=1.5)
+        self.open()
+        ended = self.prompt(
+            "Relay [torture-prompt: P-LOCK steps=1 sleep=0.05 send-mail-to=agy-1 mail-token=SM-LOCK]"
+        )
+        self.await_event("prompt_start", "P-LOCK")
+        time.sleep(0.15)
+        # Reconnect while the 1.5s cagents subprocess is in flight; thread/resume must answer
+        # immediately rather than blocking on request_lock.
+        self.client.close()
+        began = time.monotonic()
+        self.connect()
+        resumed = self.resume()
+        elapsed = time.monotonic() - began
+        self.assertLess(elapsed, 0.8)
+        self.assertEqual(resumed["initialTurnsPage"]["data"][0]["status"], "inProgress")
+        self.assertEqual(ended(), "completed")
+        self.await_event("session_mail_sent", "SM-LOCK")
 
 
 if __name__ == "__main__":
