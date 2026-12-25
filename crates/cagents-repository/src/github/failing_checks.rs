@@ -296,42 +296,6 @@ impl PullRequest {
     }
 }
 
-impl PullRequest {
-    /// Keeps the checks `known` lists while all this says is that GitHub calls
-    /// them failing, as a listing does of those it didn't read. They must be
-    /// the same commit's and explain that verdict. `known_at` is when `known`
-    /// was read, in Unix milliseconds.
-    pub fn keep_listed_checks(&mut self, known: &Self, known_at: Option<u64>) {
-        if only_called_failing(self)
-            && known.number == self.number
-            && known.head_ref_oid == self.head_ref_oid
-            && matches!(
-                known
-                    .status_check_state
-                    .as_ref()
-                    .map(|state| state.0.as_str()),
-                Some("FAILURE" | "ERROR")
-            )
-            && accounts_for_its_state(known)
-        {
-            self.take_checks(known, known.checks_read_at.or(known_at));
-        }
-    }
-
-    /// Shows the checks of `listed`, read at `read_at` in Unix milliseconds.
-    fn take_checks(&mut self, listed: &Self, read_at: Option<u64>) {
-        self.status_check_rollup
-            .clone_from(&listed.status_check_rollup);
-        self.status_check_state
-            .clone_from(&listed.status_check_state);
-        self.status_check_count = listed.status_check_count;
-        // Whether a required check may be missing from them.
-        self.merge_state_status
-            .clone_from(&listed.merge_state_status);
-        self.checks_read_at = read_at;
-    }
-}
-
 /// Where a pull request's listed checks are remembered.
 fn fingerprint(credential: &str, repository: &GitHubRepoKey, listed: &PullRequest) -> String {
     repo_cache::listed_checks_fingerprint(
