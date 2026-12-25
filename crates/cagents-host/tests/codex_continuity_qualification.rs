@@ -542,7 +542,7 @@ unified_exec = true
     fn release(&self) -> &str {
         self.version
             .split_once(['-', '+'])
-            .map_or(&self.version, |(release, _)| release)
+            .map_or(self.version.as_str(), |(release, _)| release)
     }
 
     /// The provider's processes: everything running its app-server on a
