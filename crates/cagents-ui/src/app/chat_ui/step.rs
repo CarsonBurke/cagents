@@ -3231,5 +3231,115 @@ mod tests {
             copied_texts.iter().any(|text| text == "Copied"),
             "expanded header must show Copied feedback after copying: {copied_texts:?}"
         );
+
+        // On an expanded built-in Read card, hovering the headline opens its
+        // full-path tooltip, sliding onto Copy path immediately closes the
+        // path tooltip and opens Copy path after dwell, and clicking Copy path
+        // does not resurrect the path tooltip.
+        use std::time::{Duration, Instant};
+        let read_item = runtime.snapshot.items[8].clone();
+        runtime.expanded.edit().insert(read_item.id.clone());
+        let mut read_header = runtime.step_header(&read_item, &runtime.cache[&read_item.id], true);
+        let (mut read_tree, read_node) =
+            super::super::test_support::laid_out(&mut read_header, &renderer, viewport.size());
+        let read_a11y = read_header.as_widget().a11y_nodes(
+            Layout::new(&read_node),
+            &read_tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let read_copy_bounds = super::super::test_support::button_bounds(&read_a11y, "Copy path")
+            .expect("expanded built-in Read exposes Copy path");
+        let text_cursor =
+            iced::mouse::Cursor::Available(iced::Point::new(48.0, read_node.bounds().center_y()));
+        let copy_cursor =
+            iced::mouse::Cursor::Available(super::super::test_support::centre(read_copy_bounds));
+        let t0 = Instant::now();
+        let redraw = |header: &mut Element<'static, Message>,
+                      tree: &mut Tree,
+                      cursor: iced::mouse::Cursor,
+                      at: Instant| {
+            let mut msgs = Vec::new();
+            header.as_widget_mut().update(
+                tree,
+                &iced::Event::Window(iced::window::Event::RedrawRequested(at)),
+                Layout::new(&read_node),
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut msgs),
+                &viewport,
+            );
+        };
+        let has_overlay = |header: &mut Element<'static, Message>, tree: &mut Tree| {
+            header
+                .as_widget_mut()
+                .overlay(
+                    tree,
+                    Layout::new(&read_node),
+                    &renderer,
+                    &viewport,
+                    iced::Vector::ZERO,
+                )
+                .is_some()
+        };
+        // Hover over "Read src/app.rs" -> full-path tooltip opens.
+        redraw(&mut read_header, &mut read_tree, text_cursor, t0);
+        redraw(
+            &mut read_header,
+            &mut read_tree,
+            text_cursor,
+            t0 + Duration::from_millis(600),
+        );
+        assert!(
+            has_overlay(&mut read_header, &mut read_tree),
+            "hovering expanded Read headline must open its full-path tooltip"
+        );
+        // Slide onto Copy path -> path tooltip fades out over HOVER_DURATION
+        // (120ms), closing completely before Copy path's 300ms dwell completes.
+        let t1 = t0 + Duration::from_millis(700);
+        redraw(&mut read_header, &mut read_tree, copy_cursor, t1);
+        redraw(
+            &mut read_header,
+            &mut read_tree,
+            copy_cursor,
+            t1 + Duration::from_millis(150),
+        );
+        assert!(
+            !has_overlay(&mut read_header, &mut read_tree),
+            "sliding onto Copy path must close the full-path tooltip before Copy dwell completes"
+        );
+        // Dwell over Copy path -> Copy path tooltip opens.
+        redraw(
+            &mut read_header,
+            &mut read_tree,
+            copy_cursor,
+            t1 + Duration::from_millis(400),
+        );
+        assert!(
+            has_overlay(&mut read_header, &mut read_tree),
+            "dwelling on Copy path must open Copy path tooltip"
+        );
+        // Click Copy path -> neither tooltip remains open or resurrects.
+        let mut click_msgs = Vec::new();
+        super::super::test_support::click(
+            &mut read_header,
+            &mut read_tree,
+            Layout::new(&read_node),
+            &renderer,
+            copy_cursor,
+            &viewport,
+            &mut click_msgs,
+        );
+        assert_eq!(click_msgs.len(), 1);
+        redraw(
+            &mut read_header,
+            &mut read_tree,
+            copy_cursor,
+            t1 + Duration::from_millis(800),
+        );
+        assert!(
+            !has_overlay(&mut read_header, &mut read_tree),
+            "clicking Copy path must not leave or resurrect the Read path tooltip"
+        );
     }
 }

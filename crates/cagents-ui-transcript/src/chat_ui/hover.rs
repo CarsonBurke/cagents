@@ -605,36 +605,23 @@ where
             viewport: &Rectangle,
             translation: iced::Vector,
         ) -> Option<core::overlay::Element<'b, Message, Theme, Renderer>> {
-            let [base_tree, top_tree] = tree.children.as_mut_slice() else {
-                return None;
-            };
-            let mut layouts = child_layouts(layout);
-            let base_layout = layouts.next()?;
-            let top_layout = layouts.next()?;
-            let state = tree.state.downcast_mut::<State>();
-            let is_visible = state.is_hovered || state.is_revealed(self.pinned);
-            if is_visible {
-                let top_overlay = self.top.as_widget_mut().overlay(
-                    top_tree,
-                    top_layout,
-                    renderer,
-                    viewport,
-                    translation,
-                );
-                state.is_top_overlay_active = top_overlay.is_some();
-                if top_overlay.is_some() {
-                    return top_overlay;
-                }
-            } else {
-                state.is_top_overlay_active = false;
+            let mut overlays = [&mut self.base, &mut self.top]
+                .into_iter()
+                .zip(child_layouts(layout).zip(tree.children.iter_mut()))
+                .map(|(child, (layout, tree))| {
+                    child
+                        .as_widget_mut()
+                        .overlay(tree, layout, renderer, viewport, translation)
+                });
+
+            if let Some(base_overlay) = overlays.next()? {
+                return Some(base_overlay);
             }
-            self.base.as_widget_mut().overlay(
-                base_tree,
-                base_layout,
-                renderer,
-                viewport,
-                translation,
-            )
+
+            let top_overlay = overlays.next()?;
+            tree.state.downcast_mut::<State>().is_top_overlay_active = top_overlay.is_some();
+
+            top_overlay
         }
     }
 

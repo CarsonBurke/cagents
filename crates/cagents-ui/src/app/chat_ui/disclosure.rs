@@ -825,10 +825,13 @@ pub(super) enum HeaderAction {
 
 /// Width of a compact header icon action button and the gap separating it from
 /// the headline or `"Copied"` caption to its left.
-const HEADER_ACTION_SLOT: f32 = 24.0 + step::GAP_XS;
+const HEADER_ACTION_SLOT: f32 = design::COMPACT_CONTROL_SIZE + step::GAP_XS;
 
 /// Horizontal offset from a disclosure button's left edge to its headline cell.
 const HEADER_LABEL_LEFT: f32 = step::TIMELINE_EDGE + design::LEADING_ICON_SIZE as f32 + step::GAP_S;
+
+struct MeasureWidthTag;
+struct PinnedAtTag;
 
 /// Transparent wrapper around a disclosure row's headline cell that records
 /// its laid-out width so an overlaid header control aligns cleanly to the left
@@ -841,6 +844,10 @@ struct MeasureWidth<'a, Message> {
 impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
     for MeasureWidth<'_, Message>
 {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<MeasureWidthTag>()
+    }
+
     fn size(&self) -> iced::Size<Length> {
         self.child.as_widget().size()
     }
@@ -995,6 +1002,10 @@ impl<Message> PinnedAt<'_, Message> {
 impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
     for PinnedAt<'_, Message>
 {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<PinnedAtTag>()
+    }
+
     fn size(&self) -> iced::Size<Length> {
         iced::Size::new(Length::Fill, Length::Fill)
     }
@@ -1309,14 +1320,21 @@ fn row_full(
     } else {
         crate::ui_controls::passive_icon(glyph, design::LEADING_ICON_SIZE)
     };
-    let (label_view, action_span) = match &mut header_action {
-        HeaderAction::Active { said, .. } => {
+    let (label_view, action_span, outer_tooltip) = match &mut header_action {
+        HeaderAction::Active { said, .. } if toggle.is_some() => {
             let span = Rc::new(Cell::new(0.0));
+            // Scope any full-path tooltip strictly to the headline left of
+            // HEADER_ACTION_SLOT so hovering or clicking the overlaid Copy
+            // button never triggers or resurrects the row's path tooltip.
+            let headline = match tooltip {
+                Some(tip) => crate::interaction::tooltip(label.view(), tip),
+                None => label.view(),
+            };
             let content: Element<'static, Message> = match said.take() {
                 Some(said) => {
-                    crate::ui_controls::trailing_apart(label.view(), said, step::GAP_XS, 48.0)
+                    crate::ui_controls::trailing_apart(headline, said, step::GAP_XS, 48.0)
                 }
-                None => label.view(),
+                None => headline,
             };
             let padded: Element<'static, Message> = widget::container(content)
                 .padding(iced::Padding::ZERO.right(HEADER_ACTION_SLOT))
@@ -1328,9 +1346,17 @@ fn row_full(
                     width: span.clone(),
                 }),
                 Some(span),
+                None,
             )
         }
-        HeaderAction::None | HeaderAction::Reserved => (label.view(), None),
+        HeaderAction::Active { .. } => {
+            debug_assert!(
+                toggle.is_some(),
+                "HeaderAction::Active requires a toggle row"
+            );
+            (label.view(), None, tooltip)
+        }
+        HeaderAction::None | HeaderAction::Reserved => (label.view(), None, tooltip),
     };
     let mut cells = vec![indicator];
     if trailing.is_empty() && outcome.is_none() {
@@ -1441,7 +1467,7 @@ fn row_full(
                 .padding([step::GAP_XS as u16, step::TIMELINE_EDGE as u16])
                 .on_press(action(toggle)),
         );
-        let control = match tooltip {
+        let control = match outer_tooltip {
             Some(tip) => crate::interaction::tooltip(control, tip),
             None => crate::interaction::tipless_tooltip(control),
         };
@@ -1473,7 +1499,7 @@ fn row_full(
             .width(Length::Fill)
             .padding([step::GAP_XS as u16, step::TIMELINE_EDGE as u16])
             .into();
-        match tooltip {
+        match outer_tooltip {
             Some(tip) => crate::interaction::tooltip(container, tip),
             None => crate::interaction::tipless_tooltip(container),
         }
