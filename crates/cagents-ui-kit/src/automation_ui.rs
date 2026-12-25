@@ -418,8 +418,8 @@ enum Pending {
     },
     Reload,
     Save,
-    /// The automation whose edit the daemon refused, read to tell whether it
-    /// changed since the draft opened on it.
+    /// The automation whose save failed, read to tell whether it was saved
+    /// after all, or changed since the draft opened on it.
     Resave,
     Mutate,
     History {
@@ -606,6 +606,9 @@ struct DraftValues {
 
 pub struct Draft {
     baseline: Option<DraftValues>,
+    /// The ID a new automation is saved under each time it is sent, so that
+    /// one whose reply was lost is not made twice.
+    new_id: Uuid,
     base: Option<(Uuid, u64)>,
     /// The saved definition this edits, as it was at that revision.
     saved: Option<Box<Definition>>,
@@ -675,6 +678,7 @@ impl Draft {
     ) -> Self {
         let mut value = Self {
             baseline: None,
+            new_id: Uuid::new_v4(),
             base: None,
             saved: None,
             sent: Vec::new(),
@@ -1496,6 +1500,9 @@ pub struct State {
     launch_settings_open: Option<Uuid>,
     draft: Option<Draft>,
     discard_draft: Option<(u64, Action)>,
+    /// The automation asked for while a save was under way, which opens once
+    /// that is done. A save that fails keeps its form open instead.
+    open_after_save: Option<Uuid>,
     /// The list is to be read by the next background read, behind an
     /// automation opened from elsewhere before it; see
     /// [`State::read_list_later`].
@@ -2131,19 +2138,20 @@ impl State {
         let draft = self.draft.as_mut()?;
         match draft.definition(&self.models) {
             Ok(definition) => {
-                if draft.base.is_some() {
-                    // As the daemon settles it before saving.
-                    let mut sent = definition.clone();
-                    sent.settle_account(draft.saved.as_deref());
-                    draft.sent.push(sent);
-                }
+                // As the daemon settles it before saving.
+                let mut sent = definition.clone();
+                sent.settle_account(draft.saved.as_deref());
+                draft.sent.push(sent);
                 let request = match draft.base {
                     Some((id, revision)) => Request::Edit {
                         id,
                         revision,
                         definition,
                     },
-                    None => Request::Create { definition },
+                    None => Request::Create {
+                        id: Some(draft.new_id),
+                        definition,
+                    },
                 };
                 self.request(Pending::Save, request)
             }
@@ -2163,9 +2171,11 @@ impl State {
         let (Some(draft), Ok(Response::Automation(current))) = (&self.draft, result) else {
             return false;
         };
-        draft
-            .base
-            .is_some_and(|(id, revision)| current.id == id && current.revision != revision)
+        let saved = match draft.base {
+            Some((id, revision)) => current.id == id && current.revision != revision,
+            None => current.id == draft.new_id,
+        };
+        saved
             && draft
                 .sent
                 .last()
@@ -2173,18 +2183,23 @@ impl State {
                 .is_some_and(|sent| *sent == current.definition)
     }
 
-    /// An edit was refused, and `result` is the automation as it is now. One
+    /// A save was refused, and `result` is the automation as it is now. One
     /// only turned on, paused or run since is saved over at once: the draft
-    /// was written against the same definition. Another edit is not replaced
-    /// unasked, but the next save does. Anything else is why it was refused.
+    /// was written against the same definition. So is a new one an earlier
+    /// try had made after all. Another edit is not replaced unasked, but the
+    /// next save does. Anything else is why it was refused.
     fn read_after_refusal(&mut self, result: Result<Response, String>) -> Option<Effect> {
         let draft = self.draft.as_mut()?;
         let refusal = draft.refusal.take().unwrap_or_default();
-        let changed = match (result, &mut draft.base) {
-            (Ok(Response::Automation(current)), Some((id, revision))) if current.id == *id => {
-                let changed = current.revision != *revision;
-                *revision = current.revision;
-                let edited = draft.saved.as_deref() != Some(&current.definition)
+        let (id, revision) = draft.base.unwrap_or((draft.new_id, 0));
+        let changed = match result {
+            Ok(Response::Automation(current)) if current.id == id => {
+                let changed = current.revision != revision;
+                draft.base = Some((id, current.revision));
+                // Nobody else has written to a new one still at its first.
+                let first = revision == 0 && current.revision == 1;
+                let edited = !first
+                    && draft.saved.as_deref() != Some(&current.definition)
                     && !draft.sent.contains(&current.definition);
                 draft.saved = Some(Box::new(current.definition.clone()));
                 self.selected = Some(*current);
@@ -2942,6 +2957,9 @@ impl State {
             self.changed = true;
         }
         let effect = self.apply(action);
+        if !self.saving() {
+            self.open_after_save = None;
+        }
         // A reply the view refused leaves its error to be read, not
         // replaced by a read of its own.
         let effect = if !completes_detail
@@ -3214,9 +3232,8 @@ impl State {
             };
             match result {
                 Err(error) => {
-                    if let (Pending::Save, Some(draft)) = (pending, &mut self.draft)
-                        && let Some((id, _)) = draft.base
-                    {
+                    if let (Pending::Save, Some(draft)) = (pending, &mut self.draft) {
+                        let id = draft.base.map_or(draft.new_id, |(id, _)| id);
                         draft.refusal = Some(error);
                         return self.request(Pending::Resave, Request::Show { id });
                     }
@@ -3241,13 +3258,6 @@ impl State {
                         _ => false,
                     };
                     self.set_error(error, pending.command() || opening);
-                    // The daemon doesn't say which field it refused, and the
-                    // visible ones passed here: show the rest beside it.
-                    if matches!(pending, Pending::Save)
-                        && let Some(draft) = &mut self.draft
-                    {
-                        draft.advanced = true;
-                    }
                     // An open automation that can't be read may have been
                     // removed elsewhere, which the list beside it shows.
                     // Its error stays until the list says it was removed.
@@ -3333,6 +3343,12 @@ impl State {
                         let enabled = self.selected.as_ref().is_some_and(|saved| saved.enabled);
                         self.requested_run = None;
                         self.notice = Some(if enabled { "Saved." } else { SAVED_PAUSED }.into());
+                        let next = self.open_after_save.take().filter(|next| *next != id);
+                        if let Some(next) = next
+                            && !self.shows_commands()
+                        {
+                            return self.apply(Action::Select(next));
+                        }
                     } else if self.notice.as_deref() == Some(SAVED_PAUSED)
                         && self.selected.as_ref().is_some_and(|read| read.enabled)
                     {
@@ -3576,6 +3592,11 @@ impl State {
             let chooses_another = self.fills_page()
                 && matches!(&action, Action::Select(id) if self.current_row() != Some(*id));
             if !(pending.background_read() || chooses_another) || matches!(action, Action::Tick) {
+                if let Action::Select(id) = action
+                    && self.saving()
+                {
+                    self.open_after_save = Some(id);
+                }
                 return None;
             }
             // User input owns the next request. Its sequence (or no pending

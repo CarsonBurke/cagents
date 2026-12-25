@@ -503,6 +503,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
         AutomationCommand::Create { definition } => (
             "automation.create",
             Request::Create {
+                id: None,
                 definition: read_definition(&definition)?,
             },
         ),

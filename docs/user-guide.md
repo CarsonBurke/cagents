@@ -1503,6 +1503,11 @@ name is at the top of its form instead. Left empty, the name is made from how
 the instructions begin. These settings open by themselves when one of them was
 chosen or still has to be.
 
+If cagents can't tell whether a save went through, the form stays open with what
+you wrote. Choose **Save** again: an automation that was already made is not made
+a second time. An automation you open from a chat during a save opens once the
+save is done.
+
 The account starts as **Auto**: cagents picks each run's account by the usage
 each has left. Your default account, if you set one, comes first until it is out
 of usage or signed out. If an account is set for the project, every new chat

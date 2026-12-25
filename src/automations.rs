@@ -43,6 +43,11 @@ pub enum Request {
         id: Uuid,
     },
     Create {
+        /// The ID to create it under, so that sending the request again
+        /// returns the automation already made. Its sender chooses it. Only
+        /// [`crate::terminal_ipc::named::AutomationJson`] carries it.
+        #[serde(skip)]
+        id: Option<Uuid>,
         definition: Definition,
     },
     Edit {
@@ -129,7 +134,7 @@ pub enum Request {
 impl Request {
     pub fn definition_mut(&mut self) -> Option<&mut Definition> {
         match self {
-            Self::Create { definition }
+            Self::Create { definition, .. }
             | Self::Edit { definition, .. }
             | Self::Propose { definition, .. } => Some(definition),
             _ => None,

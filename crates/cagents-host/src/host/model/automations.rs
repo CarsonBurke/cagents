@@ -2049,9 +2049,22 @@ impl Registry {
         Ok(Some(firing))
     }
 
+    #[cfg(test)]
     pub(crate) fn create_automation(
         &mut self,
         definition: Definition,
+        now_ms: u64,
+        target_identity: impl Into<TargetIdentity>,
+    ) -> Result<Automation, String> {
+        self.create_automation_as(Uuid::new_v4(), definition, now_ms, target_identity)
+    }
+
+    /// Creates `definition` under `id`, which its sender chose. Sent again
+    /// after its reply was lost, it returns the automation already made.
+    pub(crate) fn create_automation_as(
+        &mut self,
+        id: Uuid,
+        mut definition: Definition,
         now_ms: u64,
         target_identity: impl Into<TargetIdentity>,
     ) -> Result<Automation, String> {
@@ -2059,7 +2072,15 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let automation = create_automation_in(&tx, definition, now_ms, target_identity, None)?;
+        definition.settle_account(None);
+        definition
+            .visibility
+            .get_or_insert(crate::automations::Visibility::Headfull);
+        if let Some(made) = made_as(&tx, id, &definition)? {
+            return Ok(made);
+        }
+        let automation =
+            create_automation_with_id(&tx, id, definition, now_ms, target_identity, None, None)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
     }
@@ -2596,7 +2617,40 @@ pub(super) fn run_said(db: &Connection, firing: &Firing) -> Result<Option<String
         .filter(|said| !said.is_empty()))
 }
 
-/// The proposal receipt and activation use the same transaction as creation.
+/// The automation already created under `id`, if `definition` is still what it
+/// has. One since edited or removed is not taken for it.
+fn made_as(
+    db: &Connection,
+    id: Uuid,
+    definition: &Definition,
+) -> Result<Option<Automation>, String> {
+    let Some((record, removed)) = db
+        .query_row(
+            "SELECT record, deleted_ms IS NOT NULL FROM automations WHERE id=?1",
+            [id.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    if removed {
+        return Err(
+            "This automation was saved, and has been removed since. Start a new one to add it again."
+                .into(),
+        );
+    }
+    let made: Automation = decode(&record)?;
+    if made.definition != *definition {
+        return Err(
+            "This automation is already saved, with other settings. Edit it to change them.".into(),
+        );
+    }
+    Ok(Some(made))
+}
+
+#[cfg(test)]
 pub(super) fn create_automation_in(
     tx: &Transaction<'_>,
     mut definition: Definition,
@@ -2608,8 +2662,9 @@ pub(super) fn create_automation_in(
     create_requested_automation_in(tx, definition, now_ms, target_identity, next, None)
 }
 
-/// [`create_automation_in`] for the automation a conversation of
-/// `requested_by` proposed, which the person approved.
+/// Creates the automation a conversation of `requested_by` proposed, which the
+/// person approved. The proposal receipt and activation use the same
+/// transaction as creation.
 pub(super) fn create_requested_automation_in(
     tx: &Transaction<'_>,
     definition: Definition,
