@@ -4443,6 +4443,26 @@ two things:
 
 All three options record what they found in `records/after/carried.json`.
 
+Four options change a person's work while the confirmed update is under way.
+Each opens its own chats and terminals after the baseline record, so the
+comparison ignores them, and what they found is in `during-update.json`:
+
+- `--close-while-waiting` closes a listed chat and terminal and renames another
+  chat while the update waits for turns to finish. It must not ask again. It
+  needs `--upgrade-arg=--wait-for-idle` and a Codex turn that lasts, such as
+  `--codex-pause 90`.
+- `--terminals-in-handover` has a terminal exit by itself as the daemon is
+  handed over, and opens another as soon as a daemon accepts it. The update
+  must still be verified.
+- `--kill-holder-in-handover` kills a terminal's holder, and so its program, at
+  that moment. The update must be recorded unverified and name the terminal.
+  Such an update has failed, so the run reports `Outcome: FAIL`; the Notes say
+  that it was recorded as it must be.
+- `--confirm-twice` replaces the private holder directory with a file once the
+  confirmed inventory is saved, as `--uncarryable` does, and restores it when
+  the update asks again. Confirmed again, the same update must complete. It
+  rehearses NEW's worker, so it can't be combined with `--feed`.
+
 `--unsent-text` types a sentence into the seeded Claude chat in the main window
 and another into the seeded Codex chat in the second one, and sends neither.
 After the update each must still be in its composer, and must not have been

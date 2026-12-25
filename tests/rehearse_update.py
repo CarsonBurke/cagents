@@ -3575,6 +3575,20 @@ class Pty(unittest.TestCase):
         self.assertEqual(result.stdout.count("[rehearsal prompt="), 2)
         self.assertIn("both confirmations received", result.stdout)
 
+    def test_a_settled_answer_goes_to_the_last_prompt_shown(self):
+        result = self.run_peer(
+            "import sys,time; "
+            "tty=open('/dev/tty','r'); "
+            "sys.stdout.write('Update now? [Y/n] '); sys.stdout.flush(); "
+            "assert tty.readline().strip() == 'yes'; "
+            "sys.stdout.write('Type \"stop\" to stop these and update. Anything else cancels.\\n'); sys.stdout.flush(); "
+            "time.sleep(.1); sys.stdout.write('Update now? [Y/n] '); sys.stdout.flush(); "
+            "assert tty.readline().strip() == 'yes'; "
+            "print('the last prompt was answered')", "--answer", "yes", "--settle", "1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("[rehearsal prompt="), 2)
+        self.assertIn("the last prompt was answered", result.stdout)
+
     def test_answers_the_working_choice_and_the_stop_list_separately(self):
         result = self.run_peer(
             "import sys; "
@@ -4595,6 +4609,116 @@ class CarriedWork(unittest.TestCase):
                 "current points to 0.2.15, not 0.2.18",
                 in_app_serving_error(root, 0, kept_old, "0.2.15", "0.2.18", same_protocol=True),
             )
+
+
+class ChangesDuringUpdate(unittest.TestCase):
+    """Work that ends, opens or closes while an update is under way."""
+
+    def setUp(self):
+        import rehearse_update_during as during
+        self.during = during
+
+    @staticmethod
+    def phases(*names):
+        return [{"time": time_, "phase": name} for time_, name in enumerate(names)]
+
+    def judged(self, root, switch, evidence, phases, *, outcome=None, agents=(), shown=None):
+        chosen = {name: name == switch for name in self.during.SWITCHES}
+        rehearsal = SimpleNamespace(root=root, update_phases=phases, notes=[],
+                                    listed_agents=lambda: [{"id": agent} for agent in agents],
+                                    cli=lambda *_args, **_kwargs: (0, shown))
+        if outcome:
+            state = root / self.during.UPDATE
+            state.mkdir(parents=True, exist_ok=True)
+            (state / "status.json").write_text(json.dumps({"id": "job"}))
+            (state / "job.recovery.json").write_text(json.dumps({"outcome": outcome}))
+        changes = self.during.During(rehearsal, SimpleNamespace(**chosen))
+        changes.evidence.update(evidence)
+        return "\n".join(changes.finish()), rehearsal.notes
+
+    def test_a_chat_closed_while_the_update_waits_must_not_withdraw_the_answer(self):
+        evidence = {self.during.CLOSED: "closed", self.during.RENAMED: "renamed", "changes_made": 1.5}
+        waited = self.phases("AwaitingConfirmation", "WaitingForIdle", "ClosingWindows", "Installing", "Complete")
+        asked = self.phases("AwaitingConfirmation", "WaitingForIdle", "AwaitingConfirmation", "WaitingForIdle",
+                            "ClosingWindows", "Complete")
+        with tempfile.TemporaryDirectory(prefix="ru-during-", dir="/var/tmp") as temporary:
+            root = Path(temporary)
+            judge = lambda *args, **kwargs: self.judged(root, "close_while_waiting", *args, **kwargs)[0]
+            self.assertEqual(judge(evidence, waited, agents=["renamed"]), "")
+            self.assertIn("withdrew the answer", judge(evidence, asked, agents=["renamed"]))
+            self.assertIn("closed one is back", judge(evidence, waited, agents=["renamed", "closed"]))
+            self.assertIn("case-invalid", judge({**evidence, "changes_made": 2.5}, waited, agents=["renamed"]))
+
+    def test_an_update_confirmed_twice_must_have_asked_after_saving_its_inventory(self):
+        once = self.phases("AwaitingConfirmation", "ClosingWindows", "Installing", "Complete")
+        early = self.phases("AwaitingConfirmation", "WaitingForIdle", "AwaitingConfirmation", "ClosingWindows", "Complete")
+        twice = self.phases("AwaitingConfirmation", "WaitingForIdle", "ClosingWindows", "AwaitingConfirmation",
+                            "ClosingWindows", "Installing", "Complete")
+        with tempfile.TemporaryDirectory(prefix="ru-during-", dir="/var/tmp") as temporary:
+            for phases, passed in ((once, False), (early, False), (twice, True)):
+                errors, _ = self.judged(Path(temporary), "confirm_twice", {}, phases)
+                self.assertEqual("did not ask again" not in errors, passed, phases)
+
+    def test_only_a_killed_holder_may_leave_the_update_unverified(self):
+        phases = self.phases("ClosingWindows", "Installing", "Complete")
+        usable = {"state": "usable"}
+        unverified = {"state": "unverified", "missing": [], "changed": ["killed"], "detail": "differs"}
+        ended = {"data": {"terminal": {"session": {"continuity": {
+            "relaunch_available": {"last_exit": {"code": self.during.EXIT_CODE, "signal": None}}}}}}}
+        opened = {"exiting_terminal": "ended", "opened_late": 1.5}
+        with tempfile.TemporaryDirectory(prefix="ru-during-", dir="/var/tmp") as temporary:
+            root = Path(temporary)
+            errors, notes = self.judged(root, "kill_holder_in_handover", {"killed_terminal": "killed"}, phases,
+                                        outcome=unverified)
+            self.assertEqual((errors, len(notes)), ("", 1))
+            for outcome, terminal in ((usable, "killed"), (unverified, "another")):
+                errors, _ = self.judged(root, "kill_holder_in_handover", {"killed_terminal": terminal}, phases,
+                                        outcome=outcome)
+                self.assertIn("was not reported", errors)
+            judge = lambda *args, **kwargs: self.judged(root, "terminals_in_handover", *args, **kwargs)[0]
+            self.assertEqual(judge(opened, phases, outcome=usable, shown=ended), "")
+            self.assertIn("left the update unverified", judge(opened, phases, outcome=unverified, shown=ended))
+            self.assertIn("no recorded exit", judge(opened, phases, outcome=usable, shown={}))
+            self.assertIn("no terminal opened", judge({**opened, "opened_late": 3}, phases, outcome=usable, shown=ended))
+
+    def test_preservation_returns_once_the_update_asks_again_or_ends(self):
+        for phases in (self.phases("ClosingWindows", "AwaitingConfirmation"), self.phases("ClosingWindows", "Failed")):
+            with self.subTest(phases=phases), \
+                    tempfile.TemporaryDirectory(prefix="ru-during-", dir="/var/tmp") as temporary:
+                root = Path(temporary)
+                holders = root / self.during.HOLDERS
+                holders.mkdir(parents=True)
+                (holders / "kept.json").write_text("{}")
+                (root / self.during.UPDATE).mkdir(parents=True)
+                (root / self.during.UPDATE / "job.census.json").write_text("{}")
+                rehearsal = SimpleNamespace(root=root, update_phases=phases[:1], notes=[])
+                changes = self.during.During(rehearsal, SimpleNamespace(
+                    **{name: name == "confirm_twice" for name in self.during.SWITCHES}))
+                changes.start()
+                deadline = time.monotonic() + HANG_GUARD
+                while not holders.is_file() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(holders.is_file())
+                rehearsal.update_phases = phases
+                errors = changes.finish()
+                self.assertTrue((holders / "kept.json").is_file())
+                self.assertEqual(not errors, phases[-1]["phase"] == "AwaitingConfirmation", errors)
+
+    def test_changes_need_an_update_that_can_show_them(self):
+        import rehearse_update_run as scenario
+        base = ['script', '/var/tmp/unused', str(SCRIPT), 'run', '--old-dir', 'old', '--old-version', 'old',
+                '--old-installer', 'old/install.sh', '--new-dir', 'new', '--new-version', 'new',
+                '--new-installer', 'new/install.sh']
+        for flags, message in ((['--close-while-waiting'], '--wait-for-idle'),
+                               (['--confirm-twice', '--yes'], 'without --feed or --yes'),
+                               (['--terminals-in-handover', '--kill-holder-in-handover'], 'an unverified one'),
+                               (['--terminals-in-handover', '--fail-new-daemon'], 'cannot be combined')):
+            with self.subTest(flags=flags), patch.object(sys, 'argv', base + flags), \
+                    patch('sys.stderr', new=io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    scenario.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(message, stderr.getvalue())
 
 
 if __name__ == "__main__":

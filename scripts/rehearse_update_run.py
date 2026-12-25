@@ -28,6 +28,7 @@ sys.dont_write_bytecode = True
 from fixture_home import atomic_fixture_write, require_fixture_home
 import rehearse_update_automations as automations
 import rehearse_update_carried as carried
+import rehearse_update_during as during
 import rehearse_update_queued as queued
 import rehearse_update_reviewer as reviewer
 import rehearse_update_unfinished as unfinished
@@ -2778,22 +2779,9 @@ class Rehearsal:
             _, listing = self.cli('terminal','list', check=False)
             entry['before_stop'] = listing
             terminal_id = entry.get('response',{}).get('data',{}).get('terminal',{}).get('session',{}).get('id')
-            matches = []
-            registry = self.root/'rt/cagents/holders'/f'{terminal_id}.json'
-            try:
-                holder = json.loads(registry.read_text())['holder']
-                proc = Path(f'/proc/{holder["pid"]}')
-                env = proc.joinpath('environ').read_bytes().split(b'\0')
-                stat = proc.joinpath('stat').read_text().rsplit(')',1)[1].split()
-                argv = proc.joinpath('cmdline').read_bytes().split(b'\0')
-                if (f'HOME={self.root}/home'.encode() in env
-                        and '--cagents-terminal-holder'.encode() in argv
-                        and int(stat[19]) == holder['start']):
-                    matches.append(holder['pid'])
-            except (OSError,ValueError,KeyError):
-                pass
+            holder = during.holder_pid(self.root,terminal_id)
             unreachable_entry = entry
-            unreachable_matches = matches
+            unreachable_matches = [holder] if holder else []
         # Verify actual old inventory rather than treating spawn's ACK as startup proof.
         time.sleep(2)
         for noun in ('agent','terminal','channel'):
@@ -3087,6 +3075,8 @@ class Rehearsal:
             if code:
                 self.errors.append('before record has evidence gaps')
             self.observe(self.root/'records/before/windows.json',shots='before')
+            changes = during.During(self,args)
+            changes.open()
             update_args = ['--yes'] if args.yes else ['--answer',args.answer]
             update_args += ['--working',args.working,'--stop',args.stop]
             if args.fail_new_daemon:
@@ -3102,12 +3092,15 @@ class Rehearsal:
                 update_args.append('--require-working')
             if args.natural_idle:
                 update_args.append('--require-idle')
+            if args.confirm_twice:
+                update_args += ['--settle','3']
             (self.root/'rehearsal-target.json').write_text(json.dumps({
                 'version':args.new_version,'working':args.working,'started':time.time()})+'\n')
             if args.feed:
                 self.header_offers_update(args.new_version)
             transcripts = queued.snapshot_transcripts(self.root,self.root/'records/before/transcripts.json')
             self.watch_checkpoint(on_drain=(lambda: queued.send_while_draining(self)) if args.send_while_draining else None)
+            changes.start()
             self.stall_window_after_flush = args.stall_window_after_flush
             self.stall_suppress_flush = args.stall_suppress_flush
             self.stall_resume_after = args.stall_resume_after
@@ -3136,6 +3129,8 @@ class Rehearsal:
             else:
                 code, _ = self.observed_update(args.new_dir,args.new_version,args.new_installer,*update_args)
             self.finish_checkpoint_watch()
+            if changes.chosen:
+                self.errors += changes.finish()
             if args.natural_idle:
                 idle=json.loads((self.root/'natural-idle.json').read_text())
                 events=[json.loads(line) for line in (self.root/'logs/codex-provider.jsonl').read_text().splitlines() if line]
@@ -3500,6 +3495,14 @@ def main():
     run.add_argument('--codex-never-confirm-interrupt',action='store_true',help='offline peer acknowledges interrupt without settling the turn')
     run.add_argument('--codex-never-confirm-close',action='store_true',help='offline peer retains its connection to force Prepared recovery')
     run.add_argument('--send-while-draining',action='store_true',help=f'with --queue-behind, send {queued.AGENT} one more prompt once the confirmed update waits for turns to finish; it must wait for NEW')
+    run.add_argument('--close-while-waiting',action='store_true',
+                     help='with --upgrade-arg=--wait-for-idle, close a listed chat and terminal and rename a chat while the confirmed update waits; it must not ask again')
+    run.add_argument('--terminals-in-handover',action='store_true',
+                     help='have one terminal exit by itself and open another as the daemon is handed over; the update must still be verified')
+    run.add_argument('--kill-holder-in-handover',action='store_true',
+                     help='kill a terminal\'s holder as the daemon is handed over; the update must be recorded unverified, so the run reports FAIL, and its Notes say whether it was')
+    run.add_argument('--confirm-twice',action='store_true',
+                     help='make terminals impossible to preserve after the first confirmation until the update asks again, then confirm the same update again')
     run.add_argument('--hold-modifier',action='store_true',help='press the New terminal shortcut in a new focused terminal, so it never sees that modifier released (#5564)')
     run.add_argument('--held-tui',action='store_true',help='with --hold-modifier, run vi in the terminal holding the modifier: an idle, unviewed TUI (#5564)')
     run.add_argument('--expect-continued-run',action='store_true',
@@ -3550,6 +3553,15 @@ def main():
         parser.error('--expect-continued-run needs an update that stops the Codex turn, not --wait-for-idle')
     if args.command == 'run' and args.send_while_draining and not args.queue_behind:
         parser.error('--send-while-draining sends to the agent --queue-behind queues for')
+    if args.command == 'run' and any(getattr(args,name) for name in during.SWITCHES) and (
+            args.fail_new_daemon or args.expect_refusal or args.successor_fault):
+        parser.error('changing work during the update cannot be combined with --fail-new-daemon, --expect-refusal or --successor-fault')
+    if args.command == 'run' and args.close_while_waiting and (args.no_codex or '--wait-for-idle' not in args.upgrade_arg):
+        parser.error('--close-while-waiting needs a Codex turn to wait for and --upgrade-arg=--wait-for-idle')
+    if args.command == 'run' and args.terminals_in_handover and args.kill_holder_in_handover:
+        parser.error('--terminals-in-handover requires a verified update and --kill-holder-in-handover an unverified one')
+    if args.command == 'run' and args.confirm_twice and (args.feed or approved_in_advance(args)):
+        parser.error('--confirm-twice rehearses the worker of NEW and the review it asks again, without --feed or --yes')
     if args.command in ('run','seed') and (args.scale_chats < 0 or args.scale_entries < 0 or args.scale_bytes < 0):
         parser.error('--scale-chats, --scale-entries and --scale-bytes must not be negative')
     if args.command == 'run' and args.scale_chats and (requires_working(args) or args.natural_idle):
