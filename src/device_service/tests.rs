@@ -1315,6 +1315,61 @@ fn a_removal_refuses_edits_git_was_told_to_ignore() {
     assert!(error.starts_with("skipped was edited"), "{error}");
 }
 
+/// The folder looks clean, and Git would delete it with what names them.
+#[test]
+fn a_removal_refuses_changes_that_a_rebase_or_merge_set_aside() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_removal_refuses_changes_that_a_rebase_or_merge_set_aside"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = &directory.path().canonicalize().unwrap();
+    git_output(root, &["init", "-q", "-b", "main"]);
+    git_output(root, &["config", "user.name", "Test"]);
+    git_output(root, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(root.join("notes"), "committed\n").unwrap();
+    git_output(root, &["add", "."]);
+    git_output(root, &["commit", "-m", "initial"]);
+    git_output(root, &["commit", "--allow-empty", "-m", "second"]);
+    let add = ["worktree", "add", "-b", "feature", ".worktrees/feature"];
+    git_output(root, &add);
+    let checkout = root.join(".worktrees/feature");
+    let refused = || {
+        assert_eq!(git_output(&checkout, &["status", "--porcelain"]), b"");
+        PreparedWorktreeRemoval::prepare(root.clone(), "feature")
+            .unwrap()
+            .ensure_removable()
+            .unwrap_err()
+    };
+
+    std::fs::write(checkout.join("notes"), "only here\n").unwrap();
+    git_output(
+        &checkout,
+        &[
+            "-c",
+            "sequence.editor=printf 'break\\n' >",
+            "rebase",
+            "--autostash",
+            "-i",
+            "HEAD~1",
+        ],
+    );
+    let error = refused();
+    assert!(error.contains("a rebase is in progress"), "{error}");
+    git_output(&checkout, &["rebase", "--abort"]);
+
+    let set_aside = git_output(&checkout, &["stash", "create"]);
+    git_output(&checkout, &["checkout", "-q", "--", "notes"]);
+    let autostash = root.join(".git/worktrees/feature/MERGE_AUTOSTASH");
+    std::fs::write(&autostash, set_aside).unwrap();
+    let error = refused();
+    assert!(error.contains("`git merge --quit`"), "{error}");
+    std::fs::remove_file(autostash).unwrap();
+    check_removable_worktree(root, &checkout).unwrap();
+}
+
 /// The snapshots there are, once everything that no ref holds is dropped.
 fn snapshots_after_expiry(root: &std::path::Path) -> Vec<String> {
     git_output(root, &["reflog", "expire", "--expire=now", "--all"]);
