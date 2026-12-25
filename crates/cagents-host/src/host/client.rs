@@ -2812,9 +2812,11 @@ fn answer_later(
     request_id: u64,
     unanswered: super::chat::Unanswered,
 ) {
+    // Here too, until the client heard about a thread that didn't start.
+    let in_hand = Arc::new(parting::hand_over());
     let answering = {
         let (host, delivery) = (Arc::clone(host), Arc::clone(delivery));
-        let in_hand = parting::hand_over();
+        let in_hand = Arc::clone(&in_hand);
         // A connection that closed meanwhile hears nothing. The outcome is
         // saved all the same, for whoever asks for the message next.
         move || {

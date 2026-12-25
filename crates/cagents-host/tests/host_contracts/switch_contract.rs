@@ -300,7 +300,12 @@ fn a_version_that_does_not_start_changes_nothing() {
     let version = Version::that_ends_at_once();
     service.update(version.tree());
     let why = service.failure(version.tree());
-    assert!(why.starts_with("it ended before it was ready"), "{why}");
+    // A test beside this one that starts a process in this moment still has
+    // the script open for writing.
+    assert!(
+        why.starts_with("it ended before it was ready") || why.starts_with("it can't be started"),
+        "{why}"
+    );
     assert_eq!(service.hello().pid, first);
     assert_eq!(service.status().updating, None);
 }

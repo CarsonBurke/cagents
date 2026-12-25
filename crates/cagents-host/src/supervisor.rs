@@ -761,6 +761,7 @@ impl Service {
             return Ok(Some(Outcome::Settled));
         };
         place.kept.stand_in();
+        let own_arguments = place.arguments.clone();
         new.go(
             Go {
                 replaces: Some(note),
@@ -777,6 +778,8 @@ impl Service {
                     program.display()
                 );
                 new.kill()?;
+                // This version may not know what the other one asked for.
+                place.arguments = own_arguments;
                 Outcome::Back(Unfit {
                     program: program.to_owned(),
                     reason,
@@ -837,11 +840,11 @@ impl Service {
         });
         let deadline = Instant::now() + PARTING;
         let mut note = Note::default();
-        let mut leaving = false;
         loop {
             match hear(&mut [&mut *self], Some(deadline))? {
+                // It carries out the stop, however long that takes.
+                Some((_, Heard::Said(word, _))) if word.leaving => return Ok(None),
                 Some((_, Heard::Said(word, _))) => {
-                    leaving |= word.leaving;
                     if let Some(gone) = word.gone {
                         note = gone;
                     }
@@ -854,7 +857,7 @@ impl Service {
                 }
             }
         }
-        Ok((!leaving).then_some(note))
+        Ok(Some(note))
     }
 
     /// Follows a daemon of another version through its trial.
@@ -1058,11 +1061,6 @@ impl Successor {
         self.go.trial
     }
 
-    /// Why this daemon is back in the place of another version.
-    pub(crate) fn back(&self) -> Option<&Unfit> {
-        self.go.back.as_ref()
-    }
-
     pub(crate) fn acquire(
         &self,
         paths: &RuntimePaths,
@@ -1149,8 +1147,9 @@ pub(crate) struct Duties {
     pub arguments: Vec<String>,
     pub line: Arc<Line>,
     /// Lets go of everything for the daemon that takes this one's place. This
-    /// process ends right after.
-    pub part: Box<dyn Fn() -> Note + Send>,
+    /// process ends right after, unless it is stopping anyway: then there is
+    /// nothing to leave.
+    pub part: Box<dyn Fn() -> Option<Note> + Send>,
     /// This version has passed its trial.
     pub kept: Box<dyn Fn() + Send>,
 }
@@ -1168,8 +1167,35 @@ struct LineState {
     wanted: Option<PathBuf>,
     /// The last program that was to take this one's place and didn't.
     unfit: Option<Unfit>,
-    /// This daemon is on trial and hasn't said yet that it is healthy.
-    proving: bool,
+    trial: Trial,
+}
+
+/// How this daemon does in the place of another version. A supervisor that
+/// can't be told yet hears it first.
+#[derive(Default)]
+enum Trial {
+    /// It isn't on trial, or has passed.
+    #[default]
+    Over,
+    Starting,
+    Healthy,
+    Unwell(String),
+}
+
+impl Trial {
+    fn word(&self) -> Option<Word> {
+        match self {
+            Self::Over | Self::Starting => None,
+            Self::Healthy => Some(Word {
+                healthy: true,
+                ..Word::default()
+            }),
+            Self::Unwell(why) => Some(Word {
+                unwell: Some(why.clone()),
+                ..Word::default()
+            }),
+        }
+    }
 }
 
 /// Why another program can't be asked for just now.
@@ -1191,7 +1217,7 @@ impl Line {
     /// that one is ready.
     pub(crate) fn replace(&self, program: PathBuf) -> Result<(), CantReplace> {
         let mut state = self.lock();
-        if state.wanted.is_some() || state.proving {
+        if state.wanted.is_some() || matches!(state.trial, Trial::Starting | Trial::Unwell(_)) {
             return Err(CantReplace::Underway);
         }
         let Some(channel) = &state.channel else {
@@ -1224,37 +1250,42 @@ impl Line {
     fn follow(&self, go: &Go) {
         let mut state = self.lock();
         state.unfit.clone_from(&go.back);
-        state.proving = go.trial;
+        if go.trial {
+            state.trial = Trial::Starting;
+        }
     }
 
     /// Everything the daemon before this one had in hand goes on.
     pub(crate) fn healthy(&self) {
-        self.lock().proving = false;
-        self.say(&Word {
-            healthy: true,
-            ..Word::default()
-        });
+        self.found(Trial::Healthy);
     }
 
     /// Something doesn't go on, so the version from before is to come back.
     pub(crate) fn unwell(&self, why: String) {
-        self.say(&Word {
-            unwell: Some(why),
-            ..Word::default()
-        });
+        self.found(Trial::Unwell(why));
     }
 
-    fn say(&self, word: &Word) {
-        if let Some(channel) = &self.lock().channel
-            && let Err(error) = channel.say(word)
+    fn found(&self, trial: Trial) {
+        let mut state = self.lock();
+        if let (Some(channel), Some(word)) = (&state.channel, trial.word())
+            && let Err(error) = channel.say(&word)
         {
             tracing::warn!(%error, "the daemon's supervisor can't be told how it is");
         }
+        state.trial = trial;
+    }
+
+    /// This version stays.
+    fn kept(&self) {
+        self.lock().trial = Trial::Over;
     }
 
     fn begin(&self, channel: &Channel) -> io::Result<()> {
         let mut state = self.lock();
         let own = Channel(channel.0.try_clone()?);
+        if let Some(word) = state.trial.word() {
+            own.say(&word)?;
+        }
         if let Some(program) = &state.wanted {
             own.say(&Word {
                 replace: Some(Replace {
@@ -1322,6 +1353,9 @@ fn keep_supervised(duties: &Duties, kept: &Kept, mut channel: Option<Channel>) {
         };
         if ended_soon == SUPERVISOR_LIMIT {
             SERVICE.end();
+            duties
+                .line
+                .answer("what starts it ended again and again".into());
             tracing::warn!(
                 "{SUPERVISOR_LIMIT} supervisors in a row ended; if this daemon ends unasked, it won't come back by itself"
             );
@@ -1377,6 +1411,7 @@ fn stay_supervised(duties: &Duties, kept: &Kept, channel: Option<Channel>) -> io
             }
             if word.kept {
                 ended = Ended::Kept;
+                duties.line.kept();
                 (duties.kept)();
             }
         }
@@ -1390,9 +1425,11 @@ fn stay_supervised(duties: &Duties, kept: &Kept, channel: Option<Channel>) -> io
 
 /// Lets go for the daemon that takes this one's place, and ends. Nothing is
 /// taken apart on the way: whatever is still held is freed by the exit, as
-/// after a crash.
-fn part(duties: &Duties, channel: &Channel) -> ! {
-    let note = (duties.part)();
+/// after a crash. Returns if this daemon is stopping instead.
+fn part(duties: &Duties, channel: &Channel) {
+    let Some(note) = (duties.part)() else {
+        return;
+    };
     let _ = channel.say(&Word {
         gone: Some(note),
         ..Word::default()
@@ -1442,6 +1479,60 @@ mod tests {
                 .unwrap();
         assert_eq!(word.serving.unwrap().arguments, ["--a"]);
         assert!(!word.leaving);
+    }
+
+    /// What the next supervisor hears first, if anything.
+    fn heard_first(line: &Line) -> Option<Word> {
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        line.end();
+        Channel(supervisor).receive().ok().map(|(word, _)| word)
+    }
+
+    #[test]
+    fn how_a_trial_goes_is_said_to_a_supervisor_that_comes_later() {
+        let line = Line::default();
+        line.follow(&Go {
+            trial: true,
+            ..Go::default()
+        });
+        assert!(heard_first(&line).is_none());
+        line.healthy();
+        assert!(heard_first(&line).unwrap().healthy);
+        assert!(heard_first(&line).unwrap().healthy);
+        line.kept();
+        assert!(heard_first(&line).is_none());
+
+        line.unwell("a window is missing".into());
+        assert_eq!(
+            heard_first(&line).unwrap().unwell.as_deref(),
+            Some("a window is missing")
+        );
+    }
+
+    #[test]
+    fn a_version_that_has_not_proved_itself_is_not_replaced() {
+        let line = Line::default();
+        let program = || PathBuf::from("/versions/next/bin/cagentsd");
+        assert_eq!(line.replace(program()), Err(CantReplace::Unsupervised));
+        line.follow(&Go {
+            trial: true,
+            ..Go::default()
+        });
+        assert_eq!(line.replace(program()), Err(CantReplace::Underway));
+
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        line.healthy();
+        assert_eq!(line.replace(program()), Ok(()));
+        assert_eq!(line.replace(program()), Err(CantReplace::Underway));
+        let supervisor = Channel(supervisor);
+        assert!(supervisor.receive().unwrap().0.healthy);
+        assert!(supervisor.receive().unwrap().0.replace.is_some());
+
+        line.answer("it doesn't start".into());
+        assert_eq!(line.wanted(), None);
+        assert_eq!(line.unfit().unwrap().reason, "it doesn't start");
     }
 
     #[test]

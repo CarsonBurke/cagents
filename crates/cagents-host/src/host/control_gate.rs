@@ -214,11 +214,21 @@ impl ControlGate {
 
     /// Shuts the gate for good. Until `polite_until` that waits for a moment
     /// when nobody is inside, then it holds back new ordinary requests, and at
-    /// `deadline` it leaves behind whoever is still there.
-    pub(super) fn close(&self, polite_until: Instant, deadline: Instant) {
+    /// `deadline` it leaves behind whoever is still there. If it is `called_off`
+    /// by then, the gate stays open, and this returns false.
+    pub(super) fn close(
+        &self,
+        polite_until: Instant,
+        deadline: Instant,
+        called_off: impl Fn() -> bool,
+    ) -> bool {
         let alone = self
             .exclusive_when_free_until(polite_until)
             .or_else(|| self.exclusive_until(deadline));
+        // Whoever calls it off does so from inside or is about to come in.
+        if called_off() {
+            return false;
+        }
         if alone.is_none() {
             tracing::warn!("the control gate closes with requests still inside");
         }
@@ -226,6 +236,7 @@ impl ControlGate {
         // Nobody is let in by its release.
         std::mem::forget(alone);
         self.changed.notify_all();
+        true
     }
 
     /// Whether nobody is admitted any more, because this daemon ends for

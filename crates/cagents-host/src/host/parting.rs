@@ -14,7 +14,10 @@ use super::{
     state::{ClientId, SharedHost},
 };
 use crate::{
-    daemon::holder_registry::{Kind, holding_process},
+    daemon::{
+        holder_registry::{Kind, holding_process},
+        supervision::SERVICE,
+    },
     model::{HostSessionProof, TerminalId},
     supervisor::{Line, Note},
     terminal::{TerminalHandle, stop_reading_output},
@@ -85,6 +88,12 @@ pub(super) fn hand_over() -> Option<InHand> {
     REQUEST.take().map(|request| request.in_hand)
 }
 
+/// This thread's request only waits for something to happen, or only looks. It
+/// owes its client nothing: whoever is asked next can do it all again.
+pub(super) fn owes_nothing() {
+    drop(hand_over());
+}
+
 /// This thread was let past the control gate.
 pub(super) fn admitted() {
     REQUEST.with_borrow_mut(|request| {
@@ -117,11 +126,22 @@ pub(super) fn last_word(proof: &HostSessionProof) -> ServerEnvelope {
 }
 
 /// Lets go of everything, and returns what the next daemon should find. This
-/// process has to end afterwards.
-pub(super) fn let_go(host: &SharedHost) -> Note {
+/// process has to end afterwards. `None` if it is stopping: then it ends the
+/// sessions too, and nobody is to follow.
+pub(super) fn let_go(host: &SharedHost) -> Option<Note> {
     let started = Instant::now();
     let polite = started + POLITE;
-    host.control_gate().close(polite, polite + INSISTING);
+    let stopping = || SERVICE.leaving() || host.is_shutting_down();
+    // One that is stopped after this ends at once, as if it had been killed
+    // right after. The next start takes up its sessions.
+    if stopping()
+        || !host
+            .control_gate()
+            .close(polite, polite + INSISTING, stopping)
+    {
+        tracing::info!("this daemon is stopping, so no other takes its place");
+        return None;
+    }
     let closed = started.elapsed();
 
     let (deliveries, terminals, sessions, clients) = {
@@ -173,7 +193,7 @@ pub(super) fn let_go(host: &SharedHost) -> Note {
         remembered,
         "let go for the daemon that takes this one's place"
     );
-    note
+    Some(note)
 }
 
 /// The conversations and terminals that go on in processes of their own.
@@ -355,7 +375,7 @@ mod tests {
             unreachable!("the gate is closed");
         });
         arrived.recv().unwrap();
-        gate.close(Instant::now(), Instant::now());
+        assert!(gate.close(Instant::now(), Instant::now(), || false));
         close.send(()).unwrap();
         queue.part(word());
         // The thread never answers, so this waits for its place in the queue.
