@@ -84,7 +84,7 @@ impl Cagents {
             fallback,
         };
         self.publish_model_edit(edit);
-        Task::none()
+        self.save_unsent_text_soon()
     }
 
     pub(super) fn newer_live_ancestors(
@@ -561,7 +561,13 @@ impl Cagents {
         &mut self,
         update: ModelUpdate,
     ) -> (Task<Message>, Projection) {
+        let answered = self.note_change_answered(&update);
         let (task, projection) = self.apply_workspace_model_update_rows(update);
+        let task = if answered {
+            Task::batch([task, self.save_unsent_text_soon()])
+        } else {
+            task
+        };
         let (deleted, deleted_projection) = self.settle_channel_deletions();
         let task = if deleted.units() == 0 {
             task
@@ -1567,6 +1573,9 @@ impl Cagents {
             self.clear_transient_seed_failures();
         }
         self.install_workspace_model_snapshot(model);
+        // Before reconciling, which would show the registry's names and order
+        // for the moment these take to be answered.
+        let kept = self.settle_kept_changes();
         let device_pick = self.check_device_project_pick_registry();
         self.shared_views.closed.extend(closed);
         let opened = self.rebind_published_project_reopens();
@@ -1591,7 +1600,7 @@ impl Cagents {
                 }
             }
         }
-        Task::batch([closed, reconciled, device_pick])
+        Task::batch([closed, reconciled, device_pick, kept])
     }
 
     /// Installs one observed change and projects it once. A publishing window
@@ -3083,7 +3092,8 @@ impl Cagents {
         // The shared title wins even where this window's own derivation would
         // differ: one window deferring is better than two windows showing one
         // channel under two names.
-        let retitle = local.title != shared.title || local.title_source != shared.title_source;
+        let retitle = (local.title != shared.title || local.title_source != shared.title_source)
+            && !self.keeps_channel_name(shared.id);
         // A rank the registry has not assigned yet must not overwrite one it
         // has, which is what a folded create carries until a read supplies the
         // real one.
@@ -3394,34 +3404,48 @@ impl Cagents {
             .map(|project| project.id)
             .collect();
         self.persist();
-        if self.workspace_model.identity != NO_REGISTRY {
-            let edit = ModelEdit::ReorderProjects {
-                source,
-                before: before_repository,
-                fallback,
-            };
-            // The shared order moves with it, so a reconciliation before the
-            // registry answers keeps the project where the user put it.
-            let model = &self.workspace_model;
-            let order = project_order_after(&model.project_order, &edit, |repository| {
-                model.project(repository).is_some()
-            });
-            if self.publish_model_edit(edit) {
-                self.shared_views.project_moves_in_flight += 1;
-                if let Some(order) = order {
-                    self.workspace_model.project_order = order;
-                    // Already in this order; this ranks the projects anew,
-                    // so an unavailable one keeps its place among them.
-                    self.order_sidebar_projects();
-                    return Task::none();
-                }
-            }
+        if self.workspace_model.identity != NO_REGISTRY
+            && self.publish_project_move(source, before_repository, fallback)
+        {
+            return self.save_unsent_text_soon();
         }
         if self.workspace_model.project_order.is_empty() && !crate::device::is_remote() {
             self.sidebar_model
                 .apply_project_order(&self.durable.project_order);
         }
-        Task::none()
+        self.save_unsent_text_soon()
+    }
+
+    /// Sends a move of a project. The shared order moves with it, so a
+    /// reconciliation before the registry answers keeps the project where the
+    /// person put it. Whether it moved there.
+    pub(super) fn publish_project_move(
+        &mut self,
+        source: PathBuf,
+        before: Option<PathBuf>,
+        fallback: Vec<PathBuf>,
+    ) -> bool {
+        let edit = ModelEdit::ReorderProjects {
+            source,
+            before,
+            fallback,
+        };
+        let model = &self.workspace_model;
+        let order = project_order_after(&model.project_order, &edit, |repository| {
+            model.project(repository).is_some()
+        });
+        if !self.publish_model_edit(edit) {
+            return false;
+        }
+        self.shared_views.project_moves_in_flight += 1;
+        let Some(order) = order else {
+            return false;
+        };
+        self.workspace_model.project_order = order;
+        // Already in this order; this ranks the projects anew, so an
+        // unavailable one keeps its place among them.
+        self.order_sidebar_projects();
+        true
     }
 
     /// Repository reads and startup restoration resolve local project keys.

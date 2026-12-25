@@ -38,6 +38,10 @@ use crate::model::{
     BrowserId, BrowserSession, CardState, HostIncarnation, HostSessionId, LaunchRecipe,
     TerminalSession,
 };
+use crate::workspace_model::{
+    NavigationItem,
+    unsent_sidebar::{UnsentChannelName, UnsentContents, UnsentMove, UnsentOrder, UnsentSidebar},
+};
 
 fn boot(value: &str) -> BootId {
     BootId::new(value)
@@ -2293,6 +2297,35 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
         }],
         chat: None,
         chat_picture: Some("b".repeat(64)),
+        sidebar: UnsentSidebar {
+            names: vec![UnsentChannelName {
+                registry: uuid::Uuid::from_u128(7),
+                channel: crate::model::ChannelId::new(),
+                seen: vec!["Parser".into()],
+                name: "Lexer".into(),
+            }],
+            projects: Some(UnsentOrder {
+                registry: uuid::Uuid::from_u128(7),
+                seen: Vec::new(),
+                moves: vec![UnsentMove {
+                    source: Some("/repo/b".into()),
+                    before: Some("/repo/a".into()),
+                    fallback: vec!["/repo/a".into(), "/repo/b".into()],
+                }],
+            }),
+            contents: vec![UnsentContents {
+                repository: "/repo/a".into(),
+                order: UnsentOrder {
+                    registry: uuid::Uuid::from_u128(7),
+                    seen: vec![NavigationItem::Worktree("/repo/a/tree".into())],
+                    moves: vec![UnsentMove {
+                        source: None,
+                        before: None,
+                        fallback: Vec::new(),
+                    }],
+                },
+            }],
+        },
     };
     workspace.unsent_text = unsent.clone();
     let mut lane = SaveLane::default();
@@ -2368,6 +2401,31 @@ fn a_copied_window_leaves_waiting_messages_to_the_window_they_were_written_in() 
     let kept = store.load_workspace(workspace.id, None).unwrap().unwrap();
     assert_eq!(kept.chat_update_held[&chat], queue);
     assert_eq!(kept.chat_drafts[&chat], "typed since");
+}
+
+/// A version from before sidebar changes were kept saves the rest without
+/// them, which this one reads as none.
+#[test]
+fn an_older_version_drops_the_kept_sidebar_changes_and_nothing_else() {
+    let unsent = crate::model::UnsentText {
+        chat_picture: Some("b".repeat(64)),
+        sidebar: UnsentSidebar {
+            names: vec![UnsentChannelName {
+                registry: uuid::Uuid::from_u128(7),
+                channel: crate::model::ChannelId::new(),
+                seen: vec!["Parser".into()],
+                name: "Lexer".into(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(!unsent.is_empty());
+    let mut saved = serde_json::to_value(&unsent).unwrap();
+    saved.as_object_mut().unwrap().remove("sidebar").unwrap();
+    let read: crate::model::UnsentText = serde_json::from_value(saved).unwrap();
+    assert!(read.sidebar.is_empty());
+    assert_eq!(read.chat_picture, unsent.chat_picture);
 }
 
 /// Unsent text in a form this build doesn't know costs the window nothing

@@ -1,10 +1,15 @@
 //! What of the person's changes to the shared sidebar is still on its way to
 //! the background service. The publisher keeps them in memory until they are
-//! answered, so a window that goes first loses them, and says so.
+//! answered. The window saves the names and orders among them too, and sends
+//! those that still apply when it is opened again. A window that goes first
+//! loses the rest, and says so.
 
 use super::*;
+use crate::workspace_model::unsent_sidebar::{
+    KeptName, UnsentChannelName, UnsentContents, UnsentMove, UnsentOrder, UnsentSidebar,
+};
 use std::sync::Weak;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// How long a change may take to be answered before it counts as held up. A
 /// window closed right after a change that is going through asks nothing.
@@ -37,10 +42,46 @@ fn shown_name(name: &str) -> std::borrow::Cow<'_, str> {
 #[derive(Debug)]
 pub(super) struct UnsentChange {
     change: Change,
+    /// What the window saves of it, together with the unanswered ones before
+    /// it that it adds to. `None` for a deletion, and for a change of
+    /// something the window has not read from the registry.
+    kept: Option<KeptChange>,
+    /// The registry took or refused it, though its request may not be gone.
+    answered: AtomicBool,
     queued: Instant,
     /// The [`Leaving::bit`]s the person chose knowing it goes. One that then
     /// fails to happen settles nothing for another.
     given_up: AtomicU8,
+}
+
+#[derive(Debug, Clone)]
+enum KeptChange {
+    Name(UnsentChannelName),
+    Projects(UnsentOrder<PathBuf>),
+    Contents(UnsentContents),
+}
+
+/// What a change is of. A later one of the same thing replaces it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target<'a> {
+    Channel(ChannelId),
+    Projects,
+    Contents(&'a Path),
+}
+
+impl<'a> Target<'a> {
+    /// `None` for an edit that is no change of the person's.
+    fn of(edit: &'a ModelEdit) -> Option<Self> {
+        match edit {
+            ModelEdit::RetitleChannel { id, .. } | ModelEdit::DeleteChannel { id } => {
+                Some(Self::Channel(*id))
+            }
+            ModelEdit::ReorderProjects { .. } => Some(Self::Projects),
+            ModelEdit::ReorderNavigation { repository, .. }
+            | ModelEdit::ResetNavigation { repository } => Some(Self::Contents(repository)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,27 +108,32 @@ enum Change {
 impl Change {
     /// Whether this leaves nothing of `earlier` to lose.
     fn replaces(&self, earlier: &Self) -> bool {
-        match (self, earlier) {
-            (
-                Self::SidebarReordered { repository, .. },
-                Self::SidebarReordered {
-                    repository: other, ..
-                },
-            ) => repository == other,
-            (Self::ProjectsReordered, Self::ProjectsReordered) => true,
-            _ => self
-                .channel()
-                .is_some_and(|id| earlier.channel() == Some(id)),
-        }
+        self.target() == earlier.target()
     }
 
-    fn channel(&self) -> Option<ChannelId> {
+    fn target(&self) -> Target<'_> {
         match self {
             Self::ChannelNamed { id, .. }
             | Self::ChannelNameRemoved { id, .. }
-            | Self::ChannelDeleted { id, .. } => Some(*id),
-            Self::ProjectsReordered | Self::SidebarReordered { .. } => None,
+            | Self::ChannelDeleted { id, .. } => Target::Channel(*id),
+            Self::ProjectsReordered => Target::Projects,
+            Self::SidebarReordered { repository, .. } => Target::Contents(repository),
         }
+    }
+
+    /// Names `changes`, and says whether there is only one.
+    fn list<'a>(changes: impl ExactSizeIterator<Item = &'a Self>) -> Option<(String, bool)> {
+        let count = changes.len();
+        let mut named: Vec<_> = changes.take(NAMED).map(Self::describe).collect();
+        if count > NAMED {
+            named.push(format!("{} more", count - NAMED));
+        }
+        let last = named.pop()?;
+        Some(if named.is_empty() {
+            (last, true)
+        } else {
+            (format!("{} and {last}", named.join(", ")), false)
+        })
     }
 
     fn describe(&self) -> String {
@@ -115,17 +161,39 @@ impl Change {
 
 /// The window's side of the changes its publisher still holds.
 #[derive(Default)]
-pub(super) struct UnsentChanges(Vec<Weak<UnsentChange>>);
+pub(super) struct UnsentChanges {
+    queued: Vec<Weak<UnsentChange>>,
+    /// What the window kept since it was last open, until it has read the
+    /// registry.
+    kept: UnsentSidebar,
+}
 
 impl UnsentChanges {
-    pub(super) fn queued(&mut self, change: Weak<UnsentChange>) {
-        self.0.retain(|change| change.strong_count() > 0);
-        self.0.push(change);
+    pub(super) fn queued(&mut self, change: &Arc<UnsentChange>) {
+        self.queued.retain(|change| change.strong_count() > 0);
+        self.queued.push(Arc::downgrade(change));
+        if let Target::Channel(id) = change.change.target() {
+            // This one is sent first, and holds what the kept name replaced.
+            self.kept.names.retain(|name| name.channel != id);
+        }
     }
 
-    /// Oldest first.
+    pub(super) fn restore(&mut self, kept: UnsentSidebar) {
+        self.kept = kept;
+    }
+
+    /// Those not answered, oldest first.
     fn iter(&self) -> impl Iterator<Item = Arc<UnsentChange>> + '_ {
-        self.0.iter().filter_map(Weak::upgrade)
+        self.queued
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|change| !change.answered.load(Ordering::Relaxed))
+    }
+
+    fn latest(&self, target: Target<'_>) -> Option<Arc<UnsentChange>> {
+        self.iter()
+            .filter(|unsent| unsent.change.target() == target)
+            .last()
     }
 
     /// Those the person hasn't given up for the [`Leaving::bit`] `bit`.
@@ -166,18 +234,302 @@ impl Cagents {
             ModelEdit::ReorderNavigation { repository, .. }
             | ModelEdit::ResetNavigation { repository } => Change::SidebarReordered {
                 repository: repository.clone(),
-                project: self.workspace_model.project(repository).map_or_else(
-                    || super::super::file_ui::file_name(repository),
-                    |project| project.name.clone(),
-                ),
+                project: self.project_name(repository),
             },
             _ => return None,
         };
         Some(Arc::new(UnsentChange {
+            kept: self.kept_change(change.target(), edit),
             change,
+            answered: AtomicBool::new(false),
             queued: Instant::now(),
             given_up: AtomicU8::new(0),
         }))
+    }
+
+    /// What to save of `edit`, for the window to compare with the registry
+    /// when it is next open.
+    fn kept_change(&self, target: Target<'_>, edit: &ModelEdit) -> Option<KeptChange> {
+        let model = &self.workspace_model;
+        let registry = model.identity;
+        let unsent = &self.workspace_model_tx.unsent;
+        let latest = unsent.latest(target);
+        let latest = latest.as_deref().and_then(|unsent| unsent.kept.as_ref());
+        if let ModelEdit::RetitleChannel { id, title } = edit {
+            let earlier = match latest {
+                Some(KeptChange::Name(name)) => Some(name),
+                _ => unsent.kept.names.iter().find(|name| name.channel == *id),
+            };
+            let mut name = match earlier {
+                Some(earlier) if registry == NO_REGISTRY || earlier.registry == registry => {
+                    earlier.clone()
+                }
+                _ if registry == NO_REGISTRY => return None,
+                _ => UnsentChannelName {
+                    registry,
+                    channel: *id,
+                    seen: Vec::new(),
+                    name: model.channel(*id)?.person_title().to_owned(),
+                },
+            };
+            let shown = std::mem::replace(&mut name.name, title.clone());
+            if !name.seen.contains(&shown) {
+                name.seen.push(shown);
+            }
+            return Some(KeptChange::Name(name));
+        }
+        if registry == NO_REGISTRY {
+            return None;
+        }
+        match edit {
+            ModelEdit::ReorderProjects {
+                source,
+                before,
+                fallback,
+            } => {
+                let mut order = match latest {
+                    Some(KeptChange::Projects(order)) if order.registry == registry => {
+                        order.clone()
+                    }
+                    _ => UnsentOrder {
+                        registry,
+                        seen: model.project_order.clone(),
+                        moves: Vec::new(),
+                    },
+                };
+                order.moves.push(UnsentMove {
+                    source: Some(source.clone()),
+                    before: before.clone(),
+                    fallback: fallback.clone(),
+                });
+                Some(KeptChange::Projects(order))
+            }
+            ModelEdit::ReorderNavigation { repository, .. }
+            | ModelEdit::ResetNavigation { repository } => {
+                let mut contents = match latest {
+                    Some(KeptChange::Contents(contents)) if contents.order.registry == registry => {
+                        contents.clone()
+                    }
+                    _ => UnsentContents {
+                        repository: repository.clone(),
+                        order: UnsentOrder {
+                            registry,
+                            seen: self.contents_order(repository).to_vec(),
+                            moves: Vec::new(),
+                        },
+                    },
+                };
+                contents.order.moves.push(match edit {
+                    ModelEdit::ReorderNavigation {
+                        source,
+                        before,
+                        fallback,
+                        ..
+                    } => UnsentMove {
+                        source: Some(source.clone()),
+                        before: before.clone(),
+                        fallback: fallback.clone(),
+                    },
+                    _ => UnsentMove {
+                        source: None,
+                        before: None,
+                        fallback: Vec::new(),
+                    },
+                });
+                Some(KeptChange::Contents(contents))
+            }
+            _ => None,
+        }
+    }
+
+    /// The order the registry holds of a project's channels and worktrees,
+    /// empty while nobody has arranged them.
+    fn contents_order(&self, repository: &Path) -> &[crate::workspace_model::NavigationItem] {
+        self.workspace_model
+            .navigation_orders
+            .iter()
+            .find(|order| order.repository == repository)
+            .map(|order| order.items.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// What the window saves of the changes not answered yet. One that nothing
+    /// opens again drops what the person gave up as it went: a later window
+    /// that happened to take its place would send it.
+    pub(in crate::app) fn unsent_sidebar(&self) -> UnsentSidebar {
+        let unsent = &self.workspace_model_tx.unsent;
+        let gone = if self.window_comes_back {
+            0
+        } else {
+            Leaving::Close.bit() | Leaving::FinishSwitch.bit()
+        };
+        let mut saved = unsent.kept.clone();
+        for change in unsent.iter() {
+            if change.given_up.load(Ordering::Relaxed) & gone != 0 {
+                continue;
+            }
+            match &change.kept {
+                Some(KeptChange::Name(name)) => {
+                    saved.names.retain(|other| other.channel != name.channel);
+                    saved.names.push(name.clone());
+                }
+                Some(KeptChange::Projects(order)) => saved.projects = Some(order.clone()),
+                Some(KeptChange::Contents(contents)) => {
+                    saved
+                        .contents
+                        .retain(|other| other.repository != contents.repository);
+                    saved.contents.push(contents.clone());
+                }
+                None => {}
+            }
+        }
+        saved
+    }
+
+    /// Whether channel `id` shows a name this window kept, which the registry
+    /// has still to answer, rather than the registry's.
+    pub(super) fn keeps_channel_name(&self, id: ChannelId) -> bool {
+        let kept = &self.workspace_model_tx.unsent.kept;
+        kept.names.iter().any(|name| name.channel == id) || self.shows_kept_channel_name(id)
+    }
+
+    /// Notes the registry's answer to a change of the person's. The publisher
+    /// sends them in order and each is answered once, so it is the oldest of
+    /// its kind. Whether there was one.
+    pub(super) fn note_change_answered(&self, update: &ModelUpdate) -> bool {
+        let mut unsent = self.workspace_model_tx.unsent.iter();
+        let answered = match update {
+            ModelUpdate::Committed { edit, .. } => {
+                let Some(target) = Target::of(edit) else {
+                    return false;
+                };
+                unsent.find(|unsent| unsent.change.target() == target)
+            }
+            ModelUpdate::RetitleRefused { channel, .. }
+            | ModelUpdate::DeletionRefused { channel, .. } => {
+                unsent.find(|unsent| unsent.change.target() == Target::Channel(*channel))
+            }
+            // It doesn't say which order.
+            ModelUpdate::NavigationFailed(_) => {
+                unsent.find(|unsent| !matches!(unsent.change.target(), Target::Channel(_)))
+            }
+            _ => None,
+        };
+        answered.is_some_and(|unsent| {
+            unsent.answered.store(true, Ordering::Relaxed);
+            true
+        })
+    }
+
+    /// Compares what this window kept since it was last open with the registry
+    /// it has just read: sends what the registry still waits for, and says
+    /// what it no longer applies to. A change someone else makes after this
+    /// read and before these are sent is overwritten, as by any change made
+    /// here.
+    pub(super) fn settle_kept_changes(&mut self) -> Task<Message> {
+        if self.workspace_model_tx.unsent.kept.is_empty() || self.workspace_write_held() {
+            return Task::none();
+        }
+        let UnsentSidebar {
+            names,
+            projects,
+            contents,
+        } = std::mem::take(&mut self.workspace_model_tx.unsent.kept);
+        let registry = self.workspace_model.identity;
+        let mut replaced = Vec::new();
+        for kept in names {
+            let held = self
+                .workspace_model
+                .channel(kept.channel)
+                .filter(|_| kept.registry == registry);
+            match kept.settle(held.map(ModelChannel::person_title)) {
+                KeptName::Arrived => {}
+                KeptName::Unsent => {
+                    let id = kept.channel;
+                    let title = kept.name;
+                    if self.publish_model_edit(ModelEdit::RetitleChannel { id, title }) {
+                        self.show_kept_channel_name(id);
+                    }
+                }
+                KeptName::Replaced if kept.name.is_empty() => {
+                    replaced.push(Change::ChannelNameRemoved {
+                        id: kept.channel,
+                        name: kept.seen.into_iter().next().unwrap_or_default(),
+                    });
+                }
+                KeptName::Replaced => replaced.push(Change::ChannelNamed {
+                    id: kept.channel,
+                    name: kept.name,
+                }),
+            }
+        }
+        if let Some(kept) = projects {
+            let left = (kept.registry == registry)
+                .then(|| kept.projects_left(&self.workspace_model.project_order))
+                .flatten();
+            match left {
+                Some(moves) => {
+                    for step in moves {
+                        if let Some(source) = &step.source {
+                            self.publish_project_move(
+                                source.clone(),
+                                step.before.clone(),
+                                step.fallback.clone(),
+                            );
+                        }
+                    }
+                }
+                None => replaced.push(Change::ProjectsReordered),
+            }
+        }
+        for UnsentContents { repository, order } in contents {
+            let held = self.workspace_model.project(&repository).is_some();
+            let left = (held && order.registry == registry)
+                .then(|| order.contents_left(self.contents_order(&repository)))
+                .flatten();
+            match left {
+                Some(moves) => {
+                    for step in moves {
+                        let repository = repository.clone();
+                        self.publish_model_edit(match &step.source {
+                            Some(source) => ModelEdit::ReorderNavigation {
+                                repository,
+                                source: source.clone(),
+                                before: step.before.clone(),
+                                fallback: step.fallback.clone(),
+                            },
+                            None => ModelEdit::ResetNavigation { repository },
+                        });
+                    }
+                }
+                None => replaced.push(Change::SidebarReordered {
+                    project: self.project_name(&repository),
+                    repository,
+                }),
+            }
+        }
+        if let Some((named, one)) = Change::list(replaced.iter()) {
+            let these = if one {
+                "this change wasn't"
+            } else {
+                "these changes weren't"
+            };
+            self.status = Some(TransientNotice::warning(
+                Raised::Background,
+                format!(
+                    "The sidebar changed while this window was closed, so {these} sent again: \
+                     {named}."
+                ),
+            ));
+        }
+        self.save_unsent_text_soon()
+    }
+
+    fn project_name(&self, repository: &Path) -> String {
+        self.workspace_model.project(repository).map_or_else(
+            || super::super::file_ui::file_name(repository),
+            |project| project.name.clone(),
+        )
     }
 
     /// Names the changes that closing the window loses, while there are any:
@@ -205,28 +557,23 @@ impl Cagents {
         if !held_up {
             return None;
         }
+        // It opens again with what it saved, and sends them then.
+        let reopens =
+            self.window_comes_back || matches!(leaving, Leaving::Update | Leaving::Reopen);
+        let keeps = reopens && self.session.is_some();
         let mut lost: Vec<&Change> = Vec::new();
-        for UnsentChange { change, .. } in unsent.iter().map(|unsent| &**unsent) {
+        let unkept = unsent
+            .iter()
+            .filter(|unsent| !keeps || unsent.kept.is_none());
+        for UnsentChange { change, .. } in unkept.map(|unsent| &**unsent) {
             lost.retain(|earlier| !change.replaces(earlier));
             lost.push(change);
         }
-        let mut named: Vec<_> = lost
-            .iter()
-            .take(NAMED)
-            .map(|change| change.describe())
-            .collect();
-        if lost.len() > NAMED {
-            named.push(format!("{} more", lost.len() - NAMED));
-        }
-        let last = named.pop()?;
-        let (these, have, named) = if named.is_empty() {
-            ("This change", "hasn't", last)
+        let (named, one) = Change::list(lost.into_iter())?;
+        let (these, have) = if one {
+            ("This change", "hasn't")
         } else {
-            (
-                "These changes",
-                "haven't",
-                format!("{} and {last}", named.join(", ")),
-            )
+            ("These changes", "haven't")
         };
         let place = crate::device::selected()
             .map_or("the background service", |device| device.name.as_str());
@@ -509,5 +856,271 @@ mod tests {
         assert!(refused.ends_with(START_UPDATE_AGAIN));
         assert_eq!(refused.matches("naming a channel").count(), NAMED);
         assert!(!refused.contains("……"), "{refused}");
+    }
+
+    /// As [`fixture`], in a window that has read registry 1.
+    fn connected() -> (Cagents, ChannelId, TestModelRequests, tempfile::TempDir) {
+        let (mut app, _window, channel, requests, directory) = fixture();
+        app.workspace_model.identity = uuid::Uuid::from_u128(1);
+        app.workspace_model.projects.push(ModelProject {
+            repository: "/repo/project".into(),
+            name: "project".into(),
+            kind: crate::model::ProjectKind::default(),
+            ordinal: 1,
+        });
+        (app, channel, requests, directory)
+    }
+
+    fn sent(requests: &TestModelRequests) -> Vec<ModelEdit> {
+        std::iter::from_fn(|| requests.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn only_what_the_window_cannot_keep_is_asked_about() {
+        let (mut app, channel, _requests, _directory) = connected();
+        app.daemon_health_ui.health = DAEMON_OUTAGE;
+        rename(&mut app, channel, "Lexer");
+        assert!(app.publish_model_edit(ModelEdit::ResetNavigation {
+            repository: "/repo/project".into(),
+        }));
+        for leaving in [Leaving::Close, Leaving::FinishSwitch, Leaving::Update] {
+            assert_eq!(app.unsent_changes_lost_by(&leaving), None, "{leaving:?}");
+        }
+        // As one asked for in this window is queued.
+        let delete = ModelEdit::DeleteChannel { id: channel };
+        let change = Change::ChannelDeleted {
+            id: channel,
+            name: "Parser".into(),
+        };
+        let deletion = Arc::new(UnsentChange {
+            kept: app.kept_change(change.target(), &delete),
+            change,
+            answered: AtomicBool::new(false),
+            queued: Instant::now(),
+            given_up: AtomicU8::new(0),
+        });
+        app.workspace_model_tx.unsent.queued(&deletion);
+        assert!(
+            app.unsent_changes_at_close()
+                .unwrap()
+                .ends_with("close now: deleting the channel “Parser”.")
+        );
+
+        // Nothing opens this window again, but an update does.
+        app.window_comes_back = false;
+        let both = "reordering the contents of “project” and deleting the channel “Parser”.";
+        assert!(app.unsent_changes_at_close().unwrap().ends_with(both));
+        let updating = app.unsent_changes_lost_by(&Leaving::Update).unwrap();
+        assert!(!updating.contains("reordering"), "{updating}");
+        assert!(!app.unsent_sidebar().is_empty());
+        app.give_up_unsent_changes(&Leaving::Close);
+        assert!(
+            app.unsent_sidebar().is_empty(),
+            "a new window in this one's place must not send them"
+        );
+    }
+
+    /// The window goes with a rename unanswered, and opens again on a registry
+    /// that holds `held` for the channel.
+    fn reopened(
+        registry: u128,
+        held: Option<&str>,
+    ) -> (Vec<ModelEdit>, Option<String>, Cagents, ChannelId) {
+        let (mut app, channel, _requests, _directory) = connected();
+        rename(&mut app, channel, "Lexer");
+        rename(&mut app, channel, "Tokens");
+        let saved = app.unsent_sidebar();
+        assert_eq!(saved.names.len(), 1, "one for the channel");
+        assert_eq!(saved.names[0].seen, ["Parser", "Lexer"]);
+
+        let (mut app, _, requests, _directory) = connected();
+        app.workspace_model.identity = uuid::Uuid::from_u128(registry);
+        let shared = &mut app.workspace_model.channels[0];
+        shared.id = if held.is_some() {
+            channel
+        } else {
+            ChannelId::new()
+        };
+        shared.title = held.unwrap_or_default().into();
+        app.workspace_model_tx.restore_unsent(saved);
+        assert!(app.keeps_channel_name(channel));
+        drop(app.settle_kept_changes());
+        let said = app.status.as_ref().map(|notice| notice.message.clone());
+        assert!(app.workspace_model_tx.unsent.kept.is_empty());
+        (sent(&requests), said, app, channel)
+    }
+
+    #[test]
+    fn a_kept_name_is_sent_over_what_the_window_had_seen() {
+        for held in ["Parser", "Lexer"] {
+            let (sent, said, app, channel) = reopened(1, Some(held));
+            assert!(
+                matches!(
+                    sent.as_slice(),
+                    [ModelEdit::RetitleChannel { id, title }]
+                        if *id == channel && title == "Tokens"
+                ),
+                "{sent:?}"
+            );
+            assert_eq!(said, None);
+            assert!(app.keeps_channel_name(channel), "until it is answered");
+        }
+    }
+
+    /// The registry took it, and the window went before it heard so.
+    #[test]
+    fn a_kept_name_that_arrived_is_not_sent_again() {
+        let (sent, said, app, channel) = reopened(1, Some("Tokens"));
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(said, None);
+        assert!(!app.keeps_channel_name(channel));
+    }
+
+    /// Someone else named or deleted the channel, or the device was forgotten
+    /// and its name now belongs to another.
+    #[test]
+    fn a_kept_name_something_replaced_is_dropped_and_said_once() {
+        for (registry, held) in [(1, Some("Grammar")), (1, None), (2, Some("Parser"))] {
+            let (sent, said, mut app, channel) = reopened(registry, held);
+            assert!(sent.is_empty(), "{sent:?}");
+            assert_eq!(
+                said.as_deref(),
+                Some(
+                    "The sidebar changed while this window was closed, so this change wasn't \
+                     sent again: naming a channel “Tokens”."
+                )
+            );
+            assert!(!app.keeps_channel_name(channel));
+            assert!(app.unsent_sidebar().is_empty());
+            app.status = None;
+            drop(app.settle_kept_changes());
+            assert!(app.status.is_none());
+        }
+    }
+
+    /// The answer reaches the window before the publisher lets go of the
+    /// request, and what is saved then must not hold the change any more.
+    #[test]
+    fn an_answered_change_is_no_longer_kept() {
+        let (mut app, channel, requests, _directory) = connected();
+        rename(&mut app, channel, "Lexer");
+        rename(&mut app, channel, "Tokens");
+        let requests = [
+            requests.try_recv_request().unwrap(),
+            requests.try_recv_request().unwrap(),
+        ];
+        let refused = |channel| ModelUpdate::RetitleRefused {
+            channel,
+            error: "refused".into(),
+        };
+        assert!(!app.note_change_answered(&refused(ChannelId::new())));
+        assert!(app.note_change_answered(&refused(channel)));
+        assert_eq!(app.unsent_sidebar().names[0].name, "Tokens");
+        assert!(app.note_change_answered(&refused(channel)));
+        assert!(app.unsent_sidebar().is_empty());
+        assert!(!app.note_change_answered(&refused(channel)));
+        drop(requests);
+    }
+
+    #[test]
+    fn a_name_given_before_the_first_read_replaces_the_kept_one() {
+        let (mut app, channel, _requests, _directory) = connected();
+        rename(&mut app, channel, "Lexer");
+        let saved = app.unsent_sidebar();
+
+        let (mut app, _window, _channel, requests, _directory) = fixture();
+        app.workspace_model_tx.restore_unsent(saved);
+        rename(&mut app, channel, "Tokens");
+        let kept = app.unsent_sidebar();
+        assert_eq!(kept.names.len(), 1);
+        assert_eq!(kept.names[0].name, "Tokens");
+        assert_eq!(kept.names[0].seen, ["Parser", "Lexer"]);
+        app.workspace_model.identity = uuid::Uuid::from_u128(1);
+        drop(app.settle_kept_changes());
+        assert_eq!(
+            sent(&requests).len(),
+            1,
+            "the older one isn't sent after it"
+        );
+    }
+
+    #[test]
+    fn kept_moves_continue_from_where_the_registry_is() {
+        let paths = ["/repo/project", "/repo/b", "/repo/c"].map(PathBuf::from);
+        let open = |app: &mut Cagents, order: [usize; 3]| {
+            for path in &paths[1..] {
+                app.workspace_model.projects.push(ModelProject {
+                    repository: path.clone(),
+                    name: "other".into(),
+                    kind: crate::model::ProjectKind::default(),
+                    ordinal: 2,
+                });
+            }
+            app.workspace_model.project_order = order.map(|index| paths[index].clone()).into();
+        };
+        let (mut app, _channel, _requests, _directory) = connected();
+        open(&mut app, [0, 1, 2]);
+        for (source, before) in [(2, Some(0)), (0, None)] {
+            assert!(app.publish_project_move(
+                paths[source].clone(),
+                before.map(|index: usize| paths[index].clone()),
+                paths.to_vec(),
+            ));
+        }
+        let saved = app.unsent_sidebar();
+        assert_eq!(saved.projects.as_ref().unwrap().moves.len(), 2);
+
+        for (held, left) in [([0, 1, 2], 2), ([2, 0, 1], 1), ([2, 1, 0], 0)] {
+            let (mut app, _channel, requests, _directory) = connected();
+            open(&mut app, held);
+            app.workspace_model_tx.restore_unsent(saved.clone());
+            drop(app.settle_kept_changes());
+            assert_eq!(sent(&requests).len(), left);
+            assert_eq!(app.shared_views.project_moves_in_flight, left);
+            assert_eq!(
+                app.workspace_model.project_order,
+                [2, 1, 0].map(|index: usize| paths[index].clone())
+            );
+            assert!(app.status.is_none());
+        }
+
+        let (mut app, _channel, requests, _directory) = connected();
+        open(&mut app, [1, 0, 2]);
+        app.workspace_model_tx.restore_unsent(saved);
+        drop(app.settle_kept_changes());
+        assert!(sent(&requests).is_empty());
+        assert!(
+            app.status
+                .unwrap()
+                .message
+                .ends_with("reordering the projects.")
+        );
+    }
+
+    /// The name stays on screen from the start, and gives way to the
+    /// registry's once that has answered.
+    #[test]
+    fn a_kept_name_stays_shown_until_the_registry_answers() {
+        let (_, _, mut app, channel) = reopened(1, Some("Parser"));
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(ProjectChannel {
+                id: channel,
+                project_id: ProjectId::new(),
+                title: "Tokens".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                checkout: None,
+                shared: true,
+                cards: Vec::new(),
+                focused: None,
+            });
+        let shared = app.workspace_model.channel(channel).unwrap().clone();
+        let index = app.durable.channels.len() - 1;
+        app.absorb_shared_channel(index, &shared);
+        assert_eq!(app.durable.channels[index].title, "Tokens");
+        app.note_channel_retitle_answered(channel);
+        app.absorb_shared_channel(index, &shared);
+        assert_eq!(app.durable.channels[index].title, "Parser");
     }
 }

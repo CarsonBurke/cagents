@@ -787,6 +787,9 @@ struct Retitles {
     unanswered: usize,
     /// Whether the latest of them gave a name, rather than clearing it.
     gives_name: bool,
+    /// Whether this window kept the change since it was last open, so it has
+    /// shown it from the start.
+    kept: bool,
 }
 
 /// The pending deletion, held while its confirmation is on screen.
@@ -2451,6 +2454,21 @@ impl Cagents {
         let retitles = self.channel_ui.retitles.entry(id).or_default();
         retitles.unanswered += 1;
         retitles.gives_name = gives_name;
+    }
+
+    /// Shows the name this window kept for channel `id` until the registry
+    /// answers it, now that it is queued.
+    pub(super) fn show_kept_channel_name(&mut self, id: ChannelId) {
+        if let Some(retitles) = self.channel_ui.retitles.get_mut(&id) {
+            retitles.kept = true;
+        }
+    }
+
+    pub(super) fn shows_kept_channel_name(&self, id: ChannelId) -> bool {
+        self.channel_ui
+            .retitles
+            .get(&id)
+            .is_some_and(|retitles| retitles.kept)
     }
 
     /// Records the registry's answer to the oldest change of channel `id`'s

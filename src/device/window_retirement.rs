@@ -439,8 +439,12 @@ fn may_hold_unsent_text(path: &Path, drafts: bool) -> bool {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if outside_chats.iter().any(|value| {
-            !serde_json::from_str::<crate::model::UnsentText>(value)
-                .is_ok_and(|unsent| unsent.is_empty())
+            !serde_json::from_str::<crate::model::UnsentText>(value).is_ok_and(|mut unsent| {
+                // Nothing opens the window again to send these, which it
+                // asked about before it closed.
+                unsent.sidebar = Default::default();
+                unsent.is_empty()
+            })
         }) {
             return Ok(true);
         }
@@ -899,6 +903,17 @@ mod tests {
         );
         let newer = store(r#"{"feedback":"kept in a way this build can't read"}"#);
         let empty = store(&serde_json::to_string(&crate::model::UnsentText::default()).unwrap());
+        let mut renamed = crate::model::UnsentText::default();
+        renamed
+            .sidebar
+            .names
+            .push(crate::workspace_model::unsent_sidebar::UnsentChannelName {
+                registry: uuid::Uuid::from_u128(2),
+                channel: crate::model::ChannelId::new(),
+                seen: vec!["Parser".into()],
+                name: "Lexer".into(),
+            });
+        let renamed = store(&serde_json::to_string(&renamed).unwrap());
         let reaped = reap_stale_device_windows(
             data.path(),
             runtime.path(),
@@ -907,10 +922,11 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(reaped, 1);
+        assert_eq!(reaped, 2);
         assert!(written.join(WINDOW_DB_FILE).is_file());
         assert!(newer.join(WINDOW_DB_FILE).is_file());
         assert!(!empty.exists());
+        assert!(!renamed.exists());
     }
 
     /// A review is saved in a table of its own, and one with nothing written

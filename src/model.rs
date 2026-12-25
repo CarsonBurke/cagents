@@ -2206,6 +2206,10 @@ pub struct UnsentText {
     /// put in again.
     #[serde(default)]
     pub chat_picture: Option<String>,
+    /// Names and orders given in the shared sidebar that the registry has not
+    /// answered.
+    #[serde(default)]
+    pub sidebar: crate::workspace_model::unsent_sidebar::UnsentSidebar,
 }
 
 impl UnsentText {
@@ -2220,6 +2224,7 @@ impl UnsentText {
             && self.automations.is_empty()
             && self.commands.is_empty()
             && self.chat.is_none()
+            && self.sidebar.is_empty()
     }
 }
 

@@ -1761,7 +1761,7 @@ impl Cagents {
                                 repository: target.repository,
                             },
                         );
-                        return Task::none();
+                        return self.save_unsent_text_soon();
                     }
                     ProjectCommand::MoveUp | ProjectCommand::MoveDown => {
                         let order: Vec<_> = self

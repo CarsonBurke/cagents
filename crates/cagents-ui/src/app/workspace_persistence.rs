@@ -42,6 +42,7 @@ impl Cagents {
             commands: self.commands.pane.unsent(),
             chat,
             chat_picture,
+            sidebar: self.unsent_sidebar(),
         }
     }
 
@@ -58,6 +59,7 @@ impl Cagents {
         self.chat_ui.unsent_answers = unsent.answers;
         self.automation_ui.restore_unsent(unsent.automations);
         self.commands.pane.restore_unsent(unsent.commands);
+        self.workspace_model_tx.restore_unsent(unsent.sidebar);
     }
 
     /// Saves what was typed outside the chats, when it changed.
