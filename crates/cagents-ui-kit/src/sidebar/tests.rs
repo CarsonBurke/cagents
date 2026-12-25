@@ -6988,7 +6988,10 @@ fn the_panel_fetches_pulls_or_asks_how_to() {
     )];
     let (names, uncommitted) = shows(&SourceControlModel::ready(main_key(), &edited), &state);
     assert_eq!(pulls(&uncommitted), [PullHow::Merge]);
-    assert!(says(&names, "Commit your changes to rebase."), "{names:?}");
+    assert!(
+        says(&names, "Commit or stash your changes to rebase."),
+        "{names:?}"
+    );
     // Someone else joined them meanwhile, so nothing is left to ask.
     assert_eq!(pulls(&shows(&standing(3, 0), &state).1), []);
     state.settle_pull_choice(&diverged);
@@ -8358,8 +8361,48 @@ fn a_changed_files_menu_is_about_the_files_picked_with_it() {
     );
     assert_eq!(
         labels(&state, ChangeArea::Untracked, "n.rs"),
-        with_paths(&["Open", "Stage", "Discard changes…", "Select", "Select all"])
+        with_paths(&[
+            "Open",
+            "Stage",
+            "Discard changes…",
+            "Add to .gitignore",
+            "Select",
+            "Select all"
+        ])
     );
+}
+
+/// It waits for Git's work on the checkout, and isn't offered for a name
+/// that `.gitignore` has no way to hold.
+#[test]
+fn an_untracked_file_is_added_to_gitignore_from_its_menu() {
+    let entry = |path: &str| {
+        let kind = ChangeKind::Untracked;
+        changed(repo_path(path), ChangeArea::Untracked, kind, None)
+    };
+    let mut snapshot = snapshot();
+    snapshot.status.entries = vec![entry("n.rs"), entry("line\nbreak")];
+    let mut source = SourceControlModel::ready(main_key(), &snapshot);
+    let offered = |source: &SourceControlModel, path: &str| {
+        let area = ChangeArea::Untracked;
+        let rows = &source.group(area).unwrap().rows;
+        let row = rows.iter().find(|row| row.entry.path == repo_path(path));
+        let picked = PickedChanges::default();
+        let menus = FileMenus::default();
+        worktree_panel::change_menu(source, area, row.unwrap(), false, picked, menus)
+            .into_iter()
+            .flatten()
+            .find(|(label, ..)| label == "Add to .gitignore")
+            .map(|(_, _, action, _)| action)
+    };
+    assert!(matches!(
+        offered(&source, "n.rs"),
+        Some(Some(SidebarAction::FileCommand { path, command: FileCommand::AddToGitignore, .. }))
+            if path == repo_path("n.rs")
+    ));
+    assert_eq!(offered(&source, "line\nbreak"), None);
+    source.set_mutation(Some(MutationKind::Fetch));
+    assert_eq!(offered(&source, "n.rs"), Some(None));
 }
 
 #[test]
@@ -19757,6 +19800,12 @@ fn stashes_are_listed_this_branch_s_first_and_deleted_only_once_confirmed() {
     source.set_mutation(Some(MutationKind::Stage));
     let offered = presses(&state, &source);
     assert!(!offered.contains(&restore) && !offered.contains(&request));
+    assert!(
+        accessible_descriptions(&headless_renderer(), body(&model, &state, &source)).contains(&(
+            "Restore ours".to_owned(),
+            "Git operation in progress".to_owned()
+        ))
+    );
 
     let confirm = SidebarAction::ConfirmDropStash {
         key,
@@ -19772,11 +19821,14 @@ fn stashes_are_listed_this_branch_s_first_and_deleted_only_once_confirmed() {
 #[test]
 fn a_stash_is_named_after_its_files_and_never_made_over_conflicts() {
     let key = main_key();
-    assert!(!source_control().can_stash(), "it has a conflict");
+    assert_eq!(
+        source_control().stash_refusal().as_deref(),
+        Some("Resolve the conflicts first")
+    );
     let mut snapshot = snapshot();
     snapshot.status.entries.pop();
     let source = SourceControlModel::ready(key.clone(), &snapshot);
-    assert!(source.can_stash());
+    assert_eq!(source.stash_refusal(), None);
     assert_eq!(source.stash_message().as_deref(), Some("app.rs and 2 more"));
 
     // One staged and changed again is one file.
@@ -19793,6 +19845,109 @@ fn a_stash_is_named_after_its_files_and_never_made_over_conflicts() {
     snapshot.status.entries.clear();
     let source = SourceControlModel::ready(key, &snapshot);
     assert_eq!(source.stash_message(), None);
+}
+
+/// Git takes every new file into a stash, so one is offered only once they
+/// are listed, and a greyed Stash says what stands in the way.
+#[test]
+fn a_stash_waits_until_its_new_files_are_shown() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries.truncate(2);
+    let shows = |snapshot: &RepositorySnapshot| {
+        let (model, mut state) = operation_panel(snapshot);
+        state.apply(&SidebarAction::StashesRead {
+            key: main_key(),
+            stashes: Some(Vec::new()),
+        });
+        let panel = || git_panel(&model, &state, 380.0, false);
+        let offered = frame_enter_presses(&headless_renderer(), panel())
+            .iter()
+            .any(|action| matches!(action, SidebarAction::Stash { .. }));
+        let reason = accessible_descriptions(&headless_renderer(), panel())
+            .into_iter()
+            .find_map(|(name, description)| (name == "Stash changes").then_some(description))
+            .expect("Stash is in the header");
+        (offered, reason)
+    };
+    assert_eq!(shows(&snapshot), (true, String::new()));
+
+    snapshot.status.untracked_omitted = true;
+    let folded = "Open Untracked to see which new files a stash would take.";
+    assert_eq!(shows(&snapshot), (false, folded.to_owned()));
+
+    snapshot.status.untracked_overflow = true;
+    let many = "Too many untracked files to stash. Add their folder to .gitignore.";
+    assert_eq!(shows(&snapshot), (false, many.to_owned()));
+
+    // Opening Untracked wouldn't help during a merge.
+    snapshot.operation = Some(merge_in_progress(None));
+    let merging = "Finish or abort the merge first";
+    assert_eq!(shows(&snapshot), (false, merging.to_owned()));
+}
+
+/// With Untracked folded nothing can be committed unstaged, which "Stage
+/// changes to commit" alone wouldn't explain. Mid cherry-pick, opening it
+/// would change nothing.
+#[test]
+fn a_greyed_commit_says_when_untracked_files_hold_it_back() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = vec![changed(
+        repo_path("a.rs"),
+        ChangeArea::Unstaged,
+        ChangeKind::Modified,
+        None,
+    )];
+    let described = |snapshot: &RepositorySnapshot, name: &str| {
+        let (model, mut state) = operation_panel(snapshot);
+        state.apply(&SidebarAction::CommitMessageChanged {
+            key: main_key(),
+            message: "Say something".into(),
+        });
+        accessible_descriptions(
+            &headless_renderer(),
+            git_panel(&model, &state, 380.0, false),
+        )
+        .into_iter()
+        .find_map(|(label, description)| {
+            // Its label's own text is described by nothing.
+            (label == name && !description.is_empty()).then_some(description)
+        })
+        .expect("the commit button is shown")
+    };
+    assert!(described(&snapshot, "Commit 1 file").contains("Shortcut: "));
+
+    snapshot.status.untracked_omitted = true;
+    assert_eq!(
+        described(&snapshot, "Commit"),
+        "Stage changes, or open Untracked to commit every file"
+    );
+
+    // Too many to list are left out with Untracked open too.
+    snapshot.status.untracked_overflow = true;
+    assert_eq!(described(&snapshot, "Commit"), "Stage changes to commit");
+    snapshot.status.untracked_overflow = false;
+
+    let mut picking = merge_in_progress(None);
+    picking.kind = OperationKind::CherryPick;
+    picking.pending_commit = false;
+    snapshot.operation = Some(picking);
+    assert_eq!(described(&snapshot, "Commit"), "Stage changes to commit");
+}
+
+/// The fold is the window's, while each worktree is read on its own: one
+/// read while Untracked was folded can't be called clean once it opens.
+#[test]
+fn a_worktree_read_without_its_new_files_is_not_called_clean() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries.clear();
+    for (untracked_omitted, line) in [(true, "No tracked changes."), (false, "Nothing to commit.")]
+    {
+        snapshot.status.untracked_omitted = untracked_omitted;
+        let (model, state) = operation_panel(&snapshot);
+        assert!(state.section_expanded(PanelSection::Untracked));
+        let texts = panel_texts(&model, &state);
+        assert!(texts.iter().any(|text| text == line), "{texts:?}");
+    }
 }
 
 #[test]
@@ -21120,6 +21275,36 @@ fn loading_more_history_keeps_commits_and_pager_in_place() {
         frame_enter_presses(&renderer, history_section(&state, &source, false))
             .iter()
             .all(|action| !matches!(action, SidebarAction::LoadMoreHistory { .. }))
+    );
+}
+
+#[test]
+fn a_commits_menu_copies_it_and_starts_a_worktree_there() {
+    let run = |command| SidebarAction::CommitCommand {
+        key: main_key(),
+        oid: oid_of(1),
+        command,
+    };
+    let entries: Vec<_> = worktree_panel::commit_menu(&main_key(), &oid_of(1))
+        .into_iter()
+        .flatten()
+        .map(|(label, _, action, _)| (label, action.expect("every entry can be used")))
+        .collect();
+    let open = SidebarAction::OpenCommit {
+        key: main_key(),
+        oid: oid_of(1),
+    };
+    assert_eq!(
+        entries,
+        [
+            ("Open".to_owned(), open),
+            ("Copy commit ID".to_owned(), run(CommitCommand::CopyId)),
+            ("Copy message".to_owned(), run(CommitCommand::CopyMessage)),
+            (
+                "New worktree from here…".to_owned(),
+                run(CommitCommand::NewWorktree)
+            ),
+        ]
     );
 }
 

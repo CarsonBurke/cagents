@@ -13092,7 +13092,11 @@ pub(in crate::app) fn draft_chat_for_provider(app: &mut Cagents, provider: Provi
     draft_chat_in(app, provider, Path::new(FIXTURE_DIRECTORY))
 }
 
-pub(super) fn draft_chat_in(app: &mut Cagents, provider: Provider, directory: &Path) -> CardId {
+pub(in crate::app) fn draft_chat_in(
+    app: &mut Cagents,
+    provider: Provider,
+    directory: &Path,
+) -> CardId {
     let _ = app.new_native_chat(provider, Some(directory.to_owned()));
     let card = app.workspace.focused().unwrap();
     assert!(
@@ -22755,6 +22759,7 @@ fn a_declined_send_is_a_notice_unless_the_conversation_cannot_go_on() {
         (delivery::RECONNECTING_INPUT, false),
         (delivery::CROWDED_INPUT, false),
         (delivery::RETIRING_INPUT, false),
+        (delivery::TURN_BEGAN, false),
         (delivery::OVERSIZED_INPUT, false),
         (delivery::HANDOVER_INPUT, false),
         (delivery::DAMAGED_INPUT, false),

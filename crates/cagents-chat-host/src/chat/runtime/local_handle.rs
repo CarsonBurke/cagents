@@ -493,6 +493,7 @@ impl LocalHandle {
                     pending: VecDeque::new(),
                     first_model_reply: None,
                     prompt_replies: VecDeque::new(),
+                    task_stops: Vec::new(),
                     courier_reply: None,
                     output_read: false,
                     stdout_reserve: None,
@@ -952,7 +953,7 @@ impl LocalHandle {
                 if matches!(
                     continuity,
                     super::super::protocol::StoppedContinuity::Antigravity(_)
-                        | super::super::protocol::StoppedContinuity::Codex(_)
+                        | super::super::protocol::StoppedContinuity::Codex { .. }
                 ) {
                     *stopped_continuity.lock().unwrap_or_else(|p| p.into_inner()) = continuity;
                 }
@@ -1621,6 +1622,10 @@ impl LocalHandle {
 
     pub(super) fn interrupt_turn(&self, generation: u64) -> Result<(), Rejection> {
         self.ownership_command(ActorCommand::InterruptTurn { generation })
+    }
+
+    pub(super) fn stop_task(&self, item: String) -> Result<(), Rejection> {
+        self.submit_actor_command(ActorCommand::StopTask(item))
     }
 
     pub(super) fn wake(&self) {

@@ -4567,7 +4567,15 @@ fn original_launch_directory_survives_rename_and_replacement_without_recapture()
             snapshot.items.iter().any(|item|
             matches!(&item.content, ItemContent::Text { text, .. } if text.contains("original cwd")))
         });
+        #[cfg(target_os = "macos")]
+        if traverse_only {
+            std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o311)).unwrap();
+        }
         std::fs::rename(&original, &moved).unwrap();
+        #[cfg(target_os = "macos")]
+        if traverse_only {
+            std::fs::set_permissions(&moved, std::fs::Permissions::from_mode(0o111)).unwrap();
+        }
         std::fs::create_dir(&original).unwrap();
         std::fs::write(original.join("marker"), "replacement").unwrap();
         let (identity, pin) = handle.pinned_launch_directory().unwrap();
@@ -5308,7 +5316,16 @@ fn at_edge_pagination_is_idempotent_without_asking_the_provider_or_failing() {
             messages: None,
             unset_environment: Default::default(),
             transport: TransportSpec::JsonLines,
-            program: if exited { "/bin/true" } else { "/bin/cat" }.into(),
+            program: if exited {
+                if cfg!(target_os = "macos") {
+                    "/usr/bin/true"
+                } else {
+                    "/bin/true"
+                }
+            } else {
+                "/bin/cat"
+            }
+            .into(),
             arguments: Vec::new(),
             working_directory: std::env::temp_dir(),
             environment: BTreeMap::new(),
@@ -5376,7 +5393,16 @@ fn at_edge_pagination_is_idempotent_without_asking_the_provider_or_failing() {
             messages: None,
             unset_environment: Default::default(),
             transport: TransportSpec::JsonLines,
-            program: if exited { "/bin/true" } else { "/bin/cat" }.into(),
+            program: if exited {
+                if cfg!(target_os = "macos") {
+                    "/usr/bin/true"
+                } else {
+                    "/bin/true"
+                }
+            } else {
+                "/bin/cat"
+            }
+            .into(),
             arguments: Vec::new(),
             working_directory: std::env::temp_dir(),
             environment: BTreeMap::new(),
@@ -12070,10 +12096,15 @@ fn direct_provider_group_cleanup_retains_descendants_and_refuses_lost_ownership(
 
 #[test]
 fn pipe_eof_waits_for_exact_exit_but_preserves_unobservable_writers() {
+    // Close stdout and sleep in-process rather than forking `/bin/sleep` after
+    // EOF, so loaded macOS runners do not spend `PROTOCOL_EXIT_GRACE` on exec.
     for (tail, expected) in [
-        ("sleep 0.02; exit 0", None),
-        ("sleep 0.02; exit 7", Some("Provider exited with")),
-        ("sleep 5", Some("unobservable writer")),
+        ("time.sleep(0.01); sys.exit(0)", None),
+        (
+            "time.sleep(0.01); sys.exit(7)",
+            Some("Provider exited with"),
+        ),
+        ("time.sleep(5)", Some("unobservable writer")),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let spec = ProcessSpec {
@@ -12083,8 +12114,12 @@ fn pipe_eof_waits_for_exact_exit_but_preserves_unobservable_writers() {
             messages: None,
             unset_environment: Default::default(),
             transport: TransportSpec::JsonLines,
-            program: "/bin/sh".into(),
-            arguments: vec!["-c".into(), format!("read -r init; exec 1>&-; {tail}")],
+            program: "/usr/bin/python3".into(),
+            arguments: vec![
+                "-u".into(),
+                "-c".into(),
+                format!("import os, sys, time; sys.stdin.readline(); os.close(1); {tail}"),
+            ],
             working_directory: directory.path().into(),
             environment: BTreeMap::new(),
         };
@@ -14058,6 +14093,106 @@ fn each_message_the_provider_answers_later_is_answered_by_itself() {
     ));
 }
 
+/// Whoever stops one command hears how that went, or that nobody said, and
+/// the turn under way goes on.
+#[test]
+fn stopping_one_command_is_answered_by_itself() {
+    struct Commands(crossbeam_channel::Sender<()>);
+    impl Adapter for Commands {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            Ok(match command {
+                Command::Compact => Step {
+                    events: vec![
+                        Event::Ready(true),
+                        Event::Status {
+                            busy: true,
+                            detail: String::new(),
+                        },
+                    ],
+                    ..Step::default()
+                },
+                // The provider's answer about the command `model` names.
+                Command::SetModel { model, .. } => Step {
+                    prompt_acknowledgement: Some(PromptAcknowledgement::Settled {
+                        request: model,
+                        result: Ok(()),
+                    }),
+                    ..Step::default()
+                },
+                _ => return Err("unsupported fixture command".into()),
+            })
+        }
+        fn stop_task(&mut self, item: &str) -> Result<Step, String> {
+            if item == "gone" {
+                return Err("fixture runs no such command".into());
+            }
+            self.0.send(()).unwrap();
+            Ok(Step {
+                prompt_acknowledgement: Some(PromptAcknowledgement::Pending(item.into())),
+                ..Step::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (taken, stops) = crossbeam_channel::unbounded();
+    let handle = LocalHandle::start(
+        spec,
+        Box::new(Commands(taken)),
+        initial,
+        store,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    handle.command(Command::Compact).unwrap();
+    assert_eq!(
+        handle.stop_task("gone".into()),
+        Err(Rejection::Refused("fixture runs no such command".into()))
+    );
+    let stop = |item: &str| {
+        let (handle, item) = (handle.clone(), item.to_owned());
+        let asked = thread::spawn(move || handle.stop_task(item));
+        stops.recv_timeout(Duration::from_secs(5)).unwrap();
+        asked
+    };
+    let (server, log) = (stop("server"), stop("log"));
+    handle
+        .command(Command::SetModel {
+            model: "log".into(),
+            reasoning: None,
+        })
+        .unwrap();
+    assert_eq!(log.join().unwrap(), Ok(()));
+    let snapshot = handle.snapshot(None).unwrap();
+    assert!(snapshot.busy, "the turn goes on");
+    assert_eq!(snapshot.error, None);
+    // The provider never says how the other went.
+    assert!(matches!(
+        server.join().unwrap(),
+        Err(Rejection::Unacknowledged(_))
+    ));
+    handle.close().unwrap();
+}
+
 /// Codex answers a `/goal` later, and none need start a turn, though one sent
 /// as a message between turns first shows as waiting for one.
 #[test]
@@ -14230,10 +14365,117 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Queue);
     assert_eq!(goes(&state, "next", PromptMode::Steer), PromptMode::Steer);
     // Only between turns does a command mean what it was sent for.
+    state.commands = vec![crate::chat::SlashCommand {
+        name: "clear".into(),
+        description: String::new(),
+    }];
     assert_eq!(goes(&state, " /clear", PromptMode::Send), PromptMode::Send);
+    // A path only looks like one.
+    for path in ["/srv/logs is full", "/clearance is missing", "// a comment"] {
+        assert_eq!(goes(&state, path, PromptMode::Send), PromptMode::Queue);
+    }
     // Nothing would hold it, so the provider says why it can't go.
     state.capabilities.queue = false;
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
+}
+
+/// Where the provider keeps no queue, whoever sent such a message is told. The
+/// turn it met hasn't failed, so the conversation shows no error.
+#[test]
+fn a_message_refused_for_a_turn_just_begun_is_no_error_of_the_conversation() {
+    use crate::chat::failure::delivery::TURN_BEGAN;
+    struct Refusing;
+    impl Adapter for Refusing {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Err(TURN_BEGAN.into())
+        }
+        fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle =
+        LocalHandle::start(spec, Box::new(Refusing), initial, store, None, |_| {}).unwrap();
+    let refused = handle.command(Command::Prompt {
+        text: "more".into(),
+        attachments: Vec::new(),
+        mode: super::super::PromptMode::Send,
+    });
+    assert_eq!(refused, Err(TURN_BEGAN.into()));
+    assert_eq!(handle.snapshot(None).unwrap().error, None);
+    handle.close().unwrap();
+}
+
+/// A move to another account learns the goal from the chat it stopped, and has
+/// the one it opened say that the goal stayed behind.
+#[test]
+fn a_stopped_chat_keeps_the_goal_that_the_next_one_is_told_of() {
+    struct WithGoal;
+    impl Adapter for WithGoal {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn stopped_continuity(&self) -> super::super::protocol::StoppedContinuity {
+            super::super::protocol::StoppedContinuity::Codex {
+                policy: None,
+                unfinished_goal: Some("Fix the build".into()),
+            }
+        }
+        fn goal_stayed_behind(&mut self, goal: String) -> Step {
+            Step {
+                events: vec![Event::Error {
+                    message: goal,
+                    fatal: false,
+                }],
+                ..Step::default()
+            }
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = Handle::start(spec, Box::new(WithGoal), initial, store, None, |_| {}).unwrap();
+    assert_eq!(handle.unfinished_goal(), None, "it still runs");
+    handle.goal_stayed_behind("Check the logs".into()).unwrap();
+    crate::test_timing::eventually("the chat being told", || {
+        handle.snapshot(None).unwrap().error.as_deref() == Some("Check the logs")
+    });
+    handle.close().unwrap();
+    crate::test_timing::eventually("the chat stopping", || handle.is_completed());
+    assert_eq!(handle.unfinished_goal().as_deref(), Some("Fix the build"));
 }
 
 /// A provider that has yet to answer a stop can have begun another turn, which
@@ -14241,7 +14483,13 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
 #[test]
 fn a_message_sent_while_a_stop_is_unconfirmed_waits_in_the_queue() {
     use super::super::PromptMode;
-    let mut state = Snapshot::default();
+    let mut state = Snapshot {
+        commands: vec![crate::chat::SlashCommand {
+            name: "clear".into(),
+            description: String::new(),
+        }],
+        ..Snapshot::default()
+    };
     for (queue, text, mode, goes) in [
         (true, "next", PromptMode::Send, PromptMode::Queue),
         (true, "next", PromptMode::Steer, PromptMode::Queue),

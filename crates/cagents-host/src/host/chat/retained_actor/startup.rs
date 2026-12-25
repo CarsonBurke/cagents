@@ -28,6 +28,21 @@ pub(in crate::host::chat) struct ClosedStartup {
 }
 
 impl Startup {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::host) fn for_test(
+        source: Session,
+        context: Arc<chat::protocol::ExecutionContext>,
+    ) -> Self {
+        Self {
+            requested: source.clone(),
+            source,
+            context,
+            local: false,
+            owned_codex: None,
+            failed_close: None,
+        }
+    }
+
     pub(in crate::host) fn working_directory(&self) -> &std::path::Path {
         &self.source.launch.recipe.working_directory
     }
@@ -166,6 +181,100 @@ pub(in crate::host) fn startups_settled_for_exit(state: &HostState) -> bool {
         .all(|pending| pending.local)
 }
 
+/// Ends a retained helper created by a refused start and removes its pending
+/// census row once teardown is proved. Shutdown-owned, killed, or already
+/// committed startups stay with their own custody paths.
+pub(in crate::host::chat) fn cleanup_refused_start(
+    host: &SharedHost,
+    source: &Session,
+    context: &Arc<chat::protocol::ExecutionContext>,
+) {
+    let shutting_down = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .shutting_down();
+    if shutting_down
+        || context.startup_cancel_requested()
+        || context.startup_needs_semantic_cleanup()
+    {
+        return;
+    }
+    match context.reconcile_cleanup() {
+        Ok(chat::protocol::LaunchOutcome::NoProvider) => {
+            forget_startup(host, source, context);
+        }
+        Ok(chat::protocol::LaunchOutcome::TeardownProved) => {
+            match clear_uninstalled_startup(host, context) {
+                Ok(true) => forget_startup(host, source, context),
+                Ok(false) if context.startup_census_source().is_none() => {
+                    forget_startup(host, source, context);
+                }
+                Ok(false) => {
+                    tracing::warn!(
+                        chat = %source.id,
+                        "Refused retained start proved teardown, but its pending row stayed on disk"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        chat = %source.id,
+                        %error,
+                        "Refused retained start proved teardown, but its pending row was not removed"
+                    );
+                }
+            }
+        }
+        Ok(chat::protocol::LaunchOutcome::Uncertain) => {
+            tracing::warn!(
+                chat = %source.id,
+                "Refused retained start could not confirm helper teardown; ownership remains retained"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                chat = %source.id,
+                %error,
+                "Refused retained start could not settle its helper; ownership remains retained"
+            );
+        }
+    }
+}
+
+/// Closes and retires an installed helper whose start was refused before host
+/// publication (outside daemon shutdown), then releases its startup record once
+/// reaped.
+pub(in crate::host::chat) fn retire_refused_installed_start(
+    host: &SharedHost,
+    handle: &Handle,
+    startup_source: &Session,
+    published_source: &Session,
+    context: &Arc<chat::protocol::ExecutionContext>,
+) {
+    if let Err(error) = handle.close() {
+        tracing::warn!(
+            chat = %startup_source.id,
+            %error,
+            "Refused installed start could not close its helper; ownership remains retained"
+        );
+        return;
+    }
+    if let Err(error) = publish_retirement(host, handle, published_source) {
+        tracing::warn!(
+            chat = %startup_source.id,
+            %error,
+            "Refused installed start closed its helper, but retirement was not published"
+        );
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !context.startup_reaped() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if context.startup_reaped() {
+        forget_startup(host, startup_source, context);
+    }
+}
+
 /// Runs outside the accept loop after the admitted readers have returned.
 /// Keep an installed actor on the semantic path across retries, including
 /// when its helper reaps before the last Registry write succeeds.
@@ -177,24 +286,60 @@ pub(in crate::host) fn settle_startups_for_exit(host: &SharedHost) {
             .values()
             .filter(|startup| !startup.local)
             .cloned()
-            .map(|startup| (startup, ExitStartup::Waiting))
+            .map(|startup| (startup, ExitStartup::Waiting, None::<String>))
             .collect::<Vec<_>>()
     };
     let mut wait = Duration::from_millis(25);
     while !pending.is_empty() {
-        pending.retain_mut(|(startup, phase)| {
+        host.lifecycle()
+            .set_shutdown_waiting(Some(describe_pending_startups(&pending)));
+        pending.retain_mut(|(startup, phase, last_error)| {
             match settle_startup_for_exit(host, startup, phase) {
-                Ok(settled) => !settled,
+                Ok(settled) => {
+                    *last_error = None;
+                    !settled
+                }
                 Err(error) => {
                     tracing::warn!(%error, "Retaining original native startup during daemon exit");
+                    *last_error = Some(error);
                     true
                 }
             }
         });
         if !pending.is_empty() {
+            host.lifecycle()
+                .set_shutdown_waiting(Some(describe_pending_startups(&pending)));
             thread::sleep(wait);
             wait = (wait * 2).min(Duration::from_secs(2));
         }
+    }
+    host.lifecycle().set_shutdown_waiting(None);
+}
+
+fn describe_pending_startups(pending: &[(Startup, ExitStartup, Option<String>)]) -> String {
+    const MAX_ERROR_BYTES: usize = 200;
+    let format_one = |(startup, _, error): &(Startup, ExitStartup, Option<String>)| {
+        let provider = startup.source.launch.provider.label();
+        let id = startup.source.id;
+        match error {
+            Some(error) => {
+                let end = error.floor_char_boundary(MAX_ERROR_BYTES);
+                let detail = &error[..end];
+                format!("pending {provider} helper {id} ({detail})")
+            }
+            None => format!("pending {provider} helper {id} to exit"),
+        }
+    };
+    match pending {
+        [single] => format_one(single),
+        [first, rest @ ..] => {
+            format!(
+                "{} pending helpers (e.g. {})",
+                rest.len() + 1,
+                format_one(first)
+            )
+        }
+        [] => "pending helpers".into(),
     }
 }
 
