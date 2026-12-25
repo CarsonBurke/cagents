@@ -700,6 +700,11 @@ pub(super) fn start_publishing(
     } else {
         None
     };
+    let follows_unnamed = !saved_history_only
+        && source.is_none()
+        && restart_launch.is_none()
+        && process_launch.provider.speaks_acp()
+        && retained_resume::follows_unnamed(host, &requested_source).map_err(setup_error)?;
     let mut keeps_model = false;
     let (claude_settings, antigravity_policy) = match kept {
         Some(retained_resume::SuccessorSettings::Claude(settings)) => {
@@ -1823,6 +1828,18 @@ pub(super) fn start_publishing(
             resume.execution = ResumeExecution::Reopened(execution_instance);
         } else {
             state.direct_chat_resumes.remove(&id);
+            // Its first prompt was given under the tool rules it had then.
+            if follows_unnamed
+                && remote
+                && (process_launch.provider != Provider::Antigravity
+                    || antigravity_policy
+                        .as_ref()
+                        .is_some_and(|policy| policy.preserves_tool_rules()))
+            {
+                state.unnamed_chat_resumes.insert(id, execution_instance);
+            } else {
+                state.unnamed_chat_resumes.remove(&id);
+            }
         }
         if let Some(((_, terminal), store)) =
             managed_handoff.as_ref().zip(publication_store.as_mut())

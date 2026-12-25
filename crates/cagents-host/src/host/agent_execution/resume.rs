@@ -29,7 +29,7 @@ use crate::{
 };
 use std::{
     collections::BTreeSet,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -649,7 +649,19 @@ pub(super) fn retry_refused_initial_prompt(
     chat_id: TerminalId,
 ) -> Result<(), String> {
     let Some(session) = super::super::chat::reopened_unnamed_login(host, chat_id) else {
-        return Ok(());
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let waits = store
+            .agent_for_session(chat_id)?
+            .filter(|agent| !agent.closed && &agent.origin == origin)
+            .map(|agent| refused_initial_prompt(&store, &agent))
+            .transpose()?
+            .flatten()
+            .is_some();
+        return if waits {
+            Err("The reopened conversation can't take its original prompt".into())
+        } else {
+            Ok(())
+        };
     };
     let retry = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -682,6 +694,54 @@ pub(super) fn retry_refused_initial_prompt(
         let _ = decision.map_err(|failure| super::unstarted(host, &accepted, failure))?;
     }
     Ok(())
+}
+
+/// Sends the person's first prompt to their agent once `started`, which a
+/// window opened again after the provider refused it for its sign-in, is ready.
+/// The window has its answer by then, and shows itself why one that never gets
+/// ready stopped.
+pub(in crate::host) fn send_refused_prompt_once_signed_in(host: &SharedHost, started: Session) {
+    /// Longer than a provider takes to start on a busy computer.
+    const SIGNED_IN: Duration = Duration::from_secs(120);
+    let Ok(registry) = registry(host) else {
+        return;
+    };
+    let refused = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        bound_agent(&store, &started, &Origin::User)
+            .ok()
+            .flatten()
+            .is_some_and(|agent| matches!(refused_initial_prompt(&store, &agent), Ok(Some(_))))
+    };
+    if !refused {
+        return;
+    }
+    let id = started.id;
+    let host = Arc::clone(host);
+    let spawned = std::thread::Builder::new()
+        .name("sign-in-retry".into())
+        .spawn(move || {
+            let until = Instant::now() + SIGNED_IN;
+            loop {
+                match settle(&host, &started) {
+                    Ok(false) => break,
+                    Ok(true) if Instant::now() < until => {}
+                    Ok(true) | Err(_) => return,
+                }
+            }
+            if let Err(error) = retry_refused_initial_prompt(
+                &host,
+                &registry,
+                &Authority::default(),
+                &Origin::User,
+                id,
+            ) {
+                tracing::warn!(chat = %id, %error, "could not send an agent's first prompt after its sign-in");
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(chat = %id, %error, "could not wait for an agent's sign-in");
+    }
 }
 
 /// The caller holds the registry and checked the stopped actor under the
@@ -772,7 +832,12 @@ fn bound_agent(
     Ok(store.agent_for_session(session.id)?.filter(|agent| {
         !agent.closed
             && &agent.origin == origin
-            && matches!(&agent.session, Some(HostedSession::Chat(bound)) if bound == session)
+            && matches!(&agent.session, Some(HostedSession::Chat(bound))
+                // The name of a conversation in a helper is saved a moment
+                // after the provider gives it.
+                if bound == session
+                    || bound.launch.session_id.is_none()
+                        && crate::agent_execution::same_chat_process(bound, session))
     }))
 }
 

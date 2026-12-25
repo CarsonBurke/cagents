@@ -52,22 +52,24 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
 
 pub(super) fn reopened_unnamed(state: &HostState, id: TerminalId) -> Option<Session> {
     let record = state.chats.get(&id)?;
-    let resume = state.direct_chat_resumes.get(&id)?;
-    if !resume.login_refusal
-        || resume.source.launch.session_id.is_some()
-        || resume.execution != ResumeExecution::Reopened(record.execution_instance())
+    let session = record.current_session();
+    let instance = record.execution_instance();
+    let keeps_tool_rules = || {
+        session.launch.provider != crate::agent::Provider::Antigravity
+            || record
+                .handle()
+                .antigravity_startup_policy()
+                .is_some_and(|policy| policy.preserves_tool_rules())
+    };
+    let in_place = state.direct_chat_resumes.get(&id).is_some_and(|resume| {
+        resume.login_refusal
+            && resume.source.launch.session_id.is_none()
+            && resume.execution == ResumeExecution::Reopened(instance)
+    }) && keeps_tool_rules();
+    if !(in_place || state.unnamed_chat_resumes.get(&id) == Some(&instance))
         || !record.provider_running()
         || !record.handle().is_ready()
         || record.handle().failure().is_some()
-    {
-        return None;
-    }
-    let session = record.current_session();
-    if session.launch.provider == crate::agent::Provider::Antigravity
-        && !record
-            .handle()
-            .antigravity_startup_policy()
-            .is_some_and(|policy| policy.preserves_tool_rules())
     {
         return None;
     }

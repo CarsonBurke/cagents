@@ -47,7 +47,9 @@ pub(super) fn settings_for_successor(
     launch: &crate::chat::Launch,
     proof: &HostSessionProof,
 ) -> Result<Option<SuccessorSettings>, SetupError> {
-    if !crate::chat::is_unstarted_resume_successor(session) {
+    let unnamed =
+        launch.provider == Provider::Antigravity && crate::chat::is_unnamed_successor(session);
+    if !unnamed && !crate::chat::is_unstarted_resume_successor(session) {
         return Ok(None);
     }
     let Ok(registry) = super::super::agent_execution::registry(host) else {
@@ -65,13 +67,22 @@ pub(super) fn settings_for_successor(
             .native_actor_owners_of(predecessor)
             .map_err(SetupError::Unavailable)?;
         for (owner, retired) in owners.into_iter().rev() {
-            if !retired || owner.boot != proof.boot_id {
+            if owner.boot != proof.boot_id {
                 continue;
             }
-            let crate::chat::runtime::RetirementInspection::Verified(verified) =
-                Handle::inspect_retained_retirement(&owner, proof)
-                    .map_err(SetupError::Unavailable)?
+            let inspected = retired
+                .then(|| Handle::inspect_retained_retirement(&owner, proof))
+                .transpose()
+                .map_err(SetupError::Unavailable)?;
+            let Some(crate::chat::runtime::RetirementInspection::Verified(verified)) = inspected
             else {
+                // It ran the conversation last and left no proof of what it
+                // ran under. What an earlier one left may allow more than the
+                // person has since, and the mode they chose for the
+                // conversation is saved apart from its helpers.
+                if launch.provider == Provider::Antigravity {
+                    return Ok(None);
+                }
                 continue;
             };
             let receipt = verified.receipt();
@@ -127,6 +138,23 @@ pub(super) fn settings_for_successor(
         }
     }
     Ok(None)
+}
+
+/// Whether `session` goes on for one that ended before its provider named a
+/// conversation.
+pub(super) fn follows_unnamed(host: &SharedHost, session: &Session) -> Result<bool, SetupError> {
+    if !crate::chat::is_unnamed_successor(session) {
+        return Ok(false);
+    }
+    let Ok(registry) = super::super::agent_execution::registry(host) else {
+        return Ok(false);
+    };
+    let predecessors = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .session_predecessors(session.id)
+        .map_err(SetupError::Unavailable)?;
+    Ok(!predecessors.is_empty())
 }
 
 /// Whether `source` ran in a helper of its own, whose records alone prove that

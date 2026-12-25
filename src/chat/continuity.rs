@@ -290,6 +290,17 @@ pub fn is_unstarted_resume_successor(session: &Session) -> bool {
         && session.launch.session_id.is_some()
 }
 
+/// Whether `session` can go on for one whose provider ended before it named a
+/// conversation, such as one that refused to start without a sign-in. A new
+/// conversation looks the same; only its lineage tells them apart.
+pub fn is_unnamed_successor(session: &Session) -> bool {
+    supports_retained_json_lines(session.launch.provider)
+        && session.native_continuity == NativeContinuity::ReconnectOnly
+        && session.proof.is_none()
+        && session.terminal.is_none()
+        && session.launch.session_id.is_none()
+}
+
 /// The opaque conversation ID accepted by ACP's session/load.
 pub fn valid_acp_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256 && !id.contains(char::is_control)
