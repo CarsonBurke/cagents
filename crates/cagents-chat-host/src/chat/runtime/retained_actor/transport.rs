@@ -1218,6 +1218,11 @@ impl RemoteActor {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn chat_fixture(&self) -> crate::model::TerminalId {
+        self.0.source.id
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open_waiting_fixture() -> Self {
         let actor = Self::fixture();
         {

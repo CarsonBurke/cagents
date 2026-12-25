@@ -13,10 +13,7 @@ use crate::{
 struct Idle;
 impl Adapter for Idle {
     fn initialize(&mut self) -> Result<Step, String> {
-        Ok(Step {
-            events: vec![Event::Ready(true)],
-            ..Step::default()
-        })
+        Ok(Step::default())
     }
     fn command(&mut self, _: Command) -> Result<Step, String> {
         Ok(Step::default())
@@ -62,11 +59,14 @@ fn read_back(host: &SharedHost, directory: &Path) -> (chat::Session, Handle) {
         })
         .collect();
     let mut initial = Step {
-        events: vec![Event::History {
-            items,
-            has_earlier: false,
-            unfetched: None,
-        }],
+        events: vec![
+            Event::History {
+                items,
+                has_earlier: false,
+                unfetched: None,
+            },
+            Event::Ready(true),
+        ],
         ..Step::default()
     };
     let spec = ProcessSpec::from(&session.launch.recipe);
