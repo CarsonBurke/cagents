@@ -836,6 +836,19 @@ fn a_group_totals_what_each_member_loses() {
             .iter()
             .any(|said| said.contains("disk isn't connected, cancel"))
     );
+    let disconnected = Review {
+        content: Content::Disconnected {
+            branch: None,
+            token: "token".into(),
+        },
+        ..missing
+    };
+    assert!(
+        consequences(&disconnected, Telling::Listed)
+            .lost
+            .iter()
+            .any(|said| said.starts_with("It may be on a disk that isn't connected."))
+    );
 }
 
 #[test]

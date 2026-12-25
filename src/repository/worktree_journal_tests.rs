@@ -744,6 +744,15 @@ fn a_creation_replaces_no_missing_worktree_with_settings_of_its_own() {
     );
     fixture.git(&["config", "--worktree", "core.hooksPath", "hooks"]);
     fixture.resolve(input_at(&fixture, "foo", &destination));
+
+    let address = "url.https://name:word@example.invalid/.insteadOf";
+    fixture.git(&["config", "--file", own, address, "short:"]);
+    let error = fixture.refusal("foo", &destination);
+    assert!(
+        error.contains("the setting url.https://[redacted]@example.invalid/"),
+        "{error}"
+    );
+    assert!(!error.contains("name:word"), "{error}");
 }
 
 /// Deleting a worktree changes the folder it was in, and unmounting its disk

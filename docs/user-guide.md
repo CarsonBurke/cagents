@@ -786,7 +786,8 @@ the commands that bring the old worktree back or let it go; or give the new one
 another name. Which folders a sparse checkout showed isn't kept; choose them
 again. Nor is anything made while the old worktree is locked, or may be on a
 disk that isn't connected: the folder that held it is missing too and wasn't
-inside the project, or hasn't changed since the worktree was made.
+inside the project, or hasn't changed since the worktree was made. You can still
+delete such a worktree; the question says that its disk may not be connected.
 
 ### Names and locations for new worktrees
 

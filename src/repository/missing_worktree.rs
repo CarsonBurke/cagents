@@ -155,7 +155,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             })
             .filter_map(|setting| setting.split(|byte| *byte == b'\n').next())
             .find(|name| !SPARSE.contains(name))
-            .map(|name| String::from_utf8_lossy(name).into_owned()))
+            // A name can hold an address.
+            .map(|name| {
+                cagents_os::credentials::without_credentials(&String::from_utf8_lossy(name))
+            }))
     }
 
     /// A read of the record `admin` alone, whose folder is gone.
@@ -259,9 +262,9 @@ impl MissingWorktree {
             .ok_or_else(|| unreadable(&"its record is damaged"))?;
         if !changed_since(&left, &admin) {
             return Err(format!(
-                "{gone}, but {left} hasn't changed since the worktree was made, so it wasn't \
-                 deleted from there. If it is on a disk that isn't connected, connect the disk \
-                 first. {elsewhere}\n\nTo discard Git's record of it, {discard}",
+                "{gone}, but {left} hasn't changed since the worktree was made, so it may \
+                 not have been deleted. If it is on a disk that isn't connected, connect the \
+                 disk first. {elsewhere}\n\nTo discard Git's record of it, {discard}",
                 left = left.display()
             ));
         }
@@ -323,6 +326,13 @@ impl MissingWorktree {
     }
 }
 
+/// Whether the worktree recorded at `admin`, which isn't at `path`, may be on a
+/// disk that isn't connected rather than deleted.
+#[cfg(feature = "host")]
+pub fn may_be_disconnected(path: &Path, common: &Path, admin: &Path) -> bool {
+    left_of(path.parent().unwrap_or(path), common).is_none_or(|left| !changed_since(&left, admin))
+}
+
 /// `folder`, or what is left of its path if it was deleted rather than being
 /// on a disk that isn't connected: that ends inside the folder that holds the
 /// repository `common`, which is there.
@@ -350,8 +360,8 @@ fn left_of(folder: &Path, common: &Path) -> Option<PathBuf> {
 }
 
 /// Whether anything was made in or deleted from `folder` itself since Git made
-/// the record `admin`. If not, the worktree wasn't deleted from there, and the
-/// folder is the mount point of a disk that isn't connected.
+/// the record `admin`. If not, the worktree may not have been deleted, and the
+/// folder be the mount point of a disk that isn't connected.
 ///
 /// Such a mount point passes for the folder of a deleted worktree if something
 /// else changed in it since. Only a mount table names a disk that isn't
