@@ -1348,6 +1348,17 @@ pub struct IndexPaths {
     pub gitlinks: bool,
 }
 
+/// Commits an upstream has that its branch never had, against the copies the
+/// branch has of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamOthers {
+    /// Those without a copy, oldest first.
+    pub missing: Vec<Oid>,
+    /// Whether any other counts as copied only because a commit of the branch
+    /// says so, as `git cherry-pick -x` writes. Its changes may differ.
+    pub noted: bool,
+}
+
 /// Everything the source-control surfaces need about one worktree in one shot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepositorySnapshot {
@@ -1367,11 +1378,11 @@ pub struct RepositorySnapshot {
     /// brings them back.
     #[serde(default)]
     pub upstream_replaced: u64,
-    /// Beside those, the commits the upstream has that the branch has no copy
-    /// of either, oldest first. `None` where that wasn't read, or where they
-    /// are not a few plain commits to bring over one by one.
+    /// The commits the upstream has beside those. `None` where that wasn't
+    /// read, or where they are not a few plain commits to bring over one by
+    /// one.
     #[serde(default)]
-    pub upstream_others: Option<Vec<Oid>>,
+    pub upstream_others: Option<UpstreamOthers>,
     /// What the checked-out branch was started from, where that says more
     /// about its changes than the default branch does.
     #[serde(default)]

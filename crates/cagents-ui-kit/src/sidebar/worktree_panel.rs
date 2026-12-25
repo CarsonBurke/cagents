@@ -4318,11 +4318,11 @@ fn replace_upstream<'a>(
         )
     };
     let column = widget::column::with_capacity(3).spacing(space::XS);
-    let others = source.upstream_others.as_deref();
+    let others = source.upstream_others.as_ref();
     let commands = source.upstream_oid.as_ref().and_then(|seen| {
         let command = match others {
-            Some(others) if new > 0 && !others.is_empty() => {
-                bring_over_command(branch, others, target, seen)
+            Some(others) if new > 0 && !others.missing.is_empty() => {
+                bring_over_command(branch, &others.missing, target, seen)
             }
             _ => force_push_command(branch, target, seen),
         };
@@ -4354,18 +4354,29 @@ fn replace_upstream<'a>(
                 them(replaced)
             )))
             .push(command_row(command, "panel.replace.copy")),
-        Some([]) => column
+        Some(others) if others.missing.is_empty() && others.noted => column
+            .push(caption(format!(
+                "{name} dropped {} of {destination} and has commits marked as copies of the rest. Check those first: a marked copy can lack changes. In a terminal, this replaces them all:",
+                digest::commits(replaced)
+            )))
+            .push(command_row(command, "panel.replace.copy")),
+        Some(others) if others.missing.is_empty() => column
             .push(caption(format!(
                 "{name} dropped {} of {destination} and has the changes of the rest. In a terminal, this replaces them all:",
                 digest::commits(replaced)
             )))
             .push(command_row(command, "panel.replace.copy")),
         Some(others) => {
-            let count = others.len() as u64;
+            let count = others.missing.len() as u64;
             let drop = if count == 1 {
                 "To drop the commit instead, take the cherry-pick out of the command."
             } else {
                 "To drop one of them instead, take its number out of the command."
+            };
+            let check = if others.noted {
+                format!(" {name} has commits marked as copies of others there. Check those first.")
+            } else {
+                String::new()
             };
             column
                 .push(caption(format!(
@@ -4375,7 +4386,7 @@ fn replace_upstream<'a>(
                 )))
                 .push(command_row(command, "panel.replace.copy"))
                 .push(caption(format!(
-                    "If Git stops, nothing was pushed. Finish the cherry-pick and copy the new command here. {drop}"
+                    "If Git stops, nothing was pushed. Finish the cherry-pick and copy the new command here. {drop}{check}"
                 )))
         }
         // No push to copy: it would read as the next step, and nothing here

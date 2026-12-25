@@ -772,7 +772,7 @@ pub struct SourceControlModel {
     /// See [`crate::repository::RepositorySnapshot::upstream_replaced`].
     pub upstream_replaced: u64,
     /// See [`crate::repository::RepositorySnapshot::upstream_others`].
-    pub(super) upstream_others: Option<Vec<Oid>>,
+    pub(super) upstream_others: Option<UpstreamOthers>,
     pub files: Vec<FileRow>,
     pub(super) ignored_directory_errors: BTreeMap<RepoPath, String>,
     pub(super) groups: Vec<ChangeGroup>,

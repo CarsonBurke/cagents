@@ -7063,7 +7063,10 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     };
     let shared = |others: Option<&[u8]>| {
         let mut shared = shared.clone();
-        shared.upstream_others = others.map(|seeds| seeds.iter().copied().map(oid_of).collect());
+        shared.upstream_others = others.map(|seeds| UpstreamOthers {
+            missing: seeds.iter().copied().map(oid_of).collect(),
+            noted: false,
+        });
         refused(shared, true)
     };
     let (pulls, names) = shows(shared(Some(&[0xbb, 0xcc])));
@@ -7090,6 +7093,20 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     let (_, names) = shows(shared(Some(&[])));
     assert!(names.contains("has the changes of the rest"), "{names}");
     assert_eq!(copies(shared(Some(&[]))), [push]);
+    // A mark says nothing of what the copy kept.
+    let marked = |seeds: &[u8]| {
+        let mut marked = shared(Some(seeds));
+        if let Some(others) = &mut marked.upstream_others {
+            others.noted = true;
+        }
+        marked
+    };
+    let (_, names) = shows(marked(&[]));
+    assert!(names.contains("marked as copies of the rest"), "{names}");
+    assert!(!names.contains("has the changes"), "{names}");
+    assert_eq!(copies(marked(&[])), [push]);
+    let (_, names) = shows(marked(&[0xcc]));
+    assert!(names.contains("marked as copies of others"), "{names}");
     // Nothing here can tell whether what a list shows was brought over.
     assert_eq!(copies(shared(None)), ["git log main..aaaaaaaaaaaa"]);
     let (_, names) = shows(shared(None));

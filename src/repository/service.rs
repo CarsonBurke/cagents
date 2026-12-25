@@ -1236,7 +1236,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         status: &mut StatusSnapshot,
         refs: &RefListing,
         cancellation: &CancellationToken,
-    ) -> Result<(u64, Option<Vec<Oid>>), RepositoryError> {
+    ) -> Result<(u64, Option<UpstreamOthers>), RepositoryError> {
         let (replaced, had) = self.replaced_upstream(worktree, branch, cancellation)?;
         if replaced == 0 {
             return Ok((0, None));
@@ -1287,7 +1287,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         upstream: &Oid,
         had: &[String],
         cancellation: &CancellationToken,
-    ) -> Result<Option<Vec<Oid>>, RepositoryError> {
+    ) -> Result<Option<UpstreamOthers>, RepositoryError> {
         /// More than this is another line of work, to look through first.
         const FEW: usize = 20;
         let between = format!("{head}...{upstream}");
@@ -1305,94 +1305,116 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         };
         let theirs = read(
             &[
-                "rev-list",
+                "log",
+                "--no-show-signature",
                 "--right-only",
                 "--topo-order",
                 "--reverse",
-                "--parents",
+                "--no-renames",
+                "--name-only",
+                "--format=%x00%H %P",
             ],
             &between,
             &had,
         )?;
         let theirs = String::from_utf8_lossy(&theirs.stdout);
-        // `git cherry-pick -x` says of which commit one is a copy, whatever a
-        // conflict made of it.
-        let notes = read(
-            &[
-                "log",
-                "--no-show-signature",
-                "--format=%B",
-                "--fixed-strings",
-                "--grep=(cherry picked from commit ",
-            ],
-            &format!("{upstream}..{head}"),
-            &[],
-        )?;
-        let notes = String::from_utf8_lossy(&notes.stdout);
-        let noted = notes
-            .lines()
-            .filter_map(|line| {
-                line.trim()
-                    .strip_prefix("(cherry picked from commit ")?
-                    .strip_suffix(')')
-            })
-            .collect::<HashSet<_>>();
+        // Each with the files it changed.
         let mut others = Vec::new();
-        for line in theirs.lines() {
-            let mut commits = line.split_whitespace();
-            let Some(commit) = commits.next().filter(|commit| !noted.contains(commit)) else {
+        for record in theirs.split('\0').skip(1) {
+            let mut lines = record.lines();
+            let mut commits = lines.next().unwrap_or_default().split_whitespace();
+            let Some(commit) = commits.next() else {
                 continue;
             };
             // Git can't pick a merge without being told which side of it.
             if commits.count() > 1 {
                 return Ok(None);
             }
-            others.push(commit);
+            let files = lines.filter(|line| !line.is_empty());
+            others.push((commit, files.collect::<HashSet<_>>()));
         }
-        if !others.is_empty() {
-            // Git's own comparison ignores white space, so what it finds is
-            // compared again, exactly.
-            let marked = read(
-                &["rev-list", "--cherry-mark", "--left-right", "--no-merges"],
-                &between,
-                &had,
+        // Git's own comparison ignores white space, so what it finds is
+        // compared again, exactly.
+        let marked = read(
+            &["rev-list", "--cherry-mark", "--left-right", "--no-merges"],
+            &between,
+            &had,
+        )?;
+        let marked = String::from_utf8_lossy(&marked.stdout);
+        let alike = marked
+            .lines()
+            .filter_map(|line| line.strip_prefix('='))
+            .collect::<Vec<_>>();
+        if !alike.is_empty() {
+            let changes = self.exact_changes(worktree, &alike, cancellation)?;
+            let right = others
+                .iter()
+                .map(|(commit, _)| *commit)
+                .collect::<HashSet<_>>();
+            let ours = alike
+                .iter()
+                .filter(|commit| !right.contains(*commit))
+                .filter_map(|commit| changes.get(*commit))
+                .collect::<HashSet<_>>();
+            others.retain(|(commit, _)| {
+                changes
+                    .get(*commit)
+                    .is_none_or(|change| !ours.contains(change))
+            });
+        }
+        let unverified = others.len();
+        if unverified > 0 {
+            // `git cherry-pick -x` says of which commit one is a copy, whatever
+            // a conflict made of it.
+            let notes = read(
+                &[
+                    "log",
+                    "--no-show-signature",
+                    "--no-renames",
+                    "--name-only",
+                    "--format=%x00%B%x00",
+                    "--fixed-strings",
+                    "--grep=(cherry picked from commit ",
+                ],
+                &format!("{upstream}..{head}"),
+                &[],
             )?;
-            let marked = String::from_utf8_lossy(&marked.stdout);
-            let alike = marked
-                .lines()
-                .filter_map(|line| line.strip_prefix('='))
-                .collect::<Vec<_>>();
-            if !alike.is_empty() {
-                let changes = self.exact_changes(worktree, &alike, cancellation)?;
-                let right = theirs
-                    .lines()
-                    .filter_map(|line| line.split_whitespace().next())
-                    .collect::<HashSet<_>>();
-                let ours = alike
-                    .iter()
-                    .filter(|commit| !right.contains(*commit))
-                    .filter_map(|commit| changes.get(*commit))
-                    .collect::<HashSet<_>>();
-                others.retain(|commit| {
-                    changes
-                        .get(*commit)
-                        .is_none_or(|change| !ours.contains(change))
-                });
+            let notes = String::from_utf8_lossy(&notes.stdout);
+            let mut copied = HashMap::<&str, HashSet<&str>>::new();
+            let mut fields = notes.split('\0').skip(1);
+            while let (Some(message), Some(files)) = (fields.next(), fields.next()) {
+                let files = files.lines().filter(|line| !line.is_empty());
+                for line in message.lines() {
+                    if let Some(commit) = line
+                        .trim()
+                        .strip_prefix("(cherry picked from commit ")
+                        .and_then(|rest| rest.strip_suffix(')'))
+                    {
+                        copied.entry(commit).or_default().extend(files.clone());
+                    }
+                }
             }
+            // A copy that touches none of the files kept nothing of them.
+            others.retain(|(commit, files)| {
+                copied
+                    .get(commit)
+                    .is_none_or(|kept| !files.is_empty() && files.is_disjoint(kept))
+            });
         }
+        let noted = others.len() < unverified;
         if others.len() > FEW {
             return Ok(None);
         }
-        others
+        let missing = others
             .into_iter()
-            .map(|commit| {
+            .map(|(commit, _)| {
                 Oid::parse_object(commit).map_err(|error| RepositoryError::InvalidOutput {
-                    field: "rev-list",
+                    field: "log",
                     reason: error.to_string(),
                 })
             })
-            .collect::<Result<_, _>>()
-            .map(Some)
+            .collect::<Result<_, _>>()?;
+        Ok(Some(UpstreamOthers { missing, noted }))
     }
 
     /// What each of `commits` changed, to the byte, but not at which line.

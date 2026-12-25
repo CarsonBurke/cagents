@@ -1655,7 +1655,9 @@ mod git_contracts {
         let read = || {
             let snapshot = service().snapshot(root, &CancellationToken::new()).unwrap();
             assert_eq!(snapshot.upstream_replaced, 1);
-            snapshot.upstream_others
+            snapshot
+                .upstream_others
+                .map(|others| (others.missing, others.noted))
         };
         let pushed = || git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
         git(root, &["init", "-b", "main"]);
@@ -1674,16 +1676,16 @@ mod git_contracts {
         let first = tip();
         pushed();
         git(root, &["checkout", "topic"]);
-        assert_eq!(read(), Some(vec![first.clone()]));
-        git(root, &["cherry-pick", first.as_str()]);
-        assert_eq!(read(), Some(Vec::new()));
+        assert_eq!(read(), Some((vec![first.clone()], false)));
+        git(root, &["cherry-pick", "-x", first.as_str()]);
+        assert_eq!(read(), Some((Vec::new(), false)), "it is an exact copy");
 
         git(root, &["checkout", "--detach", "origin/topic"]);
         commit("second", "second\n");
         let second = tip();
         pushed();
         git(root, &["checkout", "topic"]);
-        assert_eq!(read(), Some(vec![second]));
+        assert_eq!(read(), Some((vec![second], false)));
 
         git(root, &["checkout", "-b", "side", "main"]);
         commit("side", "side\n");
@@ -1710,7 +1712,9 @@ mod git_contracts {
         let read = || {
             let snapshot = service().snapshot(root, &CancellationToken::new()).unwrap();
             assert_eq!(snapshot.upstream_replaced, 1);
-            snapshot.upstream_others
+            snapshot
+                .upstream_others
+                .map(|others| (others.missing, others.noted))
         };
         git(root, &["init", "-b", "topic"]);
         commit("base", "base\n");
@@ -1725,14 +1729,26 @@ mod git_contracts {
         fs::write(root.join("ours"), "two\n").unwrap();
         git(root, &["commit", "--amend", "-am", "amended"]);
         commit("block", "if x:\n  y\n");
-        assert_eq!(read(), Some(vec![indented.clone(), conflicting.clone()]));
+        let neither = Some((vec![indented.clone(), conflicting.clone()], false));
+        assert_eq!(read(), neither);
+
+        // A conflict resolved to nothing, and a note beside unrelated work.
+        let note = format!("(cherry picked from commit {conflicting})");
+        git(
+            root,
+            &["commit", "--allow-empty", "-m", "both", "-m", &note],
+        );
+        assert_eq!(read(), neither);
+        fs::write(root.join("unrelated"), "unrelated\n").unwrap();
+        git(root, &["add", "unrelated"]);
+        git(root, &["commit", "-m", "both", "-m", &note]);
+        assert_eq!(read(), neither);
 
         // As a conflict leaves it: other changes, and the note of `-x`.
         fs::write(root.join("both"), "both\n").unwrap();
         git(root, &["add", "both"]);
-        let note = format!("(cherry picked from commit {conflicting})");
         git(root, &["commit", "-m", "both", "-m", &note]);
-        assert_eq!(read(), Some(vec![indented]));
+        assert_eq!(read(), Some((vec![indented], true)));
     }
 
     #[test]
