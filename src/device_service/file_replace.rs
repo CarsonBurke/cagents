@@ -340,6 +340,16 @@ pub fn request_look(
     }
 }
 
+/// Whether the device, holding `looked`, needs no save of `sha256` over
+/// `expected`: an earlier one whose answer was lost left it there. A file
+/// still at `expected` is replaced even by the same content. That takes back
+/// an unanswered save the device may still be carrying out, which only a new
+/// revision refuses.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+fn already_saved(looked: &Looked, expected: &Looked, sha256: &str) -> bool {
+    looked.sha256 == sha256 && looked != expected
+}
+
 /// Sends what `copy` holds to the selected device, over the version of
 /// `path` in `root` that is `expected`, while the copy still has the digest
 /// `sha256`. `sent` hears the bytes the device holds of how many.
@@ -362,7 +372,7 @@ pub fn request_replace(
     let Reply::Looked(looked) = request(&mut client()?, look, unseen)? else {
         return Err(Failure::Failed(UNEXPECTED.into()));
     };
-    if looked.sha256 == sha256 {
+    if already_saved(&looked, &expected, &sha256) {
         return Ok(Saved {
             revision: Some(looked.revision),
             durability_error: None,
@@ -604,6 +614,38 @@ mod tests {
             )
             .unwrap_err();
         assert!(refused.contains("file changed on the device"), "{refused}");
+    }
+
+    /// The person undoes an edit while the device still carries out its save,
+    /// which nobody hears the answer of: the original goes over itself, and
+    /// the edit can't follow it.
+    #[test]
+    fn an_edit_undone_during_its_save_is_not_published_after_the_original() {
+        let device = Device::holding(b"\0original");
+        let before = device.look();
+        let original = sha256_hex(b"\0original");
+        let refused = device
+            .replace_admitted(
+                before.clone(),
+                Some(device.stage(b"\0edit")),
+                sha256_hex(b"\0edit"),
+                || {
+                    assert!(!already_saved(&device.look(), &before, &original));
+                    device
+                        .replace(
+                            before.clone(),
+                            Some(device.stage(b"\0original")),
+                            original.clone(),
+                        )
+                        .map(drop)
+                },
+            )
+            .unwrap_err();
+        assert!(refused.contains("file changed on the device"), "{refused}");
+        assert_eq!(std::fs::read(device.file()).unwrap(), b"\0original");
+
+        // Its new version answers for a save of it whose answer was lost.
+        assert!(already_saved(&device.look(), &before, &original));
     }
 
     #[test]
