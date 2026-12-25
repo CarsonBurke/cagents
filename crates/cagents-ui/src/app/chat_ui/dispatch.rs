@@ -3021,12 +3021,13 @@ impl Cagents {
                 return Task::batch([restored, submit]);
             }
             Action::StopCameLate(target, id) => {
-                let pending = self
-                    .chat_runtime_mut(target)
-                    .is_some_and(|runtime| runtime.commands.iter().any(|pending| pending.id == id));
-                if !pending {
+                let Some(repeated) = self.chat_runtime(target).and_then(|runtime| {
+                    let mut pending = runtime.commands.iter();
+                    let stop = pending.find(|pending| pending.id == id)?;
+                    Some(stop.is_repeated())
+                }) else {
                     return Task::none();
-                }
+                };
                 let finished =
                     self.handle_chat_ui_inner(Action::CommandFinished(target, id, Ok(())));
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -3036,7 +3037,10 @@ impl Cagents {
                     if let Some((_, late)) = &mut runtime.stop_named {
                         *late = true;
                     }
-                    runtime.note_stop_came_late();
+                    // An earlier attempt can have stopped the turn.
+                    if !repeated {
+                        runtime.note_stop_came_late();
+                    }
                 }
                 return finished;
             }
@@ -3087,6 +3091,16 @@ impl Cagents {
                 }
             }
             Action::CommandFinished(target, id, result) => {
+                let (result, not_taken) = match result {
+                    Ok(()) => (Ok(()), false),
+                    Err(failure) => match self.put_off(target, id, failure) {
+                        Ok(again) => return again,
+                        Err(failure) => {
+                            let not_taken = failure.fate == chat::client::Fate::NotTaken;
+                            (Err(failure.failure.message), not_taken)
+                        }
+                    },
+                };
                 // It went, so the save it waited for has landed, or the
                 // person is told that it couldn't be saved. Waiting again
                 // would keep the chat from sending while storage is broken.
@@ -3181,8 +3195,12 @@ impl Cagents {
                     // A connection that went took the reply with it.
                     (Some(_), Err(error)) => Some((
                         pending.asked.clone(),
-                        chat::failure::unacknowledged(error)
-                            || !runtime.handle().is_some_and(|handle| handle.is_connected()),
+                        pending.is_doubted()
+                            || !not_taken
+                                && (chat::failure::unacknowledged(error)
+                                    || !runtime
+                                        .handle()
+                                        .is_some_and(|handle| handle.is_connected())),
                     )),
                     _ => None,
                 };
@@ -3472,8 +3490,15 @@ impl Cagents {
                                 runtime.note_attempt(error);
                             }
                         // A page that didn't come leaves a chat as
-                        // unconnected as it was, for the reason it was.
-                        } else if !(unasked || reading && runtime.disconnected) {
+                        // unconnected as it was, for the reason it was, which
+                        // may be yet to be told here.
+                        } else if !(unasked
+                            || reading
+                                && (runtime.disconnected
+                                    || !runtime
+                                        .handle()
+                                        .is_some_and(|handle| handle.is_connected())))
+                        {
                             runtime.note(error.clone());
                             runtime.error = Some(error);
                         }
@@ -3570,7 +3595,11 @@ impl Cagents {
                 // A conversation still working reports again when it stops,
                 // and its report settles the message then.
                 return Task::batch([
-                    self.next_chat_command(target),
+                    if self.chat_turned_away(target) {
+                        self.go_again(target, None)
+                    } else {
+                        self.next_chat_command(target)
+                    },
                     self.dispatch_queued(target),
                     self.resume_history_navigation(target),
                 ]);

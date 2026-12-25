@@ -133,6 +133,17 @@ impl ProtocolError {
         )
     }
 
+    /// Whether a daemon refused before it did anything because it is ending, or
+    /// has yet to finish taking over: the same goes to the next daemon, or to
+    /// this one a moment later.
+    pub fn is_turned_away(&self) -> bool {
+        self.failure_class().reason == ProtocolErrorCode::DaemonShutdownCommitted
+            || self.retryable
+                && self.code == ProtocolErrorCode::TerminalUnavailable
+                && (crate::control::is_daemon_stopping(self.code, &self.message)
+                    || self.message == super::DAEMON_TAKING_OVER)
+    }
+
     /// Interprets a legacy wire reply at the boundary where the peer's protocol
     /// is known. Generic errors from current daemons never acquire meaning
     /// from their diagnostic text.

@@ -531,10 +531,7 @@ mod tests {
             client::older_clients::OlderClient, control_gate::ControlGate, delivery::DeliveryQueue,
         },
         model::{BootId, HostIncarnation, HostSessionId},
-        terminal_ipc::{
-            FrameCodec, MAX_FRAME_BYTES,
-            named::{Frame, read_response},
-        },
+        terminal_ipc::{FrameCodec, MAX_FRAME_BYTES, named::Frame},
     };
     use std::sync::mpsc;
 
@@ -550,12 +547,16 @@ mod tests {
         }
     }
 
-    /// What a client that is told `word` reads.
+    /// What a client that is told `word` receives, before it is read as any
+    /// last word is.
     fn read(word: &Outbound) -> Frame<ServerEnvelope> {
         let mut wire = Vec::new();
         word.write(&mut FrameCodec::new(MAX_FRAME_BYTES), &mut wire)
             .unwrap();
-        read_response(&mut wire.as_slice()).unwrap().unwrap()
+        FrameCodec::new(MAX_FRAME_BYTES)
+            .read_decoding(&mut wire.as_slice(), Frame::decode)
+            .unwrap()
+            .unwrap()
     }
 
     /// Has a thread carry out a request that `act`s at a closed gate, and says

@@ -379,7 +379,8 @@ pub(super) fn connect_handshake(
     let mut capabilities = Capabilities::only(ResolveExistingChat::CAPABILITY)
         .with(ChatFind::CAPABILITY)
         .with(ChatStop::CAPABILITY)
-        .with(Capability::ChatClaudeSettings);
+        .with(Capability::ChatClaudeSettings)
+        .with(Capability::DaemonLeaving);
     if remote.is_some() || local.is_some() {
         capabilities = capabilities.with(Capability::DeviceIdentity);
     }
@@ -525,7 +526,7 @@ pub(super) fn read_named_chat_reply<R: ipc::named::Operation>(
     response: impl FnOnce(R::Reply) -> ServerResponse,
 ) -> Result<ServerEnvelope, ipc::FrameError> {
     use ipc::named::Frame;
-    match Frame::<ServerEnvelope>::decode(bytes)? {
+    match Frame::<ServerEnvelope>::decode(bytes)?.plain_last_word() {
         Frame::Named(reply)
             if reply.capability() == Some(R::CAPABILITY) && reply.request_id == request_id =>
         {
@@ -565,7 +566,7 @@ pub(super) fn receive_handshake(
     timeout: Duration,
 ) -> Result<ServerResponse, HandshakeError> {
     receive_handshake_decoding(stream, codec, request_id, proof, timeout, |bytes| {
-        Ok(postcard::from_bytes(bytes)?)
+        ipc::named::Frame::decode(bytes)?.baseline()
     })
 }
 

@@ -3585,7 +3585,7 @@ fn provider_queue(
     (card, target, handle)
 }
 
-fn provider_message(id: &str, text: &str) -> chat::QueuedMessage {
+pub(super) fn provider_message(id: &str, text: &str) -> chat::QueuedMessage {
     chat::QueuedMessage::new(id.into(), text.into())
 }
 
@@ -20457,7 +20457,7 @@ pub(in crate::app) fn fixture_handle(
 
 /// [`fixture_handle`], from a daemon that reports how the conversation's
 /// provider survives its pane.
-fn fixture_handle_continuing(
+pub(super) fn fixture_handle_continuing(
     app: &Cagents,
     card: CardId,
     session_id: Option<&str>,
@@ -22128,6 +22128,7 @@ pub(in crate::app) fn settle(app: &mut Cagents, card: CardId, result: Result<(),
         .expect("a command is pending")
         .id;
     let target = runtime.target;
+    let result = result.map_err(Into::into);
     let _ = app.update(Message::ChatUi(Action::CommandFinished(target, id, result)));
 }
 
@@ -31513,6 +31514,8 @@ fn a_draft_back_from_a_lost_start_keeps_its_own_model() {
         target,
         Wake::Disconnected("fixture: gone".into()),
     )));
+    reattach::tests::end_the_silence(&mut app);
+    reattach::tests::nobody_is_there(&mut app, card);
 
     let runtime = chat_runtime(&app, card);
     assert!(runtime.choosing(), "the card is a draft again");
@@ -32675,11 +32678,20 @@ fn a_conversation_lost_before_its_first_message_leaves_a_draft() {
         target,
         Wake::Disconnected("fixture: gone".into()),
     )));
+    reattach::tests::end_the_silence(&mut app);
+    assert!(
+        chat_runtime(&app, card).queued.is_some(),
+        "the conversation can still come back"
+    );
+    reattach::tests::nobody_is_there(&mut app, card);
     let runtime = chat_runtime(&app, card);
     assert!(runtime.choosing());
     assert!(!runtime.disconnected);
     assert_eq!(runtime.composer.text().trim(), "hello");
-    assert_eq!(runtime.error.as_deref(), Some("fixture: gone"));
+    assert_eq!(
+        runtime.error.as_deref(),
+        Some(draft_start::NOT_CONNECTED_NOT_SENT)
+    );
     retired(&mut app, card);
 }
 
@@ -45607,7 +45619,7 @@ fn a_queue_sent_from_the_composer_waits_for_its_save() {
         matches!(
             &finished,
             Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
-                if error == MESSAGE_NOT_SAVED
+                if error.failure.message == MESSAGE_NOT_SAVED
         ),
         "{finished:?}"
     );
@@ -46037,7 +46049,7 @@ fn held_prompts_go_only_once_they_are_saved_as_on_their_way() {
         matches!(
             &finished,
             Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
-                if error == HELD_NOT_SAVED
+                if error.failure.message == HELD_NOT_SAVED
         ),
         "nothing goes before it is saved: {finished:?}"
     );
@@ -46085,7 +46097,7 @@ fn a_message_that_waits_for_the_held_prompts_save_is_refused_once_as_itself() {
         matches!(
             &finished,
             Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
-                if error == MESSAGE_NOT_SAVED
+                if error.failure.message == MESSAGE_NOT_SAVED
         ),
         "{finished:?}"
     );

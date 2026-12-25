@@ -83,7 +83,9 @@ fn check_answered(app: &mut Cagents, card: CardId, target: Target, result: Resul
     assert!(checking(app, card));
     let command = chat_runtime(app, card).next_command_for_test();
     drop(app.update(Message::ChatUi(Action::CommandFinished(
-        target, command, result,
+        target,
+        command,
+        result.map_err(Into::into),
     ))));
 }
 

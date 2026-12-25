@@ -160,7 +160,7 @@ pub(super) fn begin_chat_command(
     let stops = unfinished::stops(host);
     let delivery = delivery.filter(|_| gives_work);
     if host.lifecycle().shutting_down() {
-        return Err(unavailable("Daemon is shutting down"));
+        return Err(ProtocolError::daemon_shutdown_committed());
     }
     let (handle, provider) =
         host.chat_presentation()

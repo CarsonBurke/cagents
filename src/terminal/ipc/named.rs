@@ -2132,6 +2132,30 @@ impl<T: DeserializeOwned> Frame<T> {
     }
 }
 
+impl Frame<ServerEnvelope> {
+    /// This, or [`Leaving`] as the baseline says that a daemon ends: for a
+    /// reader to which every last word is the same.
+    pub fn plain_last_word(self) -> Self {
+        match self {
+            Self::Named(word) if Leaving::is_said_by(&word) => Self::Baseline(ServerEnvelope {
+                version: word.version,
+                request_id: None,
+                proof: word.proof,
+                message: super::ServerMessage::HostShuttingDown,
+            }),
+            frame => frame,
+        }
+    }
+
+    /// The answer to a baseline request, or what a daemon says by itself.
+    pub fn baseline(self) -> Result<ServerEnvelope, FrameError> {
+        match self.plain_last_word() {
+            Self::Baseline(envelope) => Ok(envelope),
+            Self::Named(_) => Err(postcard::Error::DeserializeBadEncoding.into()),
+        }
+    }
+}
+
 fn exact<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
     let (value, remaining) = postcard::take_from_bytes(bytes)?;
     if remaining.is_empty() {
@@ -2141,9 +2165,11 @@ fn exact<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
     }
 }
 
-/// Reads what the daemon sends a connection that asks named requests.
+/// Reads what the daemon sends a connection that asks named requests, with its
+/// last word as [`Frame::plain_last_word`] has it.
 pub fn read_response(reader: &mut impl Read) -> Result<Option<Frame<ServerEnvelope>>, FrameError> {
-    read_frame_decoding(reader, MAX_FRAME_BYTES, Frame::decode)
+    let frame = read_frame_decoding(reader, MAX_FRAME_BYTES, Frame::decode)?;
+    Ok(frame.map(Frame::plain_last_word))
 }
 
 /// One step of creating a worktree on the daemon's computer: a
@@ -2205,6 +2231,14 @@ mod tests {
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &leaving.wire()).unwrap();
         assert_eq!(hex(&bytes), fixture["event"].as_str().unwrap());
+        let Some(Frame::Baseline(word)) = read_response(&mut bytes.as_slice()).unwrap() else {
+            panic!("a last word like any other expected");
+        };
+        assert_eq!((word.request_id, &word.proof), (None, &proof));
+        assert!(matches!(
+            word.message,
+            super::super::ServerMessage::HostShuttingDown
+        ));
 
         let said = |request_id, capability| {
             // What a later daemon may add doesn't change what the name says.

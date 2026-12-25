@@ -29,22 +29,23 @@ fn a_device_gets_time_to_hash_a_file_before_its_first_part() {
 #[test]
 fn a_source_frame_is_read_in_its_protocol_and_the_scope_always_ends() {
     use crate::chat::{ChangeKind, FileChange, LineOrigin};
-    use crate::terminal_ipc::{PATCH_LINE_ORIGIN, decoding_before, write_frame};
+    use crate::terminal_ipc::{
+        PATCH_LINE_ORIGIN, decoding_before, decoding_from, read_frame, write_frame,
+    };
     let older = PATCH_LINE_ORIGIN - 1;
     let mut frame = Vec::new();
     write_frame(&mut frame, &("a.rs", ChangeKind::Updated, "+b\n")).unwrap();
-    let read = super::read_frame_from::<FileChange>(older, &mut frame.as_slice())
-        .unwrap()
-        .unwrap();
-    assert_eq!(read.lines, LineOrigin::Excerpt);
+    let read = |mut frame: &[u8]| decoding_from(older, || read_frame::<FileChange>(&mut frame));
+    let whole = read(&frame).unwrap().unwrap();
+    assert_eq!(whole.lines, LineOrigin::Excerpt);
     assert!(!decoding_before(PATCH_LINE_ORIGIN));
     // A frame cut short fails partway through decoding it.
     let cut = &frame[..frame.len() - 1];
-    assert!(super::read_frame_from::<FileChange>(older, &mut &cut[..]).is_err());
+    assert!(read(cut).is_err());
     assert!(!decoding_before(PATCH_LINE_ORIGIN));
     let mut garbage = Vec::new();
     write_frame(&mut garbage, &[0xffu8; 3]).unwrap();
-    assert!(super::read_frame_from::<FileChange>(older, &mut garbage.as_slice()).is_err());
+    assert!(read(&garbage).is_err());
     assert!(!decoding_before(PATCH_LINE_ORIGIN));
 }
 
@@ -53,7 +54,7 @@ fn a_source_frame_is_read_in_its_protocol_and_the_scope_always_ends() {
 #[test]
 fn a_request_is_written_in_the_sources_protocol() {
     use crate::chat::Launch;
-    use crate::terminal_ipc::{DRAFT_MODEL_IN_LAUNCH, PROTOCOL_VERSION, read_frame};
+    use crate::terminal_ipc::{DRAFT_MODEL_IN_LAUNCH, PROTOCOL_VERSION, decoding_from, read_frame};
     let launch = Launch {
         provider: crate::agent::Provider::Codex,
         recipe: crate::model::LaunchRecipe {
@@ -74,7 +75,7 @@ fn a_request_is_written_in_the_sources_protocol() {
     let older = DRAFT_MODEL_IN_LAUNCH - 1;
     let mut frame = Vec::new();
     super::write_frame_for(older, &mut frame, &launch).unwrap();
-    let read: Launch = super::read_frame_from(older, &mut frame.as_slice())
+    let read: Launch = decoding_from(older, || read_frame(&mut frame.as_slice()))
         .unwrap()
         .unwrap();
     assert_eq!(read.draft_model, None);

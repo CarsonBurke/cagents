@@ -3718,10 +3718,14 @@ fn run_chat_command(
                     })
                 })
             }
-            None => Err("The chat disconnected before this was sent.".into()),
+            None => Err(chat::client::CommandFailure {
+                failure: "The chat disconnected before this was sent.".into(),
+                fate: chat::client::Fate::NotTaken,
+            }),
         };
         let action = if prompt
-            && result.as_ref().err().is_some_and(|failure| {
+            && result.as_ref().err().is_some_and(|error| {
+                let failure = &error.failure;
                 failure.recovery == chat::Recovery::NotAdmitted
                     && failure.message == chat::failure::PARKED_BEFORE_INPUT
             }) {
@@ -3729,8 +3733,7 @@ fn run_chat_command(
         } else if matches!(result, Ok(true)) {
             Action::StopCameLate(target, id)
         } else {
-            let result = result.map(|_| ()).map_err(|failure| failure.message);
-            Action::CommandFinished(target, id, result)
+            Action::CommandFinished(target, id, result.map(|_| ()))
         };
         Message::ChatUi(action)
     })

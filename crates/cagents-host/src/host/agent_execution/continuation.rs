@@ -69,6 +69,7 @@ use std::{
 mod automation;
 pub(in crate::host) mod network;
 mod waits;
+pub(in crate::host) use crate::chat::failure::SETTINGS_ON_THE_WAY;
 pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
 pub(in crate::host) use waits::{
@@ -129,10 +130,6 @@ const TAKEN_OVER: &str =
 
 /// Why a conversation takes no message in a mode it wasn't in before.
 const MODE_NOT_RESTORED: &str = "This conversation's permission mode could not be set after it changed accounts. Choose a permission mode, then send again.";
-/// Why a conversation takes no settings while it is about to be given the ones
-/// it had.
-pub(in crate::host) const SETTINGS_ON_THE_WAY: &str =
-    "The conversation is starting again. Change its settings once it has.";
 /// Why a permission mode is refused that a later start wouldn't know of.
 const MODE_NOT_SAVED: &str =
     "The permission mode could not be saved, so it stays as it was. Choose it again.";
