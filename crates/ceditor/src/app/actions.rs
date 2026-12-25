@@ -623,7 +623,7 @@ impl Editor {
     }
 
     pub(super) fn untitled_text(&self, id: CardId) -> String {
-        if let Some(text) = self.tab(id).and_then(|tab| tab.runtime.editor_text()) {
+        if let Some(text) = self.tab(id).and_then(|tab| tab.runtime.written_text()) {
             return text;
         }
         self.untitled_scratch_path(id)

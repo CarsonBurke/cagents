@@ -1556,6 +1556,10 @@ struct EditorDocument {
     /// this one. See [`LoadedFile::source`].
     source: PathBuf,
     content: text_editor::Content<cosmic::Renderer>,
+    /// The byte order mark the file begins with, or nothing. The buffer, the
+    /// saved text and every position in them leave it out, and
+    /// [`EditorDocument::as_written`] puts it back.
+    mark: &'static str,
     saved_text: String,
     saved_history_revision: u64,
     saved_snapshot: text_editor::TextSnapshot,
@@ -1803,6 +1807,7 @@ fn file_name(path: &Path) -> Cow<'_, str> {
 
 /// A file's contents on disk, newer than the ones its buffer was loaded from.
 struct DiskVersion {
+    /// Its byte order mark included.
     text: String,
     disk_hash: blake3::Hash,
     device_revision: Option<crate::fs_safety::FileRevision>,

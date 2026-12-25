@@ -515,7 +515,7 @@ pub(crate) fn read_file_at(
             source,
             content: FileContent::Editable { text, .. },
         }) => unsaved::find(&worktree.join(source)).and_then(|unsaved| {
-            if unsaved.text == *text {
+            if without_byte_order_mark(&unsaved.text) == without_byte_order_mark(text) {
                 unsaved.discard();
                 return None;
             }
@@ -535,6 +535,14 @@ pub(crate) fn read_file_at(
         origin: ReadOrigin::Local(root),
         result,
     })
+}
+
+/// What some editors begin a file with to say that it is UTF-8.
+pub(crate) const BYTE_ORDER_MARK: &str = "\u{feff}";
+
+/// `text`, read from a file, as an editor shows it.
+pub(crate) fn without_byte_order_mark(text: &str) -> &str {
+    text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text)
 }
 
 pub(crate) fn load_file_at(
