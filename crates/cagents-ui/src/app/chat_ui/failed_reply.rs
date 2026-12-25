@@ -117,9 +117,14 @@ impl Runtime {
                 };
                 return Some(FailedReply { worked, request });
             }
+            // Codex compacts in a turn of its own, or before it records the
+            // message, so the message here may be one it has answered.
+            if chat::is_unfinished_compaction(item) {
+                return None;
+            }
             if chat::failure::provider_error_text(provider, item).is_some() {
                 reported = true;
-            } else if turn::renders(&item.content) {
+            } else if turn::renders(&item.content) && !chat::is_retry_notice(item) {
                 worked = true;
             }
         }
@@ -142,7 +147,9 @@ impl Runtime {
                 ) {
                     return None;
                 }
-                closing = Some(&reported.key);
+                // What the conversation says ended the turn comes before an
+                // error reported beside it.
+                closing.get_or_insert(&reported.key);
             }
         }
         // One of them holds the control; the others say what they are.
@@ -363,6 +370,8 @@ mod tests {
     use super::*;
 
     const OVERLOADED: &str = "API Error: 529 overloaded_error";
+    /// What Codex says of the same.
+    const AT_CAPACITY: &str = "Selected model is at capacity. Please try a different model.";
 
     fn asked(id: &str, body: &str) -> Arc<chat::Item> {
         item(format!("{id}:0"), chat::Role::User, text(body))
@@ -372,6 +381,21 @@ mod tests {
         let mut said = (*item(id, chat::Role::Assistant, text(body))).clone();
         assert!(chat::failure::mark_provider_error(provider, &mut said));
         Arc::new(said)
+    }
+
+    /// The row about reaching the model again, under a provider's `prefix`.
+    fn retry(prefix: &str, summary: &str) -> Arc<chat::Item> {
+        item(
+            format!("{prefix}1"),
+            chat::Role::System,
+            ItemContent::Delivery {
+                kind: chat::DeliveryKind::Notice,
+                from: String::new(),
+                sender: String::new(),
+                summary: summary.into(),
+                body: String::new(),
+            },
+        )
     }
 
     fn work() -> Arc<chat::Item> {
@@ -637,6 +661,32 @@ mod tests {
         );
     }
 
+    /// A file its device didn't receive is for the reader's own next message.
+    #[test]
+    fn a_file_waiting_for_its_device_does_not_go_with_try_again() {
+        let (mut app, card, target, _) = failed(
+            Provider::Claude,
+            vec![
+                asked("ask", "Tidy the notes"),
+                error(Provider::Claude, "error", OVERLOADED),
+            ],
+            Some(OVERLOADED),
+        );
+        assert!(offers(&app, card));
+        app.leave_attachment_unsent(card);
+        assert!(!offers(&app, card));
+        drop(app.handle_chat_ui(Action::TryAgain(target)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.attachment_inserts.unsent.is_some());
+        assert_eq!(runtime.composer.text().trim(), "");
+        assert!(sent(&app, card).is_empty());
+        let said = visible_text(&app, card).join("\n");
+        assert!(
+            said.contains("Send what you've written to continue."),
+            "{said}"
+        );
+    }
+
     /// The message went back to the composer, and the turn before it was
     /// answered.
     #[test]
@@ -654,6 +704,167 @@ mod tests {
             );
             assert!(!offers(&app, card));
         }
+    }
+
+    /// A Codex chat whose turn failed with `reported`, as the daemon publishes
+    /// it: at rest on Codex's error first, then with how the turn ended.
+    /// `standing` is the conversation's error by now.
+    fn failed_codex(
+        mut items: Vec<Arc<chat::Item>>,
+        reported: &str,
+        standing: &str,
+    ) -> (Cagents, CardId, Target) {
+        let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_earlier = false;
+            snapshot.turn_generation = 1;
+            snapshot.items = items.clone();
+            snapshot.detail = "Codex reported a system error".into();
+            snapshot.finished_at = chat::now_ms();
+        });
+        assert!(!offers(&app, card));
+        items.push(error(Provider::Codex, "codex-error:turn", reported));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = items;
+            snapshot.detail = chat::TURN_FAILED.into();
+            snapshot.error = Some(standing.into());
+        });
+        (app, card, target)
+    }
+
+    #[test]
+    fn a_failed_codex_reply_can_be_tried_again() {
+        let lost = || retry(chat::CODEX_RETRY_PREFIX, "Lost the connection");
+        for (done, kept, asks) in [
+            (vec![], "Your message is saved.", "Tidy the notes"),
+            (vec![lost()], "Your message is saved.", "Tidy the notes"),
+            (
+                vec![work(), lost()],
+                "Your message and the work so far are saved.",
+                CONTINUE,
+            ),
+        ] {
+            let mut items = vec![asked("ask", "Tidy the notes")];
+            items.extend(done);
+            let (mut app, card, target) = failed_codex(items, AT_CAPACITY, AT_CAPACITY);
+            assert!(offers(&app, card));
+            let said = visible_text(&app, card).join("\n");
+            assert_eq!(
+                said.matches("Codex is temporarily at capacity").count(),
+                1,
+                "{said}"
+            );
+            assert!(said.contains(kept), "{said}");
+            drop(app.handle_chat_ui(Action::TryAgain(target)));
+            drop(app.handle_chat_ui(Action::TryAgain(target)));
+            assert_eq!(sent(&app, card), [asks]);
+        }
+    }
+
+    /// Errors about something else, which replace the one that ended the turn.
+    const UNRELATED: [&str; 2] = [
+        "Turn off fast mode before selecting a Codex model that does not support it",
+        "Codex could not stop the subagent: it is gone",
+    ];
+
+    #[test]
+    fn an_unrelated_codex_error_does_not_take_over_a_failed_reply() {
+        for standing in UNRELATED {
+            let items = vec![asked("ask", "Tidy the notes")];
+            let (app, card, _) = failed_codex(items, AT_CAPACITY, standing);
+            assert!(offers(&app, card), "{standing}");
+            let runtime = chat_runtime(&app, card);
+            let holder = runtime
+                .failure_ui
+                .incidents
+                .iter()
+                .find(|incident| runtime.failed_reply_of(incident).is_some())
+                .unwrap();
+            assert!(holder.reported_in("codex-error:turn"), "{standing}");
+        }
+    }
+
+    #[test]
+    fn a_codex_limit_or_sign_in_keeps_its_own_way_on() {
+        let limit = chat::failure::codex_error_report(
+            chat::failure::CodexErrorCode::UsageLimit,
+            "You've hit your usage limit. Try again later.".into(),
+        );
+        let sign_in = chat::failure::codex_error_report(
+            chat::failure::CodexErrorCode::Unauthorized,
+            "Your session has ended.".into(),
+        );
+        for reported in [limit.as_str(), sign_in.as_str()] {
+            for standing in [reported, UNRELATED[0], UNRELATED[1]] {
+                let items = vec![asked("ask", "Tidy the notes")];
+                let (app, card, _) = failed_codex(items, reported, standing);
+                assert!(!offers(&app, card), "{reported} {standing}");
+            }
+        }
+    }
+
+    /// The conversation holds no report of a failure, so whatever stands as
+    /// its error, the message in it was answered or stopped.
+    #[test]
+    fn a_codex_error_that_did_not_end_the_reply_offers_nothing() {
+        let refused = format!("{}{AT_CAPACITY}", chat::CODEX_REFUSED_PREFIX);
+        for detail in ["", chat::TURN_INTERRUPTED, chat::TURN_FAILED] {
+            for error in [refused.as_str(), AT_CAPACITY, UNRELATED[0], UNRELATED[1]] {
+                let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+                publish(&mut app, target, &handle, |snapshot| {
+                    snapshot.has_earlier = false;
+                    snapshot.turn_generation = 1;
+                    snapshot.items = vec![asked("ask", "Tidy the notes"), work()];
+                    snapshot.detail = detail.into();
+                    snapshot.error = Some(error.into());
+                    snapshot.finished_at = chat::now_ms();
+                });
+                assert!(!offers(&app, card), "{detail:?} {error}");
+            }
+        }
+    }
+
+    /// Codex compacts before it records the reader's message, so what is here
+    /// may have been answered.
+    #[test]
+    fn a_codex_compaction_that_failed_is_not_a_failed_reply() {
+        for (status, offered) in [
+            (chat::ToolStatus::Stopped, false),
+            (chat::ToolStatus::Succeeded, true),
+        ] {
+            let compaction = item(
+                "compaction",
+                chat::Role::Assistant,
+                ItemContent::Tool {
+                    name: chat::COMPACT_CONTEXT.into(),
+                    input: String::new(),
+                    output: String::new(),
+                    status,
+                },
+            );
+            let lost = retry(chat::CODEX_RETRY_PREFIX, "Lost the connection");
+            let items = vec![asked("ask", "Tidy the notes"), work(), compaction, lost];
+            let (app, card, _) = failed_codex(items, AT_CAPACITY, AT_CAPACITY);
+            assert_eq!(offers(&app, card), offered, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_retry_oh_my_pi_reports_is_not_work() {
+        let (mut app, card, target, _) = failed(
+            Provider::Omp,
+            vec![
+                asked("ask", "Tidy the notes"),
+                retry(
+                    chat::OMP_RETRY_PREFIX,
+                    "The model didn't answer · retry 2 of 5",
+                ),
+                error(Provider::Omp, "error", OVERLOADED),
+            ],
+            None,
+        );
+        drop(app.handle_chat_ui(Action::TryAgain(target)));
+        assert_eq!(sent(&app, card), ["Tidy the notes"]);
     }
 
     #[test]

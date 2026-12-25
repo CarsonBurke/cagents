@@ -1576,7 +1576,15 @@ impl HostedTerminalHandle {
         self.try_command(ClientCommand::CopySelection { request, selection })
     }
 
+    /// Tells the daemon this view is out of sight. A view already hidden says
+    /// nothing: the daemon was told, or is when the connection next attaches.
+    /// One whose hide was refused is still visible here, so it is tried again.
     pub fn hide(&self) -> Result<(), TerminalSendError> {
+        if self.inner.published.desired_visibility() == TerminalVisibility::Hidden
+            && !self.inner.stop.is_requested()
+        {
+            return Ok(());
+        }
         self.try_command(ClientCommand::Visibility(TerminalVisibility::Hidden))?;
         self.inner.published.set_visible(false);
         Ok(())
@@ -1614,8 +1622,35 @@ impl HostedTerminalHandle {
     #[doc(hidden)]
     pub fn blocked_commands_for_test(terminal_id: TerminalId) -> (Self, impl FnOnce()) {
         let (commands, guard) = crossbeam_channel::bounded(0);
+        (
+            Self::without_worker_for_test(terminal_id, commands),
+            move || drop(guard),
+        )
+    }
+
+    /// Queues commands without a worker to take them. The closure returns the
+    /// request and query of the next search queued.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn queued_searches_for_test(
+        terminal_id: TerminalId,
+    ) -> (Self, impl Fn() -> Option<(u64, String)>) {
+        let (commands, queued) = crossbeam_channel::bounded(16);
+        (
+            Self::without_worker_for_test(terminal_id, commands),
+            move || {
+                queued.try_iter().find_map(|command| match command {
+                    ClientCommand::Search { request, query, .. } => Some((request, query)),
+                    _ => None,
+                })
+            },
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn without_worker_for_test(terminal_id: TerminalId, commands: Sender<ClientCommand>) -> Self {
         let (_, events) = crossbeam_channel::bounded(0);
-        let handle = Self {
+        Self {
             inner: Arc::new(HostedHandleInner {
                 terminal_id,
                 commands,
@@ -1624,8 +1659,7 @@ impl HostedTerminalHandle {
                 stop: Arc::new(WorkerStop::default()),
                 worker: Mutex::new(None),
             }),
-        };
-        (handle, move || drop(guard))
+        }
     }
 
     /// A stopped surface with an authenticated receipt for reducer fixtures.
@@ -2817,6 +2851,9 @@ fn serve_connection(
         // however long connecting took.
         *last = Instant::now();
     }
+    // Whoever paused as asked while the connection was down typed anew, and
+    // hears only now that it was held back too.
+    let mut held_untold = typing_held.is_some();
     let mut provisional_frames = VecDeque::new();
     let mut provisional_bytes = 0_usize;
     loop {
@@ -2930,6 +2967,8 @@ fn serve_connection(
                     published.typing_settled(1);
                     if matches!(command, ClientCommand::Paste(..)) {
                         published.hold_paste();
+                    } else if std::mem::take(&mut held_untold) {
+                        published.lose_typing();
                     }
                     continue;
                 }

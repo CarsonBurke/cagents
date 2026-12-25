@@ -45,6 +45,11 @@ otherwise retain its last frame. Missing representations remain empty results.
 A failed transfer also emits a clipboard failure event for the application's
 notice surface.
 
+The shell also discarded whether a write succeeded. `write_if_result` and
+`write_data_if_result` in iced_runtime report it to the task that wrote: a
+Wayland client without keyboard focus may not set the clipboard, and
+window_clipboard takes only text on X11 and macOS.
+
 The pinned shell kept an already-elapsed `WaitUntil` deadline whenever a later
 one was requested, because it always preferred the earlier deadline. A redraw
 scheduled with `RedrawRequest::At` while an older deadline was still the event
