@@ -53,10 +53,10 @@ pub fn lock_label(reason: Option<&str>) -> String {
         Some(reason) if reason.starts_with(CREATION_LOCK) => {
             "Locked by cagents while creating it".into()
         }
-        Some(reason) if reason.starts_with(REMOVAL_LOCK) => {
+        Some(reason) if reason.starts_with(REMOVAL_LOCK) && locked_for_removal(&reason) => {
             "Locked by cagents while deleting it".into()
         }
-        Some(reason) if reason.starts_with(RESTORE_LOCK) => {
+        Some(reason) if reason.starts_with(RESTORE_LOCK) && locked_for_removal(&reason) => {
             "Locked by cagents while restoring it".into()
         }
         Some(reason) => format!("Locked: {reason}"),
@@ -413,6 +413,15 @@ mod tests {
             (
                 "cagents is restoring this worktree (6f1c1f0e)",
                 "Locked by cagents while restoring it",
+            ),
+            // Somebody's own reason, which cagents never takes back.
+            (
+                "cagents is deleting this worktree too often",
+                "Locked: cagents is deleting this worktree too often",
+            ),
+            (
+                "cagents is restoring this worktree by hand",
+                "Locked: cagents is restoring this worktree by hand",
             ),
         ] {
             assert_eq!(lock_label(Some(reason)), label);
