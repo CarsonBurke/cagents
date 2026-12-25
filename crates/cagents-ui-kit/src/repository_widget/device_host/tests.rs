@@ -20,6 +20,8 @@ struct State {
     files: BTreeMap<PathBuf, Vec<u8>>,
     /// Bumped by every change, as a file's modification time is.
     version: i64,
+    /// Files whose permissions let nobody write them.
+    read_only: BTreeSet<PathBuf>,
     /// Each request's kind, in order.
     asked: Vec<String>,
     /// What the next save does besides answering: lose its answer, after
@@ -136,6 +138,9 @@ impl FixtureDevice {
 
     fn write(state: &mut State, request: &FileWriteRequest) -> FileWriteOutcome {
         assert_eq!(request.worktree, Path::new(WORKTREE));
+        if request.unless_read_only && state.read_only.contains(&request.path) {
+            return FileWriteOutcome::ReadOnly;
+        }
         let current = state.files.get(&request.path).cloned().unwrap_or_default();
         let disk_hash = *blake3::hash(&current).as_bytes();
         let SaveExpectation::Observed {
@@ -246,6 +251,7 @@ impl DeviceSession for FixtureDevice {
         };
         let fingerprint = Self::fingerprint(&state, &bytes);
         let revision = Self::file_revision(&state);
+        let read_only = state.read_only.contains(&read.path);
         if read
             .expected
             .is_some_and(|expected| expected != fingerprint)
@@ -262,6 +268,7 @@ impl DeviceSession for FixtureDevice {
             source: read.path,
             fingerprint,
             revision: (!state.legacy_reads).then_some(revision),
+            read_only,
             total: bytes.len() as u64,
             bytes: bytes[start..end].to_vec(),
         }))
@@ -388,6 +395,43 @@ async fn a_save_over_a_file_changed_on_the_device_is_a_conflict() {
     assert!(!runtime.is_dirty());
 }
 
+/// A file nobody may write is saved over only once the reader says so, as on
+/// this computer, and newer text in it is still a conflict then.
+#[tokio::test]
+async fn a_read_only_file_on_the_device_is_saved_only_when_told_to() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+    device.state().read_only.insert("notes.md".into());
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+    let protection = |runtime: &RepositoryRuntime| {
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("the buffer stays open");
+        };
+        document.write_protection
+    };
+
+    type_and_save(&mut runtime, card, false).await;
+    assert_eq!(device.file("notes.md"), "first\n");
+    assert_eq!(text(&runtime), "!first\n");
+    assert!(runtime.is_dirty());
+    assert_eq!(protection(&runtime), WriteProtection::Refused);
+
+    device.put("notes.md", "theirs\n");
+    let task = runtime.request_save(card, true);
+    settle(&mut runtime, task).await;
+    assert_eq!(device.file("notes.md"), "theirs\n");
+    assert_eq!(runtime.save_error(), Some(DEVICE_SAVE_CONFLICT));
+
+    let task = runtime.request_save(card, true);
+    settle(&mut runtime, task).await;
+    assert_eq!(device.file("notes.md"), "!first\n");
+
+    // The answer holds for as long as the file stays open.
+    type_and_save(&mut runtime, card, false).await;
+    assert_eq!(device.file("notes.md"), "!!first\n");
+    assert_eq!(protection(&runtime), WriteProtection::Allowed);
+}
+
 /// A save whose answer was lost is read back: one the device made is
 /// saved, and one it may or may not have made retains the buffer's
 /// revision until the reader sees a newer file.
@@ -421,6 +465,7 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
             disk_revision: Some(device.revision()),
             unconfirmed: Vec::new(),
             overwrite: false,
+            ask_if_read_only: true,
         },
     );
     assert_eq!(
@@ -450,6 +495,7 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
             disk_revision: Some(device.revision()),
             unconfirmed: Vec::new(),
             overwrite: false,
+            ask_if_read_only: true,
         },
     );
     assert_eq!(
@@ -477,6 +523,7 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
             disk_revision: Some(old_revision),
             unconfirmed: vec![(old_revision, blake3::hash(b"again\n"))],
             overwrite: false,
+            ask_if_read_only: true,
         },
     );
     assert!(
@@ -506,6 +553,7 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
             disk_revision: again.revision,
             unconfirmed: vec![(old_revision, blake3::hash(b"again\n"))],
             overwrite: false,
+            ask_if_read_only: true,
         },
     );
     assert!(matches!(refused.result, Ok(SaveOutcome::Conflict { .. })));
@@ -873,6 +921,7 @@ async fn device_images_above_8mib_use_the_dedicated_image_limit() {
                             changed: 1,
                         },
                         revision: None,
+                        read_only: false,
                         total: MAX_IMAGE_FILE_BYTES + 1,
                         bytes: b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec(),
                     }))

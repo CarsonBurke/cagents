@@ -333,6 +333,8 @@ pub enum Message {
     },
     TerminationRequested,
     CancelTransientWorkClose,
+    /// Closes the window whose panes and drafts couldn't be saved.
+    CloseWithoutSaving,
     ReturnToDeviceBeforeClose,
     ReturnToAutomationBeforeClose,
     DiscardAutomationAndClose(u64),
@@ -343,11 +345,6 @@ pub enum Message {
     DiscardUnsentChangesAndClose(u64),
     /// iced has removed a window, and winit has queued its destruction.
     WindowClosed(window::Id),
-    NewWindow,
-    NewWindowOpened {
-        saved: Result<SettingsSaved, String>,
-        result: Result<(), String>,
-    },
     /// What a read of the settings file found wrong with it, ahead of the
     /// settings it holds.
     SettingsFileChecked {

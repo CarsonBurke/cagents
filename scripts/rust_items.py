@@ -12,8 +12,8 @@ import re
 
 Item = collections.namedtuple("Item", "owner space name line conditional")
 # `owner` is where the name must be unique: ("module", "a::b"), ("enum", "a::E"),
-# ("struct", "a::S") or, for an inherent impl, ("impl", "a::b", "E"): E as named
-# in the file's module a::b. Its blocks may stand in any file of the crate.
+# ("struct", "a::S") or, for an inherent impl, ("impl", "a::b", "E"): E as written
+# in the file's module a::b, perhaps with a path. Its blocks may stand in any file of the crate.
 # `conditional`: a cfg may leave the item out, other than cfg(test), beside which
 # an item that is always there still counts twice.
 VISIBILITY = r"(?:pub(?:\([^)]*\))? )?"
@@ -24,7 +24,7 @@ TYPE = re.compile(VISIBILITY + r"(?:unsafe )?(struct|enum|union|type|trait|mod) 
 IMPL = re.compile(r"(?:unsafe )?impl\b")
 # An inherent impl of a type without parameters: `impl a::b::Name`. Blocks of a
 # type with parameters may be for different ones, which don't collide.
-INHERENT = re.compile(r"impl (?:\w+::)*(\w+)$")
+INHERENT = re.compile(r"impl ((?:\w+::)*\w+)$")
 FIELD = re.compile(VISIBILITY + r"(?:r#)?(\w+)\s*:")
 VARIANT = re.compile(r"([A-Z]\w*)\s*(?:[,({=]|$)")
 # How the last line of an item ends. Any other line with no bracket open will do.
@@ -148,6 +148,43 @@ def types(text, name):
     """The modules within the file that define a type NAME, whatever their cfg."""
     return {item.owner[1] for item in items(text)
             if item.owner[0] == "module" and item.space == "type" and item.name == name}
+
+
+@functools.lru_cache(maxsize=None)
+def imports(text):
+    """The paths that the file's own `use` lines import types from: {name: [path]}.
+    One below an attribute is left out, since a cfg may leave it out too."""
+    found = collections.defaultdict(list)
+    for use in re.finditer(rf"(?<!\]\n)^{VISIBILITY}use ([^;]+);", blanked(text), re.M):
+        around, path = [], ""  # The paths before each open brace, and the one being read.
+        for token in re.findall(r"\w+ as \w+|\w+|::|[{},]", use[1] + ","):
+            if token == "{":
+                around.append(path)
+            elif token in ("}", ","):
+                if name := re.search(r"(?:^|::)(?:\w+ as )?([A-Z]\w*)$", path):
+                    found[name[1]].append(path.partition(" as ")[0])
+                if token == "}":
+                    around.pop()
+                    path = ""
+                else:
+                    path = around[-1] if around else ""
+            else:
+                path += token
+    return found
+
+
+def imported(path, text, inner, name):
+    """The type that an impl for NAME is for in the file at PATH or its module INNER:
+    the module its `use` line names, or None, and what the type is called there."""
+    paths = imports(text).get(name, ()) if not inner else ()
+    if len(paths) != 1:  # As for a name written with a path, which no import is.
+        return None, name.rpartition("::")[2]
+    here, steps = [*filter(None, module(path).split("::"))], paths[0].split("::")
+    if steps[0] == "crate":
+        here = []
+    while steps[0] in ("crate", "self", "super"):
+        here = here[:-1] if steps.pop(0) == "super" else here
+    return "::".join([*here, *steps[:-1]]), steps[-1]
 
 
 def module(path, inner=""):
