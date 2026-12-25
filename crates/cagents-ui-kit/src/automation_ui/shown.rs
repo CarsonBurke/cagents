@@ -101,9 +101,11 @@ impl State {
         }
         let mut returning = self.returning.take()?;
         let to = &returning.to;
+        // Opening one leaves the runs of them all.
+        let automation = to.automation.filter(|_| !to.history);
         let (action, asked) = if to.history && !self.is_all_history() {
             (Action::AllHistory, None)
-        } else if let Some(id) = to.automation
+        } else if let Some(id) = automation
             && self.selected.as_ref().map(|selected| selected.id) != Some(id)
         {
             (Action::Select(id), Some(id))
@@ -114,7 +116,7 @@ impl State {
         } else {
             let form = to.form.as_ref()?;
             let action = match (form.automation, &form.builtin) {
-                (Some(id), _) if to.automation == Some(id) => Action::Edit,
+                (Some(id), _) if automation == Some(id) => Action::Edit,
                 (Some(_), _) => return None,
                 (None, None) => Action::New,
                 (None, Some(key)) => {

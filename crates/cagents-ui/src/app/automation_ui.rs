@@ -197,12 +197,16 @@ impl Cagents {
     /// Whether the automations themselves are in view: an Automations card
     /// showing its Commands tab shows the commands instead.
     pub(super) fn automations_visible(&self) -> bool {
-        !self.automation_ui.shows_commands()
-            && self.durable.cards.iter().any(|card| {
-                card.kind == CardKind::Automations
-                    && card.existence.is_open()
-                    && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-            })
+        !self.automation_ui.shows_commands() && self.automations_pane_visible()
+    }
+
+    /// Whether the Automations pane is in view, whichever of its tabs it shows.
+    fn automations_pane_visible(&self) -> bool {
+        self.durable.cards.iter().any(|card| {
+            card.kind == CardKind::Automations
+                && card.existence.is_open()
+                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
+        })
     }
 
     /// The projects a new automation can run in. Automations run on the

@@ -2860,8 +2860,9 @@ impl State {
     }
 
     /// The automation the user opened since the last call, if any: one they
-    /// selected, not one a poll read again, and not a selection held back
-    /// while they decide about an unsaved draft.
+    /// selected, not one a poll read again or that shows again after the
+    /// window's process was replaced, and not a selection held back while they
+    /// decide about an unsaved draft.
     pub fn take_opened(&mut self) -> Option<Uuid> {
         // One read behind the commands is seen once they are left.
         if self.shows_commands() {
@@ -2874,7 +2875,8 @@ impl State {
 
     /// The runs that failed or were cut off among those a page the user
     /// opened, or came back to, has just listed. Those that only join it while
-    /// it is open are left out: nobody need be looking then.
+    /// it is open are left out, as are those of a page that shows again after
+    /// the window's process was replaced: nobody need be looking then.
     pub fn take_listed_runs(&mut self) -> Vec<crate::model::RunId> {
         std::mem::take(&mut self.listed_runs)
     }
@@ -3496,7 +3498,7 @@ impl State {
                         self.rows.sort_by_key(|row| row.id);
                     }
                     self.selected = Some(*automation);
-                    if matches!(pending, Pending::Show { .. }) {
+                    if matches!(pending, Pending::Show { .. }) && !self.is_returning() {
                         self.opened = Some(id);
                     }
                     if matches!(pending, Pending::Save) {
@@ -3580,7 +3582,7 @@ impl State {
                     }
                     self.history_status = HistoryStatus::Loaded;
                     let refreshes = matches!(pending, Pending::RefreshHistory { .. });
-                    if std::mem::take(&mut self.returned) || !refreshes {
+                    if (std::mem::take(&mut self.returned) || !refreshes) && !self.is_returning() {
                         use crate::automations::FiringState::{Failed, Interrupted};
                         self.listed_runs.extend(
                             page.firings

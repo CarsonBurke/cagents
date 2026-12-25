@@ -1962,7 +1962,8 @@ impl Cagents {
         if matches!(
             self.palette.selected,
             None | Some(EntryIdentity::LoadCommandsAgain)
-        ) && self.selected_palette_index().is_none()
+        ) && !self.awaits_returning_entry()
+            && self.selected_palette_index().is_none()
             && !self.palette.matches.is_empty()
         {
             self.capture_first_palette_entry();

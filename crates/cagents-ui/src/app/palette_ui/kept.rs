@@ -71,6 +71,19 @@ impl Cagents {
         shown.chain(self.reveal_palette_selection())
     }
 
+    /// Whether the result to highlight again may yet be listed. A saved
+    /// command would be, once they are read.
+    pub(super) fn awaits_returning_entry(&self) -> bool {
+        let read = matches!(self.commands.catalog, crate::command_ui::Catalog::Read);
+        (self.palette.returning.as_deref()).is_some_and(|returning| {
+            let command = matches!(
+                RecentKey::parse(returning),
+                Some(RecentKey::SavedCommand(_))
+            );
+            !(command && read)
+        })
+    }
+
     /// Highlights the result that was as the window's last process ended, once
     /// it is listed.
     pub(super) fn highlight_returning_entry(&mut self) {

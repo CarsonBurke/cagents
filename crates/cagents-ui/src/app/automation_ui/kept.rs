@@ -28,11 +28,12 @@ impl Cagents {
         }
     }
 
-    /// Goes on showing what the pane showed in the window's last process. That
-    /// is read from the daemon, and a form copies the accounts and projects it
-    /// offers as it opens.
+    /// Goes on showing what the pane showed in the window's last process, once
+    /// it is in view. That is read from the daemon, and a form copies the
+    /// accounts and projects it offers as it opens.
     pub(in crate::app) fn return_to_automations(&mut self) -> Option<Task<Message>> {
         if !(self.automation_ui.is_returning() || self.commands.pane.is_returning())
+            || !self.automations_pane_visible()
             || !self.notification_ui.has_bound_host()
             || !self.account_ui.registry_ready
             || self.sidebar_model.data_state == sidebar::SidebarDataState::Loading
