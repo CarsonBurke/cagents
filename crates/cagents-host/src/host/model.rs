@@ -75,7 +75,7 @@ pub(super) use execution::{
 };
 pub(in crate::host) use late_sync::LateSync;
 pub(super) use limit_waits::{
-    AutomationWait, KeptSettings, LimitWait, Unsaid, WaitPhase, WaitsFor,
+    AutomationWait, KeptSettings, LimitWait, Moved, Unsaid, WaitPhase, WaitsFor,
 };
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};

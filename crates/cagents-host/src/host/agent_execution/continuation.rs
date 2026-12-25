@@ -48,7 +48,8 @@ use crate::{
     host::{
         chat::Availability,
         model::{
-            Cause, HeldRun, KeptSettings as Kept, LimitWait, Registry, Unsaid, WaitPhase, WaitsFor,
+            Cause, HeldRun, KeptSettings as Kept, LimitWait, Moved, Registry, Unsaid, WaitPhase,
+            WaitsFor,
         },
         state::LinedUp,
         unfinished::{self, Who},
@@ -1286,10 +1287,8 @@ impl Pick {
 struct Choice {
     account: Account,
     left: AccountId,
-    /// When that one is back, where that is known.
-    back: Option<u64>,
     /// What to tell the reader.
-    notice: String,
+    moved: Box<Moved>,
     /// The capacity it was chosen by, unless the person chose it.
     score: Option<CapacityScore>,
     reservation: account_selection::ReservationGuard,
@@ -1589,21 +1588,19 @@ impl<'a> Attempt<'a> {
                     accounts,
                     reservation,
                 } = account_selection::take(self.host, &work, unattended).ok()?;
-                let notice = notice(
-                    accounts.label(&account),
-                    accounts.label(current),
-                    automation.map_or(Cause::Usage, |automation| automation.cause),
-                    own_back.and_then(|at| i64::try_from(at / 1000).ok()),
-                    &Calendar::now(),
-                );
+                let moved = Moved {
+                    to: accounts.label(&account).map(str::to_owned),
+                    from: accounts.label(current).map(str::to_owned),
+                    left: automation.map_or(Cause::Usage, |automation| automation.cause),
+                    back_ms: own_back,
+                };
                 let old = account
                     .cache_key()
                     .is_some_and(|key| !accounts.freshly_read(&key));
                 let choice = Choice {
                     account,
                     left: current.id(),
-                    back: own_back,
-                    notice,
+                    moved: moved.into(),
                     score,
                     reservation,
                 };
@@ -1711,7 +1708,6 @@ impl<'a> Attempt<'a> {
             let Selected {
                 account, decision, ..
             } = room.selected;
-            let (to, from) = (accounts.label(&account), accounts.label(current));
             let limit = self.begin.limit.as_ref();
             let back = limit
                 .and_then(|limit| limit.resets_at)
@@ -1719,13 +1715,12 @@ impl<'a> Attempt<'a> {
                 .map(|at| at.saturating_mul(1000))
                 .or_else(|| accounts.back(current, room.model, room.effort))
                 .filter(|at| *at > accounts.now());
-            let notice = notice(
-                to,
-                from,
-                pick.left,
-                back.and_then(|at| i64::try_from(at / 1000).ok()),
-                &Calendar::now(),
-            );
+            let moved = Moved {
+                to: accounts.label(&account).map(str::to_owned),
+                from: accounts.label(current).map(str::to_owned),
+                left: pick.left,
+                back_ms: back,
+            };
             let reservation = routing.reserve(
                 &account,
                 accounts.proposal().autonomous,
@@ -1735,8 +1730,7 @@ impl<'a> Attempt<'a> {
             Choice {
                 account,
                 left: current.id(),
-                back,
-                notice,
+                moved: moved.into(),
                 score: None,
                 reservation,
             }
@@ -1865,7 +1859,10 @@ impl<'a> Attempt<'a> {
             // Saved before anything changes, so that no daemon takes it back
             // to an account that is still out.
             _ => {
-                let back = choice.back.unwrap_or_else(|| after(now(), UNKNOWN_RESET));
+                let back = choice
+                    .moved
+                    .back_ms
+                    .unwrap_or_else(|| after(now(), UNKNOWN_RESET));
                 if let Err(error) = with_registry(self.host, |registry| {
                     registry.leave_account(lineage, &choice.left, back, now())
                 }) {
@@ -1944,13 +1941,16 @@ impl<'a> Attempt<'a> {
             _ if self.wait.waits_for_usage() => chat::CONTINUE_ON_ACCOUNT,
             _ => chat::CONTINUE_ELSEWHERE,
         };
-        let prompt = chat::continue_on_account(&choice.notice, why, ended_commands);
+        let unsaid = Unsaid {
+            account: choice.account.id(),
+            moved: *choice.moved,
+            why: why.into(),
+            ended: ended_commands,
+        };
+        let prompt = unsaid.prompt();
         self.wait.session = started.clone();
         self.wait.on = Some(choice.account.id());
-        self.wait.unsaid = Some(Unsaid {
-            account: choice.account.id(),
-            prompt: prompt.clone(),
-        });
+        self.wait.unsaid = Some(unsaid);
         self.went_on(&choice.account, choice.left, choice.score);
         // Saved before it is asked, so that whoever asks it later says so too.
         let asked = match self.save_arrival() {
@@ -2050,7 +2050,7 @@ impl<'a> Attempt<'a> {
         self.hold_mail(chat);
         let moved = self.wait.unsaid_on(self.wait.on.as_ref());
         let prompt = match (moved, self.wait.automation) {
-            (Some(unsaid), _) => unsaid.prompt.clone(),
+            (Some(unsaid), _) => unsaid.prompt(),
             (None, Some(automation)) => automation.prompt().into(),
             (None, None) => chat::CONTINUE_PAST_LIMIT.into(),
         };
@@ -3694,32 +3694,37 @@ impl Drop for First<'_> {
     }
 }
 
-/// The line that says what happened: where the conversation goes on, and until
-/// when the account it left is out. The conversation's provider receives it,
-/// so it names accounts only as the reader named them, never by their e-mail.
-fn notice(
-    to: Option<&str>,
-    from: Option<&str>,
-    cause: Cause,
-    back: Option<i64>,
-    calendar: &Calendar,
-) -> String {
-    let to = to.unwrap_or("another account");
-    let from = from.unwrap_or("The last one");
-    match cause {
-        Cause::Usage => {}
-        Cause::SignIn => return format!("Continued on {to}. {from} is signed out."),
-        Cause::Capacity => {
-            return format!("Continued on {to}. {from} had no capacity for the model.");
-        }
+impl Unsaid {
+    /// The prompt that says so as things are now: the account it left can be
+    /// back by the time it is asked.
+    fn prompt(&self) -> String {
+        let notice = self.moved.notice(&Calendar::now());
+        chat::continue_on_account(&notice, &self.why, self.ended)
     }
-    let until = back
-        .and_then(|at| u64::try_from(at).ok())
-        .and_then(|at| timestamp_ms(at.saturating_mul(1000)))
-        .and_then(|at| calendar.until(at));
-    match until {
-        Some(until) => format!("Continued on {to}. {from} is out until {until}."),
-        None => format!("Continued on {to}. {from} is out."),
+}
+
+impl Moved {
+    /// The line that says what happened: where the conversation goes on, and
+    /// until when the account it left is out. The conversation's provider
+    /// receives it, so it names accounts only as the reader named them, never
+    /// by their e-mail.
+    fn notice(&self, calendar: &Calendar) -> String {
+        let to = self.to.as_deref().unwrap_or("another account");
+        let from = self.from.as_deref().unwrap_or("The last one");
+        match self.left {
+            Cause::Usage => {}
+            Cause::SignIn => return format!("Continued on {to}. {from} is signed out."),
+            Cause::Capacity => {
+                return format!("Continued on {to}. {from} had no capacity for the model.");
+            }
+        }
+        let Some(back) = self.back_ms.and_then(timestamp_ms) else {
+            return format!("Continued on {to}. {from} is out.");
+        };
+        match calendar.until(back) {
+            Some(until) => format!("Continued on {to}. {from} is out until {until}."),
+            None => format!("Continued on {to}. {from} was out."),
+        }
     }
 }
 

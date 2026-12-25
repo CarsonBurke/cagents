@@ -116,13 +116,29 @@ pub(in crate::host) struct LimitWait {
     pub unsaid: Option<Unsaid>,
 }
 
-/// The prompt that says where a conversation went on and why, until it is
+/// What the prompt says of where a conversation went on and why, until it is
 /// sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::host) struct Unsaid {
     /// The account it moved to. Under any other, the prompt isn't true.
     pub account: AccountId,
-    pub prompt: String,
+    pub moved: Moved,
+    /// What it is asked, for the reason it moved.
+    pub why: String,
+    /// How many commands in the background the move ended.
+    pub ended: usize,
+}
+
+/// A move, as its reader is told of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::host) struct Moved {
+    /// The reader's names for the account it moved to and the one it left.
+    pub to: Option<String>,
+    pub from: Option<String>,
+    /// Why it left that one.
+    pub left: Cause,
+    /// When that one is back, where that is known.
+    pub back_ms: Option<u64>,
 }
 
 /// What an automation's run waits for, which can be more than usage.

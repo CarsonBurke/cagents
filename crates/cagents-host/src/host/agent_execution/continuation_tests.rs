@@ -4092,6 +4092,32 @@ fn a_prompt_refused_after_a_move_still_says_where_the_run_went() {
     );
 }
 
+/// The account it left can be back by the time it is asked, and is then said to
+/// be out no more.
+#[test]
+fn a_run_asked_after_the_reset_is_not_told_a_time_that_has_passed() {
+    if isolated("host::agent_execution::continuation::tests::a_run_asked_after_the_reset_is_not_told_a_time_that_has_passed").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent.takes_prompts(false);
+    let run = agent.submit("USAGE_LIMIT");
+    agent.chat.failed_once();
+    agent.chat.change_wait(|wait| {
+        wait.unsaid.as_mut().unwrap().moved.back_ms = Some(now() - 1_000);
+    });
+    agent.takes_prompts(true);
+    agent.chat.look_now();
+    agent.chat.scan();
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    let prompts = agent.chat.prompts();
+    let [_, _, on] = prompts.as_slice() else {
+        panic!("it is asked once: {prompts:?}");
+    };
+    assert!(on.contains("Continued on Work. Personal was out."), "{on}");
+}
+
 /// The account it moved to ran out before it was asked there, and can't be read
 /// any more. It would only refuse the prompt before its own reset.
 #[test]
@@ -4937,18 +4963,36 @@ fn a_run_ends_at_the_limit_where_nothing_would_decide_how_it_goes_on() {
 #[test]
 fn the_notice_names_accounts_only_as_the_reader_does() {
     let calendar = Calendar::now();
+    let moved = Moved {
+        to: Some("Work".into()),
+        from: Some("Personal".into()),
+        left: Cause::Usage,
+        back_ms: None,
+    };
     assert_eq!(
-        notice(
-            Some("Work"),
-            Some("Personal"),
-            Cause::Usage,
-            None,
-            &calendar
-        ),
+        moved.notice(&calendar),
         "Continued on Work. Personal is out."
     );
+    let back = |at| Moved {
+        back_ms: Some(at),
+        ..moved.clone()
+    };
+    let ahead = back(now() + 48 * 3_600_000).notice(&calendar);
+    assert!(
+        ahead.starts_with("Continued on Work. Personal is out until "),
+        "{ahead}"
+    );
     assert_eq!(
-        notice(None, None, Cause::Usage, None, &calendar),
+        back(now() - 1_000).notice(&calendar),
+        "Continued on Work. Personal was out."
+    );
+    let unnamed = Moved {
+        to: None,
+        from: None,
+        ..moved
+    };
+    assert_eq!(
+        unnamed.notice(&calendar),
         "Continued on another account. The last one is out."
     );
 }

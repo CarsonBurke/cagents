@@ -94,13 +94,19 @@ fn a_wait_keeps_what_its_move_is_to_say() {
     let mut wait = stopped(HOUR);
     wait.unsaid = Some(Unsaid {
         account: work.clone(),
-        prompt: "Continued on Work.".into(),
+        moved: Moved {
+            to: Some("Work".into()),
+            from: None,
+            left: Cause::Usage,
+            back_ms: Some(2 * HOUR),
+        },
+        why: "Continue.".into(),
+        ended: 1,
     });
     let wait = registry.follow_limit_stop(wait).unwrap();
     let saved = registry.limit_wait(wait.lineage).unwrap().unwrap();
     assert_eq!(saved, wait);
-    let said = saved.unsaid_on(Some(&work)).map(|unsaid| &*unsaid.prompt);
-    assert_eq!(said, Some("Continued on Work."));
+    assert_eq!(saved.unsaid_on(Some(&work)), wait.unsaid.as_ref());
     assert_eq!(saved.unsaid_on(Some(&elsewhere)), None);
     assert_eq!(saved.unsaid_on(None), None);
 
