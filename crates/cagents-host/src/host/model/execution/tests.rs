@@ -7273,7 +7273,6 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
         refuse.contains("interrupted without proof of its outcome"),
         "{refuse}"
     );
-    assert!(refuse.contains(&format!("--acknowledge-interrupted {}", interrupted.id)));
 
     let submit = |registry: &mut Registry, origin: &Origin, acknowledges| {
         registry.submit_agent_with_spec(
@@ -7301,6 +7300,14 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     );
     assert_eq!(registry.standing_agent_run(agent).unwrap(), interrupted);
     registry.bind_agent(agent, None, pending).unwrap();
+    let refuse = registry
+        .submit_agent(&Origin::User, &request, 15)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refuse.contains(&format!("--acknowledge-interrupted {}", interrupted.id)),
+        "{refuse}"
+    );
 
     // Both a discarded queued run and the slot transfer wait for the
     // continuation to commit successfully.

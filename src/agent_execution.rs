@@ -1262,7 +1262,7 @@ impl Operation {
 }
 
 /// An open agent and its standing run: its unacknowledged interruption,
-/// when one blocks work and holds a slot, or its latest run.
+/// when one blocks work, or its latest run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub agent: Agent,
