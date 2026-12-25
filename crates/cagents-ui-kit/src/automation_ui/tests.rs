@@ -912,6 +912,61 @@ fn runs_behind_an_open_run_are_seen_once_it_is_closed_after_coming_back() {
     }
 }
 
+/// The run may have ended while it was open, which the list behind it was not
+/// told of.
+#[test]
+fn a_run_history_is_read_again_after_a_run_opened_from_it_was_polled() {
+    let owner = automation();
+    let mut state = State {
+        run: Some(run_of(&owner)),
+        history_status: HistoryStatus::Loaded,
+        ..Default::default()
+    };
+    state.set_section(Section::RunHistory);
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+        panic!("run read expected");
+    };
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::Detail(Box::new(run_of(&owner))))),
+    });
+    assert!(state.update(Action::CloseRun).is_none());
+    assert!(state.read_owed());
+    assert!(matches!(
+        state.update(Action::Tick),
+        Some(Effect::Request {
+            request: Request::History {
+                id: None,
+                before: None,
+                ..
+            },
+            ..
+        })
+    ));
+}
+
+/// A poll had already counted the change it was reading as read.
+#[test]
+fn a_poll_let_go_for_an_opened_automation_is_owed_again() {
+    let owner = automation();
+    let mut state = State {
+        selected: Some(owner.clone()),
+        ..Default::default()
+    };
+    state.changed = true;
+    assert!(state.update(Action::Tick).is_some());
+    assert!(!state.changed);
+    state.make_way();
+    assert!(state.read_owed());
+    assert!(matches!(
+        state.update(Action::Select(owner.id)),
+        Some(Effect::Request {
+            request: Request::Show { .. },
+            ..
+        })
+    ));
+}
+
 #[test]
 fn authoritative_list_outcomes_retire_earlier_detail_fences() {
     use crate::automations::FiringState;
@@ -4158,6 +4213,34 @@ fn archived_accounts_remain_editable_only_for_their_existing_automation() {
     assert!(state.draft.as_ref().unwrap().accounts.is_empty());
 }
 
+#[test]
+fn restoring_a_built_in_keeps_the_archived_account_it_uses() {
+    let (mut state, mut existing) = editing(None, None);
+    state.update(Action::CancelEdit);
+    existing.definition = builtin::default(
+        builtin::PERMISSION_REVIEWER,
+        existing.definition.agent.target.clone(),
+    )
+    .unwrap();
+    let archived = account("Archived login", existing.definition.agent.provider);
+    existing.definition.agent.account = Some(archived.id.clone());
+    state.selected = Some(existing);
+    state.set_archived_accounts(vec![archived.clone()]);
+    state.update(Action::RestoreDefault);
+    assert_eq!(selected_account(&state), "Archived login");
+    assert_eq!(
+        state
+            .draft
+            .as_ref()
+            .unwrap()
+            .definition(&state.models)
+            .unwrap()
+            .agent
+            .account,
+        Some(archived.id)
+    );
+}
+
 /// An automation saved before accounts were picked for it says where its runs
 /// may leave the one it names, and keeps it so until someone picks one.
 #[test]
@@ -7091,6 +7174,17 @@ fn cancellation_notice_retires_only_when_accepted_navigation_leaves_its_run() {
             crate::automations::FiringState::Running
         );
     }
+    // Once the run has ended, its own state says how.
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+        panic!("read the same run")
+    };
+    let mut ended = first.clone();
+    ended.firing.state = crate::automations::FiringState::Cancelled;
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::Detail(Box::new(ended)))),
+    });
+    assert!(state.notice.is_none());
     for action in [
         Action::Run(other.firing.id),
         Action::InspectRun(other.run.as_ref().unwrap().id),
