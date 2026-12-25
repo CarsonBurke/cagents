@@ -41,6 +41,7 @@ pub mod conversion;
 pub mod frame_pacing;
 pub mod handoff;
 pub mod platform_specific;
+pub mod recovery;
 pub mod visibility;
 
 mod error;
@@ -1016,6 +1017,7 @@ async fn run_instance<P>(
     let mut is_window_opening = !is_daemon;
 
     let mut compositor = None;
+    let mut recovery = recovery::Recovery::default();
     let mut events = Vec::new();
     let mut messages = Vec::new();
     let mut actions = 0;
@@ -1245,9 +1247,73 @@ async fn run_instance<P>(
             Event::NewEvents(event::StartCause::ResumeTimeReached {
                 ..
             }) => {
-                window_manager.request_due_redraws(Instant::now());
+                if recovery.is_due(Instant::now()) {
+                    // The graphics device was lost. Another takes its place,
+                    // and every window draws again. Until then each shows
+                    // its last frame and works on.
+                    match window_manager.first().map(|window| window.raw.clone())
+                    {
+                        None => {
+                            // The next window makes its own.
+                            recovery::discard(compositor.take());
+                            recovery.restored(Instant::now());
+                        }
+                        Some(raw) => {
+                            // A window can belong to one swapchain at a time.
+                            for (_id, window) in window_manager.iter_mut() {
+                                recovery::discard(window.surface.take());
+                            }
 
-                if let Some(redraw_at) = window_manager.redraw_at() {
+                            match create_compositor::<P>(
+                                raw,
+                                CreateCompositor {
+                                    proxy: &proxy,
+                                    runtime: &mut runtime,
+                                    display_handle: &display_handle,
+                                    graphics_settings: &graphics_settings,
+                                    default_fonts: &default_fonts,
+                                },
+                            )
+                            .await
+                            {
+                                Ok(mut replacement) => {
+                                    for (_id, window) in
+                                        window_manager.iter_mut()
+                                    {
+                                        window.replace_graphics(
+                                            &mut replacement,
+                                        );
+                                        // Not asked of the window system: it
+                                        // may hold a redraw until it has shown
+                                        // the frame that was never presented.
+                                        control_sender
+                                            .start_send(Control::Winit(
+                                                window.raw.id(),
+                                                WindowEvent::RedrawRequested,
+                                            ))
+                                            .expect("Send redraw event");
+                                    }
+                                    recovery::discard(
+                                        compositor.replace(replacement),
+                                    );
+                                    recovery.restored(Instant::now());
+                                    log::info!("Graphics restored");
+                                }
+                                Err(error) => {
+                                    log::error!(
+                                        "Could not restore graphics: {error}"
+                                    );
+                                    recovery.failed(Instant::now());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                window_manager.request_due_redraws(Instant::now());
+                if let Some(redraw_at) =
+                    recovery.sooner(window_manager.redraw_at())
+                {
                     let _ = control_sender.start_send(Control::ChangeFlow(
                         ControlFlow::WaitUntil(redraw_at),
                     ));
@@ -1276,6 +1342,11 @@ async fn run_instance<P>(
                 window.redraw_requested = false;
                 // This frame is the one a paced animation was waiting for.
                 window.frame_started();
+
+                if recovery.is_waiting() {
+                    window.needs_draw = true;
+                    continue;
+                }
 
                 if !window.state.is_ready() {
                     control_sender
@@ -1356,11 +1427,13 @@ async fn run_instance<P>(
                         layout_span.finish();
                     }
 
-                    current_compositor.configure_surface(
-                        &mut window.surface,
-                        physical_size.width,
-                        physical_size.height,
-                    );
+                    if let Some(surface) = &mut window.surface {
+                        current_compositor.configure_surface(
+                            surface,
+                            physical_size.width,
+                            physical_size.height,
+                        );
+                    }
 
                     window.surface_version = window.state.surface_version();
                 }
@@ -1582,13 +1655,16 @@ async fn run_instance<P>(
 
                 let present_span = debug::present(id);
                 graphics::present::begin();
-                let presented = current_compositor.present(
-                    &mut window.renderer,
-                    &mut window.surface,
-                    window.state.viewport(),
-                    window.state.background_color(),
-                    || window.raw.pre_present_notify(),
-                );
+                let presented = match &mut window.surface {
+                    Some(surface) => current_compositor.present(
+                        &mut window.renderer,
+                        surface,
+                        window.state.viewport(),
+                        window.state.background_color(),
+                        || window.raw.pre_present_notify(),
+                    ),
+                    None => Err(compositor::SurfaceError::Lost),
+                };
                 graphics::present::end();
                 match presented {
                     Ok(()) => {
@@ -1599,9 +1675,20 @@ async fn run_instance<P>(
                         }
                     }
                     Err(error) => match error {
-                        compositor::SurfaceError::OutOfMemory => {
-                            // This is an unrecoverable error.
-                            panic!("{error:?}");
+                        compositor::SurfaceError::OutOfMemory
+                        | compositor::SurfaceError::DeviceLost => {
+                            present_span.finish();
+
+                            log::error!("Graphics stopped: {error}");
+                            window.needs_draw = true;
+                            recovery.lost(Instant::now());
+                            if let Some(retry_at) = recovery.sooner(None) {
+                                let _ = control_sender.start_send(
+                                    Control::ChangeFlow(
+                                        ControlFlow::WaitUntil(retry_at),
+                                    ),
+                                );
+                            }
                         }
                         compositor::SurfaceError::Outdated
                         | compositor::SurfaceError::Lost => {
@@ -1611,15 +1698,18 @@ async fn run_instance<P>(
                             let physical_size = window.state.physical_size();
 
                             if error == compositor::SurfaceError::Lost {
-                                window.surface = current_compositor
-                                    .create_surface(
+                                // The old one goes first: a window can
+                                // belong to one swapchain at a time.
+                                recovery::discard(window.surface.take());
+                                window.surface =
+                                    Some(current_compositor.create_surface(
                                         window.raw.clone(),
                                         physical_size.width,
                                         physical_size.height,
-                                    );
-                            } else {
+                                    ));
+                            } else if let Some(surface) = &mut window.surface {
                                 current_compositor.configure_surface(
-                                    &mut window.surface,
+                                    surface,
                                     physical_size.width,
                                     physical_size.height,
                                 );
@@ -2042,7 +2132,9 @@ async fn run_instance<P>(
 
                 window_manager.request_due_redraws(Instant::now());
                 window_manager.input_handled();
-                if let Some(redraw_at) = window_manager.redraw_at() {
+                if let Some(redraw_at) =
+                    recovery.sooner(window_manager.redraw_at())
+                {
                     let _ = control_sender.start_send(Control::ChangeFlow(
                         ControlFlow::WaitUntil(redraw_at),
                     ));
@@ -2740,7 +2832,7 @@ where
                 }
 
                 if window_manager.is_empty() && !is_daemon {
-                    *compositor = None;
+                    recovery::discard(compositor.take());
                 }
             }
             window::Action::GetOldest(channel) => {

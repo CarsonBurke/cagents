@@ -1,4 +1,8 @@
 //! Connect a window with a renderer.
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use wgpu::Backends;
 
 use crate::core::{Color, Size};
@@ -25,7 +29,65 @@ pub struct Compositor {
     engine: Engine,
     /// The longest side of a texture, and so of a surface, the device takes.
     max_dimension: u32,
+    health: Health,
     settings: Settings,
+}
+
+/// Whether a device still works.
+///
+/// cagents: wgpu ends the application on an error nobody handles, so running
+/// out of video memory or a driver reset closed every window. The errors are
+/// noted here instead, and presenting then answers
+/// [`compositor::SurfaceError::DeviceLost`], for which the shell starts over
+/// with another device.
+#[derive(Debug, Clone, Default)]
+struct Health(Arc<AtomicBool>);
+
+impl Health {
+    /// Follows `device` from now on.
+    fn of(device: &wgpu::Device) -> Self {
+        let health = Self::default();
+
+        // wgpu may hold its locks as it calls these, so they only take note.
+        device.on_uncaptured_error(Arc::new({
+            let health = health.clone();
+            move |error: wgpu::Error| health.lose(&error.to_string())
+        }));
+        device.set_device_lost_callback({
+            let health = health.clone();
+            move |_reason, message| health.lose(&message)
+        });
+
+        health
+    }
+
+    fn is_lost(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Notes that the device can no longer be used. Whatever fails after the
+    /// first error follows from it, so only the first is logged.
+    fn lose(&self, reason: &str) {
+        if !self.0.swap(true, Ordering::AcqRel) {
+            log::error!("The graphics device was lost: {reason}");
+        }
+    }
+
+    /// Runs `work`, which uses the device. wgpu can't report every failure:
+    /// memory it could not map panics where it is written to. Returns `None`
+    /// if that happened.
+    fn guard<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
+        // Nothing `work` touched is used again: the device is lost, and its
+        // renderers with it. Only the fonts outlive them.
+        let done = catch_unwind(AssertUnwindSafe(work)).ok();
+
+        if done.is_none() {
+            self.lose("a panic while using it");
+            graphics::text::font_system().clear_poison();
+        }
+
+        done
+    }
 }
 
 /// A compositor error.
@@ -43,6 +105,9 @@ pub enum Error {
     /// No device request succeeded.
     #[error("no device request succeeded: {0:?}")]
     RequestDeviceFailed(Vec<(wgpu::Limits, wgpu::RequestDeviceError)>),
+    /// The device failed before anything was drawn with it.
+    #[error("the graphics device was lost while it was set up")]
+    DeviceLost,
 }
 
 impl From<Error> for graphics::Error {
@@ -97,11 +162,18 @@ impl Compositor {
         // and NVIDIA's might power on the GPU in hybrid setups, causing severe
         // delays. If the driver finds no matching adapter, the fallback below
         // makes a second instance with every driver.
+        //
+        // Only the first request chooses, though. A later one replaces a lost
+        // device, when other threads run whose C code may read the
+        // environment as it changes. Loading every driver then costs time.
+        static REQUESTED: AtomicBool = AtomicBool::new(false);
+        let chooses_drivers = !REQUESTED.swap(true, Ordering::Relaxed);
         #[cfg(wayland_platform)]
         let mut selected_drivers = false;
         #[cfg(wayland_platform)]
-        if std::env::var_os("__NV_PRIME_RENDER_OFFLOAD")
-            .is_none_or(|var| var == "0")
+        if chooses_drivers
+            && std::env::var_os("__NV_PRIME_RENDER_OFFLOAD")
+                .is_none_or(|var| var == "0")
             && std::env::var_os("WGPU_ADAPTER_NAME").is_none()
             && std::env::var("WGPU_POWER_PREF").as_deref() != Ok("high")
         {
@@ -142,8 +214,10 @@ impl Compositor {
 
         log::info!("{settings:#?}");
 
-        unsafe {
-            std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
+        if chooses_drivers {
+            unsafe {
+                std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
+            }
         }
         #[cfg(wayland_platform)]
         if selected_drivers {
@@ -350,14 +424,21 @@ impl Compositor {
                 Ok((device, queue)) => {
                     let max_dimension =
                         device.limits().max_texture_dimension_2d;
-                    let engine = Engine::new(
-                        &adapter,
-                        device,
-                        queue,
-                        format,
-                        settings.antialiasing,
-                        shell,
-                    );
+                    let health = Health::of(&device);
+                    let engine = health.guard(|| {
+                        Engine::new(
+                            &adapter,
+                            device,
+                            queue,
+                            format,
+                            settings.antialiasing,
+                            shell,
+                        )
+                    });
+                    let Some(engine) = engine.filter(|_| !health.is_lost())
+                    else {
+                        return Err(Error::DeviceLost);
+                    };
 
                     return Ok(Compositor {
                         instance,
@@ -367,6 +448,7 @@ impl Compositor {
                         opaque_supported,
                         engine,
                         max_dimension,
+                        health,
                         settings,
                     });
                 }
@@ -397,7 +479,8 @@ pub async fn new<W: compositor::Window + Clone>(
 /// Elsewhere every surface keeps the compositor's alpha mode, which leaves
 /// Wayland and X11 windows free to draw rounded corners and shadows.
 pub struct Surface {
-    raw: wgpu::Surface<'static>,
+    /// `None` when the platform refused to make one.
+    raw: Option<wgpu::Surface<'static>>,
     alpha_mode: wgpu::CompositeAlphaMode,
 }
 
@@ -435,16 +518,33 @@ fn window_is_opaque(_window: &impl compositor::Window) -> bool {
     false
 }
 
+/// Gives back a frame of a lost device. Dropping it would panic, as its
+/// surface would later for still holding it.
+fn release(frame: wgpu::SurfaceTexture) {
+    frame.texture.destroy();
+    frame.present();
+}
+
 /// Presents the given primitives with the given [`Compositor`].
-pub fn present(
+fn present(
     renderer: &mut Renderer,
-    surface: &mut wgpu::Surface<'static>,
+    surface: &wgpu::Surface<'static>,
+    health: &Health,
     viewport: &Viewport,
     background_color: Color,
     on_pre_present: impl FnOnce(),
 ) -> Result<(), compositor::SurfaceError> {
-    let acquired = surface.get_current_texture();
+    let acquired = health.guard(|| surface.get_current_texture());
     graphics::present::lap(graphics::present::Stage::Acquire);
+    let acquired = match acquired {
+        Some(acquired) if !health.is_lost() => acquired,
+        lost => {
+            if let Some(Ok(frame)) = lost {
+                release(frame);
+            }
+            return Err(compositor::SurfaceError::DeviceLost);
+        }
+    };
     match acquired {
         Ok(frame) => {
             if frame.texture.width() != viewport.physical_width()
@@ -455,21 +555,33 @@ pub fn present(
 
             let suboptimal = frame.suboptimal;
 
-            let view = &frame
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
+            // The frame stays outside, so that it is released if this panics.
+            let _submission = health.guard(|| {
+                let view = &frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
 
-            let _submission = renderer.present(
-                Some(background_color),
-                frame.texture.format(),
-                view,
-                viewport,
-            );
+                renderer.present(
+                    Some(background_color),
+                    frame.texture.format(),
+                    view,
+                    viewport,
+                )
+            });
+
+            if health.is_lost() {
+                release(frame);
+                return Err(compositor::SurfaceError::DeviceLost);
+            }
 
             // Present the frame
             on_pre_present();
             frame.present();
             graphics::present::lap(graphics::present::Stage::Swap);
+
+            if health.is_lost() {
+                return Err(compositor::SurfaceError::DeviceLost);
+            }
 
             if suboptimal {
                 return Err(compositor::SurfaceError::Outdated);
@@ -547,13 +659,17 @@ impl graphics::Compositor for Compositor {
         } else {
             self.alpha_mode
         };
-        let mut surface = Surface {
-            raw: self
-                .instance
-                .create_surface(window)
-                .expect("Create surface"),
-            alpha_mode,
-        };
+        // Some platforms panic where others report an error.
+        let raw =
+            match self.health.guard(|| self.instance.create_surface(window)) {
+                Some(Ok(raw)) => Some(raw),
+                Some(Err(error)) => {
+                    self.health.lose(&error.to_string());
+                    None
+                }
+                None => None,
+            };
+        let mut surface = Surface { raw, alpha_mode };
 
         if width > 0 && height > 0 {
             self.configure_surface(&mut surface, width, height);
@@ -568,12 +684,16 @@ impl graphics::Compositor for Compositor {
         width: u32,
         height: u32,
     ) {
-        // cagents: a larger surface would end the application.
+        let Some(raw) = &surface.raw else {
+            return;
+        };
+
+        // cagents: the device refuses a larger surface.
         let Size { width, height } = Viewport::size_within(
             Size::new(width, height),
             self.max_dimension,
         );
-        surface.raw.configure(
+        raw.configure(
             &self.engine.device,
             &wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -605,10 +725,18 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
         on_pre_present: impl FnOnce(),
     ) -> Result<(), compositor::SurfaceError> {
+        let Some(raw) = &surface.raw else {
+            return Err(compositor::SurfaceError::DeviceLost);
+        };
+        if self.health.is_lost() {
+            return Err(compositor::SurfaceError::DeviceLost);
+        }
+
         let within = viewport.within(self.max_dimension);
         present(
             renderer,
-            &mut surface.raw,
+            raw,
+            &self.health,
             within.as_ref().unwrap_or(viewport),
             background_color,
             on_pre_present,
@@ -621,6 +749,139 @@ impl graphics::Compositor for Compositor {
         viewport: &Viewport,
         background_color: Color,
     ) -> Vec<u8> {
-        renderer.screenshot(viewport, background_color)
+        screenshot(renderer, &self.health, viewport, background_color)
+    }
+}
+
+/// The pixels `renderer` draws, all transparent if its device is lost.
+fn screenshot(
+    renderer: &mut Renderer,
+    health: &Health,
+    viewport: &Viewport,
+    background_color: Color,
+) -> Vec<u8> {
+    let drawn = if health.is_lost() {
+        None
+    } else {
+        health.guard(|| renderer.screenshot(viewport, background_color))
+    };
+
+    drawn.unwrap_or_else(|| {
+        let size = viewport.physical_size();
+        vec![0; size.width as usize * size.height as usize * 4]
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{Font, Pixels, Rectangle, Renderer as _};
+
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    /// Native wgpu resolves its futures when they are first polled.
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        let mut future = pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+
+        loop {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+        }
+    }
+
+    fn device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+        ready(async {
+            let instance =
+                wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .ok()?;
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor::default())
+                .await
+                .ok()?;
+
+            Some((adapter, device, queue))
+        })
+    }
+
+    fn too_large(device: &wgpu::Device) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: device.limits().max_buffer_size + 4,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        })
+    }
+
+    #[test]
+    fn what_a_device_refuses_ends_the_device_and_not_the_application() {
+        let Some((_adapter, device, _queue)) = device() else {
+            eprintln!("skipped: no wgpu adapter");
+            return;
+        };
+        let health = Health::of(&device);
+        assert!(!health.is_lost());
+
+        let buffer = too_large(&device);
+        assert!(health.is_lost());
+
+        // As text and quads are uploaded: this panics whatever handles errors.
+        assert!(
+            health
+                .guard(|| buffer.slice(..).get_mapped_range_mut()[0] = 1)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_panic_while_shaping_text_leaves_the_fonts_usable() {
+        let Some((_adapter, device, _queue)) = device() else {
+            eprintln!("skipped: no wgpu adapter");
+            return;
+        };
+        let health = Health::of(&device);
+
+        let drawn: Option<()> = health.guard(|| {
+            let _fonts = graphics::text::font_system().write();
+            panic!("out of memory");
+        });
+
+        assert!(drawn.is_none());
+        assert!(health.is_lost());
+        assert!(graphics::text::font_system().write().is_ok());
+    }
+
+    #[test]
+    fn a_screenshot_of_a_lost_device_is_blank() {
+        let Some((adapter, device, queue)) = device() else {
+            eprintln!("skipped: no wgpu adapter");
+            return;
+        };
+        let health = Health::of(&device);
+        let engine = Engine::new(
+            &adapter,
+            device.clone(),
+            queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            None,
+            Shell::headless(),
+        );
+        let mut renderer = Renderer::new(engine, Font::DEFAULT, Pixels(16.0));
+        let viewport = Viewport::with_physical_size(Size::new(8, 8), 1.0);
+        renderer.reset(Rectangle::with_size(Size::new(8.0, 8.0)));
+
+        let lit = screenshot(&mut renderer, &health, &viewport, Color::WHITE);
+        assert!(lit.iter().all(|byte| *byte == 255));
+
+        device.destroy();
+
+        let dark = screenshot(&mut renderer, &health, &viewport, Color::WHITE);
+        assert_eq!(dark, vec![0; 8 * 8 * 4]);
+        assert!(health.is_lost());
     }
 }
