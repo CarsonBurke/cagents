@@ -33,10 +33,11 @@
 //! and less often. It is never left with the wider one it has instead.
 //!
 //! A person can also change the mode of a conversation outside cagents, as in
-//! the provider's own terminal. So beside a mode it is saved until
-//! [when](OwedModes::knows) cagents knew of every change. Where the provider's
-//! record names a later one that allows less, that one counts, and the chat
-//! [offers](OwedModes::offer) the one kept before.
+//! the provider's own terminal, and a process can end before the daemon hears of
+//! a change. So beside a mode it is saved until [when](OwedModes::knows) cagents
+//! knew of every change. Where the conversation's own record names a later one
+//! that allows less, that one counts, and the chat [offers](OwedModes::offer)
+//! the one kept before.
 //!
 //! A fork is [owed](OwedModes::forked) the mode of the chat it was made from.
 //!

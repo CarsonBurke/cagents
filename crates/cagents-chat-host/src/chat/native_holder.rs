@@ -27,6 +27,7 @@ pub use transport::{
 use crate::{
     agent::Provider,
     model::{BootId, HostSessionProof},
+    project_trust::{CodexTrust, KeptLimits},
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +44,29 @@ pub enum NativeExit {
     Pending,
     /// The exact owner and its process groups have stopped executing.
     Exited,
+}
+
+/// What its project held a conversation to when its server started. The server
+/// goes on without the daemon, and the next one that takes the conversation up
+/// holds it to the same.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProjectLimits {
+    /// What started the server didn't say.
+    #[default]
+    Unrecorded,
+    /// To nothing, in a project that is trusted or left to the provider's own
+    /// record.
+    Nothing,
+    Kept(Box<KeptLimits>),
+}
+
+impl ProjectLimits {
+    pub fn of(trust: Option<&CodexTrust>) -> Self {
+        match trust {
+            Some(trust) if !trust.trusts() => Self::Kept(Box::new(KeptLimits::of(trust))),
+            _ => Self::Nothing,
+        }
+    }
 }
 
 /// Kept only in the holder's memory. Discovery files contain process identity,
@@ -63,6 +87,8 @@ pub struct Recovery {
     pub server_identity: Option<super::protocol::ServerIdentity>,
     pub server_process: Option<crate::daemon::holder_registry::Process>,
     pub execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
+    #[serde(default)]
+    pub project_limits: ProjectLimits,
 }
 
 impl Recovery {
@@ -131,6 +157,7 @@ impl Recovery {
             server_identity: self.server_identity.clone(),
             server_process: self.server_process.clone(),
             execution_environment: self.execution_environment.clone(),
+            project_limits: self.project_limits.clone(),
         })
     }
 
@@ -448,6 +475,7 @@ mod tests {
             server_identity: None,
             server_process: None,
             execution_environment: Default::default(),
+            project_limits: Default::default(),
         }
     }
 

@@ -531,6 +531,7 @@ fn fixture_admission() -> DaemonAdmission {
         _guard: crate::instance::DaemonAdmissionGuard::acquire().unwrap(),
         retirement_owned_by_updater: false,
         workspace_candidate: None,
+        replaced_current: None,
         standby: None,
         supervision: Default::default(),
         fixture_user: None,

@@ -113,7 +113,7 @@ mod page_titles;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;
-mod records;
+pub(in crate::host) mod records;
 mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
@@ -418,6 +418,12 @@ impl ReadonlySnapshot<'_> {
 
     pub(in crate::host) fn names_directory(&self, directories: &[&Path]) -> Result<bool, String> {
         views::names_directory(self.db, directories)
+    }
+
+    pub(in crate::host) fn claimed_transcript_names(
+        &self,
+    ) -> Result<(std::collections::HashSet<String>, bool), String> {
+        floor::claimed_transcript_names_from_db(self.db)
     }
 }
 

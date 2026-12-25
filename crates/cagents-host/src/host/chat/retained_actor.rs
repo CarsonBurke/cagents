@@ -3091,15 +3091,10 @@ fn restore_actor_inner(
     } else {
         BTreeMap::from([(client, observation)])
     };
-    let launched_sandbox = crate::agent_execution::permission::Ceiling::conversation_launch_sandbox(
-        session.launch.provider,
-        &session.launch.recipe,
-    );
-    let stream = super::presentation::ChatStream::shared_with_sandbox(
+    let stream = super::presentation::ChatStream::shared(
         handle.clone(),
         identity.instance,
         &session,
-        launched_sandbox,
         subscribers,
         observations,
     );

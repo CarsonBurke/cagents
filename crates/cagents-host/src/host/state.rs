@@ -3357,7 +3357,14 @@ impl HostState {
         let mut resident: BTreeSet<TerminalId> = self.terminals.keys().copied().collect();
         resident.extend(self.spawning.iter().copied());
         resident.extend(self.startup_custody.iter().copied());
-        resident.extend(self.held_agents().map(|(id, _)| id));
+        resident.extend(self.held_originals().map(|(id, _)| id));
+        resident.extend(self.held_agents().flat_map(|(id, held)| {
+            std::iter::once(id).chain(held.sources.iter().flat_map(|source| {
+                std::iter::once(source.id)
+                    .chain(source.terminal.as_ref().map(|terminal| terminal.id))
+            }))
+        }));
+        resident.extend(self.handoff_terminals.keys().copied());
         resident.extend(self.terminal_retirements.keys().copied());
         resident.extend(self.publication_pending.keys().copied());
         resident.extend(self.chats.keys().copied());
@@ -3380,6 +3387,16 @@ impl HostState {
             .filter_map(|record| record.session.transcript_path.clone())
             .collect();
         transcripts.extend(self.spawning_transcripts.values().cloned());
+        transcripts.extend(
+            self.publication_pending
+                .values()
+                .filter_map(|pending| pending.source.transcript_path.clone()),
+        );
+        transcripts.extend(
+            self.held_agents()
+                .flat_map(|(_, held)| held.sources.iter())
+                .filter_map(conversation_transcript),
+        );
         transcripts.extend(
             self.chats
                 .values()

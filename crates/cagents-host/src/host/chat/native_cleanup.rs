@@ -201,8 +201,18 @@ fn close_retained_inner(
             // Identity/continuity are cached actor metadata; never hydrate a
             // potentially remote transcript while holding HostState.
             let observed = record.current_session();
+            let reserved_current = closing.is_some_and(|closing| {
+                closing.holds(&state, source.id)
+                    && state
+                        .chat_close_reservations
+                        .get(&source.id)
+                        .is_some_and(|removal| {
+                            removal.source == record.session() && removal.current == *source
+                        })
+            });
             if record.session() != *source
                 && observed != *source
+                && !reserved_current
                 && !state
                     .upgrade_chats
                     .get(&source.id)
