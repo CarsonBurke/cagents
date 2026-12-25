@@ -1860,14 +1860,16 @@ fn a_kept_terminal_that_exits_during_typed_review_asks_for_the_stop_again() {
     assert_no_destructive_actions(&source);
 }
 
-/// A source with two chats an update would end, the stop list it asked about
-/// and one of the two, which has just closed on its own.
+/// A source with a chat whose turn an update interrupts and one or two it
+/// would end, waiting at its stop list, and the chat of that list that closes
+/// by itself once the flag is set.
 fn chat_exits_during_stop_review(
     path: &Path,
     remaining: bool,
 ) -> (
     thread::JoinHandle<(Result<(), UpdateError>, FakeSource)>,
     UpdateJob,
+    Arc<AtomicBool>,
     TerminalId,
     Option<TerminalId>,
 ) {
@@ -1877,16 +1879,16 @@ fn chat_exits_during_stop_review(
     source.retire_listed_chat_in_inventory = Some((removed, retire.clone()));
     let worker = spawn_source(source, path, true);
     let old_stop = await_stop(path);
-    retire.store(true, Ordering::Release);
-    confirm_stop(path, &old_stop);
-    (worker, old_stop, removed, remaining)
+    (worker, old_stop, retire, removed, remaining)
 }
 
 #[test]
 fn a_listed_chat_exiting_between_inventory_reads_refreshes_the_stop_list() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
-    let (worker, old_stop, removed, remaining) = chat_exits_during_stop_review(path, true);
+    let (worker, old_stop, retire, removed, remaining) = chat_exits_during_stop_review(path, true);
+    retire.store(true, Ordering::Release);
+    confirm_stop(path, &old_stop);
     let renewed = await_status(path, |job, confirmation| {
         job.phase == UpdatePhase::AwaitingConfirmation
             && confirmation.nonce != old_stop.confirmation.as_ref().unwrap().nonce
@@ -1916,25 +1918,37 @@ fn a_listed_chat_exiting_between_inventory_reads_refreshes_the_stop_list() {
     assert_no_destructive_actions(&source);
 }
 
-/// The person confirmed the update and then the end of that one chat. Once it
-/// has closed by itself the update has less to do, and nothing new to ask.
+/// Confirming the review only asked to see what stops. When the one chat
+/// listed closes by itself, whether or not its list was answered, the other
+/// chats' turns run on until the person confirms the update without it.
 #[test]
-fn the_only_listed_chat_exiting_lets_the_confirmed_update_go_on() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path();
-    let (worker, _, _, _) = chat_exits_during_stop_review(path, false);
-    let (result, source) = finish(worker);
-    result.unwrap();
-    assert!(interrupted_anything(&source.events));
-    assert!(
-        source
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|event| event == "PrepareConfirmedUpgrade accepted")
-    );
-    assert_no_destructive_actions(&source);
+fn the_only_listed_chat_exiting_goes_back_to_the_ordinary_review() {
+    for answered in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let (worker, old_stop, retire, removed, _) = chat_exits_during_stop_review(path, false);
+        retire.store(true, Ordering::Release);
+        if answered {
+            confirm_stop(path, &old_stop);
+        }
+        let renewed = await_status(path, |job, confirmation| {
+            // A waiting status for the old scope can come first.
+            job.phase == UpdatePhase::AwaitingConfirmation
+                && confirmation.stop.is_none()
+                && confirmation
+                    .preview
+                    .daemon
+                    .as_ref()
+                    .is_some_and(|daemon| daemon.sessions.iter().all(|item| item.id != removed))
+        });
+        let confirmation = renewed.confirmation.unwrap();
+        confirmation::decide_at(path, &renewed.id, &confirmation.nonce, UpdateChoice::Cancel)
+            .unwrap();
+        let (result, source) = finish(worker);
+        assert!(matches!(result, Err(UpdateError::Cancelled)), "{result:?}");
+        assert!(!interrupted_anything(&source.events));
+        assert_no_destructive_actions(&source);
+    }
 }
 
 /// A conversation the update interrupted once whose provider starts a turn

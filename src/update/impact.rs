@@ -925,14 +925,17 @@ impl DaemonImpact {
     ///
     /// Under either policy a chat or terminal that has closed since is left
     /// out: nothing is done to it any more. One that replaced it has its own
-    /// ID or identity, and still needs an answer.
+    /// ID or identity, and still needs an answer. So does one this update
+    /// would have ended: its review only asked to see the list of what stops,
+    /// and nobody has said yet that the rest may go ahead.
     pub fn waiting_again(&self, observed: &Self) -> Self {
         let mut waits = self.clone();
         waits.sessions.retain(|session| {
-            observed
-                .sessions
-                .iter()
-                .any(|current| current.id == session.id && current.kind == session.kind)
+            session.disposition == Disposition::Blocked
+                || observed
+                    .sessions
+                    .iter()
+                    .any(|current| current.id == session.id && current.kind == session.kind)
         });
         if self.policy != Policy::WhenIdle {
             return waits;
