@@ -18,10 +18,10 @@ pub(super) fn move_caret(app: &mut Cagents, target: Target, column: usize) {
 }
 
 fn fixture(text: &str, column: usize, enter_sends: bool) -> (Cagents, Target) {
-    fixture_with(FILE, text, column, enter_sends)
+    fixture_with(&[FILE], text, column, enter_sends)
 }
 
-fn fixture_with(file: &str, text: &str, column: usize, enter_sends: bool) -> (Cagents, Target) {
+fn fixture_with(files: &[&str], text: &str, column: usize, enter_sends: bool) -> (Cagents, Target) {
     let (mut app, target, _) = mounted_chat(&[]);
     app.settings.chat_enter_sends = enter_sends;
     let runtime = app.chat_runtime_mut(target).unwrap();
@@ -34,7 +34,10 @@ fn fixture_with(file: &str, text: &str, column: usize, enter_sends: bool) -> (Ca
     runtime.file_suggestions.finish(
         checkout,
         request,
-        Ok(ReadResult::Listed(Arc::new([file.to_owned()]), None)),
+        Ok(ReadResult::Listed(
+            files.iter().map(|&file| file.to_owned()).collect(),
+            None,
+        )),
         now,
     );
     Arc::make_mut(&mut runtime.snapshot).skills = vec![chat::Skill {
@@ -206,7 +209,7 @@ fn enter_sends_normally_when_the_drawn_word_is_already_complete() {
 fn a_file_is_offered_until_its_whole_path_is_typed_and_enter_then_sends_it() {
     const PATH: &str = "app/(auth)/[id]/page.tsx";
     let draft = format!("read @{PATH}");
-    let (mut app, target) = fixture_with(PATH, "read ", 5, true);
+    let (mut app, target) = fixture_with(&[PATH], "read ", 5, true);
     type_text(&mut app, target, "@");
     for character in PATH.chars() {
         type_text(&mut app, target, &character.to_string());
@@ -227,6 +230,26 @@ fn a_file_is_offered_until_its_whole_path_is_typed_and_enter_then_sends_it() {
         chat_runtime(&app, target.card).composer.text(),
         format!("read {PATH} ")
     );
+}
+
+#[test]
+fn enter_sends_a_file_name_that_another_spells_in_another_case() {
+    for name in ["makefile", "Makefile"] {
+        let (mut app, target) = fixture_with(&["Makefile", "makefile"], "read ", 5, true);
+        type_text(&mut app, target, &format!("@{name}"));
+        assert_eq!(
+            chat_runtime(&app, target.card)
+                .completion()
+                .unwrap()
+                .1
+                .len(),
+            2
+        );
+        assert!(matches!(
+            drawn_action(&app, target, Some((Named::Enter, Code::Enter))),
+            Action::Submit(found, _) if found == target
+        ));
+    }
 }
 
 #[test]

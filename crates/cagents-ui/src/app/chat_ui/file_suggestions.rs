@@ -1051,6 +1051,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn refresh_highlights_the_file_typed_in_full_unless_another_was_picked() {
+        use chat_ui::tests::{chat_runtime_mut, draft_chat_in};
+
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = directory.path();
+        for (picked, expected) in [(false, "makefile"), (true, "Makefile")] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = draft_chat_in(&mut app, Provider::Claude, checkout);
+            let runtime = chat_runtime_mut(&mut app, card);
+            runtime.set_visible(true).unwrap();
+            let target = runtime.target;
+            for character in "@makefile".chars() {
+                runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Insert(
+                    character,
+                )));
+            }
+            let initial = runtime
+                .file_suggestions
+                .begin(checkout, Instant::now(), false)
+                .unwrap();
+            drop(app.handle_chat_ui(Action::Files(target, initial, Ok(listed(["Makefile"])))));
+            if picked {
+                drop(app.handle_chat_ui(Action::CompletionMove(target, true)));
+            }
+            let runtime = chat_runtime_mut(&mut app, card);
+            let refresh = runtime
+                .file_suggestions
+                .begin(checkout, Instant::now() + MAX_AGE, false)
+                .unwrap();
+            let both = Ok(listed(["Makefile", "makefile"]));
+            drop(app.handle_chat_ui(Action::Files(target, refresh, both)));
+
+            let runtime = chat_runtime_mut(&mut app, card);
+            let (_, rows) = runtime.completion().unwrap();
+            assert_eq!(rows[runtime.completion.highlighted].name, expected);
+        }
+    }
+
     async fn file_reply(task: Task<Message>) -> Action {
         let mut stream = iced::runtime::task::into_stream(task).expect("composer schedules a read");
         while let Some(effect) = stream.next().await {

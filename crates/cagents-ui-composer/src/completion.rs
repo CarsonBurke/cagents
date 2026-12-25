@@ -194,6 +194,7 @@ fn files<'a>(paths: &'a [String], query: &str) -> Vec<Candidate<'a>> {
 pub fn file_matches(paths: &[String], query: &str) -> Vec<usize> {
     #[cfg(any(test, feature = "test-support"))]
     FILE_MATCHES.with(|count| count.set(count.get() + 1));
+    let typed = query;
     let query = query.to_lowercase();
     let mut matches = paths
         .iter()
@@ -228,6 +229,8 @@ pub fn file_matches(paths: &[String], query: &str) -> Vec<usize> {
         let path_b = &paths[*index_b];
         a.cmp(b)
             .then_with(|| path_a.len().cmp(&path_b.len()))
+            // Beside `Makefile`, a typed `makefile` is the file of that name.
+            .then_with(|| (path_b == typed).cmp(&(path_a == typed)))
             .then_with(|| path_a.cmp(path_b))
     };
     if matches.len() > 100 {
@@ -625,14 +628,16 @@ mod tests {
 
     #[test]
     fn enter_sends_a_file_name_typed_out_in_full() {
-        let paths = ["src/main.rs".to_owned(), "Makefile".to_owned()];
-        let state = State::default();
+        let paths = ["src/main.rs", "Makefile", "makefile"].map(str::to_owned);
+        let mut state = State::default();
         for (draft, chooses) in [
             ("@src/main|", true),
             ("@src/main.|", true),
             ("@src/main.rs|", false),
             ("@src/main|.rs", true),
             ("@Makefile|", false),
+            ("@makefile|", false),
+            ("@MAKEFILE|", true),
         ] {
             let (text, at) = marked(draft);
             let mut found = token_in(&text, at, &['/', '@']).expect("a file is named");
@@ -644,6 +649,14 @@ mod tests {
                 "{draft:?}"
             );
         }
+        // The other one is still there to be chosen from the list.
+        let (text, at) = marked("@makefile|");
+        let found = token_in(&text, at, &['/', '@']).expect("a file is named");
+        let rows = files(&paths, &found.query);
+        state.step(true, rows.len(), 1.0, 10.0, 0.0);
+        let chosen = &rows[state.highlighted];
+        assert_eq!(chosen.name, "Makefile");
+        assert!(state.enter_chooses(&found, chosen, &[]));
     }
 
     fn reference_files<'a>(paths: &'a [String], query: &str) -> Vec<Candidate<'a>> {
