@@ -2056,6 +2056,86 @@ fn worktree_removal_callback_retains_dirty_buffer_but_clears_original_language_s
     });
 }
 
+/// The question says what becomes of an editor's unsaved work, and deleting the
+/// worktree does that.
+#[test]
+fn a_worktree_deletion_says_where_unsaved_work_stays() {
+    use crate::repository_widget::RepositoryRuntime;
+
+    removal_callback_test(|| {
+        for (in_channel, unfinished_save, said) in [
+            (
+                true,
+                false,
+                "Unsaved edits stay in their open editors, but their files are deleted.",
+            ),
+            (
+                true,
+                true,
+                "An editor whose save didn't finish stays open, but its file is deleted.",
+            ),
+            (
+                false,
+                false,
+                "An editor outside any channel has unsaved work, which may be hard to find afterwards. Save it first.",
+            ),
+        ] {
+            let (mut app, _root, target) = removal_lsp_app();
+            let card = removal_pane(&mut app, &target, true, "main.rs");
+            if unfinished_save {
+                let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
+                    unreachable!("the fixture's editor")
+                };
+                let descriptor = runtime.descriptor.clone();
+                **runtime = RepositoryRuntime::post_persist_warning_fixture(card);
+                runtime.descriptor = descriptor;
+            }
+            let channel = ChannelId::new();
+            if in_channel {
+                let durable = Arc::make_mut(&mut app.durable);
+                durable.card_scopes.remove(&card);
+                durable.channels.push(crate::model::ProjectChannel {
+                    title_source: Default::default(),
+                    id: channel,
+                    project_id: target.project,
+                    title: "Feature".into(),
+                    ordinal: 0,
+                    shared: false,
+                    cards: vec![card],
+                    focused: Some(card),
+                    checkout: None,
+                });
+            }
+            let worktree = target.worktree.unwrap();
+            app.project_ui
+                .answer_deletion_check(worktree, Answer::clean());
+            let costs = app
+                .worktree_deletion_costs(
+                    &[(worktree, target.path.as_path())],
+                    worktree_deletion::Telling::Listed,
+                )
+                .unwrap();
+            assert_eq!(costs.lost, [said]);
+
+            let capture = app.capture_worktree_removal(&target);
+            drop(app.update(Message::ProjectUi(Action::Deleted {
+                target,
+                capture: Box::new(capture),
+                result: Ok(Box::default()),
+            })));
+            assert!(app.card_state(card).unwrap().existence.is_open(), "{said}");
+            assert!(app.editor_holds_unsaved_work(card), "{said}");
+            assert_eq!(
+                app.durable
+                    .channels
+                    .iter()
+                    .any(|row| row.id == channel && row.cards.contains(&card)),
+                in_channel
+            );
+        }
+    });
+}
+
 #[test]
 fn worktree_removal_callback_failure_retains_owner_and_old_success_cannot_clear_reopened_card() {
     removal_callback_test(|| {

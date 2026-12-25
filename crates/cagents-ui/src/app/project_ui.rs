@@ -3012,26 +3012,42 @@ impl Cagents {
         None
     }
 
-    /// What open editors in `worktrees` hold that a deletion drops: edits,
-    /// and saves that never finished.
+    /// What a deletion of `worktrees` means for the work open editors in them
+    /// hold: edits, and saves that never finished. Those editors stay open, in
+    /// their channel if they are in one. Outside every channel, a worktree
+    /// that is gone has no row to show them from.
     fn unsaved_editors_in(&self, worktrees: &[&Path]) -> impl Iterator<Item = &'static str> {
-        let inside = || {
-            self.cards.values().filter_map(|runtime| match runtime {
-                CardRuntime::Repository(runtime)
-                    if worktrees
-                        .iter()
-                        .any(|path| runtime.descriptor.worktree.starts_with(path)) =>
-                {
-                    Some(runtime)
-                }
-                _ => None,
-            })
-        };
-        let edits = inside().any(|runtime| runtime.is_dirty());
-        let saves = inside().any(|runtime| !runtime.is_dirty() && runtime.blocks_navigation());
+        let (mut edits, mut saves, mut unlisted) = (false, false, false);
+        for (id, runtime) in &self.cards {
+            let CardRuntime::Repository(runtime) = runtime else {
+                continue;
+            };
+            if !runtime.blocks_navigation()
+                || !worktrees
+                    .iter()
+                    .any(|path| runtime.descriptor.worktree.starts_with(path))
+            {
+                continue;
+            }
+            if !self
+                .durable
+                .channels
+                .iter()
+                .any(|channel| channel.cards.contains(id))
+            {
+                unlisted = true;
+            } else if runtime.is_dirty() {
+                edits = true;
+            } else {
+                saves = true;
+            }
+        }
         [
-            edits.then_some("Unsaved edits in open editors will be lost."),
-            saves.then_some("A save that didn't finish in an open editor will be lost."),
+            edits.then_some("Unsaved edits stay in their open editors, but their files are deleted."),
+            saves.then_some("An editor whose save didn't finish stays open, but its file is deleted."),
+            unlisted.then_some(
+                "An editor outside any channel has unsaved work, which may be hard to find afterwards. Save it first.",
+            ),
         ]
         .into_iter()
         .flatten()
