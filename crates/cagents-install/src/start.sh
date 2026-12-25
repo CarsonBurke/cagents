@@ -10,14 +10,19 @@ prefix=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
 program=$1
 shift
 
-"$prefix/current/bin/$program" "$@"
-code=$?
+# A power cut can leave an empty file, which a shell runs without complaint.
+code=127
+if [ -s "$prefix/current/bin/$program" ]; then
+    "$prefix/current/bin/$program" "$@"
+    code=$?
+fi
 # It could not be run, says so itself (70), or was ended by a fault of its own.
-# Any other answer is an answer, and one that somebody ended stays ended. The
-# same list is `cannot_run` in start.rs.
+# Any other answer is an answer, and one that somebody ended stays ended.
+# `cannot_run` in start.rs decides the same, and can tell the numbers of Linux
+# and macOS apart: 135 and 138 are a bus error on one of them each.
 case $code in
     70 | 126 | 127 | 13[2-6] | 138 | 139) ;;
     *) exit "$code" ;;
 esac
-[ -x "$prefix/previous/bin/$program" ] || exit "$code"
+[ -s "$prefix/previous/bin/$program" ] || exit "$code"
 exec "$prefix/previous/bin/$program" "$@"

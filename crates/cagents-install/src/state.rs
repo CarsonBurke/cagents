@@ -183,7 +183,8 @@ impl Install {
         })
     }
 
-    fn read_state(&self) -> Result<State> {
+    /// The same, but an error when the file cannot be read just now.
+    pub(crate) fn read_state(&self) -> Result<State> {
         let path = self.prefix().join(STATE);
         match read_bounded(&path, LIMIT) {
             Ok(bytes) => Ok(State::read(&bytes)),
