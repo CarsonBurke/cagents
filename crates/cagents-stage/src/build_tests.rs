@@ -166,7 +166,7 @@ impl World {
         *self.server.latest.borrow_mut() = Some(version.to_owned());
     }
 
-    fn pieces(&self, version: &str, change: impl FnOnce(&mut Vec<u8>)) {
+    pub(crate) fn pieces(&self, version: &str, change: impl FnOnce(&mut Vec<u8>)) {
         let path = format!("download/v{version}/cagents-{version}-{TARGET}.pieces");
         change(self.server.files.borrow_mut().get_mut(&path).unwrap());
     }
@@ -431,16 +431,18 @@ fn versions_that_were_taken_back_or_failed_here_are_left_alone() {
 }
 
 #[test]
-fn a_statement_signed_as_something_else_is_refused() {
+fn a_statement_signed_as_something_else_says_nothing() {
     let world = World::new("0.2.19", &old());
     world.publish("0.2.20", &new(), &old());
-    let status = json!({"number": 9, "withdrawn": []});
+    let status = json!({"number": 9, "withdrawn": [{"version": "0.2.20", "reason": "no"}]});
     world.sign(
         Purpose::Release,
         "download/v0.2.20/release-status.json",
         &status,
     );
-    assert!(world.prepare().is_err());
+    // Nor does it keep anybody from the release it lies beside.
+    assert_eq!(world.prepare().unwrap().unwrap().version(), "0.2.20");
+    assert_eq!(world.install.state().status_number, 0);
     let world = World::new("0.2.19", &old());
     world.publish("0.2.20", &new(), &old());
     let list = format!("download/v0.2.20/cagents-0.2.20-{TARGET}.files.json");
