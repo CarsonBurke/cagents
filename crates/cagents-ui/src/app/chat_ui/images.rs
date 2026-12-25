@@ -1871,7 +1871,7 @@ impl Gallery {
         self.waited = patient;
         let id = entry.id.clone();
         let (task, handle) = cosmic::task::future(async move {
-            let patience = tokio::time::Instant::now() + VIEWER_PATIENCE;
+            let mut patience = None;
             let loaded = loop {
                 let source = source.clone();
                 let loaded = run_worker(move || source.read())
@@ -1884,7 +1884,10 @@ impl Gallery {
                     Viewed::Loaded(Loaded::Deferred(pressure)) if patient => pressure.clone(),
                     _ => break loaded,
                 };
-                if tokio::time::timeout_at(patience, pressure.available())
+                // Counted from here, not from a read that a device answers slowly.
+                let until =
+                    *patience.get_or_insert_with(|| tokio::time::Instant::now() + VIEWER_PATIENCE);
+                if tokio::time::timeout_at(until, pressure.available())
                     .await
                     .is_err()
                 {
@@ -1947,7 +1950,7 @@ impl Gallery {
             Viewed::Loaded(loaded) => {
                 // Its bytes were read, whether or not they could be drawn; a
                 // read that never finished says nothing of them.
-                if !matches!(loaded, Loaded::Unavailable | Loaded::Deferred(_)) {
+                if !matches!(loaded, Loaded::Unavailable) {
                     entry.unreadable = None;
                 }
                 match loaded {
@@ -1958,8 +1961,8 @@ impl Gallery {
                     }
                     Loaded::Deferred(_) => {
                         entry.error = Some(
-                            "Other open images left no memory for its full size. Close them, \
-                             then open it again."
+                            "No memory left for its full size. Close other open images, then \
+                             open it again."
                                 .into(),
                         );
                     }

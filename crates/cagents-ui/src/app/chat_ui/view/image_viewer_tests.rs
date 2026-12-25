@@ -711,7 +711,7 @@ fn a_whole_picture_other_viewers_leave_no_memory_for_says_so() {
     no_room(&mut app);
     let error = app.image_viewer(host).unwrap().shown_error();
     assert!(
-        error.is_some_and(|error| error.contains("left no memory")),
+        error.is_some_and(|error| error.contains("No memory left")),
         "{error:?}"
     );
     assert_eq!(
