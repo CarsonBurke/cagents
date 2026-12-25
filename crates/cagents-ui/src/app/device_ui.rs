@@ -2171,6 +2171,7 @@ impl Cagents {
             format!("{} is no longer in the device list.", device_label(asked)),
         ));
         self.device_ui.asked_switch = None;
+        self.keep_unsent_changes(LeavingBy::SwitchDevice);
         Task::none()
     }
 

@@ -876,6 +876,8 @@ fn a_switch_asks_about_lost_changes_before_it_connects() {
     drop(app.update(Message::Device(Action::SwitchAnyway)));
     assert!(!app.device_ui.busy());
     assert!(app.device_ui.asked_switch.is_none());
+    // The answer went with that switch: the next one asks again.
+    assert!(app.changes_lost_by_switch().is_some());
 }
 
 #[test]
