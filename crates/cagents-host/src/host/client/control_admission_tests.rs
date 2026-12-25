@@ -144,6 +144,79 @@ fn a_waiting_exclusive_request_does_not_hold_back_another_clients_input() {
     );
 }
 
+/// A window's first request on a connection may be its read, without saying who
+/// asks before it. A daemon that waits to stop or update holds either.
+#[test]
+fn a_waiting_exclusive_request_holds_a_connections_first_request() {
+    use crate::{
+        control::ControlClient,
+        device_service::{Operation, Reply, editor},
+    };
+
+    let fixture = fixture("exclusive-before-first-request");
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("file"), "text").unwrap();
+    // Greeted before the daemon waits, as the greeting isn't held.
+    let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let host = Arc::clone(&fixture.host);
+    let serving = thread::spawn(move || super::serve_fixture_user(peer, OPERATOR + 1, host));
+    let mut editing = ControlClient::from_stream(stream).unwrap();
+
+    let gate = control_gate(&fixture.host);
+    let slow_request = gate.shared();
+    let exclusive = submit(&fixture.host, OPERATOR, preflight());
+    wait_until_exclusive_waits(&fixture.host);
+
+    let said = ClientRequest::Authenticate {
+        authority: Default::default(),
+    };
+    let listing = ClientRequest::DeviceOperation {
+        operation: Operation::List {
+            path: folder.path().to_owned(),
+        },
+    };
+    let said = submit(&fixture.host, TYPIST, said);
+    let listed = submit(&fixture.host, TYPIST, listing);
+    let (answered, read) = mpsc::channel();
+    let file = editor::Request::Read {
+        root: folder.path().to_owned(),
+        path: "file".into(),
+    };
+    let reading = thread::spawn(move || {
+        let _ = answered.send(editing.device_editor_operation(file));
+    });
+    let moment = Duration::from_millis(100);
+    assert!(said.recv_timeout(moment).is_err(), "who asks wasn't held");
+    assert!(
+        listed.recv_timeout(moment).is_err(),
+        "a listing wasn't held"
+    );
+    assert!(read.recv_timeout(moment).is_err(), "a file wasn't held");
+
+    drop(slow_request);
+    let soon = Duration::from_secs(10);
+    assert!(matches!(
+        exclusive.recv_timeout(soon).unwrap(),
+        Ok(ServerResponse::ShutdownPreflight(_))
+    ));
+    assert!(matches!(
+        said.recv_timeout(soon).unwrap(),
+        Ok(ServerResponse::Accepted)
+    ));
+    assert!(matches!(
+        listed.recv_timeout(soon).unwrap(),
+        Ok(ServerResponse::DeviceOperation {
+            reply: Reply::Directory { .. }
+        })
+    ));
+    assert!(matches!(
+        read.recv_timeout(soon).unwrap(),
+        Ok(Some(editor::Reply::Read(loaded))) if loaded.text == "text"
+    ));
+    reading.join().unwrap();
+    serving.join().unwrap();
+}
+
 fn input(fixture: &Fixture, bytes: &[u8]) -> ClientRequest {
     ClientRequest::Input {
         terminal_id: fixture.terminal,

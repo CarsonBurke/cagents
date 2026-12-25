@@ -2027,16 +2027,18 @@ fn request_selected<E: From<String>>(
     operation: Operation,
     describe: impl Fn(crate::control::ControlError) -> E,
 ) -> Result<Reply, E> {
-    let connect = || connect_selected(&describe);
+    let connect = |carries| connect_selected(carries, &describe);
     kept::Reader::open(kept_for(&operation), connect)?.request(operation, None, connect, &describe)
 }
 
-/// An authenticated connection to the selected daemon.
+/// A connection to the selected daemon for what `carries` says.
 #[cfg(feature = "ui")]
 fn connect_selected<E: From<String>>(
+    carries: kept::Carries,
     describe: impl FnMut(crate::control::ControlError) -> E,
 ) -> Result<crate::control::ControlClient, E> {
-    connect_described(
+    connect_carrying(
+        carries,
         crate::agent_execution::Authority::from_environment(),
         crate::control::daemon_autostart_disabled(),
         || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
@@ -2201,33 +2203,40 @@ pub struct FileSaveFailure {
 /// file. A later edit requires a revision from a daemon that can fence saves.
 #[cfg(feature = "ui")]
 pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loaded, String> {
-    editor_read_on(&mut editor_client()?, root, path)
+    let connect = |carries| connect_selected(carries, reader_message);
+    kept::Reader::open(kept_connections(), connect)?.read_file(
+        &root,
+        &path,
+        connect,
+        reader_message,
+    )
 }
 
 #[cfg(feature = "ui")]
 fn editor_read_on(
     client: &mut crate::control::ControlClient,
-    root: PathBuf,
-    path: PathBuf,
-) -> Result<editor::Loaded, String> {
-    let reply = client
-        .device_editor_operation(editor::Request::Read {
-            root: root.clone(),
-            path: path.clone(),
-        })
-        .map_err(reader_message)?;
-    match reply {
+    root: &std::path::Path,
+    path: &std::path::Path,
+    deadline: std::time::Instant,
+) -> Result<editor::Loaded, crate::control::ControlError> {
+    let unexpected = |actual| crate::control::ControlError::UnexpectedResponse {
+        expected: "a file's text",
+        actual,
+    };
+    let (root, path) = (root.to_owned(), path.to_owned());
+    let request = editor::Request::Read {
+        root: root.clone(),
+        path: path.clone(),
+    };
+    match client.request_named_until(request, deadline)? {
         Some(editor::Reply::Read(loaded)) => Ok(loaded),
-        Some(editor::Reply::Saved(_)) => Err("Unexpected device editor reply".into()),
-        None => match client
-            .device_operation(Operation::Read { root, path })
-            .map_err(reader_message)?
-        {
+        Some(editor::Reply::Saved(_)) => Err(unexpected("a saved file")),
+        None => match client.device_operation_until(Operation::Read { root, path }, deadline)? {
             Reply::Text(text) => Ok(editor::Loaded {
                 text,
                 revision: None,
             }),
-            _ => Err("Unexpected device editor reply".into()),
+            _ => Err(unexpected("another operation's reply")),
         },
     }
 }
@@ -2253,7 +2262,8 @@ pub fn request_observed_unless(
 ) -> Result<copy_edits::Observed, copy_edits::ReadOnly> {
     use copy_edits::{Content, Observed, ReadOnly};
     let read = connect_unless(cancel, reader_message).and_then(|(mut client, _hang_up)| {
-        editor_read_on(&mut client, root.to_owned(), path.to_owned())
+        let deadline = std::time::Instant::now() + crate::control::DEVICE_OPERATION_DEADLINE;
+        editor_read_on(&mut client, root, path, deadline).map_err(reader_message)
     });
     let unread = match read {
         Ok(loaded) => return Ok(loaded.into()),
@@ -2583,7 +2593,7 @@ pub fn request_for_reader(operation: Operation) -> Result<Reply, String> {
     request_selected(operation, reader_message)
 }
 
-/// Reads from the selected device using one deadline for connection,
+/// Reads from the selected device using one deadline for connection, any
 /// authentication, and the reply. A read that reaches it closes its
 /// connection.
 #[cfg(feature = "ui")]
@@ -2610,9 +2620,11 @@ fn request_read_on_socket_until(
     operation: Operation,
     deadline: std::time::Instant,
 ) -> Result<Reply, crate::control::ControlError> {
-    let connect = || -> Result<_, crate::control::ControlError> {
+    let connect = |carries: kept::Carries| -> Result<_, crate::control::ControlError> {
         let mut client = connect_read_socket_until(socket, deadline)?;
-        client.authenticate_for_device_read(authority.clone(), deadline)?;
+        if carries.says_who_asks(&authority) {
+            client.authenticate_for_device_read(authority.clone(), deadline)?;
+        }
         Ok(client)
     };
     kept::Reader::open(kept, connect)?.request(operation, Some(deadline), connect, |error| error)
@@ -2816,7 +2828,7 @@ impl ReadConnection {
         since: u16,
         outdated: impl FnOnce(Option<&str>) -> String,
     ) -> Result<Self, ReadFailure> {
-        let client = connect_selected(read_failure)?;
+        let client = connect_selected(kept::Carries::Anything, read_failure)?;
         Self::supported(&client, since, outdated)?;
         Ok(Self::made(client, None))
     }
@@ -2825,7 +2837,9 @@ impl ReadConnection {
     /// where there is one, and for a later one once dropped.
     pub fn open_kept() -> Result<Self, ReadFailure> {
         Ok(Self {
-            reader: kept::Reader::open(kept_connections(), || connect_selected(read_failure))?,
+            reader: kept::Reader::open(kept_connections(), |carries| {
+                connect_selected(carries, read_failure)
+            })?,
             deadline: None,
         })
     }
@@ -2884,8 +2898,8 @@ impl ReadConnection {
             operation,
             self.deadline,
             // Only a kept connection is ever replaced, before its first answer.
-            || {
-                let client = connect_selected(read_failure)?;
+            |carries| {
+                let client = connect_selected(carries, read_failure)?;
                 // The caller asks in the form the first one's daemon reads.
                 if client.protocol() != protocol {
                     return Err(read_failure(crate::control::ControlError::ConnectionClosed));
@@ -2957,8 +2971,8 @@ pub(crate) fn request_named<R: crate::terminal_ipc::named::Operation>(
     cancel: &crate::process::CancellationToken,
     cannot: &str,
 ) -> Result<R::Reply, Unanswered> {
-    let mut client =
-        connect_selected(read_failure).map_err(|error| Unanswered::Unreached(error.to_string()))?;
+    let mut client = connect_selected(kept::Carries::Anything, read_failure)
+        .map_err(|error| Unanswered::Unreached(error.to_string()))?;
     match client.request_named_unless(request, std::time::Instant::now() + within, cancel) {
         Ok(Some(reply)) => Ok(reply),
         Ok(None) => Err(Unanswered::Outdated(device_outdated(
@@ -2984,7 +2998,8 @@ pub fn request_since(
     since: u16,
     outdated: impl FnOnce(Option<&str>) -> String,
 ) -> Result<Reply, Unanswered> {
-    let connect = || connect_selected(reader_message).map_err(Unanswered::Unreached);
+    let connect =
+        |carries| connect_selected(carries, reader_message).map_err(Unanswered::Unreached);
     let mut reader = kept::Reader::open(kept_for(&operation), connect)?;
     if reader.protocol() < since {
         return Err(Unanswered::Outdated(outdated(
@@ -2994,8 +3009,8 @@ pub fn request_since(
     reader.request(
         operation,
         None,
-        || {
-            let client = connect()?;
+        |carries| {
+            let client = connect(carries)?;
             // An older daemon took the first one's place.
             if client.protocol() < since {
                 return Err(Unanswered::Unreached(reader_message(
@@ -3126,21 +3141,62 @@ fn connect_described<E: From<String>>(
     ready_client: impl FnOnce() -> Result<crate::control::ControlClient, ReadyError>,
     mut describe: impl FnMut(crate::control::ControlError) -> E,
 ) -> Result<crate::control::ControlClient, E> {
+    let mut client = connect_unauthenticated(
+        &authority,
+        no_start,
+        selected_socket,
+        ready_client,
+        &mut describe,
+    )?;
+    client.authenticate(authority).map_err(describe)?;
+    Ok(client)
+}
+
+/// [`connect_described`], authenticated only where what `carries` says or
+/// `authority` needs it. Both decisions about a session, that it connects as
+/// itself and that it says so, are made from the one `authority` given.
+#[cfg(feature = "ui")]
+fn connect_carrying<E: From<String>>(
+    carries: kept::Carries,
+    authority: crate::agent_execution::Authority,
+    no_start: bool,
+    selected_socket: impl FnOnce() -> Result<PathBuf, String>,
+    ready_client: impl FnOnce() -> Result<crate::control::ControlClient, ReadyError>,
+    describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<crate::control::ControlClient, E> {
+    if carries.says_who_asks(&authority) {
+        connect_described(authority, no_start, selected_socket, ready_client, describe)
+    } else {
+        connect_unauthenticated(
+            &authority,
+            no_start,
+            selected_socket,
+            ready_client,
+            describe,
+        )
+    }
+}
+
+fn connect_unauthenticated<E: From<String>>(
+    authority: &crate::agent_execution::Authority,
+    no_start: bool,
+    selected_socket: impl FnOnce() -> Result<PathBuf, String>,
+    ready_client: impl FnOnce() -> Result<crate::control::ControlClient, ReadyError>,
+    mut describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<crate::control::ControlClient, E> {
     // A session's capability proves its lineage to the device as the
     // connection authenticates (`ControlClient::for_device`); the device then
     // admits only the path lookups a session needs, and refuses the rest.
     // Presence, including an empty/invalid capability, must never become User
     // startup or scope. Use the same captured authority after resolving a socket.
-    let mut client = if authority.token().is_some() || no_start {
-        crate::control::ControlClient::connect(&selected_socket()?).map_err(&mut describe)?
+    if authority.token().is_some() || no_start {
+        crate::control::ControlClient::connect(&selected_socket()?).map_err(describe)
     } else {
         ready_client().map_err(|error| match error {
             ReadyError::Control(error) => describe(error),
             ReadyError::Other(message) => E::from(message),
-        })?
-    };
-    client.authenticate(authority).map_err(describe)?;
-    Ok(client)
+        })
+    }
 }
 
 /// Why a device operation failed: refused to the caller, or not carried out.
