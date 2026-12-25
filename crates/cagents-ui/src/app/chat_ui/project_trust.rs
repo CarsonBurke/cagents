@@ -314,13 +314,24 @@ impl Question {
                 .is_none()
                 .then_some(Message::ChatUi(Action::AnswerProjectTrust(target, trusted)))
         };
+        let title = format!("Trust {project}?");
+        let consequence = format!(
+            "It brings {}, which can let {} run commands without asking you. Trust it only if you trust who wrote it.",
+            listed(&self.brings),
+            self.provider.label()
+        );
+        // One region, so that what it would allow is heard after the
+        // question and never without it.
+        let said = crate::interaction::said(
+            card_control_id(target.card, "chat-trust-said"),
+            Some(format!("{title} {consequence}")),
+        );
         let heading = widget::row::with_children(vec![
             crate::sidebar::attention_mark(
                 crate::sidebar::AttentionState::Approval,
                 design::ROW_ICON_SIZE,
             ),
-            design::heading(format!("Trust {project}?"))
-                .live(iced_accessibility::accesskit::Live::Polite)
+            widget::column::with_children(vec![design::heading(title).into(), said])
                 .width(Length::Fill)
                 .into(),
         ])
@@ -339,14 +350,7 @@ impl Question {
         widget::container(
             widget::column::with_children(vec![
                 heading.into(),
-                design::body(format!(
-                    "It brings {}, which can let {} run commands without asking you. Trust it only if you trust who wrote it.",
-                    listed(&self.brings),
-                    self.provider.label()
-                ))
-                // What it would allow is heard with the question.
-                .live(iced_accessibility::accesskit::Live::Polite)
-                .into(),
+                design::body(consequence).into(),
                 design::caption(format!(
                     "Without trust, {} starts and leaves them off. You can change your answer in Settings, under Projects.",
                     self.provider.label()

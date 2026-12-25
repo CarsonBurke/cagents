@@ -467,6 +467,11 @@ impl Cagents {
                     } else {
                         Task::none()
                     },
+                    if new_limit {
+                        self.await_limit_answer(target)
+                    } else {
+                        Task::none()
+                    },
                     if limit_changed {
                         self.ask_limit_wait(target)
                     } else {

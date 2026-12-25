@@ -1,6 +1,6 @@
 use super::{
     super::{
-        test_support::{a11y_nodes, button_bounds, laid_out},
+        test_support::{a11y_nodes, announced, button_bounds, laid_out},
         tests::{chat_runtime, limited_automatic_chat, live_chat, live_chat_for_provider},
     },
     *,
@@ -321,6 +321,71 @@ fn notices(app: &Cagents, target: Target) -> usize {
         .iter()
         .map(|turn| runtime.placed_turn_notices(turn).len())
         .sum()
+}
+
+/// What a limit did is heard from the line above the composer or, where the
+/// daemon has nothing go on or doesn't answer, from the transcript's region:
+/// never from both.
+#[test]
+fn a_limit_is_heard_from_one_place() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Daemon {
+        Waits,
+        LeavesIt,
+        IsLate,
+    }
+    for daemon in [Daemon::Waits, Daemon::LeavesIt, Daemon::IsLate] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target) = limited_automatic_chat(&mut app, "");
+        let said = |app: &Cagents| {
+            announced(app, card)
+                .iter()
+                .any(|said| said.contains("weekly limit"))
+        };
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.show(true);
+        let handle = runtime.handle().unwrap().clone();
+        super::super::tests::publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = true;
+        });
+        assert!(!said(&app));
+
+        drop(app.await_limit_answer(target));
+        drop(app.ask_limit_wait(target));
+        super::super::tests::publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = false;
+            snapshot.finished_at = chat::now_ms();
+            snapshot.error = Some(REPORT.into());
+            snapshot.items = vec![
+                said_item("ask", chat::Role::User, "Carry on"),
+                said_item("answer", chat::Role::Assistant, REPORT),
+            ];
+        });
+        assert!(chat_runtime(&app, card).failure_closes());
+        assert!(!said(&app), "the answer may say it");
+
+        let waiting = view(&app, target);
+        match daemon {
+            Daemon::Waits => answer(&mut app, target, Ok(vec![waiting])),
+            Daemon::LeavesIt => answer(&mut app, target, Ok(Vec::new())),
+            Daemon::IsLate => {
+                // An earlier limit's patience ends nothing.
+                drop(app.handle_chat_ui(Action::LimitAnswerLate(target, Arc::new(()))));
+                assert!(!said(&app));
+                let waits = &chat_runtime(&app, card).limit_wait;
+                let awaited = waits.awaited.clone().unwrap();
+                drop(app.handle_chat_ui(Action::LimitAnswerLate(target, awaited)));
+            }
+        }
+        assert_eq!(said(&app), daemon != Daemon::Waits, "{daemon:?}");
+        if daemon == Daemon::Waits {
+            assert!(chat_runtime(&app, card).limit_line_in_view());
+            drop(app.ask_limit_wait(target));
+            answer(&mut app, target, Ok(Vec::new()));
+            assert!(!chat_runtime(&app, card).limit_line_in_view());
+            assert!(!said(&app), "the line said it already");
+        }
+    }
 }
 
 /// The limit is said once: by the line above the composer while the daemon

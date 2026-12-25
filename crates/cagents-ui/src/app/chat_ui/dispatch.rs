@@ -4030,6 +4030,7 @@ impl Cagents {
             Action::ChangeLimitWait(target, change) => {
                 return self.change_limit_wait(target, change);
             }
+            Action::LimitAnswerLate(target, awaited) => self.limit_answer_late(target, &awaited),
             Action::LimitWaitRead(target, asked, answer) => {
                 return self.limit_wait_read(target, &asked, answer);
             }

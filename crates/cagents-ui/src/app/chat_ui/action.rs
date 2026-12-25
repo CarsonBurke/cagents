@@ -512,6 +512,8 @@ pub enum Action {
         Arc<()>,
         Result<Option<crate::terminal_ipc::named::LimitWaitsReply>, String>,
     ),
+    /// That answer is late, so a limit is said without it.
+    LimitAnswerLate(Target, Arc<()>),
     /// The provider took a side question, by its identifier, or refused it.
     SideQuestionSent(Target, String, Result<(), String>),
     SideQuestionExpired(Target, String),
@@ -1182,6 +1184,7 @@ impl Action {
             Self::DismissComposerNote(..) => "DismissComposerNote",
             Self::ChangeLimitWait(..) => "ChangeLimitWait",
             Self::LimitWaitRead(..) => "LimitWaitRead",
+            Self::LimitAnswerLate(..) => "LimitAnswerLate",
             Self::SideQuestionSent(..) => "SideQuestionSent",
             Self::SideQuestionExpired(..) => "SideQuestionExpired",
             Self::DismissSideQuestion(..) => "DismissSideQuestion",

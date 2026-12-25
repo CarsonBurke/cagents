@@ -698,12 +698,12 @@ impl Runtime {
     /// What a screen reader is told of the transcript as it changes. It has a
     /// place of its own: a row of the transcript would say it again each time
     /// it came back in view.
-    fn said_of_transcript<'a>(&self) -> Element<'a, Message> {
+    fn said_of_transcript<'a>(&self, sign_in: Option<String>) -> Element<'a, Message> {
         let card = self.target.card;
         let (arrivals, message) = &self.own_message_said;
         let said = [
             ("chat-find-said".to_owned(), self.find_said()),
-            ("chat-ending-said".to_owned(), self.said_ending()),
+            ("chat-ending-said".to_owned(), self.said_ending(sign_in)),
             // One of its own for each, as two can begin the same way.
             (format!("chat-own-message-said-{arrivals}"), message.clone()),
         ];
@@ -1538,7 +1538,11 @@ impl Runtime {
         self.unknown_outcome_text_with_again(when, again.as_deref())
     }
 
-    fn unknown_outcome_text_with_again(&self, when: &str, again: Option<&str>) -> String {
+    pub(in crate::app::chat_ui) fn unknown_outcome_text_with_again(
+        &self,
+        when: &str,
+        again: Option<&str>,
+    ) -> String {
         let mut text = if self.snapshot.unknown_turn_stopped_by_reader {
             format!(
                 "Stopped {when}. Some of its work may have finished first, so check what it did before relying on it."
@@ -3114,7 +3118,9 @@ impl Runtime {
                 .into(),
             );
         }
+        let mut sign_in = None;
         if !self.closed_elsewhere && !waiting_for_account_home && self.auth_error().is_some() {
+            sign_in = Some(auth_recovery::heading(self, recovery.as_ref()));
             content.push(auth_recovery::view(
                 self,
                 recovery,
@@ -3369,7 +3375,7 @@ impl Runtime {
                 above_slot,
                 widget::container(transcript_slot).id(transcript_slot_id.clone()),
                 below_slot,
-                self.said_of_transcript()
+                self.said_of_transcript(sign_in)
             ]
             .align_x(Alignment::Center)
             .height(body_height)

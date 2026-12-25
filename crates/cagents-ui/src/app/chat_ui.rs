@@ -4368,6 +4368,8 @@ pub(super) struct Runtime {
     cut_off: std::cell::RefCell<Option<cut_off::CutOff>>,
     /// What is said of how the chat stopped, since the pane came in view.
     ending: std::cell::RefCell<ending::Ending>,
+    /// The chat's name while its pane is not the one in use, as last drawn.
+    called: std::cell::RefCell<Option<String>>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
     sign_in_check: Option<auth_recovery::Check>,

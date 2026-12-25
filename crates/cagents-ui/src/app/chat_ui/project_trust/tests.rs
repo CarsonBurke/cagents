@@ -326,8 +326,57 @@ fn what_trust_would_allow_is_heard_with_the_question() {
         .map(iced_accessibility::A11yNode::node)
         .filter(|node| node.live() == Some(Live::Polite))
         .filter_map(|node| node.label().or(node.value()).map(str::to_owned))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(live.contains("Trust example?"), "{live}");
+        .collect::<Vec<_>>();
+    // Two of them could be heard in either order.
+    let [live] = live.as_slice() else {
+        panic!("one region says it all: {live:?}")
+    };
+    assert!(live.starts_with("Trust example? It brings "), "{live}");
     assert!(live.contains("run commands without asking you"), "{live}");
+}
+
+/// Shift+Tab leaves the message for the answer that allows nothing. Enter gives
+/// it, and pressed twice doesn't send the message the keyboard is back on.
+#[test]
+fn a_project_is_refused_by_key_and_the_key_pressed_twice_sends_nothing() {
+    use crate::app::tests::{KeyPress, Keyboard, current_thread_runtime, task_focuses};
+    use keyboard::key::Named;
+    let mut fixture = current_thread_runtime().block_on(async {
+        let mut fixture = Fixture::new(true).await;
+        fixture.send().await;
+        fixture
+    });
+    let (card, target) = (fixture.card, fixture.target);
+    drop(fixture.app.workspace.resize_viewport(1600.0));
+    let composer = card_control_id(card, "chat-composer");
+    let mut window = Keyboard::new(&mut fixture.app);
+    window.focus(&composer);
+    let (messages, heard) = window.deliver_event(KeyPress::named(Named::Tab).shift(true).event());
+    for message in messages {
+        window.update(message);
+    }
+    window.update(heard);
+    assert_eq!(window.focused(), Some(refusal_id(card)));
+
+    let (messages, heard) = window.deliver(Named::Enter);
+    let [Message::ChatUi(Action::AnswerProjectTrust(answered, false))] = messages.as_slice() else {
+        panic!("Enter refuses: {messages:?}")
+    };
+    assert_eq!(*answered, target);
+    for message in messages {
+        // What saving the answer comes to is left out: it starts the chat.
+        let answer = window.app.update(message);
+        assert!(task_focuses(answer, &composer).0);
+    }
+    window.focus(&composer);
+    window.update(heard);
+
+    window.press(Named::Enter);
+    assert_eq!(window.focused(), Some(composer));
+    assert!(!fixture.starting());
+    let runtime = fixture.runtime();
+    assert!(runtime.queued.is_none());
+    assert_eq!(runtime.composer.text().trim_end(), "hello");
+    let key = fixture.checkout.repository.to_string_lossy().into_owned();
+    assert_eq!(fixture.app.settings.project_trust.get(&key), Some(&false));
 }

@@ -2007,6 +2007,7 @@ impl Runtime {
             has_keyboard: Default::default(),
             cut_off: Default::default(),
             ending: Default::default(),
+            called: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,

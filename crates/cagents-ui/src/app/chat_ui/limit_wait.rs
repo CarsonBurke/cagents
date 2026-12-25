@@ -24,7 +24,14 @@ pub(super) struct Waits {
     refused: Option<String>,
     /// Whether `view` is the daemon's answer, also where that is none.
     read: bool,
+    /// Set from when a limit is reported until the daemon says whether the
+    /// conversation waits for it, for [`ANSWER_PATIENCE`] at most.
+    awaited: Option<Arc<()>>,
 }
+
+/// How long what a usage limit did is left unsaid for the line above the
+/// composer to say it.
+const ANSWER_PATIENCE: Duration = Duration::from_secs(3);
 
 impl Waits {
     /// Whether the daemon said that the conversation waits for nothing, and
@@ -228,6 +235,11 @@ impl Runtime {
     /// transcript leaves that out.
     pub(super) fn limit_wait_shown(&self) -> bool {
         self.limit_wait.view.is_some() && !self.is_draft() && !self.snapshot.busy
+    }
+
+    /// Whether that line may be about to say a limit that was just reported.
+    pub(super) fn awaits_limit_answer(&self) -> bool {
+        self.limit_wait.awaited.is_some()
     }
 
     /// Whether that line is drawn: not while a subagent's transcript is in
@@ -601,6 +613,37 @@ impl Cagents {
         }))
     }
 
+    /// Leaves it to the line above the composer to say the limit `target`
+    /// just reported, until the daemon has answered or is late to.
+    pub(super) fn await_limit_answer(&mut self, target: Target) -> Task<Message> {
+        if self.card_device(target.card) != crate::device::DeviceKey::Primary {
+            return Task::none();
+        }
+        let Some(runtime) = self.chat_runtime_mut(target).filter(|runtime| {
+            matches!(
+                runtime.session.launch.provider,
+                Provider::Claude | Provider::Codex
+            )
+        }) else {
+            return Task::none();
+        };
+        let awaited = Arc::new(());
+        runtime.limit_wait.awaited = Some(awaited.clone());
+        cosmic::task::future(async move {
+            tokio::time::sleep(ANSWER_PATIENCE).await;
+            Message::ChatUi(Action::LimitAnswerLate(target, awaited))
+        })
+    }
+
+    pub(super) fn limit_answer_late(&mut self, target: Target, awaited: &Arc<()>) {
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime
+                .limit_wait
+                .awaited
+                .take_if(|latest| Arc::ptr_eq(latest, awaited));
+        }
+    }
+
     /// Asks what `target`'s conversation waits for. One a daemon elsewhere
     /// holds is asked about by a window there.
     pub(super) fn ask_limit_wait(&mut self, target: Target) -> Task<Message> {
@@ -690,6 +733,7 @@ impl Cagents {
             return Task::none();
         }
         waits.asked = None;
+        waits.awaited = None;
         let changed = std::mem::take(&mut waits.changing);
         match answer {
             Ok(reply) => {
