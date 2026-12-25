@@ -1464,8 +1464,8 @@ mod tests {
         deterministic_hosted.predecessor = None;
         let det_terminals = [descriptor_of(deterministic_hosted.clone())];
         let det_match = adoptable_lineage(&fresh_saved, &proof_1, &proof_2, &det_terminals)
-        .unwrap()
-        .expect("deterministic ID without predecessor should adopt");
+            .unwrap()
+            .expect("deterministic ID without predecessor should adopt");
         assert_eq!(det_match.session.id, deterministic_hosted.id);
 
         deterministic_hosted.predecessor = Some(TerminalId::new());
