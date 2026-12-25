@@ -4023,6 +4023,8 @@ impl Cagents {
         let activation = self.retry_notification_activation();
         let visibility = projection_stage!("visible_attention", self.sync_visible_attention());
         projection_stage!("notification_presence", self.sync_notification_presence());
+        // Ahead of the keyboard, which a page's message box can take.
+        let restoring = projection_stage!("chat_restoring_pages", self.show_restoring_pages());
         let keyboard = Task::batch([
             self.settle_owed_keyboard(),
             self.settle_opened_file(),
@@ -4060,6 +4062,7 @@ impl Cagents {
             task,
             activation,
             visibility,
+            restoring,
             keyboard,
             preview,
             limit_usage,
