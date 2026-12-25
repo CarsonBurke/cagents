@@ -555,8 +555,9 @@ fn nothing_runs(review: &Review) -> bool {
     review.sessions == Some(0) && review.background_subagents == Some(0)
 }
 
-/// What a restart doesn't end for good, unlike stopping the service.
-const GOES_ON: &str = "An agent still working on a task it was handed goes on by itself afterwards, so stop it first if it shouldn't.";
+/// What a restart doesn't end for good, unlike stopping the service. Said
+/// while the service doesn't answer, so nothing can be stopped before it.
+const GOES_ON: &str = "Work an agent got from another agent, an automation, your phone or a cagents command usually goes on by itself afterwards; if it shouldn't, stop that agent then.";
 
 /// What restarting `device`'s daemon stops, as that device counted it. Its
 /// daemon also hosts work this window doesn't show, so an unknown count says
