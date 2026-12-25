@@ -99,38 +99,6 @@ impl PrivateHostFixture {
         log
     }
 
-    /// Installs the offline Codex peer whose turns wait on an approval. Codex
-    /// is the provider a chat reaches without a helper.
-    #[cfg(target_os = "linux")]
-    fn install_codex(&self) {
-        let root = self.root.path();
-        for (peer, source) in [
-            (
-                "codex/codex-permission-review.py",
-                include_str!("../../../../tests/fixtures/codex-permission-review.py"),
-            ),
-            // The transport each peer loads from beside it.
-            (
-                "codex/codex-tool-rows.py",
-                include_str!("../../../../tests/fixtures/codex-tool-rows.py"),
-            ),
-            (
-                "codex/terminal-escape-codex.py",
-                include_str!("../../../../tests/fixtures/terminal-escape-codex.py"),
-            ),
-            ("codex/peer", "permission-review\n"),
-        ] {
-            self.install_peer(peer, source);
-        }
-        Self::install_program(
-            root,
-            "codex",
-            include_str!("../../../../tests/fixtures/fixture-codex.sh"),
-        );
-        // An account without a home counts as never signed in.
-        fs::create_dir_all(root.join("home/.codex")).unwrap();
-    }
-
     /// Writes a peer's file below `libexec`, with the module its scripts are
     /// guarded by.
     #[cfg(target_os = "linux")]
@@ -1345,20 +1313,22 @@ fn dead_terminal_close_leaves_the_adopted_native_provider_running() {
     fixture.cli(&["agent", "close", agent]);
 }
 
+/// Closing a chat ends the provider that held a message for its next turn.
+/// The helper's receipt keeps the message for whoever reopens the chat, under
+/// the name its provider gave the conversation, whichever daemon answers.
 #[cfg(target_os = "linux")]
 #[test]
-fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
+fn input_a_closed_chat_held_is_returned_by_every_later_daemon() {
     use cagents::{
         chat::{Command, PromptMode},
         control::ControlClient,
-        terminal::ipc::ProtocolErrorCode,
     };
 
     if retained_fixture::run_isolated() {
         return;
     }
     let mut fixture = Fixture::with_claude();
-    fixture.install_codex();
+    fixture.install_antigravity();
     let project = fixture.root.path().join("project");
     let project = project.to_str().unwrap();
     fixture.cli(&["project", "open", project]);
@@ -1366,13 +1336,13 @@ fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
         "agent",
         "spawn",
         "--provider",
-        "codex",
+        "agy",
         "--repository",
         project,
         "--surface",
         "chat",
         "--prompt",
-        "Wait for an answer",
+        "hold",
     ]);
     let socket = fixture.socket_path();
     let mut wire = ChatWire::connect(&socket);
@@ -1408,7 +1378,7 @@ fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
             after_generation: None,
         })
         else {
-            panic!("missing direct fixture snapshot");
+            panic!("missing fixture snapshot");
         };
         snapshot
     };
@@ -1442,11 +1412,10 @@ fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
     };
     let id = queued.id.clone();
     let ServerResponse::ChatClosed {
-        chat_id: closed,
-        snapshot,
+        chat_id: closed, ..
     } = wire.request(ClientRequest::ChatClose { chat_id })
     else {
-        panic!("direct fixture chat did not close");
+        panic!("the chat did not close");
     };
     assert_eq!(closed, chat_id);
     assert!(
@@ -1456,58 +1425,30 @@ fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
         })
         .is_err()
     );
-    let mut current = session.clone();
-    current.launch.session_id = snapshot.session_id.clone();
-    current.native_continuity = snapshot.native_continuity.clone();
 
     // The old record has been removed and the window has never read its queue.
     drop(wire);
-    fixture.restart_daemon();
-    let mut reader = ControlClient::connect(&socket).unwrap();
-    let predecessor = session.proof.as_ref().unwrap();
-    assert_ne!(reader.proof(), predecessor);
-    assert_eq!(reader.proof().boot_id, predecessor.boot_id);
-    let mut different = current.clone();
-    different
-        .launch
-        .recipe
-        .arguments
-        .push("another launch".into());
-    assert!(matches!(
-        reader.read_exited_chat_queue(different.clone()),
-        Err(cagents::control::ControlError::Remote {
-            code: ProtocolErrorCode::ProofMismatch,
-            ..
-        })
-    ));
-    reader
-        .commit_exited_chat_queue(different, vec![id.clone()])
-        .unwrap();
-    reader
-        .commit_exited_chat_queue(current.clone(), vec!["another-input".into()])
-        .unwrap();
-    for source in [session, current.clone()] {
-        let receipt = reader.read_exited_chat_queue(source).unwrap().unwrap();
-        let [recovered] = &receipt.messages[..] else {
+    let predecessor = session.proof.clone().unwrap();
+    for _ in 0..2 {
+        fixture.restart_daemon();
+        let mut reader = ControlClient::connect(&socket).unwrap();
+        assert_ne!(reader.proof(), &predecessor);
+        assert_eq!(reader.proof().boot_id, predecessor.boot_id);
+        let (queue, prepared) = reader
+            .prepare_chat_resume_with_queue(session.clone())
+            .unwrap();
+        assert_eq!(
+            prepared.unwrap().launch.session_id,
+            session.launch.session_id
+        );
+        let queue = queue.expect("the held prompt was lost with its chat");
+        assert_eq!(queue.confirmed_session, session.launch.session_id);
+        let [recovered] = &queue.messages[..] else {
             panic!("expected one recovered prompt");
         };
         assert_eq!(recovered.id, id);
         assert_eq!(recovered.text, text);
     }
-    reader
-        .commit_exited_chat_queue(current.clone(), vec![id.clone()])
-        .unwrap();
-    drop(reader);
-    fixture.restart_daemon();
-    let mut reader = ControlClient::connect(&socket).unwrap();
-    assert!(matches!(
-        reader.read_exited_chat_queue(current.clone()),
-        Err(cagents::control::ControlError::Remote {
-            code: ProtocolErrorCode::ProofMismatch,
-            ..
-        })
-    ));
-    reader.commit_exited_chat_queue(current, vec![id]).unwrap();
 }
 
 /// A confirmed update stops an agent's turn, and its daemon is killed
