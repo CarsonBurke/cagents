@@ -1289,6 +1289,12 @@ pub trait Adapter: Send {
     fn courier_steers(&self) -> bool {
         false
     }
+    /// Whether the provider takes the courier's messages into its running
+    /// turns at all, whatever stands in the way at this moment. While it
+    /// does, a message waits for the turn instead of for its end.
+    fn takes_courier_steers(&self) -> bool {
+        false
+    }
     /// Starts a turn with the courier's `command`, a [`Command::Prompt`]
     /// that another agent wrote and not the person.
     fn courier_prompt(&mut self, command: Command) -> Result<Step, String> {

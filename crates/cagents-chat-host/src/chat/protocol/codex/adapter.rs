@@ -329,6 +329,10 @@ impl Adapter for Codex {
             && !self.compaction_admission_pending()
     }
 
+    fn takes_courier_steers(&self) -> bool {
+        self.direct_input
+    }
+
     fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
         let Command::Prompt {
             text,

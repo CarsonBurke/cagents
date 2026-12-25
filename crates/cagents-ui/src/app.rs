@@ -1086,10 +1086,12 @@ impl Cagents {
             let workspace = &mut bootstrap.workspace;
             carried = carried_state::State::open(&session.operation_store(), workspace.id);
             carried.put_back_typed(workspace);
-            carried.put_back_editor_places(workspace);
-            let unrestored = (bootstrap.restore_warnings.iter())
+            let unrestored = bootstrap
+                .restore_warnings
+                .iter()
                 .map(|warning| warning.card)
                 .collect();
+            carried.put_back_editor_places(workspace, &unrestored);
             carried.put_back_chats(workspace, &unrestored);
             // The same view as the saved one or a newer one: it is written as
             // it changes.
@@ -2751,6 +2753,14 @@ impl Application for Cagents {
             .flatten()
         {
             Some(refresh) => Task::batch([task, refresh]),
+            None => task,
+        };
+        // Any handler can end what a started chat waits for.
+        let task = match (self.dispatching == 0)
+            .then(|| self.offer_held_starts())
+            .flatten()
+        {
+            Some(starts) => Task::batch([task, starts]),
             None => task,
         };
         // A scroll too brings a dialog into view, or takes it out.

@@ -12062,6 +12062,78 @@ fn a_steer_that_starts_a_turn_is_answered_by_that_start() {
     }
 }
 
+/// Another session's message goes into the turn that answers a run by that
+/// turn's name, and the run ends with it as it would have.
+#[test]
+fn a_courier_message_joins_a_runs_turn_and_leaves_the_run_to_it() {
+    use crate::agent_execution::ProviderEvent;
+    let mut adapter = adapter();
+    let run = crate::model::RunId::new();
+    let submitted = adapter
+        .command_for_run(
+            run,
+            Command::Prompt {
+                text: "the run's".into(),
+                attachments: vec![],
+                mode: PromptMode::Send,
+            },
+        )
+        .unwrap();
+    let request = submitted
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "turn/start")
+        .unwrap()["id"]
+        .clone();
+    assert!(!adapter.courier_steers(), "Codex has yet to name the turn");
+    assert!(adapter.takes_courier_steers());
+    adapter
+        .receive(json!({"id":request,"result":{"turn":{"id":"run-turn"}}}))
+        .unwrap();
+    adapter
+        .receive(
+            json!({"method":"turn/started","params":{"threadId":"thread-exact",
+            "turn":{"id":"run-turn","status":"inProgress","items":[]}}}),
+        )
+        .unwrap();
+    assert!(adapter.courier_steers());
+    let sent = adapter
+        .courier_steer(Command::Prompt {
+            text: "from a peer".into(),
+            attachments: vec![],
+            mode: PromptMode::Steer,
+        })
+        .unwrap();
+    assert_eq!(sent.writes[0]["method"], "turn/steer");
+    assert_eq!(sent.writes[0]["params"]["expectedTurnId"], "run-turn");
+    adapter
+        .receive(json!({"id":sent.writes[0]["id"],"result":{"turnId":"run-turn"}}))
+        .unwrap();
+    adapter
+        .receive(
+            json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":"run-turn",
+            "item":{"type":"userMessage","id":"u","clientId":sent.writes[0]["params"]["clientUserMessageId"],
+                "content":[{"type":"text","text":"from a peer"}]}}}),
+        )
+        .unwrap();
+    assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+    let ended = adapter
+        .receive(
+            json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+            "turn":{"id":"run-turn","status":"completed","items":[]}}}),
+        )
+        .unwrap();
+    let finished = ended
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(event, Event::Execution { run: ended, event: ProviderEvent::Finished { outcome: crate::notifications::Kind::Succeeded } }
+                if *ended == run)
+        })
+        .count();
+    assert_eq!(finished, 1);
+}
+
 #[test]
 fn a_courier_steer_is_delivered_once_codex_records_it_and_refused_quietly_otherwise() {
     let steer = |adapter: &mut Codex| {

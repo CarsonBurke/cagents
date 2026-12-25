@@ -78,6 +78,7 @@ impl MockHost {
             &proof,
             Trailer {
                 capabilities: speaks,
+                turn: Some(DaemonTurn::FIRST),
                 ..Trailer::default()
             },
         );
@@ -104,7 +105,7 @@ impl MockHost {
             session,
             attachment: attachment.request_id,
             speaks,
-            turn: None,
+            turn: Some(DaemonTurn::FIRST),
             wakes,
         };
         this.response(visibility.request_id, ServerResponse::Accepted);
@@ -143,6 +144,11 @@ impl MockHost {
             TerminalEvent::ResumeHintChanged(_)
         ));
         assert!(self.handle.events().try_iter().next().is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.handle.current_attachment() != Ok(Some(self.proof.clone())) {
+            assert!(Instant::now() < deadline, "not attached to this daemon");
+            thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(self.handle.proof(), Some(self.proof.clone()));
     }
 
@@ -204,6 +210,13 @@ impl MockHost {
         write_frame(&mut self.stream, &leaving.wire()).unwrap();
         self.drop_connection();
     }
+    /// The connection just opened is to the next daemon, which has a proof of
+    /// its own.
+    pub(super) fn succeed(&mut self) {
+        let turn = self.turn.map_or(DaemonTurn::FIRST, DaemonTurn::next);
+        self.turn = Some(turn);
+        self.proof = proof(&format!("turn {turn}"));
+    }
     /// Takes the new connection as far as [`Self::begin`] does.
     pub(super) fn resume(&mut self) {
         let restored = self.resume_view();
@@ -212,7 +225,11 @@ impl MockHost {
     /// Takes the new connection up to the request for the terminal.
     pub(super) fn greet(&mut self) {
         let connect: ClientEnvelope = read_frame(&mut self.stream).unwrap().unwrap();
-        assert!(matches!(connect.request, ClientRequest::Connect { .. }));
+        let ClientRequest::Connect { expected_host, .. } = connect.request else {
+            panic!("not a greeting");
+        };
+        // A daemon refuses a view that insists on another one.
+        assert!(expected_host.is_none_or(|expected| expected == self.proof));
         connected(
             &mut self.stream,
             connect.request_id,
@@ -909,6 +926,37 @@ fn typing_for_a_terminal_the_daemon_no_longer_has_is_told_as_lost() {
     assert!(matches!(
         mock.handle.events().recv_timeout(Duration::from_secs(2)),
         Ok(TerminalEvent::Error { .. })
+    ));
+    assert!(mock.handle.take_typing_lost());
+    assert!(
+        read_frame::<ClientEnvelope>(&mut mock.stream)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The next daemon hasn't got the terminal. The window recovers the pane by
+/// itself when it hears that the connection failed, and not when a view did.
+#[test]
+fn a_terminal_the_next_daemon_does_not_have_is_a_lost_connection() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    mock.worker(uuid::Uuid::new_v4());
+    mock.leave();
+    mock.succeed();
+    mock.handle.input(b"make deploy\n".to_vec()).unwrap();
+    mock.resume();
+    mock.refuse(
+        Some(mock.attachment),
+        ProtocolErrorCode::TerminalNotFound,
+        false,
+    );
+    assert!(matches!(
+        mock.handle.events().recv_timeout(Duration::from_secs(2)),
+        Ok(TerminalEvent::Error {
+            operation: "connect to cagents daemon",
+            ..
+        })
     ));
     assert!(mock.handle.take_typing_lost());
     assert!(

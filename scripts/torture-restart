@@ -1231,6 +1231,15 @@ def signal_owned_process(proc, sig, root):
 # ---------------------------------------------------------------------------
 
 
+# More chats than this may ask again when their start isn't answered in time.
+MANY_CHATS = 20
+
+
+def slow_starts(report):
+    """What a run says of starts that had to be asked for again, if any had to."""
+    return f" chats that had to ask again to start={report['slow_starts']}" if report["slow_starts"] else ""
+
+
 class TortureRun:
     # Whether something before this run made the root, as an installed release's private user.
     root_is_prepared = False
@@ -1271,6 +1280,7 @@ class TortureRun:
         self.kill_records = []
         self.first_answer_ms = []
         self.usable_ms = []
+        self.slow_starts = 0  # chats whose start wasn't answered in time
         self.recorded_scopes = set()
 
         self.terminals = {}  # name -> {id, tag, transcript_path, count_file, range, holder_id, root_id}
@@ -1597,7 +1607,7 @@ class TortureRun:
 
         def spawn(item):
             idx, cname, ikey, prompt = item
-            _, out, _, _ = self.cli(
+            command = (
                 "agent",
                 "spawn",
                 *self.chat_choice(idx),
@@ -1611,7 +1621,16 @@ class TortureRun:
                 ikey,
                 prompt,
             )
-            return out
+            # So many chats that begin at once can keep the service from answering in time. Asking
+            # again with the same key is what the command itself advises.
+            for _ in range(5 if n_chats > MANY_CHATS else 1):
+                rc, out, _, err = self.cli(*command, check=False)
+                if rc == 0:
+                    return out
+                if '"kind":"timeout"' not in err:
+                    break
+                self.slow_starts += 1
+            raise RuntimeError(f"{cname} did not start (rc={rc}): {err.strip()}")
 
         work = []
         for idx in range(1, n_chats + 1):
@@ -3125,6 +3144,11 @@ class TortureRun:
             if line.strip()
         ]
 
+    def run_now(self, run_id):
+        """What the service says of a run, for a failure to name."""
+        _, out, _, err = self.cli("agent", "wait", run_id, "--timeout", "1", check=False, timeout=20.0)
+        return json.dumps(out)[:900] if out else err.strip()[-300:]
+
     def settle_and_verify_end(self):
         # 1. Stop terminal producers FIRST so chat settling never causes a viewport wrap gap.
         (self.work_dir / "stop-terminals").touch()
@@ -3251,7 +3275,8 @@ class TortureRun:
         events = self._read_ledger()
         prompt_eval = evaluate_ledger_counts(self.accepted_prompts.keys(), events, "prompt_start")
         for tok in prompt_eval["missing"]:
-            self.record_failure("prompt_lost", "chats", f"accepted prompt {tok} never ran in provider")
+            now = self.run_now(self.accepted_prompts[tok]["run_id"])
+            self.record_failure("prompt_lost", "chats", f"accepted prompt {tok} never ran in provider, its run is {now}")
         for tok, count in prompt_eval["doubled"]:
             self.record_failure("prompt_doubled", "chats", f"accepted prompt {tok} ran {count} times")
         for tok in prompt_eval["unexpected"]:
@@ -3644,6 +3669,7 @@ class TortureRun:
             "accepted_prompts": len(self.accepted_prompts),
             "accepted_chat_mails": len(self.accepted_chat_mails),
             "expected_user_replies": len(self.expected_user_replies),
+            "slow_starts": self.slow_starts,
             "first_answer": summarize_timings(self.first_answer_ms),
             "usable": summarize_timings(self.usable_ms),
             "transcript_metrics": getattr(self, "transcript_metrics", {}),
@@ -3770,6 +3796,7 @@ def main(argv=None):
             f"failures={report['failure_count']} "
             f"first_answer(med/p95/max)={fa['median_ms']}/{fa['p95_ms']}/{fa['worst_ms']}ms "
             f"usable(med/p95/max)={us['median_ms']}/{us['p95_ms']}/{us['worst_ms']}ms"
+            + slow_starts(report)
         )
     return 0 if report["failure_count"] == 0 else 1
 
