@@ -129,6 +129,13 @@ pub(super) fn started_control(child: &Child) -> String {
     format!("chat-started-agent-{}", child.agent)
 }
 
+/// Whether `child` may have ended before anything of it was sent, as one does
+/// whose project was given another account while it waited. The daemon knows.
+pub(super) fn may_never_have_run(child: &Child) -> bool {
+    use crate::agent_execution::State;
+    child.session.is_none() && matches!(child.run.state, State::Failed | State::Cancelled)
+}
+
 /// `row`, which opens what it names somewhere else than where it is listed,
 /// marked so by an Open arrow at its trailing edge while the pointer is
 /// over it or keyboard focus is on it. The row stays the one control: a
@@ -1081,7 +1088,8 @@ impl Runtime {
     /// The row of an agent the conversation started through cagents: its
     /// state's glyph, its name and, where it differs, its model, or its
     /// provider where that differs. Pressed, an open one brings its own
-    /// pane forward; a closed one is listed for what it did.
+    /// pane forward, or its prompt if it ended before that was sent; a closed
+    /// one is listed for what it did.
     fn started_agent_row<'a>(&'a self, child: &'a Child) -> Element<'a, Message> {
         let target = self.target;
         let (label, _) = crate::agent_execution::agent_label_parts(
@@ -1114,8 +1122,14 @@ impl Runtime {
             tip.push('\n');
             tip.push_str(said);
         }
+        let shown = if may_never_have_run(child) {
+            "pane, or its prompt in a new chat if that was never sent"
+        } else {
+            "pane"
+        };
         if !child.closed {
-            tip.push_str("\nOpens its pane");
+            tip.push_str("\nOpens its ");
+            tip.push_str(shown);
         }
         let name =
             crate::interaction::tooltip(Element::from(crate::ui_controls::fade_text(label)), tip);
@@ -1136,7 +1150,7 @@ impl Runtime {
             .name(if child.closed {
                 description
             } else {
-                format!("{description}, opens its pane")
+                format!("{description}, opens its {shown}")
             })
             .id(card_control_id(target.card, &started_control(child)))
             .dense()

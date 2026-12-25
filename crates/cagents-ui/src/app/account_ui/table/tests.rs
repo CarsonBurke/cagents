@@ -1080,6 +1080,57 @@ fn default_account_menus_describe_shell_binding_only_when_supported() {
     }
 }
 
+/// Giving a project another account says first how many of its waiting agents
+/// that ends: neither another project's nor those already on that account.
+#[test]
+fn choosing_a_projects_account_says_which_agents_wont_start() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let id = app
+        .account_ui
+        .add_managed_fixture(Provider::Antigravity, 201);
+    let other = Account::system(Provider::Antigravity).id();
+    let waiting = |repository: &str, account: &AccountId, agents| account::info::WaitingAgents {
+        repository: repository.into(),
+        provider: Provider::Antigravity,
+        account: account.clone(),
+        agents,
+    };
+    let counted = |agents| {
+        Some(vec![
+            waiting("/fixture", &other, agents),
+            waiting("/fixture", &id, 4),
+            waiting("/elsewhere", &other, 8),
+        ])
+    };
+    let mut says = |counted| {
+        drop(app.update(Message::AccountUi(Action::WaitingCounted(counted))));
+        let project = (
+            crate::model::ProjectId::new(),
+            "Fixture",
+            Path::new("/fixture"),
+        );
+        let account = app.account_ui.account(&id).unwrap();
+        rendered_texts(menu(&app, account, Some(project), None), 320.0)
+            .into_iter()
+            .find(|text| text.starts_with("New chats in every worktree"))
+            .expect("the choice says what it covers")
+    };
+    let scope = "New chats in every worktree of this project";
+    assert_eq!(says(counted(0)), scope);
+    assert_eq!(
+        says(counted(1)),
+        format!("{scope}. 1 waiting agent won't start.")
+    );
+    assert_eq!(
+        says(counted(2)),
+        format!("{scope}. 2 waiting agents won't start.")
+    );
+    assert_eq!(
+        says(None),
+        format!("{scope}. Couldn't check for waiting agents.")
+    );
+}
+
 #[test]
 fn an_antigravity_row_shows_each_model_pool_or_why_it_has_none() {
     let mut app = crate::app::tests::context_inspector_test_app(false);

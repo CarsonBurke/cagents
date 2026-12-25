@@ -3586,44 +3586,18 @@ impl Cagents {
                 }
             }
             Action::OpenStartedAgent(target, agent) => {
-                if self.workspace_inputs_blocked() || self.navigation_completion_blocked() {
-                    return Task::none();
-                }
-                let Some(agent) = self
-                    .workspace_model
-                    .agents
-                    .iter()
-                    .find(|listed| listed.id == agent && !listed.closed)
-                    .cloned()
-                else {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "This agent is closed or not open on this device.",
-                    ));
-                    return Task::none();
-                };
-                let started = agent.session.is_some() || agent.console.is_some();
-                let opened = if self.workspace_model.agent_view_scope(&agent).is_some() {
-                    let Some(opened) = self.open_agent_pane(&agent, "") else {
-                        return Task::none();
-                    };
-                    opened
-                } else if started {
-                    // Placed in no single view, a started agent is still
-                    // shown wherever its session is.
-                    self.open_agent_tab(&agent.id.to_string())
+                let never_ran = self.chat_runtime(target).is_some_and(|runtime| {
+                    runtime
+                        .activity
+                        .children
+                        .iter()
+                        .any(|child| child.agent == agent && agents::may_never_have_run(child))
+                });
+                return if never_ran {
+                    Self::read_unstarted_agent(target, agent)
                 } else {
-                    // Until it starts, only a pane the daemon already
-                    // placed for it can be shown.
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "This agent has not started yet; open it once it has.",
-                    ));
-                    return Task::none();
+                    self.open_started_agent(target, agent)
                 };
-                // An inspector covering a narrow pane gives it back, as
-                // choosing a subagent does.
-                return Task::batch([self.close_pane_inspector_overlay(target.card), opened]);
             }
             Action::OpenAutomation(_, id) => return self.open_automation(id),
             Action::AutomationsMore(target) => {
@@ -3780,6 +3754,13 @@ impl Cagents {
             }
             Action::OpenAgent(prefix) => {
                 return self.open_agent_tab(&prefix);
+            }
+            Action::UnstartedAgentRead {
+                target,
+                agent,
+                read,
+            } => {
+                return self.show_unstarted_agent(target, agent, read);
             }
             Action::SessionResolved(result) => {
                 return self.session_link_resolved(result);

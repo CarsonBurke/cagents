@@ -2381,6 +2381,9 @@ pub enum Action {
         id: AccountId,
         result: Result<account::remote::RemovalPlan, RequestError>,
     },
+    /// The new agents that wait to start and won't once their project uses
+    /// another account; `None` if they couldn't be counted.
+    WaitingCounted(Option<Vec<account::info::WaitingAgents>>),
     /// Chooses the account that gets a copy of the removed one's saved
     /// chats; `None` leaves them with it.
     RemoveCopyTo(Option<AccountId>),

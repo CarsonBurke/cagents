@@ -198,8 +198,17 @@ impl Cagents {
         directory: PathBuf,
         text: &str,
     ) -> (Option<CardId>, Task<Message>) {
-        let (card, opened) =
-            self.place_new_chat(self.preferred_chat_provider(), Some(directory), false);
+        self.draft_new_chat_on(self.preferred_chat_provider(), directory, text)
+    }
+
+    /// The same, on `provider`.
+    pub(super) fn draft_new_chat_on(
+        &mut self,
+        provider: Provider,
+        directory: PathBuf,
+        text: &str,
+    ) -> (Option<CardId>, Task<Message>) {
+        let (card, opened) = self.place_new_chat(provider, Some(directory), false);
         if let Some(CardRuntime::Chat(runtime)) = card.and_then(|card| self.cards.get_mut(&card)) {
             let mut composer = text_editor::Content::with_text(text);
             composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));

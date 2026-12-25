@@ -7,6 +7,26 @@ pub enum Destination {
     Window(String, TerminalId),
 }
 
+/// What was asked of `agent`, if all of it ended without being sent.
+fn never_sent(
+    agent: crate::model::AgentId,
+) -> Result<Option<Box<crate::agent_execution::Submitted>>, String> {
+    use crate::agent_execution::{Authority, Operation, Reply};
+    let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+    let mut client =
+        crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
+    match client
+        .agent(
+            Authority::default(),
+            Operation::Submitted(agent.to_string()),
+        )
+        .map_err(|error| error.to_string())?
+    {
+        Reply::Submitted(submitted) => Ok(submitted),
+        _ => Err("The daemon answered something else".into()),
+    }
+}
+
 fn unique_destination(
     prefix: &str,
     candidates: Vec<(TerminalId, Destination)>,
@@ -81,6 +101,129 @@ impl Cagents {
                 Task::none()
             }
         }
+    }
+
+    /// Shows an agent the conversation at `target` started, from its row in
+    /// that conversation's list.
+    pub(super) fn open_started_agent(
+        &mut self,
+        target: Target,
+        agent: crate::model::AgentId,
+    ) -> Task<Message> {
+        if self.workspace_inputs_blocked() || self.navigation_completion_blocked() {
+            return Task::none();
+        }
+        let Some(agent) = self
+            .workspace_model
+            .agents
+            .iter()
+            .find(|listed| listed.id == agent && !listed.closed)
+            .cloned()
+        else {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "This agent is closed or not open on this device.",
+            ));
+            return Task::none();
+        };
+        let started = agent.session.is_some() || agent.console.is_some();
+        let opened = if self.workspace_model.agent_view_scope(&agent).is_some() {
+            let Some(opened) = self.open_agent_pane(&agent, "") else {
+                return Task::none();
+            };
+            opened
+        } else if started {
+            // Placed in no single view, a started agent is still
+            // shown wherever its session is.
+            self.open_agent_tab(&agent.id.to_string())
+        } else {
+            // Until it starts, only a pane the daemon already
+            // placed for it can be shown.
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "This agent has not started yet; open it once it has.",
+            ));
+            return Task::none();
+        };
+        // An inspector covering a narrow pane gives it back, as
+        // choosing a subagent does.
+        Task::batch([self.close_pane_inspector_overlay(target.card), opened])
+    }
+
+    /// Asks the daemon, off the UI thread, whether anything of `agent` was
+    /// ever sent, for [`Self::show_unstarted_agent`]. The window's own copy
+    /// may be behind.
+    pub(super) fn read_unstarted_agent(
+        target: Target,
+        agent: crate::model::AgentId,
+    ) -> Task<Message> {
+        cosmic::task::future(async move {
+            let read = tokio::task::spawn_blocking(move || never_sent(agent))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+            Message::ChatUi(Action::UnstartedAgentRead {
+                target,
+                agent,
+                read,
+            })
+        })
+    }
+
+    /// Puts all that was asked of an agent that never started in a new chat in
+    /// its checkout, unsent, where it can be read, copied and started again on
+    /// any account. One that did start, or still may, is shown as any other.
+    pub(super) fn show_unstarted_agent(
+        &mut self,
+        target: Target,
+        agent: crate::model::AgentId,
+        read: Result<Option<Box<crate::agent_execution::Submitted>>, String>,
+    ) -> Task<Message> {
+        let crate::agent_execution::Submitted { request, accepted } = match read {
+            Ok(Some(submitted)) => *submitted,
+            Ok(None) => return self.open_started_agent(target, agent),
+            Err(error) => {
+                self.status = Some(TransientNotice::failure(
+                    Raised::Asked,
+                    "Couldn't read what this agent was asked. Try again.",
+                    error,
+                ));
+                return Task::none();
+            }
+        };
+        if self.workspace_inputs_blocked() || self.navigation_completion_blocked() {
+            return Task::none();
+        }
+        let spec = accepted.agent.spec;
+        // A second press goes to what the first one opened, while that is
+        // neither sent nor changed.
+        let standing = self.cards.iter().find_map(|(card, runtime)| match runtime {
+            CardRuntime::Chat(runtime)
+                if runtime.is_draft()
+                    && runtime.session.launch.recipe.working_directory == spec.target.directory
+                    && runtime.composer.text().trim_end() == request.prompt.trim_end() =>
+            {
+                Some(*card)
+            }
+            _ => None,
+        });
+        let standing = standing.filter(|card| {
+            !self.closes_out_of_sight(*card)
+                && self
+                    .card_state(*card)
+                    .is_some_and(|state| state.existence.is_open())
+        });
+        let opened = if let Some(card) = standing {
+            self.focus_attention_card(card)
+        } else {
+            let provider = Some(spec.provider)
+                .filter(|provider| {
+                    provider.has_native_chat() && self.chat_provider_available(*provider)
+                })
+                .unwrap_or_else(|| self.preferred_chat_provider());
+            self.draft_new_chat_on(provider, spec.target.directory, &request.prompt)
+                .1
+        };
+        Task::batch([self.close_pane_inspector_overlay(target.card), opened])
     }
 
     pub(in crate::app) fn open_session_link(&mut self, prefix: String) -> Task<Message> {

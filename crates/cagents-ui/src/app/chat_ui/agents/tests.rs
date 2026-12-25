@@ -1163,6 +1163,118 @@ fn opening_a_started_agent_goes_to_its_pane() {
     }
 }
 
+/// One that ended before it started has no pane to show. Its row opens its
+/// whole prompt in a new chat, unsent, where it can be started again.
+#[test]
+fn an_agent_that_never_started_opens_its_prompt_in_a_new_chat() {
+    use crate::agent_execution::{Accepted, Agent, Destination, Run, State, Submit, Submitted};
+    let (mut app, target, _handle) = mounted_chat(&[]);
+    let folder = tempfile::tempdir().unwrap();
+    let mut agent = Agent::fixture_placed_in(crate::model::ChannelId::new());
+    agent.spec.target.directory = folder.path().to_owned();
+    app.workspace_model.agents.push(agent.clone());
+    let mut child = started("Builder", State::Failed, false, 1_000, Some(2_000));
+    child.agent = agent.id;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    with_started(runtime, vec![child.clone()]);
+    let rows = row_names(runtime);
+    let (_, name) = rows
+        .iter()
+        .find(|(id, _)| *id == started_control(&child))
+        .expect("its row is a control");
+    assert!(name.contains("its prompt in a new chat"), "{name}");
+    drop(app.handle_chat_ui(Action::OpenStartedAgent(target, agent.id)));
+    assert!(app.status.take().is_none(), "it is not said to wait");
+
+    let prompt = "Fix the build\n\nThen run its tests, and say what you changed.";
+    let read = || Action::UnstartedAgentRead {
+        target,
+        agent: agent.id,
+        read: Ok(Some(Box::new(Submitted {
+            request: Submit {
+                name: None,
+                destination: Destination::New(agent.spec.clone()),
+                prompt: prompt.into(),
+                idempotency_key: "spawned".into(),
+            },
+            accepted: Accepted {
+                agent: agent.clone(),
+                run: Run {
+                    id: child.run.id,
+                    agent: agent.id,
+                    state: State::Failed,
+                    revision: 1,
+                    accepted_ms: 1_000,
+                    started_ms: None,
+                    finished_ms: None,
+                    provider_key: None,
+                    result: Default::default(),
+                },
+                created: false,
+            },
+        }))),
+    };
+    // The daemon has something of it, or it still waits: shown as any other.
+    let cards = app.cards.len();
+    drop(app.handle_chat_ui(Action::UnstartedAgentRead {
+        target,
+        agent: agent.id,
+        read: Ok(None),
+    }));
+    let notice = format!("{:?}", app.status.take().expect("a notice"));
+    assert!(notice.contains("has not started yet"), "{notice}");
+    assert_eq!(app.cards.len(), cards);
+
+    drop(app.handle_chat_ui(read()));
+    let opened = app.workspace.focused().expect("the new chat is shown");
+    assert_ne!(opened, target.card);
+    let Some(CardRuntime::Chat(draft)) = app.cards.get(&opened) else {
+        panic!("a chat");
+    };
+    assert!(draft.is_draft(), "nothing is sent");
+    assert_eq!(draft.composer.text().trim_end(), prompt);
+    assert_eq!(draft.session.launch.recipe.working_directory, folder.path());
+
+    // Pressed again, that chat is shown rather than another opened.
+    let cards = app.cards.len();
+    drop(app.handle_chat_ui(read()));
+    assert_eq!(app.cards.len(), cards);
+    assert_eq!(app.workspace.focused(), Some(opened));
+}
+
+/// An agent in a terminal that finished, whose console was put away and whose
+/// pane isn't loaded, has done what it was asked: no press offers its prompt.
+#[test]
+fn a_finished_terminal_agent_opens_no_prompt() {
+    use crate::agent_execution::{Agent, HostedSession, State, Surface};
+    let (mut app, target, _handle) = mounted_chat(&[]);
+    let mut agent = Agent::fixture_placed_in(crate::model::ChannelId::new());
+    let CardKind::Terminal(console) = crate::app::tests::terminal_card_state().kind else {
+        unreachable!()
+    };
+    agent.spec.surface = Surface::Terminal;
+    let session = console.id;
+    agent.session = Some(HostedSession::Terminal(console));
+    app.workspace_model.agents.push(agent.clone());
+    let mut child = started("Builder", State::Succeeded, false, 1_000, Some(2_000));
+    child.agent = agent.id;
+    child.session = Some(session);
+    assert!(!may_never_have_run(&child));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    with_started(runtime, vec![child.clone()]);
+    let rows = row_names(runtime);
+    let (_, name) = rows
+        .iter()
+        .find(|(id, _)| *id == started_control(&child))
+        .expect("its row is a control");
+    assert!(name.ends_with(", opens its pane"), "{name}");
+
+    let cards = app.cards.len();
+    drop(app.handle_chat_ui(Action::OpenStartedAgent(target, agent.id)));
+    drop(app.handle_chat_ui(Action::OpenAgent(agent.id.to_string())));
+    assert_eq!(app.cards.len(), cards, "no chat is opened");
+}
+
 /// A new listing of the agents the conversation started is read once,
 /// like a new publication.
 #[test]

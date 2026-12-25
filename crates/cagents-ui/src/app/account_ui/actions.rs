@@ -2711,7 +2711,14 @@ impl Cagents {
                 self.account_ui.table.provider_menu = None;
                 self.account_ui.table.confirm_remove = None;
                 self.account_ui.table.add_menu = false;
-                self.account_menu_focus()
+                Task::batch([self.account_menu_focus(), self.count_waiting_agents()])
+            }
+            Action::WaitingCounted(waiting) => {
+                self.account_ui.table.waiting = match waiting {
+                    Some(waiting) => table::WaitingCount::Counted(waiting),
+                    None => table::WaitingCount::Unknown,
+                };
+                Task::none()
             }
             Action::OwnCodexConfig(own) => {
                 self.account_ui.table.own_codex_config = own;
@@ -4463,6 +4470,34 @@ impl Cagents {
                 id,
                 result: result.map(Box::new),
             })
+        })
+    }
+
+    /// Counts, for an open account menu that can give the shown project
+    /// another account, the agents that then won't start.
+    fn count_waiting_agents(&mut self) -> Task<Message> {
+        self.account_ui.table.waiting = table::WaitingCount::Counting;
+        if self.account_ui.table.menu.is_none() || self.accounts_project().is_none() {
+            return Task::none();
+        }
+        cosmic::task::future(async move {
+            let counted = tokio::task::spawn_blocking(|| {
+                let path = crate::terminal::ipc::daemon_socket_path()
+                    .map_err(|error| error.to_string())?;
+                crate::control::ControlClient::connect(&path)
+                    .and_then(|mut client| {
+                        client.agents_waiting_on_project_accounts(
+                            crate::agent_execution::Authority::default(),
+                        )
+                    })
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            Message::AccountUi(Action::WaitingCounted(counted.unwrap_or_else(|error| {
+                tracing::warn!(%error, "couldn't count the agents waiting to start");
+                None
+            })))
         })
     }
 
