@@ -1793,6 +1793,12 @@ fn ignored_collision_refuses_and_preserves_original_secret() {
         .apply(&fixture.prepare(&fixture.request(new)))
         .unwrap_err();
     assert_eq!(failure.kind, PrCheckoutFailureKind::Refused);
+    assert!(
+        failure
+            .detail
+            .starts_with("What is at secret here is in the way of a file the PR adds."),
+        "{failure:?}"
+    );
     assert_eq!(
         fs::read(fixture.root.join("secret")).unwrap(),
         b"local ignored secret\n"
@@ -2084,7 +2090,12 @@ fn original_policy_is_chained_with_its_hook_configuration_and_aborted_effects_ar
                 );
             }
             "prepared" => {
-                assert_eq!(outcome.unwrap_err().kind, PrCheckoutFailureKind::Refused);
+                let failure = outcome.unwrap_err();
+                assert_eq!(failure.kind, PrCheckoutFailureKind::Refused);
+                assert!(
+                    failure.detail.starts_with("fixture policy refusal."),
+                    "{failure:?}"
+                );
                 assert_eq!(fs::read(fixture.root.join("file")).unwrap(), b"old\n");
             }
             "committed" => {
