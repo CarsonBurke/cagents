@@ -2,7 +2,7 @@
 
 use std::{
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use cagents_os::{fs_safety, git_marker};
@@ -56,6 +56,22 @@ pub fn common_directory(project: &Path) -> Option<PathBuf> {
             let is_one = project.join("HEAD").is_file() && project.join("objects").is_dir();
             is_one.then(|| fs::canonicalize(project).ok()).flatten()
         })
+}
+
+/// `path` with its `.` and `..` components resolved by name alone, as it may
+/// no longer exist.
+pub fn lexically_normal(path: &Path) -> PathBuf {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normal.pop();
+            }
+            component => normal.push(component),
+        }
+    }
+    normal
 }
 
 fn git_marker_text(path: &Path) -> io::Result<String> {

@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod decode;
+use decode::Undecodable;
 
 // Keep the pixel lease in the decoded buffer itself: cached turns, galleries,
 // detached widget trees and renderer host buffers all clone it. Counting cache
@@ -207,28 +208,39 @@ pub fn decode_handle(
     max_bytes: usize,
     admission: DecodeAdmission,
 ) -> Loaded {
+    decode_within(bytes, budget, bound, max_bytes, admission).unwrap_or(Loaded::Unavailable)
+}
+
+/// [`decode_handle`], telling an image that can't be decoded from one past
+/// the limits.
+fn decode_within(
+    bytes: &[u8],
+    budget: &Budget,
+    bound: Option<(u32, u32)>,
+    max_bytes: usize,
+    admission: DecodeAdmission,
+) -> Result<Loaded, Undecodable> {
     if bytes.len() > max_bytes {
-        return Loaded::Unavailable;
+        return Ok(Loaded::Unavailable);
     }
     let _encoded = match admission.reserve(&budget.encoded, bytes.len() as u32) {
         Ok(permit) => permit,
-        Err(loaded) => return loaded,
+        Err(loaded) => return Ok(loaded),
     };
     // A codec may allocate before revealing its dimensions. Admit its full
     // working set up front so two decoders cannot both hold metadata while
     // waiting to reserve more memory. Previews retry outside the worker.
     let _decode = match admission.reserve(&budget.decode, DECODE_BUDGET as u32) {
         Ok(permit) => permit,
-        Err(loaded) => return loaded,
+        Err(loaded) => return Ok(loaded),
     };
     use image::ImageDecoder;
-    let Some((mut decoder, orientation)) = decode::decoder(bytes) else {
-        return Loaded::Unavailable;
-    };
+    let (mut decoder, orientation) = decode::decoder(bytes)?;
     let (width, height) = decoder.dimensions();
     let pixel_count = u64::from(width) * u64::from(height);
-    if !decode::fits(width, height) || decoder.total_bytes() > MAX_DECODE_BYTES {
-        return Loaded::Unavailable;
+    decode::check_size(width, height)?;
+    if decoder.total_bytes() > MAX_DECODE_BYTES {
+        return Err(Undecodable::TooLarge);
     }
     // Codec work and decoded pixels fit in the transient reservation. The
     // decoder is gone before conversion, rotation and thumbnailing, which
@@ -238,7 +250,7 @@ pub fn decode_handle(
     });
     let mut pixels = match reserve(&budget.pixels, (retained_pixels * 4) as u32, true) {
         Ok(permit) => permit,
-        Err(deferred) => return deferred,
+        Err(deferred) => return Ok(deferred),
     };
     let orientation = orientation.unwrap_or_else(|| {
         decoder
@@ -246,7 +258,7 @@ pub fn decode_handle(
             .unwrap_or(image::metadata::Orientation::NoTransforms)
     });
     let Ok(decoded) = image::DynamicImage::from_decoder(decoder) else {
-        return Loaded::Unavailable;
+        return Ok(Loaded::Unavailable);
     };
     // Convert before rotating so orientation scratch always uses RGBA8, even
     // for high-depth input. Both operations remain in the bounded worker.
@@ -261,7 +273,7 @@ pub fn decode_handle(
     };
     let (width, height) = rgba.dimensions();
     let Some(excess) = pixels.num_permits().checked_sub(rgba.len()) else {
-        return Loaded::Unavailable;
+        return Ok(Loaded::Unavailable);
     };
     // Renderer clones retain exactly the actual thumbnail allocation, rather
     // than its conservative square admission reservation.
@@ -270,7 +282,9 @@ pub fn decode_handle(
         bytes: rgba.into_raw().into_boxed_slice(),
         _pixels: pixels,
     });
-    Loaded::Ready(iced::widget::image::Handle::from_rgba(width, height, bytes))
+    Ok(Loaded::Ready(iced::widget::image::Handle::from_rgba(
+        width, height, bytes,
+    )))
 }
 pub fn read_file(path: impl AsRef<Path>) -> Option<Vec<u8>> {
     let file = crate::file_read::Reader::open_nonblocking(path.as_ref()).ok()?;
@@ -283,19 +297,40 @@ pub fn read_file(path: impl AsRef<Path>) -> Option<Vec<u8>> {
     (bytes.len() <= chat::MAX_INLINE_IMAGE_BYTES).then_some(bytes)
 }
 
-/// Why [`validate_attachment`] turned down an image that is otherwise fine:
-/// decoding memory was taken, and trying again later may succeed.
-pub const IMAGE_MEMORY_BUSY: &str = "Image memory is busy. Try attaching the image again.";
+/// Why [`validate_attachment`] turned an image down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unattachable {
+    /// Decoding memory was taken, and trying again later may succeed.
+    Busy,
+    /// An image of this type with more pixels than this app decodes. Its
+    /// file may be fine, for an agent to open with its own tools.
+    TooLarge(image::ImageFormat),
+    /// No image the store keeps, and why.
+    Refused(&'static str),
+}
+
+impl std::fmt::Display for Unattachable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Busy => "Image memory is busy. Try attaching the image again.",
+            Self::TooLarge(_) => "The image exceeds the image dimensions limit.",
+            Self::Refused(reason) => reason,
+        })
+    }
+}
 
 /// Fully decode before publishing durable bytes, with the existing global
 /// admission limits. Only a 1-pixel temporary preview is retained and dropped.
 /// The image store's own size bound is the only one: a provider is sent an
 /// image larger than it takes inline by its path.
-pub fn validate_attachment(bytes: &[u8]) -> Result<image::ImageFormat, String> {
+pub fn validate_attachment(bytes: &[u8]) -> Result<image::ImageFormat, Unattachable> {
     if bytes.is_empty() || bytes.len() as u64 > chat::attachment_assets::MAX_IMAGE_BYTES {
-        return Err("Image exceeds the 32 MiB image size limit.".into());
+        return Err(Unattachable::Refused(
+            "Image exceeds the 32 MiB image size limit.",
+        ));
     }
-    let format = image::guess_format(bytes).map_err(|_| "The file is not a supported image.")?;
+    let format = image::guess_format(bytes)
+        .map_err(|_| Unattachable::Refused("The file is not a supported image."))?;
     if !matches!(
         format,
         image::ImageFormat::Png
@@ -303,19 +338,22 @@ pub fn validate_attachment(bytes: &[u8]) -> Result<image::ImageFormat, String> {
             | image::ImageFormat::Gif
             | image::ImageFormat::WebP
     ) {
-        return Err("The file is not a supported attachment image.".into());
+        return Err(Unattachable::Refused(
+            "The file is not a supported attachment image.",
+        ));
     }
-    match decode_handle(
+    match decode_within(
         bytes,
         budget(),
         Some((1, 1)),
         chat::attachment_assets::MAX_IMAGE_BYTES as usize,
         DecodeAdmission::Wait,
     ) {
-        Loaded::Ready(_) => Ok(format),
-        Loaded::Deferred(_) => Err(IMAGE_MEMORY_BUSY.into()),
-        Loaded::Unavailable | Loaded::Failed(_) => {
-            Err("The image is damaged or exceeds the image dimensions limit.".into())
+        Ok(Loaded::Ready(_)) => Ok(format),
+        Ok(Loaded::Deferred(_)) => Err(Unattachable::Busy),
+        Err(Undecodable::TooLarge) => Err(Unattachable::TooLarge(format)),
+        Ok(Loaded::Unavailable | Loaded::Failed(_)) | Err(Undecodable::Damaged) => {
+            Err(Unattachable::Refused("The image is damaged."))
         }
     }
 }
@@ -699,7 +737,10 @@ mod tests {
                 .unwrap(),
             (8192, 8193)
         );
-        assert!(decode::decoder(&bytes).is_none());
+        assert!(matches!(
+            decode::decoder(&bytes),
+            Err(Undecodable::TooLarge)
+        ));
     }
 
     #[test]
@@ -722,7 +763,7 @@ mod tests {
         // entry's declared range.
         for length in [7u32, 8] {
             bytes[14..18].copy_from_slice(&length.to_le_bytes());
-            assert!(decode::decoder(&bytes).is_none());
+            assert!(decode::decoder(&bytes).is_err());
             assert!(matches!(
                 bounded_handle(bytes.clone(), &Budget::new(1024, 4)),
                 Loaded::Unavailable

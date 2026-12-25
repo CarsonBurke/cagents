@@ -60,6 +60,7 @@
 
 use crate::github_identity::{GitHubRepoKey, PullRequestKey};
 use crate::model::ProjectId;
+use crate::project_location::{from_home, lexically_normal};
 use crate::pull_request_signals::scope::{
     QUALIFIER_BYTES, Qualifier, qualifier, qualifier_floor, references_within,
 };
@@ -80,6 +81,7 @@ use std::{
     cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
+    path::Path,
     sync::{Arc, Weak},
 };
 
@@ -315,9 +317,13 @@ pub struct Tooled {
     numbered: Arc<Numbered>,
     /// What of `numbered` the calls worked on rather than only mentioned.
     worked: Numbered,
-    /// Numbers the calls worked on without naming a repository, as `gh pr
-    /// merge 20` does, which the daemon takes for the chat's own.
-    worked_own: HashSet<u64>,
+    /// Numbers the calls used without naming a repository, as `gh pr merge
+    /// 20` does, the directory each did so in, as the call gives it, where it
+    /// is known, and whether it worked on what it named rather than only
+    /// mentioned it.
+    used_in: HashSet<(u64, Option<String>, bool)>,
+    /// The projects those directories are in, as last [located](Self::locate).
+    projects: HashMap<String, ProjectId>,
     /// Counts the changes to what the calls name.
     revision: u64,
 }
@@ -337,7 +343,7 @@ impl Tooled {
         let fresh = self.conversation != Some(conversation);
         let mut changed = false;
         if fresh {
-            changed = !self.numbered.0.is_empty() || !self.worked_own.is_empty();
+            changed = !self.numbered.0.is_empty() || !self.used_in.is_empty();
             *self = Self {
                 conversation: Some(conversation),
                 revision: self.revision,
@@ -374,8 +380,8 @@ impl Tooled {
     }
 
     /// Reads one transcript's calls, naming what is new in `numbered`, taken
-    /// from `self.numbered` once something is. Reports whether work was newly
-    /// recorded.
+    /// from `self.numbered` once something is. Reports whether work, or a
+    /// number used without its repository, was newly recorded.
     fn read_items(
         &mut self,
         previous: &[Arc<crate::chat::Item>],
@@ -412,7 +418,7 @@ impl Tooled {
                         key.number,
                     ),
                     Reference::Number(number) => {
-                        changed |= worked && self.worked_own.insert(number);
+                        changed |= self.used_in.insert((number, signal.directory, worked));
                         continue;
                     }
                     Reference::Branch { .. }
@@ -450,11 +456,54 @@ impl Tooled {
         TOOLED_REVISION.with(Cell::get)
     }
 
-    /// What the calls name for a chat of `own` repository. A pull request
-    /// of its own the calls only mentioned says nothing of what `#N` means,
-    /// which is the chat's own by default, as one the inspector lists only
-    /// as mentioned does not; one they worked on by number alone is its own.
-    fn numbered(&self, own: Option<&Repository>) -> Arc<Numbered> {
+    /// Finds which project each directory the calls used a number in is in,
+    /// by `project_of`. `home` is the one their `~` names, on the device the
+    /// chat runs on: while it is unknown, a directory given from it is in
+    /// none.
+    pub fn locate(&mut self, home: Option<&Path>, project_of: impl Fn(&Path) -> Option<ProjectId>) {
+        self.projects = self
+            .used_in
+            .iter()
+            .filter_map(|(_, directory, _)| directory.as_ref())
+            .filter_map(|directory| {
+                let project = project_of(&lexically_normal(&from_home(directory, home)))?;
+                Some((directory.clone(), project))
+            })
+            .collect();
+    }
+
+    /// The numbers the calls used without naming a repository, each in the
+    /// one it was used in: `own` where that is `project`'s, and none where
+    /// nothing says which it is. One of its `own` they only mentioned is left
+    /// out, as [`numbered`](Self::numbered) leaves out one named in full.
+    fn used(
+        &self,
+        project: Option<ProjectId>,
+        own: Option<&Repository>,
+        repository_of: impl Fn(ProjectId) -> Option<Repository>,
+    ) -> Vec<(u64, Repository)> {
+        self.used_in
+            .iter()
+            .filter_map(|(number, directory, worked)| {
+                let place = match directory {
+                    None => project,
+                    Some(directory) => Some(*self.projects.get(directory)?),
+                };
+                let repository = if place == project {
+                    own.cloned()
+                } else {
+                    place.and_then(&repository_of)
+                }?;
+                (*worked || Some(&repository) != own).then_some((*number, repository))
+            })
+            .collect()
+    }
+
+    /// What the calls name for a chat of `own` repository, with the numbers
+    /// they `used`. A pull request of its own the calls only mentioned says
+    /// nothing of what `#N` means, which is the chat's own by default, as one
+    /// the inspector lists only as mentioned does not.
+    fn numbered(&self, own: Option<&Repository>, used: &[(u64, Repository)]) -> Arc<Numbered> {
         let Some(own) = own else {
             return self.numbered.clone();
         };
@@ -465,10 +514,9 @@ impl Tooled {
             repositories
                 .iter()
                 .all(|repository| kept(*number, repository))
-        }) && self
-            .worked_own
+        }) && used
             .iter()
-            .all(|number| self.numbered.get(*number).contains(own));
+            .all(|(number, repository)| self.numbered.get(*number).contains(repository));
         if as_is {
             return self.numbered.clone();
         }
@@ -486,8 +534,8 @@ impl Tooled {
                 })
                 .collect(),
         );
-        for number in &self.worked_own {
-            numbered.name(own.clone(), *number);
+        for (number, repository) in used {
+            numbered.name(repository.clone(), *number);
         }
         Arc::new(numbered)
     }
@@ -984,16 +1032,24 @@ impl Board {
         tooled: &Tooled,
         watched: bool,
     ) -> Labels {
+        let repository_of = |project: ProjectId| {
+            self.repositories
+                .iter()
+                .find(|(listed, _)| *listed == project)
+                .and_then(|(_, repository)| repository.clone())
+        };
         let repository = project
-            .and_then(|project| {
-                self.repositories
-                    .iter()
-                    .find(|(listed, _)| *listed == project)
-            })
-            .and_then(|(_, repository)| repository.clone())
+            .and_then(repository_of)
             .or_else(|| inspected.repository.clone());
+        let mut used = tooled.used(project, repository.as_ref(), repository_of);
+        // The window goes by the directory a call reports, which a provider
+        // may leave at its session's when an earlier call went elsewhere.
+        // The daemon reads where it ran, so a list kept current overrules it.
+        if watched {
+            used.retain(|(number, _)| inspected.numbered.get(*number).is_empty());
+        }
         Labels {
-            tooled: tooled.numbered(repository.as_ref()),
+            tooled: tooled.numbered(repository.as_ref(), &used),
             repository,
             board: self.facts.clone(),
             newest: self.newest.clone(),

@@ -635,21 +635,33 @@ impl Cagents {
         self.window_geometry
             .apply_ui_scale_change(previous_scale, self.settings.ui_scale);
         #[cfg(target_os = "linux")]
-        for runtime in self.cards.values() {
-            if let CardRuntime::Browser(browser) = runtime {
-                let _ = browser.handle.set_scale_factor(effective_surface_scale(
-                    self.window_geometry.scale_factor,
-                    self.settings.ui_scale,
-                ));
-            }
-        }
+        let rescaled = self.rescale_browsers();
+        #[cfg(not(target_os = "linux"))]
+        let rescaled = Task::none();
         let system_theme = self.core.system_theme().clone();
-        crate::theme::apply_window_appearance(
+        let appearance = crate::theme::apply_window_appearance(
             self.settings.app_theme,
             &system_theme,
             self.settings.ui_scale,
             |theme| self.retone_documents(theme),
-        )
+        );
+        Task::batch([rescaled, appearance])
+    }
+
+    /// Draws every page and open PDF for the display's scale and the
+    /// interface's, either of which has changed.
+    #[cfg(target_os = "linux")]
+    pub(super) fn rescale_browsers(&mut self) -> Task<Message> {
+        let surface =
+            effective_surface_scale(self.window_geometry.scale_factor, self.settings.ui_scale);
+        Task::batch(self.cards.iter_mut().filter_map(|(&card, runtime)| {
+            let CardRuntime::Browser(browser) = runtime else {
+                return None;
+            };
+            let _ = browser.handle.set_scale_factor(surface);
+            let document = browser.document.as_mut()?;
+            Some(document.rescale(card, surface))
+        }))
     }
 
     /// Re-renders every open document page for `theme`.

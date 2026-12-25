@@ -15,7 +15,7 @@ use super::super::{
 };
 use crate::{
     host::file_revision::modified_unix_ms,
-    project_location::git_directories,
+    project_location::{git_directories, lexically_normal},
     pull_request_signals::{Reference, Relation, RepoKeyOrd, Signal},
     repository::{CancellationToken, RepositoryService},
 };
@@ -158,17 +158,6 @@ fn ignored(
     }
 }
 
-/// `path` with the `~` it starts with, if any, as the shell reads it.
-fn from_home(path: &str) -> PathBuf {
-    path.strip_prefix('~')
-        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-        .and_then(|rest| {
-            let home = directories::BaseDirs::new()?;
-            Some(home.home_dir().join(rest.trim_start_matches('/')))
-        })
-        .unwrap_or_else(|| path.into())
-}
-
 /// The checkouts work was done in, each read once.
 struct Places<'a> {
     /// Where the conversation was started.
@@ -202,7 +191,8 @@ impl Places<'_> {
                 name,
             } => Some(branch(&self.project(origin, went)?, name)),
             Reference::CurrentBranch { directory } => {
-                let checkout = self.checkout(&self.place(origin, directory.as_deref()))?;
+                let checkout =
+                    self.checkout(&origin.place(self.directory, directory.as_deref()))?;
                 // A branch switched to since says nothing about what was
                 // checked out then.
                 let (name, _) = checkout
@@ -225,8 +215,7 @@ impl Places<'_> {
         if origin.files.is_empty() {
             return None;
         }
-        let directory =
-            super::super::conversations::normalize(&self.place(origin, directory.as_deref()));
+        let directory = origin.place(self.directory, directory.as_deref());
         let Checkout {
             root,
             linked: false,
@@ -240,21 +229,10 @@ impl Places<'_> {
         Some((root, files))
     }
 
-    /// Where a command started in `origin`, else where the conversation was,
-    /// did its work: where it `went` from there, if anywhere.
-    fn place(&self, origin: &Origin, went: Option<&str>) -> PathBuf {
-        [origin.directory.as_deref(), went]
-            .into_iter()
-            .flatten()
-            .fold(self.directory.to_owned(), |place, next| {
-                place.join(from_home(next))
-            })
-    }
-
     /// The project a command ran in: that of its directory, or, once that is
     /// gone, of what held it, else the conversation's own.
     fn project(&mut self, origin: &Origin, went: Option<&str>) -> Option<String> {
-        let directory = super::super::conversations::normalize(&self.place(origin, went));
+        let directory = origin.place(self.directory, went);
         let own = self.directory.to_owned();
         [directory, own].iter().find_map(|directory| {
             let existing = directory.ancestors().find(|directory| directory.is_dir())?;
@@ -264,7 +242,7 @@ impl Places<'_> {
 
     /// The checkout `directory` is in, while it exists.
     fn checkout(&mut self, directory: &Path) -> Option<Checkout> {
-        let directory = super::super::conversations::normalize(directory);
+        let directory = lexically_normal(directory);
         if let Some(known) = self.checkouts.get(&directory) {
             return known.clone();
         }

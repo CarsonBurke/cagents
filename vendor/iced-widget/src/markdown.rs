@@ -1496,13 +1496,16 @@ where
                     task_mark(viewer, settings, *done)
                 }
             },
-            view_with(
-                bullet.items(),
-                Settings {
-                    spacing: settings.spacing * 0.6,
-                    ..settings
-                },
-                viewer,
+            viewer.part(
+                Part::list_item("-".to_owned(), bullet),
+                view_with(
+                    bullet.items(),
+                    Settings {
+                        spacing: settings.spacing * 0.6,
+                        ..settings
+                    },
+                    viewer,
+                ),
             )
         ]
         .spacing(settings.spacing)
@@ -1559,13 +1562,16 @@ where
                 Some(task_mark(viewer, settings, *done))
             }
         })
-        .push(view_with(
-            bullet.items(),
-            Settings {
-                spacing: settings.spacing * 0.6,
-                ..settings
-            },
-            viewer,
+        .push(viewer.part(
+            Part::list_item(format!("{}.", i as u64 + start), bullet),
+            view_with(
+                bullet.items(),
+                Settings {
+                    spacing: settings.spacing * 0.6,
+                    ..settings
+                },
+                viewer,
+            ),
         ))
         .spacing(settings.spacing)
         .into()
@@ -1662,13 +1668,24 @@ where
     let table = table(
         columns.iter().enumerate().map(move |(i, column)| {
             table::column(
-                items(viewer, settings, &column.header),
-                move |row: &Row| {
-                    if let Some(cells) = row.cells.get(i) {
+                viewer.part(
+                    Part::Cell { row: 0, column: i },
+                    items(viewer, settings, &column.header),
+                ),
+                move |(row, Row { cells }): (usize, &'a Row)| {
+                    let content = if let Some(cells) = cells.get(i) {
                         items(viewer, settings, cells)
                     } else {
                         text("").into()
-                    }
+                    };
+
+                    viewer.part(
+                        Part::Cell {
+                            row: row + 1,
+                            column: i,
+                        },
+                        content,
+                    )
                 },
             )
             .align_x(match column.alignment {
@@ -1684,18 +1701,24 @@ where
                 }
             })
         }),
-        rows,
+        rows.iter().enumerate(),
     )
     .padding_x(settings.spacing.0)
     .padding_y(settings.spacing.0 / 2.0)
     .separator_x(0);
 
-    scrollable(table)
-        .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::default(),
-        ))
-        .spacing(settings.spacing.0 / 2.0)
-        .into()
+    viewer.part(
+        Part::Table {
+            columns: columns.len(),
+            rows: rows.len() + 1,
+        },
+        scrollable(table)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::default(),
+            ))
+            .spacing(settings.spacing.0 / 2.0)
+            .into(),
+    )
 }
 
 /// Displays a column of items with the default look.
@@ -1717,6 +1740,38 @@ where
     )
     .spacing(settings.spacing.0)
     .into()
+}
+
+/// A part of a list or of a table, which a [`Viewer`] may mark.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    /// An item of a list, with its marker as Markdown writes it, a task's
+    /// box included.
+    ListItem(String),
+    /// A table, its header one of its rows.
+    Table {
+        /// The number of columns.
+        columns: usize,
+        /// The number of rows.
+        rows: usize,
+    },
+    /// A cell of a table, counted from its header's first.
+    Cell {
+        /// The row it is in.
+        row: usize,
+        /// The column it is in.
+        column: usize,
+    },
+}
+
+impl Part {
+    fn list_item(marker: String, bullet: &Bullet) -> Self {
+        Self::ListItem(match bullet {
+            Bullet::Point { .. } => marker,
+            Bullet::Task { done: true, .. } => marker + " [x]",
+            Bullet::Task { done: false, .. } => marker + " [ ]",
+        })
+    }
 }
 
 /// A view strategy to display a Markdown [`Item`].
@@ -1801,6 +1856,18 @@ where
         done: bool,
     ) -> Element<'a, Message, Theme, Renderer> {
         checkbox(done).size(settings.text_size).into()
+    }
+
+    /// Wraps a [`Part`] of a list or of a table: the contents of an item or
+    /// of a cell, or the whole table.
+    ///
+    /// By default, it changes nothing.
+    fn part(
+        &self,
+        _part: Part,
+        content: Element<'a, Message, Theme, Renderer>,
+    ) -> Element<'a, Message, Theme, Renderer> {
+        content
     }
 
     /// Displays an unordered list.

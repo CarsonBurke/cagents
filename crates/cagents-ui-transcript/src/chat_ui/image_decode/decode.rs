@@ -3,6 +3,24 @@ use super::{MAX_DECODE_BYTES, MAX_PIXELS, MAX_SIDE};
 use image::{ColorType, ImageDecoder, ImageFormat, metadata::Orientation};
 use std::io::Cursor;
 
+/// Why an image isn't decoded here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Undecodable {
+    Damaged,
+    /// Past the limits on its sides, its pixels or its decoded bytes.
+    TooLarge,
+}
+
+pub(super) fn check_size(width: u32, height: u32) -> Result<(), Undecodable> {
+    if width == 0 || height == 0 {
+        Err(Undecodable::Damaged)
+    } else if fits(width, height) {
+        Ok(())
+    } else {
+        Err(Undecodable::TooLarge)
+    }
+}
+
 pub(super) fn fits(width: u32, height: u32) -> bool {
     width > 0
         && height > 0
@@ -11,17 +29,22 @@ pub(super) fn fits(width: u32, height: u32) -> bool {
         && u64::from(width) * u64::from(height) <= MAX_PIXELS
 }
 
-pub(super) fn decoder(bytes: &[u8]) -> Option<(impl ImageDecoder + '_, Option<Orientation>)> {
-    let format = image::guess_format(bytes).ok()?;
+pub(super) fn decoder(
+    bytes: &[u8],
+) -> Result<(impl ImageDecoder + '_, Option<Orientation>), Undecodable> {
+    let format = image::guess_format(bytes).map_err(|_| Undecodable::Damaged)?;
     let (bytes, format, orientation, ico_size) = match format {
         ImageFormat::WebP => {
-            let (container, exif) = webp(bytes)?;
+            let (container, exif, size) = webp(bytes).ok_or(Undecodable::Damaged)?;
+            if let Some((width, height)) = size {
+                check_size(width, height)?;
+            }
             let orientation = exif
                 .and_then(Orientation::from_exif_chunk)
                 .unwrap_or(Orientation::NoTransforms);
             (container, format, Some(orientation), None)
         }
-        ImageFormat::Ico => match ico_png(bytes)? {
+        ImageFormat::Ico => match ico_png(bytes).ok_or(Undecodable::Damaged)? {
             Some((png, size)) => (
                 png,
                 ImageFormat::Png,
@@ -35,11 +58,14 @@ pub(super) fn decoder(bytes: &[u8]) -> Option<(impl ImageDecoder + '_, Option<Or
     if format == ImageFormat::Png {
         // Check the product before read_info can reserve row buffers or
         // inflate metadata. The PNG decoder still validates the header/CRC.
-        let width = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
-        let height = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
-        if !fits(width, height) {
-            return None;
-        }
+        let side = |offset: usize| {
+            bytes
+                .get(offset..)
+                .and_then(|rest| rest.first_chunk::<4>())
+                .map(|side| u32::from_be_bytes(*side))
+                .ok_or(Undecodable::Damaged)
+        };
+        check_size(side(16)?, side(20)?)?;
     }
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
@@ -47,7 +73,10 @@ pub(super) fn decoder(bytes: &[u8]) -> Option<(impl ImageDecoder + '_, Option<Or
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
     reader.limits(limits);
-    let decoder = reader.into_decoder().ok()?;
+    let decoder = reader.into_decoder().map_err(|error| match error {
+        image::ImageError::Limits(_) => Undecodable::TooLarge,
+        _ => Undecodable::Damaged,
+    })?;
     if let Some((width, height)) = ico_size {
         // Match the ICO wrapper's checks on the selected PNG.
         let (actual_width, actual_height) = decoder.dimensions();
@@ -55,10 +84,10 @@ pub(super) fn decoder(bytes: &[u8]) -> Option<(impl ImageDecoder + '_, Option<Or
             || height != actual_height.min(256)
             || decoder.color_type() != ColorType::Rgba8
         {
-            return None;
+            return Err(Undecodable::Damaged);
         }
     }
-    Some((decoder, orientation))
+    Ok((decoder, orientation))
 }
 
 fn chunk(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
@@ -98,7 +127,11 @@ fn check_first_frame(frame: &[u8]) -> Option<()> {
     (vp8_size(payload)? == (width, height)).then_some(())
 }
 
-fn webp(bytes: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+/// A WebP's container, its EXIF chunk, and the size its header declares,
+/// which a lone lossless frame leaves to the decoder.
+type WebP<'a> = (&'a [u8], Option<&'a [u8]>, Option<(u32, u32)>);
+
+fn webp(bytes: &[u8]) -> Option<WebP<'_>> {
     let length = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
     let container = bytes.get(..8usize.checked_add(length)?)?;
     let mut chunks = container.get(12..)?;
@@ -106,9 +139,6 @@ fn webp(bytes: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     let (canvas, animated) = if kind == b"VP8X" {
         let width = plus_one(header.get(4..7)?);
         let height = plus_one(header.get(7..10)?);
-        if !fits(width, height) {
-            return None;
-        }
         (Some((width, height)), header[0] & 2 != 0)
     } else {
         (None, false)
@@ -136,15 +166,17 @@ fn webp(bytes: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     }
     // The lossy decoder allocates YUV using the VP8 header before checking
     // the dimensions against the container. Only the first frame is decoded.
+    let mut size = canvas;
     if animated {
         check_first_frame(frame?)?;
     } else if let Some(payload) = vp8 {
-        let (width, height) = vp8_size(payload)?;
-        if !fits(width, height) || canvas.is_some_and(|size| size != (width, height)) {
+        let frame = vp8_size(payload)?;
+        if canvas.is_some_and(|canvas| canvas != frame) {
             return None;
         }
+        size = Some(frame);
     }
-    Some((container, canvas.and(exif)))
+    Some((container, canvas.and(exif), size))
 }
 
 type EmbeddedPng<'a> = (&'a [u8], (u32, u32));
@@ -220,7 +252,7 @@ mod tests {
         // Keep the real container size but claim the EXIF continues past it.
         let exif_length = container.len() - exif.len() - 4;
         container[exif_length..exif_length + 4].copy_from_slice(&100u32.to_le_bytes());
-        assert!(super::decoder(&container).is_none());
+        assert!(super::decoder(&container).is_err());
     }
 
     #[test]
@@ -230,7 +262,7 @@ mod tests {
         append_chunk(&mut still, b"VP8X", &[0; 10]);
         append_chunk(&mut still, b"VP8 ", &vp8);
         assert!(webp(&still).is_none());
-        assert!(super::decoder(&still).is_none());
+        assert!(super::decoder(&still).is_err());
 
         let mut animated = b"RIFF\0\0\0\0WEBP".to_vec();
         append_chunk(&mut animated, b"VP8X", &[2, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
@@ -241,6 +273,6 @@ mod tests {
         frame.extend(vp8);
         append_chunk(&mut animated, b"ANMF", &frame);
         assert!(webp(&animated).is_none());
-        assert!(super::decoder(&animated).is_none());
+        assert!(super::decoder(&animated).is_err());
     }
 }

@@ -821,6 +821,26 @@ impl<F: FnMut(Rectangle) -> Vector + Send> Operation for ScrollBody<F> {
     }
 }
 
+/// Scrolls the first scrollable in `content` by as far as `by` says, given the
+/// part of it on screen. Returns whether it moved.
+pub(super) fn scroll_first<Message>(
+    content: &mut Element<'_, Message>,
+    tree: &mut Tree,
+    layout: Layout<'_>,
+    renderer: &Renderer,
+    by: impl FnMut(Rectangle) -> Vector + Send,
+) -> bool {
+    let mut scroll = ScrollBody {
+        by,
+        visited: false,
+        changed: false,
+    };
+    content
+        .as_widget_mut()
+        .operate(tree, layout, renderer, &mut scroll);
+    scroll.changed
+}
+
 /// How far a drag held past an edge scrolls at `now`, going `delta` for each
 /// frame: `None` until the `next` step is due.
 pub(super) fn edge_step(
@@ -1095,15 +1115,13 @@ impl<'a, Message: 'a> Body<'a, Message> {
         renderer: &Renderer,
         by: impl FnMut(Rectangle) -> Vector + Send,
     ) -> bool {
-        let mut scroll = ScrollBody {
+        scroll_first(
+            &mut self.content,
+            &mut tree.children[0],
+            layout,
+            renderer,
             by,
-            visited: false,
-            changed: false,
-        };
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut scroll);
-        scroll.changed
+        )
     }
 
     /// Brings the caret into view: its row, then, once that is mounted, its

@@ -1033,6 +1033,69 @@ mod tests {
         assert_eq!(zoom(&mut app, 0), fitted);
     }
 
+    /// A larger interface draws the pages larger, so they are rendered again
+    /// at the resolution that takes.
+    #[test]
+    fn an_open_pdf_is_sharp_at_a_new_interface_scale() {
+        use super::super::tests::app_showing_a_page;
+        use cagents_ui_kit::editor::{DocumentPage, PageSize, PdfPage};
+        let (mut app, card) = app_showing_a_page();
+        drop(app.browser_document_found(
+            card,
+            UnrenderableDocument::agent_pdf(
+                Url::parse("https://example.test/paper.pdf").unwrap(),
+                "application/pdf".into(),
+                String::new(),
+            ),
+        ));
+        // In the tone the theme gives it, which the change of scale applies
+        // again.
+        let theme = crate::theme::resolve_theme(app.settings.app_theme, app.core.system_theme());
+        let (viewer, rendering) = PdfDocument::open(
+            "paper.pdf".into(),
+            crate::pdf_viewer::theme_tone(&theme),
+            effective_surface_scale(app.window_geometry.scale_factor, app.settings.ui_scale),
+        );
+        drop(rendering);
+        let document = app.browser_document_mut(card, None).unwrap();
+        document.viewer = Some(viewer);
+        let generation = document.generation;
+        // Only an answer to a render that was asked for is taken.
+        let render = |app: &mut Cagents, request, pages| {
+            let size = PageSize {
+                width: 612.0,
+                height: 792.0,
+            };
+            drop(app.update_browser_document(
+                card,
+                Action::Viewer(
+                    generation,
+                    PdfAction::Rendered {
+                        page: 0,
+                        request,
+                        result: Ok(DocumentPage {
+                            pages,
+                            sizes: vec![size; pages].into(),
+                            page: PdfPage {
+                                index: 0,
+                                width: 1,
+                                height: 1,
+                                points_wide: size.width,
+                                rgba: vec![255; 4].into(),
+                            },
+                        }),
+                    },
+                ),
+            ));
+            app.browser_pdf(card).unwrap().1.page_count()
+        };
+        assert_eq!(render(&mut app, 1, 1), 1);
+        assert_eq!(render(&mut app, 2, 2), 1, "the page is sharp as it is");
+
+        drop(app.apply_setting_input(SettingsField::UiScale, "1.5".into()));
+        assert_eq!(render(&mut app, 2, 2), 2, "it was asked for again");
+    }
+
     #[tokio::test]
     async fn agent_pdf_fetches_go_through_the_host_and_cancel_on_leave() {
         let root = tempfile::tempdir().unwrap();

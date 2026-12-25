@@ -11,7 +11,7 @@ mod choice_radio;
 pub use choice_radio::{CHOICE_RADIO_WIDTH, Choice, choice_radio};
 mod culled_column;
 mod decorative;
-pub use culled_column::{CulledColumn, culled_column, keep_in_place};
+pub use culled_column::{CulledColumn, culled_column, keep_in_place, keep_in_place_from_end};
 pub use decorative::decorative;
 mod display;
 mod editable;

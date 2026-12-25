@@ -20,6 +20,7 @@ use super::{
 use crate::{
     host::state::{ClientId, SharedHost},
     model::{CardKind, ChannelId, LineReveal, ProjectId, RepositoryView},
+    project_location::lexically_normal,
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
     workspace_model::{
         FileOpen, FileOpened, ModelChannel, ModelEdit, WorkspaceModel,
@@ -467,22 +468,6 @@ fn resolved_ancestors(path: &Path) -> PathBuf {
             })
         })
         .unwrap_or(normal)
-}
-
-/// `path` with its `.` and `..` components resolved by name alone.
-fn lexically_normal(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut normal = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normal.pop();
-            }
-            component => normal.push(component),
-        }
-    }
-    normal
 }
 
 #[cfg(test)]
