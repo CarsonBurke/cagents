@@ -848,6 +848,19 @@ pub fn dismiss_startup_wait_notice() {
     }
 }
 
+/// Lets another launch show its notice once someone has hidden this one's.
+pub fn release_hidden_startup_wait_notice() {
+    let mut shown = STARTUP_WAIT_NOTICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if shown
+        .as_mut()
+        .is_some_and(|(notice, _)| matches!(notice.try_wait(), Ok(Some(_))))
+    {
+        *shown = None;
+    }
+}
+
 /// Reap the notice before replacing the window process and its threads.
 #[cfg(all(target_os = "macos", feature = "ui"))]
 pub fn dismiss_startup_wait_notice_before_exec() {

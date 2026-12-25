@@ -1619,12 +1619,16 @@ fn launch_ui(
         // it to release the lease rather than report a window nobody sees.
         let raised = predecessor.wait(
             &activate,
-            || instance::window_running(slot.unwrap_or(instance::PRIMARY_WINDOW)).unwrap_or(false),
+            || {
+                instance::release_hidden_startup_wait_notice();
+                instance::window_running(slot.unwrap_or(instance::PRIMARY_WINDOW)).unwrap_or(false)
+            },
             || !caller_reports_startup_failure && tell_person_of_wait(&executable),
         );
         match raised.map_err(|error| AppError::new("launch", error))? {
             PredecessorExit::Raised => return Ok(already_running_ui_output()),
-            PredecessorExit::Released => {}
+            // A new window explains its own wait, if it has one.
+            PredecessorExit::Released => instance::dismiss_startup_wait_notice(),
             PredecessorExit::TimedOut => return Err(AppError::new("launch", error)),
         }
     }
@@ -1648,11 +1652,8 @@ enum PredecessorExit {
 /// The wait for closed windows to finish exiting, over one launch.
 struct PredecessorWait {
     since: Instant,
-    /// Whether a person was asked to be told, and whether they were.
+    /// Whether a person sees why it takes a while, once that was tried.
     told: Option<bool>,
-    /// Whether a wait past the usual exit has already ended in another start.
-    /// One that still finds a window running is refused for another reason.
-    retried: bool,
 }
 
 impl PredecessorWait {
@@ -1660,44 +1661,37 @@ impl PredecessorWait {
         Self {
             since: Instant::now(),
             told: None,
-            retried: false,
         }
     }
 
     /// Waits until the closed window's process has gone. An exit is bounded,
-    /// except that it never cuts off a checkout, whose hooks and filters can
-    /// take minutes. So a person who was told what goes on waits as long as
-    /// the process does; a program gets its answer after the usual exit.
+    /// except that it never cuts off work already begun, such as a checkout,
+    /// whose hooks and filters can take minutes. So a person who was told what
+    /// goes on waits as long as the process does; a program gets its answer
+    /// after the usual exit.
     fn wait(
         &mut self,
         mut activate: impl FnMut() -> io::Result<bool>,
         running: impl Fn() -> bool,
-        tell: impl FnOnce() -> bool,
+        tell: impl Fn() -> bool,
     ) -> io::Result<PredecessorExit> {
-        let mut tell = Some(tell);
         loop {
             let waited = self.since.elapsed();
-            if self.told.is_none()
-                && waited >= UI_PREDECESSOR_NOTICE_DELAY
-                && let Some(tell) = tell.take()
-            {
+            let held = running();
+            if held && self.told.is_none() && waited >= UI_PREDECESSOR_NOTICE_DELAY {
                 self.told = Some(tell());
             }
-            let held = running();
-            if held {
-                self.retried = false;
-            }
-            if waited >= UI_PREDECESSOR_EXIT_TIMEOUT {
-                if self.told != Some(true) || self.retried {
-                    return Ok(PredecessorExit::TimedOut);
-                }
-                self.retried = !held;
+            // Past the usual exit, a free lease is worth one more start after
+            // a wait; a start refused with nothing to wait for ends here.
+            if waited >= UI_PREDECESSOR_EXIT_TIMEOUT && self.told != Some(true) {
+                return Ok(PredecessorExit::TimedOut);
             }
             thread::sleep(UI_PREDECESSOR_EXIT_POLL);
             if activate()? {
                 return Ok(PredecessorExit::Raised);
             }
             if !held {
+                self.told = None;
                 return Ok(PredecessorExit::Released);
             }
         }

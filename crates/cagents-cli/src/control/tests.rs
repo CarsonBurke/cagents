@@ -3076,7 +3076,6 @@ fn opening_cagents_waits_for_a_closed_window_as_long_as_the_person_knows_why() {
     let long_ago = || PredecessorWait {
         since: Instant::now() - UI_PREDECESSOR_EXIT_TIMEOUT,
         told: None,
-        retried: false,
     };
     let polls = |count: u32| {
         let left = Cell::new(count);
@@ -3096,7 +3095,8 @@ fn opening_cagents_waits_for_a_closed_window_as_long_as_the_person_knows_why() {
     );
     assert_eq!(exit.unwrap(), PredecessorExit::Released);
     assert_eq!(told.get(), 1);
-    let exit = wait.wait(|| Ok(false), polls(0), || panic!("told twice"));
+    // A start then refused with nothing left to wait for is not repeated.
+    let exit = wait.wait(|| Ok(false), polls(0), || panic!("told of no wait"));
     assert_eq!(exit.unwrap(), PredecessorExit::TimedOut);
 
     // A program, which sees nothing, gets its answer after the usual exit.
