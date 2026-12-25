@@ -913,6 +913,11 @@ mod tests {
             let mut shown = Vec::new();
             if self.show_list {
                 shown.push(list("list", rows, None).into());
+            } else {
+                // Keep a non-Scrollable placeholder at slot 0 so showing the
+                // list later starts a fresh Scrollable tree instead of diffing
+                // against `transcript`'s `Internal::Set` ID.
+                shown.push(widget::Space::new().into());
             }
             shown.push(list("transcript", 100, Some(quote)).into());
             if rows > 0 {
@@ -1222,6 +1227,10 @@ mod tests {
         assert!(!window.owed.has_unfound());
         window.show_list = true;
         assert_eq!(window.frames(50, None, &[]).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(
+            window.frames(50, Some(30.0), &[]).to_bits(),
+            30.0_f32.to_bits(),
+        );
     }
 
     #[test]
