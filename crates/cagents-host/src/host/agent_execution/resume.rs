@@ -15,6 +15,7 @@ use super::{
     EXECUTION_CLIENT, SharedHost, caller, consoles, directory, mailbox, registry, start_gate,
 };
 use crate::{
+    agent::Provider,
     agent_execution::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement, State,
         Submit,
@@ -37,8 +38,11 @@ use std::{
 /// answering that it is still starting. A provider that fails to start,
 /// such as one whose sign-in needs attention, usually says so well before.
 /// The request holds the daemon's shared control admission meanwhile, so
-/// this stays short: an update asked for then waits for no more than this.
+/// this stays short: an update asked for then waits for it, and for the
+/// [name](NAMED) of a conversation that owes its agent a first prompt.
 const SETTLE: Duration = Duration::from_secs(5);
+/// How long a conversation that is ready may take to have its name known here.
+const NAMED: Duration = Duration::from_secs(2);
 
 /// Who asks for a conversation to reopen, which decides what proves its
 /// earlier process can no longer write it.
@@ -48,8 +52,9 @@ pub(super) enum Basis<'a> {
     /// Resume does. Starting it in place is the pane's own restore.
     Explicit(&'a Origin),
     /// An agent's next prompt. Without an explicit request it reopens in place
-    /// when this daemon observed its provider exit, an earlier boot ran it, or
-    /// a standalone agent without a pane has an exact recorded stop.
+    /// when this daemon observed its provider exit, an earlier boot ran it, a
+    /// standalone agent without a pane has an exact recorded stop, or the
+    /// provider an earlier daemon ran itself is [gone](earlier_provider_ended).
     Prompt,
     /// The daemon's own resume when this computer starts, which the person
     /// opted into. It reopens only what an earlier boot ran, whose processes
@@ -661,9 +666,21 @@ pub(super) fn retry_refused_initial_prompt(
     let session = match super::super::chat::reopened_unnamed_login(host, chat_id) {
         Some(session) => session,
         None if !waits()? => return Ok(()),
-        None => reopened_once_named(host, chat_id)
-            .ok_or("The reopened conversation can't take its original prompt")?,
+        None => reopened_once_named(host, chat_id).ok_or(CANT_TAKE_FIRST_PROMPT)?,
     };
+    send_refused_initial_prompt(host, registry, authority, origin, session)
+}
+
+const CANT_TAKE_FIRST_PROMPT: &str = "The reopened conversation can't take its original prompt";
+
+/// The caller holds the shared control admission.
+fn send_refused_initial_prompt(
+    host: &SharedHost,
+    registry: &super::SharedRegistry,
+    authority: &Authority,
+    origin: &Origin,
+    session: Session,
+) -> Result<(), String> {
     let retry = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let Some(agent) = bound_agent(&store, &session, origin)? else {
@@ -700,26 +717,25 @@ pub(super) fn retry_refused_initial_prompt(
 /// A conversation counts as ready a moment before the name its provider gave
 /// it is known here, and only a named one can take its first prompt.
 fn reopened_once_named(host: &SharedHost, chat_id: TerminalId) -> Option<Session> {
-    const NAMED: Duration = Duration::from_secs(2);
     let until = Instant::now() + NAMED;
     loop {
         if let Some(session) = super::super::chat::reopened_unnamed_login(host, chat_id) {
             return Some(session);
         }
-        let starts = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chats
-            .get(&chat_id)
-            .is_some_and(|record| {
-                let handle = record.handle();
-                !handle.is_completed() && handle.failure().is_none()
-            });
-        if !starts || Instant::now() >= until {
+        if !super::super::chat::may_be_named(host, chat_id) || Instant::now() >= until {
             return None;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Whether the person's agent in `session` still waits for its first prompt.
+fn owes_first_prompt(registry: &super::SharedRegistry, session: &Session) -> bool {
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    bound_agent(&store, session, &Origin::User)
+        .ok()
+        .flatten()
+        .is_some_and(|agent| matches!(refused_initial_prompt(&store, &agent), Ok(Some(_))))
 }
 
 /// Sends the person's first prompt to their agent once `started`, which a
@@ -729,17 +745,12 @@ fn reopened_once_named(host: &SharedHost, chat_id: TerminalId) -> Option<Session
 pub(in crate::host) fn send_refused_prompt_once_signed_in(host: &SharedHost, started: Session) {
     /// Longer than a provider takes to start on a busy computer.
     const SIGNED_IN: Duration = Duration::from_secs(120);
+    /// How soon to ask again while an update has the daemon take no work.
+    const HELD: Duration = Duration::from_secs(1);
     let Ok(registry) = registry(host) else {
         return;
     };
-    let refused = {
-        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        bound_agent(&store, &started, &Origin::User)
-            .ok()
-            .flatten()
-            .is_some_and(|agent| matches!(refused_initial_prompt(&store, &agent), Ok(Some(_))))
-    };
-    if !refused {
+    if !owes_first_prompt(&registry, &started) {
         return;
     }
     let id = started.id;
@@ -755,18 +766,73 @@ pub(in crate::host) fn send_refused_prompt_once_signed_in(host: &SharedHost, sta
                     Ok(true) | Err(_) => return,
                 }
             }
-            if let Err(error) = retry_refused_initial_prompt(
-                &host,
-                &registry,
-                &Authority::default(),
-                &Origin::User,
-                id,
-            ) {
+            let sent = loop {
+                let Some(session) = reopened_once_named(&host, id) else {
+                    // What the person sent since can have taken its place.
+                    break match owes_first_prompt(&registry, &started) {
+                        true => Err(CANT_TAKE_FIRST_PROMPT.to_owned()),
+                        false => Ok(()),
+                    };
+                };
+                let sent = mailbox::with_control(&host, || {
+                    send_refused_initial_prompt(
+                        &host,
+                        &registry,
+                        &Authority::default(),
+                        &Origin::User,
+                        session,
+                    )
+                });
+                match sent {
+                    Some(sent) => break sent,
+                    None if Instant::now() < until => std::thread::sleep(HELD),
+                    None => break Err("an update held it back".into()),
+                }
+            };
+            if let Err(error) = sent {
                 tracing::warn!(chat = %id, %error, "could not send an agent's first prompt after its sign-in");
             }
         });
     if let Err(error) = spawned {
         tracing::warn!(chat = %id, %error, "could not wait for an agent's sign-in");
+    }
+}
+
+/// Whether the provider that an earlier daemon ran `source` in itself, without
+/// a helper, has ended. It ends by itself soon after a daemon that was killed,
+/// which held the other end of its pipes. False where nothing tells.
+fn earlier_provider_ended(
+    registry: &super::SharedRegistry,
+    source: &Session,
+) -> Result<bool, String> {
+    const ENDS: Duration = Duration::from_secs(2);
+    // A helper keeps what the others run in, and says itself how it ended.
+    if !matches!(
+        source.launch.provider,
+        Provider::Antigravity | Provider::Muse | Provider::Omp
+    ) || super::super::chat::has_native_owner(source).map_err(|error| error.message)?
+    {
+        return Ok(false);
+    }
+    let given = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .authority_given_to(source)?;
+    let Some(given) = given.as_ref().and_then(Authority::token) else {
+        return Ok(false);
+    };
+    let until = Instant::now() + ENDS;
+    loop {
+        let runs = crate::daemon::lost_processes::provider_given(given);
+        match runs {
+            Ok(false) => return Ok(true),
+            _ if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            Ok(true) => return Ok(false),
+            Err(error) => {
+                tracing::warn!(chat = %source.id, %error, "cannot tell whether a provider from before still runs");
+                return Ok(false);
+            }
+        }
     }
 }
 
@@ -1273,6 +1339,7 @@ fn reopen_at(
             && !earlier_boot
             && !(stopped_without_pane
                 && !super::super::chat::has_native_owner(source).map_err(|error| error.message)?)
+            && !earlier_provider_ended(&registry, source)?
         {
             return Err(format!(
                 "The daemon restarted since its provider last ran, so it cannot tell whether that process still writes the conversation. Once it has ended, resume it with `cagents resume {}`",

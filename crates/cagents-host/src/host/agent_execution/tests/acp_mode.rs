@@ -1084,6 +1084,65 @@ done
     }
 }
 
+/// A daemon that was killed leaves no word of how its agents ended. One that
+/// it ran itself ends with it, and then takes its next prompt.
+#[test]
+fn a_prompt_reopens_a_chat_once_the_killed_daemons_provider_has_ended() {
+    const NAME: &str = "host::agent_execution::tests::acp_mode::a_prompt_reopens_a_chat_once_the_killed_daemons_provider_has_ended";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    let (killed, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    install_fixture_provider(root, "muse", "muse");
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Muse;
+    let person = Authority::default();
+    let accepted = submit(&killed, &person, request.clone()).unwrap();
+    let first = settled(&killed, accepted.run.id);
+    assert_eq!(first.state, State::Succeeded, "{first:?}");
+    let named = || {
+        let session = super::resume::session_of(&killed, accepted.agent.id);
+        session.launch.session_id.is_some().then_some(session)
+    };
+    eventually(|| named().is_some(), "the conversation got no name");
+    // Its pane is saved too, so that its record doesn't say that it stopped.
+    super::resume::pane_in_a_new_channel(
+        &killed,
+        &root.join("project"),
+        crate::model::CardId::from_uuid(accepted.agent.id.as_uuid()),
+        named().unwrap(),
+    );
+
+    let (next, _, _) = fixture_after_a_restart();
+    let ask = |key: &str| {
+        let submitted = submit(
+            &next,
+            &person,
+            Submit {
+                name: None,
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "Carry on".into(),
+                idempotency_key: key.into(),
+            },
+        )
+        .unwrap();
+        settled(&next, submitted.run.id)
+    };
+    let refused = ask("while-it-runs");
+    assert_eq!(refused.state, State::Failed, "{refused:?}");
+    let why = refused.result.diagnostic.unwrap_or_default();
+    assert!(why.contains("Once it has ended"), "{why}");
+
+    crate::host::finish_chat_shutdown(&killed).unwrap();
+    let answered = ask("once-it-ended");
+    assert_eq!(answered.state, State::Succeeded, "{answered:?}");
+    crate::host::finish_chat_shutdown(&next).unwrap();
+}
+
 #[test]
 fn cli_resume_retries_the_unnamed_acp_agents_initial_prompt_once() {
     resume_unnamed_acp_agent(

@@ -50,8 +50,36 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
     })
 }
 
+/// Whether [`reopened_unnamed`] can still find the name of this chat.
+pub(super) fn may_be_named(state: &HostState, id: TerminalId) -> bool {
+    reopened_without_name(state, id)
+        && state.chats.get(&id).is_some_and(|record| {
+            let handle = record.handle();
+            !handle.is_completed() && handle.failure().is_none()
+        })
+}
+
 pub(super) fn reopened_unnamed(state: &HostState, id: TerminalId) -> Option<Session> {
     let record = state.chats.get(&id)?;
+    if !reopened_without_name(state, id)
+        || !record.provider_running()
+        || !record.handle().is_ready()
+        || record.handle().failure().is_some()
+    {
+        return None;
+    }
+    let session = record.current_session();
+    (session.launch.session_id.is_some()
+        && session.launch.session_id == record.handle().confirmed_session_id())
+    .then_some(session)
+}
+
+/// Whether this chat was opened again for one whose login failed before its
+/// conversation had a name, and keeps to the same tool rules.
+fn reopened_without_name(state: &HostState, id: TerminalId) -> bool {
+    let Some(record) = state.chats.get(&id) else {
+        return false;
+    };
     let session = record.current_session();
     let instance = record.execution_instance();
     let keeps_tool_rules = || {
@@ -66,16 +94,7 @@ pub(super) fn reopened_unnamed(state: &HostState, id: TerminalId) -> Option<Sess
             && resume.source.launch.session_id.is_none()
             && resume.execution == ResumeExecution::Reopened(instance)
     }) && keeps_tool_rules();
-    if !(in_place || state.unnamed_chat_resumes.get(&id) == Some(&instance))
-        || !record.provider_running()
-        || !record.handle().is_ready()
-        || record.handle().failure().is_some()
-    {
-        return None;
-    }
-    (session.launch.session_id.is_some()
-        && session.launch.session_id == record.handle().confirmed_session_id())
-    .then_some(session)
+    in_place || state.unnamed_chat_resumes.get(&id) == Some(&instance)
 }
 
 /// Save the identity learned by the exact restart before making it attachable.

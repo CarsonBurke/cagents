@@ -106,6 +106,51 @@ pub fn listener_census(named: &[Process]) -> Result<Vec<Survivor>, String> {
     })
 }
 
+/// Whether the provider that a daemon started with `authority` still runs.
+///
+/// A daemon starts each provider at the head of a process group in its own
+/// session, and only this one and what it started have its `authority`. Tools
+/// that outlive their provider are in its group or in a session of their own.
+pub fn provider_given(authority: &str) -> Result<bool, String> {
+    provider_given_in(Path::new("/proc"), authority)
+}
+
+fn provider_given_in(proc: &Path, authority: &str) -> Result<bool, String> {
+    let uid = crate::daemon::current_uid();
+    let given = super::environment_entry(authority);
+    let gone = |error: &io::Error| {
+        error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+    };
+    let providers = scan(proc, |process, pid, stat| {
+        if stat.zombie || stat.group != pid || stat.session == pid || !owned_by(process, uid)? {
+            return Ok(None);
+        }
+        let read = |name: &str| match std::fs::read(process.join(name)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            // What hides its environment, as ssh does, is no provider.
+            Err(error) if gone(&error) || error.kind() == io::ErrorKind::PermissionDenied => {
+                Ok(None)
+            }
+            Err(error) => Err(format!(
+                "Cannot read process {}: {error}",
+                process.display()
+            )),
+        };
+        let Some(environment) = read("environ")? else {
+            return Ok(None);
+        };
+        // While a process execs it shows neither of them.
+        if environment.is_empty() && read("cmdline")?.is_some_and(|command| command.is_empty()) {
+            return Err(format!("Process {pid} is still starting"));
+        }
+        Ok(environment
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == given.as_bytes())
+            .then(|| survivor(process, pid, stat, true)))
+    })?;
+    Ok(!providers.is_empty())
+}
+
 /// Whether `process` runs as `uid`, by its real user ID, which is what
 /// permits signalling it. Its `/proc` directory's owner is no proof: a
 /// process that made itself undumpable, as ssh does, shows root there.
@@ -300,6 +345,55 @@ mod tests {
         // The same for the provider's group.
         stat(root.path(), 101, 101, 101, 95);
         assert_eq!(census_in(root.path(), &helper, &provider).unwrap(), []);
+    }
+
+    /// A tool the provider left behind has its authority too, and says nothing
+    /// of the provider.
+    #[test]
+    fn a_provider_is_known_by_its_authority_and_its_group() {
+        use std::{os::unix::process::CommandExt, process::Command};
+
+        let authority = uuid::Uuid::new_v4().to_string();
+        let runs = || super::super::provider_given(&authority).unwrap();
+        let sleep = |group: Option<i32>| {
+            let mut command = Command::new("/bin/sleep");
+            command
+                .arg("1000")
+                .env(crate::agent_execution::AUTHORITY_ENV, &authority);
+            match group {
+                Some(group) => {
+                    command.process_group(group);
+                }
+                // SAFETY: setsid is async-signal-safe.
+                None => unsafe {
+                    command.pre_exec(|| match libc::setsid() {
+                        -1 => Err(io::Error::last_os_error()),
+                        _ => Ok(()),
+                    });
+                },
+            }
+            command.spawn().unwrap()
+        };
+        let mut provider = sleep(Some(0));
+        let mut in_its_group = sleep(Some(provider.id() as i32));
+        let mut detached = sleep(None);
+        assert!(runs());
+        assert!(!super::super::provider_given(&uuid::Uuid::new_v4().to_string()).unwrap());
+
+        provider.kill().unwrap();
+        while !read_stat(&Path::new("/proc").join(provider.id().to_string()))
+            .unwrap()
+            .is_some_and(|stat| stat.zombie)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!runs(), "one that ended can't write");
+        provider.wait().unwrap();
+        assert!(!runs());
+        for tool in [&mut in_its_group, &mut detached] {
+            tool.kill().unwrap();
+            tool.wait().unwrap();
+        }
     }
 
     #[test]

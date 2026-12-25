@@ -127,6 +127,8 @@ impl PrivateHostFixture {
             "codex",
             include_str!("../../../../tests/fixtures/fixture-codex.sh"),
         );
+        // An account without a home counts as never signed in.
+        fs::create_dir_all(root.join("home/.codex")).unwrap();
     }
 
     /// Writes a peer's file below `libexec`, with the module its scripts are
@@ -2024,6 +2026,17 @@ fn the_person_at_a_console_gives_an_answer_kept_for_later_chats() {
         terminal,
         &format!("/answer {request} proceed_always\n"),
     ]);
+    // Until the answer arrives, the run still waits for the person.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fixture
+        .output(&["agent", "wait", run, "--timeout", "2"])
+        .status
+        .code()
+        == Some(5)
+    {
+        assert!(Instant::now() < deadline, "the answer never arrived");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let completed = fixture.wait(&["agent", "wait", run, "--timeout", "10"], 0);
     assert_eq!(completed["run"]["state"], "Succeeded", "{completed}");
 }
