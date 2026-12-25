@@ -244,6 +244,8 @@ fn escape_in_the_composer_closes_the_image_before_interrupting() {
             );
         }
         assert!(shown(&app, target).is_none(), "busy {busy}");
+        // The next is one of its own, not the first pressed twice.
+        chat_runtime(&app, card).composer_rests.set(None);
 
         let (messages, captured) =
             key_control(app.chat_view(card), composer, key_press(Named::Escape));
@@ -257,6 +259,32 @@ fn escape_in_the_composer_closes_the_image_before_interrupting() {
             assert!(!captured && messages.is_empty(), "{messages:?}");
         }
     }
+}
+
+/// The Escape that closed the image, pressed twice, doesn't stop the turn.
+#[test]
+fn an_escape_that_closed_an_image_stops_nothing_pressed_again() {
+    use crate::app::tests::Keyboard;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _) = viewing(&mut app);
+    Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).busy = true;
+    drop(app.workspace.resize_viewport(1600.0));
+    let composer = card_control_id(card, "chat-composer");
+    let mut window = Keyboard::new(&mut app);
+    let asks_for_a_stop = |window: &mut Keyboard<'_>| {
+        let (messages, _) = window.deliver(Named::Escape);
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::Interrupt(..))))
+    };
+    window.focus(&composer);
+    window.press(Named::Escape);
+    assert!(shown(window.app, target).is_none());
+    assert_eq!(window.focused(), Some(composer));
+    assert!(!asks_for_a_stop(&mut window), "it closed the image");
+
+    chat_runtime(window.app, card).composer_rests.set(None);
+    assert!(asks_for_a_stop(&mut window), "the next is one of its own");
 }
 
 #[test]
@@ -748,6 +776,10 @@ fn a_whole_picture_that_never_gets_its_memory_says_so() {
     assert_eq!(caption(&app), "Chart 0 · Loading full size…");
     let second = deferred(&mut app);
     assert_ne!(first, second, "it waited for the room previews made");
+    assert_eq!(caption(&app), "Chart 0 · Loading full size…");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.image_viewer.as_mut().unwrap().wait_no_longer();
+    let last = deferred(&mut app);
     assert!(
         caption(&app).starts_with("Chart 0 · Full-size copy unavailable."),
         "{}",
@@ -755,10 +787,47 @@ fn a_whole_picture_that_never_gets_its_memory_says_so() {
     );
     assert_eq!(
         app.image_viewer(host).unwrap().awaiting().0,
-        second,
+        last,
         "and no read goes on"
     );
     assert!(shown(&app, target).is_some(), "the preview stays");
+}
+
+/// A picture stepped to waits for memory as long as any does, however long the
+/// one before it had waited, whose late answer says nothing of it.
+#[test]
+fn a_picture_stepped_to_waits_for_memory_a_while_of_its_own() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _) = viewing(&mut app);
+    let host = ViewerHost::Pane(target);
+    let awaiting = |app: &Cagents| app.image_viewer(host).unwrap().awaiting();
+    let deferred = |app: &mut Cagents, (serial, id): (u64, String)| {
+        drop(app.update(Message::ChatUi(Action::ViewerLoaded(
+            host,
+            serial,
+            id,
+            images::Loaded::Deferred(images::Pressure::on_pixels(4)).into(),
+        ))));
+    };
+    let first = awaiting(&app);
+    deferred(&mut app, first);
+    let left = awaiting(&app);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.image_viewer.as_mut().unwrap().wait_no_longer();
+
+    drop(app.update(Message::ChatUi(Action::ImageNext(host, true))));
+    let stepped_to = awaiting(&app);
+    deferred(&mut app, left);
+    assert_eq!(awaiting(&app), stepped_to);
+    deferred(&mut app, stepped_to.clone());
+    assert_ne!(awaiting(&app), stepped_to, "it waits");
+    let captions = super::tests::lay_out(chat_runtime(&app, card), 900.0, None, &[]).placed_text;
+    assert!(
+        captions
+            .iter()
+            .any(|(_, text)| text == "Chart 1 · Loading full size…"),
+        "{captions:?}"
+    );
 }
 
 /// The shown image keeps its pixels through memory pressure only while it is
@@ -1979,6 +2048,8 @@ fn enter_held_on_close_leaves_the_draft_unsent() {
     }
     assert_eq!(chat_runtime(&app, card).composer.text(), "Ship it");
     window.key(release);
+    // Pressed twice it would do nothing: this one comes later.
+    chat_runtime(&app, card).composer_rests.set(None);
     let (messages, _) = window.key(enter().event());
     assert!(
         sends(&messages),
@@ -2014,7 +2085,20 @@ fn a_key_that_closes_an_image_twice_sends_no_draft() {
                 target,
             ))));
         } else {
-            window.press(Named::Escape);
+            let next = || iced::widget::operation::focus_next().map(cosmic::Action::App);
+            let (messages, heard) = (0..16)
+                .find_map(|_| {
+                    window.run(next());
+                    let (messages, heard) = window.deliver(Named::Enter);
+                    let closes = |message: &Message| {
+                        matches!(message, Message::ChatUi(Action::CloseImage(..)))
+                    };
+                    messages.iter().any(closes).then_some((messages, heard))
+                })
+                .expect("Tab reaches Close");
+            for message in messages.into_iter().chain([heard]) {
+                window.update(message);
+            }
         }
         assert!(window.app.image_viewer(ViewerHost::Pane(target)).is_none());
         assert_eq!(window.focused(), Some(composer));
@@ -2110,7 +2194,7 @@ fn escape_on_a_request_closes_the_image_over_it_first() {
         .serial;
     let escape = |app: &mut Cagents| {
         let (messages, captured) = key_control(
-            app.chat_view(card),
+            crate::interaction::notes_input(app.chat_view(card)),
             card_answer_id(target, serial, "decline"),
             key_press(Named::Escape),
         );
@@ -2124,10 +2208,9 @@ fn escape_on_a_request_closes_the_image_over_it_first() {
     escape(&mut app);
     assert!(chat_runtime(&app, card).commands.is_idle());
 
-    app.chat_runtime_mut(target)
-        .unwrap()
-        .request_cards
-        .settle(Duration::ZERO);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.composer_rests.set(None);
+    runtime.request_cards.settle(Duration::ZERO);
     escape(&mut app);
     assert!(!chat_runtime(&app, card).commands.is_idle());
 }

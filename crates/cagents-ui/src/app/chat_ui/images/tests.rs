@@ -760,8 +760,7 @@ fn gallery_navigation_wraps_and_resets_pan_and_zoom() {
         origin: None,
         serial: 1,
         reading: None,
-        waited: false,
-        figures: None,
+        answer: None,
         suspended: false,
         keyboard: None,
         opener: None,
@@ -850,41 +849,29 @@ fn a_suspended_attachment_returns_pixels_and_rejects_an_older_read() {
     assert!(gallery.selected_image(ViewerHost::Dialog).is_some());
 }
 
-/// A read short of memory is tried again when there is some, and gives up
-/// when there is none in time.
+/// A read short of memory goes on once there is some, and gives up when there
+/// is none in time.
 #[test]
 fn a_whole_picture_waits_only_so_long_for_memory() {
     let executor = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .unwrap();
-    let full = || Viewed::Loaded(Loaded::Deferred(Pressure::on_pixels(4)));
-    let given_up = executor.block_on(async {
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            read_within(Duration::from_millis(10), full),
-        )
-        .await
-    });
-    assert!(matches!(given_up, Ok(Viewed::Loaded(Loaded::Deferred(_)))));
-    // The memory is free by the time the read is told it is short of it.
-    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let read = {
-        let reads = reads.clone();
-        move || -> Viewed {
-            match reads.fetch_add(1, Ordering::Relaxed) {
-                0 => Loaded::Deferred(Pressure::for_test(
-                    Arc::new(tokio::sync::Semaphore::new(4)),
-                    4,
-                ))
-                .into(),
-                _ => Loaded::Unavailable.into(),
-            }
-        }
+    let wait = |pressure: Pressure| {
+        executor.block_on(async {
+            let give_up = tokio::time::Instant::now() + Duration::from_millis(10);
+            tokio::time::timeout(Duration::from_secs(10), freed_by(give_up, pressure)).await
+        })
     };
-    let found = executor.block_on(read_within(Duration::ZERO, read));
-    assert!(matches!(found, Viewed::Loaded(Loaded::Unavailable)));
-    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    for full in [
+        Pressure::on_pixels(4),
+        Pressure::for_test(Arc::new(tokio::sync::Semaphore::new(0)), 4),
+    ] {
+        let given_up = wait(full.clone());
+        assert!(matches!(given_up, Ok(Err(pressure)) if pressure == full));
+    }
+    let free = Pressure::for_test(Arc::new(tokio::sync::Semaphore::new(4)), 4);
+    assert!(matches!(wait(free), Ok(Ok(()))));
 }
 
 #[test]
@@ -1039,8 +1026,7 @@ fn a_stored_copy_that_could_not_be_read_is_not_offered_until_a_read_finds_it() {
         }),
         serial: 0,
         reading: None,
-        waited: false,
-        figures: None,
+        answer: None,
         suspended: false,
         keyboard: None,
         opener: None,
@@ -1195,8 +1181,7 @@ fn the_viewer_says_a_previewed_pictures_full_size_copy_is_unavailable() {
         }),
         serial: 0,
         reading: None,
-        waited: false,
-        figures: None,
+        answer: None,
         suspended: false,
         keyboard: None,
         opener: None,
@@ -1276,8 +1261,7 @@ fn the_viewer_keeps_only_the_shown_pictures_whole_read() {
         }),
         serial: 0,
         reading: None,
-        waited: false,
-        figures: None,
+        answer: None,
         suspended: false,
         keyboard: None,
         opener: None,

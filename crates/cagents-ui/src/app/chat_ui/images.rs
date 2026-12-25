@@ -950,6 +950,8 @@ impl Runtime {
         }
         gallery.opener = opener;
         self.image_viewer = Some(gallery);
+        // The transcript it covers isn't redrawn until it closes.
+        self.figures.covered();
     }
 }
 
@@ -970,6 +972,17 @@ pub(super) fn sync_viewer(runtime: &mut Runtime) {
             gallery.refresh(runtime);
         }
         runtime.image_viewer = Some(gallery);
+    }
+}
+/// [`sync_viewer`] for a viewer of an answer's pictures, once more of the
+/// answer is prepared or one of its pictures was looked for.
+pub(super) fn sync_answer_viewer(runtime: &mut Runtime) {
+    if runtime
+        .image_viewer
+        .as_ref()
+        .is_some_and(|gallery| gallery.answer.is_some())
+    {
+        sync_viewer(runtime);
     }
 }
 /// Records that `runtime`'s pane is now `elsewhere`, on that computer
@@ -1158,8 +1171,11 @@ pub(super) fn request(runtime: &mut Runtime, id: &str) {
     sync(runtime);
 }
 fn pixel_bytes(cached: &CachedItem) -> usize {
-    match cached.image.as_ref() {
-        Some(iced::widget::image::Handle::Rgba { pixels, .. }) => pixels.as_ref().len(),
+    cached.image.as_ref().map_or(0, handle_bytes)
+}
+fn handle_bytes(handle: &iced::widget::image::Handle) -> usize {
+    match handle {
+        iced::widget::image::Handle::Rgba { pixels, .. } => pixels.as_ref().len(),
         _ => 0,
     }
 }
@@ -1589,31 +1605,27 @@ impl From<Loaded> for Viewed {
 /// another picture's decoding within seconds.
 const FULL_SIZE_WAIT: Duration = Duration::from_secs(10);
 
-/// What `read` finds, tried again each time the memory it was short of is
-/// free, for up to `wait` from when it first was. A device can take its time to
-/// answer the read itself.
-async fn read_within(wait: Duration, read: impl Fn() -> Viewed + Clone + Send + 'static) -> Viewed {
-    let mut give_up = None;
-    loop {
-        let loaded = run_worker(read.clone())
-            .await
-            .unwrap_or(Viewed::Loaded(Loaded::Unavailable));
-        let Viewed::Loaded(Loaded::Deferred(pressure)) = &loaded else {
-            return loaded;
-        };
-        let give_up = *give_up.get_or_insert_with(|| tokio::time::Instant::now() + wait);
-        if tokio::time::timeout_at(give_up, pressure.available())
-            .await
-            .is_err()
-        {
-            return loaded;
-        }
-    }
+/// Waits until `give_up` for the memory `pressure` names, as
+/// [`Pressure::freed`] does. What is still missing then is returned.
+async fn freed_by(give_up: tokio::time::Instant, pressure: Pressure) -> Result<(), Pressure> {
+    tokio::time::timeout_at(give_up, pressure.clone().freed())
+        .await
+        .unwrap_or(Err(pressure))
 }
 
 fn next_viewer_serial() -> u64 {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     SERIAL.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A viewer's read of its picture, stopped when this is dropped.
+struct Reading {
+    _task: iced::task::Handle,
+    /// The memory it waits for, until enough was given back for it.
+    lacking: Option<Pressure>,
+    /// When it stops waiting for memory, however often it is asked for again;
+    /// none until it was short of it.
+    give_up: Option<tokio::time::Instant>,
 }
 
 pub(in crate::app) struct Gallery {
@@ -1626,21 +1638,17 @@ pub(in crate::app) struct Gallery {
     /// conversation's own. A pane viewer belongs to that transcript and
     /// closes when the pane shows another ([`sync`]).
     transcript: Option<String>,
-    /// Whether the images are the transcript's own, which [`Self::refresh`]
-    /// keeps up with, rather than a draft's, an answer's or a device's.
+    /// Whether the images are the transcript's own, rather than a draft's,
+    /// an answer's or a device's.
     from_transcript: bool,
     /// Where the conversation's pictures are read from.
     origin: Option<Origin>,
     /// The pending read or reveal ticket. Zero accepts no completion.
     serial: u64,
     /// The read of the shown entry's whole picture, stopped with the gallery.
-    reading: Option<iced::task::Handle>,
-    /// Whether that read waited for the memory previews made room in, so one
-    /// still short of it has failed.
-    waited: bool,
-    /// The previews the transcript draws an answer's pictures from. One
-    /// browsed to is taken from there when it is, rather than read again.
-    figures: Option<figure::Figures>,
+    reading: Option<Reading>,
+    /// The answer the images are shown by, when they are one's.
+    answer: Option<figure::Answer>,
     suspended: bool,
     /// What in a pane's viewer has the keyboard, as it was last heard to.
     keyboard: Option<ViewerFocus>,
@@ -1667,8 +1675,7 @@ impl Gallery {
             origin: None,
             serial: 0,
             reading: None,
-            waited: false,
-            figures: None,
+            answer: None,
             suspended: false,
             keyboard: None,
             opener: None,
@@ -1679,7 +1686,7 @@ impl Gallery {
     /// are shown.
     fn answer(
         transcript: Option<String>,
-        figures: figure::Figures,
+        answer: figure::Answer,
         origin: &Origin,
         mut entries: Vec<Entry>,
         selected: usize,
@@ -1697,8 +1704,7 @@ impl Gallery {
             origin: None,
             serial: 0,
             reading: None,
-            waited: false,
-            figures: Some(figures),
+            answer: Some(answer),
             suspended: false,
             keyboard: None,
             opener: None,
@@ -1737,8 +1743,7 @@ impl Gallery {
             origin: None,
             serial: 0,
             reading: None,
-            waited: false,
-            figures: None,
+            answer: None,
             suspended: false,
             keyboard: None,
             opener: None,
@@ -1779,8 +1784,7 @@ impl Gallery {
             origin: Some(Origin::of(runtime)),
             serial: 0,
             reading: None,
-            waited: false,
-            figures: None,
+            answer: None,
             suspended: false,
             keyboard: None,
             opener: None,
@@ -1811,6 +1815,10 @@ impl Gallery {
     /// shown picture keeps its pixels and zoom, and its place in its gallery
     /// once newer items page it out of the transcript.
     fn refresh(&mut self, runtime: &Runtime) {
+        if self.answer.is_some() {
+            self.refresh_answer(runtime);
+            return;
+        }
         if !self.from_transcript {
             return;
         }
@@ -1909,6 +1917,34 @@ impl Gallery {
         }
         self.entries = entries;
     }
+    /// Brings a viewer of an answer's pictures up to date with the ones it
+    /// shows now. The shown picture keeps its pixels, its zoom and any read
+    /// under way, and its place among the others even once the answer no
+    /// longer shows it; the others hold nothing until they are shown.
+    fn refresh_answer(&mut self, runtime: &Runtime) {
+        let refreshed = self.answer.as_mut().map(|answer| answer.refreshed(runtime));
+        let Some(mut entries) = refreshed.flatten() else {
+            return;
+        };
+        let mut old = std::mem::take(&mut self.entries);
+        let shown = old.remove(self.selected);
+        let place = |known: &Entry| entries.iter().position(|entry| entry.path == known.path);
+        if let Some(at) = place(&shown) {
+            self.selected = at;
+            entries[at] = shown;
+        } else {
+            let before = old[..self.selected].iter().rev().find_map(place);
+            self.selected = before.map_or(0, |at| at + 1);
+            entries.insert(self.selected, shown);
+        }
+        self.entries = entries;
+    }
+    /// The pixels of the shown picture that the viewer holds.
+    fn shown_pixels(&self) -> Option<iced::advanced::image::Id> {
+        self.entries[self.selected]
+            .shown()
+            .map(|handle| handle.id())
+    }
     /// Its entries for the stored image `reference` names offer it to
     /// another app again, or no longer do, for `unreadable`'s reason.
     fn readable(&mut self, reference: &chat::ImageReference, unreadable: Option<&Unreadable>) {
@@ -1950,15 +1986,33 @@ impl Gallery {
     }
 
     /// Read the whole of the shown picture, unless it is already. The viewer
-    /// `host` shows is told when it is, or, the first time, that the read
-    /// waits for memory, so previews can make room for it.
+    /// `host` shows is told when it is, or that the read waits for memory, so
+    /// previews can make room for it.
     pub(in crate::app) fn read(&mut self, host: ViewerHost) -> Task<Message> {
-        self.read_whole(host, false)
+        self.read_whole(host, None)
     }
-    /// Reads the shown picture whole. Once previews have made what room they
-    /// can, a `patient` read waits a while for the rest: the reader asked for
-    /// it, but another viewer may hold that memory for as long as it is open.
-    fn read_whole(&mut self, host: ViewerHost, patient: bool) -> Task<Message> {
+    /// The memory its read waits for, until enough was given back for it.
+    fn lacking(&self) -> Option<&Pressure> {
+        self.reading.as_ref()?.lacking.as_ref()
+    }
+    /// Whether its read has waited as long as it does for memory. The reader
+    /// asked for the picture, but another viewer may hold that memory for as
+    /// long as it is open.
+    fn gave_up(&self) -> bool {
+        self.reading
+            .as_ref()
+            .and_then(|reading| reading.give_up)
+            .is_some_and(|give_up| tokio::time::Instant::now() >= give_up)
+    }
+    /// Has the read under way wait for memory no longer.
+    #[cfg(test)]
+    pub(in crate::app) fn wait_no_longer(&mut self) {
+        let reading = self.reading.as_mut().expect("a read under way");
+        assert!(reading.give_up.is_some(), "a read short of memory");
+        reading.give_up = Some(tokio::time::Instant::now());
+    }
+    /// [`Self::read`], once the memory `wait` names is free.
+    fn read_whole(&mut self, host: ViewerHost, wait: Option<Pressure>) -> Task<Message> {
         let entry = &self.entries[self.selected];
         // Pixels a stored copy found unreadable came with are read again,
         // so Open can be offered again once the copy is back.
@@ -1971,19 +2025,35 @@ impl Gallery {
         };
         let serial = next_viewer_serial();
         self.serial = serial;
-        self.waited = patient;
         let id = entry.id.clone();
-        let wait = if patient {
-            FULL_SIZE_WAIT
-        } else {
-            Duration::ZERO
-        };
+        let lacking = wait.clone().filter(Pressure::retained);
+        // A wait that goes on for more memory ends when it would have.
+        let wait = wait.map(|pressure| {
+            let since = self.reading.as_ref().and_then(|reading| reading.give_up);
+            let give_up = since.unwrap_or_else(|| tokio::time::Instant::now() + FULL_SIZE_WAIT);
+            (give_up, pressure)
+        });
+        let give_up = wait.as_ref().map(|(give_up, _)| *give_up);
         let (task, handle) = cosmic::task::future(async move {
-            let loaded = read_within(wait, move || source.read()).await;
+            // Previews make what room they can. Another read can still take
+            // it first, and they are then asked again.
+            if let Some((give_up, pressure)) = wait
+                && let Err(pressure) = freed_by(give_up, pressure).await
+            {
+                let deferred = Viewed::Loaded(Loaded::Deferred(pressure));
+                return action(Action::ViewerLoaded(host, serial, id, deferred));
+            }
+            let loaded = run_worker(move || source.read())
+                .await
+                .unwrap_or(Viewed::Loaded(Loaded::Unavailable));
             action(Action::ViewerLoaded(host, serial, id, loaded))
         })
         .abortable();
-        self.reading = Some(handle.abort_on_drop());
+        self.reading = Some(Reading {
+            _task: handle.abort_on_drop(),
+            lacking,
+            give_up,
+        });
         task
     }
     /// Where the shown picture's whole pixels are read from, if anywhere.
@@ -2027,6 +2097,7 @@ impl Gallery {
         if !self.awaits(serial, id) {
             return;
         }
+        self.reading = None;
         let entry = &mut self.entries[self.selected];
         match loaded.into() {
             Viewed::Loaded(loaded) => {
@@ -2095,8 +2166,8 @@ impl Gallery {
         entry.error = None;
         // One the transcript is drawing shows at once, and its pixels are
         // shared rather than held twice.
-        if let (Some(figures), Some(source)) = (&self.figures, &entry.reload)
-            && let Some(handle) = figures.drawn(source)
+        if let (Some(answer), Some(source)) = (&self.answer, &entry.reload)
+            && let Some(handle) = answer.drawn(source)
         {
             entry.set_full(Some(handle));
         }
@@ -2696,6 +2767,39 @@ impl Cagents {
             ViewerHost::Dialog => self.chat_ui.image_dialog.as_mut(),
         }
     }
+    /// Makes room for the picture the viewer `host` shows, if its read lacks
+    /// memory, and says whether it still does. The reader asked for the whole
+    /// picture, so, like a preview they asked for, it outranks the previews
+    /// transcripts read on their own: theirs go, those out of sight first and
+    /// the pane's own last, until it fits.
+    fn make_viewer_room(&mut self, host: ViewerHost) -> bool {
+        let Some(pressure) = self.image_viewer(host).and_then(Gallery::lacking) else {
+            return false;
+        };
+        let own = match host {
+            ViewerHost::Pane(target) => Some(target),
+            ViewerHost::Dialog => None,
+        };
+        let missing = self.release_unseen_figures(pressure.missing(), own);
+        let mut panes: Vec<_> = self
+            .cards
+            .values_mut()
+            .filter_map(|card| match card {
+                CardRuntime::Chat(runtime) => Some(&mut **runtime),
+                _ => None,
+            })
+            .collect();
+        panes.sort_by_key(|runtime| Some(runtime.target) == own);
+        let missing = make_room(panes, missing);
+        if missing == 0
+            && let Some(reading) = self
+                .image_viewer_mut(host)
+                .and_then(|gallery| gallery.reading.as_mut())
+        {
+            reading.lacking = None;
+        }
+        missing > 0
+    }
     /// Answers a viewer control or key: `None` for an action that isn't one.
     pub(super) fn image_viewer_action(&mut self, action: &Action) -> Option<Task<Message>> {
         match *action {
@@ -2706,10 +2810,11 @@ impl Cagents {
                     return Some(Task::none());
                 };
                 let read = gallery.read(ViewerHost::Pane(target));
-                runtime.show_image(gallery, crate::interaction::key_pressed_control());
-                // The keyboard moves to the viewer, as a press on the image
-                // would leave it, unless the pane doesn't hold it.
-                Some(Task::batch([read, self.focus_image_viewer(target)]))
+                let opener = crate::interaction::key_pressed_control();
+                Some(Task::batch([
+                    read,
+                    self.open_image_viewer(target, gallery, opener),
+                ]))
             }
             Action::ResumeImageViewer(target, serial) => {
                 let runtime = self.chat_card_runtime_mut(target)?;
@@ -2741,20 +2846,14 @@ impl Cagents {
                             .filter(|gallery| gallery.keyboard.is_some())
                             .and_then(|gallery| gallery.opener.clone())
                             .filter(|_| !crate::interaction::pointer_pressed_last());
-                        // The key that closed it, pressed twice, is no
-                        // message to send from the composer below.
-                        let on_viewer = runtime
-                            .image_viewer
-                            .as_ref()
-                            .is_some_and(|gallery| gallery.keyboard.is_some());
                         runtime.dismiss_image_viewer();
-                        if on_viewer {
-                            runtime.rest_composer_keys();
-                        }
                         // Its controls go with it, so the keyboard returns
                         // to what a key opened it from, or to the pane's own
                         // control: the composer, usually.
                         if self.card_holds_keyboard(target.card) {
+                            // The key that closed it, pressed twice, is no
+                            // message to send from the composer below.
+                            self.rest_pane_keys(target.card);
                             let pane = self.card_keyboard_focus(target.card);
                             let focus = match opener {
                                 // It may have been scrolled out of view
@@ -2785,11 +2884,11 @@ impl Cagents {
                 {
                     sync_viewer(runtime);
                 }
+                // One the transcript still holds is out of sight now, so its
+                // memory can go to a picture that waits.
+                self.make_image_room();
                 Some(read)
             }
-            // The reader asked for the whole picture, so, like a preview they
-            // asked for, it outranks the previews transcripts read on their
-            // own: theirs go, the pane's own last, until it fits.
             Action::ViewerLoaded(
                 host,
                 serial,
@@ -2797,28 +2896,15 @@ impl Cagents {
                 Viewed::Loaded(Loaded::Deferred(ref pressure)),
             ) if self
                 .image_viewer(host)
-                .is_some_and(|gallery| gallery.awaits(serial, id) && !gallery.waited) =>
+                .is_some_and(|gallery| gallery.awaits(serial, id) && !gallery.gave_up()) =>
             {
-                if pressure.retained() {
-                    let own = match host {
-                        ViewerHost::Pane(target) => Some(target),
-                        ViewerHost::Dialog => None,
-                    };
-                    let mut panes: Vec<_> = self
-                        .cards
-                        .values_mut()
-                        .filter_map(|card| match card {
-                            CardRuntime::Chat(runtime) => Some(&mut **runtime),
-                            _ => None,
-                        })
-                        .collect();
-                    panes.sort_by_key(|runtime| Some(runtime.target) == own);
-                    make_room(panes, pressure.missing());
-                }
-                Some(
-                    self.image_viewer_mut(host)
-                        .map_or_else(Task::none, |gallery| gallery.read_whole(host, true)),
-                )
+                let read = self
+                    .image_viewer_mut(host)
+                    .map_or_else(Task::none, |gallery| {
+                        gallery.read_whole(host, Some(pressure.clone()))
+                    });
+                self.make_image_room();
+                Some(read)
             }
             Action::ViewerLoaded(host, serial, ref id, ref loaded) => {
                 if let Some(gallery) = self.image_viewer_mut(host) {
@@ -2855,6 +2941,23 @@ impl Cagents {
             }
             _ => None,
         }
+    }
+    /// Opens `gallery` over the transcript of the conversation `target`, as
+    /// [`Runtime::show_image`] does. The pictures it covers leave sight, and
+    /// their memory goes to any picture that waits for it.
+    pub(super) fn open_image_viewer(
+        &mut self,
+        target: Target,
+        gallery: Gallery,
+        opener: Option<iced::widget::Id>,
+    ) -> Task<Message> {
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.show_image(gallery, opener);
+        }
+        self.make_image_room();
+        // The keyboard moves to the viewer, as a press on the image would
+        // leave it, unless the pane doesn't hold it.
+        self.focus_image_viewer(target)
     }
     pub(super) fn focus_image_viewer(&self, target: Target) -> Task<Message> {
         if !self.card_holds_keyboard(target.card) {
