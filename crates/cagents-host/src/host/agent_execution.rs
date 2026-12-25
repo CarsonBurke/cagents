@@ -730,6 +730,17 @@ fn previous_spawn(
         .previous_agent_acceptance(origin, request)?)
 }
 
+/// Whether `request` already has its agent, which a repeated request finds
+/// whatever has become of this computer since.
+pub(super) fn already_spawned(
+    host: &SharedHost,
+    authority: &Authority,
+    request: &Submit,
+) -> Result<bool, AcceptanceError> {
+    let owner = origin(host, authority)?;
+    Ok(previous_spawn(&registry(host)?, &owner, request)?.is_some())
+}
+
 /// A new agent, and what it started with in place of the person's choices or
 /// may not run on although the request names it, as sentences to say. Nothing
 /// is said again for a repeated request.
@@ -1350,6 +1361,7 @@ fn start_with_interrupt(
         goes_on_in,
         resumes,
         cut_off,
+        waits_for_newer,
     ) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let behind = store.run_ahead_of(id)?;
@@ -1368,6 +1380,7 @@ fn start_with_interrupt(
             store.held_run_goes_on_in(id)?,
             store.agent_run_resumes_after_update(id)?,
             store.agent_run_was_cut_off(id)?,
+            store.agent_run_waits_for_newer(id)?,
         )
     };
     let fail = |error: String| {
@@ -1435,6 +1448,10 @@ fn start_with_interrupt(
             },
             None,
         ));
+    }
+    // The version that marked it sends it, once that one is back.
+    if waits_for_newer {
+        return Ok((Start::Queued { behind: None }, None));
     }
     // Work ahead of it ended without proof of what it did, as at a restart
     // during that run, so nothing more goes until someone has looked.
@@ -1970,10 +1987,11 @@ fn usage_limit(
     else {
         return Ok(None);
     };
-    Ok(current_chat_limit(provider, &handle))
+    Ok(current_chat_limit(host, provider, &handle))
 }
 
 pub(super) fn current_chat_limit(
+    host: &SharedHost,
     provider: crate::agent::Provider,
     handle: &chat::runtime::Handle,
 ) -> Option<crate::agent_execution::directory::UsageLimit> {
@@ -1981,7 +1999,10 @@ pub(super) fn current_chat_limit(
     directory::chat_limit(
         provider,
         handle,
-        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, handle)),
+        || {
+            account_info::Accounts::load(host, now)
+                .and_then(|accounts| accounts.of(provider, handle))
+        },
         now,
     )
 }
@@ -6639,6 +6660,7 @@ fn console_line(item: &chat::Item, now: u64) -> Option<String> {
 /// Whether a usage limit stops `handle`'s conversation now, as the courier
 /// judges it for a message: a scheduled run waits for the limit to reset.
 pub(super) fn usage_limited(
+    host: &SharedHost,
     provider: crate::agent::Provider,
     handle: &chat::runtime::Handle,
     now: u64,
@@ -6646,7 +6668,10 @@ pub(super) fn usage_limited(
     directory::chat_limit(
         provider,
         handle,
-        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, handle)),
+        || {
+            account_info::Accounts::load(host, now)
+                .and_then(|accounts| accounts.of(provider, handle))
+        },
         now,
     )
     .is_some()
