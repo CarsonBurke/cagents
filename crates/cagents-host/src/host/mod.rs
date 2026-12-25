@@ -40,6 +40,7 @@ mod lifecycle;
 mod lock;
 mod model;
 mod notifications;
+mod on_copies;
 mod phone_access;
 mod private_store;
 #[cfg(all(test, target_os = "linux"))]
@@ -60,6 +61,7 @@ mod service;
 #[cfg(all(test, target_os = "linux"))]
 mod shutdown_tests;
 mod state;
+mod taking_up;
 pub(crate) mod torture_fault;
 #[doc(hidden)]
 pub use torture_fault::init_from_env as init_torture_fault_from_env;
@@ -315,6 +317,8 @@ impl From<PlatformError> for HostError {
 }
 
 pub use try_out::{Outcome as TriedOut, try_back, try_out};
+
+pub use on_copies::start_in;
 
 /// Private retained-provider owner mode. Invoke before ordinary daemon setup;
 /// its captured account context and cleanup status belong to the launch owner.
@@ -1045,18 +1049,19 @@ fn announce_compacted_views(
 
 /// Reserve and configure the serving socket before restore can take ownership
 /// of an original holder. The caller still holds HostLease and admission, and
-/// does not accept clients or publish readiness until restoration finishes.
+/// does not publish readiness until restoration finishes. Only an ordinary
+/// restore accepts clients meanwhile; see [`taking_up`].
 fn listener_before_restore(
     paths: &RuntimePaths,
     reserved: Option<UnixListener>,
-    restore: impl FnOnce() -> Result<(), HostError>,
+    restore: impl FnOnce(&UnixListener) -> Result<(), HostError>,
 ) -> Result<UnixListener, HostError> {
     let listener = match reserved {
         Some(listener) => listener,
         None => reserve_serving_listener(paths)?,
     };
     torture_fault::hit(torture_fault::STARTUP_AFTER_BIND_BEFORE_RESTORE);
-    restore()?;
+    restore(&listener)?;
     Ok(listener)
 }
 
@@ -2073,10 +2078,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     {
         tracing::warn!(%error, "agents the update cut off do not go on by themselves");
     }
+    let next_client_id = Arc::new(AtomicU64::new(1));
+    let client_capacity = Arc::new(ClientCapacity::new(MAX_ACTIVE_CLIENTS));
+    // Who started this daemon to take over from another waits until it has
+    // everything, and until then takes any answer for one that it does.
+    let serves_first = standby.is_none() && !managed_candidate;
+    let mut reception = None;
     let mut recovered_prepared = false;
     #[cfg(target_os = "macos")]
     let mut installed_restoration = None;
-    let listener = listener_before_restore(&paths, reserved_listener, || {
+    let listener = listener_before_restore(&paths, reserved_listener, |listener| {
         #[cfg(target_os = "macos")]
         if parked_installed.is_some() {
             return Ok(());
@@ -2112,6 +2123,26 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             #[cfg(all(test, target_os = "linux"))]
             observe_fixture_startup("restore ordinary", None);
             #[cfg(target_os = "macos")]
+            let serves_first = serves_first
+                && cutover_checkpoint
+                    .as_ref()
+                    .is_none_or(|entry| entry.saved_digest().is_none());
+            if serves_first {
+                host.lifecycle().taking_up().begin();
+                reception = Reception::open(
+                    &host,
+                    listener,
+                    &next_client_id,
+                    &client_capacity,
+                    #[cfg(all(test, target_os = "linux"))]
+                    fixture_user.clone(),
+                )
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "clients are let in once the start has finished");
+                })
+                .ok();
+            }
+            #[cfg(target_os = "macos")]
             let ordinary = cutover_checkpoint
                 .as_ref()
                 .and_then(|entry| entry.saved_digest())
@@ -2137,10 +2168,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             Ok(())
         })();
         // After restore has reattached every holder it could, and before
-        // the listener accepts a client that would restore a chat afresh. A
-        // failed restore may not have reached a holder yet; a later start
+        // a client is admitted that would restore a chat afresh. A failed or
+        // interrupted restore may not have reached a holder yet; a later start
         // saves them instead.
-        if restored.is_ok() {
+        if restored.is_ok() && !host.lifecycle().taking_up().is_interrupted() {
             save_abandoned_identities(&host);
             // A second daemon over the same data may have stamped panes of
             // chats this one serves with its own proof (#4118).
@@ -2177,8 +2208,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
     })?;
-    let next_client_id = AtomicU64::new(1);
-    let client_capacity = ClientCapacity::new(MAX_ACTIVE_CLIENTS);
+    host.lifecycle().taking_up().all_settled();
+    let interrupted = host.lifecycle().taking_up().is_interrupted();
     let mut clients = Vec::new();
     #[cfg(target_os = "macos")]
     if let Some(parked) = parked_installed {
@@ -2288,6 +2319,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let mut deferred_maintenance = Some(start_deferred_maintenance());
 
     let recovery_only = recovered_prepared
+        || interrupted
         || host
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2480,6 +2512,14 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         retry.begin();
     }
 
+    if interrupted {
+        // From here on the shutdown says what is still answered.
+        host.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .request_shutdown();
+    }
+    host.lifecycle().taking_up().open();
+
     let mut runtime_error = None;
     let mut ordinary_exit_drain: Option<crate::daemon::child_reaper::ExitDrain> = None;
     let mut ordinary_cleanup = None;
@@ -2527,6 +2567,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     // when synchronous startup work is done and the accept loop can answer.
     #[cfg(not(target_os = "macos"))]
     crate::update::settle_as_successor(host.proof().clone());
+    if let Some(reception) = reception {
+        clients.extend(reception.close());
+    }
     loop {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         publish_restored_selection(&host, &mut pending_publication);

@@ -1126,24 +1126,34 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
                 && !state.chats.contains_key(&record.terminal)
         });
     }
+    let taking_up = host.lifecycle().taking_up();
+    taking_up.expect(records.len());
     let begun = Begun::default();
-    let settled = super::super::state::side_by_side::each(&records, |record| {
+    let done = super::super::state::side_by_side::each(&records, |record| {
+        if crate::daemon::termination_requested() {
+            taking_up.interrupt();
+            taking_up.settled(host, Kind::Native, record.terminal);
+            return true;
+        }
         match reattach_orphan(host, record, &proof, preserved, |source| {
             begun.first(&source.launch)
         }) {
             // One that is still being reattached can fail and give its room back.
-            Err(error) if error.code == ProtocolErrorCode::ChatCapacity => false,
-            Err(error) => {
-                warn_unattached(record, &error);
-                true
-            }
-            Ok(settled) => settled,
+            Err(error) if error.code == ProtocolErrorCode::ChatCapacity => return false,
+            Err(error) => warn_unattached(record, &error),
+            Ok(false) => return false,
+            Ok(true) => {}
         }
+        taking_up.settled(host, Kind::Native, record.terminal);
+        true
     });
-    for (record, _) in records.iter().zip(settled).filter(|(_, settled)| !settled) {
-        if let Err(error) = reattach_orphan(host, record, &proof, preserved, |_| true) {
+    for (record, _) in records.iter().zip(done).filter(|(_, done)| !done) {
+        if crate::daemon::termination_requested() {
+            taking_up.interrupt();
+        } else if let Err(error) = reattach_orphan(host, record, &proof, preserved, |_| true) {
             warn_unattached(record, &error);
         }
+        taking_up.settled(host, Kind::Native, record.terminal);
     }
     Ok(())
 }
@@ -1151,20 +1161,27 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
 /// The conversations whose reattachment has begun. Two helpers can hold one
 /// conversation, and only one of them can be its writer here. The second waits
 /// for what becomes of the first, which would refuse it while it is still
-/// being reattached.
+/// being reattached. So does one that doesn't say which conversation it holds.
 #[derive(Default)]
 struct Begun(Mutex<Vec<chat::Launch>>);
 
 impl Begun {
     fn first(&self, launch: &chat::Launch) -> bool {
         let mut begun = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let first = !begun.iter().any(|other| same_conversation(other, launch));
+        let first = launch.session_id.is_some()
+            && !begun.iter().any(|other| same_conversation(other, launch));
         if first {
             begun.push(launch.clone());
         }
         first
     }
 }
+
+/// How long a helper that runs its conversation itself may take to say which.
+const ACTOR_INSPECTION: Duration = Duration::from_secs(5);
+/// The same for one that only holds its provider, which first saves what the
+/// provider said.
+const HOLDER_INSPECTION: Duration = Duration::from_secs(20);
 
 fn warn_unattached(record: &registry::Record, error: &ProtocolError) {
     tracing::warn!(session = %record.terminal, error = %error.message, "retained native conversation could not be reattached; holder evidence preserved");
@@ -1181,10 +1198,12 @@ fn reattach_orphan(
     begin: impl FnOnce(&Session) -> bool,
 ) -> Result<bool, ProtocolError> {
     let remote = Handle::is_remote_record(record);
+    let answer_by = |longest| host.lifecycle().taking_up().answer_by(longest);
     let source = if remote {
-        Handle::inspect_remote(record, proof.clone()).map(|inspection| inspection.source)
+        Handle::inspect_remote_until(record, proof.clone(), answer_by(ACTOR_INSPECTION))
+            .map(|inspection| inspection.source)
     } else {
-        chat::native_holder::inspect_sources(record, proof, &[])
+        chat::native_holder::inspect_sources_until(record, proof, &[], answer_by(HOLDER_INSPECTION))
             .map(|(recovery, _)| recovery.source)
     }
     .map_err(retryable_unavailable)?;
@@ -1209,7 +1228,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_conversation_begins_once_and_an_unnamed_one_never_waits() {
+    fn a_conversation_begins_once_and_an_unnamed_one_after_the_others() {
         let mut launch = crate::chat::fresh_session(
             Provider::Codex,
             TerminalId::new(),
@@ -1220,7 +1239,7 @@ mod tests {
         .launch;
         let begun = Begun::default();
         launch.session_id = None;
-        assert!(begun.first(&launch) && begun.first(&launch));
+        assert!(!begun.first(&launch));
         launch.session_id = Some("one".into());
         assert!(begun.first(&launch));
         assert!(!begun.first(&launch));

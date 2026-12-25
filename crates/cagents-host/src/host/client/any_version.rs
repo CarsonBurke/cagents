@@ -21,6 +21,7 @@ use crate::{
         agent_execution::{Live, everything_live, registry},
         chat::capacity::is_handed_work,
         state::{ClientId, SharedHost},
+        taking_up::Needs,
     },
     model::TerminalId,
     terminal_ipc::{
@@ -75,7 +76,17 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
                 return;
             }
         };
+        // Which sessions there are, and which of them the peer runs in, is
+        // known only once they are taken up.
+        let admitted = match ask.ask.as_str() {
+            WORK | STOP => host.lifecycle().taking_up().wait_for(Needs::Everything),
+            _ => Ok(()),
+        };
         let answer = match ask.ask.as_str() {
+            WORK | STOP if admitted.is_err() => Answer {
+                refused: admitted.err().map(Refused::from),
+                ..none
+            },
             HELLO => Answer {
                 hello: Some(hello(host)),
                 ..none
@@ -143,7 +154,8 @@ fn hello(host: &SharedHost) -> Hello {
 
 /// Whether ordinary requests are admitted.
 fn serving(host: &SharedHost) -> bool {
-    host.startup_state() == StartupState::Ready && host.shutdown_state() == ShutdownState::Running
+    host.lifecycle().startup_state_for_clients() == StartupState::Ready
+        && host.shutdown_state() == ShutdownState::Running
 }
 
 /// The folder of the version that runs, whose `bin` holds this executable.
@@ -161,11 +173,13 @@ fn tree() -> Option<PathBuf> {
 }
 
 fn status(host: &SharedHost) -> Status {
-    let (returning, startup_trouble) = match host.startup_state() {
+    let (returning, startup_trouble) = match host.lifecycle().startup_state_for_clients() {
         StartupState::Ready => (0, None),
         StartupState::Restoring { awaiting } => (awaiting, None),
         StartupState::Retained { detail } => (0, Some(detail)),
     };
+    let left = host.lifecycle().taking_up().still_left(host).len() as u64;
+    let returning = returning + left;
     let shutdown = host.shutdown_state();
     let trouble = match shutdown {
         ShutdownState::CleanupFailed { .. } => {

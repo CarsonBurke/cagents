@@ -98,7 +98,10 @@ pub fn storage_name() -> &'static str {
 /// Names this instance's directory under `XDG_RUNTIME_DIR`, which holds the
 /// daemon socket and its lock.
 pub fn runtime_subdirectory() -> &'static str {
-    namespace()
+    match kept_to() {
+        Some(_) => COPIED_RUNTIME,
+        None => namespace(),
+    }
 }
 
 /// The daemon's runtime lock under the session runtime directory `runtime`.
@@ -110,7 +113,33 @@ pub fn daemon_lock_in(runtime: &Path) -> PathBuf {
 }
 
 pub fn project_dirs() -> Option<ProjectDirs> {
-    ProjectDirs::from("dev", "cagents", storage_name())
+    match kept_to() {
+        // Joined to each of the person's directories, an absolute path
+        // replaces it.
+        Some(directory) => ProjectDirs::from_path(directory.join(COPIED_DATA)),
+        None => ProjectDirs::from("dev", "cagents", storage_name()),
+    }
+}
+
+/// Where a service that is tried on copies finds them, and its runtime
+/// directory, in the directory that it [keeps to](keep_to).
+pub const COPIED_DATA: &str = "data";
+const COPIED_RUNTIME: &str = "run";
+
+static KEPT_TO: OnceLock<PathBuf> = OnceLock::new();
+
+/// Has this process use `directory`, which is absolute, in place of every
+/// directory of the person's that this installation keeps something in: its
+/// saved data, settings and caches, and its runtime directory. Call it before
+/// anything asks for one of them.
+pub fn keep_to(directory: &Path) -> std::io::Result<()> {
+    KEPT_TO
+        .set(directory.to_owned())
+        .map_err(|_| std::io::Error::other("this process already keeps to a directory"))
+}
+
+pub(crate) fn kept_to() -> Option<&'static Path> {
+    KEPT_TO.get().map(PathBuf::as_path)
 }
 
 /// This instance's settings file, which the UI owns and the CLI only reads.
