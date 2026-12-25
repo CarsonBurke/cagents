@@ -233,10 +233,10 @@ impl Reconnect {
     }
 
     /// Closing cancels an update first, so it waits for one that can't be
-    /// cancelled. One that is only watched goes on without this screen.
+    /// cancelled. One that is only watched goes on without this screen, as
+    /// does a cancellation, which can take a while, when closed again.
     fn can_close(&self) -> bool {
         !self.opening_here
-            && !self.closing
             && (!self.updating()
                 || matches!(
                     self.cancel.stage(),
@@ -469,7 +469,9 @@ impl cosmic::Application for Reconnect {
                 iced::clipboard::write(command).map(cosmic::Action::App)
             }
             ReconnectMessage::Close
-                if self.updating() && self.cancel.stage() != CancelStage::Watching =>
+                if self.updating()
+                    && !self.closing
+                    && self.cancel.stage() != CancelStage::Watching =>
             {
                 self.cancel.ask();
                 self.closing = true;
@@ -984,7 +986,10 @@ mod tests {
         let _ = screen.update(ReconnectMessage::Close);
         assert!(screen.closing);
         assert_eq!(screen.cancel.stage(), CancelStage::Asked);
-        assert!(!screen.can_close(), "it is already closing");
+        // Pressed again, it leaves at once: the CLI cancels without it.
+        assert!(screen.can_close());
+        let _ = screen.update(ReconnectMessage::Close);
+        assert_eq!(screen.cancel.stage(), CancelStage::Asked);
         // The device took over first: the screen stays to say how that ends.
         let _ = screen.update(ReconnectMessage::UpdateCommitted);
         assert_eq!(screen.cancel.stage(), CancelStage::TooLate);
