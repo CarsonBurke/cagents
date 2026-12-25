@@ -15,6 +15,10 @@ copy and run. Choose **Trust commands** once you have read them; they run in a
 terminal in the new worktree. Until you do, only the files are copied. **Skip
 setup** leaves both out for that worktree.
 
+A worktree made from a phone, or created or recreated in a device's window by a
+form without that section, gets the files but not the commands. Run them there
+with `cagents work setup run`.
+
 The Worktrees pane shows how it went on the worktree's row while that terminal is
 open: **Setting up**, **Setup finished** or **Setup failed**. Choose it to go to
 the terminal.

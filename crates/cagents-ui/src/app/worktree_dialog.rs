@@ -570,15 +570,36 @@ impl Cagents {
         }
     }
 
+    /// The folder whose setup the open dialog shows: the project's main
+    /// checkout where the sidebar found it apart from the Git directory that
+    /// keys the project, since that directory may not say where it is.
+    fn worktree_setup_source(&self, dialog: &WorktreeDialog) -> PathBuf {
+        self.sidebar_model
+            .project(dialog.project_id)
+            .filter(|project| project.repository == dialog.repository && project.is_relocated())
+            .map_or(dialog.repository.as_path(), |project| {
+                project.primary_worktree()
+            })
+            .to_path_buf()
+    }
+
     /// Asks the repository's computer what the open dialog shows about it.
     fn load_worktree_project(&mut self) -> Task<Message> {
         let managed_directory = self.settings.managed_worktree_directory.clone();
+        let Some(repository) = self
+            .dialogs
+            .worktree
+            .as_ref()
+            .map(|dialog| self.worktree_setup_source(dialog))
+        else {
+            return Task::none();
+        };
         let Some(dialog) = &mut self.dialogs.worktree else {
             return Task::none();
         };
         let token = CancellationToken::new();
         dialog.setup_probe = Some(token.clone());
-        let (dialog, repository) = (dialog.id, dialog.repository.clone());
+        let dialog = dialog.id;
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 worktree_creation::load_project(&repository, managed_directory, &token)
@@ -792,20 +813,28 @@ impl Cagents {
         id: Result<TerminalId, String>,
     ) -> Task<Message> {
         let error = match id {
-            Ok(_) if self.workspace_write_held() => chat_ui::WAITING_FOR_WORKSPACE.to_owned(),
-            Ok(_) if self.history_workspace().is_some() => {
-                "The window shows a removed worktree's history.".to_owned()
+            Ok(id) => {
+                let mut opened = false;
+                let task = self.add_terminal_recipe_as(recipe, |_| {
+                    opened = true;
+                    id
+                });
+                if opened {
+                    return task;
+                }
+                // Why no pane could open here, which this notice gives.
+                self.status.take().map(|notice| notice.message)
             }
-            Ok(id) => return self.add_terminal_recipe_as(recipe, |_| id),
-            Err(error) => error,
+            Err(error) => Some(error),
         };
-        self.status = Some(
-            TransientNotice::warning(
-                Raised::Asked,
-                "The worktree's setup commands didn't start. To run them, open a terminal in the worktree and enter `cagents work setup run .`",
-            )
-            .with_cause(error),
+        let mut notice = TransientNotice::warning(
+            Raised::Asked,
+            "The worktree's setup commands didn't start. To run them, open a terminal in the worktree and enter `cagents work setup run .`",
         );
+        if let Some(error) = error {
+            notice = notice.with_cause(error);
+        }
+        self.status = Some(notice);
         Task::none()
     }
 
@@ -1519,13 +1548,11 @@ fn worktree_setup_section<'a>(
             widget::container(
                 widget::column::with_children(vec![
                     design::heading("Worktree setup (.cagents/worktree.toml)").into(),
-                    widget::text::caption(format!(
-                        "Config is invalid and will be skipped: {message}"
-                    ))
-                    .size(design::TEXT_CAPTION)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into(),
+                    widget::text::caption(format!("Setup will be skipped: {message}"))
+                        .size(design::TEXT_CAPTION)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        .class(cosmic::theme::Text::Custom(design::warning_text))
+                        .into(),
                 ])
                 .spacing(space::XS),
             )
@@ -3331,6 +3358,38 @@ mod tests {
             })),
         }));
         assert!(row(&app).detail.contains("Created"));
+    }
+
+    /// The Git directory of a `--separate-git-dir` project doesn't say where
+    /// its checkout, and so its setup file, is. The sidebar found it.
+    #[test]
+    fn setup_is_looked_for_in_the_main_checkout_the_sidebar_found() {
+        let Fixture {
+            mut app,
+            project,
+            _state,
+        } = fixture();
+        let row = app
+            .sidebar_model
+            .projects
+            .iter()
+            .position(|row| row.id == project)
+            .unwrap();
+        assert_eq!(
+            app.worktree_setup_source(dialog(&app)),
+            PathBuf::from("/repo")
+        );
+        app.sidebar_model.projects[row].primary = Some("/work/checkout".into());
+        assert_eq!(
+            app.worktree_setup_source(dialog(&app)),
+            PathBuf::from("/work/checkout")
+        );
+        // A creation opened again keeps the repository it was asked for.
+        app.sidebar_model.projects[row].repository = "/another".into();
+        assert_eq!(
+            app.worktree_setup_source(dialog(&app)),
+            PathBuf::from("/repo")
+        );
     }
 
     #[test]

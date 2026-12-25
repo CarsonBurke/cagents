@@ -16,7 +16,7 @@ use crate::{
         RepositoryError, RepositoryService, StatusSnapshot, git_read, nul_terminated_lines,
         parse_numstat, parse_status,
     },
-    work::{Size, first_sentence},
+    work::{Size, opening},
 };
 
 /// One ref as `for-each-ref` reports it.
@@ -127,7 +127,7 @@ fn parse_commits(output: &[u8]) -> Result<Vec<(String, Commit)>, GitParseError> 
                         .filter(|character| !character.is_control())
                         .take(SUBJECT_CHARS)
                         .collect(),
-                    summary: first_sentence(&String::from_utf8_lossy(body)),
+                    summary: opening(&String::from_utf8_lossy(body)),
                 },
             ))
         })
@@ -693,7 +693,10 @@ mod tests {
         assert_eq!(commits[0].1.summary, None);
         assert_eq!(commits[1].1.parents, <[String; 0]>::default());
         assert_eq!(commits[1].1.subject.chars().count(), SUBJECT_CHARS);
-        assert_eq!(commits[1].1.summary.as_deref(), Some("Why it does."));
+        assert_eq!(
+            commits[1].1.summary.as_deref(),
+            Some("Why it does. And how.")
+        );
         assert!(parse_commits(b"").unwrap().is_empty());
         assert!(parse_commits(format!("{A}\0{B}\0cut\0\n").as_bytes()).is_err());
     }
@@ -784,7 +787,7 @@ mod tests {
         assert_eq!(commits[&first].subject, "Add a cache");
         assert_eq!(
             commits[&first].summary.as_deref(),
-            Some("Answers are kept.")
+            Some("Answers are kept. And more.")
         );
         assert_eq!(commits[&head].parents, [second.clone(), base.clone()]);
 

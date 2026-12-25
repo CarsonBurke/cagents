@@ -250,12 +250,12 @@ pub struct GitHubHeadRepository {
 
 /// Source identity is never inferred from the PR's base repository or author.
 impl PullRequest {
-    /// Keeps only the first sentence of its description. A listing is held
+    /// Keeps only what its description opens with. A listing is held
     /// in memory, on disk and in caches other processes read, and shows no
     /// more of it than that.
     pub fn summarize(&mut self) {
         if let Some(body) = self.body.take() {
-            self.summary = crate::work::first_sentence(&body);
+            self.summary = crate::work::opening(&body);
         }
     }
 
@@ -294,8 +294,7 @@ pub struct PullRequest {
     pub title: String,
     #[serde(default)]
     pub body: Option<String>,
-    /// The first sentence of its description, in a listing that kept no more
-    /// of it.
+    /// What its description opens with, in a listing that kept no more of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub state: RemoteValue,
@@ -557,10 +556,33 @@ pub struct PullRequestCheck {
 }
 
 impl PullRequestCheck {
+    /// What this is a run of: the workflow, the check's name and the event. A
+    /// run for a push doesn't stand for a pull request's, as each can check
+    /// different things.
+    fn run_of(&self) -> (&str, &str, &str) {
+        (&self.workflow, &self.name, &self.event)
+    }
+
+    /// The last by `order` of the runs of each check of one commit for each
+    /// event, sorted by workflow, name and event. Of equals, the last listed.
+    pub fn newest_runs<O: Ord>(checks: Vec<Self>, order: impl Fn(&Self) -> O) -> Vec<Self> {
+        let mut newest = BTreeMap::<_, Self>::new();
+        for check in checks {
+            let (workflow, name, event) = check.run_of();
+            let run_of = (workflow.to_owned(), name.to_owned(), event.to_owned());
+            if newest
+                .get(&run_of)
+                .is_none_or(|known| order(known) <= order(&check))
+            {
+                newest.insert(run_of, check);
+            }
+        }
+        newest.into_values().collect()
+    }
+
     /// Whether this is a later run of `cancelled`, a check that was. One that
     /// failed counts however often it runs again, and one that was skipped ran
-    /// nothing in its place. Nor does a run for another event, such as a push,
-    /// stand for a pull request's: each can check different things.
+    /// nothing in its place.
     fn replaces(&self, cancelled: &Self) -> bool {
         // When they finished doesn't order them: an older run can outlast a
         // newer one that was cancelled.
@@ -573,9 +595,7 @@ impl PullRequestCheck {
         cancelled.state.0 == "CANCELLED"
             && !matches!(self.state.0.as_str(), "CANCELLED" | "SKIPPED")
             && !self.workflow.is_empty()
-            && self.workflow == cancelled.workflow
-            && self.event == cancelled.event
-            && self.name == cancelled.name
+            && self.run_of() == cancelled.run_of()
             && later
     }
 
@@ -1527,9 +1547,7 @@ pub enum GitHubError {
     Validation(#[from] GitHubValidationError),
     #[error(transparent)]
     Process(#[from] ProcessFailure),
-    #[error(
-        "GitHub CLI cannot report active accounts as JSON. Upgrade gh from https://cli.github.com."
-    )]
+    #[error("Your GitHub CLI is too old for cagents. Update it from https://cli.github.com.")]
     UnsupportedAuthStatus { failure: Box<ProcessFailure> },
     #[error("GitHub authentication is required for {host}")]
     AuthenticationRequired {
@@ -1656,10 +1674,10 @@ impl GitHubAvailability {
     pub fn guidance(&self) -> String {
         match self {
             Self::MissingCli => {
-                "GitHub CLI was not found on PATH. Install it from https://cli.github.com.".into()
+                "GitHub CLI isn't installed. Get it from https://cli.github.com, then sign in with gh auth login.".into()
             }
             Self::UnsupportedCli => {
-                "This GitHub CLI does not support gh auth status --json hosts. Upgrade gh from https://cli.github.com.".into()
+                "Your GitHub CLI is too old for cagents. Update it from https://cli.github.com.".into()
             }
             Self::Unauthenticated => {
                 "GitHub CLI is not signed in. Run gh auth login in a terminal.".into()
@@ -1689,7 +1707,7 @@ impl GitHubAvailability {
     pub fn label(&self) -> &'static str {
         match self {
             Self::MissingCli => "Install GitHub CLI from cli.github.com.",
-            Self::UnsupportedCli => "Upgrade GitHub CLI from cli.github.com.",
+            Self::UnsupportedCli => "Update GitHub CLI from cli.github.com.",
             Self::Unauthenticated => "Sign in with gh auth login.",
             Self::NotAssociated => "Add a GitHub remote to browse pull requests.",
             Self::Loading { .. } => "Refreshing GitHub.",

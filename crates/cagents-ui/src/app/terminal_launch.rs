@@ -139,6 +139,13 @@ pub(super) struct TerminalWakeup {
     pub(super) generation: u64,
 }
 
+/// Whether `launch` runs an install or a clone of cagents' own, which nobody
+/// wants a second of and which must not run again unasked.
+pub(super) fn runs_errand(launch: &LaunchRecipe) -> bool {
+    crate::account::install::installs(launch).is_some()
+        || crate::clone_recipe::folder(launch).is_some()
+}
+
 /// A terminal that has never run, under a new identity, waiting to launch `launch`.
 pub(crate) fn fresh_terminal_session(launch: LaunchRecipe) -> TerminalSession {
     terminal_session_with_id(launch, TerminalId::new())
@@ -314,14 +321,12 @@ pub(super) fn fresh_terminal_relaunch(
     })
 }
 
-/// Where a new, relaunched or cloned terminal records its output: nowhere
-/// for a provider sign-in, whose screen can carry a pasted authorization
-/// code.
+/// Where a new, relaunched or duplicated terminal records its output, if it
+/// may (see [`crate::terminal::records_output`]).
 pub(super) fn transcript_path_for(recipe: &LaunchRecipe, id: TerminalId) -> Option<PathBuf> {
-    if crate::account::login::is_sign_in(recipe) {
-        return None;
-    }
-    terminal_transcript_path(id)
+    crate::terminal::records_output(recipe)
+        .then(|| terminal_transcript_path(id))
+        .flatten()
 }
 
 /// An initial recovered pane can only subscribe to an exact issued owner.
@@ -829,7 +834,7 @@ pub(super) fn open_terminal(
         TerminalStartMode::Spawn(recipe) => {
             if endpoint.is_remote()
                 && session.transcript_path.is_none()
-                && !crate::account::login::is_sign_in(&recipe)
+                && crate::terminal::records_output(&recipe)
             {
                 let mut client = crate::control::ControlClient::connect(&socket)
                     .map_err(|error| error.reason())?;

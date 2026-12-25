@@ -771,6 +771,14 @@ impl Handle {
             Owner::Remote(remote) => remote.observe_next_update(),
         }
     }
+    /// Counts generations on from `generation`, the last that the actor this
+    /// one replaces reached, so a window that followed that one takes what
+    /// this one says for newer. A helper counts its own.
+    pub fn continue_from(&self, generation: u64) {
+        if let Owner::Local(local) = &self.0 {
+            local.continue_from(generation);
+        }
+    }
     /// Answer a changed files query from the cached edit metadata. Only
     /// [`Command::queries_file_changes`] commands are queries.
     pub fn file_query(&self, command: &Command) -> Result<chat::FileChangeReply, ReadFailure> {
@@ -1320,6 +1328,33 @@ impl Handle {
             Owner::Remote(remote) => remote
                 .snapshot(None)
                 .and_then(|snapshot| snapshot.permission_mode),
+        }
+    }
+
+    /// The permission mode the person chose last, where the provider stopped
+    /// without having shown it.
+    pub fn unanswered_permission_mode(&self) -> Option<String> {
+        match &self.0 {
+            Owner::Local(local) => local.unanswered_permission_mode(),
+            Owner::Remote(_) => None,
+        }
+    }
+
+    /// Whether the chat ended without cagents asking it to. Also true where it
+    /// only lost its connection, and the server still runs.
+    pub fn ended_by_itself(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.ended_by_itself(),
+            Owner::Remote(_) => false,
+        }
+    }
+
+    /// Whether a server that ended by itself may have left work that starts as
+    /// soon as the conversation is open again.
+    pub fn may_begin_when_reopened(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.may_begin_when_reopened(),
+            Owner::Remote(_) => false,
         }
     }
 
