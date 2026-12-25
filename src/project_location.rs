@@ -1328,6 +1328,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn broken_git_metadata_is_not_reinterpreted_as_a_folder() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".git")).unwrap();
+        fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(discover(root.path()).is_err());
+        fs::remove_dir_all(root.path().join(".git")).unwrap();
+        fs::write(
+            root.path().join(".git"),
+            "gitdir: /missing/cagents-test-git\n",
+        )
+        .unwrap();
+        assert!(discover(root.path()).is_err());
+    }
+
     /// A repository Git may not read is no repository to Git, and is one here.
     #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
     #[test]
@@ -1444,21 +1459,6 @@ mod tests {
                 .env(FIXTURE, root.join("folder"))
                 .env("PATH", root.join("bin")),
         ));
-    }
-
-    #[test]
-    fn broken_git_metadata_is_not_reinterpreted_as_a_folder() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".git")).unwrap();
-        fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        assert!(discover(root.path()).is_err());
-        fs::remove_dir_all(root.path().join(".git")).unwrap();
-        fs::write(
-            root.path().join(".git"),
-            "gitdir: /missing/cagents-test-git\n",
-        )
-        .unwrap();
-        assert!(discover(root.path()).is_err());
     }
 
     #[cfg(feature = "host")]
