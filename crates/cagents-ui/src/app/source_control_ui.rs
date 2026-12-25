@@ -58,7 +58,9 @@ impl InspectorSources {
         Some((entry.model, needs_reload))
     }
 
-    pub(super) fn store_demoted(&mut self, key: ActiveWorktreeKey, model: SourceControlModel) {
+    pub(super) fn store_demoted(&mut self, key: ActiveWorktreeKey, mut model: SourceControlModel) {
+        // The panel's next binding refuses the page this one waits for.
+        model.abandon_history_page();
         if let Some(existing) = self.entries.remove(&key)
             && let Some(cancel) = existing.cancel
         {
@@ -1849,6 +1851,31 @@ mod tests {
         sources.entries.get_mut(&key_b).unwrap().dirty = true;
         let (_, needs_reload) = sources.take_model(&key_b).expect("promoted");
         assert!(needs_reload);
+    }
+
+    /// The page a demoted model waits for is refused when it arrives, so the
+    /// inspector still showing it has to be free to ask again.
+    #[test]
+    fn demoting_a_model_forgets_the_history_page_it_waits_for() {
+        let mut sources = InspectorSources::default();
+        let key = ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/wt"),
+        };
+        let mut first = SourceControlModel::ready(key.clone(), &snapshot());
+        first.mark_history_requested();
+        sources.store_demoted(key.clone(), first);
+        let model = &sources.entries[&key].model;
+        assert!(!model.history_loading && !model.history_requested());
+
+        // A later page is asked for again by its button, not by itself.
+        let mut later = SourceControlModel::ready(key.clone(), &snapshot());
+        later.append_history(&[]);
+        later.mark_history_requested();
+        sources.store_demoted(key.clone(), later);
+        let model = &sources.entries[&key].model;
+        assert!(!model.history_loading && model.history_requested());
     }
 
     #[test]
