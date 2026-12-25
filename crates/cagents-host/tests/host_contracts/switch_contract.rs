@@ -17,6 +17,7 @@ use std::{
         net::UnixStream,
     },
     path::{Path, PathBuf},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -68,13 +69,24 @@ impl Version {
     }
 
     fn that_works() -> Self {
+        Self::new(place_built)
+    }
+
+    /// It starts only while there is no file `hold`.
+    fn that_waits_for(hold: &Path) -> Self {
         Self::new(|program| {
-            let built = crate::cli::cagentsd().canonicalize().unwrap();
-            if cfg!(target_os = "macos") {
-                fs::copy(built, program).unwrap();
-            } else {
-                fs::hard_link(built, program).unwrap();
-            }
+            place_built(&program.with_file_name("cagentsd-itself"));
+            let text = program.with_extension("text");
+            let script = format!(
+                "#!/bin/sh\nwhile [ -e '{}' ]; do sleep 0.05; done\nexec \"${{0%/*}}/cagentsd-itself\" \"$@\"\n",
+                hold.display()
+            );
+            fs::write(&text, script).unwrap();
+            fs::set_permissions(&text, fs::Permissions::from_mode(0o755)).unwrap();
+            // Written by another process, or a test beside this one that starts
+            // a process in this moment would have it open for writing.
+            let copied = Command::new("cp").arg(&text).arg(program).status().unwrap();
+            assert!(copied.success());
         })
     }
 
@@ -87,6 +99,15 @@ impl Version {
 
     fn tree(&self) -> &Path {
         &self.tree
+    }
+}
+
+fn place_built(program: &Path) {
+    let built = crate::cli::cagentsd().canonicalize().unwrap();
+    if cfg!(target_os = "macos") {
+        fs::copy(built, program).unwrap();
+    } else {
+        fs::hard_link(built, program).unwrap();
     }
 }
 
@@ -124,6 +145,25 @@ impl Service {
             "{answer:?}: {}",
             self.log()
         );
+    }
+
+    /// Has the saved projects and chats say that they are of layout `number`,
+    /// and returns what they said before.
+    fn change_layout(&self, number: u32) -> u32 {
+        let store = self
+            .fixture
+            .root
+            .path()
+            .join("data")
+            .join(cagents::instance::STORAGE_NAME)
+            .join("workspace-model.sqlite3");
+        let store = rusqlite::Connection::open(store).unwrap();
+        store.busy_timeout(SOON).unwrap();
+        let before = store
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        store.pragma_update(None, "user_version", number).unwrap();
+        before
     }
 
     fn eventually<T>(&self, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
@@ -314,6 +354,38 @@ fn a_version_that_ends_in_its_trial_leaves_the_one_before() {
     assert_eq!(identity(&service.socket()), socket);
     echo.says_back(&service, "after");
     echo.shows(&service, "heard before");
+}
+
+#[test]
+fn a_version_stays_when_the_one_before_it_cannot_use_what_is_saved() {
+    let service = Service::start();
+    let hold = service.fixture.root.path().join("hold");
+    let version = Version::that_waits_for(&hold);
+    service.update(version.tree());
+    let second = service.served_by_another_than(service.first.id());
+
+    // For the one from before, the store is a newer version's by now. The one
+    // on trial can use it, which here takes the test putting it back.
+    fs::write(&hold, "").unwrap();
+    let known = service.change_layout(1_000_000);
+    kill_and_see_it_gone(second);
+    service.eventually("way on without the one from before", || {
+        service.log().contains("can't go on").then_some(())
+    });
+    service.change_layout(known);
+    fs::remove_file(&hold).unwrap();
+
+    let third = service.served_by_another_than(second);
+    assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
+    service.eventually("selected version", || {
+        (version.linked("current") == Some("versions/two".into())).then_some(())
+    });
+    // From now on it is an ordinary service, which comes back as itself.
+    let own = service.supervisor();
+    kill_and_see_it_gone(third);
+    service.served_by_another_than(third);
+    assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
+    assert_eq!(service.supervisor(), own);
 }
 
 #[test]

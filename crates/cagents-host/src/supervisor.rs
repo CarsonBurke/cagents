@@ -509,6 +509,8 @@ fn supervise() -> io::Result<()> {
         kept,
         program: None,
         arguments: serving.arguments,
+        unfit: None,
+        stays: false,
     };
     let mut deaths = Deaths::default();
     let mut service = Service::parent(channel)?;
@@ -525,9 +527,16 @@ fn supervise() -> io::Result<()> {
         let (mut lived, mut served, mut go) = match outcome {
             Outcome::Settled => return Ok(()),
             Outcome::Died(Some(status)) if needs_newer(status) => {
-                // Starting it again wouldn't help. Whoever starts the next one
-                // is told so.
-                return Err(io::Error::other(NEEDS_NEWER));
+                // Starting it again wouldn't help. If there is no newer one,
+                // whoever starts the next is told so.
+                if !place.goes_to_the_unfit() {
+                    return Err(io::Error::other(NEEDS_NEWER));
+                }
+                let go = Go {
+                    ended: Some(status.to_string()),
+                    ..Go::default()
+                };
+                (SOON, true, go)
             }
             Outcome::Died(status) => (
                 service.started.elapsed(),
@@ -549,6 +558,11 @@ fn supervise() -> io::Result<()> {
         };
         service = loop {
             let Some(pause) = deaths.after(lived, served) else {
+                if place.goes_to_the_unfit() {
+                    go.back = None;
+                    (lived, served) = (SOON, true);
+                    continue;
+                }
                 return Err(io::Error::other(format!(
                     "{UNSERVED_LIMIT} daemons in a row ended before they served"
                 )));
@@ -580,6 +594,10 @@ struct Place {
     /// `None` for the supervisor's own.
     program: Option<PathBuf>,
     arguments: Vec<String>,
+    /// The version that didn't do, until the one from before serves again.
+    unfit: Option<PathBuf>,
+    /// The next daemon that serves is what starts from then on.
+    stays: bool,
 }
 
 impl Place {
@@ -605,6 +623,23 @@ impl Place {
             return false;
         };
         self.arguments = serving.arguments;
+        self.unfit = None;
+        true
+    }
+
+    /// Goes on with the version that didn't do, for good, now that the one from
+    /// before can't go on either, such as with what was saved meanwhile. A
+    /// version with a fault is better than none. Returns whether there is one.
+    fn goes_to_the_unfit(&mut self) -> bool {
+        let Some(program) = self.unfit.take() else {
+            return false;
+        };
+        eprintln!(
+            "cagentsd supervisor: the version from before can't go on, so {} stays",
+            program.display()
+        );
+        self.program = Some(program);
+        self.stays = true;
         true
     }
 }
@@ -829,6 +864,10 @@ impl Service {
                 Some((_, Heard::Said(word, _))) if word.leaving => return Ok(Outcome::Settled),
                 Some((_, Heard::Said(word, changed))) => {
                     self.served |= place.hears(word.serving, changed);
+                    if self.served && place.stays {
+                        self.keep();
+                        return Ok(Outcome::Settled);
+                    }
                     if let Some(replace) = word.replace
                         && let Some(outcome) = self.replace(replace, place)?
                     {
@@ -919,6 +958,7 @@ impl Service {
         self.kill()?;
         // It may not know what this one asked for.
         place.arguments = before.arguments;
+        place.unfit = Some(program.clone());
         Ok(Outcome::Back(Back {
             unfit: Unfit { program, reason },
             missing,
@@ -1039,11 +1079,16 @@ impl Service {
                 None => return Ok(Proved::Failed("it didn't serve in time".into())),
             }
         }
+        self.keep();
+        Ok(Proved::Settled)
+    }
+
+    /// Tells the daemon that its version stays.
+    fn keep(&self) {
         self.tell(&Word {
             kept: true,
             ..Word::default()
         });
-        Ok(Proved::Settled)
     }
 }
 
