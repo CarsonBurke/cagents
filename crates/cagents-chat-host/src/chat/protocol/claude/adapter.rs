@@ -377,6 +377,10 @@ impl Adapter for Claude {
                     description,
                     status: history.agent_status.get(&parent).copied(),
                 });
+                // Shares what the page it opens beside may read.
+                for frame in frames.iter().rev() {
+                    self.read_saved_outputs(frame);
+                }
                 for mut frame in frames {
                     frame["parent_tool_use_id"] = json!(parent);
                     self.observe_nested(&frame);

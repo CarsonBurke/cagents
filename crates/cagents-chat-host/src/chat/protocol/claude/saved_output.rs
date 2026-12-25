@@ -107,16 +107,18 @@ impl<'a> SavedOutput<'a> {
         })
     }
 
-    /// The real configuration folder and the file's place in it, when that
-    /// is directly in the results folder of the conversation `session`.
-    fn place(&self, config: &Path, session: &str) -> Option<(PathBuf, PathBuf)> {
-        let real = config.canonicalize().ok()?;
-        let place = self
-            .path
-            .strip_prefix(plan::lexical(config))
-            .or_else(|_| self.path.strip_prefix(&real))
-            .ok()?;
-        let parts = place.components().collect::<Vec<_>>();
+    /// The file's place in a configuration folder, when that is directly in
+    /// the results folder of the conversation `session`.
+    ///
+    /// The folder the path names isn't compared: a conversation moved to
+    /// another account takes its results along, and its transcript still names
+    /// where they were.
+    fn place(&self, session: &str) -> Option<PathBuf> {
+        if !self.path.is_absolute() {
+            return None;
+        }
+        let parts = self.path.components().collect::<Vec<_>>();
+        let parts = parts.last_chunk::<5>()?;
         // The project's folder can be another than the launch's, as after
         // Claude Code moved to a worktree. The session's ID is what makes the
         // folder this conversation's.
@@ -126,17 +128,18 @@ impl<'a> SavedOutput<'a> {
             Component::Normal(owner),
             Component::Normal(results),
             Component::Normal(_),
-        ] = parts[..]
+        ] = parts
         else {
             return None;
         };
-        (projects == "projects" && owner == session && results == "tool-results")
-            .then(|| (real, place.to_owned()))
+        (*projects == "projects" && *owner == session && *results == "tool-results")
+            .then(|| parts.iter().collect())
     }
 
     /// The whole output, taking what is read for it from `room`.
     fn read(&self, config: &Path, session: &str, room: &mut u64) -> Option<String> {
-        let (config, place) = self.place(config, session)?;
+        let place = self.place(session)?;
+        let config = config.canonicalize().ok()?;
         // No link below the configuration folder is followed.
         let mut file = fs_safety::open_beneath(&Root::open(&config).ok()?, &place).ok()?;
         let metadata = file.metadata().ok()?;
@@ -388,6 +391,20 @@ mod tests {
             let result = element(path, preview(&whole));
             assert_eq!(read(&link, &result), Some(whole.clone()), "{path:?}");
         }
+    }
+
+    #[test]
+    fn a_conversation_moved_to_another_account_keeps_its_outputs() {
+        let (before, now) = (Account::new(), Account::new());
+        let whole = output("build");
+        let named = before.save("a.txt", &whole);
+        let result = element(&named, preview(&whole));
+        assert_eq!(read(&now.config, &result), None, "it wasn't taken along");
+        now.save("a.txt", output("other"));
+        assert_eq!(read(&now.config, &result), None, "another output");
+        now.save("a.txt", &whole);
+        std::fs::remove_file(&named).unwrap();
+        assert_eq!(read(&now.config, &result), Some(whole));
     }
 
     #[test]

@@ -326,17 +326,17 @@ impl Claude {
             && self.recovered_tail_base(carrier).is_none();
         self.retract(&frame["supersedes"], step)?;
         let message = PreparedMessage::prepare(frame, carrier, None, history, &mut HashMap::new())?;
-        // A subagent's history shares what the page it opens beside may read.
+        // Saved history is read for ahead, latest results first.
         if !history {
             self.saved_outputs.begin();
+            self.read_saved_outputs(frame);
         }
-        self.read_saved_outputs(frame);
         self.apply_message(message, step, history, fresh_live_carrier);
         Ok(())
     }
     /// Reads the outputs `frame`'s results say Claude Code saved, for
     /// [`Self::apply_message`] to show.
-    fn read_saved_outputs(&mut self, frame: &Value) {
+    pub(super) fn read_saved_outputs(&mut self, frame: &Value) {
         // A transcript and the wire spell the conversation's ID differently.
         let session = frame["sessionId"]
             .as_str()
