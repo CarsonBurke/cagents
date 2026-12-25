@@ -5635,6 +5635,9 @@ fn file_discussion_is_offered_only_where_the_diff_can_show_it() {
     assert_eq!(runtime.comment_room(), CommentRoom::Shown);
     runtime.source_surface = SourceSurface::Editor;
     assert_eq!(runtime.comment_room(), CommentRoom::Covered);
+    let selected = runtime.selected.take();
+    assert_eq!(runtime.comment_room(), CommentRoom::Elsewhere);
+    runtime.selected = selected;
     runtime.source_surface = SourceSurface::Diff;
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
@@ -5646,6 +5649,61 @@ fn file_discussion_is_offered_only_where_the_diff_can_show_it() {
     );
     runtime.basis_resolution = Some(BasisResolution::NoCommits);
     assert!(!runtime.can_show_file_discussion());
+
+    // Pages that say there is nothing to compare have no comments either.
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(crate::diff_view::build_diff("", "line\n"))),
+    );
+    for resolution in [
+        BasisResolution::NoCommits,
+        BasisResolution::NeedsBase(Vec::new()),
+        BasisResolution::Unavailable("No base.".into()),
+    ] {
+        runtime.basis_resolution = Some(resolution);
+        assert_eq!(runtime.comment_room(), CommentRoom::Failed);
+    }
+    runtime.basis_resolution = None;
+    assert_eq!(runtime.comment_room(), CommentRoom::Shown);
+    runtime.diffs.clear();
+    assert_eq!(runtime.comment_room(), CommentRoom::Failed);
+}
+
+/// A review can't open its file over edits that aren't saved, and says so when
+/// it is asked to.
+#[test]
+fn a_review_says_why_its_file_does_not_open_over_unsaved_edits() {
+    use crate::pull_request_review::{self, Action, Effect};
+
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", "# Notes\n");
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("the fixture opens a text file");
+    };
+    document.dirty = true;
+    let mut review = pull_request_review::discussion_ui::test_support::ready();
+    let path = RepoPath::parse("file.rs").unwrap();
+    let _ = review.apply_action(card, Action::SelectFile(path.clone()), &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("notes.md")));
+    let said = pull_request_review::test_support::notice_text(&review).map(str::to_owned);
+    assert!(said.unwrap().contains("Save or discard"));
+    assert!(!review.take_effects().iter().any(|effect| matches!(
+        effect,
+        Effect::OpenFile { .. }
+            | Effect::RevealFileDiscussion
+            | Effect::RevealLineDiscussion { .. }
+    )));
+
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        unreachable!()
+    };
+    document.dirty = false;
+    let _ = review.apply_action(card, Action::SelectFile(path), &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("file.rs")));
+    assert_eq!(
+        pull_request_review::test_support::notice_text(&review),
+        None
+    );
 }
 
 #[test]

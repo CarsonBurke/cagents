@@ -38,6 +38,8 @@ struct FakeStore {
     rebases: Arc<AtomicUsize>,
     /// Counts the clean shutdowns the lane recorded.
     shutdowns: Arc<AtomicUsize>,
+    /// Counts how often the lane synced what it had written.
+    syncs: Arc<AtomicUsize>,
     /// Counts every write the lane offered, whatever its outcome.
     attempts: Arc<AtomicUsize>,
     shutdown_failure: bool,
@@ -50,6 +52,7 @@ impl FakeStore {
             exhausted: FakeWrite::Succeed,
             rebases: Arc::new(AtomicUsize::new(0)),
             shutdowns: Arc::new(AtomicUsize::new(0)),
+            syncs: Arc::new(AtomicUsize::new(0)),
             attempts: Arc::new(AtomicUsize::new(0)),
             shutdown_failure: false,
         }
@@ -61,6 +64,7 @@ impl FakeStore {
             exhausted: write,
             rebases: Arc::new(AtomicUsize::new(0)),
             shutdowns: Arc::new(AtomicUsize::new(0)),
+            syncs: Arc::new(AtomicUsize::new(0)),
             attempts: Arc::new(AtomicUsize::new(0)),
             shutdown_failure: false,
         }
@@ -176,6 +180,10 @@ impl SessionStore for FakeStore {
 
     fn stored_worktree_generation(&self, _worktree: WorktreeId) -> Result<Option<u64>, StoreError> {
         Ok(None)
+    }
+
+    fn sync_log(&self) {
+        self.syncs.fetch_add(1, Ordering::Relaxed);
     }
 
     fn shutdown(&self) -> Result<(), StoreError> {
@@ -802,6 +810,46 @@ fn health_category_tracks_the_current_batch_deterministically() {
             attempts: 3,
         }
     );
+}
+
+/// A message goes out once its window is told that storage no longer has it as
+/// waiting, which has to hold after a power loss too.
+#[test]
+fn what_a_checkpoint_vouches_for_is_on_the_disk() {
+    let (response, receiver) = std::sync::mpsc::sync_channel(1);
+    let queue = Arc::new((
+        Mutex::new(QueueState {
+            latest: Some(Arc::new(workspace())),
+            checkpoints: vec![Checkpoint::Window(response)],
+            ..QueueState::default()
+        }),
+        Condvar::new(),
+    ));
+    let store = FakeStore::new([FakeWrite::Succeed]);
+    let syncs = Arc::clone(&store.syncs);
+    let (health_tx, _health_rx) = async_channel::unbounded();
+    let worker_queue = Arc::clone(&queue);
+    let worker = thread::spawn(move || {
+        run_persistence_worker(
+            store,
+            PendingWrites::restored(0, BTreeMap::new(), HashMap::new(), HashMap::new()),
+            worker_queue,
+            Arc::new(Mutex::new(None)),
+            HealthPublisher::new(health_tx),
+            fast_persistence_config(2),
+        );
+    });
+
+    receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the checkpoint is answered")
+        .expect("the write succeeded");
+    assert_eq!(syncs.load(Ordering::Relaxed), 1);
+
+    let (lock, changed) = &*queue;
+    lock.lock().unwrap().shutdown = true;
+    changed.notify_one();
+    worker.join().unwrap();
 }
 
 #[test]
