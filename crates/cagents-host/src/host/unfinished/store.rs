@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, path::Path};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
 use super::{Entry, Left, Pick, State, Who};
-use crate::{chat::latest::Latest, model::TerminalId};
+use crate::{chat::latest::Latest, host::model::PragmaOverride, model::TerminalId};
 
 const SCHEMA_VERSION: i32 = 2;
 /// How long a chat nobody settled or went back to keeps its fact.
@@ -132,15 +132,22 @@ impl Store {
         Ok(Self(connection))
     }
 
+    /// Drops what is older than `before`. The next start does that again if a
+    /// power cut undoes it, so this one doesn't wait for the disk.
+    fn forget_old(&mut self, delete: &str, before: u64) -> Result<(), String> {
+        let db = PragmaOverride::set(&mut self.0, "synchronous", "NORMAL").map_err(failed)?;
+        let forgotten = db.execute(delete, params![stored(before)]);
+        db.restore().map_err(failed)?;
+        forgotten.map(drop).map_err(failed)
+    }
+
     /// Every chat remembered, without those stopped too long ago to matter
     /// and any this version cannot read.
     pub(super) fn load(&mut self, now: u64) -> Result<BTreeMap<TerminalId, Entry>, String> {
-        self.0
-            .execute(
-                "DELETE FROM unfinished WHERE changed_at_unix_ms < ?1",
-                params![stored(now.saturating_sub(KEPT_MS))],
-            )
-            .map_err(failed)?;
+        self.forget_old(
+            "DELETE FROM unfinished WHERE changed_at_unix_ms < ?1",
+            now.saturating_sub(KEPT_MS),
+        )?;
         let mut statement = self
             .0
             .prepare(
@@ -252,12 +259,10 @@ impl Store {
 
     /// What each chat was last asked and last said.
     pub(super) fn load_latest(&mut self, now: u64) -> Result<Vec<(TerminalId, Latest)>, String> {
-        self.0
-            .execute(
-                "DELETE FROM latest WHERE changed_at_unix_ms < ?1",
-                params![stored(now.saturating_sub(LATEST_KEPT_MS))],
-            )
-            .map_err(failed)?;
+        self.forget_old(
+            "DELETE FROM latest WHERE changed_at_unix_ms < ?1",
+            now.saturating_sub(LATEST_KEPT_MS),
+        )?;
         let mut statement = self
             .0
             .prepare(
