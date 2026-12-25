@@ -1174,12 +1174,13 @@ doesn't use goes to the longer ones.
 
 A check whose status isn't Cargo's 0 or 101, such as the disk guard's refusal or
 a kill, says nothing about the code. The same goes for an isolation check that
-ends with anything but 0 or 1. It opens no compilation issue and decides
-no step of a bisection. The tick ends there, before the
-tests, and opens the watcher error issue described below, which names the lane
-and the status. Later ticks keep
-the lanes that finished and check that one again, on a newer commit once there is
-one: what stopped it may be the commit's own scripts.
+ends with anything but 0 or 1. The other lanes still run, and those that fail
+are reported. The tick then ends, before the tests, and opens the watcher error
+issue described below, which names each such lane and its status. Later ticks
+keep the answers they have and check only those lanes again, or a newer commit
+once there is one: what stopped them may be the commit's own scripts. A
+bisection tries another commit instead, and its comment names those that gave no
+answer where one of them may be the first to fail.
 
 Once the newest checked commit compiles, the sentinel starts its release
 prebuild. The watcher starts another automatic test run at least an hour

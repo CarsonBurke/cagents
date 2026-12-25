@@ -493,8 +493,9 @@ if Path('warning-' + lane).exists():
         limit.start()
         self.addCleanup(limit.stop)
         long = {lane: f"error: {lane} ```fenced```\n" * 2000 for lane in sentinel.CHECKS}
-        shipped_pass = {lane: 0 if lane in sentinel.MACOS_TEST_LANES.values() else 101 for lane in sentinel.CHECKS}
-        for statuses in (dict.fromkeys(sentinel.CHECKS, 101), shipped_pass):
+        failing = dict.fromkeys(sentinel.CHECKS, 101) | {sentinel.ISOLATION: 1}
+        shipped_pass = failing | dict.fromkeys(sentinel.MACOS_TEST_LANES.values(), 0)
+        for statuses in (failing, shipped_pass):
             with self.subTest(failing=[lane for lane, status in statuses.items() if status]):
                 body = self.report_body(statuses, long)
                 self.assertLessEqual(len(body), sentinel.ISSUE_BODY_LIMIT)
@@ -510,7 +511,6 @@ if Path('warning-' + lane).exists():
                 self.assertNotIn("```fenced", body)
 
         # Short logs leave the room they don't use to the long ones.
-        failing = dict.fromkeys(sentinel.CHECKS, 101)
         shown = [lane for lane in sentinel.CHECKS if lane not in sentinel.MACOS_TEST_LANES]
         short = shown[:len(shown) // 2]
         logs = {lane: f"error: {lane}\n" if lane in short else long[lane] for lane in sentinel.CHECKS}
@@ -781,7 +781,7 @@ if Path('warning-' + lane).exists():
         lane, _, status = stop.partition(":")
         self.now += wait
         with (patch.dict(os.environ, SENTINEL_STOP_CHECK=stop),
-              self.assertRaisesRegex(RuntimeError, f"the {lane} check ended with status {status},")):
+              self.assertRaisesRegex(RuntimeError, f"without an answer about main's code: {lane} with status {status}\\.")):
             self.tick()
 
     def issues(self):
@@ -795,7 +795,7 @@ if Path('warning-' + lane).exists():
         state = self.saved()
         self.assertNotIn("checked", state)
         self.assertNotIn("pending", state)
-        self.assertEqual(state["background_checks"]["lanes"], {"daemon": 0})
+        self.assertEqual(state["background_checks"]["lanes"], {lane: 0 for lane in sentinel.LANES if lane != "ui"})
         self.assertFalse((self.state / "issue.md").exists())
         self.assertEqual(self.recorded_tests(), [])
         # One issue, on the watcher, that a second refusal leaves as it is.
@@ -810,43 +810,111 @@ if Path('warning-' + lane).exists():
         self.assertNotIn("background_checks", self.saved())
         self.assertEqual(self.issues()[-1], ("close",))
         checks = [entry[1] for entry in self.recorded() if len(entry) == 4 and entry[0] == self.first]
-        self.assertEqual(checks, ["daemon", *["ui"] * 5, *list(sentinel.LANES)[2:]])
+        self.assertEqual(checks, [*sentinel.LANES, *["ui"] * 4])
+
+    def break_gate(self):
+        """Commits a gate that refuses every build; returns what mends it, uncommitted."""
+        gate = self.origin / "scripts/cargo-gate"
+        whole = gate.read_text()
+        gate.write_text("#!/bin/sh\nexit 2\n")
+        self.broken_gate = self.commit("break the gate")
+        return lambda: gate.write_text(whole)
 
     def test_a_commit_whose_own_scripts_stop_its_check_gives_way_to_a_later_one(self):
         self.tick()
-        self.commit("break the gate")
-        self.refused_tick("ui:2")
+        mend = self.break_gate()
+        self.now += 120
+        with self.assertRaisesRegex(RuntimeError, "daemon with status 2, ui with status 2"):
+            self.tick()
+        mend()
         mended = self.commit("mend the gate")
         self.now += 120
         self.tick()
         self.assertEqual(self.saved()["last_good"], mended)
 
-    def test_a_check_stopped_while_bisecting_moves_no_bound_and_keeps_no_commit_from_its_check(self):
+    def test_a_stopped_check_gives_way_while_a_test_verdict_waits_to_be_reported(self):
         self.tick()
-        commits = [self.commit("merge one"), self.commit("bad daemon merge", broken="daemon"),
-                   self.commit("merge three"), self.commit("merge four")]
-        real = sentinel.check_commit
+        (self.origin / "failing-cli").touch()
+        self.commit("break a test")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+        self.assertTrue(self.saved()["tests_failing"])
+        (self.origin / "failing-cli").unlink()
+        passing = self.commit("mend the test")
+        mend = self.break_gate()
+        self.now += 120
+        with self.assertRaisesRegex(RuntimeError, "daemon with status 2"):
+            self.tick()
+        self.assertTrue(sentinel.require_tests(self.repo, self.state, passing)["passed"])
+        self.assertEqual(self.saved()["tests_pending"], passing)
+        mend()
+        mended = self.commit("mend the gate")
+        self.now += 120
+        self.tick()
+        self.assertEqual(self.saved()["last_good"], mended)
+        self.assertFalse(self.saved()["tests_failing"])
 
-        def full(repository, directory, sha, lanes, *args, **options):
-            # Only the bisection's one lane meets the full disk.
-            with patch.dict(os.environ, SENTINEL_STOP_CHECK="daemon:2" if lanes == ["daemon"] else ""):
-                return real(repository, directory, sha, lanes, *args, **options)
+    def test_a_lane_that_fails_is_reported_once_beside_one_that_gives_no_answer(self):
+        self.tick()
+        broken = self.commit("bad daemon merge", broken="daemon")
+        before = len(self.recorded())
+        for _ in range(2):
+            self.refused_tick("transcript:2")
+        checks = [entry[1] for entry in self.recorded()[before:] if len(entry) == 4 and entry[0] == broken]
+        self.assertEqual(checks, [*sentinel.LANES, "transcript"])
+        self.assertEqual(self.issues(), [("create", sentinel.TITLE), ("create", sentinel.WATCHER_TITLE)])
+        body = (self.state / "issue.md").read_text()
+        self.assertIn("- daemon: exit 101\n", body)
+        self.assertIn("- transcript: exit 2, which says nothing about the code\n", body)
+        self.assertIn("deliberately incompatible merge", body)
+        self.assertNotIn("transcript diagnostics", body)
+        self.assertEqual(self.saved()["checked"], self.first)
+        # Its answer completes the check, whose failure stands.
+        self.now += 120
+        self.tick()
+        self.assertEqual(self.saved()["checked"], broken)
+        self.assertEqual(self.saved()["last_good"], self.first)
+        self.assertIn("- transcript: exit 0\n", (self.state / "issue.md").read_text())
 
-        bounds = {"daemon": {"good": -1, "bad": 3}}
-        with patch.object(sentinel, "check_commit", full):
-            for _ in range(2):
-                self.now += 120
-                with self.assertRaisesRegex(RuntimeError, "the daemon check ended with status 2,"):
-                    self.tick()
-                self.assertEqual(self.saved()["bisect"]["lanes"], bounds)
-                self.assertEqual(self.saved()["checked"], commits[-1])
-                commits.append(self.commit("merge while the disk is full"))
+    def bisected(self):
+        [comment] = [entry[4] for entry in self.recorded() if entry[:2] == ["issue", "comment"] and "Bisected" in entry[4]]
+        return comment
+
+    def test_a_bisection_passes_over_a_commit_that_gives_no_answer(self):
+        self.tick()
+        self.break_gate()()
+        self.commit("mend the gate")
+        bad = self.commit("bad daemon merge", broken="daemon")
+        self.now += 120
+        with self.assertRaisesRegex(RuntimeError, "daemon with status 2"):
+            self.tick()
+        bounds = self.saved()["bisect"]["lanes"]["daemon"]
+        self.assertEqual((bounds["good"], bounds["bad"]), (-1, 2))
         self.now += 120
         self.tick()
         self.assertNotIn("bisect", self.saved())
-        [comment] = [entry[4] for entry in self.recorded()
-                     if entry[:2] == ["issue", "comment"] and "Bisected" in entry[4]]
-        self.assertIn(f"- `{commits[1]}` (bad daemon merge): daemon", comment)
+        self.assertIn(f"- `{bad}` (bad daemon merge): daemon\n", self.bisected())
+        # The watcher's issue closes, and what follows the checks goes on.
+        self.assertEqual(self.issues()[-1], ("close",))
+        (self.origin / "broken-daemon").unlink()
+        fixed = self.commit("mend the daemon")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+        self.assertEqual(self.saved()["last_good"], fixed)
+        self.assertTrue(sentinel.read_verdict(self.state, fixed)["passed"])
+
+    def test_a_bisection_that_gets_no_answer_ends_and_names_what_it_could_not_tell(self):
+        self.tick()
+        self.break_gate()()
+        bad = self.commit("mend the gate, break the daemon", broken="daemon")
+        self.now += 120
+        with self.assertRaisesRegex(RuntimeError, "daemon with status 2"):
+            self.tick()
+        self.now += 120
+        self.tick()
+        self.assertNotIn("bisect", self.saved())
+        self.assertIn(f"- `{bad}` (mend the gate, break the daemon): daemon; or a commit before it whose check gave no "
+                      f"answer: `{self.broken_gate}`\n", self.bisected())
 
     def test_an_automatic_test_pass_resumes_and_an_exact_request_runs_at_normal_priority(self):
         with patch.dict(os.environ, SENTINEL_YIELD_TEST="host"):
@@ -2402,7 +2470,7 @@ print('check-lane-isolation: 6 lanes resolve only their own graphs')
         script.write_text("#!/bin/sh\nkill -KILL $$\n")
         self.commit("a check that is killed")
         self.now += 120
-        with self.assertRaisesRegex(RuntimeError, "the isolation check ended with status -9,"):
+        with self.assertRaisesRegex(RuntimeError, "isolation with status -9"):
             self.tick()
         self.assertEqual(self.saved()["checked"], self.first)
         self.assertFalse((self.state / "issue.md").exists())

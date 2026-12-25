@@ -390,8 +390,8 @@ def github(state_path, state, *args):
 
 
 def failed_lanes(result):
-    warnings = result.get("warnings", {})
-    return [lane for lane, status in result["lanes"].items() if status or warnings.get(lane)]
+    warnings, unanswered = result.get("warnings", {}), unjudged(result["lanes"])
+    return [lane for lane, status in result["lanes"].items() if lane not in unanswered and (status or warnings.get(lane))]
 
 
 def unjudged(statuses):
@@ -401,14 +401,13 @@ def unjudged(statuses):
             if status not in (0, 1 if lane == ISOLATION else CODE_FAILURE)}
 
 
-def refuse_stopped(lanes):
-    """Ends the tick if any of these unjudged LANES was stopped rather than deferred.
-    The message says the same each time, as the issue on it is edited when it changes."""
-    for lane, status in lanes.items():
-        if status != DEFERRED:
-            raise RuntimeError(f"the {lane} check ended with status {status}, which says nothing about main's code, as when "
-                               "the disk is full or the build is killed. It is checked again until it gives an answer. "
-                               f"The newest logs/*-{lane}.log in the sentinel's state directory says why.")
+def stopped_checks(lanes):
+    """The error that ends a tick in which these LANES were stopped outside the code. It
+    says the same each time, as the issue on it is edited when it changes."""
+    ended = ", ".join(f"{lane} with status {status}" for lane, status in lanes.items())
+    return RuntimeError(f"checks ended without an answer about main's code: {ended}. The disk may be full, or the build may "
+                        "have been killed. Later ticks try again. The newest log of each lane, logs/*-LANE.log in the "
+                        "sentinel's state directory, says why.")
 
 
 def checkout_changes(checkout):
@@ -529,7 +528,7 @@ def checkout_commit(repository, sha, name="main-build-sentinel"):
 
 def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=True):
     """Checks out `sha` in the sentinel's worktree and checks each of `lanes`
-    the commit has, up to one that gives no answer; returns their exit statuses
+    the commit has, up to one that is deferred; returns their exit statuses
     and warning counts."""
     checkout = checkout_commit(repository, sha)
     (directory / "logs").mkdir(exist_ok=True)
@@ -570,7 +569,7 @@ def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=
         print(f"main-build-sentinel: {sha} {lane}", flush=True)
         statuses[lane], warnings[lane] = beside_github(repository, directory, check_lane, command, checkout, environment,
                                                        log, warnings_log, packages)
-        if unjudged(statuses):
+        if statuses[lane] == DEFERRED:
             break
     return statuses, warnings
 
@@ -584,29 +583,35 @@ def bisect(repository, directory, state):
     commits = search["commits"]
     # For each lane, commits[good] passes it and commits[bad] fails it; -1 is
     # the last passing commit. A commit's other lanes are not checked.
+    # One that gave no answer is not tried again: its own scripts may be what
+    # stops it, and each stop leaves fewer to try, so the search always ends.
     for lane, bounds in search["lanes"].items():
-        while bounds["bad"] - bounds["good"] > 1:
-            middle = (bounds["good"] + bounds["bad"]) // 2
+        skipped = bounds.setdefault("skipped", [])
+        while left := [index for index in range(bounds["good"] + 1, bounds["bad"]) if index not in skipped]:
+            middle = min(left, key=lambda index: abs(index - (bounds["good"] + bounds["bad"]) // 2))
             options = ({"yielding": False} if bounds.get("deferrals", 0) >= MAX_BUILD_DEFERRALS else {})
             statuses, warnings = check_commit(repository, directory, commits[middle], [lane], **options)
             if DEFERRED in statuses.values():
                 bounds["deferrals"] = min(MAX_BUILD_DEFERRALS, bounds.get("deferrals", 0) + 1)
                 save(path, state)
                 return
-            stopped = unjudged(statuses)
-            search["stopped"] = bool(stopped)
-            if stopped:
+            if stopped := unjudged(statuses):
+                skipped.append(middle)
                 save(path, state)
-                refuse_stopped(stopped)
+                raise stopped_checks(stopped)
             fails = failed_lanes({"lanes": statuses, "warnings": warnings})
             bounds["bad" if fails else "good"] = middle
             save(path, state)
     if state.get("issue"):
         found = {}
         for lane, bounds in search["lanes"].items():
-            found.setdefault(commits[bounds["bad"]], []).append(lane)
-        lines = [f"- `{sha}` ({git(repository, 'show', '-s', '--format=%s', sha)}): "
-                 f"{', '.join(lanes)}" for sha, lanes in found.items()]
+            found.setdefault((bounds["good"], bounds["bad"]), []).append(lane)
+        lines = []
+        for (good, bad), lanes in found.items():
+            subject = git(repository, "show", "-s", "--format=%s", commits[bad])
+            unknown = ", ".join(f"`{sha}`" for sha in commits[good + 1:bad])
+            lines.append(f"- `{commits[bad]}` ({subject}): {', '.join(lanes)}"
+                         + (f"; or a commit before it whose check gave no answer: {unknown}" if unknown else ""))
         repeated = (f"\n\nNot searched apart from the shipped lane that also fails: "
                     f"{', '.join(search['repeated'])}." if search.get("repeated") else "")
         # Persisted first, so a failed call retries the comment, not the checks.
@@ -699,7 +704,8 @@ def report(repository, directory, state):
             "isolation lane is `scripts/check-lane-isolation`, which compiles nothing.\n\n")
     for lane, status in pending["lanes"].items():
         count = warnings.get(lane, 0)
-        body += f"- {lane}: exit {status}" + (f", {count} warning{'s' * (count != 1)}" if count else "") + "\n"
+        body += (f"- {lane}: exit {status}" + (f", {count} warning{'s' * (count != 1)}" if count else "")
+                 + (", which says nothing about the code" if lane in unjudged(pending["lanes"]) else "") + "\n")
     body += failure_diagnostics(directory, sha, pending, failed, ISSUE_BODY_LIMIT - len(body))
     body_file = directory / "issue.md"
     body_file.write_text(body)
@@ -717,8 +723,7 @@ def report(repository, directory, state):
 def repeats_shipped_lane(lane, statuses):
     """Whether a `-tests` lane stopped on its shipped lane's break: both
     stopped, rather than one only warning, so they report the same error."""
-    shipped = MACOS_TEST_LANES.get(lane)
-    return bool(shipped and statuses.get(shipped) and statuses.get(lane))
+    return statuses.get(MACOS_TEST_LANES.get(lane)) == statuses.get(lane) == CODE_FAILURE
 
 
 def failure_diagnostics(directory, sha, pending, failed, room):
@@ -1888,6 +1893,16 @@ def forget_moved_lanes(state):
         state.pop("bisect")
 
 
+def keep_answers(state, sha, statuses, warnings, reported):
+    """Keeps the answers a check of SHA has so far, so that a later tick runs only the
+    other lanes, and which of the failures among them were REPORTED."""
+    unanswered = unjudged(statuses)
+    state["background_checks"] = {
+        "sha": sha, "lanes": {lane: status for lane, status in statuses.items() if lane not in unanswered},
+        "warnings": {lane: count for lane, count in warnings.items() if lane not in unanswered},
+        "stopped": any(status != DEFERRED for status in unanswered.values()), "reported": reported}
+
+
 def tick_locked(repository, directory, github_repository):
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "lock").open("a") as lock:
@@ -1911,12 +1926,11 @@ def tick_locked(repository, directory, github_repository):
         busy = (state.get("pending") or state.get("bisect") or state.get("tests_pending") or checking)
         if not main_fetch_due(state) and not busy:
             return
-        # A check yet to run a lane moves on to the newest commit. So does work
-        # stopped outside the code: what stops it may be in the commit's own
-        # scripts, which only a later commit mends.
-        if not busy or (main_fetch_due(state) and (
-                busy.get("stopped") if busy is state.get("bisect") else
-                busy is checking and (checking.get("stopped") or not checking.get("lanes")))):
+        # A check yet to run a lane moves on to the newest commit. So does one
+        # stopped outside the code, whatever else waits: what stops it may be in
+        # the commit's own scripts, which only a later commit mends.
+        if not busy or (main_fetch_due(state) and not state.get("pending") and (
+                checking.get("stopped") or (busy is checking and not checking.get("lanes")))):
             queue_tip(repository, directory, state)
         while state.get("pending") or state.get("queue"):
             if not state.get("pending"):
@@ -1941,26 +1955,27 @@ def tick_locked(repository, directory, github_repository):
                     # Nothing else compiles main as it ships or for macOS, so
                     # this takes its place in the queue at once.
                     statuses, warnings = check_commit(repository, directory, sha, CHECKS, yielding=False, **options)
-                if unanswered := unjudged(statuses):
-                    for lane in unanswered:
-                        del statuses[lane]
-                        warnings.pop(lane, None)
-                    state["background_checks"] = {
-                        "sha": sha, "lanes": statuses, "warnings": warnings,
-                        "stopped": any(status != DEFERRED for status in unanswered.values()),
-                    }
+                reported = progress.get("reported", []) if completed else []
+                if DEFERRED in statuses.values():
+                    keep_answers(state, sha, statuses, warnings, reported)
                     save(path, state)
-                    refuse_stopped(unanswered)
                     return
                 state.pop("background_checks", None)
-                state["pending"] = {"sha": sha, "lanes": statuses, "warnings": warnings}
+                state["pending"] = {"sha": sha, "lanes": statuses, "warnings": warnings, "reported": reported}
                 save(path, state)
-            state["retry_after"] = time.time() + 120
-            save(path, state)
-            report(repository, directory, state)
-            state.pop("retry_after", None)
+            unanswered = unjudged(state["pending"]["lanes"])
+            # Without every lane's answer only a failure can be told, and once.
+            if not unanswered or set(failed_lanes(state["pending"])) - set(state["pending"].get("reported", [])):
+                state["retry_after"] = time.time() + 120
+                save(path, state)
+                report(repository, directory, state)
+                state.pop("retry_after", None)
             pending = state.pop("pending")
             failed = failed_lanes(pending)
+            if unanswered:
+                keep_answers(state, pending["sha"], pending["lanes"], pending["warnings"], failed)
+                save(path, state)
+                raise stopped_checks(unanswered)
             between = state.pop("between", [])
             # Only a break since a passing commit has a first failing commit.
             # A passing commit that did not run a Darwin lane, such as one
