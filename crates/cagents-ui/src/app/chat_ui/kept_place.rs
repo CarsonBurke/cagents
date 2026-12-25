@@ -76,12 +76,19 @@ impl KeptPlace {
         self.until = (now + PATIENCE).min(self.limit);
     }
 
-    /// The kept item nearest to `from` that may still be there, which is
-    /// `from` itself until it is known to be gone.
-    fn nearest_left(&self, from: usize) -> Option<usize> {
-        nearest(&self.page.items, from, |_, item| {
-            !self.gone.contains(canonical(&item.id))
-        })
+    /// The kept item to look for: the first of `seen` that may still be there,
+    /// else the one nearest to them. What was delivered to the chat can be read
+    /// back under another ID, so it comes after what else they saw.
+    fn nearest_left(&self, seen: &[Seen]) -> Option<usize> {
+        let left = |item: &chat::Item| !self.gone.contains(canonical(&item.id));
+        let delivered = |item: &chat::Item| matches!(item.content, ItemContent::Delivery { .. });
+        seen.iter()
+            .map(|seen| seen.item)
+            .find(|index| {
+                let item = &self.page.items[*index];
+                left(item) && !delivered(item)
+            })
+            .or_else(|| nearest(&self.page.items, seen.first()?.item, |_, item| left(item)))
     }
 }
 
@@ -206,8 +213,8 @@ impl Runtime {
         !self.numbers_items_by_turn() || same_item(old, new)
     }
 
-    /// The rows to keep while the chat goes over to a new connection to
-    /// `session`: those of a reader who is away from the end.
+    /// The rows to keep while the chat shown as `session` goes over to a new
+    /// connection: those of a reader who is away from the end.
     pub(super) fn place_to_keep(&self, session: TerminalId) -> Option<KeptPlace> {
         let page = self
             .logical_prose
@@ -400,7 +407,7 @@ impl Runtime {
         if !self.numbers_items_by_turn() {
             // Another item stands in for the rows they saw only where the
             // daemon has it and doesn't have those.
-            let sought = canonical(&page.items[kept.nearest_left(first.item)?].id);
+            let sought = canonical(&page.items[kept.nearest_left(&seen)?].id);
             let told = kept.told.as_ref()?.item.as_deref();
             let item = (told == Some(sought)).then(|| places.get(sought))?;
             return item.map(|item| Landing {
@@ -470,7 +477,11 @@ impl Runtime {
         let kept = self.kept_place.as_ref()?;
         let page = &kept.page;
         let seen = self.seen_of_kept(page);
-        let first = kept.nearest_left(seen.first()?.item)?;
+        let first = if self.numbers_items_by_turn() {
+            seen.first()?.item
+        } else {
+            kept.nearest_left(&seen)?
+        };
         let item = canonical(&page.items[first].id).to_owned();
         let turn = (self.numbers_items_by_turn())
             .then(|| nearest_of_a_turn(&page.items, first))
@@ -608,7 +619,8 @@ impl Cagents {
             return match found.earlier {
                 _ if !found.done => self.ask_for_kept_place(target),
                 Earlier::Loading => Self::await_kept_place(target),
-                _ if runtime.passes_over_missing() => self.ask_for_kept_place(target),
+                // What couldn't be loaded may still hold it.
+                Earlier::None if runtime.passes_over_missing() => self.ask_for_kept_place(target),
                 Earlier::None | Earlier::Failed | Earlier::NeedsResume => {
                     self.kept_place_is_gone(target)
                 }
@@ -1114,6 +1126,83 @@ mod tests {
         });
         assert!(!keeps(&app, card));
         assert!(!brought_to(&app, card, &message(205)));
+    }
+
+    /// Claude's process had ended, so the conversation goes on in a new chat
+    /// that takes the place of the one they read.
+    #[test]
+    fn a_claude_chat_that_goes_on_under_a_new_id_keeps_the_place() {
+        let (mut app, card) = reading_with(Provider::Claude, message);
+        let mut source = chat_runtime(&app, card).session.clone();
+        source.launch.session_id = Some(KNOWN_THREAD.into());
+        source.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.session = source.clone();
+        runtime.set_disconnected(true);
+        drop(app.start_chat(card, source.clone(), chat::Intent::Restore, None, false));
+        // The store has the new chat already.
+        let Some(Phase::Starting(attempt)) = app.chat_ui.phases.get_mut(&card) else {
+            panic!("the chat is starting");
+        };
+        attempt.resume_committed = true;
+        let target = attempt.target;
+
+        let mut successor = source.clone();
+        successor.id = TerminalId::new();
+        let mut read = Snapshot {
+            ready: true,
+            session_id: successor.launch.session_id.clone(),
+            native_continuity: successor.native_continuity.clone(),
+            ..Snapshot::default()
+        };
+        show(&mut read, 0, named(500..520, message));
+        let handle = ClientHandle::fixture_resumed(source, successor.clone(), read);
+        answer_start(&mut app, target, Ok(Arc::new(handle)));
+
+        assert_eq!(chat_runtime(&app, card).session.id, successor.id);
+        assert!(keeps(&app, card));
+        assert_eq!(first_row(&app, card), message(200));
+        step(&mut app, target, None);
+        assert_eq!(asked(&app, card).unwrap().item, message(205));
+    }
+
+    /// A message that couldn't be loaded isn't gone, so nothing stands in for
+    /// it unsaid.
+    #[test]
+    fn a_claude_message_that_could_not_be_loaded_is_not_passed_over() {
+        for earlier in [Earlier::Failed, Earlier::NeedsResume] {
+            let (mut app, card, target, _handle) = claude_reconnected();
+            step(&mut app, target, None);
+            step(&mut app, target, answer(None, earlier));
+            assert!(!keeps(&app, card));
+            assert_eq!(note(&app, card), Some(NOT_FOUND));
+        }
+    }
+
+    /// What was delivered to a chat can have another ID when it is read back.
+    #[test]
+    fn a_claude_place_is_looked_for_by_a_message_before_a_delivery() {
+        let (mut app, card) = reading_with(Provider::Claude, message);
+        let target = chat_runtime(&app, card).target;
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        publish(&mut app, target, &handle, |snapshot| {
+            let item = Arc::make_mut(&mut snapshot.items[5]);
+            item.content = ItemContent::Delivery {
+                kind: chat::DeliveryKind::Notice,
+                from: String::new(),
+                sender: String::new(),
+                summary: "The build finished".into(),
+                body: String::new(),
+            };
+        });
+        read_at(&app, card, &[&message(205), &message(206)]);
+        let (target, _handle) = reconnect(&mut app, card, |snapshot| {
+            show(snapshot, 0, named(500..520, message));
+        });
+        step(&mut app, target, None);
+        assert_eq!(asked(&app, card).unwrap().item, message(206));
     }
 
     /// The nearest message that is left stands in for one that is gone, but
