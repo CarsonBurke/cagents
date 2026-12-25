@@ -812,6 +812,7 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
                 account: None,
                 until_ms: Some(until),
                 seen_ms: now(),
+                closed: Vec::new(),
             }),
             "limited",
             i64::try_from(until.div_ceil(1000)).ok(),
