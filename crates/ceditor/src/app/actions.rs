@@ -7,6 +7,15 @@ fn still_in(original: &Path) -> String {
     format!(" Your unsaved edits are still in {name} too.")
 }
 
+/// Says that a crash could still take the copy at `path`, and with `still`
+/// where the edits are.
+fn unconfirmed_copy(path: &Path, still: &str) -> String {
+    format!(
+        "Saved {}, but the disk didn\u{2019}t confirm it.{still}",
+        path.display()
+    )
+}
+
 impl Editor {
     pub(super) fn pending_discard(&self) -> Option<&sidebar::DiscardConfirmation> {
         self.current()?.navigation.pending_discard()
@@ -1022,6 +1031,9 @@ impl Editor {
             if pending.original.is_some() {
                 return Task::none();
             }
+            if open && unconfirmed {
+                return self.keep_unconfirmed(id, &path);
+            }
             if open {
                 self.remove_tab(id);
             }
@@ -1146,11 +1158,7 @@ impl Editor {
             }
         }
         if unconfirmed && refused.is_none() && edits.is_some() {
-            refused = Some(format!(
-                "Saved {}, but the disk didn\u{2019}t confirm it.{}",
-                note.path.display(),
-                still_in(original)
-            ));
+            refused = Some(unconfirmed_copy(&note.path, &still_in(original)));
         }
         let focus = note.selection_epoch == self.selection_epoch;
         let count = self.tabs.len();
@@ -1309,8 +1317,12 @@ impl Editor {
                 Err(error) => return self.push_answer(error),
             };
             // The tab moved on to another note while the file opened. The
-            // saved note's scratch file goes unless it changed since.
-            if let Some(scratch) = &note.scratch
+            // saved note's scratch file goes unless it changed since, or a
+            // crash could still take the file.
+            let kept = note.scratch.as_deref().filter(|_| note.unconfirmed);
+            let kept = kept.map(|scratch| unconfirmed_copy(&note.path, &still_in(scratch)));
+            if kept.is_none()
+                && let Some(scratch) = &note.scratch
                 && self
                     .file_owner(&scratch.canonicalize().unwrap_or_else(|_| scratch.clone()))
                     .is_none()
@@ -1318,14 +1330,19 @@ impl Editor {
             {
                 let _ = std::fs::remove_file(scratch);
             }
-            return self.add(opened, focus);
+            let opening = self.add(opened, focus);
+            // Last, since the open list would keep the file in the background.
+            let said = kept.map_or_else(Task::none, |kept| self.push_answer(kept));
+            return Task::batch([opening, said]);
         };
         // Anything typed while the file was being opened belongs in it too:
         // the note is about to close.
         let text = self.untitled_text(note.card);
+        let mut unconfirmed = note.unconfirmed;
         if text != note.text {
             match note.write_since(&text) {
                 Ok(written) => {
+                    unconfirmed |= written.unconfirmed;
                     if let Some(kept) = written.kept {
                         self.push_notice(kept_version_notice(&note.path, &kept));
                     }
@@ -1344,6 +1361,9 @@ impl Editor {
                     return self.refuse_save_as(note.card, reason);
                 }
             }
+        }
+        if unconfirmed {
+            return self.keep_unconfirmed(note.card, &note.path);
         }
         let active = self.active == Some(note.card);
         if close && self.closing == Some(note.card) {
@@ -2016,6 +2036,20 @@ impl Editor {
             (Some(newer), Some(error)) => Some(format!("{newer} {error}").into()),
             (newer, error) => newer.or(error).map(Into::into),
         }
+    }
+
+    /// Keeps tab `id`, a note or a deleted file, after its text was saved to
+    /// `path`: a crash could still take that file.
+    fn keep_unconfirmed(&mut self, id: CardId, path: &Path) -> Task<Message> {
+        let file = self
+            .tab(id)
+            .filter(|tab| !self.tab_is_untitled(tab))
+            .and_then(|tab| tab.owned_file.as_deref());
+        let still = file.map_or_else(
+            || " Your unsaved edits are still in the note too.".to_owned(),
+            still_in,
+        );
+        self.refuse_save_as(id, unconfirmed_copy(path, &still))
     }
 
     /// Says why tab `id` wasn't saved somewhere else: in the prompt that is

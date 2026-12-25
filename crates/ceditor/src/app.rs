@@ -1794,19 +1794,15 @@ fn kept_version_notice(path: &Path, kept: &str) -> String {
     format!("Saved {}, but {kept}.", file.display())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Has the disk not confirm this thread's next new file.
+    static NEXT_FILE_UNCONFIRMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Writes `text` to a file made at `path`. Answers whether it did, or something
 /// is there already.
 fn create_new_file(path: &Path, text: &str) -> Result<Option<Written>, String> {
-    create_new_file_syncing(path, text, |parent| {
-        std::fs::File::open(parent).and_then(|directory| directory.sync_all())
-    })
-}
-
-fn create_new_file_syncing(
-    path: &Path,
-    text: &str,
-    sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<Option<Written>, String> {
     let parent = path.parent().ok_or("File has no parent directory")?;
     let _protection =
         cagents::worktree_cleanup::protect(parent).map_err(|error| error.to_string())?;
@@ -1825,7 +1821,13 @@ fn create_new_file_syncing(
         let _ = std::fs::remove_file(path);
         return Err(error.to_string());
     }
-    let synced = sync_parent(parent);
+    let synced = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
+    #[cfg(test)]
+    let synced = if NEXT_FILE_UNCONFIRMED.take() {
+        Err(std::io::Error::other("the disk is gone"))
+    } else {
+        synced
+    };
     if let Err(error) = &synced {
         tracing::warn!(path = %path.display(), %error, "the disk did not confirm a new file");
     }

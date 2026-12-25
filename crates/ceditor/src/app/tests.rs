@@ -11325,31 +11325,73 @@ fn edits_stay_when_the_copy_is_not_shown() {
 fn edits_stay_when_the_disk_did_not_confirm_the_copy() {
     let (_parent, root, mut app, id) = dirty_tab(false);
     let copy = root.with_file_name("copy.txt");
-    let written = create_new_file_syncing(&copy, "typed alpha", |_| {
-        Err(std::io::Error::other("the disk is gone"))
-    });
-    let written = written.unwrap().expect("a new file");
-    assert!(written.unconfirmed);
-    let note = SavedNote {
-        original: Some(root.join("a.txt")),
-        card: id,
-        selection_epoch: app.selection_epoch,
-        scratch: None,
-        path: copy.clone(),
-        text: "typed alpha".into(),
-        view: crate::preferences::TabView::default(),
-        waits: 0,
-        unconfirmed: written.unconfirmed,
-    };
-    let opening = app.update(Message::NoteSaved(
-        Box::new(note),
-        Editor::resolve_open(copy),
-    ));
+    drop(app.save_as(id));
+    NEXT_FILE_UNCONFIRMED.set(true);
+    let opening = app.finish_save_as(id, Ok(Some(copy)));
     run_tasks(&mut app, opening);
     assert_eq!(app.tabs.len(), 2);
     assert!(app.tab(id).unwrap().runtime.is_dirty());
     let notices = app.notices_text().unwrap();
     assert!(notices.contains("confirm it"), "{notices}");
+}
+
+/// A crash could still take the file, so the note and its scratch file stay,
+/// also when closing the tab or the window asked for the save.
+#[test]
+fn a_note_stays_when_the_disk_did_not_confirm_its_file() {
+    for closing in [None, Some(false), Some(true)] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = configured(&directory);
+        drop(app.update(Message::NewTab));
+        let id = app.active.unwrap();
+        load_selected(&mut app, id);
+        paste(&mut app, id, "mine\n");
+        let scratch = app.untitled_scratch_path(id).unwrap();
+        let destination = directory.path().join("note.txt");
+        match closing {
+            None => drop(app.save_as(id)),
+            Some(window) => {
+                drop(app.update(if window {
+                    Message::CloseWindow
+                } else {
+                    Message::CloseTab(id)
+                }));
+                assert_eq!(app.closing, Some(id));
+                drop(app.update(Message::SaveClose));
+            }
+        }
+        NEXT_FILE_UNCONFIRMED.set(true);
+        let saved = app.update(Message::SavedAs(id, Ok(Some(destination.clone())), None));
+        run_tasks(&mut app, saved);
+
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "mine\n");
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.untitled_text(id), "mine\n");
+        assert!(scratch.exists(), "closing: {closing:?}");
+        assert!(app.opening_saved_notes.is_empty());
+        let said = if closing.is_some() {
+            assert_eq!(app.closing, Some(id));
+            let tab = app.tab(id).unwrap();
+            app.close_notice(tab).unwrap().into_owned()
+        } else {
+            app.notices_text().unwrap()
+        };
+        assert!(said.contains("confirm it"), "{said}");
+        assert!(said.contains("still in the note"), "{said}");
+    }
+}
+
+/// Such a save left no edits to put in another file.
+#[test]
+fn a_close_after_an_unconfirmed_save_offers_no_save_as() {
+    let (_parent, _root, mut app, id) = dirty_tab(false);
+    app.tab_mut(id).unwrap().runtime = RepositoryRuntime::post_persist_warning_fixture(id);
+    let runtime = &app.tab(id).unwrap().runtime;
+    assert!(runtime.save_error().is_some());
+    assert!(!runtime.can_abandon_unsaved_changes());
+    app.closing = Some(id);
+    let names = dialog_names(&app);
+    assert!(!names.iter().any(|name| name == "Save as…"), "{names:?}");
 }
 
 /// The prompt would otherwise go on asking as if nothing had been saved.

@@ -3110,8 +3110,13 @@ impl Application for Editor {
                             .into(),
                     );
                 }
-                // The same save would fail again.
-                if tab.runtime.save_error().is_some() && !untitled_note && !deleted {
+                // The same save would fail again. A save that only wasn't
+                // confirmed left no edits to put elsewhere.
+                if tab.runtime.save_error().is_some()
+                    && tab.runtime.can_abandon_unsaved_changes()
+                    && !untitled_note
+                    && !deleted
+                {
                     controls.push(
                         widget::button::standard("Save as…")
                             .id(widget::Id::new("ceditor.close.save_as"))
