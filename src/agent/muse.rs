@@ -17,6 +17,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     executable: "muse",
     // `muse` is often a wrapper that adds options to Meta's launcher.
     aliases: &["muse-upstream"],
+    packaged_program: |_| false,
     label: "Muse",
     // A shell launcher and a native executable, never a script an
     // interpreter cagents recognises runs.

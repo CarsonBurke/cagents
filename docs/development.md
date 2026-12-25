@@ -1600,7 +1600,14 @@ the back. The build host also takes a waiting build out of the line when
 nothing has come from its caller for three minutes, as after a power cut.
 The gate of a native evidence build runs on the build host itself, and so
 leaves the line only once the connection to it closes. A build that already has
-its slot ends with its caller.
+its slot ends with its caller. If that is because the connection was lost, its
+place in line is kept in the same way, for 15 minutes from when the build host
+last heard from the caller or noticed the loss. The slot itself is free for
+another build only once the lost command has ended there. A build that finishes,
+fails or is cancelled keeps no place. One whose client is killed with SIGKILL
+does: the build host can't tell that from a lost connection. The host may not
+notice a loss while nothing passes through the connection. The checkout's next
+build then takes the place once the host has heard nothing for three minutes.
 
 A lane that [`scripts/merge-train`](#testing-ready-pull-requests-together) runs
 gets in line an hour before it came, because one run tests several finished
@@ -1614,7 +1621,16 @@ SSH probes the server every 15 seconds and gives up after four unanswered
 probes. The transfer deadline also covers a stuck local SSH proxy, including
 `tailscale nc`. The client stops and reaps the transport tree when its
 invoking process exits. Once a remote command begins, a lost connection
-fails the command so its effects cannot be replayed. Waiting for the build
+fails the command, with status 255, so its effects cannot be replayed: a test,
+a program or an `exec` script may have done half of what it does, and only its
+caller knows whether that may happen twice. `check`, `clippy`, `build` and `doc`
+only compile. After a lost connection the client runs them again, up to three
+times, from the same place in line, and waits for the host first if it is away.
+It says so on standard error. It does not repeat a command that was killed on
+the build host while the connection stayed, as for its memory, nor any with `--fix`, in a slot
+that an enclosing `exec --hold` holds, after its admission budget has run out,
+or once any of the command's standard output was passed on, since a reader of
+Cargo's JSON messages would get them twice. Waiting for the build
 host to accept a lease keeps its separate admission budget and retry interval.
 Source and artifact transfers hold the slot on the build host until they exit.
 A delayed channel must still prove its exact lease before it starts. If a
