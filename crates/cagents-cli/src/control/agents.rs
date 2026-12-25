@@ -1090,9 +1090,17 @@ impl Session {
 
     fn call(&mut self, operation: Operation) -> Result<Reply, AppError> {
         let authority = self.context.authority.clone();
-        self.client()?
-            .agent(authority, operation)
-            .map_err(protocol_error)
+        let reply = self.client()?.agent(authority, operation);
+        if reply
+            .as_ref()
+            .is_err_and(|error| !matches!(error, ControlError::Remote { .. }))
+        {
+            // A refusal answered this request. After any other failure the
+            // answer may still come, and must not be taken for that of this
+            // session's next request, such as a prompt.
+            self.connection = None;
+        }
+        reply.map_err(protocol_error)
     }
 
     /// Changes `agent`'s settings, refused by a daemon too old to take them
