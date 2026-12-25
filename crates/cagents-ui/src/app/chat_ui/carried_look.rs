@@ -142,6 +142,13 @@ impl Owed {
         })
     }
 
+    /// The conversation went out of sight, which is no move of the reader's.
+    pub(in crate::app) fn look_away(&mut self, runtime: &Runtime) {
+        if let Some(begun) = &mut self.begun {
+            *begun = runtime.find_navigation.moves();
+        }
+    }
+
     /// Leaves the reader, who has gone on by themselves, where they are now.
     fn let_them_stay(&mut self) {
         self.places.spots.retain(|spot| spot.agent().is_some());
@@ -463,7 +470,9 @@ impl Runtime {
             missing |= waits;
             waits
         });
-        missing || waits && shown.is_some_and(|agent| !self.lists_agent(&agent))
+        // A saved page needn't have them all.
+        missing
+            || (waits || !self.connected()) && shown.is_some_and(|agent| !self.lists_agent(&agent))
     }
 
     /// Opens again what Find had opened to show its match.
@@ -534,22 +543,30 @@ impl Cagents {
         }
         let look = std::mem::take(&mut owed.look);
         let mut tasks = Vec::new();
-        if let Some(agent) = look.agent.filter(|agent| runtime.lists_agent(agent)) {
-            let spot =
-                (owed.places.spots.iter()).position(|spot| spot.agent() == Some(agent.as_str()));
-            let spot = spot.map(|spot| owed.places.spots.swap_remove(spot));
-            // The window stays with their place in the conversation behind it
-            // only if asked for now: that waits for the place to be drawn.
-            let held = (runtime.live_window_end()).filter(|_| {
-                runtime.deferred_hold && runtime.connected() && !runtime.snapshot.has_later
-            });
-            tasks.push(self.show_subagent(target, Some(agent)));
-            if let Some(index) = held {
-                tasks.push(self.chat_send(target, Command::Seek { index }, false));
-            }
-            if let Some((runtime, spot)) = self.chat_runtime_mut(target).zip(spot) {
-                runtime.scroll_memory.take_up(spot, true);
-            }
+        let agent = look.agent.filter(|agent| runtime.lists_agent(agent));
+        // Behind a subagent's transcript, the window stays with their place in
+        // the conversation only if asked for now: that waits for the place to
+        // be drawn.
+        let held = (runtime.live_window_end()).filter(|_| {
+            (agent.is_some() || runtime.selected_subagent.is_some())
+                && runtime.deferred_hold
+                && runtime.connected()
+                && !runtime.snapshot.has_later
+        });
+        let spot = (agent.as_deref())
+            .and_then(|agent| {
+                let mut spots = owed.places.spots.iter();
+                spots.position(|spot| spot.agent() == Some(agent))
+            })
+            .map(|spot| owed.places.spots.swap_remove(spot));
+        if agent.is_some() {
+            tasks.push(self.show_subagent(target, agent));
+        }
+        if let Some(index) = held {
+            tasks.push(self.chat_send(target, Command::Seek { index }, false));
+        }
+        if let Some((runtime, spot)) = self.chat_runtime_mut(target).zip(spot) {
+            runtime.scroll_memory.take_up(spot, true);
         }
         if let Some(query) = look.find
             && let Some(reopened) = self.reopen_find(target, query, !look.find_list_away)
@@ -865,6 +882,12 @@ mod tests {
                 snapshot.history_loading = true;
             });
             assert!(place(&app, card, None).is_empty());
+            // Looking at another chat meanwhile is no move in this one.
+            for visible in [false, true] {
+                let runtime = chat_runtime_mut(&mut app, card);
+                runtime.set_visible(visible).unwrap();
+                drop(app.take_up_looks());
+            }
             if goes_on {
                 chat_runtime(&app, card).find_navigation.reader_moved();
             }
