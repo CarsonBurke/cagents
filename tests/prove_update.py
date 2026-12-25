@@ -378,10 +378,14 @@ class Families(unittest.TestCase):
             try:
                 began = time.monotonic()
                 with proof.Family(service.pid) as family:
+                    there = time.monotonic()
                     service.kill()
                     service.wait()
+                    killed = time.monotonic()
                     time.sleep(0.05)
                 line, = family.summary(began)
+                self.assertEqual(list(family.running(there)), [service.pid])
+                self.assertEqual(family.running(killed + 0.04), {})
             finally:
                 service.kill()
             self.assertRegex(line, rf"^{service.pid} service of {version}, child of {os.getpid()}, .*, gone \d+$")
@@ -400,10 +404,19 @@ class Installers(unittest.TestCase):
                 time.sleep(0.1)
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(service, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            since, until = installer.held
-            self.assertGreaterEqual(since, freed)
-            self.assertAlmostEqual(until - since, 0.2, delta=0.1)
+            self.assertGreaterEqual(installer.since, freed)
+            self.assertAlmostEqual(installer.until - installer.since, 0.2, delta=0.1)
             fcntl.flock(fence.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_it_counts_only_where_it_met_the_switch(self):
+        installer = proof.Installer("fence", threading.Event(), 0.0)
+        self.assertFalse(installer.was_in_the_way(1.0, 2.0))
+        installer.since = 3.0
+        self.assertFalse(installer.was_in_the_way(1.0, 2.0))
+        self.assertTrue(installer.was_in_the_way(1.0, 3.5))
+        installer.until = 5.0
+        self.assertTrue(installer.was_in_the_way(4.0, 9.0))
+        self.assertFalse(installer.was_in_the_way(6.0, 9.0))
 
 
 class Service(threading.Thread):

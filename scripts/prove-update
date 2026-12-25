@@ -153,6 +153,8 @@ def conversation_issues(entries, prompts):
 
 # How long an installer that comes in the middle of a switch takes.
 INSTALLER_SECONDS = 2.0
+# What still runs so long after a strike wasn't on its way out.
+LEAVING_SECONDS = 0.1
 
 # How far into a switch something is killed: up to so many seconds after each moment of it.
 MOMENTS = {
@@ -287,6 +289,11 @@ class Family(threading.Thread):
         self.stopped.set()
         self.join(timeout=5.0)
 
+    def running(self, at):
+        """Those that ran at this time."""
+        return {pid: what for pid, (what, _, since, gone) in self.members.items()
+                if since <= at and (gone is None or gone > at)}
+
     def summary(self, pressed):
         """One line for each, with milliseconds after the press."""
         def after(at):
@@ -357,7 +364,7 @@ class Installer(threading.Thread):
         super().__init__(daemon=True)
         self.fence, self.begun, self.delay = fence, begun, delay
         self.stopped = threading.Event()
-        self.held = None  # from when to when
+        self.since = self.until = None  # when it had the fence
 
     def run(self):
         self.begun.wait()
@@ -369,17 +376,21 @@ class Installer(threading.Thread):
                 except BlockingIOError:
                     time.sleep(0.002)
                     continue
-                since = time.monotonic()
+                self.since = time.monotonic()
                 self.stopped.wait(INSTALLER_SECONDS)
-                self.held = since, time.monotonic()
+                self.until = time.monotonic()
                 return
+
+    def was_in_the_way(self, since, until):
+        """Whether no service could start at some time between these."""
+        return self.since is not None and self.since <= until and (self.until is None or self.until >= since)
 
     def __enter__(self):
         self.start()
         return self
 
     def __exit__(self, *_):
-        if self.held is None and self.begun.is_set():
+        if self.until is None and self.begun.is_set():
             self.join(timeout=INSTALLER_SECONDS + 5.0)
         self.stopped.set()
         self.begun.set()
@@ -980,6 +991,7 @@ class Proof(torture.TortureRun):
         """Ask for the switch until it is begun. Returns when that was, and how often it had to be asked."""
         question = {"ask": "update", "to": str(self.versions[target].parent)}
         deadline = time.monotonic() + 75.0
+        told = False
         for asked in range(1, 1000):
             pressed = time.monotonic()
             try:
@@ -990,12 +1002,13 @@ class Proof(torture.TortureRun):
                 raise RuntimeError(f"the update was not answered: {error}") from error
             if (answer.get("update") or {}).get("accepted"):
                 return pressed, asked
-            refused = answer.get("refused") or {}
-            if not refused.get("retry") and self.options.strikes and asked == 1:
+            final = not (answer.get("refused") or {}).get("retry")
+            if pressed > deadline or final and not self.options.strikes:
+                raise RuntimeError(f"the update was not accepted: {answer}")
+            if final and not told:
                 # The blow may have come first. What it hit is replaced by itself, so this isn't the last word.
                 self.record_failure("refused_for_good", "startup", str(answer), kill_index=self.legs[-1]["leg"])
-            elif not refused.get("retry") or pressed > deadline:
-                raise RuntimeError(f"the update was not accepted: {answer}")
+                told = True
             time.sleep(0.25)
 
     def update(self, leg, target, pinned_pid, pinned_fd):
@@ -1017,17 +1030,18 @@ class Proof(torture.TortureRun):
             begun.set()
             pressed, leg["presses"] = self.press(target)
             if striker:
-                usable = self.struck(leg, striker, watch)
+                usable = self.struck(leg, striker, watch, family)
                 pid = self.settled(watch)
             else:
-                usable, pid = self.switched(leg, target, watch, pressed, pinned_pid)
+                usable, pid = self.switched(leg, target, watch, pressed, pinned_pid, installer)
         leg["processes"] = family.summary(pressed)
         self.pressed(leg)
         if installer:
-            leg["installer_ms"] = [round((at - pressed) * 1000.0) for at in installer.held or ()]
-            if installer.held is None:
-                self.record_failure("installer_never_came", "harness", "nobody let it have the launch fence",
-                                    kill_index=leg["leg"])
+            leg["installer_ms"] = [round((at - pressed) * 1000.0) for at in (installer.since, installer.until) if at]
+            if not installer.was_in_the_way(pressed, usable):
+                self.record_failure("installer_missed", "harness",
+                                    f"it had the launch fence at {leg['installer_ms']} ms, and the new version served "
+                                    f"after {(usable - pressed) * 1000.0:.0f}", kill_index=leg["leg"])
         leg["traffic"] = traffic.summary() if traffic else {}
         if trace:
             wall = time.time() - time.monotonic()
@@ -1075,22 +1089,23 @@ class Proof(torture.TortureRun):
             return None
         return None if status.get("updating") else (status.get("update_failed") or {}).get("why")
 
-    def switched(self, leg, target, watch, pressed, old):
-        look = pressed
+    def switched(self, leg, target, watch, pressed, old, installer=None):
+        look = asked = pressed
         while time.monotonic() < pressed + self.patience:
             if served := watch.serving(but=old):
                 return served[0], served[1]["pid"]
             if time.monotonic() > look:
                 look = time.monotonic() + 0.25
                 if why := self.why_not():
-                    if not self.options.installer:
+                    if not installer or not installer.was_in_the_way(asked, time.monotonic()):
                         raise RuntimeError(f"the old service goes on: {why}")
                     leg.setdefault("put_off", []).append(why)
-                    leg["presses"] += self.press(target)[1]
+                    asked, presses = self.press(target)
+                    leg["presses"] += presses
             time.sleep(0.005)
         raise RuntimeError(f"no other service within {self.patience} s; the last answer was {watch.answers[-1:]}")
 
-    def struck(self, leg, striker, watch):
+    def struck(self, leg, striker, watch, family):
         """Wait out the blow, and return when a service served again."""
         striker.join(timeout=30.0)
         leg["strike"] = str(striker.strike)
@@ -1104,18 +1119,21 @@ class Proof(torture.TortureRun):
             return time.monotonic()
         dead = set(striker.killed.values())
         if self.options.unasked:
-            # As long as it may take, and only then somebody looks. Where every process was hit, only a client
-            # starts the service again.
+            # As long as it may take, and only then somebody looks. Where no process was left, only a client
+            # starts the service again. One that was on its way out isn't left: it starts no other.
             time.sleep(max(0.0, striker.struck_at + USABLE_MS / 1000.0 - time.monotonic()))
             try:
                 answer = ask(self.socket_path, {"ask": "hello"}, timeout=0.5).get("hello") or {}
             except (OSError, ValueError) as error:
                 answer = {"error": repr(error)}
             leg["back_by_itself"] = bool(answer.get("serving"))
-            if not leg["back_by_itself"] and set(striker.found) - set(striker.killed):
+            left = {pid: what for pid, what in family.running(striker.struck_at + LEAVING_SECONDS).items()
+                    if pid not in dead}
+            if not leg["back_by_itself"] and left:
                 self.record_failure("not_back_by_itself", "startup",
-                                    f"{striker.strike}: nobody served {USABLE_MS} ms later, but {answer}",
-                                    kill_index=leg["leg"])
+                                    f"{striker.strike}: nobody served {USABLE_MS} ms later, though there was {left}, "
+                                    f"but {answer}", kill_index=leg["leg"])
+            asked_at = time.monotonic()
             watch.may_ask.set()
         # A window or a command that finds nobody starts the service, as every client does.
         client = threading.Thread(target=self.cli, args=("agent", "list"), kwargs={"check": False}, daemon=True)
@@ -1125,6 +1143,12 @@ class Proof(torture.TortureRun):
             served = watch.serving(after=striker.struck_at)
             if served and served[1]["pid"] not in dead:
                 leg["usable_after_strike_ms"] = round((served[0] - striker.struck_at) * 1000.0, 1)
+                if self.options.unasked:
+                    leg["usable_after_asking_ms"] = waited = round((served[0] - asked_at) * 1000.0, 1)
+                    if waited > USABLE_MS:
+                        self.record_failure("client_waited_too_long", "startup",
+                                            f"{striker.strike}: the first client waited {waited} ms for a service, "
+                                            f"not {USABLE_MS}", kill_index=leg["leg"])
                 client.join(timeout=60.0)
                 return served[0]
             time.sleep(0.005)
@@ -1329,6 +1353,9 @@ class InstalledProof(Proof):
                 leg["ready_after_ms"] = self.ready_after_ms[target]
             self.watch_windows(leg)
             return self.update(leg, target, pinned_pid, pinned_fd)
+        if ignored := [f"--{name}" for name in ("strikes", "unasked", "flushes") if getattr(self.options, name)]:
+            self.record_failure("option_without_effect", "harness", f"{self.version} replaces itself from outside the "
+                                f"service, where nothing listens to {', '.join(ignored)}", kill_index=kill_index)
         self.watch_windows(leg)
         return self.through_its_updater(leg, target, pinned_pid, pinned_fd)
 
@@ -1624,6 +1651,10 @@ def main(argv=None):
         parser.error("--unasked goes with --strikes")
     if options.installer and (options.way != "update" or options.strikes):
         parser.error("--installer goes with --way update and without --strikes")
+    if options.installer and options.install:
+        parser.error("--installer goes with a --route: an installed version's own command would have to ask again")
+    if options.unasked and options.windows:
+        parser.error("--unasked goes without --windows, which ask all the time")
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda number, _: sys.exit(128 + number))
     if bool(options.install) == bool(options.route) or bool(options.install) != bool(options.feed):
@@ -1704,6 +1735,7 @@ def tell(report):
                          "without_window_ms") if name in leg)
               + (f"  {leg['flushes']['count']} flushes in {leg['flushes']['ms']} ms, "
                  f"{leg['flushes']['looks_through_processes']} looks through all processes" if "flushes" in leg else "")
+              + (f"  put off {len(leg['put_off'])} times: {leg['put_off'][0]}" if "put_off" in leg else "")
               + (f"  struck {leg['strike']}, killed {'+'.join(leg['killed']) or 'nothing'}" if "strike" in leg else "")
               + (f"  ended on {leg['ended_on']}" if leg.get("ended_on", leg["to"]) != leg["to"] else ""))
     print(f"seed={report['seed']} terminals={report['terminals']} chats={report['chats']} "

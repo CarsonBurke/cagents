@@ -1271,6 +1271,7 @@ class TortureRun:
         self.kill_records = []
         self.first_answer_ms = []
         self.usable_ms = []
+        self.slow_starts = 0  # chats whose start wasn't answered in time
         self.recorded_scopes = set()
 
         self.terminals = {}  # name -> {id, tag, transcript_path, count_file, range, holder_id, root_id}
@@ -1597,7 +1598,7 @@ class TortureRun:
 
         def spawn(item):
             idx, cname, ikey, prompt = item
-            _, out, _, _ = self.cli(
+            command = (
                 "agent",
                 "spawn",
                 *self.chat_choice(idx),
@@ -1611,7 +1612,16 @@ class TortureRun:
                 ikey,
                 prompt,
             )
-            return out
+            # Many chats that begin at once can keep the service from answering in time. Asking
+            # again with the same key is what the command itself advises.
+            for _ in range(5):
+                rc, out, _, err = self.cli(*command, check=False)
+                if rc == 0:
+                    return out
+                if '"kind":"timeout"' not in err:
+                    break
+                self.slow_starts += 1
+            raise RuntimeError(f"{cname} did not start (rc={rc}): {err.strip()}")
 
         work = []
         for idx in range(1, n_chats + 1):
@@ -3644,6 +3654,7 @@ class TortureRun:
             "accepted_prompts": len(self.accepted_prompts),
             "accepted_chat_mails": len(self.accepted_chat_mails),
             "expected_user_replies": len(self.expected_user_replies),
+            "slow_starts": self.slow_starts,
             "first_answer": summarize_timings(self.first_answer_ms),
             "usable": summarize_timings(self.usable_ms),
             "transcript_metrics": getattr(self, "transcript_metrics", {}),
