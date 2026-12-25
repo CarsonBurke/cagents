@@ -650,3 +650,79 @@ fn newest_keeps_an_ongoing_try_out_instead_of_resetting_it() {
     assert_eq!(newest(&handle, None), Ok(some("0.2.21")));
     assert_eq!(handle.preparing(), Some(trying));
 }
+
+#[test]
+fn repeated_automatic_switch_attempts_across_restarts_stop_and_report_went_back() {
+    let mut world = World::new();
+    let lock = world.network.install.lock().unwrap();
+    world
+        .network
+        .install
+        .set_next(&lock, Some(&world.trees[1]))
+        .unwrap();
+    drop(lock);
+    world.network.press("0.2.21", false, false).unwrap();
+
+    // Simulate three separate daemon runs each trying to switch and losing the
+    // supervisor/process before `unfit` is ever recorded.
+    for attempt in 1..=MAX_SWITCH_TRIES {
+        world.network.counted_try = None;
+        let status = world.step();
+        assert_eq!(status.here.updating, some("0.2.21"), "attempt {attempt}");
+        assert_eq!(world.state().wanted.as_ref().unwrap().tries, attempt);
+        assert!(world.supervisor().wanted().is_some());
+        world.supervisor().is_put_off();
+    }
+
+    // Fourth restart sees the persisted cap, stops retrying, refuses permanently,
+    // clears wanted, and tells the person why.
+    world.network.counted_try = None;
+    let status = world.step();
+    assert_eq!(world.supervisor().wanted(), None);
+    assert_eq!(world.state().wanted, None);
+    assert_eq!(world.state().failed.len(), 1);
+    assert_eq!(world.state().failed[0].version, "0.2.21");
+    assert_eq!(world.state().failed[0].retry, None);
+    assert_eq!(
+        status.here.went_back,
+        Some(WentBack {
+            version: "0.2.21".into(),
+            reason: TOO_MANY_TRIES.into(),
+        })
+    );
+
+    // Pressing again resets tries so a person can explicitly retry.
+    let lock = world.network.install.lock().unwrap();
+    world
+        .network
+        .install
+        .set_next(&lock, Some(&world.trees[1]))
+        .unwrap();
+    drop(lock);
+    world.network.press("0.2.21", false, false).unwrap();
+    let status = world.step();
+    assert_eq!(status.here.updating, some("0.2.21"));
+    assert_eq!(world.state().wanted.as_ref().unwrap().tries, 1);
+}
+
+#[test]
+fn put_off_retries_in_the_same_daemon_do_not_exhaust_the_try_cap() {
+    let mut world = World::new();
+    let lock = world.network.install.lock().unwrap();
+    world
+        .network
+        .install
+        .set_next(&lock, Some(&world.trees[1]))
+        .unwrap();
+    drop(lock);
+    world.network.press("0.2.21", false, false).unwrap();
+
+    for round in 0..6 {
+        let status = world.step();
+        assert_eq!(status.here.updating, some("0.2.21"), "round {round}");
+        assert_eq!(world.state().wanted.as_ref().unwrap().tries, 1);
+        assert!(world.supervisor().wanted().is_some());
+        world.supervisor().is_put_off();
+    }
+    assert!(world.state().failed.is_empty());
+}
