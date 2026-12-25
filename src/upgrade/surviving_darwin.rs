@@ -161,6 +161,7 @@ fn read_invocation(record: &[u8], evidence: &SurvivorEvidence<'_>) -> Option<Inv
             && !evidence
                 .launched_in_another_terminal(arguments.environment.iter().map(Vec::as_slice)),
         marked,
+        // It is empty too for a process that wrote over its arguments.
         environment_visible: !arguments.environment.is_empty(),
     })
 }
@@ -361,6 +362,18 @@ mod tests {
         record.extend_from_slice(evidence.markers[0].as_bytes());
         record.push(0);
         assert!(read_invocation(&record, &evidence).unwrap().marked);
+    }
+
+    #[test]
+    fn a_process_that_wrote_over_its_arguments_is_not_cleared() {
+        let evidence = SurvivorEvidence::new(&source());
+        let mut record = 2_i32.to_ne_bytes().to_vec();
+        record.extend_from_slice(b"/bin/node\0\0claude\0\0\0\0\0HOME=/h\0PATH=/bin\0");
+        assert!(
+            !read_invocation(&record, &evidence)
+                .unwrap()
+                .environment_visible
+        );
     }
 
     #[test]

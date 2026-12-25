@@ -44,11 +44,15 @@ import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import TextIO
 
 DEFAULT_MIN_AGE_SECONDS = 3 * 3600
 
@@ -111,7 +115,7 @@ class WorktreeRecord:
 class WorktreeDecision:
     path: str
     branch: str | None
-    action: str  # "remove" | "keep"
+    action: str  # "remove" | "keep" | "partly removed"
     reason: str
     head: str | None = None
 
@@ -141,6 +145,8 @@ def run_git(
         errors="surrogateescape",
         stdin=subprocess.DEVNULL,
         env=env,
+        # Ctrl-C reaches this script alone, not a removal that Git is halfway through.
+        start_new_session=True,
     )
     if check and result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
@@ -715,6 +721,66 @@ def find_stray_shots_dirs(repo: Path) -> list[str]:
     return stray
 
 
+class PartlyRemoved(RuntimeError):
+    """Git gave up on a worktree's files after some were gone, and has dropped its record of it."""
+
+
+def remove_worktree(repo: Path, item: WorktreeDecision, disposable: frozenset[str]) -> None:
+    # Re-check active processes, HEAD SHA, and unsaved files immediately
+    # before removing each worktree so concurrent commits or processes
+    # entering during earlier removals are never raced or lost.
+    path = Path(item.path)
+    if not path.exists():
+        return
+    if path_is_in_use(path, active_process_cwds()):
+        raise RuntimeError("a live process is using this worktree")
+    if item.head is not None and resolve_commit(path, "HEAD") != item.head:
+        raise RuntimeError("HEAD moved after planning")
+    if has_in_progress_git_op(path) or not is_clean_worktree(path):
+        raise RuntimeError("worktree became dirty before removal")
+    lost = lost_with_worktree(path, disposable)
+    if lost is not None:
+        raise RuntimeError(f"changed after planning: {lost}")
+    try:
+        run_git(repo, "worktree", "remove", str(path), check=True)
+    except RuntimeError as error:
+        # Once it starts on the files, Git drops its record whether they all go or not.
+        if path.exists() and all(record.path != path for record in parse_worktrees(repo)):
+            raise PartlyRemoved(str(error)) from error
+        raise
+
+
+def delete_branch(repo: Path, item: BranchDecision, base_ref: str | None) -> None:
+    # Verify the branch ref has not moved since planning before deleting it.
+    current_sha = resolve_commit(repo, f"refs/heads/{item.branch}")
+    if current_sha is None:
+        return
+    if item.sha is not None and current_sha != item.sha:
+        raise RuntimeError("ref moved after planning")
+    if item.reason == "upstream gone (squashed)":
+        if base_ref is not None and not is_squash_or_cherry_merged(repo, current_sha, base_ref):
+            raise RuntimeError(f"no longer verified squashed into {base_ref}")
+    else:
+        # Verify ancestry against base_ref (even when local HEAD lags origin/main)
+        # before calling `git branch -D --`, which enforces checked-out worktree
+        # protection and cleans up branch.<name> config sections.
+        if base_ref is not None and not is_ancestor(repo, current_sha, base_ref):
+            raise RuntimeError(f"no longer merged into {base_ref}")
+    run_git(repo, "branch", "-D", "--", item.branch, check=True)
+
+
+def remove_stray_shots(entry: Path) -> None:
+    shots = entry / "shots"
+    if not entry.exists() or entry.is_symlink() or not entry.is_dir():
+        return
+    if not shots.exists() or shots.is_symlink() or not shots.is_dir():
+        return
+    if list(entry.iterdir()) != [shots] or any(shots.iterdir()):
+        raise RuntimeError("directory is no longer an empty shots/ wrapper")
+    shots.rmdir()
+    entry.rmdir()
+
+
 def apply_prune(
     repo: Path,
     worktrees: list[WorktreeDecision],
@@ -722,68 +788,112 @@ def apply_prune(
     prunable_admin: list[str],
     stray_shots: list[str] | None = None,
     base_ref: str | None = None,
-) -> None:
+    stopped: Sequence[int] = (),
+) -> list[str]:
+    """Carries the plan out and leaves in it only what was done: an item that
+    can't go any more becomes one to keep, with the reason, and the rest go on.
+    Once `stopped` holds a signal, everything not reached yet stays.
+    Returns what was refused, a line for each."""
+    refused: list[str] = []
+    not_reached = "interrupted before its turn"
     disposable = disposable_directories(repo)
-    for item in worktrees:
+    branches_in_use = set()
+    for index, item in enumerate(worktrees):
         if item.action != "remove":
             continue
-        # Re-check active processes, HEAD SHA, and unsaved files immediately
-        # before removing each worktree so concurrent commits or processes
-        # entering during earlier removals are never raced or lost.
-        path = Path(item.path)
-        if not path.exists():
+        if stopped:
+            worktrees[index] = replace(item, action="keep", reason=not_reached)
             continue
-        if path_is_in_use(path, active_process_cwds()):
-            raise RuntimeError(f"Refusing to remove {item.path}: a live process is using this worktree")
-        if item.head is not None and resolve_commit(path, "HEAD") != item.head:
-            raise RuntimeError(f"Refusing to remove {item.path}: HEAD moved after planning")
-        if has_in_progress_git_op(path) or not is_clean_worktree(path):
-            raise RuntimeError(f"Refusing to remove {item.path}: worktree became dirty before removal")
-        lost = lost_with_worktree(path, disposable)
-        if lost is not None:
-            raise RuntimeError(f"Refusing to remove {item.path}, which changed after planning: {lost}")
-        run_git(repo, "worktree", "remove", str(path), check=True)
+        try:
+            remove_worktree(repo, item, disposable)
+        except PartlyRemoved as error:
+            worktrees[index] = replace(item, action="partly removed", reason=str(error))
+            refused.append(f"partly removed worktree {item.path}, which Git no longer lists; "
+                           f"delete what is left of it yourself: {error}")
+        except (OSError, RuntimeError) as error:
+            worktrees[index] = replace(item, action="keep", reason=str(error))
+            refused.append(f"kept worktree {item.path}: {error}")
+            branches_in_use.add(item.branch)
 
-    if prunable_admin or any(item.action == "remove" for item in worktrees):
-        run_git(repo, "worktree", "prune", check=True)
+    if stopped:
+        prunable_admin.clear()
+    elif prunable_admin or any(item.action == "remove" for item in worktrees):
+        try:
+            run_git(repo, "worktree", "prune", check=True)
+        except RuntimeError as error:
+            refused.append(f"kept the stale worktree records: {error}")
+            prunable_admin.clear()
 
-    for item in branches:
+    for index, item in enumerate(branches):
         if item.action != "delete":
             continue
-        # Verify the branch ref has not moved since planning before deleting it.
-        current_sha = resolve_commit(repo, f"refs/heads/{item.branch}")
-        if current_sha is None:
+        if stopped:
+            branches[index] = replace(item, action="keep", reason=not_reached)
             continue
-        if item.sha is not None and current_sha != item.sha:
-            raise RuntimeError(
-                f"Refusing to delete branch {item.branch}: ref moved after planning"
-            )
-        if item.reason == "upstream gone (squashed)":
-            if base_ref is not None and not is_squash_or_cherry_merged(repo, current_sha, base_ref):
-                raise RuntimeError(
-                    f"Refusing to delete branch {item.branch}: no longer verified squashed into {base_ref}"
-                )
-        else:
-            # Verify ancestry against base_ref (even when local HEAD lags origin/main)
-            # before calling `git branch -D --`, which enforces checked-out worktree
-            # protection and cleans up branch.<name> config sections.
-            if base_ref is not None and not is_ancestor(repo, current_sha, base_ref):
-                raise RuntimeError(
-                    f"Refusing to delete branch {item.branch}: no longer merged into {base_ref}"
-                )
-        run_git(repo, "branch", "-D", "--", item.branch, check=True)
+        if item.branch in branches_in_use:
+            branches[index] = replace(item, action="keep", reason="checked out")
+            continue
+        try:
+            delete_branch(repo, item, base_ref)
+        except (OSError, RuntimeError) as error:
+            branches[index] = replace(item, action="keep", reason=str(error))
+            refused.append(f"kept branch {item.branch}: {error}")
 
-    for stray_path in stray_shots or []:
-        entry = Path(stray_path)
-        shots = entry / "shots"
-        if not entry.exists() or entry.is_symlink() or not entry.is_dir():
+    for stray_path in list(stray_shots or []):
+        if stopped:
+            stray_shots.remove(stray_path)
             continue
-        if not shots.exists() or shots.is_symlink() or not shots.is_dir():
-            continue
-        if list(entry.iterdir()) != [shots] or any(shots.iterdir()):
-            raise RuntimeError(f"Refusing to remove {stray_path}: directory is no longer an empty shots/ wrapper")
-        shots.rmdir()
-        entry.rmdir()
+        try:
+            remove_stray_shots(Path(stray_path))
+        except (OSError, RuntimeError) as error:
+            stray_shots.remove(stray_path)
+            refused.append(f"kept {stray_path}: {error}")
+    if stopped:
+        refused.append("interrupted; everything it had not reached stays")
+    return refused
+
+
+@contextmanager
+def stopping_between_items() -> Iterator[list[int]]:
+    """Yields a list that an interrupting signal is added to instead of ending
+    the script, so that the item under way is finished and what went is reported."""
+    stopped: list[int] = []
+
+    def stop(number: int, _frame: object) -> None:
+        stopped.append(number)
+        if len(stopped) == 1:
+            # An error raised here would end the item under way.
+            with suppress(OSError):
+                os.write(2, b"prune-worktrees: stopping after the item under way\n")
+
+    previous = {
+        number: signal.signal(number, stop)
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        if signal.getsignal(number) != signal.SIG_IGN
+    }
+    try:
+        yield stopped
+    finally:
+        # A second signal, as a closing terminal and its shell send one each, doesn't cut the report short either.
+        if not stopped:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+
+
+@contextmanager
+def output_may_fail(stream: TextIO) -> Iterator[list[OSError]]:
+    """Yields a list that gets the error if nobody can be told on `stream` any
+    more, as once its terminal has closed. What is lost so is only the telling."""
+    failed: list[OSError] = []
+    try:
+        yield failed
+        stream.flush()
+    except OSError as error:
+        failed.append(error)
+        # Python flushes the stream again as it exits.
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nowhere, stream.fileno())
+        os.close(nowhere)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -872,12 +982,33 @@ def main(argv: list[str] | None = None) -> int:
             include_fresh=args.include_fresh,
         )
         stray_shots = find_stray_shots_dirs(repo)
+        refused: list[str] = []
+        stopped: list[int] = []
         if args.apply:
-            apply_prune(repo, worktrees, branches, prunable_admin, stray_shots, base_ref=base_ref)
+            with stopping_between_items() as stopped:
+                refused = apply_prune(
+                    repo, worktrees, branches, prunable_admin, stray_shots, base_ref=base_ref, stopped=stopped
+                )
     except RuntimeError as error:
         print(f"prune-worktrees: {error}", file=sys.stderr)
         return 1
+    with output_may_fail(sys.stderr):
+        for line in refused:
+            print(f"prune-worktrees: {line}", file=sys.stderr)
+    with output_may_fail(sys.stdout) as failed:
+        print_report(args, base_ref, worktrees, branches, prunable_admin, stray_shots, refused)
+    return 128 + stopped[0] if stopped else 1 if refused or failed else 0
 
+
+def print_report(
+    args: argparse.Namespace,
+    base_ref: str,
+    worktrees: list[WorktreeDecision],
+    branches: list[BranchDecision],
+    prunable_admin: list[str],
+    stray_shots: list[str],
+    refused: list[str],
+) -> None:
     if args.json:
         payload = {
             "applied": args.apply,
@@ -888,7 +1019,7 @@ def main(argv: list[str] | None = None) -> int:
             "stray_shots": stray_shots,
         }
         print(json.dumps(payload, indent=2))
-        return 0
+        return
 
     verb = "Removed" if args.apply else "Would remove"
     branch_verb = "Deleted" if args.apply else "Would delete"
@@ -914,7 +1045,7 @@ def main(argv: list[str] | None = None) -> int:
             if item.action == "keep":
                 print(f"Keep branch: {item.branch} [{item.reason}]")
 
-    if not removed_wt and not deleted_br and not prunable_admin and not stray_shots:
+    if not removed_wt and not deleted_br and not prunable_admin and not stray_shots and not refused:
         print(f"Nothing to prune against {base_ref}.")
     elif not args.apply:
         print(
@@ -923,7 +1054,6 @@ def main(argv: list[str] | None = None) -> int:
             f"{len(prunable_admin)} stale record(s), {len(stray_shots)} stray shots dir(s). "
             "Re-run with --apply to remove."
         )
-    return 0
 
 
 if __name__ == "__main__":

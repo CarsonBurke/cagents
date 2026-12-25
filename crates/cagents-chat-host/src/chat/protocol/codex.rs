@@ -151,6 +151,8 @@ const MAX_ACTIVE_ITEMS: usize = 128;
 const MAX_CHILD_HYDRATION_FRAMES: usize = 128;
 const MAX_CHILD_HYDRATION_BYTES: usize = 512 * 1024;
 const MAX_ITEM_BYTES: usize = 512 * 1024;
+/// The most of a command, or of what a search found, that is kept.
+const MAX_NAMED_BYTES: usize = 32 * 1024;
 // Reserve for every possible byte count, leaving the rest for real output.
 const OUTPUT_MARKER_BYTES: usize =
     "\n[...  bytes omitted ...]\n".len() + usize::MAX.ilog10() as usize + 1;
@@ -737,6 +739,7 @@ fn create_inner(
         spec,
         Box::new(Codex {
             permission_mode: None,
+            mode_unreported: None,
             cache_reading_total: 0,
             context_config: ContextConfig::default(),
             usage: None,
@@ -780,6 +783,7 @@ fn create_inner(
             turn_pricing: Default::default(),
             history_turn: None,
             held_stop: HeldStop::None,
+            stopped: None,
             turn_boundary: NamedTurnBoundary::default(),
             notification_revision: 0,
             activity: ParentActivity::default(),
@@ -958,6 +962,16 @@ fn side_prompt(question: &chat::SideQuestion) -> String {
 /// which asks to be retried later.
 const SERVER_OVERLOADED: i64 = -32001;
 
+/// A stop, which leaves the queue for the reader. Codex starts nothing from it
+/// after an interrupted turn, not even a message added since, until asked for
+/// one by name; a message written since asks for all of it.
+struct Stopped {
+    /// The last request sent before it. One since that starts a turn ends it.
+    after: u64,
+    /// The `clientUserMessageId`s of the messages queued since.
+    written: Vec<String>,
+}
+
 #[derive(Clone)]
 enum Pending {
     LoginRecovery {
@@ -976,8 +990,11 @@ enum Pending {
     GoalStop {
         /// The turn that interrupt named.
         turn: Option<String>,
-        /// The interrupt waits for a `turn/start` to name its turn.
-        held: bool,
+        /// What becomes of a turn that begins before the answer.
+        next_turn: goal::NextTurn,
+        /// When it stops holding anything up. `None` once it has: the entry
+        /// stays for an answer that comes after all.
+        until: Option<std::time::Instant>,
     },
     Attach {
         /// A verified connection may set or clear the name before resume answers.
@@ -1006,13 +1023,19 @@ enum Pending {
         /// Only the reply's turn ID may promote one of these bounded frames.
         early: BTreeMap<String, EarlyNotification>,
         terminal_ids_overflowed: bool,
+        /// It carries a message steered into a turn that had ended, whose
+        /// sender waits for Codex's answer as for any steer's.
+        steered: bool,
     },
     /// Acknowledges the asynchronous start and triggers the existing
     /// history/context refresh. The provider reports the turn separately.
     Compact,
     Other,
-    /// A `thread/settings/update` for permissions, until Codex answers.
-    PermissionMode,
+    /// A `thread/settings/update` for the permission `mode`, until Codex
+    /// answers.
+    PermissionMode {
+        mode: String,
+    },
     /// The model and effort asked for the rest of `turn`, whose answer says
     /// whether Codex took them into it.
     TurnModel {
@@ -1102,6 +1125,9 @@ const SANDBOXES: [(&str, &str); 3] = [
 ];
 
 const APPROVALS: [&str; 4] = ["untrusted", "on-request", "on-failure", "never"];
+
+/// How long a permission mode Codex took is still expected in its report.
+const MODE_REPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The permission mode a thread's approval policy and sandbox make: a named
 /// mode for its pair, and otherwise the pair as a launch spells it, such as
@@ -1259,6 +1285,10 @@ struct Codex {
     goals: goal::Goals,
     /// The thread's permission mode, as [`permission_mode`] names it.
     permission_mode: Option<String>,
+    /// The mode Codex last took without reporting it yet, and when. Its
+    /// answer comes before the report, which may never come when the choice
+    /// changed nothing, so this counts only for [`MODE_REPORT_WAIT`].
+    mode_unreported: Option<(String, std::time::Instant)>,
     /// The total input of the latest usage reading, which tells a new
     /// request's reading from a repeated one.
     cache_reading_total: u64,
@@ -1327,6 +1357,8 @@ struct Codex {
     /// A stop asked for while this thread's `turn/start` was unanswered,
     /// sent as `turn/interrupt` once the turn's ID is known.
     held_stop: HeldStop,
+    /// The stop of the running turn, or of the last, until another starts.
+    stopped: Option<Stopped>,
     /// Exact live notice authority. Scalar status and paged history must not
     /// replace it; they can arrive after a newer turn's start.
     turn_boundary: NamedTurnBoundary,
@@ -2821,32 +2853,7 @@ fn parse_item_with_windows(
     };
     for item in &mut items {
         let mut window = OutputWindow::default();
-        let bytes = item.content.byte_len();
-        let limit = if matches!(&item.content, ItemContent::Image { path, .. } if path.starts_with("data:image/"))
-        {
-            chat::MAX_INLINE_IMAGE_URL_BYTES + 1024
-        } else {
-            MAX_ITEM_BYTES
-        };
-        if bytes > MAX_ITEM_BYTES {
-            match &mut item.content {
-                ItemContent::Tool { output, .. } | ItemContent::Command { output, .. } => {
-                    let limit = MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
-                    // Completed items replace streamed items, so apply the same bound.
-                    let full = std::mem::take(output);
-                    if done {
-                        clip_display_output(output, &full, limit, &mut window);
-                    } else {
-                        // A running item keeps streaming, so it leaves room to append.
-                        append_display_output(output, &full, limit, &mut window);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if item.content.byte_len() > limit {
-            return Err("Codex item exceeds native client size bound".into());
-        }
+        fit_item(&mut item.content, kind, status, done, &mut window);
         if matches!(
             &item.content,
             ItemContent::Tool { .. } | ItemContent::Command { .. }
@@ -2855,6 +2862,97 @@ fn parse_item_with_windows(
         }
     }
     Ok(items)
+}
+
+/// Shortens a step too large to hold, saying where: a file handed to a tool
+/// whole is one item among the turn's others, and refusing it would end the
+/// conversation it is part of and keep it from opening again.
+fn fit_item(
+    content: &mut ItemContent,
+    kind: &str,
+    status: ToolStatus,
+    done: bool,
+    window: &mut OutputWindow,
+) {
+    fn shorten(text: &mut String, limit: usize) {
+        if text.len() <= limit {
+            return;
+        }
+        let keep = limit - OUTPUT_MARKER_BYTES;
+        let head = text.floor_char_boundary(keep / 4);
+        let tail = text.ceil_char_boundary(text.len() - (keep - head));
+        *text = format!(
+            "{}\n[... {} bytes omitted ...]\n{}",
+            &text[..head],
+            tail - head,
+            &text[tail..]
+        );
+    }
+    match content {
+        // The store pages a message of any length, and part of one would be
+        // sent again, or compared with what was sent, as if it were all of it.
+        // Of a change it keeps the files that fit.
+        ItemContent::Text { .. } | ItemContent::Changes { .. } => return,
+        // What was asked for leaves room for what came of it.
+        ItemContent::Tool { input, output, .. }
+            if input.len().saturating_add(output.len()) > MAX_ITEM_BYTES =>
+        {
+            shorten(input, MAX_ITEM_BYTES / 2);
+        }
+        // The store keeps these whole with the item or cuts them short
+        // without a word, so they stay well within its 64 KiB for that.
+        ItemContent::Command { label, command, .. } => {
+            shorten(label, MAX_NAMED_BYTES / 4);
+            shorten(command, MAX_NAMED_BYTES);
+        }
+        ItemContent::WebSearch { query, results } => {
+            shorten(query, MAX_NAMED_BYTES / 4);
+            let mut room = MAX_NAMED_BYTES;
+            results.retain(|result| {
+                let size = result.title.len() + result.url.len() + result.snippet.len();
+                let fits = size <= room;
+                if fits {
+                    room -= size;
+                }
+                fits
+            });
+        }
+        _ => {}
+    }
+    let bytes = content.byte_len();
+    if bytes > MAX_ITEM_BYTES
+        && let ItemContent::Tool { output, .. } | ItemContent::Command { output, .. } = content
+    {
+        let limit = MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
+        // Completed items replace streamed items, so apply the same bound.
+        let full = std::mem::take(output);
+        if done {
+            clip_display_output(output, &full, limit, window);
+        } else {
+            // A running item keeps streaming, so it leaves room to append.
+            append_display_output(output, &full, limit, window);
+        }
+    }
+    let bytes = content.byte_len();
+    // An image carried in its own address may be larger than text.
+    if matches!(content, ItemContent::Image { path, .. } if path.starts_with("data:image/")) {
+        if bytes > chat::MAX_INLINE_IMAGE_URL_BYTES + 1024 {
+            *content = ItemContent::Image {
+                reference: None,
+                path: String::new(),
+                description: "This image is too large to show.".into(),
+                steered: false,
+            };
+        }
+    } else if bytes > MAX_ITEM_BYTES {
+        *window = OutputWindow::default();
+        *content = ItemContent::Tool {
+            name: kind.into(),
+            input: String::new(),
+            output: "This step is too large to show.".into(),
+            status,
+        };
+    }
 }
 
 /// A skill a message names, as Codex finds it in the text.

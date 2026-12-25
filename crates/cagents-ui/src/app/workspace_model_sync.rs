@@ -177,6 +177,8 @@ pub(super) struct ModelRequest {
     /// This `CreateChannel` asks which channel takes panes the window holds
     /// outside any channel. The daemon applies it only when it has none.
     pub(super) strip_channel: bool,
+    /// What the person loses if the window closes before this is answered.
+    unsent: Option<Arc<unsent_changes::UnsentChange>>,
     #[cfg(feature = "development")]
     fixture_unchanged_edge: bool,
 }
@@ -196,6 +198,7 @@ impl From<ModelEdit> for ModelRequest {
             waits_for_space: false,
             peer_presentation_retry: false,
             strip_channel: false,
+            unsent: None,
             #[cfg(feature = "development")]
             fixture_unchanged_edge: false,
         }
@@ -304,26 +307,40 @@ impl DeviceProjectPick {
 /// A receipt acquires fresh admission before it schedules additional work.
 pub(super) struct WorkspaceWriteAdmission(());
 
-pub(super) struct ModelPublisher(async_channel::Sender<ModelRequest>);
+pub(super) struct ModelPublisher {
+    requests: async_channel::Sender<ModelRequest>,
+    unsent: unsent_changes::UnsentChanges,
+}
 
 impl ModelPublisher {
     fn enqueue(
-        &self,
+        &mut self,
         _admission: &WorkspaceWriteAdmission,
         request: ModelRequest,
     ) -> Result<(), String> {
-        self.0.try_send(request).map_err(|error| error.to_string())
+        let unsent = request.unsent.as_ref().map(Arc::downgrade);
+        self.requests
+            .try_send(request)
+            .map_err(|error| error.to_string())?;
+        if let Some(change) = unsent {
+            self.unsent.queued(change);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.0.len()
+        self.requests.len()
     }
 }
 
 pub(super) fn model_channel() -> (ModelPublisher, async_channel::Receiver<ModelRequest>) {
     let (sender, requests) = async_channel::unbounded();
-    (ModelPublisher(sender), requests)
+    let publisher = ModelPublisher {
+        requests: sender,
+        unsent: Default::default(),
+    };
+    (publisher, requests)
 }
 
 /// Whether `edit`, first sent at `first`, may still be sent `now`. A clock
@@ -438,6 +455,12 @@ pub enum ModelUpdate {
     /// counts these changes until each is answered, so the publisher answers
     /// every one it takes exactly once: with this, or with its receipt.
     RetitleRefused {
+        channel: ChannelId,
+        error: String,
+    },
+    /// A definitive refusal to delete a channel, with the registry's reason.
+    /// The window keeps the channel until its deletion is answered.
+    DeletionRefused {
         channel: ChannelId,
         error: String,
     },
@@ -1803,6 +1826,15 @@ fn publish_with_mirror(
                             error: message.clone(),
                         });
                     }
+                    if let (ModelEdit::DeleteChannel { id }, ControlError::Remote { message, .. }) =
+                        (&request, &error)
+                    {
+                        // The window keeps the channel until this answer.
+                        let _ = updates.send_blocking(ModelUpdate::DeletionRefused {
+                            channel: *id,
+                            error: message.clone(),
+                        });
+                    }
                     if let ModelEdit::RetireEmptyChannel { home, .. }
                     | ModelEdit::RetireUnnamedChannel { home, .. } = &request
                     {
@@ -2228,6 +2260,7 @@ fn channels_absent_from_model(
 }
 
 mod app_sync;
+mod unsent_changes;
 
 /// Whether `checkout` still claims to be one of `repository`'s linked
 /// worktrees, though the two no longer name each other: its `.git` file points

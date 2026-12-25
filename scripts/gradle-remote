@@ -11,10 +11,13 @@
 # 1. This checkout's mobile/ and the API fixture its tests read are mirrored
 #    to ~/.cache/cagents-gradle/<checkout>/ there. Build outputs and caches
 #    stay on the host between runs, so a rebuild is incremental.
-# 2. Gradle runs there under a per-checkout lock, one build at a time, with
-#    no daemon left behind (mobile/gradle.properties).
-# 3. Test reports and results, and each --fetch PATH (relative to mobile/),
-#    come back into this checkout's mobile/.
+# 2. Gradle runs there, with no daemon left behind (mobile/gradle.properties),
+#    and ends when this command does, however it ends.
+# 3. This run's test reports and results, and each --fetch PATH (relative to
+#    mobile/), come back into this checkout's mobile/.
+#
+# One run at a time does all of this for a checkout: a second one says that it
+# waits, then takes the sources as they are once the first is done.
 #
 # Nothing else runs Gradle on this machine: mobile/gradlew refuses unless
 # CAGENTS_GRADLE_LOCAL=1, which this sets only where Gradle should run. On
@@ -70,7 +73,57 @@ key=$(printf '%s' "$root" | sha256sum | cut -c1-16)
 base=".cache/cagents-gradle/$key"
 quoted() { printf '%q ' "$@"; }
 
-ssh -o BatchMode=yes "$remote" "mkdir -p $base/crates/mobile-api"
+# Runs a Bash SCRIPT on the host. It goes to bash on standard input, so the
+# host's login shell, whatever it is, parses none of it. That input stays open
+# for as long as this shell runs, so its end tells the host that nobody waits
+# for the answer any more: `ending_with_caller COMMAND` there then ends the
+# command, with everything it started. The shell around ssh keeps this checkout's
+# lock until the connection ends, also when this script is killed: ssh itself
+# closes the descriptors it inherits. A host that vanishes ends it in a minute. What Gradle still does on the host after
+# that is protected by .lock there, which the build holds and the next run
+# waits for.
+on_host() {
+    local connection status=0
+    exec 8> >(ssh -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$remote" bash -s; exit)
+    connection=$!
+    # A connection that fails at once is told by its status.
+    trap '' PIPE
+    printf '%s\n' "$lifetime" "run() {" "$1" "}" "run; exit" >&8 2>/dev/null || :
+    wait "$connection" || status=$?
+    exec 8>&-
+    trap - PIPE
+    return "$status"
+}
+# shellcheck disable=SC2016 # the host's bash expands it
+lifetime='
+ending_with_caller() {
+    local command caller status=0
+    # A process group of its own, which one signal ends.
+    set -m
+    "$@" </dev/null &
+    command=$!
+    set +m
+    { while read -r _; do :; done; kill -TERM -- "-$command"; } <&0 >/dev/null 2>&1 &
+    caller=$!
+    wait "$command" || status=$?
+    kill "$caller" 2>/dev/null || :
+    exit "$status"
+}'
+
+# A build changes nothing it reads or brings back while another of this
+# checkout's does.
+exec 9<"$root/mobile"
+flock -n 9 || {
+    echo "gradle-remote: waiting for this checkout's other build to finish" >&2
+    flock 9
+}
+# On the host, only a build whose command here is gone can still hold its lock.
+on_host "
+    cd && mkdir -p $base/crates/mobile-api && cd $base || exit
+    flock -n .lock true || {
+        echo \"gradle-remote: waiting for an earlier build of this checkout to end on \$(uname -n)\" >&2
+        ending_with_caller flock .lock true
+    }"
 # Sources only: outputs, caches and machine-local settings stay where they
 # are on each side.
 rsync -a --delete \
@@ -91,23 +144,31 @@ if [ -f "$debug_keystore" ]; then
     signing=(-Pcagents.debugKeystore=../debug.keystore)
 fi
 
-# The script goes to bash on its standard input, so the host's login shell,
-# whatever it is, parses none of it.
+# It lists the reports to bring back. After a failure those are the ones this
+# run wrote: it may have failed before the tests, whose results would then be an
+# earlier build's. After a success a test task that was up to date wrote none,
+# and its earlier results still hold.
 status=0
-ssh -o BatchMode=yes "$remote" bash -s <<SCRIPT || status=$?
-set -e
-cd $(quoted "$base/mobile")
-export ANDROID_HOME="\${ANDROID_HOME:-\$HOME/Android/Sdk}"
-export CAGENTS_GRADLE_LOCAL=1
-exec flock ../.lock ./gradlew --console=plain $(quoted ${signing[@]+"${signing[@]}"} "$@") </dev/null
-SCRIPT
+on_host "
+    build() {
+        cd $(quoted "$base/mobile") || exit
+        export ANDROID_HOME=\"\${ANDROID_HOME:-\$HOME/Android/Sdk}\" CAGENTS_GRADLE_LOCAL=1
+        exec 5>>../.lock
+        flock 5
+        rm -f ../.reports
+        touch ../.started
+        local status=0 written=()
+        ./gradlew --console=plain $(quoted ${signing[@]+"${signing[@]}"} "$@") || status=\$?
+        [ \"\$status\" -eq 0 ] || written=(-cnewer ../.started)
+        find */build/reports */build/test-results -type f \"\${written[@]}\" -print0 2>/dev/null >../.reports
+        exit \"\$status\"
+    }
+    ending_with_caller build" || status=$?
 
 # Reports come back whether the build passed or not: a failure is read in
-# them.
-rsync -a --prune-empty-dirs \
-    --include '*/' --include '/*/build/reports/**' --include '/*/build/test-results/**' \
-    --exclude '*' \
-    "$remote:$base/mobile/" "$root/mobile/" || true
+# them. An earlier run's go either way.
+rm -rf -- "$root"/mobile/*/build/reports "$root"/mobile/*/build/test-results
+rsync -a --from0 --files-from=":$base/.reports" "$remote:$base/mobile/" "$root/mobile/" || true
 if [ "$status" -eq 0 ]; then
     for path in "${fetch[@]}"; do
         # A directory or a single file, such as one a Gradle task regenerated.

@@ -107,6 +107,17 @@ pub fn claimed_repository(checkout: &Path) -> Option<PathBuf> {
     worktrees.parent().map(Path::to_path_buf)
 }
 
+/// Looks up the common Git directory of `project`, given as one of its
+/// checkouts or as the key it is saved under. `None` when there is none.
+pub fn find_common_directory(project: &Path) -> Option<PathBuf> {
+    git_directories(project)
+        .map(|directories| directories.common)
+        .or_else(|| {
+            let is_one = project.join("HEAD").is_file() && project.join("objects").is_dir();
+            is_one.then(|| fs::canonicalize(project).ok()).flatten()
+        })
+}
+
 fn git_marker_text(path: &Path) -> io::Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
 

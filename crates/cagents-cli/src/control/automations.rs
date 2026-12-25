@@ -100,11 +100,15 @@ pub(super) fn execute_with_context(
                 break;
             }
             match poll_proposal(deadline, |request_deadline| {
-                client.automation_with_visibility_until(
-                    authority.clone(),
-                    Request::Proposal { id },
-                    request_deadline,
-                )
+                super::patience::patiently(&mut client, Some(deadline), |client| {
+                    // A daemon that takes over gets a reply budget of its own.
+                    let until = request_deadline.max(deadline.min(Instant::now() + io_timeout()));
+                    client.automation_with_visibility_until(
+                        authority.clone(),
+                        Request::Proposal { id },
+                        until,
+                    )
+                })
             })? {
                 Some(current) => reply = current,
                 None => break,
@@ -570,7 +574,12 @@ fn poll_proposal(
     match request(deadline.min(io_deadline)) {
         Ok(reply) => Ok(Some(reply)),
         // The socket timeout can fire just before the monotonic deadline.
-        Err(error) if deadline <= io_deadline && is_timeout_error(&error) => Ok(None),
+        Err(error)
+            if is_timeout_error(&error)
+                && (deadline <= io_deadline || Instant::now() >= deadline) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(protocol_error(error)),
     }
 }

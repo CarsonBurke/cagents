@@ -28,6 +28,8 @@ An existing CODEX_HOME/fixture-turn-audit.json opts into a bounded record of
 accepted turn model/effort fields, without recording the prompt or other input.
 CODEX_HOME/fixture-account-email names the login that home's account check
 reports, so two linked homes read as two accounts. With
+CODEX_HOME/fixture-account-key present, that home uses an API key instead: its
+account has no name and no plan limits. With
 CODEX_HOME/fixture-rollouts present, starting the thread writes a minimal
 rollout for it under CODEX_HOME/sessions, as Codex keeps one; a peer asked to
 resume a thread it doesn't know adopts it when its own home has that rollout,
@@ -48,6 +50,9 @@ instead of the usual pause, so a slow capture still finds it running.
 CODEX_HOME/fixture-turn-start-delay may hold seconds, up to 30, to hold each
 turn/start response and the turn's notifications, so a prompt can be seen
 accepted before its turn has begun. A steer of the active turn is accepted.
+While CODEX_HOME/fixture-hold-thread-resume is present, and for at most 30
+seconds, a server reads each thread/resume, appends its thread to that file and
+leaves it unanswered, as Codex does while it reads a long conversation.
 With CODEX_HOME/fixture-adopted-idle present, the first attachment sees an
 active turn in history. The server then reports idle without a turn receipt.
 With CODEX_HOME/fixture-user-items present, each prompt and steer is reported
@@ -1137,6 +1142,8 @@ class Scenario:
             email = Path(codex_home) / "fixture-account-email"
             if signed_out(codex_home):
                 return [{"id": identifier, "result": {"account": None, "requiresOpenaiAuth": True}}]
+            if (Path(codex_home) / "fixture-account-key").is_file():
+                return [{"id": identifier, "result": {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True}}]
             result = {"account": {"type": "chatgpt", "planType": "free",
                                   "email": email.read_text().strip() if email.is_file() else "fixture@invalid"}}
         elif method == "account/rateLimits/read":
@@ -1144,6 +1151,8 @@ class Scenario:
             # result, such as fixtures/accounts/codex-rate-limits-read.json's.
             if signed_out(codex_home):
                 return [{"id": identifier, "error": {"code": -32603, "message": SIGNED_OUT}}]
+            if (Path(codex_home) / "fixture-account-key").is_file():
+                return [{"id": identifier, "error": {"code": -32600, "message": "The fixture's API key has no plan limits"}}]
             limits = Path(codex_home) / "fixture-rate-limits.json"
             if not limits.is_file():
                 return [{"id": identifier, "error": {"code": -32601, "message": "The fixture reports no usage"}}]
@@ -1413,6 +1422,18 @@ def crash(ending):
     os._exit(ending["status"])
 
 
+def hold_resume(request, codex_home):
+    """Leave a thread/resume unanswered while its home holds them."""
+    held = Path(codex_home) / "fixture-hold-thread-resume"
+    if request.get("method") != "thread/resume" or not held.is_file():
+        return
+    with open_fixture_write("CODEX_HOME", held, "a") as receipt:
+        receipt.write(request["params"]["threadId"] + "\n")
+    deadline = time.monotonic() + 30
+    while held.is_file() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
 def serve(connection, codex_home, scenario, request_lock, notifications=None):
     header = bytearray()
     while b"\r\n\r\n" not in header:
@@ -1443,6 +1464,7 @@ def serve(connection, codex_home, scenario, request_lock, notifications=None):
                 raise
             if notifications is not None and request.get("method") == "initialized":
                 notifications.subscribe(send_response)
+            hold_resume(request, codex_home)
             with request_lock:
                 responses = scenario.request(request, codex_home)
                 generations = scenario.playback(responses)

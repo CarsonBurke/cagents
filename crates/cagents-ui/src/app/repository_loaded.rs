@@ -917,7 +917,7 @@ mod tests {
             Some("main".into()),
         );
         let (session, _) = SessionRuntime::open(
-            &root.join("window.sqlite3"),
+            root.join("window.sqlite3"),
             crate::model::BootId::new("separate-main-checkout"),
         )
         .unwrap();

@@ -16,8 +16,8 @@ use crate::{
 use cagents_repository::git_read;
 pub(crate) use cagents_repository::project_location::GIT_REPOSITORY_ENVIRONMENT;
 pub use cagents_repository::project_location::{
-    GitDirectories, claimed_repository, common_directory, git_directories, own_git_directory,
-    recorded_repository,
+    GitDirectories, claimed_repository, common_directory, find_common_directory, git_directories,
+    own_git_directory, recorded_repository,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -643,7 +643,9 @@ mod tests {
         SystemProcessExecutor
             .execute(&command, &CancellationToken::new())
             .and_then(|output| output.require_success(&command.program))
-            .unwrap_or_else(|error| panic!("{error}: {}", error.reported_detail()))
+            // The error quotes one line, and an isolated case that panics puts
+            // its reason on a later one.
+            .unwrap_or_else(|error| panic!("{error}\n{}", error.output_lines().join("\n")))
     }
 
     #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]

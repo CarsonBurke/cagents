@@ -284,7 +284,8 @@ checkout=.worktrees/.release
 if [[ -e \$checkout ]]; then
     git -C "\$checkout" checkout --quiet --detach $(printf '%q' "$commit")
 else
-    git worktree add --quiet --detach "\$checkout" $(printf '%q' "$commit")
+    # Forced, in case it was deleted without telling Git.
+    git worktree add --quiet --force --detach "\$checkout" $(printf '%q' "$commit")
 fi
 rm -rf -- $(printf '%q' "$remote_output")
 # Every lane's tests gate the release through main's sentinel, which runs them
@@ -1043,8 +1044,14 @@ cut_release() {
 # regenerating it is always right.
 bump_branch() {
     local next=$1 branch=$2 worktree=$3
-    [[ ! -d $worktree ]] || repository_git worktree remove --force "$worktree"
-    repository_git worktree prune
+    if [[ -d $worktree ]]; then
+        repository_git worktree remove --force "$worktree"
+    else
+        # Its record keeps the branch checked out if the folder was deleted by
+        # hand. Not `prune`, which drops the records of everybody's missing
+        # worktrees, and with them what was staged there.
+        repository_git worktree remove --force "$worktree" 2>/dev/null || :
+    fi
     repository_git fetch --quiet origin main
     repository_git worktree add --quiet -B "$branch" "$worktree" origin/main \
         || fail "cannot create $worktree"
@@ -1296,7 +1303,6 @@ fi
     || { rm -rf -- "$old"; echo "release: the download of $previous was damaged; run the rehearsal again" >&2; exit 1; }
 # Make a fresh checkout of the selected harness so nothing at the path can redirect Git.
 git -C "$repository" worktree remove --force "$harness" 2>/dev/null || rm -rf -- "$harness"
-git -C "$repository" worktree prune
 if [[ $harness_sha != "$sha" ]]; then
     git -C "$repository" fetch -q --no-tags origin refs/heads/main:refs/remotes/origin/main \
         || { echo "release: cannot verify the harness against origin/main on $HOSTNAME" >&2; exit 1; }
@@ -1311,7 +1317,8 @@ if [[ $harness_sha != "$sha" ]]; then
     git -C "$repository" merge-base --is-ancestor "$sha" "$harness_sha" \
         || { echo "release: harness $harness_sha must descend from $sha on $HOSTNAME" >&2; exit 1; }
 fi
-git -C "$repository" worktree add -q --detach "$harness" "$harness_sha"
+# Forced, in case Git still has a record of a harness that is gone.
+git -C "$repository" worktree add -q --force --detach "$harness" "$harness_sha"
 local rehearse=$harness/scripts/rehearse-update
 if [[ $mode == in-app ]]; then
     rm -rf -- "$feed"

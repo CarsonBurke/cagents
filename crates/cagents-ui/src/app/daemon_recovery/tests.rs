@@ -2709,7 +2709,9 @@ fn a_lost_agents_pane_proof_names_the_retained_conversation_without_retiring_it(
             .unwrap_err();
         server.join().unwrap();
         assert!(crate::close_proof::kept_for_held_agent(&kept), "{kept:?}");
-        assert!(!kept.reason.contains("4242"), "{kept:?}");
+        // An ID can hold these digits by chance.
+        let reason = kept.reason.replace(&held.id.to_string(), "");
+        assert!(!reason.contains("4242"), "{kept:?}");
         assert_eq!(
             kept.reason
                 .contains(&format!("cagents agent close {}", held.id)),
