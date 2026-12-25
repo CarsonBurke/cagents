@@ -12,8 +12,8 @@ use crate::{
     device_service::Unanswered,
     model::OperationId,
     repository::{
-        BaseRevision, DeadRecord, LocalCopy, ValidationError, WorktreeInput, WorktreeOutcome,
-        WorktreeRefs, WorktreeStart,
+        BaseRevision, LocalCopy, ValidationError, WorktreeInput, WorktreeOutcome, WorktreeRefs,
+        WorktreeStart,
     },
     worktree_creation::{self, Refusal},
 };
@@ -2094,6 +2094,7 @@ fn worktree_setup_section<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repository::DeadRecord;
     use crate::repository::{
         WorktreeCreationOutcome, WorktreeOperationState, WorktreeProgressEvent,
         WorktreeProgressStage,
@@ -2923,36 +2924,66 @@ mod tests {
         git(&worktree, &["add", "new.txt"]);
         std::fs::remove_dir_all(&worktree).unwrap();
 
-        let refusal = Refusal::from(
-            RepositoryService::system("git")
-                .resolve_worktree_request(
-                    &WorktreeInput {
-                        repository,
-                        input: "topic".into(),
-                        base: String::new(),
-                        managed_directory: ".worktrees".into(),
-                        destination: path.into(),
-                        operation_id: OperationId::new(),
-                    },
-                    &CancellationToken::new(),
-                )
-                .unwrap_err(),
+        // One on no branch, whose commit only its record names.
+        let detached = root.join("detached");
+        let loose = detached.to_str().unwrap();
+        git(&repository, &["branch", "other"]);
+        git(
+            &repository,
+            &["worktree", "add", "-q", "--detach", loose, "main"],
         );
-        let said = |resumes| {
+        git(
+            &detached,
+            &["commit", "-q", "--allow-empty", "-m", "On no branch"],
+        );
+        std::fs::remove_dir_all(&detached).unwrap();
+
+        let said = |branch: &str, path: &str, resumes| {
+            let refusal = Refusal::from(
+                RepositoryService::system("git")
+                    .resolve_worktree_request(
+                        &WorktreeInput {
+                            repository: repository.clone(),
+                            input: branch.into(),
+                            base: String::new(),
+                            managed_directory: ".worktrees".into(),
+                            destination: path.into(),
+                            operation_id: OperationId::new(),
+                        },
+                        &CancellationToken::new(),
+                    )
+                    .unwrap_err(),
+            );
             let draft = WorktreeDraft {
                 destination: path.into(),
                 resumes,
-                ..WorktreeDraft::branch("topic")
+                ..WorktreeDraft::branch(branch)
             };
             WorktreeInputError::from_resolution(&refusal, &draft).message
         };
-        assert!(said(None).contains("another destination"), "{}", said(None));
-        let chat = super::super::resume_ui::ReturningChat::for_test(Some("topic"));
-        let said = said(Some(chat));
-        assert!(said.contains("still keeps staged changes"), "{said}");
-        assert!(said.contains("git worktree repair"), "{said}");
-        assert!(!said.contains("To leave it as it is"), "{said}");
-        assert!(!said.contains("another destination"), "{said}");
+        for (branch, path, holds, way_on) in [
+            (
+                "topic",
+                path,
+                "still keeps staged changes",
+                "git worktree repair",
+            ),
+            (
+                "other",
+                loose,
+                "has 1 commit on no branch",
+                "git branch NAME",
+            ),
+        ] {
+            let plain = said(branch, path, None);
+            assert!(plain.contains("another destination"), "{plain}");
+            let chat = super::super::resume_ui::ReturningChat::for_test(Some(branch));
+            let said = said(branch, path, Some(chat));
+            assert!(said.contains(holds), "{said}");
+            assert!(said.contains(way_on), "{said}");
+            assert!(!said.contains("To leave it as it is"), "{said}");
+            assert!(!said.contains("another destination"), "{said}");
+        }
     }
 
     /// A resolved request closes the dialog and becomes a creation row; if the

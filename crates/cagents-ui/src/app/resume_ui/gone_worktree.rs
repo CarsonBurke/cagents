@@ -347,7 +347,7 @@ fn may_be_elsewhere(repository: &Path, root: &Path) -> Option<String> {
     let record = record?;
     may_be_disconnected(root, repository, &record).then(|| {
         format!(
-            "Git still has a record of this chat's worktree, and {left} hasn't changed since the worktree was made, so it may not have been deleted. If it is on a disk that isn't connected, connect the disk, then resume the chat again. If it is gone for good, run `git worktree remove {root}` in the project, then resume the chat again. That drops what only Git's record of it holds, such as staged changes.",
+            "Git still has a record of this chat's worktree, and {left} hasn't changed since the worktree was made, so it may not have been deleted. If it is on a disk that isn't connected, connect the disk, then resume the chat again. If it is gone for good, run `git worktree remove {root}` in the project, then resume the chat again. That drops what only Git's record of it holds, such as staged changes or commits on no branch.",
             left = left.display(),
             root = crate::process::shell_quote(&root.to_string_lossy()),
         )
