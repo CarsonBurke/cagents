@@ -117,6 +117,71 @@ impl Newest {
     }
 }
 
+/// Said when a reader goes to messages that an ended conversation's helper did
+/// not leave.
+pub(super) const NOT_KEPT: &str =
+    "This part of the chat can't be shown now that the chat has ended.";
+
+/// The window that a reader's `command` moves an ended conversation to from
+/// `shown`. What its helper left is two windows, which may not meet: the one
+/// its readers shared as it ended, `left`, and its `newest` messages. Each
+/// says how far into the conversation it is, so whatever lies between them
+/// stays a gap of its size rather than being passed over.
+///
+/// Neither window has a next page. A reader who goes on past one looks at the
+/// space beside it, and seeks from there.
+pub(super) fn page(
+    command: &chat::Command,
+    shown: &Snapshot,
+    left: Option<&Snapshot>,
+    newest: Option<&Newest>,
+) -> Result<Snapshot, String> {
+    let last = match newest {
+        Some(newest) => Some(newest.shown_in(shown)),
+        None => (!shown.has_later).then(|| shown.clone()),
+    };
+    match command {
+        chat::Command::Refresh => last.ok_or_else(|| NOT_KEPT.into()),
+        chat::Command::Seek { index } => {
+            let left = left.map(|left| Snapshot {
+                items: left.items.clone(),
+                text_copy_sources: left.text_copy_sources.clone(),
+                has_earlier: left.has_earlier,
+                has_later: left.has_later,
+                history: left.history,
+                ..shown.clone()
+            });
+            [last, left, Some(shown.clone())]
+                .into_iter()
+                .flatten()
+                .find(|window| holds(window, *index))
+                .ok_or_else(|| NOT_KEPT.into())
+        }
+        // The pane takes these two as nothing to load there, and says nothing.
+        chat::Command::LoadLater => Err("No newer cached transcript is available".into()),
+        chat::Command::LoadEarlier if !shown.has_earlier || shown.history.before > 0 => {
+            Err("No earlier transcript is available".into())
+        }
+        _ => Err(NOT_KEPT.into()),
+    }
+}
+
+/// Whether the conversation's item at `index` is in `window`, or would be
+/// after its newest.
+fn holds(window: &Snapshot, index: u64) -> bool {
+    fn whole(id: &str) -> &str {
+        chat::TranscriptPart::parse(id).map_or(id, |part| part.item)
+    }
+    // A long message is one item, however many rows it has.
+    let items = window
+        .items
+        .chunk_by(|row, next| whole(&row.id) == whole(&next.id))
+        .count() as u64;
+    index
+        .checked_sub(window.history.before)
+        .is_some_and(|offset| !window.has_later || offset < items)
+}
+
 /// The most a final publication takes with [`Newest`] in it. One reply carries
 /// both along with the actor's metadata, so this stays well below a frame.
 const MAX_WITH_NEWEST: usize = MAX_FRAME / 2;

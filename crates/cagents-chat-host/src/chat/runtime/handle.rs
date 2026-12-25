@@ -1027,10 +1027,9 @@ impl Handle {
         }
     }
     /// Moves the window [`Self::snapshot`] gives to the newest messages of a
-    /// closed retained conversation. No reader can move it once the helper is
-    /// gone. It stays the same publication, so a reader who has it keeps the
-    /// page they are on. Any other conversation still moves with its readers,
-    /// and is left as it is.
+    /// closed retained conversation, for one who opens it. It stays the same
+    /// publication, so a reader who has it keeps the page they are on. A
+    /// conversation that is not closed is left as it is.
     pub fn show_end(&self) {
         if let Owner::Remote(remote) = &self.0 {
             remote.show_end();

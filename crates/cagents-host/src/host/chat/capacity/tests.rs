@@ -411,14 +411,18 @@ fn proved_automation_stop_releases_capacity_without_erasing_failure() {
     assert_eq!(usage(&state), 1, "removing the attachment prunes its stop");
 }
 
-/// No helper is left to page a finished run for whoever opens it.
-#[test]
-fn a_finished_run_opens_at_its_end_and_a_parked_chat_where_it_was_left() {
-    let page = |shown: std::ops::Range<usize>| chat::Snapshot {
+/// The window an ended conversation of 300 messages has of those `shown`.
+fn ended_window(shown: std::ops::Range<usize>) -> chat::Snapshot {
+    chat::Snapshot {
         generation: 7,
         exited: true,
         has_earlier: shown.start > 0,
         has_later: shown.end < 300,
+        history: chat::HistoryExtent {
+            before: shown.start as u64,
+            after: 300 - shown.end as u64,
+            unfetched: Some(0),
+        },
         items: shown
             .map(|n| {
                 Arc::new(chat::Item {
@@ -435,16 +439,22 @@ fn a_finished_run_opens_at_its_end_and_a_parked_chat_where_it_was_left() {
             })
             .collect(),
         ..Default::default()
-    };
+    }
+}
+
+/// Hosts a conversation that ended as `handle` says, with `readers` attached.
+fn host_ended(
+    handle: &Handle,
+    readers: BTreeMap<ClientId, bool>,
+) -> (SharedHost, Session, uuid::Uuid) {
     let host = host();
     let source = session();
     let instance = uuid::Uuid::new_v4();
-    let handle = Handle::fixture_ended_showing(page(0..128), Some(page(172..300)));
     let stream = crate::host::chat::presentation::ChatStream::shared(
         handle.clone(),
         instance,
         &source,
-        BTreeMap::new(),
+        readers,
         BTreeMap::new(),
     );
     host.lock().unwrap().chats.insert(
@@ -457,6 +467,14 @@ fn a_finished_run_opens_at_its_end_and_a_parked_chat_where_it_was_left() {
             stream,
         },
     );
+    (host, source, instance)
+}
+
+#[test]
+fn a_finished_run_opens_at_its_end_and_a_parked_chat_where_it_was_left() {
+    let page = ended_window;
+    let handle = Handle::fixture_ended_showing(page(0..128), Some(page(172..300)));
+    let (host, source, instance) = host_ended(&handle, BTreeMap::new());
     let open = || match current_session_snapshot(&host, source.clone(), handle.clone(), instance)
         .unwrap()
     {
@@ -476,6 +494,94 @@ fn a_finished_run_opens_at_its_end_and_a_parked_chat_where_it_was_left() {
     // opened reads the end again.
     assert!(handle.snapshot(Some(7)).is_none());
     assert_eq!(handle.snapshot(None).unwrap().items, page(172..300).items);
+}
+
+/// A window that stayed attached has only its commands to reach the result by.
+#[test]
+fn a_reader_who_was_far_up_as_a_chat_ended_reaches_its_end_and_comes_back() {
+    use crate::chat::Command;
+    const READER: ClientId = 1;
+    let page = ended_window;
+    let handle = Handle::fixture_ended_showing(page(20..148), Some(page(172..300)));
+    let (host, source, _) = host_ended(&handle, [(READER, true)].into());
+    let ask = |command| {
+        crate::host::chat::process(
+            &host,
+            READER,
+            ClientRequest::ChatCommand {
+                chat_id: source.id,
+                command,
+            },
+        )
+        .map(drop)
+        .map_err(|error| error.message)
+    };
+    let held = std::cell::Cell::new(7);
+    // What the window is sent beyond the one it holds.
+    let sent = || {
+        let request = ClientRequest::ChatRead {
+            chat_id: source.id,
+            after_generation: Some(held.get()),
+        };
+        let snapshot = match crate::host::chat::process(&host, READER, request).unwrap() {
+            ServerResponse::ChatSnapshot { snapshot, .. } => snapshot,
+            other => panic!("the reader was sent no window: {other:?}"),
+        };
+        if let Some(snapshot) = &snapshot {
+            held.set(snapshot.generation);
+        }
+        snapshot
+    };
+    let moved_to = |shown: std::ops::Range<usize>| {
+        let window = sent().expect("the window moved");
+        assert_eq!(window.items, page(shown.clone()).items);
+        assert_eq!(window.history, page(shown.clone()).history);
+        assert_eq!(window.has_later, shown.end < 300);
+        assert!(window.has_earlier);
+    };
+    assert!(sent().is_none(), "nobody moved it yet");
+
+    // End.
+    ask(Command::Refresh).unwrap();
+    moved_to(172..300);
+    // Back to where they were, and on past it.
+    ask(Command::Seek { index: 147 }).unwrap();
+    moved_to(20..148);
+    ask(Command::Seek { index: 172 }).unwrap();
+    moved_to(172..300);
+
+    // Nothing holds these, so the window stays and says why.
+    for index in [19, 148, 171] {
+        assert!(
+            ask(Command::Seek { index })
+                .unwrap_err()
+                .contains("can't be shown")
+        );
+    }
+    // The page beside a window is refused as the pane quietly takes it.
+    assert_eq!(
+        ask(Command::LoadEarlier).unwrap_err(),
+        "No earlier transcript is available"
+    );
+    ask(Command::Seek { index: 20 }).unwrap();
+    moved_to(20..148);
+    assert_eq!(
+        ask(Command::LoadLater).unwrap_err(),
+        "No newer cached transcript is available"
+    );
+    assert!(sent().is_none());
+}
+
+/// A helper from before the newest messages were left beside the window.
+#[test]
+fn an_ended_chat_without_its_newest_messages_says_so_at_its_end() {
+    let handle = Handle::fixture_ended_showing(ended_window(0..128), None);
+    let refused = handle.command(crate::chat::Command::Refresh).unwrap_err();
+    assert!(refused.contains("can't be shown"), "{refused}");
+    assert_eq!(
+        handle.snapshot(None).unwrap().items,
+        ended_window(0..128).items
+    );
 }
 
 #[test]
