@@ -101,6 +101,7 @@ impl State {
                         text: self.take_comment(),
                     })
                 } else {
+                    self.explain_unsendable();
                     return;
                 }
             }
@@ -356,6 +357,32 @@ mod tests {
         state.restore_drafts(before.local_drafts(), None);
         test_support::finish_load(&mut state, test_support::loaded(Vec::new(), Vec::new()));
         assert_eq!(state.answer_text(), "From last time\n\nRename it");
+    }
+
+    /// The box shows what was kept from last time before it can be changed.
+    /// Typing goes on from it, and it is never sent in part.
+    #[test]
+    fn typing_goes_on_from_a_kept_comment_before_the_pull_request_loads() {
+        let mut before = open();
+        write(&mut before, "Fix the");
+        let mut state = opening();
+        state.restore_drafts(before.local_drafts(), None);
+        assert_eq!(state.answer_text(), "Fix the");
+        assert!(send(&mut state, Discussion::Send).is_empty());
+        assert!(!state.discussion.has_early_text());
+        write(&mut state, " loop");
+        assert_eq!(state.answer_text(), "Fix the loop");
+        assert!(send(&mut state, Discussion::Send).is_empty());
+
+        test_support::finish_load(&mut state, test_support::loaded(Vec::new(), Vec::new()));
+        assert_eq!(state.answer_text(), "Fix the loop");
+        drop(state.take_effects());
+        let effects = send(&mut state, Discussion::Send);
+        let [Effect::Triage(Triage::Send(ask))] = &effects[..] else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(ask.text, "Fix the loop");
+        assert_eq!(state.answer_text(), "");
     }
 
     #[test]
