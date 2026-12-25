@@ -1688,6 +1688,14 @@ impl Cagents {
             // Failed exact lineage is not permission to restart either actor.
             // Keep the source copy inert and leave the canonical pane's retry
             // explicit. A returned pane already due to close can still go.
+            //
+            // A view that shows the source itself again leaves its runtime
+            // here, still holding all that was not sent.
+            if let CardKind::Chat(session) = &pane.kind
+                && matches!(self.cards.get(&pane.id), Some(CardRuntime::Chat(_)))
+            {
+                self.stash_for_reopen(pane.id, session);
+            }
             let kept_here = self
                 .chat_ui
                 .drafts

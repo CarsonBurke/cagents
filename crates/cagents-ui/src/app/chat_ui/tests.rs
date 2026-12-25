@@ -38649,6 +38649,59 @@ fn a_reissued_attachment_the_daemon_does_not_confirm_keeps_the_draft_for_retry()
     assert_draft_kept_without_copy(&mut f, &reissued);
 }
 
+/// A view that shows the source again while the attachment to its successor
+/// is under way keeps the draft, its attachments and the queue for the retry.
+#[test]
+fn a_view_returning_to_the_source_keeps_everything_unsent_for_retry() {
+    let mut f = live_shared_recovery_fixture();
+    let attachment = Attachment::file("notes.txt");
+    {
+        let runtime = f.app.chat_runtime_mut(f.target).unwrap();
+        runtime.attachments.push(attachment.clone());
+        runtime.followups.push(followup(1, "queued task", &[]));
+    }
+    let superseded = project_live_shared_recovery(&mut f);
+    let late = live_shared_recovery_handle(&f);
+    let mut model = f.model.clone();
+    model.sequence += 1;
+    model.views[0].revision += 1;
+    model.views[0].panes[0].kind = CardKind::Chat(f.source.clone());
+    drop(f.app.update(Message::WorkspaceModelObserved(Box::new(
+        super::super::workspace_model_sync::ModelUpdate::Read(model),
+    ))));
+    // The attachment it gave up on changes nothing when it answers.
+    drop(f.app.update(Message::ChatUi(Action::Ready(
+        superseded,
+        Ready(Arc::new(Mutex::new(Some(Ok(late))))),
+    ))));
+    assert!(f.app.chat_ui.attempt(f.card).is_none());
+    assert!(matches!(
+        f.app.cards.get(&f.card),
+        Some(CardRuntime::Failed(message)) if message.contains("your unsent draft comes back")
+    ));
+    let source = f.source.clone();
+    assert_draft_kept_without_copy(&mut f, &source);
+    let saved = f.app.persistent_workspace();
+    assert_eq!(
+        saved.chat_draft_attachments.get(&f.card).map(Vec::as_slice),
+        Some(std::slice::from_ref(&attachment))
+    );
+
+    // What the pane next opens with is what the person left, caret included.
+    f.app.await_shared_chat_admission(f.card, source);
+    let runtime = chat_runtime(&f.app, f.card);
+    assert_eq!(runtime.composer.text(), f.draft);
+    assert_eq!(runtime.composer.cursor(), f.cursor);
+    assert_eq!(runtime.composer.selection(), f.selection);
+    assert_eq!(runtime.unsent_attachments(), [attachment]);
+    let queued = runtime
+        .followups
+        .iter()
+        .map(|followup| followup.text.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(queued, ["queued task"]);
+}
+
 #[test]
 fn a_new_shared_proof_cannot_attach_an_unnamed_actor_by_descriptor_alone() {
     let mut f = live_shared_recovery_fixture_for_identity(None);
