@@ -350,7 +350,8 @@ impl Observations {
             .updated_at_unix_ms
             .and_then(|ms| i64::try_from(ms).ok())
             .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok());
-        if (row_updated, row.read_at.unwrap_or(0)) > (seen.updated, seen.read.at_unix_ms) {
+        let row_read = row.confirmed_at.max(row.read_at).unwrap_or(0);
+        if (row_updated, row_read) > (seen.updated, seen.read.at_unix_ms) {
             return false;
         }
         let newest = &seen.newest;

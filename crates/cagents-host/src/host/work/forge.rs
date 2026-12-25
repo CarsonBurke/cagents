@@ -938,9 +938,11 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
     if !ask.is_empty() {
         let reading = crate::github::Reading::start();
         let among = ask.len();
-        let answers = gh.resolve_branch_heads(&snapshot.repository, &ask, cancellation);
+        let answers =
+            gh.resolve_changed_branch_heads(&snapshot.repository, &ask, &[], cancellation);
         let read = reading.finish();
-        for (head, answer) in ask.into_iter().zip(answers) {
+        for (head, (answer, shared_at)) in ask.into_iter().zip(answers) {
+            let read = shared_at.map_or(read, |at| read.map(|read| read.shared_at(at)));
             let found = match answer {
                 crate::github::BranchPullRequest::Found(mut found) => {
                     found.summarize();

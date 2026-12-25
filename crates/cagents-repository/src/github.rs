@@ -348,6 +348,11 @@ pub struct PullRequest {
     /// How many checks there are, listed or not, where a listing asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_check_count: Option<u64>,
+    /// When its checks were read, in Unix milliseconds, where a listing took
+    /// them from a read of their own ([`GitHubService::list_failing_checks`]):
+    /// that one can be older than the listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_read_at: Option<u64>,
 }
 
 /// An open pull request numbered `number`, for tests here and in the UI crate.
