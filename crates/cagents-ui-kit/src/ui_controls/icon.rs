@@ -79,6 +79,7 @@ icons! {
     Close => "close",
     ClosedPullRequest => "closed-pull-request",
     CollapseAll => "collapse-all",
+    Columns => "columns",
     Command => "command",
     Comment => "comment",
     Commit => "commit",

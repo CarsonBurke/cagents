@@ -16002,11 +16002,11 @@ fn a_fold_says_how_many_whitespace_changes_it_hides() {
     }
 }
 
-/// Pressing the note takes it away. The keyboard then goes to the choice in
-/// the header, or to the button whose menu holds it where there is none.
+/// Pressing the note takes it away. The keyboard then goes to the button whose
+/// menu holds the choice.
 #[test]
 fn the_whitespace_note_has_a_control_to_leave_the_keyboard_on() {
-    use super::view::{whitespace_note_id, whitespace_toggle_id};
+    use super::view::whitespace_note_id;
     let card = CardId::new();
     let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", "  a\nc\n");
     ignore_whitespace(&mut runtime, card);
@@ -16030,7 +16030,7 @@ fn the_whitespace_note_has_a_control_to_leave_the_keyboard_on() {
     ids.clear();
     collect_focusable_ids(header.unwrap(), &mut ids);
     assert!(ids.contains(&whitespace_note_id(card)), "{ids:?}");
-    assert!(ids.contains(&whitespace_toggle_id(card)), "{ids:?}");
+    assert!(ids.contains(&toolbar_overflow_id(card)), "{ids:?}");
 }
 
 /// A pane whose diff has no header keeps its controls in the toolbar's
@@ -16704,40 +16704,40 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
     );
     let note = "1 whitespace change hidden";
     let renderer = headless_renderer();
+    let review = || DiffReview {
+        stepper: Some(FileStepper {
+            position: "1024 of 2048 conflicts".into(),
+            description: "File 2 of 5 unstaged".into(),
+            previous: Some(RepositoryAction::RetryDiff { card }),
+            next: Some(RepositoryAction::RetryDiff { card }),
+            previous_chord: None,
+            next_chord: None,
+        }),
+        action: Some(ReviewAction {
+            label: "Stage file",
+            labels: &[
+                "Stage file",
+                "Save and stage",
+                "Mark resolved",
+                "Unstage file",
+            ],
+            message: Some(RepositoryAction::RetryDiff { card }),
+            disabled_reason: None,
+            chord: None,
+        }),
+    };
     let widths = |runtime: &RepositoryRuntime| {
-        let one_line = super::view::diff_header_one_line(runtime);
+        let one_line = super::view::diff_header_one_line(runtime, &review());
         [320.0_f32, 400.0, one_line - 1.0, one_line, 1400.0].map(|width| (width, width >= one_line))
     };
     let cases = [&plain, &noted]
         .into_iter()
         .flat_map(|runtime| widths(runtime).map(|(width, one_line)| (runtime, width, one_line)));
     for (runtime, width, one_line) in cases {
-        let review = DiffReview {
-            stepper: Some(FileStepper {
-                position: "1024 of 2048 conflicts".into(),
-                description: "File 2 of 5 unstaged".into(),
-                previous: Some(RepositoryAction::RetryDiff { card }),
-                next: Some(RepositoryAction::RetryDiff { card }),
-                previous_chord: None,
-                next_chord: None,
-            }),
-            action: Some(ReviewAction {
-                label: "Stage file",
-                labels: &[
-                    "Stage file",
-                    "Save and stage",
-                    "Mark resolved",
-                    "Unstage file",
-                ],
-                message: Some(RepositoryAction::RetryDiff { card }),
-                disabled_reason: None,
-                chord: None,
-            }),
-        };
         let mut header = diff_header(
             card,
             runtime,
-            review,
+            review(),
             &crate::shortcut_hints::EditorChords::default(),
             std::convert::identity,
         );
@@ -16774,14 +16774,15 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
             "Previous changed file",
             "Next changed file",
             "Stage file",
-            "Unstaged changes",
-            "Last commit changes",
+            "Compare",
             "Side-by-side diff",
-            "Wrap long lines",
-            "Ignore whitespace",
+            "Previous change",
             "Next change",
         ] {
             assert!(names.iter().any(|name| name == expected), "{names:?}");
+        }
+        for elsewhere in ["Wrap long lines", "Ignore whitespace"] {
+            assert!(!names.iter().any(|name| name == elsewhere), "{names:?}");
         }
         assert_eq!(
             names.iter().any(|name| name == note),
@@ -16789,6 +16790,25 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
             "{names:?}"
         );
     }
+}
+
+/// How a diff's lines are drawn is chosen by name in the toolbar's More, which
+/// closes on the choice and takes the keyboard back.
+#[test]
+fn more_names_how_a_diffs_lines_are_drawn() {
+    use crate::ui_controls::focuses;
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    let names = element_labels(super::view::diff_reading_choices(card, &runtime));
+    for expected in ["Wrap long lines", "Ignore whitespace"] {
+        assert!(names.iter().any(|name| name == expected), "{names:?}");
+    }
+    let wrapped = runtime.wraps_diff();
+    drop(runtime.update(RepositoryAction::ToggleToolbarOverflow { card }));
+    let task = runtime.update(RepositoryAction::ToggleDiffWrap { card });
+    assert_ne!(runtime.wraps_diff(), wrapped);
+    assert!(!runtime.toolbar_overflow_open);
+    assert!(focuses(task, &toolbar_overflow_id(card)));
 }
 
 /// Runs a measurement as the pane does, without a runtime to run its task.

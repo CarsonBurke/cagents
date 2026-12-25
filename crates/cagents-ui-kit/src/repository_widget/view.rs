@@ -111,11 +111,6 @@ pub(super) fn whitespace_note_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.whitespace-note"))
 }
 
-/// The diff header's choice to ignore whitespace.
-pub(super) fn whitespace_toggle_id(card: CardId) -> widget::Id {
-    widget::Id::new(format!("repository.{card}.ignore-whitespace"))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ExternalEditorCommand<'a>(CardId, &'a str);
 
@@ -367,9 +362,9 @@ pub fn selected_file_toolbar_mapped_with<'a, M: Clone + 'a>(
 }
 
 /// [`selected_file_toolbar_mapped_with`] for a shell that reviews changes:
-/// while the pane shows a diff, a header under the toolbar holds the diff's
-/// controls with `review`'s stepper and action, rather than the toolbar's
-/// overflow.
+/// while the pane shows a diff, a header under the toolbar holds what a reader
+/// uses at every file, with `review`'s stepper and action, rather than the
+/// toolbar's overflow, which keeps how the diff is drawn.
 pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
@@ -724,11 +719,14 @@ fn file_chrome<'a, M: Clone + 'a>(
             ));
         }
     }
-    // The common commands stay visible. File, comparison, review and external
+    // The common commands stay visible. File, reading, comparison and external
     // editor commands use a popover rather than clipping an icon rail.
     let primary_count = if editable { 2 } else { 1 };
     let mut overflow: Vec<_> = note_save_as.into_iter().collect();
     overflow.extend(controls.drain(primary_count..));
+    if runtime.source_surface == SourceSurface::Diff {
+        overflow.push(diff_reading_choices(card, runtime));
+    }
     overflow.extend(secondary);
     overflow.extend(language_choice(card, runtime));
     // Tab doing something other than indenting is a mode the reader turned
@@ -805,24 +803,23 @@ fn file_chrome<'a, M: Clone + 'a>(
         rows.push(notes.map(map.clone()));
     }
     rows.extend(find_strip(card, runtime).map(|find| find.map(map)));
-    // Pressing the note takes it away, and the keyboard with it.
-    let noted = runtime.source_surface == SourceSurface::Diff
-        && whitespace_note_label(runtime, in_header).is_some();
+    // Pressing the note takes it away, and the keyboard with it, which goes to
+    // the button whose menu holds the choice.
+    let noted =
+        runtime.source_surface == SourceSurface::Diff && whitespace_note_label(runtime).is_some();
     let note = noted.then(|| whitespace_note_id(card));
-    let choice = if in_header {
-        whitespace_toggle_id(card)
-    } else {
-        toolbar_overflow_id(card)
-    };
     Some(crate::interaction::focus_fallbacks(
         widget::column::with_children(rows).width(Length::Fill),
-        vec![(note, choice)],
+        vec![(note, toolbar_overflow_id(card))],
     ))
 }
 
-/// Below this width the diff header puts its comparison controls on a line
-/// of their own, under the file stepper and the primary action.
-const DIFF_HEADER_ONE_LINE: f32 = 910.0;
+/// The room for the diff header's comparison, which stays the same as another
+/// is chosen so that the controls after it don't move.
+const BASIS_WIDTH: f32 = crate::design::GRID_UNIT * 40.0;
+
+/// How wide the named choices in the toolbar's overflow are.
+const OVERFLOW_CHOICE_WIDTH: f32 = crate::design::GRID_UNIT * 56.0;
 
 /// The comparison whose notes belong beside its controls. Without lines to
 /// show, the pane says it in their place.
@@ -846,11 +843,14 @@ pub(super) fn mode_note(runtime: &RepositoryRuntime) -> Option<&'static str> {
     noted_diff(runtime).and_then(mode_change)
 }
 
-/// What the [`whitespace_note`] of a diff says, if it has one. One without a
-/// header says that whitespace is ignored even where that hides nothing.
-fn whitespace_note_label(runtime: &RepositoryRuntime, in_header: bool) -> Option<String> {
+/// What the [`whitespace_note`] of a diff says, if it has one. Ignoring
+/// whitespace is a mode the reader turned on, perhaps in another pane, and its
+/// choice is in a menu, so this says so even where it hides nothing.
+fn whitespace_note_label(runtime: &RepositoryRuntime) -> Option<String> {
     hidden_whitespace_note(runtime).or_else(|| {
-        (runtime.diff_ignore_whitespace && !in_header).then(|| "Ignoring whitespace".to_owned())
+        runtime
+            .diff_ignore_whitespace
+            .then(|| "Ignoring whitespace".to_owned())
     })
 }
 
@@ -881,9 +881,7 @@ fn whitespace_note<'a>(
 }
 
 /// What a diff without a header of its own says under the toolbar, whose
-/// overflow holds the diff's controls. Ignoring whitespace is a mode the
-/// reader turned on, perhaps in another pane, so it stays in sight while it
-/// lasts.
+/// overflow holds the diff's controls.
 fn diff_notes_strip<'a>(
     card: CardId,
     runtime: &RepositoryRuntime,
@@ -892,9 +890,7 @@ fn diff_notes_strip<'a>(
         return None;
     }
     let mut notes: Vec<Element<'a, RepositoryAction>> = Vec::new();
-    notes.extend(
-        whitespace_note_label(runtime, false).map(|label| whitespace_note(card, runtime, label)),
-    );
+    notes.extend(whitespace_note_label(runtime).map(|label| whitespace_note(card, runtime, label)));
     notes.extend(mode_note(runtime).map(|note| crate::design::caption(note).into()));
     if notes.is_empty() {
         return None;
@@ -918,16 +914,48 @@ fn diff_notes_strip<'a>(
     )
 }
 
-/// The width from which the diff header is one line, with its notes.
-pub(super) fn diff_header_one_line(runtime: &RepositoryRuntime) -> f32 {
-    let room = |note: &str, padding: f32| {
-        crate::design::TOOLBAR_GROUP_SPACING
-            + crate::design::caption_width_bound(note)
-            + 2.0 * padding
-    };
-    DIFF_HEADER_ONE_LINE
-        + hidden_whitespace_note(runtime).map_or(0.0, |note| room(&note, NOTE_PADDING))
-        + mode_note(runtime).map_or(0.0, |note| room(note, 0.0))
+/// The width from which the diff header is one line. Below it the file
+/// stepper and the primary action have a line of their own, above the rest.
+pub(super) fn diff_header_one_line<M>(runtime: &RepositoryRuntime, review: &DiffReview<M>) -> f32 {
+    use crate::design::{PRIMARY_CONTROL_SIZE, STEPPER_LABEL_WIDTH, caption_width_bound};
+    // A group of commands, or what stands among them, with its own inset.
+    let group =
+        |commands: f32, label: f32| commands * PRIMARY_CONTROL_SIZE + label + 2.0 * space::XXS;
+    let compares = !runtime.directory_only && !runtime.reviews_pull_request();
+    let stepper = review
+        .stepper
+        .as_ref()
+        .map(|stepper| group(2.0, caption_width_bound(&stepper.position)));
+    let action = review.action.as_ref().map(|action| {
+        let longest = action
+            .labels
+            .iter()
+            .chain([&action.label])
+            .map(|label| label.chars().count())
+            .max()
+            .unwrap_or_default();
+        (longest as f32 * crate::design::TEXT_HEADING * 0.65).ceil() + 2.0 * space::XS
+    });
+    let groups = [
+        stepper,
+        compares.then_some(BASIS_WIDTH),
+        // The spinner, then how the diff is laid out.
+        Some(f32::from(crate::design::ROW_ICON_SIZE)),
+        Some(group(1.0, 0.0)),
+        Some(group(2.0, STEPPER_LABEL_WIDTH)),
+        runtime.can_retry_diff().then(|| group(1.0, 0.0)),
+        diff_line_counts(runtime).map(|counts| caption_width_bound(&counts) + space::XS),
+        whitespace_note_label(runtime).map(|note| caption_width_bound(&note) + 2.0 * NOTE_PADDING),
+        mode_note(runtime).map(caption_width_bound),
+        action,
+    ];
+    // The space before the action is one more thing between two gaps.
+    groups
+        .into_iter()
+        .flatten()
+        .map(|width| width + crate::design::TOOLBAR_GROUP_SPACING)
+        .sum::<f32>()
+        + 2.0 * crate::design::TOOLBAR_INSET
 }
 
 /// What happened to a file that can now be run, or no longer can.
@@ -990,7 +1018,7 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
         });
         let mut comparison: Vec<Element<'a, RepositoryAction>> = Vec::new();
         if !runtime.directory_only && !runtime.reviews_pull_request() {
-            comparison.push(diff_basis_controls(card, runtime));
+            comparison.push(diff_basis_select(card, runtime));
         }
         // Past the file's last change is the next file.
         let files = (review.stepper.as_ref()).map_or([false; 2], |files| {
@@ -998,7 +1026,7 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
         });
         comparison.extend(diff_review_controls(card, runtime, &chords, files));
         comparison.extend(
-            whitespace_note_label(runtime, true).map(|note| whitespace_note(card, runtime, note)),
+            whitespace_note_label(runtime).map(|note| whitespace_note(card, runtime, note)),
         );
         comparison.extend(mode_note(runtime).map(|note| crate::design::caption(note).into()));
         let comparison = widget::row::with_children(comparison)
@@ -1018,7 +1046,7 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
             .width(Length::Fill)
             .into()
         };
-        if size.width >= diff_header_one_line(runtime) {
+        if size.width >= diff_header_one_line(runtime, &review) {
             let mut children: Vec<Element<'a, M>> = stepper.into_iter().collect();
             let comparison: Element<'a, RepositoryAction> = comparison.into();
             children.push(comparison.map(map.clone()));
@@ -2949,15 +2977,102 @@ pub(super) fn editable_document_view<'a>(
         .into()
 }
 
-fn diff_basis_controls(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
-    let selected = match &runtime.basis_resolution {
+/// The comparison on screen or on its way, as the choice that asks for it.
+fn chosen_basis(runtime: &RepositoryRuntime) -> Option<BasisChoice> {
+    match &runtime.basis_resolution {
         Some(BasisResolution::Resolving(choice)) => Some(BasisChoice::Committed(*choice)),
         Some(BasisResolution::NeedsBase(_)) => {
             Some(BasisChoice::Committed(CommittedChoice::Branch))
         }
         Some(BasisResolution::NoCommits | BasisResolution::Unavailable(_)) => None,
         None => basis_choice(&runtime.diff_basis),
+    }
+}
+
+/// Which comparison the diff header shows, by name, and the others the file
+/// has.
+fn diff_basis_select(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
+    // A commit is named by its id: it may be any of the file's, not the last.
+    let commit = match (&runtime.basis_resolution, &runtime.diff_basis) {
+        (None, DiffBasis::CommitToParent { oid, .. }) => Some(format!("Commit {}", oid.short())),
+        _ => None,
     };
+    let chosen = chosen_basis(runtime).filter(|_| commit.is_none());
+    let (labels, choices): (Vec<&'static str>, Vec<BasisChoice>) = [
+        ("Unstaged", BasisChoice::Unstaged),
+        ("Staged", BasisChoice::Staged),
+        ("Branch", BasisChoice::Committed(CommittedChoice::Branch)),
+        (
+            "Last commit",
+            BasisChoice::Committed(CommittedChoice::LastCommit),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, choice)| {
+        chosen == Some(*choice)
+            || match choice {
+                BasisChoice::Unstaged => runtime.can_select_diff_basis(&DiffBasis::IndexToWorktree),
+                BasisChoice::Staged => runtime.can_select_diff_basis(&DiffBasis::HeadToIndex),
+                BasisChoice::Committed(choice) => runtime.can_select_committed_basis(*choice),
+            }
+    })
+    .unzip();
+    let selected = choices.iter().position(|choice| chosen == Some(*choice));
+    crate::ui_controls::field::select(labels, selected, move |index| match choices[index] {
+        BasisChoice::Unstaged => RepositoryAction::ApplyDiffBasis {
+            card,
+            basis: DiffBasis::IndexToWorktree,
+        },
+        BasisChoice::Staged => RepositoryAction::ApplyDiffBasis {
+            card,
+            basis: DiffBasis::HeadToIndex,
+        },
+        BasisChoice::Committed(choice) => RepositoryAction::SelectCommittedBasis { card, choice },
+    })
+    .name("Compare")
+    .placeholder(commit.unwrap_or_else(|| "Compare".to_owned()))
+    .width(Length::Fixed(BASIS_WIDTH))
+    .into()
+}
+
+/// How a diff's lines are drawn, by name, in the toolbar's overflow.
+pub(super) fn diff_reading_choices<'a>(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+) -> Element<'a, RepositoryAction> {
+    let enabled = runtime.can_change_diff_layout();
+    let choice = |icon: Icon,
+                  title: &'static str,
+                  chosen: bool,
+                  action: RepositoryAction|
+     -> Element<'a, RepositoryAction> {
+        crate::ui_controls::popover_choice(icon, title, "", chosen, action.clone())
+            .on_press_maybe(enabled.then_some(action))
+            .width(Length::Fixed(OVERFLOW_CHOICE_WIDTH))
+            .into()
+    };
+    crate::ui_controls::pointer_moves_focus(widget::column::with_children([
+        choice(
+            Icon::Wrap,
+            "Wrap long lines",
+            runtime.wraps_diff(),
+            RepositoryAction::ToggleDiffWrap { card },
+        ),
+        choice(
+            Icon::Whitespace,
+            "Ignore whitespace",
+            runtime.diff_ignore_whitespace,
+            RepositoryAction::SetDiffIgnoreWhitespace {
+                card,
+                ignore: !runtime.diff_ignore_whitespace,
+            },
+        ),
+    ]))
+}
+
+/// The comparisons of a pane whose diff has no header, in its overflow.
+fn diff_basis_controls(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
+    let selected = chosen_basis(runtime);
     let unstaged = runtime.can_select_diff_basis(&DiffBasis::IndexToWorktree);
     let staged = runtime.can_select_diff_basis(&DiffBasis::HeadToIndex);
     crate::ui_controls::segmented_controls(vec![
@@ -3006,6 +3121,16 @@ fn diff_basis_controls(card: CardId, runtime: &RepositoryRuntime) -> Element<'_,
     ])
 }
 
+/// How many lines the diff on screen adds and removes, such as "+20 −20".
+fn diff_line_counts(runtime: &RepositoryRuntime) -> Option<String> {
+    let model = runtime.diff_model()?;
+    let counts = crate::repository::line_change_counts(
+        Some(u64::from(model.additions)),
+        Some(u64::from(model.deletions)),
+    );
+    (!counts.is_empty()).then_some(counts)
+}
+
 fn diff_review_controls<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
@@ -3016,11 +3141,9 @@ fn diff_review_controls<'a>(
         (runtime.can_navigate_diff() && runtime.change_target(forward).is_some())
             || (file && runtime.ends_changes(forward))
     };
-    let model = match runtime.displayed_diff_state() {
-        Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)) => Some(model),
-        _ => None,
-    };
-    let change_count = model.map_or(0, |model| model.change_starts(runtime.diff_mode).len());
+    let change_count = runtime
+        .diff_model()
+        .map_or(0, |model| model.change_starts(runtime.diff_mode).len());
     let mut controls = vec![
         crate::interaction::tooltip(
             widget::container(
@@ -3044,40 +3167,13 @@ fn diff_review_controls<'a>(
             .height(crate::design::ROW_ICON_SIZE),
             "Refreshing diff",
         ),
-        crate::ui_controls::segmented_controls(vec![
-            icon_button(Icon::List, "Inline diff")
-                .selected(runtime.can_change_diff_layout() && runtime.diff_mode == DiffMode::Inline)
-                .on_press_maybe(
-                    runtime
-                        .can_change_diff_layout()
-                        .then(|| RepositoryAction::ApplyDiffMode { card, split: false }),
-                )
-                .into(),
-            icon_button(Icon::Diff, "Side-by-side diff")
-                .selected(runtime.can_change_diff_layout() && runtime.diff_mode == DiffMode::Split)
-                .on_press_maybe(
-                    runtime
-                        .can_change_diff_layout()
-                        .then(|| RepositoryAction::ApplyDiffMode { card, split: true }),
-                )
-                .into(),
-        ]),
         toolbar_group(vec![
-            icon_button(Icon::Wrap, "Wrap long lines")
-                .pressed(runtime.wraps_diff())
-                .on_press_maybe(
-                    runtime
-                        .can_change_diff_layout()
-                        .then_some(RepositoryAction::ToggleDiffWrap { card }),
-                )
-                .into(),
-            icon_button(Icon::Whitespace, "Ignore whitespace")
-                .id(whitespace_toggle_id(card))
-                .pressed(runtime.diff_ignore_whitespace)
+            icon_button(Icon::Columns, "Side-by-side diff")
+                .pressed(runtime.diff_mode == DiffMode::Split)
                 .on_press_maybe(runtime.can_change_diff_layout().then_some(
-                    RepositoryAction::SetDiffIgnoreWhitespace {
+                    RepositoryAction::ApplyDiffMode {
                         card,
-                        ignore: !runtime.diff_ignore_whitespace,
+                        split: runtime.diff_mode != DiffMode::Split,
                     },
                 ))
                 .into(),
@@ -3122,13 +3218,7 @@ fn diff_review_controls<'a>(
                 .into(),
         ]));
     }
-    if let Some(model) = model
-        && let counts = crate::repository::line_change_counts(
-            Some(u64::from(model.additions)),
-            Some(u64::from(model.deletions)),
-        )
-        && !counts.is_empty()
-    {
+    if let Some(counts) = diff_line_counts(runtime) {
         controls.push(crate::interaction::tooltip(
             crate::ui_controls::change_counts(&counts),
             match runtime.diff_state(&runtime.diff_basis) {
