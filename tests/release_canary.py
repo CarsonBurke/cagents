@@ -229,6 +229,38 @@ class ClassificationAndVersionTreeTests(unittest.TestCase):
             found = [p.name for p in canary.linux_window_leases(rt)]
             self.assertEqual(found, ["cagents-ui.lock.primary"])
 
+    def test_seed_chat_provider_uses_codex_for_pre_0_2_20_macos_and_verifies_claude_after(self):
+        self.assertEqual(canary.seed_chat_provider("x86_64-unknown-linux-gnu", "0.2.18"), "claude")
+        self.assertEqual(canary.seed_chat_provider("x86_64-unknown-linux-gnu", "0.2.19"), "claude")
+        self.assertEqual(canary.seed_chat_provider("aarch64-apple-darwin", "0.2.18"), "codex")
+        self.assertEqual(canary.seed_chat_provider("aarch64-apple-darwin", "0.2.19"), "codex")
+        self.assertEqual(canary.seed_chat_provider("aarch64-apple-darwin", "0.2.20"), "claude")
+        self.assertFalse(canary.should_verify_claude_after("aarch64-apple-darwin", "0.2.18", "0.2.19"))
+        self.assertTrue(canary.should_verify_claude_after("aarch64-apple-darwin", "0.2.19", "0.2.20"))
+        self.assertFalse(canary.should_verify_claude_after("aarch64-apple-darwin", "0.2.20", "0.2.21"))
+        self.assertFalse(canary.should_verify_claude_after("x86_64-unknown-linux-gnu", "0.2.19", "0.2.20"))
+
+    def test_collect_diagnostics_copies_daemon_and_fixture_logs(self):
+        with tempfile.TemporaryDirectory(prefix="canary-diag-") as tmp:
+            root = Path(tmp) / "root"
+            out = Path(tmp) / "out"
+            (root / "logs").mkdir(parents=True)
+            (root / "logs/install.log").write_text("installed\n", encoding="utf-8")
+            (root / "home/.claude").mkdir(parents=True)
+            (root / "home/.claude/fixture-launches").write_text("new\n", encoding="utf-8")
+            (root / "ledger.jsonl").write_text('{"event":"prompt_start"}\n', encoding="utf-8")
+            mac_logs = root / "home/Library/Application Support/dev.cagents.cagents/logs"
+            mac_logs.mkdir(parents=True)
+            (mac_logs / "daemon.log").write_text("started\n", encoding="utf-8")
+            canary.collect_diagnostics(root, out)
+            self.assertEqual((out / "rehearsal-logs/install.log").read_text(encoding="utf-8"), "installed\n")
+            self.assertEqual((out / "diagnostics/ledger.jsonl").read_text(encoding="utf-8"), '{"event":"prompt_start"}\n')
+            self.assertEqual((out / "diagnostics/claude-fixture-launches").read_text(encoding="utf-8"), "new\n")
+            self.assertEqual(
+                (out / "diagnostics/daemon-logs/dev.cagents.cagents/daemon.log").read_text(encoding="utf-8"),
+                "started\n",
+            )
+
 
 AUTHORITY = ("CAGENTS_AGENT_AUTHORITY", "CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN")
 
