@@ -608,6 +608,17 @@ daemon stop-for-rebuild` then stop the supervisor instead, and none comes back.
 `cagents daemon stop` asks a daemon that serves, so it works again with the next
 one. If the supervisor ends while a daemon serves, the daemon starts another.
 
+The supervisor also puts another version in the place of a running daemon, when
+a client sends it the `update` question with that version's folder. It starts the
+new version beside the old one, which goes on serving until the new one is
+ready, then answers the requests it has in hand, lets go and ends. The new one is
+on trial for a minute: everything the old one had in hand has to go on, and every
+window that still runs has to connect again. Only then does the installation
+select it. If it ends, or something doesn't go on, the supervisor starts the old
+version again, and `status` says why in `update_failed`. If the old version can't
+go on either, such as with a store that the new one has changed, the new one
+stays after all.
+
 A daemon that is meant to stop says so to its supervisor first: from the signal
 handler on `SIGTERM`, `SIGINT` and `SIGHUP`, before an update takes over, and
 when a client asks it to stop. The supervisor then lets go of the lease and the
