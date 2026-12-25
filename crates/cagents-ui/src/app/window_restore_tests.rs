@@ -129,6 +129,52 @@ fn restart_with(
     restored
 }
 
+/// The journal keeps an unsettled creation, which every start reads again.
+#[test]
+fn a_dismissed_creation_of_a_closed_project_stays_dismissed_until_it_settles() {
+    use crate::{
+        model::OperationId,
+        repository::{WorktreeOperationReport, WorktreeOperationState},
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let report = |operation_id, state| WorktreeOperationReport {
+        operation_id,
+        generation: 1,
+        request: None,
+        state,
+        outcome: None,
+        detail: String::new(),
+        created_at_unix_ms: 1,
+    };
+    let (dismissed, unread) = (OperationId::new(), OperationId::new());
+    let start = |app: &mut Cagents, state| {
+        drop(app.restore_worktree_operations(Ok(vec![
+            report(dismissed, state),
+            report(unread, WorktreeOperationState::OutcomeUnknown),
+        ])));
+    };
+    let mut app = fixture(directory.path());
+    start(&mut app, WorktreeOperationState::OutcomeUnknown);
+    let entry = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(NoticeKey::WorktreeCreate(dismissed)))
+        .expect("each is reported")
+        .id;
+    drop(app.update(Message::DismissNotice(entry)));
+
+    let mut app = restart(app, &database, false);
+    start(&mut app, WorktreeOperationState::OutcomeUnknown);
+    assert!(!app.notice_stands(NoticeKey::WorktreeCreate(dismissed)));
+    assert!(app.notice_stands(NoticeKey::WorktreeCreate(unread)));
+
+    // Settled, it has nothing more to say and isn't kept.
+    let mut app = restart(app, &database, false);
+    start(&mut app, WorktreeOperationState::NotCreated);
+    assert!(app.project_ui.dismissed_creations.is_empty());
+}
+
 #[test]
 fn merged_worktree_notice_acknowledgements_follow_exact_rows_across_window_reopen() {
     use chrome_ui::Action;

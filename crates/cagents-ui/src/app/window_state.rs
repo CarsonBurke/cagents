@@ -1,7 +1,7 @@
 //! Window bootstrap, persisted view/settings save lanes, inspector transition,
 //! close-confirmation state, and pull-request dialog draft models.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -230,6 +230,9 @@ pub(super) struct WindowView {
     pub(super) settings_search: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<crate::model::WorktreeId, String>,
+    /// Absent from a window saved before it kept them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) dismissed_creations: BTreeSet<crate::model::OperationId>,
     /// Whether the person saw here that the disk is almost full, since it
     /// last had room.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -715,6 +715,15 @@ impl Cagents {
     ) -> Task<Message> {
         match result {
             Ok(reports) => {
+                if !crate::device::is_remote() {
+                    // This is all the journal has: what has settled, or is gone
+                    // from it, needs no remembering.
+                    self.project_ui.dismissed_creations.retain(|&id| {
+                        reports
+                            .iter()
+                            .any(|report| report.operation_id == id && !settled(report.state))
+                    });
+                }
                 for report in reports {
                     if self.worktree_operations.contains_key(&report.operation_id) {
                         continue;
@@ -729,11 +738,13 @@ impl Cagents {
                             continue;
                         }
                         // How it ended is settled, so there is nothing to do
-                        // about it.
-                        if matches!(
-                            report.state,
-                            WorktreeOperationState::Created | WorktreeOperationState::NotCreated
-                        ) {
+                        // about it, or the person has dealt with it.
+                        if settled(report.state)
+                            || self
+                                .project_ui
+                                .dismissed_creations
+                                .contains(&report.operation_id)
+                        {
                             continue;
                         }
                         // Each by itself: one may matter more than the next.
@@ -873,6 +884,14 @@ impl Cagents {
         );
         self.sync_worktree_deletion_rows();
     }
+}
+
+/// Whether it is known how a creation ended.
+fn settled(state: WorktreeOperationState) -> bool {
+    matches!(
+        state,
+        WorktreeOperationState::Created | WorktreeOperationState::NotCreated
+    )
 }
 
 /// Whether the journal says that this worktree was to be set up and that no
