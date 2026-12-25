@@ -559,6 +559,21 @@ impl ControlClient {
         })
     }
 
+    /// The sessions on the devices agents on the daemon's computer may use;
+    /// see [`crate::device_trust::Elsewhere`]. `Ok(None)` from a daemon that
+    /// predates this read, which is sent nothing.
+    pub fn elsewhere(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<Option<Vec<crate::device_trust::DeviceSessions>>, ControlError> {
+        use crate::device_trust::Elsewhere;
+        if !self.supports(Elsewhere::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named(Elsewhere { authority })
+    }
+
     /// Which session holds each card on the Work board of `scope`; see
     /// [`crate::work::holders`]. `Ok(None)` from a daemon that predates this
     /// read, which a caller tells from nobody holding any.

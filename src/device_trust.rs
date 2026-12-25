@@ -23,6 +23,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent_execution::Lineage;
 
+mod directory;
+pub use directory::{
+    DeviceSessions, DirectoryRow, Elsewhere, ElsewhereRow, MAX_ROWS, RelayDirectory, RelayNews,
+    RelayWatch, RowOwner, RowState, plain_line,
+};
+
 /// The bytes of a link key, a nonce and a proof.
 pub const SECRET_BYTES: usize = 32;
 
@@ -234,7 +240,8 @@ pub const RELAY_WATCH: std::time::Duration = std::time::Duration::from_secs(120)
 /// the device records which of the computer's lineages it is. Mail left for it
 /// there goes to that computer: the computer's daemon keeps a connection open
 /// that proves itself with [`Relay::Authenticate`] and from then on may only
-/// relay, until it closes or the computer is forgotten. It
+/// relay, and be told which sessions the device has ([`RelayWatch`]), until
+/// it closes or the computer is forgotten. It
 /// [`Relay::Watch`]es for that mail, keeps what it is given, and only then
 /// [`Relay::Acknowledge`]s it, so mail lost on the way is given again and
 /// mail kept twice is kept once. Its sessions answer with [`Relay::Reply`].

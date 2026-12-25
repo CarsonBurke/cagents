@@ -882,6 +882,20 @@ impl Operation for crate::device_trust::RelayStatuses {
     type Reply = Vec<crate::device_trust::DeviceRelayStatus>;
 }
 
+/// Carries a linked computer's sessions' mail, and which sessions this
+/// computer has: see [`crate::device_trust::RelayWatch`].
+impl Operation for crate::device_trust::RelayWatch {
+    const CAPABILITY: Capability = Capability::DeviceRelayDirectory;
+    type Reply = crate::device_trust::RelayNews;
+}
+
+/// Lists the sessions on the devices agents here may use: see
+/// [`crate::device_trust::Elsewhere`].
+impl Operation for crate::device_trust::Elsewhere {
+    const CAPABILITY: Capability = Capability::DeviceElsewhere;
+    type Reply = Vec<crate::device_trust::DeviceSessions>;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateRevision;
 
@@ -3911,6 +3925,130 @@ mod tests {
         assert_eq!(
             answered.decode_payload::<Vec<DeviceRelayStatus>>().unwrap(),
             statuses
+        );
+    }
+
+    /// Two linked computers' daemons may be of different releases, and so may
+    /// a CLI and its daemon, so both lists of sessions are pinned.
+    #[test]
+    fn device_directory_frames_match_the_recordings() {
+        use crate::{
+            agent_execution::{Authority, Lineage},
+            device_trust::{
+                DeviceSessions, DirectoryRow, Elsewhere, ElsewhereRow, RelayDirectory, RelayNews,
+                RelayState, RelayWatch, RelayedMail, RowOwner, RowState,
+            },
+            model::{AgentId, MessageId, RunId},
+        };
+
+        fn check<R>(fixture: &str, request: R, reply: R::Reply)
+        where
+            R: Operation + PartialEq + std::fmt::Debug,
+            R::Reply: PartialEq + std::fmt::Debug,
+        {
+            let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
+            let proof = HostSessionProof {
+                host_session_id: "session".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            };
+            let feature = R::CAPABILITY;
+            assert_eq!(fixture["feature"], feature.name());
+            let sent = NamedEnvelope::new(311, 42, proof.clone(), feature, &request).unwrap();
+            let answered = NamedEnvelope::new(311, 42, proof, feature, &reply).unwrap();
+            for (name, envelope) in [("request", &sent), ("response", &answered)] {
+                let mut bytes = Vec::new();
+                write_frame(&mut bytes, &envelope.wire()).unwrap();
+                assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
+            }
+            assert_eq!(sent.decode_payload::<R>().unwrap(), request);
+            assert_eq!(answered.decode_payload::<R::Reply>().unwrap(), reply);
+        }
+
+        let session = |number| TerminalId::from_uuid(uuid::Uuid::from_u128(number));
+        let yours = DirectoryRow {
+            session: session(10),
+            lineage: Lineage(session(11)),
+            agent: Some(AgentId::from_uuid(uuid::Uuid::from_u128(12))),
+            run: Some(RunId::from_uuid(uuid::Uuid::from_u128(13))),
+            name: Some("tests".into()),
+            provider: Some("codex".into()),
+            title: Some("Fix login".into()),
+            project: Some("cagents".into()),
+            terminal: true,
+            state: RowState::Working,
+            owner: RowOwner::Yours(Lineage(session(1))),
+        };
+        let other = DirectoryRow {
+            session: session(14),
+            lineage: Lineage(session(14)),
+            agent: None,
+            run: None,
+            name: None,
+            provider: None,
+            title: None,
+            project: None,
+            terminal: false,
+            state: RowState::Stopping,
+            owner: RowOwner::Other,
+        };
+        check(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/device.relay_directory.v1.json"
+            ),
+            RelayWatch {
+                refused: vec![Lineage(session(8))],
+                seen: Some([5; 32]),
+            },
+            RelayNews {
+                mail: vec![RelayedMail {
+                    lineage: Lineage(session(1)),
+                    id: MessageId::from_uuid(uuid::Uuid::from_u128(2)),
+                    sender_lineage: Some(Lineage(session(4))),
+                    sender_title: Some("Review".into()),
+                    reply_to: Some(MessageId::from_uuid(uuid::Uuid::from_u128(6))),
+                    body: "Done".into(),
+                    waiting_ms: Some(9),
+                }],
+                directory: Some(RelayDirectory {
+                    digest: [7; 32],
+                    rows: vec![yours.clone(), other.clone()],
+                    left_out: 3,
+                }),
+            },
+        );
+        check(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/device.elsewhere.v1.json"
+            ),
+            Elsewhere {
+                authority: Authority::default(),
+            },
+            vec![
+                DeviceSessions {
+                    device: "buildbox".into(),
+                    state: RelayState::Connected,
+                    rows: vec![
+                        ElsewhereRow {
+                            row: yours,
+                            yours: true,
+                        },
+                        ElsewhereRow {
+                            row: other,
+                            yours: false,
+                        },
+                    ],
+                    left_out: 3,
+                },
+                DeviceSessions {
+                    device: "lab".into(),
+                    state: RelayState::BackingOff {
+                        reason: "connection refused".into(),
+                    },
+                    rows: Vec::new(),
+                    left_out: 0,
+                },
+            ],
         );
     }
 

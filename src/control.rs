@@ -673,6 +673,12 @@ impl ControlClient {
         self.capabilities
     }
 
+    /// As if the daemon predated `capability`.
+    #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
+    pub fn forget_capability(&mut self, capability: crate::terminal_ipc::capabilities::Capability) {
+        self.capabilities = self.capabilities.without(capability);
+    }
+
     /// The stream and proof of a connection that has asked nothing since its
     /// handshake, for a client that goes on in a protocol of its own, as a
     /// native chat does, without connecting and handshaking again.
@@ -3745,6 +3751,18 @@ impl ControlClient {
         request: crate::device_trust::Relay,
         deadline: Instant,
     ) -> Result<Option<crate::device_trust::RelayReply>, ControlError> {
+        self.request_named_until(request, deadline)
+    }
+
+    /// Waits for mail, or for a change to the device's sessions, on a
+    /// connection [`Self::prove_relay`] proved; `None` from a device whose
+    /// daemon predates listing its sessions, which is sent nothing.
+    #[cfg(feature = "host")]
+    pub fn relay_watch(
+        &mut self,
+        request: crate::device_trust::RelayWatch,
+        deadline: Instant,
+    ) -> Result<Option<crate::device_trust::RelayNews>, ControlError> {
         self.request_named_until(request, deadline)
     }
 
