@@ -85,6 +85,7 @@ pub(super) mod inventory;
 mod paired_close;
 pub(in crate::host) mod pane_start;
 pub(in crate::host) mod presentation;
+pub(in crate::host) use presentation::StartMode;
 pub(super) mod queue_transfer;
 pub(super) mod retained_actor;
 #[cfg(test)]
@@ -303,13 +304,12 @@ impl Record {
         stream.returning_to = None;
     }
 
-    /// See [`presentation::ChatStream::mode_known`].
-    pub(in crate::host) fn mode_known(&self) -> bool {
-        self.stream().mode_known
+    pub(in crate::host) fn start_mode(&self) -> StartMode {
+        self.stream().start_mode.clone()
     }
 
-    pub(in crate::host) fn set_mode_known(&self, known: bool) {
-        self.stream().mode_known = known;
+    pub(in crate::host) fn set_start_mode(&self, start: StartMode) {
+        self.stream().start_mode = start;
     }
 
     /// See [`presentation::ChatStream::starts_unnoted`].
