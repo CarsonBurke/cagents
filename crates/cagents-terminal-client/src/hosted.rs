@@ -57,11 +57,12 @@ const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(25);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 /// Reaching for a daemon on another device can open a connection to that device.
 const MAX_DEVICE_RECONNECT_DELAY: Duration = Duration::from_secs(1);
-/// How long one connection has to say who it is and attach the terminal.
+/// How long one connection has to say who it is and attach the terminal, and
+/// how long a terminal that was never attached is tried for.
 const ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a terminal is looked for before its view gives up on it. A daemon
-/// that takes over has ten seconds to serve.
-const RECONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 15 });
+/// How long a terminal that was attached is looked for before its view gives
+/// up on it. A daemon that takes over from another has ten seconds to serve.
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a connection that takes nothing more is still read, for the
 /// answers and the last word that were on their way.
 const LAST_WORDS_TIMEOUT: Duration = Duration::from_secs(1);
@@ -2184,6 +2185,7 @@ fn client_loop(
     };
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
     let mut reconnect_started = None;
+    let mut reconnect_for = ATTACHMENT_TIMEOUT;
     let mut pending = BTreeMap::new();
     let mut outbox = Outbox::new(commands);
     // Something typed may not have arrived, and what followed it was held
@@ -2212,6 +2214,7 @@ fn client_loop(
             &mut verified_device_identity,
             || {
                 reconnect_started = None;
+                reconnect_for = RECONNECT_TIMEOUT;
                 reconnect_delay = INITIAL_RECONNECT_DELAY;
             },
         );
@@ -2242,7 +2245,7 @@ fn client_loop(
                     break;
                 }
                 let started = reconnect_started.get_or_insert_with(Instant::now);
-                if started.elapsed() >= RECONNECT_TIMEOUT {
+                if started.elapsed() >= reconnect_for {
                     let reason = published.take_refusal().unwrap_or_else(|| {
                         "daemon connection was lost; rediscovery is required before this terminal can continue".to_owned()
                     });
@@ -2374,6 +2377,9 @@ fn checked_attachment(
             Frame::<ServerEnvelope>::decode,
         );
         match result {
+            Ok(Some(Frame::Named(frame))) if Leaving::is_said_by(&frame) => {
+                return Err(ConnectionEnd::Retry);
+            }
             Ok(Some(response)) => break response,
             Err(FrameError::Io(error)) if is_timeout(&error) => {
                 if outbox.keep_arrived() == Err(Stopped) {
@@ -3032,6 +3038,11 @@ fn serve_connection(
             && !awaiting_spawn_probe
             && (!intent.requires_checked_attachment() || attached)
         {
+            if outbox.keep_arrived() == Err(Stopped) {
+                published.clear_current_attachment();
+                connection.close();
+                return ConnectionEnd::Stop;
+            }
             // Before the reveal, whose first frame and whose program then
             // find the view as it was.
             for command in outbox.view(&published.frame()) {

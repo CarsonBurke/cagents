@@ -5943,6 +5943,69 @@ fn capability_hello_answers_only_clients_that_offered_capabilities() {
     }
 }
 
+/// A view that resumes its terminal with its hello hears what it goes on with,
+/// and nothing the daemon wouldn't do for it.
+#[test]
+fn a_resuming_hello_is_answered_what_a_view_goes_on_with() {
+    use crate::terminal_ipc::{capabilities::Capability, write_frame};
+
+    let (_, host) = panic_test_host("resuming-hello");
+    let device_id = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+    host.set_device_id(Some(device_id));
+    let leaving = Capabilities::only(Capability::DaemonLeaving);
+    let identity = Capabilities::only(Capability::DeviceIdentity);
+    for (offer, expected) in [
+        (None, None),
+        (Some(Capabilities::default()), None),
+        (Some(leaving), Some(leaving)),
+        (Some(identity), Some(identity)),
+        (
+            Some(Capabilities::supported()),
+            Some(identity.with(Capability::DaemonLeaving)),
+        ),
+    ] {
+        let (mut client, daemon) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        let host = Arc::clone(&host);
+        let server = thread::spawn(move || serve(daemon, 1, host));
+        let connect = ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: None,
+                resume: vec![ResumeCursor {
+                    terminal_id: TerminalId::new(),
+                    generation: 0,
+                    event_sequence: 0,
+                }],
+            },
+        };
+        match offer {
+            Some(offer) => write_frame(&mut client, &offer.with_frame(connect)).unwrap(),
+            None => write_frame(&mut client, &connect).unwrap(),
+        }
+        let hello = read_hello::<ServerEnvelope>(&mut client, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            hello.envelope.message,
+            ServerMessage::Response {
+                response: ServerResponse::Connected { .. },
+            }
+        ));
+        assert_eq!(hello.capabilities.unwrap(), expected);
+        assert_eq!(
+            hello.device_id,
+            expected
+                .filter(|answer| answer.contains(Capability::DeviceIdentity))
+                .map(|_| device_id)
+        );
+        drop(client);
+        server.join().unwrap();
+    }
+}
+
 #[test]
 fn device_identity_hello_refuses_a_different_device_before_resuming() {
     use crate::terminal_ipc::{capabilities::Capability, write_frame};

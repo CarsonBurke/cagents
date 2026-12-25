@@ -1915,6 +1915,37 @@ mod tests {
     use crate::terminal_ipc::{ClientEnvelope, write_frame};
 
     #[test]
+    fn a_daemon_that_leaves_says_so_as_recorded() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/daemon-leaving.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        assert_eq!(fixture["feature"], Capability::DaemonLeaving.name());
+        let leaving = NamedEnvelope {
+            version: 331,
+            ..Leaving::envelope(proof.clone()).unwrap()
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &leaving.wire()).unwrap();
+        assert_eq!(hex(&bytes), fixture["event"].as_str().unwrap());
+
+        let said = |request_id, capability| {
+            // What a later daemon may add doesn't change what the name says.
+            let later = "and when the next one is there";
+            let frame = NamedEnvelope::new(331, request_id, proof.clone(), capability, later);
+            Leaving::is_said_by(&frame.unwrap())
+        };
+        assert!(said(0, Capability::DaemonLeaving));
+        assert!(!said(1, Capability::DaemonLeaving), "a reply to a request");
+        assert!(!said(0, Capability::WorkspaceSequenceNamed));
+    }
+
+    #[test]
     fn routing_usage_frames_match_the_recording() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/wire-formats/capabilities/device.accounts.routing_usage.v1.json"
