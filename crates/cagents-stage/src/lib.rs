@@ -471,11 +471,11 @@ impl Stager<'_> {
         let Some(status) = self.feed.status(patience)? else {
             return Ok(state);
         };
-        if status.number <= state.status_number {
+        if status.age() <= (state.status_turn, state.status_number) {
             return Ok(state);
         }
         let note = |state: &mut State| {
-            state.status_number = status.number;
+            (state.status_turn, state.status_number) = status.age();
             state.withdrawn = status.withdrawn(self.feed.target);
             state.candidate.clone_from(&status.candidate);
         };
