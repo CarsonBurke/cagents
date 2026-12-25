@@ -357,7 +357,10 @@ pub fn tip(entry: &Entry, landing: Option<Landing>) -> RichTip<'static> {
 }
 
 /// How an entry's state is drawn as text.
-fn text_class(entry: &Entry, landing: Option<Landing>) -> fn(&Theme) -> iced::widget::text::Style {
+pub fn text_class(
+    entry: &Entry,
+    landing: Option<Landing>,
+) -> fn(&Theme) -> iced::widget::text::Style {
     match entry.state {
         // Green only once it is what was asked for.
         State::Done if was_to_merge(entry) && landing != Some(Landing::Merged) => {
