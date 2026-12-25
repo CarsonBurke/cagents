@@ -391,6 +391,38 @@ fn another_commit_staged_for_a_submodule_comes_first() {
 }
 
 #[test]
+fn a_stash_stays_while_only_it_has_a_submodule_s_staged_commit() {
+    for committed in [false, true] {
+        let fixture = Fixture::new();
+        let [first, _] = submodule(&fixture);
+        git(&fixture.work, &["add", "sub"]);
+        fixture.write("tracked", "two\n");
+        assert!(applied(&fixture.push("submodule")));
+        if committed {
+            git(&fixture.work, &["add", "sub"]);
+            git(&fixture.work, &["commit", "-m", "second"]);
+        } else {
+            git(&fixture.work.join("sub"), &["checkout", &first]);
+        }
+        // Git can't bring back what was staged beside this.
+        fixture.write("fresh", "mine\n");
+        git(&fixture.work, &["add", "fresh"]);
+
+        let stash = fixture.list().remove(0);
+        let outcome = fixture.restore(&stash);
+        assert_eq!(fixture.status(), "A  fresh\n M tracked\n");
+        if committed {
+            assert!(applied(&outcome), "{outcome:?}");
+            assert!(fixture.list().is_empty());
+        } else {
+            let reason = partial(outcome);
+            assert!(reason.contains("not what was staged"), "{reason}");
+            assert_eq!(fixture.messages(), ["submodule"]);
+        }
+    }
+}
+
+#[test]
 fn a_file_that_became_a_folder_comes_back_as_one() {
     let fixture = Fixture::new();
     fs::remove_file(fixture.work.join("tracked")).unwrap();

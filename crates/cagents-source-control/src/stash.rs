@@ -108,6 +108,22 @@ fn paths(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
         .filter_map(|name| RepoPath::from_bytes(name).ok())
 }
 
+/// The submodules, on either side, in what Git's raw `-z` format lists: a line
+/// starting with both modes, then its path.
+fn submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
+    let mut fields = listed.split(|byte| *byte == 0);
+    std::iter::from_fn(move || Some((fields.next()?, fields.next()?)))
+        .filter(|(modes, _)| {
+            modes.strip_prefix(b":").is_some_and(|modes| {
+                modes
+                    .split(|byte| *byte == b' ')
+                    .take(2)
+                    .any(|mode| mode == b"160000")
+            })
+        })
+        .filter_map(|(_, path)| RepoPath::from_bytes(path).ok())
+}
+
 fn repository_in_the_way(path: &RepoPath) -> String {
     format!("Stashing could delete {path}, a Git repository of its own. Move it away first.")
 }
@@ -529,7 +545,7 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             }
             let Some(failure) = failure_of(outcome) else {
                 // The stash is the only place that has it.
-                if !index && self.staged_otherwise(stash, observation).unwrap_or(true) {
+                if !index && self.leaves_staged(stash, observation).unwrap_or(true) {
                     return Ok(partly(
                         "The files are back, but not what was staged. The stash still has that, and stays listed until you delete it.",
                         None,
@@ -579,6 +595,8 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
                 "--no-renames",
                 "--no-ext-diff",
                 "--no-textconv",
+                // Otherwise a repository's settings could hide one.
+                "--ignore-submodules=none",
                 from,
                 to,
             ],
@@ -587,8 +605,9 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
         Ok(paths(&differing).collect())
     }
 
-    /// Whether `stash` has something staged that its files don't show.
-    fn staged_otherwise(
+    /// Whether `stash` has something staged that didn't come back with its
+    /// files alone.
+    fn leaves_staged(
         &self,
         stash: &Oid,
         cancellation: &CancellationToken,
@@ -597,7 +616,25 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
         let staged = format!("{commit}^2");
         let changed = self.differing(&format!("{commit}^1"), &staged, cancellation)?;
         let since = self.differing(&staged, commit, cancellation)?;
-        Ok(!changed.is_disjoint(&since))
+        if !changed.is_disjoint(&since) {
+            return Ok(true);
+        }
+        // Git doesn't move a submodule's folder to the commit that was staged
+        // for it, so only the index can have that commit.
+        let elsewhere = self.read(
+            &[
+                "diff-index",
+                "--cached",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                &staged,
+            ],
+            cancellation,
+        )?;
+        Ok(submodules(&elsewhere).any(|path| changed.contains(&path)))
     }
 
     /// Deletes `stash`.
