@@ -5,6 +5,7 @@ use crate::workspace_model::ModelEdit;
 use std::collections::BTreeMap;
 
 mod checkout;
+pub(in crate::app) use checkout::NewPanePlace;
 pub(in crate::app) mod missing_checkout;
 
 /// Closes the live sessions behind `sessions` on the daemon at `endpoint`, the
@@ -875,6 +876,9 @@ pub struct State {
     /// or a save kept the window from going there. Tried again as the
     /// workspace changes.
     pub(in crate::app) strip_left: Option<super::pane_follow::ShownStrip>,
+    /// The strip panes last moved into a channel for a pane opened beside
+    /// them, so they can go back if the daemon refuses that pane.
+    pub(in crate::app) strip_move: Option<super::shared_views::StripMove>,
     /// The channels asked of the daemon for panes in no channel, by checkout.
     pub(super) strip_channels: HashMap<(ProjectId, Option<PathBuf>), StripChannel>,
     /// Panes a strip's view still listed once its registry had answered. The

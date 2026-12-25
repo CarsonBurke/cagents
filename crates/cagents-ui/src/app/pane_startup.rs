@@ -844,7 +844,9 @@ impl Cagents {
         {
             return Task::none();
         }
-        let scope = self.new_pane_view(&key.canonical_path);
+        let Some(scope) = self.new_pane_view(&key.canonical_path) else {
+            return Task::none();
+        };
         let (card, open) = self.add_repository_card(
             key.project_id,
             key.canonical_path.clone(),
@@ -910,7 +912,9 @@ impl Cagents {
         {
             return Task::none();
         }
-        let scope = self.new_pane_view(&launch.working_directory);
+        let Some(scope) = self.new_pane_view(&launch.working_directory) else {
+            return Task::none();
+        };
         let id = self.new_terminal_id();
         Task::batch([
             scope,
@@ -1716,14 +1720,17 @@ impl Cagents {
             && opener.is_none_or(|opener| {
                 self.workspace.focused() == Some(opener) && !self.workspace_inputs_blocked()
             });
-        let scope = self
-            .active_workspace
-            .clone()
-            // A worktree's own strip takes no new pane, not even the window
-            // of a page in it, which then opens in the channel.
-            .filter(|_| shown)
-            .and_then(|active| self.open_checkout_channel_for_new_pane(&active))
-            .unwrap_or_else(Task::none);
+        // A worktree's own strip takes no new pane, not even the window of a
+        // page in it, which then opens in the channel.
+        let place = match self.active_workspace.clone().filter(|_| shown) {
+            Some(active) => self.open_checkout_channel_for_new_pane(&active),
+            None => channel_ui::NewPanePlace::Shown,
+        };
+        let scope = match place {
+            channel_ui::NewPanePlace::Shown => Task::none(),
+            channel_ui::NewPanePlace::Channel(scope) => scope,
+            channel_ui::NewPanePlace::Refused => return Task::none(),
+        };
         let card_id = CardId::new();
         let browser_id = BrowserId::new();
         let session = BrowserSession {

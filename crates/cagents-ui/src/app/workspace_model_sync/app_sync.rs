@@ -1292,11 +1292,19 @@ impl Cagents {
                     return Task::none();
                 }
                 tracing::warn!(?scope, %error, "the registry refused a view seed");
-                self.reconcile_shared_views()
+                let projected = self.reconcile_shared_views();
+                let returned = match scope {
+                    crate::workspace_model::views::Scope::Channel(channel) => {
+                        self.return_refused_strip_panes(channel, None, error)
+                    }
+                    crate::workspace_model::views::Scope::Worktree { .. } => None,
+                };
+                Task::batch([projected, returned.unwrap_or_else(Task::none)])
             }
             ModelUpdate::ChannelCreationRefused { channel, error } => {
-                self.reject_move_back_channel(channel, error);
-                Task::none()
+                self.reject_move_back_channel(channel, error.clone());
+                self.return_refused_strip_panes(channel, None, error)
+                    .unwrap_or_else(Task::none)
             }
             ModelUpdate::StripChannelAnswered { request, channel } => {
                 self.note_strip_channel_answer(request, channel);
@@ -1359,7 +1367,21 @@ impl Cagents {
                     let fresh = self
                         .is_pending_fresh_chat_edit(change.pane_id(), operation)
                         .then(|| change.pane_id());
+                    let inserted = match (&scope, change) {
+                        (
+                            crate::workspace_model::views::Scope::Channel(channel),
+                            Change::Insert { pane, .. },
+                        ) => Some((*channel, pane.id)),
+                        _ => None,
+                    };
                     let refused_creation = self.refuse_shared_view_edit(&scope, operation, &error);
+                    if let Some((channel, card)) = inserted
+                        && self.strip_panes_can_return(channel, Some(card))
+                    {
+                        let projected = self.reconcile_shared_views();
+                        let returned = self.return_refused_strip_panes(channel, Some(card), error);
+                        return Task::batch([projected, returned.unwrap_or_else(Task::none)]);
+                    }
                     // The error is the registry's own wording, or a resend's
                     // deadline; the trace keeps it, and the person is told
                     // what happened to the pane. A new terminal's own pane

@@ -1397,6 +1397,9 @@ impl Cagents {
             }
             return;
         };
+        if let Some(moved) = &mut self.channel_ui.strip_move {
+            moved.note_opened(id, card);
+        }
         let durable = Arc::make_mut(&mut self.durable);
         if let Some(channel) = durable.channels.iter_mut().find(|channel| channel.id == id) {
             if !channel.cards.contains(&card) {
@@ -1414,7 +1417,9 @@ impl Cagents {
     /// its panes too, and the new one with them, when no worktree claims
     /// the directory, as home keeps such panes. An empty window, or a pane
     /// that home cannot hold, opens the directory's view.
-    pub(super) fn new_pane_view(&mut self, directory: &Path) -> Task<Message> {
+    ///
+    /// `None` when the pane can't open now, which the window's notice explains.
+    pub(super) fn new_pane_view(&mut self, directory: &Path) -> Option<Task<Message>> {
         let allow_channel_redirect = self.shared_views.creating_default.is_none();
         self.new_pane_view_with_redirect(directory, allow_channel_redirect)
     }
@@ -1423,31 +1428,36 @@ impl Cagents {
         &mut self,
         directory: &Path,
         allow_channel_redirect: bool,
-    ) -> Task<Message> {
+    ) -> Option<Task<Message>> {
         if self.durable.active_channel.is_some() || self.slots_shown() {
-            return Task::none();
+            return Some(Task::none());
         }
+        // A registered worktree's legacy strip (such as one opened to show
+        // an adopted terminal) refuses new panes; enter its channel, taking
+        // the panes on screen along, so the new pane opens beside them there
+        // instead of failing (#7781). Automatic default/ephemeral panes stay
+        // in the strip they were requested for.
         if let Some(active) = self.active_workspace.clone() {
-            // A registered worktree's legacy strip (such as one opened to show
-            // an adopted terminal) refuses new panes; enter its channel so the
-            // new pane opens there instead of failing (#7781). Automatic
-            // default/ephemeral panes stay in the strip they were requested for.
-            if allow_channel_redirect
-                && let Some(task) = self.open_checkout_channel_for_new_pane(&active)
-            {
-                return task;
+            if allow_channel_redirect {
+                return match self.open_checkout_channel_for_new_pane(&active) {
+                    channel_ui::NewPanePlace::Shown => Some(Task::none()),
+                    channel_ui::NewPanePlace::Channel(scope) => Some(scope),
+                    channel_ui::NewPanePlace::Refused => None,
+                };
             }
-            return Task::none();
+            return Some(Task::none());
         }
         if self.workspace.order().next().is_some() && self.worktree_scope_for(directory).is_none() {
-            return Task::none();
+            return Some(Task::none());
         }
-        if allow_channel_redirect
-            && let Some(task) = self.open_checkout_channel_for_new_pane(directory)
-        {
-            return task;
+        if allow_channel_redirect {
+            match self.open_checkout_channel_for_new_pane(directory) {
+                channel_ui::NewPanePlace::Shown => {}
+                channel_ui::NewPanePlace::Channel(scope) => return Some(scope),
+                channel_ui::NewPanePlace::Refused => return None,
+            }
         }
-        self.select_worktree(directory.to_owned(), false)
+        Some(self.select_worktree(directory.to_owned(), false))
     }
 
     /// Files `card`, just opened while the window shows `view`, in that

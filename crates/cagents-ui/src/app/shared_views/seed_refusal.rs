@@ -133,7 +133,7 @@ impl Cagents {
                 && !self.shared_views.seed_failures.contains_key(scope))
     }
 
-    fn seed_scope_name(&self, scope: &Scope) -> String {
+    pub(super) fn seed_scope_name(&self, scope: &Scope) -> String {
         match scope {
             Scope::Channel(id) => self
                 .durable
