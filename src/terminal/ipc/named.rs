@@ -5966,6 +5966,7 @@ mod tests {
         };
         let judgement = Judgement {
             stash: Some("stashed".into()),
+            discarded: Some("discarded".into()),
             elsewhere: Some("elsewhere".into()),
             base_of: Some(13),
             unread: Some("unread".into()),

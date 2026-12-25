@@ -201,6 +201,33 @@ fn a_branch_somebody_may_miss_is_not_ticked() {
     }
 }
 
+/// The branch may go all the same: only the worktree held them.
+#[test]
+fn discarded_files_kept_for_undo_are_named_as_lost() {
+    let review = |discarded: Option<&str>| {
+        judged(
+            Some(Judgement {
+                discarded: discarded.map(str::to_owned),
+                ..Judgement::default()
+            }),
+            |review, inspection| {
+                review.merged_pull_request = None;
+                inspection.verdict = Verdict::CommitsKept;
+            },
+        )
+    };
+    let kept = review(Some("2 discarded files kept for Undo are lost with it"));
+    assert_eq!(
+        consequences(&kept, Telling::Listed).lost,
+        ["2 discarded files kept for Undo are lost with it."]
+    );
+    assert!(branch_doubts(&kept).is_empty());
+    // A Delete pressed early waits until that was read.
+    let quiet = |review| nothing_to_show(&Answer::Reviewed(Arc::new(review)));
+    assert!(!quiet(kept));
+    assert!(quiet(review(None)));
+}
+
 /// What Git said of an error doesn't fill the dialog; cagents' own words before
 /// it stay whole.
 #[test]
@@ -1164,6 +1191,14 @@ fn a_group_totals_what_each_member_loses() {
         ])
         .kept,
         ["1 of these worktrees has a stash to check, named above."]
+    );
+    let discarded = Judgement {
+        discarded: Some("2 discarded files kept for Undo are lost with it".into()),
+        ..Judgement::default()
+    };
+    assert_eq!(
+        total(&[judged(Some(discarded), |_, _| {})]).lost,
+        ["1 of these worktrees has discarded files that can't be undone afterwards, named above."]
     );
     assert_eq!(
         total(&[missing.clone(), missing.clone()]).lost,

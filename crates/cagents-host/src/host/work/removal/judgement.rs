@@ -2,6 +2,8 @@
 //! default branch, whether something waits in the stash, whether the branch is
 //! still merged into, and which ignored folders matter. The dialog, `cagents
 //! work rm` and the automatic deletion all go by these.
+use std::path::Path;
+
 use super::{PullRequests, analysis, landing};
 use crate::{
     repository::{CancellationToken, RepositoryService},
@@ -24,6 +26,7 @@ pub(super) fn judge(
         .and_then(|snapshot| snapshot.as_deref());
     Judgement {
         stash: stashed(&repository, inspection, cancellation),
+        discarded: discarded(&repository, &inspection.path),
         elsewhere: landing::elsewhere(snapshot, inspection, cancellation)
             .unwrap_or_else(|error| Some(format!("the default branch can't be read: {error}"))),
         base_of: snapshot
@@ -40,6 +43,21 @@ pub(super) fn judge(
                 tracing::warn!(%error, "the project's list of disposable folders can't be read");
             })
             .ok(),
+    }
+}
+
+/// Whether files discarded in the `worktree` can only be put back while it is
+/// there, as no snapshot holds them.
+pub(super) fn discarded(repository: &RepositoryService, worktree: &Path) -> Option<String> {
+    match cagents_source_control::Index::new(repository).discards_going_with(worktree) {
+        Ok(0) => None,
+        Ok(1) => Some("1 discarded file kept for Undo is lost with it".to_owned()),
+        Ok(files) => Some(format!(
+            "{files} discarded files kept for Undo are lost with it"
+        )),
+        Err(error) => Some(format!(
+            "whether it keeps discarded files for Undo can't be read: {error}"
+        )),
     }
 }
 

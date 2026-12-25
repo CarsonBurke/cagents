@@ -1259,6 +1259,11 @@ the branch or pull requests haven't been read. None of these stops the removal o
 worktree you name; [`--landed`](#remove-every-landed-worktree) keeps the worktree
 for the first two.
 
+Files you discarded in the app are usually kept for **Undo** in a folder above the
+worktree. Where none is suitable, they are in Git's directory for the worktree and
+are lost with it, and no snapshot holds them. The plan and the app's **Delete
+worktree…** then say how many there are, and `--landed` keeps the worktree.
+
 Ignored files, such as `node_modules` and `.env`, are always deleted with the
 worktree; the plan lists them. It leaves out unchanged copies: files that are
 exactly the same at the same place in the project's main checkout, such as a
@@ -1334,6 +1339,7 @@ It never discards unsaved work. A worktree stays if:
   but you would no longer have the worktree to restore it in. A stash whose
   branch no worktree has checked out, or that names none, counts too if the
   worktree was once at the commit it was made at
+- discarded files kept for **Undo** would be lost with it
 - it was worked in within the last 3 hours, since an agent may still be using
   it from another directory. Such an agent shows only through its last commit
   and its uncommitted files, not through what it reads
