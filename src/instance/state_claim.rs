@@ -444,7 +444,7 @@ fn verified_unreadable(path: &Path) -> io::Result<Option<StateInUse>> {
     let file = match open_claim(path, false) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Ok(Some(unreadable_record(path, Claimant::Daemon))),
+        Err(_) => return Ok(Some(unopened_record(path, Claimant::Daemon))),
     };
     let lock = match owned_file_lock(file, libc::LOCK_SH | libc::LOCK_NB) {
         Ok(lock) => lock,
@@ -471,6 +471,15 @@ fn unreadable_record(path: &Path, claimant: Claimant) -> StateInUse {
     StateInUse {
         unreadable_record: Some(path.to_owned()),
         ..unreadable(claimant)
+    }
+}
+
+/// The record at `path` could not be opened. When not even its name can be
+/// looked up, its folder is at fault rather than the record.
+fn unopened_record(path: &Path, claimant: Claimant) -> StateInUse {
+    match fs::symlink_metadata(path) {
+        Ok(_) => unreadable_record(path, claimant),
+        Err(_) => unreadable(claimant),
     }
 }
 
@@ -621,7 +630,7 @@ fn acquire_with(
                     }
                 }
             }
-            Err(_) => return Err(unreadable_record()),
+            Err(_) => return Err(io::Error::other(unopened_record(path, claimant))),
         };
         let found = match owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB) {
             Ok(mut lock) => {
@@ -1193,10 +1202,31 @@ mod tests {
             Duration::ZERO,
         ));
         assert_eq!(held.unreadable_record, None);
-        // Nor when the folder is at fault rather than the record.
-        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
-        let folder = refusal_of(Err(storage_unavailable(Claimant::Daemon, &denied)));
-        assert_eq!(folder.unreadable_record, None);
+    }
+
+    #[test]
+    fn a_folder_at_fault_is_not_reported_as_a_bad_record() {
+        let data = tempfile::tempdir().unwrap();
+        let claims = data.path().join(CLAIMS_DIRECTORY);
+        fs::write(&claims, "a file where the folder belongs").unwrap();
+        let runtime = Runtime::new();
+        let _lease = runtime.hold();
+        let path = claims.join(DAEMON_CLAIM);
+        for refusal in [
+            // A window and a launcher look here before anything prepares the
+            // folder.
+            served_elsewhere(&path, &runtime.lock).unwrap().unwrap(),
+            refusal_of(acquire(
+                &path,
+                record(&runtime.lock, None).unwrap(),
+                Claimant::Daemon,
+                Duration::ZERO,
+            )),
+        ] {
+            assert!(!refusal.served_elsewhere());
+            let message = refusal.to_string();
+            assert!(!message.contains(DAEMON_CLAIM), "{message}");
+        }
     }
 
     #[test]
