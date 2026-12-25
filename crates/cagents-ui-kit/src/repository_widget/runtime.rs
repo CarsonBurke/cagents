@@ -3574,6 +3574,17 @@ impl RepositoryRuntime {
             _ => &[],
         }
     }
+
+    /// The listed files, or why they couldn't be listed. `None` until a
+    /// first read answers.
+    pub fn file_list(&self) -> Option<Result<&[RepositoryFile], &str>> {
+        match &self.files {
+            FileListState::Loading => None,
+            FileListState::Ready(files) => Some(Ok(files.as_slice())),
+            FileListState::Failed(error) => Some(Err(error.as_str())),
+        }
+    }
+
     #[must_use]
     pub fn is_directory_only(&self) -> bool {
         self.directory_only

@@ -1323,6 +1323,9 @@ impl Application for Editor {
                             loaded_root_failed,
                         ));
                     }
+                    if accepted_file_list {
+                        tasks.push(self.fill_quick_open(id));
+                    }
                     tasks.push(self.drain(id));
                     if let Some(character) = typed {
                         tasks.push(self.typed_completion(id, character));

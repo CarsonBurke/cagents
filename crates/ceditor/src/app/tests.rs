@@ -2408,6 +2408,72 @@ fn closing_quick_open_gives_the_keyboard_back_to_the_file() {
     assert!(app.quick_open.is_none());
 }
 
+/// Answers the Git list `id` is reading, or one it no longer waits for.
+fn git_files_loaded(app: &mut Editor, id: CardId, generation: u64, result: Result<&[&str], &str>) {
+    let worktree = app.tab(id).unwrap().runtime.descriptor.worktree.clone();
+    drop(
+        app.update(Message::Repository(RepositoryAction::FilesLoaded {
+            identity: AsyncIdentity {
+                card: id,
+                worktree,
+                path: ".".into(),
+                generation,
+            },
+            result: result.map_err(str::to_owned).map(|paths| {
+                paths
+                    .iter()
+                    .map(|path| RepositoryFile {
+                        path: PathBuf::from(path),
+                        ..RepositoryFile::default()
+                    })
+                    .collect()
+            }),
+        })),
+    );
+}
+
+#[test]
+fn quick_open_over_a_repository_still_listing_fills_when_the_list_arrives() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = editor();
+    let id = open_git(&mut app, directory.path(), None, Vec::new());
+    drop(app.update(Message::QuickOpen));
+    assert!(app.quick_open.as_ref().unwrap().listing);
+    drop(app.update(Message::QuickOpenQueryChanged("b".into())));
+    // A list the tab no longer waits for says nothing.
+    git_files_loaded(&mut app, id, 9, Ok(&["stale-b.rs"]));
+    let palette = app.quick_open.as_ref().unwrap();
+    assert!(palette.listing);
+    assert_eq!(palette.path(0), None);
+
+    git_files_loaded(&mut app, id, 1, Ok(&["a.rs", "b.rs"]));
+    let palette = app.quick_open.as_ref().unwrap();
+    assert!(!palette.listing);
+    assert_eq!(palette.query, "b");
+    assert_eq!(palette.path(0), Some(Path::new("b.rs")));
+    // Once listed, a palette opens with its files.
+    drop(app.update(Message::CloseQuickOpen));
+    drop(app.update(Message::QuickOpen));
+    let palette = app.quick_open.as_ref().unwrap();
+    assert!(!palette.listing);
+    assert_eq!(palette.path(0), Some(Path::new("a.rs")));
+}
+
+#[test]
+fn quick_open_says_when_a_repository_could_not_be_listed() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = editor();
+    let id = open_git(&mut app, directory.path(), None, Vec::new());
+    drop(app.update(Message::QuickOpen));
+    git_files_loaded(&mut app, id, 1, Err("status failed"));
+    let palette = app.quick_open.as_ref().unwrap();
+    assert!(!palette.listing);
+    assert_eq!(
+        palette.trouble.as_deref(),
+        Some("Couldn't list this repository's files (status failed).")
+    );
+}
+
 #[test]
 fn a_finished_walk_keeps_the_chosen_file_and_ignores_an_earlier_palette() {
     let directory = tempfile::tempdir().unwrap();
