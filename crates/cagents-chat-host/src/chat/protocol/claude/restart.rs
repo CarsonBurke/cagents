@@ -626,6 +626,7 @@ impl Claude {
                 unconfirmed_permissions,
                 titles,
                 resumed,
+                begins_anew,
                 cwd,
                 async_input,
                 side_questions,
@@ -738,7 +739,7 @@ impl Claude {
                 history,
                 // The rest of the file is read on whichever process runs.
                 history_rest,
-                history_error,
+                history_missing,
                 history_only,
                 forced_history,
                 compaction_summary_due,

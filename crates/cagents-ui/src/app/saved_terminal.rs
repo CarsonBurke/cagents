@@ -44,6 +44,16 @@ pub(super) struct Entry {
     socket: Result<Option<PathBuf>, String>,
 }
 
+#[cfg(test)]
+impl Entry {
+    pub(in crate::app) fn allow_user_for_test(&mut self) {
+        self.authority = crate::agent_execution::Authority::default();
+        self.socket = Ok(Some(
+            crate::terminal::ipc::daemon_socket_path().expect("fixture socket address"),
+        ));
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Directory {
     Available,
@@ -244,6 +254,18 @@ fn inspect_inventory(
     Ok(None)
 }
 
+/// Checks `path`'s availability for offering a saved-terminal relaunch without
+/// requiring a daemon socket for local terminals.
+pub(super) fn saved_directory_for(path: &Path, socket: Option<&Path>, remote: bool) -> Directory {
+    if !remote {
+        return saved_directory(path, Path::new(""), false);
+    }
+    match socket {
+        Some(socket) => saved_directory(path, socket, true),
+        None => Directory::Unknown,
+    }
+}
+
 /// Whether a saved terminal's directory is still there, asked of the
 /// computer it runs on: a device's daemon, at `socket`, lists it.
 fn saved_directory(path: &Path, socket: &Path, remote: bool) -> Directory {
@@ -334,7 +356,7 @@ fn attach_recovered(
         TerminalStartMode::AttachRecovered { proof, worker, .. } => {
             HostedTerminalHandle::connect_recovered_at(socket, terminal, proof, worker, wake)
         }
-        TerminalStartMode::Spawn(_) => {
+        TerminalStartMode::Spawn(_) | TerminalStartMode::AlreadyClosed => {
             return Err("The existing terminal has uncertain ownership".into());
         }
     }
@@ -484,6 +506,48 @@ impl Cagents {
             self.register_presence(card, self.exposure(card), Residency::Hibernated);
         }
         self.cards.insert(card, CardRuntime::Loading);
+        true
+    }
+
+    /// Presents an already-closed terminal in the dormant saved-terminal view
+    /// with Relaunch offered immediately, preserving its original identity and
+    /// saved transcript without spawning a process.
+    pub(super) fn offer_saved_terminal_relaunch(
+        &mut self,
+        card: CardId,
+        source: &TerminalSession,
+        directory: Directory,
+    ) -> bool {
+        let authority = crate::agent_execution::Authority::from_environment();
+        if self.shared_views.defaults.contains_key(&card)
+            || self.shared_views.attached.contains(&card)
+            || self.durable.pending_terminal_creations.contains(&card)
+            || !matches!(self.cards.get(&card), Some(CardRuntime::Loading))
+        {
+            return false;
+        }
+        let socket = match self.card_endpoint(card) {
+            Ok(endpoint) if authority.token().is_none() => endpoint
+                .existing_socket_path()
+                .map(Some)
+                .map_err(|error| error.to_string()),
+            Err(away) if authority.token().is_none() => Err(away.to_string()),
+            _ => Ok(None),
+        };
+        self.saved_terminals.entries.insert(
+            card,
+            Entry {
+                source: source.clone(),
+                request: uuid::Uuid::new_v4(),
+                disposition: Disposition::Dormant,
+                previous_disposition: None,
+                show_relaunch: true,
+                directory,
+                device_outdated: false,
+                authority,
+                socket,
+            },
+        );
         true
     }
 
@@ -679,6 +743,7 @@ impl Cagents {
                             card,
                             daemon_recovery::RecoveredTerminal {
                                 attach_completed: terminal_ended(&session),
+                                already_closed: false,
                                 session,
                                 expected_host: Some(proof.clone()),
                                 recovery_lease: None,
@@ -761,6 +826,7 @@ impl Cagents {
                         card,
                         daemon_recovery::RecoveredTerminal {
                             attach_completed: terminal_ended(&session),
+                            already_closed: false,
                             session,
                             expected_host: Some(proof.clone()),
                             recovery_lease: None,

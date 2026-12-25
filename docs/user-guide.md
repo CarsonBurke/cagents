@@ -238,9 +238,11 @@ What the project forbids still holds where the agent has a way to be told, and c
   worktree is then deleted only if there is nothing to tell you, and otherwise
   the dialog shows what it found and waits for another press. The main
   checkout cannot be deleted, nor one locked with `git worktree lock`; a lock
-  that an interrupted creation left behind is cleared for you. Pending editor
-  saves must finish first. **Delete worktree** in another computer's own worktree tools
-  asks in the same dialog, so its repository has to be open as a project.
+  that an interrupted creation left behind is cleared for you. The dialog names
+  any [candidate](#candidates) filed from the worktree that is still open.
+  Pending editor saves must finish first. **Delete worktree** in another
+  computer's own worktree tools asks in the same dialog, so its repository has
+  to be open as a project.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
@@ -1340,7 +1342,9 @@ An agent can file its branch for review with `cagents candidates create`, which
 gives the row a title and description of its own and a page to read them on.
 Until it has a pull request, press the branches button to list it. A worktree
 or chat whose work was filed links to that page. A selection of filed
-work can be dismissed together.
+work can be dismissed together, and its worktrees deleted with it. A worktree
+that another open candidate was filed from stays. To delete it anyway, choose
+**Delete worktree…** in its own menu.
 
 An agent with Full approvals can review and settle filed work as you can: send
 feedback to the agent that wrote it or to a new chat, change its description,
@@ -1389,7 +1393,8 @@ judges what removal would lose:
   mounted inside it, or more than 1 GiB of untracked files.
 
 Ignored files, such as `node_modules` and `.env`, are always deleted with the
-worktree; the plan lists them. A snapshot cannot keep files that a clean
+worktree; the plan lists them. It also names any [candidate](#candidates) filed
+from the worktree that is still open. A snapshot cannot keep files that a clean
 filter changes on their way into Git, nor repositories nested inside the
 worktree. When those are present, only `--discard` removes it. `--discard`
 deletes everything the worktree alone holds, including commits that no branch
@@ -1838,9 +1843,26 @@ terminal for an agent in one. The sidebar marks that chat as waiting for you. If
 chat isn't open, the request has its own row under its project. You get one
 notification, unless you turned those off. **Review request** opens **Approve
 scheduled work?** with the prompt, schedule, directory, channel, account, model,
-permissions and any command it runs first. Hidden characters are written out, such
-as `\u{200b}`. **Approve and enable** creates the automation; **Decline** creates
-nothing. The agent is told which you chose.
+permissions and any command it runs first. It also says when runs won't show in
+the window by themselves. Hidden characters are written out, such as `\u{200b}`.
+**Approve and enable** creates the automation; **Decline** creates nothing. The agent
+is told which you chose.
+
+You can also answer from a terminal:
+
+```sh
+cagents automation proposals
+cagents automation proposals REQUEST_ID
+cagents automation approve REQUEST_ID --revision REVISION
+cagents automation decline REQUEST_ID --revision REVISION
+```
+
+The first lists the unanswered requests of every open project. With an ID it
+shows all that one request would run: its instructions, shell precheck, schedule
+and timezone, directory, channel, account, model and permissions, and the chat
+that asked. `approve` and `decline` take the revision shown there. If the request
+is at another revision, nothing is decided and you are told to look at it again.
+Agents can't use these commands to list or answer requests.
 
 ### Automations that answer permission prompts
 
@@ -2253,6 +2275,13 @@ the moment an alert is sent can lose or repeat it.
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
   **Alt+Shift+F**, or **Format file** in the context menu, lays the file out the way
   its language server does.
+- **Shift+F6**, or **Rename symbol** in the context menu, renames the symbol at
+  the caret wherever its language server finds it. In ceditor **F2** does too; in
+  cagents that key renames the pane. **Ctrl+.**, or **Quick fix**, lists what the
+  server offers for the caret, the selection or a problem on the line. A change
+  that reaches other files is made in all of them or in none: it is refused if
+  one of them is read-only, has unsaved edits in another pane or changes
+  meanwhile. **Undo** in the line under the editor puts every one back.
 - **Alt+Left** (**Cmd+Ctrl+Left** on macOS), or the mouse's back button, returns
   to where you were before a definition, a line or another file took you away,
   and **Alt+Right** (**Cmd+Ctrl+Right** on macOS) goes forward again. **Ctrl+G**
@@ -2887,6 +2916,9 @@ A chat offers what its agent supports:
   mode that asks, restarts Antigravity on the same chat once any running turn
   ends, and the chat keeps that choice when it is reopened. If your organization
   requires approval for something, Antigravity still asks for it.
+  Its subagents ask for each file edit all the same. While a turn runs, cagents
+  answers for you where the edit is to the project's own files and nothing
+  restricts the chat. Commands, deletions and edits elsewhere are yours to decide.
 - **Muse**: its models, reasoning effort, permissions, approvals, `/compact`,
   stop, and images where it accepts them. Messages sent while it works wait for
   the next turn. Contributor mode is always off and contributor models are not

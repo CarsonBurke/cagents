@@ -96,6 +96,8 @@ pub(super) struct Answers {
     agent: bool,
     /// Whether the caller is a local agent with full access.
     full_agent: bool,
+    /// Whether the caller reaches any agent (person or local full agent).
+    reaches_any: bool,
 }
 
 impl Answers {
@@ -103,15 +105,16 @@ impl Answers {
         let answerer = Answerer::of(host, authority)?;
         let ceiling = caller_ceiling(host, authority)?;
         let full_agent = terminals::full_agent(host, authority)?;
+        let reaches_any = answerer.reaches_any();
         let taken_over = match target {
-            Target::Agent(agent, _) if !answerer.reaches_any() => registry(host)?
+            Target::Agent(agent, _) if !reaches_any => registry(host)?
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .agent_is_interactive(agent.id)?,
             _ => false,
         };
         let ended = match target {
-            Target::Agent(_, run) if run.state.is_terminal() && !answerer.reaches_any() => {
+            Target::Agent(_, run) if run.state.is_terminal() && !reaches_any => {
                 Some(Ended::of(run))
             }
             _ => None,
@@ -124,6 +127,7 @@ impl Answers {
             ceiling,
             agent,
             full_agent,
+            reaches_any,
         })
     }
 
@@ -138,6 +142,15 @@ impl Answers {
             ceiling: Some(Ceiling::unknown()),
             agent: true,
             full_agent: false,
+            reaches_any: false,
+        }
+    }
+
+    /// What the caller's answer was checked against, to recheck after waiting.
+    pub(super) fn rights(&self) -> super::AnswerRights {
+        super::AnswerRights {
+            ceiling: self.ceiling.clone(),
+            reaches_any: self.reaches_any,
         }
     }
 
@@ -300,6 +313,7 @@ mod tests {
             ceiling: None,
             agent: false,
             full_agent: false,
+            reaches_any: true,
         }
     }
 
@@ -315,6 +329,7 @@ mod tests {
             )),
             agent: true,
             full_agent: true,
+            reaches_any: true,
         }
     }
 
@@ -330,6 +345,7 @@ mod tests {
             )),
             agent: true,
             full_agent: false,
+            reaches_any: false,
         }
     }
 
