@@ -16,7 +16,7 @@ use std::{
 };
 
 use cagents::{
-    instance::{self, UI_LAUNCH_ENVIRONMENT},
+    instance::{self, UI_LAUNCH_ENVIRONMENT, ui_options::TAKE_OVER_ARGUMENT},
     pinned_process::PinnedProcess,
     window_words::Inherited,
 };
@@ -137,7 +137,8 @@ pub fn go_on_alone(arguments: &[String]) -> io::Error {
         }
         command.args(["--window", instance::window_slot()]);
     } else {
-        command.args(arguments);
+        // Nobody is left to take it over from.
+        command.args(arguments.iter().filter(|it| *it != TAKE_OVER_ARGUMENT));
     }
     for name in UI_LAUNCH_ENVIRONMENT {
         command.env_remove(name);

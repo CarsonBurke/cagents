@@ -91,7 +91,8 @@ enum Stage {
     /// The window is let go, or about to be.
     Leaving {
         _turn: Arc<follow::Turn>,
-        answer: mpsc::Sender<Answer>,
+        /// Nothing once the host has said how it ends.
+        answer: Option<mpsc::Sender<Answer>>,
         /// What happened since, for this program if it stays.
         since: Vec<Message>,
         /// Whether it stays because of something the person did since.
@@ -285,9 +286,14 @@ impl State {
     }
 
     /// The person still does something in a window that stands still for its
-    /// next program, which would never hear of it.
+    /// next program, which would never hear of it. What comes after the host's
+    /// answer changes nothing: a keeper then gives back the keys it held.
     fn withdraws(&mut self) {
-        if let Stage::Leaving { withdrawn, .. } = &mut self.stage
+        if let Stage::Leaving {
+            answer: Some(_),
+            withdrawn,
+            ..
+        } = &mut self.stage
             && !std::mem::replace(withdrawn, true)
         {
             self.tell_host(Word::Withdraw);
@@ -587,7 +593,7 @@ impl Cagents {
             // About a program this window has taken back its wish for.
             return Task::none();
         }
-        match (&succession.stage, word) {
+        match (&mut succession.stage, word) {
             (Stage::Asked(_), Some(Word::LetGo(_))) => return self.let_go(),
             // It hasn't heard yet that nobody wants it any more. Saying
             // nothing, this program would be ended as one that hangs.
@@ -595,10 +601,14 @@ impl Cagents {
                 succession.tell_host(Word::Withdraw);
             }
             (Stage::Leaving { answer, .. }, Some(Word::End)) => {
-                let _ = answer.send(Answer::End);
+                if let Some(answer) = answer.take() {
+                    let _ = answer.send(Answer::End);
+                }
             }
             (Stage::Leaving { answer, .. }, Some(Word::Stay(_, crashed))) => {
-                let _ = answer.send(Answer::Stay);
+                if let Some(answer) = answer.take() {
+                    let _ = answer.send(Answer::Stay);
+                }
                 succession.crashed = crashed;
             }
             (Stage::Asked(_), Some(Word::Stay(_, crashed))) => {
@@ -625,9 +635,11 @@ impl Cagents {
             .host
             .take()
             .is_some_and(|host| host.own.is_none());
-        match &self.succession.stage {
+        match &mut self.succession.stage {
             Stage::Leaving { answer, .. } => {
-                let _ = answer.send(Answer::Stay);
+                if let Some(answer) = answer.take() {
+                    let _ = answer.send(Answer::Stay);
+                }
             }
             Stage::Asked(_) => self.successor_failed(),
             Stage::Settled | Stage::Queued => {}
@@ -697,7 +709,7 @@ impl Cagents {
         };
         succession.enter(Stage::Leaving {
             _turn: turn,
-            answer,
+            answer: Some(answer),
             since: Vec::new(),
             withdrawn: false,
         });
@@ -791,7 +803,7 @@ mod tests {
         app.succession.host = Some(Host { speaker, own: None });
         app.succession.enter(Stage::Leaving {
             _turn: Arc::default(),
-            answer: mpsc::channel().0,
+            answer: Some(mpsc::channel().0),
             since: Vec::new(),
             withdrawn: false,
         });
@@ -871,6 +883,22 @@ mod tests {
         }));
         assert!(matches!(app.succession.stage, Stage::Settled));
         assert_eq!(app.succession.looks, 1, "it goes to its program later");
+    }
+
+    /// Otherwise a program that crashes would be tried again each time the
+    /// person had typed while it did.
+    #[test]
+    fn keys_that_a_keeper_gives_back_dont_ask_for_a_failed_program_again() {
+        let (mut app, _) = alt_tab_test_app();
+        let mut host = leaves(&mut app);
+        drop(app.host_said(Some(Word::Stay(None, Some("it crashed".into())))));
+        drop(app.update(Message::Succession(Event::Touched)));
+        assert_eq!(word(&mut host), None);
+        drop(app.left(Left {
+            settings: Err("nothing to save".into()),
+            how: How::Kept,
+        }));
+        assert_eq!(app.succession.looks, 0, "it stays with this program");
     }
 
     /// An event loop that fails drops the application as well, and whoever

@@ -813,7 +813,11 @@ fn run(
         Some(words) => Some(cagents::window_words::on(words.try_clone()?)?.0),
         None => None,
     };
+    let takes_over = options.take_over;
     open(options, inherited, first_frame_probe).map_err(|error| {
+        // A keeper has no window yet that would go on without its first
+        // program, so the person has to hear of that one.
+        let host = host.filter(|_| takes_over);
         let told = error.is::<take_over::NotOurs>()
             || host.is_some_and(|host| host.say(Word::Cant(error.to_string())).is_ok());
         if told && !cagents::instance::ui_window_opened() {
