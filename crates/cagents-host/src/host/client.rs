@@ -95,7 +95,12 @@ fn read_handshake_frame(
     read_first(
         &mut HandshakeReader { stream, deadline },
         MAX_CLIENT_FRAME_BYTES,
-        Hello::decode,
+        // Read as every later one of the connection is: in the protocol the
+        // frame begins with.
+        |payload| {
+            let (protocol, _) = postcard::take_from_bytes::<u16>(payload)?;
+            crate::terminal_ipc::decoding_from(protocol, || Hello::decode(payload))
+        },
     )
 }
 
@@ -296,8 +301,18 @@ fn may_release_retention(request: &ClientRequest) -> bool {
     )
 }
 
+/// A frame in another protocol than its connection's, or one never served.
+fn unsupported(version: u16, protocol: Option<u16>) -> ProtocolError {
+    let expected = protocol.unwrap_or(PROTOCOL_VERSION);
+    ProtocolError::new(
+        ProtocolErrorCode::UnsupportedVersion,
+        format!("protocol version {version} is unsupported; expected {expected}"),
+        false,
+    )
+}
+
 /// Whether the peer process runs the `cagents` CLI, the only client this
-/// daemon serves at an older protocol.
+/// daemon serves from before `OLDEST_PROTOCOL`.
 fn peer_runs_cli(pid: u32) -> bool {
     crate::process::program_of(pid)
         .is_ok_and(|(executable, command_line)| is_cli_peer(&executable, &command_line))
@@ -478,8 +493,7 @@ fn serve_connection_inner<R: Into<Answer>>(
     let mut codec = FrameCodec::new(MAX_CLIENT_FRAME_BYTES);
     let mut connected = false;
     // The first frame's version is the connection's: this protocol's, or an
-    // older one this daemon still serves to the CLI of a chat carried across
-    // an update. Any other older client is refused as before.
+    // older one this daemon still serves (see `older_clients`).
     let mut protocol = None;
     let mut older = None;
     let mut negotiated = Capabilities::default();
@@ -498,6 +512,11 @@ fn serve_connection_inner<R: Into<Answer>>(
             match frame {
                 Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None), None, None),
                 Ok(Some(RequestFrame::Named(frame))) => {
+                    if protocol != Some(frame.version) {
+                        let error = unsupported(frame.version, protocol);
+                        let _ = push_error(&delivery, &host, frame.request_id, error);
+                        break;
+                    }
                     if !named::serve(
                         &host,
                         client_id,
@@ -552,7 +571,8 @@ fn serve_connection_inner<R: Into<Answer>>(
             {
                 fixture_peer = peer.pid;
             }
-            older = older_client(envelope.version).filter(|_| peer.pid.is_some_and(peer_runs_cli));
+            older = older_client(envelope.version)
+                .filter(|client| !client.only_cli() || peer.pid.is_some_and(peer_runs_cli));
             if let Some(client) = older {
                 delivery.speak_older(client);
             }
@@ -561,16 +581,13 @@ fn serve_connection_inner<R: Into<Answer>>(
             }
         }
         if protocol != Some(envelope.version) {
-            let expected = protocol.unwrap_or(PROTOCOL_VERSION);
-            let error = ProtocolError::new(
-                ProtocolErrorCode::UnsupportedVersion,
-                format!(
-                    "protocol version {} is unsupported; expected {expected}",
-                    envelope.version
-                ),
-                false,
-            );
-            let _ = push_error(&delivery, &host, envelope.request_id, error);
+            let error = unsupported(envelope.version, protocol);
+            let told = push_error(&delivery, &host, envelope.request_id, error);
+            // A newer client that still speaks this protocol greets once more
+            // in it: see `client_session::Greeting`.
+            if protocol.is_none() && envelope.version > PROTOCOL_VERSION && told.is_ok() {
+                continue;
+            }
             break;
         }
         if let Some(client) = older
@@ -611,9 +628,11 @@ fn serve_connection_inner<R: Into<Answer>>(
                     cursor.event_sequence = 0;
                 }
             }
-            // Resume continues to negotiate only identity, when explicitly offered.
-            let identity = Capabilities::only(Capability::DeviceIdentity);
-            let capabilities = if older.is_none() && resume.is_empty() {
+            // A client that resumes is answered only what it goes on with.
+            let resumable = Capabilities::only(Capability::DeviceIdentity)
+                .with(Capability::DaemonLeaving)
+                .with(Capability::TerminalTyping);
+            let capabilities = if resume.is_empty() {
                 let Ok(offer) = offer else {
                     let _ = push_error(
                         &delivery,
@@ -627,12 +646,13 @@ fn serve_connection_inner<R: Into<Answer>>(
                     );
                     break;
                 };
-                offer.map(|offer| Capabilities::supported().intersect(offer))
-            } else if older.is_none() {
-                offer.ok().flatten().map(|offer| identity.intersect(offer))
+                offer.map(|offer| {
+                    let agreed = Capabilities::supported().intersect(offer);
+                    older.map_or(agreed, |client| client.may_name(agreed))
+                })
             } else {
-                // An offer shows that the client reads what follows a reply.
-                offer.ok().flatten().map(|_| Capabilities::default())
+                // Any offer shows that the client reads what follows a reply.
+                offer.ok().flatten().map(|offer| resumable.intersect(offer))
             };
             let device_id = capabilities
                 .filter(|capabilities| capabilities.contains(Capability::DeviceIdentity))
@@ -854,6 +874,13 @@ fn serve_connection_inner<R: Into<Answer>>(
                     },
                     response => response,
                 };
+                if shutdown {
+                    // Before the answer, since whoever has it may end the
+                    // daemon at once.
+                    host.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .stay_away();
+                }
                 let response_failed =
                     push_response(&delivery, &proof, request_id, response).is_err();
                 if shutdown {
@@ -1871,6 +1898,44 @@ fn admit_shared_request_after_sandbox_approval(
     super::worktree_removal::admit(host, request)
 }
 
+/// Admits `request`, which holds `shared`, after asking the person where a
+/// sandboxed session needs their go-ahead. What that session opens stays
+/// admitted by the token this returns.
+fn admit_shared_request_or_ask<'gate>(
+    host: &SharedHost,
+    client_id: ClientId,
+    gate: &'gate ControlGate,
+    shared: &mut Option<Shared<'gate>>,
+    request: &ClientRequest,
+    stream: Option<&UnixStream>,
+) -> Result<Option<uuid::Uuid>, WireFailure> {
+    use super::agent_execution::terminals::AdmissionOutcome;
+    match admit_shared_request_or_challenge(host, client_id, request)? {
+        AdmissionOutcome::Admitted => Ok(None),
+        // The calling process was proved unconfined outside its provider's
+        // sandbox (for example, after provider-side escalation). Mint a
+        // single-connection approval token so a browser CDP endpoint
+        // stays admitted across the 1-second recheck while the session lives.
+        AdmissionOutcome::AdmittedOutsideSandbox => Ok(Some(uuid::Uuid::new_v4())),
+        AdmissionOutcome::NeedsSandboxApproval(challenge) => {
+            // Release control admission while waiting on the person so shutdown,
+            // updates, and unrelated requests proceed unimpeded.
+            drop(shared.take());
+            await_sandbox_approval(host, client_id, stream, challenge)?;
+            *shared = Some(if terminal_io_request(request) {
+                gate.terminal_io()
+            } else {
+                gate.shared()
+            });
+            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+                return Err(WireFailure::Abandoned);
+            }
+            admit_shared_request_after_sandbox_approval(host, client_id, request)?;
+            Ok(Some(uuid::Uuid::new_v4()))
+        }
+    }
+}
+
 const SANDBOX_APPROVAL_POLL: Duration = Duration::from_millis(100);
 
 /// Presents `challenge` on the session's native chat pane and waits without
@@ -2194,33 +2259,8 @@ fn answer_wire_request(
         }
         None => (None, Some(gate.shared())),
     };
-    let mut sandbox_approval = None;
-    match admit_shared_request_or_challenge(host, client_id, &request)? {
-        super::agent_execution::terminals::AdmissionOutcome::Admitted => {}
-        super::agent_execution::terminals::AdmissionOutcome::AdmittedOutsideSandbox => {
-            // The calling process was proved unconfined outside its provider's
-            // sandbox (for example, after provider-side escalation). Mint a
-            // single-connection approval token so a browser CDP endpoint
-            // stays admitted across the 1-second recheck while the session lives.
-            sandbox_approval = Some(uuid::Uuid::new_v4());
-        }
-        super::agent_execution::terminals::AdmissionOutcome::NeedsSandboxApproval(challenge) => {
-            // Release control admission while waiting on the person so shutdown,
-            // updates, and unrelated requests proceed unimpeded.
-            drop(shared.take());
-            await_sandbox_approval(host, client_id, stream, challenge)?;
-            shared = Some(if terminal_io_request(&request) {
-                gate.terminal_io()
-            } else {
-                gate.shared()
-            });
-            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
-                return Err(WireFailure::Abandoned);
-            }
-            admit_shared_request_after_sandbox_approval(host, client_id, &request)?;
-            sandbox_approval = Some(uuid::Uuid::new_v4());
-        }
-    }
+    let sandbox_approval =
+        admit_shared_request_or_ask(host, client_id, &gate, &mut shared, &request, stream)?;
     if let ClientRequest::Agent {
         authority,
         operation: crate::agent_execution::Operation::Submit(submit),

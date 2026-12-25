@@ -81,8 +81,10 @@ use continuity::*;
 pub use continuity::{
     OwnedCodexListener, is_account_recovery, is_confirmed_identity_update,
     is_first_stable_identity_update, is_prepared_resume, is_retained_resume_commit,
-    is_retained_resume_successor, is_unstarted_resume_successor, is_upgrade_identity_learning,
-    is_upgrade_recovery, recorded_codex_socket, runs_elsewhere, valid_acp_session_id,
+    is_retained_resume_successor, is_unnamed_successor, is_unstarted_resume_successor,
+    is_upgrade_identity_learning, is_upgrade_recovery, recorded_codex_socket,
+    requires_uuid_session_id, runs_elsewhere, supports_retained_json_lines, valid_acp_session_id,
+    valid_retained_session_id,
 };
 mod file_change;
 #[allow(unused_imports)]
@@ -513,10 +515,10 @@ impl Recovery {
     }
 }
 
-/// The daemon's refusal of a retained Claude conversation whose earlier
+/// The daemon's refusal of a retained conversation whose earlier
 /// process ended without recording its close. Only a later boot proves that
 /// process gone.
-pub const UNPROVEN_OWNER_REFUSAL: &str = "This conversation's earlier Claude process ended without recording its close, and cagents cannot prove that nothing else still holds the conversation, so nothing was started in its place. It can be reopened after you restart the computer it runs on.";
+pub const UNPROVEN_OWNER_REFUSAL: &str = "This conversation's earlier process ended without recording its close, and cagents cannot prove that nothing else still holds the conversation, so nothing was started in its place. It can be reopened after you restart the computer it runs on.";
 
 /// How the daemon's refusal begins for a conversation whose restart after an
 /// update failed and was stopped again. Nothing of it runs and nothing was
@@ -598,7 +600,6 @@ impl From<crate::device::DeviceUnavailable> for StartFailure {
 /// A cagents-owned immutable image identity. The UUID receipt is authority;
 /// the device-wide number is only its stable, human-readable label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ImageReference {
     pub id: uuid::Uuid,
     pub number: u64,
@@ -802,6 +803,10 @@ pub enum NativeContinuity {
 
 impl NativeContinuity {
     /// Current retained-actor helper protocol version.
+    ///
+    /// Stays as it is: a helper runs on across updates and the way back, and
+    /// every version takes only a helper with its own number. What a later
+    /// helper can do besides is a method that an earlier one doesn't know.
     pub const RETAINED_ACTOR_PROTOCOL: u32 = 2;
 
     /// Returns the retained-actor protocol version if this continuity is
@@ -817,6 +822,17 @@ impl NativeContinuity {
     /// helper (regardless of protocol version).
     pub fn is_retained_actor(&self) -> bool {
         self.retained_actor_protocol().is_some()
+    }
+
+    /// Whether `version` can be that of a provider in a chat that is
+    /// [`Self::Durable`]: a release's digits and dots. Every version of
+    /// cagents takes a saved chat with any other for damaged.
+    pub fn names_a_release(version: &str) -> bool {
+        !version.is_empty()
+            && version.len() <= 64
+            && version
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
     }
 
     /// Whether this continuity uses the currently supported retained-actor
@@ -1002,22 +1018,17 @@ impl Session {
             NativeContinuity::ReconnectOnly => true,
             NativeContinuity::RetainedClaudeActor { protocol } => {
                 *protocol == NativeContinuity::RETAINED_ACTOR_PROTOCOL
-                    && matches!(
-                        self.launch.provider,
-                        Provider::Claude | Provider::Omp | Provider::Antigravity | Provider::Muse
-                    )
+                    && supports_retained_json_lines(self.launch.provider)
                     && self.owned_codex_listener.is_none()
                     && self
                         .proof
                         .as_ref()
                         .is_some_and(crate::model::HostSessionProof::is_complete)
-                    && self.launch.session_id.as_ref().is_none_or(|id| {
-                        if self.launch.provider == Provider::Muse {
-                            !id.is_empty() && id.len() <= 1024
-                        } else {
-                            uuid::Uuid::parse_str(id).is_ok()
-                        }
-                    })
+                    && self
+                        .launch
+                        .session_id
+                        .as_ref()
+                        .is_none_or(|id| valid_retained_session_id(self.launch.provider, id))
             }
             NativeContinuity::Durable { provider_version } => {
                 self.owns_codex_listener()
@@ -1030,11 +1041,7 @@ impl Session {
                         .session_id
                         .as_ref()
                         .is_some_and(|id| !id.is_empty() && id.len() <= 1024)
-                    && !provider_version.is_empty()
-                    && provider_version.len() <= 64
-                    && provider_version
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+                    && NativeContinuity::names_a_release(provider_version)
             }
         }
     }
@@ -3902,6 +3909,13 @@ pub struct Item {
 }
 
 impl Item {
+    /// Whether this stands for a message that this version can't read, which
+    /// may be anyone's; see [`subject::UNREAD_ITEM`].
+    pub fn is_unread(&self) -> bool {
+        self.role == Role::System
+            && matches!(&self.content, ItemContent::Text { text, .. } if text == subject::UNREAD_ITEM)
+    }
+
     /// Whether this is a reader's message that reached work the reader had
     /// begun ([`Phase::Steer`]), rather than one that began an exchange.
     /// Unknown for a message from a daemon before protocol
@@ -4230,6 +4244,10 @@ impl Request {
     }
 }
 
+/// What waits for a person's answer. A version that doesn't know a field a
+/// later one adds, here or in any part of it, takes the request for one it
+/// can't read whole, unless the field is empty, `false` or zero: let that mean
+/// the same as leaving the field out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct Request {

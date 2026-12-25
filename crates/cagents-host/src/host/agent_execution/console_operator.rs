@@ -331,6 +331,9 @@ impl Operator {
                 .to_owned()
         } else if rights.limited {
             "An agent without full access may only refuse this request.".to_owned()
+        } else if request.is_unread() {
+            "cagents can't read everything this request says, so an agent may only refuse it."
+                .to_owned()
         } else if request.is_marked_for_a_person() {
             format!(
                 "{} marks this request for a person, so an agent may only refuse it.",

@@ -408,7 +408,7 @@ pub(super) fn start_terminal_view_owned_reserved(
     shared: &SharedHost,
     client_id: ClientId,
     mut session: TerminalSession,
-    options: TerminalSpawnOptions,
+    mut options: TerminalSpawnOptions,
     mut execution_environment: Option<crate::terminal_ipc::ChatExecutionEnvironment>,
     paired: bool,
     adoption: Option<std::path::PathBuf>,
@@ -450,6 +450,12 @@ pub(super) fn start_terminal_view_owned_reserved(
     }
     validate_launch(&session)?;
     validate_spawn_options(&options)?;
+    if adoption.is_some() && client_id == 0 {
+        // Daemon-internal adoption has no presenting UI client yet; start the
+        // worker and its client-0 publication hidden so it neither allocates
+        // render state nor bounces Visible -> Hidden before detach(0).
+        options.initially_visible = false;
+    }
     // Chat and recovery control connections only carry acknowledgement of
     // ownership. Their windows attach separately to get presentation.
     let subscriber = (subscribe && execution_environment.is_none()).then_some(client_id);
@@ -565,6 +571,14 @@ pub(super) fn start_terminal_view_owned_reserved(
         )?;
     }
     if adoption.is_none() {
+        // A paired view shows a provider that already runs.
+        if !paired {
+            super::super::agent_execution::holds::admit_terminal(
+                shared,
+                &session,
+                execution_recipe.as_ref().unwrap_or(&session.launch),
+            )?;
+        }
         // Its descriptor stays as it is: what it runs alone names the switch.
         execution_recipe = super::super::agent_execution::sandbox::terminal_recipe(
             shared,
@@ -585,9 +599,12 @@ pub(super) fn start_terminal_view_owned_reserved(
     // Adoption already inspected this holder's issued source. Keep that exact
     // receipt alias in the independently installed owner, including when the
     // startup commit fails; the relaunch projection has no ownership proof.
-    let install_session = previous
+    let mut install_session = previous
         .as_ref()
         .map_or_else(|| session.clone(), |previous| previous.source.clone());
+    if adoption.is_some() && session.resume_hint.is_some() {
+        install_session.resume_hint = session.resume_hint.clone();
+    }
     #[cfg(target_os = "linux")]
     let may_defer_publication = client_id == 0
         && adoption.is_some()
@@ -1282,7 +1299,28 @@ pub(super) fn publish_installed_terminal(
     {
         return Err(not_found(id));
     }
-    let canonical = state.descriptor_as(false, id)?.session;
+    let mut canonical = state.descriptor_as(false, id)?.session;
+    // A holder that was never told its conversation leaves what its pane last
+    // recorded, and before that what its launch names.
+    let mut adopted_hint = None;
+    if expected.was_adopted() && canonical.resume_hint.is_none() {
+        if let Some(sql) = &sql {
+            adopted_hint = sql
+                .saved_terminal_resume_hint(&canonical)
+                .map_err(model_unavailable)?;
+        }
+        adopted_hint = adopted_hint
+            .or_else(|| crate::model::agent_recovery::observed_hint_from_launch(&canonical.launch));
+    }
+    if let Some(hint) = adopted_hint {
+        canonical.resume_hint = Some(hint.clone());
+        if let Some(record) = state.terminals.get_mut(&id)
+            && record.handle.same_worker(expected)
+        {
+            record.set_resume_hint(Some(&hint));
+        }
+        state.presentation.set_resume_hint(id, expected, Some(hint));
+    }
     let basis = crate::workspace_model::views::TerminalRemovalBasis::Worker {
         owner: state.proof().clone(),
         instance: expected.execution_instance(),

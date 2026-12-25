@@ -16,7 +16,7 @@ use crate::{
     host::{
         client::{close_worktree_sessions, worktree_sessions},
         state::{ClientId, SharedHost},
-        worktree_removal::{Reservation, ensure_left},
+        worktree_removal::{RemovalCaller, Reservation, ensure_left},
     },
     repository::{RepositoryService, WorktreeRecord, may_be_disconnected, refuse_nested_worktrees},
     worktree_cleanup::{
@@ -453,7 +453,9 @@ pub(in crate::host) fn delete(
             windows = now;
         }
     }
-    reservation.ensure_unoccupied(host).map_err(after_closing)?;
+    reservation
+        .ensure_unoccupied_for(host, RemovalCaller::of_client(host, client_id))
+        .map_err(after_closing)?;
 
     let mut snapshot = None;
     let mut keeps_work = false;

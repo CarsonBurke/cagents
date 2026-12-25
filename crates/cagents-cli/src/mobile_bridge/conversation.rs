@@ -51,9 +51,10 @@ use cagents::{
     control::{ControlClient, ControlError},
     model::{HostSessionProof, TerminalId},
     terminal::ipc::{
-        ClientEnvelope, ClientRequest, FrameError, MobileWatch, PROTOCOL_VERSION, ProtocolError,
-        ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse,
+        ClientEnvelope, ClientRequest, FrameError, MobileWatch, ProtocolError, ProtocolErrorCode,
+        ServerEnvelope, ServerMessage, ServerResponse,
         capabilities::Capability,
+        decoding_from, encoding_for,
         named::{self, ChatOwnWindow, Frame, NamedEnvelope, Operation as _},
         write_frame,
     },
@@ -193,6 +194,8 @@ struct Opening {
     session: chat::Session,
     notice: Option<uuid::Uuid>,
     stream: UnixStream,
+    /// The protocol the daemon speaks on it.
+    protocol: u16,
     proof: HostSessionProof,
     next_request_id: u64,
     /// Whether the daemon lets a reader have a window of its own.
@@ -247,11 +250,13 @@ impl Watch {
                     .ok()
                     .and_then(|snapshot| unread_session_notice(snapshot, chat_id));
                 let own_window = control.supports(Capability::ChatOwnWindow);
+                let protocol = control.protocol();
                 let (stream, proof, next_request_id) = control.into_unsubscribed_stream();
                 Ok(Opening {
                     session,
                     notice,
                     stream,
+                    protocol,
                     proof,
                     next_request_id,
                     own_window,
@@ -288,6 +293,7 @@ impl Watch {
                     session,
                     notice,
                     stream,
+                    protocol,
                     proof,
                     next_request_id,
                     own_window,
@@ -315,6 +321,7 @@ impl Watch {
                 };
                 let mut connection = Connection {
                     stream,
+                    protocol,
                     proof,
                     next_request_id,
                     chat_id,
@@ -398,27 +405,29 @@ struct Arrived {
 }
 
 impl Arrived {
-    fn read(reader: &mut UnixStream) -> Result<Option<Self>, FrameError> {
-        Ok(match named::read_response(reader)? {
-            None => None,
-            Some(Frame::Baseline(envelope)) => Some(Self {
-                envelope,
-                scope: None,
-            }),
-            // A watch asks for nothing else by name.
-            Some(Frame::Named(named)) => {
-                let (scope, response) = named.decode_payload::<Reply>()?.decode()?;
-                Some(Self {
-                    envelope: ServerEnvelope {
-                        version: named.version,
-                        request_id: Some(named.request_id),
-                        proof: named.proof,
-                        message: ServerMessage::Response { response },
-                    },
-                    scope: Some(scope),
-                })
-            }
-        })
+    fn read(reader: &mut UnixStream, protocol: u16) -> Result<Option<Self>, FrameError> {
+        Ok(
+            match decoding_from(protocol, || named::read_response(reader))? {
+                None => None,
+                Some(Frame::Baseline(envelope)) => Some(Self {
+                    envelope,
+                    scope: None,
+                }),
+                // A watch asks for nothing else by name.
+                Some(Frame::Named(named)) => {
+                    let (scope, response) = named.decode_payload::<Reply>()?.decode()?;
+                    Some(Self {
+                        envelope: ServerEnvelope {
+                            version: named.version,
+                            request_id: Some(named.request_id),
+                            proof: named.proof,
+                            message: ServerMessage::Response { response },
+                        },
+                        scope: Some(scope),
+                    })
+                }
+            },
+        )
     }
 }
 
@@ -476,6 +485,9 @@ enum Wanted {
 
 struct Connection {
     stream: UnixStream,
+    /// The protocol its daemon speaks, which doesn't change: a watch ends once
+    /// another daemon answers.
+    protocol: u16,
     proof: HostSessionProof,
     next_request_id: u64,
     chat_id: TerminalId,
@@ -732,7 +744,7 @@ impl Connection {
         self.stream.set_read_timeout(None)?;
         let mut reader = self.stream.try_clone()?;
         let feed = self.feed.clone();
-        let link = self.link + 1;
+        let (link, protocol) = (self.link + 1, self.protocol);
         if let Some(early) = self.early.take() {
             let _ = feed.send(Input::Frame(link, Box::new(Ok(Some(early)))));
         }
@@ -740,7 +752,7 @@ impl Connection {
             .name("mobile-conversation-read".into())
             .spawn(move || {
                 loop {
-                    let frame = Arrived::read(&mut reader);
+                    let frame = Arrived::read(&mut reader, protocol);
                     let last = !matches!(frame, Ok(Some(_)));
                     if feed.send(Input::Frame(link, Box::new(frame))).is_err() || last {
                         return;
@@ -1216,7 +1228,7 @@ impl Connection {
 
     fn arrived(&mut self, followed: &mut Followed, arrived: Arrived) -> Result<(), End> {
         let Arrived { envelope, scope } = arrived;
-        if envelope.version != PROTOCOL_VERSION || envelope.proof != self.proof {
+        if envelope.version != self.protocol || envelope.proof != self.proof {
             return Err(End::Daemon(
                 "The computer's cagents background service was replaced.".into(),
             ));
@@ -1698,7 +1710,7 @@ impl Connection {
     /// Wait for the answer to a request made before the reader starts.
     fn answer(&mut self, request_id: u64) -> Result<(ServerResponse, Option<Scope>), api::Error> {
         loop {
-            let arrived = Arrived::read(&mut self.stream)
+            let arrived = Arrived::read(&mut self.stream, self.protocol)
                 .map_err(|error| unavailable(&error))?
                 .ok_or_else(|| {
                     api_error(
@@ -1741,7 +1753,7 @@ impl Connection {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         let envelope = NamedEnvelope::new(
-            PROTOCOL_VERSION,
+            self.protocol,
             request_id,
             self.proof.clone(),
             ChatOwnWindow::CAPABILITY,
@@ -1756,12 +1768,12 @@ impl Connection {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         let envelope = ClientEnvelope {
-            version: PROTOCOL_VERSION,
+            version: self.protocol,
             request_id,
             proof: Some(self.proof.clone()),
             request,
         };
-        write_frame(&mut self.stream, &envelope)?;
+        encoding_for(self.protocol, || write_frame(&mut self.stream, &envelope))?;
         Ok((request_id, envelope.request))
     }
 }
