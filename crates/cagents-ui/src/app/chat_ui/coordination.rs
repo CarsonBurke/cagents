@@ -1364,7 +1364,7 @@ fn delivered(delivery: Delivery) -> &'static str {
 /// How a started agent's run stands, as a reader would say it.
 pub(super) fn state_phrase(state: State) -> &'static str {
     match state {
-        State::Accepted => "Accepted",
+        State::Accepted => "Starting",
         State::Running => "Running",
         State::Waiting => "Waiting for an answer",
         State::Succeeded => "Finished",
