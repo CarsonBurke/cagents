@@ -278,6 +278,85 @@ fn an_offer_that_was_taken_back_is_none() {
 }
 
 #[test]
+fn a_way_back_is_not_refused_as_taken_back() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    let v20 = world.install.current().unwrap();
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let v21 = offer(&world).unwrap().unwrap();
+    let lock = world.install.lock().unwrap();
+    world.install.keep(&lock, &v21).unwrap();
+    drop(lock);
+    world.publish("0.2.22", &version("0.2.22", OK), &[]);
+    let v22 = offer(&world).unwrap().unwrap();
+    world.say(
+        Purpose::Status,
+        json!({"number": 1, "withdrawn": [
+            {"version": "0.2.20", "reason": "it is slow"},
+            {"version": "0.2.21", "reason": "it is slow"}
+        ]}),
+    );
+    world.latest("0.2.19");
+    let stager = world.stager(false);
+    // Going back to current (during trial) or previous (after trial) stays allowed.
+    assert_eq!(stager.taken_back(&v21).unwrap(), None);
+    assert_eq!(stager.taken_back(&v20).unwrap(), None);
+    // Moving forward to a version that is no longer offered is still refused.
+    assert_eq!(
+        stager.taken_back(&v22).unwrap().as_deref(),
+        Some("cagents 0.2.22 is not offered at the moment")
+    );
+}
+
+#[test]
+fn a_known_withdrawal_still_refuses_a_new_version_while_offline() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let v21 = offer(&world).unwrap().unwrap();
+    let lock = world.install.lock().unwrap();
+    world
+        .install
+        .update_state(&lock, |state| {
+            state.withdrawn = vec![cagents_install::Withdrawn {
+                version: "0.2.21".into(),
+                reason: "it is slow".into(),
+                go_back: false,
+            }];
+        })
+        .unwrap();
+    drop(lock);
+    world.offline(true);
+    assert_eq!(
+        world.stager(false).taken_back(&v21).unwrap().as_deref(),
+        Some("cagents 0.2.21 was taken back: it is slow")
+    );
+}
+
+#[test]
+fn a_restored_release_is_no_longer_refused_as_taken_back() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let v21 = offer(&world).unwrap().unwrap();
+    world.say(
+        Purpose::Status,
+        json!({"number": 1, "withdrawn": [{"version": "0.2.21", "reason": "it is slow"}]}),
+    );
+    assert_eq!(
+        world.stager(false).taken_back(&v21).unwrap().as_deref(),
+        Some("cagents 0.2.21 was taken back: it is slow")
+    );
+    assert_eq!(world.install.state().status_number, 1);
+    assert_eq!(world.install.state().withdrawn.len(), 1);
+    world.say(Purpose::Status, json!({"number": 2, "withdrawn": []}));
+    assert_eq!(world.stager(false).taken_back(&v21).unwrap(), None);
+    let state = world.install.state();
+    assert_eq!(state.status_number, 2);
+    assert!(state.withdrawn.is_empty());
+}
+
+#[test]
 fn an_older_release_for_everybody_takes_back_the_newer_one() {
     let _alone = alone();
     let world = World::new("0.2.20", &version("0.2.20", OK));
