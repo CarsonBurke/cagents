@@ -3356,6 +3356,7 @@ pub(super) mod tests {
             pane.description.as_deref(),
             Some("Merge in progress, 1 conflict")
         );
+        drop(pane);
         let names = card_names(&app, card);
         assert!(
             names
@@ -3385,6 +3386,7 @@ pub(super) mod tests {
         let pane = app.workspace_pane(card, pull_request_ui::WorkScope::Focus, true);
         assert_eq!(pane.count, Some(("Rebase".into(), CountTone::Warning)));
         assert_eq!(pane.description.as_deref(), Some("Rebase in progress"));
+        drop(pane);
 
         // 3. Ordinary single-file edit with no conflicts and no operation keeps
         // the exact neutral count badge and change label.

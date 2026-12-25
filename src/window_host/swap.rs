@@ -74,7 +74,7 @@ enum Stage {
 pub(super) struct Swap {
     stage: Stage,
     until: Option<Instant>,
-    /// The person closed the window while it belonged to neither.
+    /// The window was closed while it belonged to neither.
     closed: bool,
 }
 
@@ -114,6 +114,11 @@ impl Swap {
                 Event::Old(Word::Withdraw | Word::Closing) | Event::OldEnded,
             ) => self.untouched("the window no longer wanted it"),
 
+            // It heard `let_go` for a program it had given up by then.
+            (Stage::Idle | Stage::Preparing | Stage::Held, Event::Old(Word::Gone(_))) => {
+                vec![Act::TellOld(Word::Stay)]
+            }
+
             (Stage::Preparing, Event::New(Word::Ready)) if held => {
                 self.go(Stage::Held, HOLD, now);
                 Vec::new()
@@ -143,7 +148,7 @@ impl Swap {
                 acts
             }
 
-            (Stage::Taking, Event::Old(Word::Closing)) => {
+            (Stage::Taking, Event::Old(Word::Closing) | Event::New(Word::Closing)) => {
                 self.closed = true;
                 Vec::new()
             }
@@ -356,15 +361,36 @@ mod tests {
     /// been told before.
     #[test]
     fn closing_it_between_the_two_closes_the_new_one() {
-        let mut host = Host::taking();
-        assert_eq!(host.sees(Event::Old(Word::Closing)), []);
+        for closing in [Event::Old(Word::Closing), Event::New(Word::Closing)] {
+            let mut host = Host::taking();
+            assert_eq!(host.sees(closing), []);
+            assert_eq!(
+                host.sees(Event::New(Word::Show)),
+                [
+                    Act::TellNew(Word::End),
+                    Act::TellOld(Word::End),
+                    Act::Over(Outcome::Replaced)
+                ]
+            );
+        }
+    }
+
+    /// `let_go` for one program and the wish for another cross.
+    #[test]
+    fn an_old_program_that_let_go_for_nobody_stays() {
+        let mut host = Host::letting_go();
+        host.sees(Event::Old(Word::Withdraw));
         assert_eq!(
-            host.sees(Event::New(Word::Show)),
-            [
-                Act::TellNew(Word::End),
-                Act::TellOld(Word::End),
-                Act::Over(Outcome::Replaced)
-            ]
+            host.sees(Event::Old(Word::Replace(program("3")))),
+            [Act::Start(program("3"))]
+        );
+        assert_eq!(
+            host.sees(Event::Old(Word::Gone(facts()))),
+            [Act::TellOld(Word::Stay)]
+        );
+        assert_eq!(
+            host.sees(Event::New(Word::Ready)),
+            [Act::TellOld(Word::LetGo)]
         );
     }
 
@@ -393,8 +419,12 @@ mod tests {
                     host.sees(event.clone()),
                     [Act::EndNew, Act::TellOld(Word::Stay), back(why)]
                 );
-                // It may have been about to say so.
-                assert_eq!(host.sees(Event::Old(Word::Gone(facts()))), []);
+                // It may have been about to say so, and hears twice that it
+                // stays.
+                assert_eq!(
+                    host.sees(Event::Old(Word::Gone(facts()))),
+                    [Act::TellOld(Word::Stay)]
+                );
             }
         }
         let mut host = Host::taking();
@@ -428,7 +458,6 @@ mod tests {
         for event in [
             Event::New(Word::Show),
             Event::New(Word::Ready),
-            Event::Old(Word::Gone(Facts::new())),
             Event::Old(Word::Withdraw),
             Event::NewEnded,
             Event::Time,
@@ -437,6 +466,5 @@ mod tests {
         }
         let mut host = Host::preparing();
         assert_eq!(host.sees(Event::New(Word::Show)), []);
-        assert_eq!(host.sees(Event::Old(Word::Gone(Facts::new()))), []);
     }
 }

@@ -1,0 +1,1302 @@
+#!/bin/bash
+# Capture a complete native screenshot gallery for any commit with one command.
+#
+# All data comes from invented repository fixtures (website profile,
+# offline-review-cache, plan-card-scene, usage-reset-scene, work-board-projects).
+# Nothing touches real user state, live providers, or inherited agent authority.
+#
+# Usage:
+#   scripts/capture-gallery --commit origin/main --out /path/to/gallery \
+#       [--remote fw16] [--round quick|full] [--task DIR]
+set -euo pipefail
+# Read whole before running so checkout edits cannot alter an in-flight capture.
+{
+
+self=$(readlink -f "$0")
+tool_root=${self%/scripts/*}
+source "$tool_root/scripts/git-ancestry.sh"
+. "$tool_root/tests/fixtures/lib/fixture-home.sh"
+
+native_lock=${CAGENTS_EVIDENCE_NATIVE_LOCK:-/var/tmp/cagents-fw16-native.lock}
+native_evidence_bin=${CAGENTS_GALLERY_NATIVE_EVIDENCE:-$tool_root/scripts/native-evidence}
+
+usage() {
+    cat <<'USAGE'
+Usage: scripts/capture-gallery [OPTIONS]
+
+Build (or reuse sentinel prebuilt executables for) COMMIT and capture a native
+screenshot gallery into OUT/<COMMIT10>/ with an automatically generated
+OUT/<COMMIT10>/index.md.
+
+Filenames follow SURFACE-STATE-THEME-WIDTH.webp.
+
+Options:
+  --commit REF          Git commit or ref to capture (default: HEAD)
+  --out DIR             Output directory; captures land in DIR/<COMMIT10>/
+  --remote HOST         Build and capture on HOST over plain SSH (e.g. fw16)
+  --round quick|full    Shot matrix to capture (default: quick)
+  --task DIR            Native-evidence task directory outside Git ancestry
+                        (default: $CAGENTS_EVIDENCE_TASK or
+                        ~/.local/state/cev/gal-<COMMIT10>)
+  --width PX            Standard logical viewport width (default: 1500)
+  --height PX           Logical viewport height (default: 900)
+  --narrow-width PX     Narrow logical width in full round (default: 900;
+                        widths below the app minimum fall back to --narrow-fallback)
+  --narrow-fallback PX  Fallback narrow width when --narrow-width is refused
+                        (default: 900)
+  --wait-lock SECONDS   Maximum wait for a native session slot (default: 1800)
+  --limit SECONDS       Per-session native-evidence limit, 1-1800 (default: 900)
+  --dry-run             Print the resolved plan and shot manifest without
+                        building, connecting over SSH, or starting a compositor
+  --list-shots          Print the shot filenames for the selected round and exit
+  --help, -h            Show this help text
+
+Rounds:
+  quick   Dark theme at 1500x900 across all primary surfaces: first-run,
+          workspace/sidebar/channels/chats, tool cards, find, composer menus
+          (model, permissions, account), command palette, new tab menu, resume
+          chat, terminal, editor, diff, worktrees, work board, accounts,
+          settings, automations, statusbar menus, device window, PR list &
+          review, and plan card & approval.
+  full    Everything in quick plus light theme (1500x900), narrow layout
+          (default 900; narrower widths fall back to 900 if refused), UI scales
+          1.25 and 1.5, hover and focus states, and disconnected/error states.
+USAGE
+}
+
+die() {
+    printf 'capture-gallery: %s\n' "$1" >&2
+    exit "${2:-1}"
+}
+
+warn() {
+    printf 'capture-gallery: warning: %s\n' "$1" >&2
+}
+
+# Match scripts/native-evidence: local native sessions require a genuine User
+# shell and never unset, strip, or forward inherited agent authority.
+refuse_inherited_authority() {
+    local name
+    for name in CAGENTS_AGENT_AUTHORITY CAGENTS_AGENT_TOKEN CAGENTS_SESSION_TOKEN; do
+        if [ "${!name+x}" ]; then
+            printf '%s\n' "This fixture requires a genuine User shell; inherited agent authority was not modified." >&2
+            printf '%s\n' "From a cagents session, run on the build host over SSH instead: scripts/capture-gallery --remote fw16 ..." >&2
+            exit 77
+        fi
+    done
+}
+
+expand_tilde() {
+    local path=$1
+    case $path in
+        '~') printf '%s\n' "$HOME" ;;
+        '~/'*) printf '%s\n' "$HOME/${path#'~/'}" ;;
+        *) printf '%s\n' "$path" ;;
+    esac
+}
+
+validate_positive_int() {
+    local flag=$1 value=$2
+    [[ $value =~ ^[1-9][0-9]*$ ]] || die "$flag must be a positive integer: $value" 2
+}
+
+validate_nonneg_int() {
+    local flag=$1 value=$2
+    [[ $value =~ ^[0-9]+$ ]] || die "$flag must be a non-negative integer: $value" 2
+}
+
+validate_scale() {
+    local value=$1
+    [[ $value =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "scale must be a positive decimal number: $value" 2
+    /usr/bin/python3 -I -c '
+import sys
+v = float(sys.argv[1])
+if not (0.5 <= v <= 4.0):
+    sys.exit(1)
+' "$value" || die "scale must be between 0.5 and 4.0: $value" 2
+}
+
+# Write settings.toml inside a marked fixture root, always using schema_version = 3.
+write_settings() {
+    local target_file=$1 theme=${2:-dark} scale=${3:-1.0}
+    case $theme in
+        dark | light) ;;
+        *) die "theme must be dark or light: $theme" 2 ;;
+    esac
+    validate_scale "$scale"
+    require_fixture_home GALLERY_SETTINGS_PATH "$target_file"
+    local parent=${target_file%/*}
+    mkdir -p -- "$parent"
+    local staged
+    staged=$(mktemp -- "$parent/.settings.XXXXXXXX")
+    cat >"$staged" <<EOF
+schema_version = 3
+app_theme = "$theme"
+ui_scale = $scale
+account_usage_display = "left"
+context_usage_display = "used"
+EOF
+    mv -f -- "$staged" "$target_file"
+}
+
+# Emit the expected shot filenames (SURFACE-STATE-THEME-WIDTH.webp) for a round.
+emit_shot_manifest() {
+    local round=$1 width=$2 narrow_width=$3
+    local -a quick_shots=(
+        "firstrun-empty-dark-${width}.webp"
+        "workspace-overview-dark-${width}.webp"
+        "sidebar-attention-dark-${width}.webp"
+        "chat-channel-dark-${width}.webp"
+        "chat-toolcards-dark-${width}.webp"
+        "chat-find-dark-${width}.webp"
+        "composer-model-dark-${width}.webp"
+        "composer-permissions-dark-${width}.webp"
+        "composer-account-dark-${width}.webp"
+        "palette-open-dark-${width}.webp"
+        "newtab-menu-dark-${width}.webp"
+        "resume-list-dark-${width}.webp"
+        "terminal-pane-dark-${width}.webp"
+        "editor-pane-dark-${width}.webp"
+        "diff-pane-dark-${width}.webp"
+        "worktrees-pane-dark-${width}.webp"
+        "workboard-lanes-dark-${width}.webp"
+        "accounts-pane-dark-${width}.webp"
+        "settings-pane-dark-${width}.webp"
+        "automations-pane-dark-${width}.webp"
+        "statusbar-accounts-dark-${width}.webp"
+        "statusbar-devices-dark-${width}.webp"
+        "device-window-dark-${width}.webp"
+        "pr-list-dark-${width}.webp"
+        "pr-review-dark-${width}.webp"
+        "plan-working-dark-${width}.webp"
+        "plan-approval-dark-${width}.webp"
+    )
+    local -a full_extra=(
+        "firstrun-empty-light-${width}.webp"
+        "workspace-overview-light-${width}.webp"
+        "chat-channel-light-${width}.webp"
+        "chat-toolcards-light-${width}.webp"
+        "palette-open-light-${width}.webp"
+        "terminal-pane-light-${width}.webp"
+        "editor-pane-light-${width}.webp"
+        "diff-pane-light-${width}.webp"
+        "worktrees-pane-light-${width}.webp"
+        "workboard-lanes-light-${width}.webp"
+        "accounts-pane-light-${width}.webp"
+        "settings-pane-light-${width}.webp"
+        "automations-pane-light-${width}.webp"
+        "pr-review-light-${width}.webp"
+        "plan-working-light-${width}.webp"
+        "plan-approval-light-${width}.webp"
+        "workspace-narrow-dark-${narrow_width}.webp"
+        "chat-narrow-dark-${narrow_width}.webp"
+        "workboard-narrow-dark-${narrow_width}.webp"
+        "settings-narrow-dark-${narrow_width}.webp"
+        "plan-narrow-dark-${narrow_width}.webp"
+        "workspace-narrow-light-${narrow_width}.webp"
+        "workspace-scale125-dark-${width}.webp"
+        "settings-scale125-dark-${width}.webp"
+        "workspace-scale150-dark-${width}.webp"
+        "settings-scale150-dark-${width}.webp"
+        "sidebar-hover-dark-${width}.webp"
+        "composer-focus-dark-${width}.webp"
+        "plan-hover-dark-${width}.webp"
+        "accounts-disconnected-dark-${width}.webp"
+        "pr-offline-dark-${width}.webp"
+        "workboard-ratelimit-dark-${width}.webp"
+    )
+    local shot
+    for shot in "${quick_shots[@]}"; do
+        printf '%s\n' "$shot"
+    done
+    if [ "$round" = full ]; then
+        for shot in "${full_extra[@]}"; do
+            printf '%s\n' "$shot"
+        done
+    fi
+}
+
+# Generate OUT/<COMMIT10>/index.md from the captured .webp files in GALLERY_DIR.
+render_index() {
+    local gallery_dir=$1 commit_full=$2 round=${3:-quick}
+    [ -d "$gallery_dir" ] || die "gallery directory does not exist: $gallery_dir" 2
+    /usr/bin/python3 -I - "$gallery_dir" "$commit_full" "$round" <<'PYTHON'
+import collections
+import re
+import sys
+from pathlib import Path
+
+gallery_dir = Path(sys.argv[1])
+commit_full = sys.argv[2]
+round_name = sys.argv[3]
+commit10 = commit_full[:10]
+
+SURFACE_TITLES = {
+    "firstrun": "First run",
+    "workspace": "Workspace",
+    "sidebar": "Sidebar",
+    "chat": "Chat & tool cards",
+    "composer": "Composer menus",
+    "palette": "Command palette",
+    "newtab": "New tab menu",
+    "resume": "Resume chat",
+    "terminal": "Terminal",
+    "editor": "Editor",
+    "diff": "Diff",
+    "worktrees": "Worktrees",
+    "workboard": "Work board",
+    "accounts": "Accounts",
+    "settings": "Settings",
+    "automations": "Automations",
+    "statusbar": "Status bar menus",
+    "device": "Device window",
+    "pr": "Pull requests & review",
+    "plan": "Plan card & approval",
+}
+SURFACE_ORDER = list(SURFACE_TITLES.keys())
+PATTERN = re.compile(r"^([a-z0-9]+)-([a-z0-9]+)-(dark|light)-([0-9]+)\.webp$")
+
+files = sorted(p.name for p in gallery_dir.glob("*.webp") if p.is_file())
+grouped = collections.defaultdict(list)
+other = []
+
+for name in files:
+    match = PATTERN.match(name)
+    if match:
+        surface, state, theme, width = match.groups()
+        grouped[surface].append((state, theme, width, name))
+    else:
+        other.append(name)
+
+ordered_surfaces = [s for s in SURFACE_ORDER if s in grouped]
+ordered_surfaces.extend(sorted(s for s in grouped if s not in SURFACE_TITLES))
+
+lines = [
+    f"# Native Screenshot Gallery (`{commit10}`)",
+    "",
+    f"- **Commit:** `{commit_full}`",
+    f"- **Round:** `{round_name}`",
+    f"- **Captured images:** {len(files)}",
+    "",
+]
+
+if not files:
+    lines.append("_No `.webp` screenshots were found in this directory._")
+    lines.append("")
+else:
+    lines.append("## Surfaces")
+    lines.append("")
+    for surface in ordered_surfaces:
+        title = SURFACE_TITLES.get(surface, surface.capitalize())
+        anchor = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+        lines.append(f"- [{title}](#{anchor}) ({len(grouped[surface])})")
+    if other:
+        lines.append(f"- [Other](#other) ({len(other)})")
+    lines.append("")
+
+    for surface in ordered_surfaces:
+        title = SURFACE_TITLES.get(surface, surface.capitalize())
+        lines.append(f"## {title}")
+        lines.append("")
+        lines.append("| State | Theme | Width | Screenshot |")
+        lines.append("| --- | --- | --- | --- |")
+        for state, theme, width, name in grouped[surface]:
+            alt = f"{surface} {state} {theme} {width}"
+            lines.append(f"| `{state}` | `{theme}` | `{width}px` | ![{alt}]({name})<br>[`{name}`]({name}) |")
+        lines.append("")
+
+    if other:
+        lines.append("## Other")
+        lines.append("")
+        lines.append("| File | Screenshot |")
+        lines.append("| --- | --- |")
+        for name in other:
+            lines.append(f"| [`{name}`]({name}) | ![{name}]({name}) |")
+        lines.append("")
+
+staged = gallery_dir / ".index.md.tmp"
+staged.write_text("\n".join(lines), encoding="utf-8")
+staged.replace(gallery_dir / "index.md")
+PYTHON
+}
+
+# Validate task directory path, matching native-evidence / native-evidence-remote rules.
+resolve_and_validate_task() {
+    local raw_task=$1 remote_host=$2 commit10=$3
+    local chosen=$raw_task
+    if [ -z "$chosen" ]; then
+        if [ -n "${CAGENTS_EVIDENCE_TASK:-}" ]; then
+            chosen=$CAGENTS_EVIDENCE_TASK
+        else
+            local candidate="$HOME/.local/state/cev/gal-$commit10"
+            if [ -n "$remote_host" ] || [ "${#candidate}" -le 48 ]; then
+                chosen=$candidate
+            else
+                chosen="/var/tmp/cev/gal-$commit10"
+            fi
+        fi
+    fi
+    chosen=$(expand_tilde "$chosen")
+    chosen=$(realpath -m -- "$chosen")
+    local marker
+    if marker=$(find_git_marker_in_ancestry "$chosen"); then
+        die "task directory must be outside Git ancestry; found $marker" 2
+    fi
+    local base=${chosen##*/}
+    if [ -n "$remote_host" ]; then
+        [[ $base =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,17}$ ]] ||
+            die "remote task directory name must be 1-18 letters, digits, dots, hyphens, or underscores: $base" 2
+    else
+        [[ $chosen =~ ^/[A-Za-z0-9._/-]+$ ]] || die "task path has unsupported characters: $chosen" 2
+        [ "${#chosen}" -le 48 ] || die "task path is over 48 bytes, too long for sockets: $chosen" 2
+    fi
+    printf '%s\n' "$chosen"
+}
+
+# ---------------------------------------------------------------------------
+# Shared narrow-viewport helpers (used by __capture-local and contract tests)
+# ---------------------------------------------------------------------------
+
+check_viewport_fits() {
+    local task_dir=$1 expected_w=$2 expected_h=$3 observed
+    observed=$("$native_evidence_bin" --task "$task_dir" drive --json observe --no-text 2>/dev/null) || return 1
+    /usr/bin/python3 -I -c '
+import json
+import sys
+
+expected_w, expected_h = int(sys.argv[1]), int(sys.argv[2])
+state = json.load(sys.stdin)
+window = state.get("window")
+if not window:
+    sys.exit(1)
+w, h = window["size"]
+viewport = state["output"]["logical"]
+vw, vh = viewport["width"], viewport["height"]
+if w > vw + 2 or h > vh + 2 or vw > expected_w + 2:
+    sys.exit(1)
+' "$expected_w" "$expected_h" <<<"$observed"
+}
+
+# Start a narrow session using active_narrow_width; remember a fallback to
+# narrow_fallback so later narrow passes do not retry a refused width.
+start_narrow_session() {
+    local task_dir=$1 theme=$2 req_h=$3 fallback=$4 sess_limit=$5 sess_wait=$6
+    local target_w=$active_narrow_width
+    write_settings "$task_dir/fixture/config/cagents-development/settings.toml" "$theme" "1.0"
+    if "$native_evidence_bin" --task "$task_dir" start before --keep-state \
+        --width "$target_w" --height "$req_h" \
+        --limit "$sess_limit" --wait-lock "$sess_wait" --acp --codex tool-rows >/dev/null 2>&1; then
+        if check_viewport_fits "$task_dir" "$target_w" "$req_h"; then
+            active_narrow_width=$target_w
+            return 0
+        fi
+        "$native_evidence_bin" --task "$task_dir" stop >/dev/null 2>&1 || :
+    fi
+    if [ "$target_w" -ne "$fallback" ]; then
+        warn "narrow width ${target_w} was refused; falling back to ${fallback}"
+        active_narrow_width=$fallback
+        if "$native_evidence_bin" --task "$task_dir" start before --keep-state \
+            --width "$fallback" --height "$req_h" \
+            --limit "$sess_limit" --wait-lock "$sess_wait" --acp --codex tool-rows >/dev/null 2>&1; then
+            if check_viewport_fits "$task_dir" "$fallback" "$req_h"; then
+                return 0
+            fi
+            "$native_evidence_bin" --task "$task_dir" stop >/dev/null 2>&1 || :
+        fi
+        warn "narrow fallback width ${fallback} also failed to fit ${fallback}x${req_h}"
+        return 1
+    fi
+    warn "narrow width ${target_w} failed to fit ${target_w}x${req_h}"
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# Local capture driver (invoked inside a held native slot, locally or on HOST)
+# ---------------------------------------------------------------------------
+
+run_capture_local() {
+    local task='' out='' commit_full='' round='quick' width=1500 height=900
+    local narrow_width=900 narrow_fallback=900 limit=900 wait_lock=1800
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+            --task) task=${2:-}; shift 2 || die '--task needs a directory' 2 ;;
+            --out) out=${2:-}; shift 2 || die '--out needs a directory' 2 ;;
+            --commit) commit_full=${2:-}; shift 2 || die '--commit needs a commit' 2 ;;
+            --round) round=${2:-}; shift 2 || die '--round needs quick or full' 2 ;;
+            --width) width=${2:-}; shift 2 || die '--width needs pixels' 2 ;;
+            --height) height=${2:-}; shift 2 || die '--height needs pixels' 2 ;;
+            --narrow-width) narrow_width=${2:-}; shift 2 || die '--narrow-width needs pixels' 2 ;;
+            --narrow-fallback) narrow_fallback=${2:-}; shift 2 || die '--narrow-fallback needs pixels' 2 ;;
+            --limit) limit=${2:-}; shift 2 || die '--limit needs seconds' 2 ;;
+            --wait-lock) wait_lock=${2:-}; shift 2 || die '--wait-lock needs seconds' 2 ;;
+            *) die "unknown internal capture option: $1" 2 ;;
+        esac
+    done
+    [ -n "$task" ] && [ -n "$out" ] && [ -n "$commit_full" ] ||
+        die '__capture-local requires --task, --out, and --commit' 2
+    refuse_inherited_authority
+
+    local commit10=${commit_full:0:10}
+    local gallery_dir="$out/$commit10"
+    mkdir -p -- "$gallery_dir"
+    # Remove prior captures so a quick run after a full run never mixes stale shots.
+    rm -f -- "$gallery_dir"/*.webp
+
+    local active_narrow_width=$narrow_width
+    local shots_taken=0
+
+    evidence() {
+        "$native_evidence_bin" --task "$task" "$@"
+    }
+
+    cleanup_local() {
+        local status=$?
+        trap - EXIT
+        "$native_evidence_bin" --task "$task" stop >/dev/null 2>&1 || :
+        exit "$status"
+    }
+    trap cleanup_local EXIT
+    trap 'exit 143' TERM INT HUP
+
+    park_pointer() {
+        evidence drive hover 1,1 >/dev/null 2>&1 || :
+    }
+
+    export_shot() {
+        local name=$1
+        local src="$task/shots/before-$name.webp"
+        if [ -f "$src" ]; then
+            cp -- "$src" "$gallery_dir/.$name.webp.tmp" &&
+                mv -f -- "$gallery_dir/.$name.webp.tmp" "$gallery_dir/$name.webp"
+            shots_taken=$((shots_taken + 1))
+        fi
+    }
+
+    take_shot() {
+        local name=$1
+        park_pointer
+        sleep 0.5
+        if evidence shot "$name" >/dev/null 2>&1; then
+            export_shot "$name"
+        else
+            warn "could not capture shot $name"
+        fi
+    }
+
+    take_shot_raw() {
+        local name=$1
+        sleep 0.5
+        if evidence shot "$name" >/dev/null 2>&1; then
+            export_shot "$name"
+        else
+            warn "could not capture shot $name"
+        fi
+    }
+
+    palette_open() {
+        local tries
+        for tries in 1 2 3; do
+            evidence drive key ctrl+shift+p >/dev/null 2>&1 || :
+            if evidence drive wait 'Search everything' --timeout 5 >/dev/null 2>&1; then
+                return 0
+            fi
+            evidence drive key Escape >/dev/null 2>&1 || :
+            sleep 1
+        done
+        return 1
+    }
+
+    palette_run() {
+        local query=$1
+        if palette_open; then
+            evidence drive type "$query" >/dev/null 2>&1 &&
+                evidence drive key Return >/dev/null 2>&1
+            sleep 1
+            return 0
+        fi
+        warn "command palette did not open for: $query"
+        return 1
+    }
+
+    locate_text() {
+        local pattern=$1
+        {
+            evidence drive observe 2>/dev/null | grep -E -- "$pattern" | tail -1 |
+                sed -E 's/^ *\[[a-z][0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
+                awk 'NF == 4 {printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}'
+        } || true
+    }
+
+    # Poll `drive observe` with extended regex (drive wait only accepts literals).
+    await_text() {
+        local pattern=$1 seconds=${2:-20} elapsed=0
+        while [ "$elapsed" -lt "$seconds" ]; do
+            if evidence drive observe 2>/dev/null | grep -qE -- "$pattern"; then
+                return 0
+            fi
+            sleep 1
+            elapsed=$((elapsed + 1))
+        done
+        return 1
+    }
+
+    clear_saved_seed() {
+        if [ -e "$task/fixture-seed" ]; then
+            require_fixture_home GALLERY_SEED "$task/fixture-seed"
+            rm -rf -- "$task/fixture-seed" "$task/fixture-seed.home"
+        fi
+    }
+
+    start_before() {
+        local req_w=$1 req_h=$2
+        shift 2
+        evidence start before --width "$req_w" --height "$req_h" \
+            --limit "$limit" --wait-lock "$wait_lock" "$@" >/dev/null
+    }
+
+    # Bootstrap a fresh fixture, apply settings.toml, and relaunch --keep-state
+    # so the app reads schema_version = 3 and app_theme on startup.
+    start_fresh_with_settings() {
+        local theme=$1
+        shift
+        start_before "$width" "$height" "$@"
+        write_settings "$task/fixture/config/cagents-development/settings.toml" "$theme" 1.0
+        evidence stop >/dev/null
+        start_before "$width" "$height" --keep-state "$@"
+    }
+
+    open_pr_list() {
+        evidence drive wait 'Worktrees' --timeout 30 >/dev/null 2>&1 || sleep 2
+        evidence drive key ctrl+shift+e >/dev/null 2>&1 || :
+        evidence drive wait 'Pull requests in project' --timeout 30 >/dev/null 2>&1 || sleep 2
+        evidence drive click 'Pull requests in project' >/dev/null 2>&1 || :
+        evidence drive wait 'Key the response cache' --timeout 30 >/dev/null 2>&1 || sleep 2
+    }
+
+    open_pr_57() {
+        evidence drive click 'Key the response cache' >/dev/null 2>&1 || :
+        sleep 2
+    }
+
+    # Capture core workspace surfaces in the given theme at standard width.
+    capture_workspace_surfaces() {
+        local theme=$1 full_pass=${2:-false}
+        local pt
+
+        take_shot "workspace-overview-${theme}-${width}"
+
+        if [ "$full_pass" = true ]; then
+            # Sidebar attention filter
+            if palette_run 'Filter'; then
+                sleep 1
+                take_shot "sidebar-attention-${theme}-${width}"
+                palette_run 'Filter' >/dev/null 2>&1 || evidence drive key Escape >/dev/null 2>&1 || :
+                sleep 1
+            fi
+        fi
+
+        # Channel with Claude + Codex chats
+        pt=$(locate_text 'Fix the token refresh race|token refresh')
+        if [ -n "$pt" ]; then
+            evidence drive click "$pt" >/dev/null 2>&1 || :
+            sleep 2
+        fi
+        take_shot "chat-channel-${theme}-${width}"
+
+        # Expanded tool cards
+        pt=$(locate_text 'Ran [0-9]+|used [0-9]+ tools|cargo test')
+        if [ -n "$pt" ]; then
+            evidence drive click "$pt" >/dev/null 2>&1 || :
+            sleep 1
+        fi
+        take_shot "chat-toolcards-${theme}-${width}"
+
+        if [ "$full_pass" = true ]; then
+            # In-chat Find
+            evidence drive key ctrl+f >/dev/null 2>&1 || :
+            sleep 0.5
+            evidence drive type 'token' >/dev/null 2>&1 || :
+            sleep 0.5
+            take_shot "chat-find-${theme}-${width}"
+            evidence drive key Escape >/dev/null 2>&1 || :
+            sleep 0.5
+
+            # Composer model, permissions, and account pickers
+            if palette_run 'Model' >/dev/null 2>&1; then
+                take_shot "composer-model-${theme}-${width}"
+                evidence drive key Escape >/dev/null 2>&1 || :
+                sleep 0.5
+            fi
+            if palette_run 'Permissions' >/dev/null 2>&1; then
+                take_shot "composer-permissions-${theme}-${width}"
+                evidence drive key Escape >/dev/null 2>&1 || :
+                sleep 0.5
+            fi
+            if palette_run 'Account' >/dev/null 2>&1; then
+                take_shot "composer-account-${theme}-${width}"
+                evidence drive key Escape >/dev/null 2>&1 || :
+                sleep 0.5
+            fi
+
+            # Capture hover & focus states while the chat channel is focused
+            # and before opening the secondary device window.
+            if [ "$round" = full ] && [ "$theme" = dark ]; then
+                pt=$(locate_text 'acme-api|billing-service|Fix the token')
+                if [ -n "$pt" ]; then
+                    evidence drive hover "$pt" >/dev/null 2>&1 || :
+                    take_shot_raw "sidebar-hover-dark-${width}"
+                fi
+                pt=$(locate_text 'Message')
+                if [ -n "$pt" ]; then
+                    evidence drive click "$pt" >/dev/null 2>&1 || :
+                    evidence drive type 'Draft follow-up note for review' >/dev/null 2>&1 || :
+                    take_shot "composer-focus-dark-${width}"
+                    evidence drive key ctrl+a >/dev/null 2>&1 || :
+                    evidence drive key BackSpace >/dev/null 2>&1 || :
+                    evidence drive key Escape >/dev/null 2>&1 || :
+                    sleep 0.5
+                fi
+            fi
+        fi
+
+        # Command palette
+        if palette_open; then
+            take_shot "palette-open-${theme}-${width}"
+            evidence drive key Escape >/dev/null 2>&1 || :
+            sleep 0.5
+        fi
+
+        if [ "$full_pass" = true ]; then
+            # New tab menu
+            pt=$(locate_text 'New tab|\+$')
+            if [ -n "$pt" ]; then
+                evidence drive click "$pt" >/dev/null 2>&1 || :
+                sleep 0.5
+                take_shot "newtab-menu-${theme}-${width}"
+                evidence drive key Escape >/dev/null 2>&1 || :
+                sleep 0.5
+            fi
+
+            # Resume chat
+            if palette_run 'Resume chat' >/dev/null 2>&1; then
+                sleep 1
+                take_shot "resume-list-${theme}-${width}"
+                evidence drive key Escape >/dev/null 2>&1 || :
+                sleep 0.5
+            fi
+        fi
+
+        # Terminal pane
+        evidence drive key ctrl+shift+t >/dev/null 2>&1 || :
+        sleep 2
+        take_shot "terminal-pane-${theme}-${width}"
+
+        # Editor pane
+        if palette_run 'New editor' >/dev/null 2>&1; then
+            sleep 1
+            take_shot "editor-pane-${theme}-${width}"
+        fi
+
+        # Diff pane
+        pt=$(locate_text 'Source control|src/api\.rs')
+        if [ -n "$pt" ]; then
+            evidence drive click "$pt" >/dev/null 2>&1 || :
+            sleep 1
+        fi
+        take_shot "diff-pane-${theme}-${width}"
+
+        # Worktrees pane
+        if palette_run 'Open worktrees' >/dev/null 2>&1; then
+            sleep 1
+            take_shot "worktrees-pane-${theme}-${width}"
+        fi
+
+        # Work board
+        if palette_run 'Open Work board' >/dev/null 2>&1; then
+            evidence drive wait 'In review' --timeout 20 >/dev/null 2>&1 || sleep 2
+            take_shot "workboard-lanes-${theme}-${width}"
+        fi
+
+        # Accounts pane
+        if palette_run 'Open Accounts' >/dev/null 2>&1; then
+            sleep 1
+            take_shot "accounts-pane-${theme}-${width}"
+        fi
+
+        # Settings pane
+        evidence drive key ctrl+comma >/dev/null 2>&1 || :
+        await_text 'Interface size|Appearance' 10 || sleep 1
+        take_shot "settings-pane-${theme}-${width}"
+
+        # Automations pane
+        if palette_run 'Automations' >/dev/null 2>&1; then
+            sleep 1
+            take_shot "automations-pane-${theme}-${width}"
+        fi
+
+        if [ "$full_pass" = true ]; then
+            # Statusbar accounts & devices menus
+            pt=$(locate_text 'Accounts|Personal|Work')
+            if [ -n "$pt" ]; then
+                evidence drive click "$pt" >/dev/null 2>&1 || :
+                sleep 0.5
+                take_shot "statusbar-accounts-${theme}-${width}"
+                evidence drive key Escape >/dev/null 2>&1 || :
+                sleep 0.5
+            fi
+            pt=$(locate_text 'This computer|build-server|Devices')
+            if [ -n "$pt" ]; then
+                evidence drive click "$pt" >/dev/null 2>&1 || :
+                sleep 0.5
+                take_shot "statusbar-devices-${theme}-${width}"
+                # Open build-server device window
+                pt=$(locate_text 'build-server')
+                if [ -n "$pt" ]; then
+                    evidence drive click "$pt" >/dev/null 2>&1 || :
+                    sleep 3
+                    take_shot "device-window-${theme}-${width}"
+                else
+                    evidence drive key Escape >/dev/null 2>&1 || :
+                fi
+            fi
+        fi
+    }
+
+    # --- Phase 1: First-run (unseeded empty workspace) ---
+    clear_saved_seed
+    start_fresh_with_settings dark
+    sleep 1
+    take_shot "firstrun-empty-dark-${width}"
+    if [ "$round" = full ]; then
+        evidence stop >/dev/null
+        write_settings "$task/fixture/config/cagents-development/settings.toml" light 1.0
+        start_before "$width" "$height" --keep-state
+        sleep 1
+        take_shot "firstrun-empty-light-${width}"
+    fi
+    evidence stop >/dev/null
+
+    # --- Phase 2: Main workspace (website profile + build-server device) ---
+    local now
+    now=$(date +%s)
+    evidence seed --side before --profile website --seed 4 --epoch "$now" >/dev/null
+    /usr/bin/python3 -I "$tool_root/tests/fixtures/website-scene.py" homes "$task/fixture"
+    evidence seed-device build-server --side before --profile build-server --seed 5 --epoch "$now" >/dev/null
+    write_settings "$task/fixture/config/cagents-development/settings.toml" dark 1.0
+    require_fixture_home GALLERY_DEVICES "$task/fixture/config/cagents-development/devices.json"
+    printf '%s\n' '{"devices":[{"name":"build-server","host":"build-server"}]}' \
+        >"$task/fixture/config/cagents-development/devices.json"
+    require_fixture_home GALLERY_STATS "$task/fixture/device-stats"
+    printf '%s\n' 'cpu=18,memory=42,disk=57' >"$task/fixture/device-stats"
+    evidence save-seed >/dev/null
+
+    start_before "$width" "$height" --acp --codex tool-rows
+    CAGENTS_EVIDENCE_TASK=$task CAGENTS_EVIDENCE_TOOL=$native_evidence_bin \
+        "$tool_root/tests/fixtures/website-scene.sh" live >/dev/null
+    CAGENTS_EVIDENCE_TASK=$task CAGENTS_EVIDENCE_TOOL=$native_evidence_bin \
+        "$tool_root/tests/fixtures/website-scene.sh" automations >/dev/null
+    # Restart keeping state so newly linked accounts and allowances appear.
+    evidence stop >/dev/null
+    start_before "$width" "$height" --keep-state --acp --codex tool-rows
+    sleep 2
+
+    capture_workspace_surfaces dark true
+
+    if [ "$round" = full ]; then
+        # Light theme (standard width)
+        evidence stop >/dev/null
+        write_settings "$task/fixture/config/cagents-development/settings.toml" light 1.0
+        start_before "$width" "$height" --keep-state --acp --codex tool-rows
+        sleep 2
+        capture_workspace_surfaces light false
+
+        # Scales 1.25 and 1.5
+        local scale tag
+        for scale in 1.25 1.5; do
+            tag=scale125
+            [ "$scale" = "1.25" ] || tag=scale150
+            evidence stop >/dev/null
+            write_settings "$task/fixture/config/cagents-development/settings.toml" dark "$scale"
+            start_before "$width" "$height" --keep-state --acp --codex tool-rows
+            sleep 2
+            take_shot "workspace-${tag}-dark-${width}"
+            evidence drive key ctrl+comma >/dev/null 2>&1 || :
+            sleep 1
+            take_shot "settings-${tag}-dark-${width}"
+        done
+
+        # Narrow layout (dark & light, automatic fallback if refused)
+        local pt
+        evidence stop >/dev/null
+        if start_narrow_session "$task" dark "$height" "$narrow_fallback" "$limit" "$wait_lock"; then
+            sleep 2
+            take_shot "workspace-narrow-dark-${active_narrow_width}"
+            pt=$(locate_text 'Fix the token refresh race|token refresh')
+            if [ -n "$pt" ]; then
+                evidence drive click "$pt" >/dev/null 2>&1 || :
+                sleep 1
+            fi
+            take_shot "chat-narrow-dark-${active_narrow_width}"
+            if palette_run 'Open Work board' >/dev/null 2>&1; then
+                sleep 1
+                take_shot "workboard-narrow-dark-${active_narrow_width}"
+            fi
+            evidence drive key ctrl+comma >/dev/null 2>&1 || :
+            sleep 1
+            take_shot "settings-narrow-dark-${active_narrow_width}"
+        fi
+        evidence stop >/dev/null
+        if start_narrow_session "$task" light "$height" "$narrow_fallback" "$limit" "$wait_lock"; then
+            sleep 2
+            take_shot "workspace-narrow-light-${active_narrow_width}"
+        fi
+    fi
+    evidence stop >/dev/null
+
+    # --- Phase 3: PR list & review (offline-review-cache.py) ---
+    clear_saved_seed
+    start_fresh_with_settings dark
+    evidence env /usr/bin/python3 -I "$tool_root/tests/fixtures/offline-review-cache.py" --live --website >/dev/null
+    evidence cli project open "$task/fixture/home/project" >/dev/null 2>&1 || :
+    open_pr_list
+    take_shot "pr-list-dark-${width}"
+    open_pr_57
+    take_shot "pr-review-dark-${width}"
+    if [ "$round" = full ]; then
+        evidence stop >/dev/null
+        write_settings "$task/fixture/config/cagents-development/settings.toml" light 1.0
+        start_before "$width" "$height" --keep-state
+        sleep 2
+        take_shot "pr-review-light-${width}"
+        # Offline cached review (GitHub unavailable)
+        evidence stop >/dev/null
+        start_fresh_with_settings dark
+        evidence env /usr/bin/python3 -I "$tool_root/tests/fixtures/offline-review-cache.py" >/dev/null
+        evidence cli project open "$task/fixture/home/project" >/dev/null 2>&1 || :
+        open_pr_list
+        open_pr_57
+        take_shot "pr-offline-dark-${width}"
+    fi
+    evidence stop >/dev/null
+
+    # --- Phase 4: Plan card & approval (plan-card-scene frames) ---
+    capture_plan_scene() {
+        local theme=$1 target_w=$2 state_prefix=${3:-}
+        local claude_dir="$task/fixture/home/.claude"
+        require_fixture_home CLAUDE_CONFIG_DIR "$claude_dir"
+        mkdir -p -- "$claude_dir"
+        rm -f -- "$claude_dir"/fixture-release.*
+        cp -- "$tool_root/tests/fixtures/plan-card-scene/frames.jsonl" "$claude_dir/fixture-frames.jsonl"
+        printf '%s\n' 'The total now rounds once. The tax export check and the changelog are next.' \
+            >"$claude_dir/fixture-reply.md"
+        printf '1\n' >"$claude_dir/fixture-first-turn-seconds"
+        evidence cli project open "$task/fixture/project" >/dev/null 2>&1 || :
+        sleep 1
+        evidence cli --json agent spawn --provider claude --model haiku --surface chat \
+            --repository "$task/fixture/project" --prompt 'Fix the invoice rounding drift.' >/dev/null 2>&1 || :
+        local attempt row
+        for attempt in $(seq 15); do
+            sleep 2
+            park_pointer
+            row=$(locate_text 'New channel|invoice|rounding drift')
+            if [ -n "$row" ]; then
+                evidence drive click "$row" >/dev/null 2>&1 || :
+                sleep 2
+                if evidence drive observe 2>/dev/null | grep -qE 'of 4|Reproduce the|rounding tests'; then
+                    break
+                fi
+            fi
+        done
+        if [ -n "$state_prefix" ]; then
+            take_shot "plan-${state_prefix}-${theme}-${target_w}"
+            : >"$claude_dir/fixture-release.working"
+            : >"$claude_dir/fixture-release.asked"
+            return 0
+        fi
+        take_shot "plan-working-${theme}-${target_w}"
+        if [ "$round" = full ] && [ "$theme" = dark ]; then
+            local card
+            card=$(locate_text 'Check the tax export')
+            if [ -n "$card" ]; then
+                evidence drive hover "$card" >/dev/null 2>&1 || :
+                take_shot_raw "plan-hover-${theme}-${target_w}"
+            fi
+        fi
+        : >"$claude_dir/fixture-release.working"
+        await_text 'git push|Push the rounding|Deny|Allow' 30 || sleep 3
+        take_shot "plan-approval-${theme}-${target_w}"
+        : >"$claude_dir/fixture-release.asked"
+    }
+
+    start_fresh_with_settings dark
+    capture_plan_scene dark "$width"
+    if [ "$round" = full ]; then
+        evidence stop >/dev/null
+        start_fresh_with_settings light
+        capture_plan_scene light "$width"
+        evidence stop >/dev/null
+        start_before "$width" "$height"
+        evidence stop >/dev/null
+        if start_narrow_session "$task" dark "$height" "$narrow_fallback" "$limit" "$wait_lock"; then
+            capture_plan_scene dark "$active_narrow_width" narrow
+        fi
+    fi
+    evidence stop >/dev/null
+
+    # --- Phase 5 (full only): Disconnected & rate-limit error states ---
+    if [ "$round" = full ]; then
+        # Disconnected account state
+        start_fresh_with_settings dark --codex usage-resets
+        CAGENTS_EVIDENCE_TASK=$task CAGENTS_EVIDENCE_TOOL=$native_evidence_bin \
+            "$tool_root/tests/fixtures/usage-reset-scene.sh" seed >/dev/null 2>&1 || :
+        CAGENTS_EVIDENCE_TASK=$task CAGENTS_EVIDENCE_TOOL=$native_evidence_bin \
+            "$tool_root/tests/fixtures/usage-reset-scene.sh" serve >/dev/null 2>&1 || :
+        CAGENTS_EVIDENCE_TASK=$task CAGENTS_EVIDENCE_TOOL=$native_evidence_bin \
+            "$tool_root/tests/fixtures/usage-reset-scene.sh" mode claude disconnect >/dev/null 2>&1 || :
+        if palette_run 'Open Accounts' >/dev/null 2>&1; then
+            sleep 2
+            take_shot "accounts-disconnected-dark-${width}"
+        fi
+        evidence stop >/dev/null
+
+        # Work board GraphQL rate-limit error state
+        start_fresh_with_settings dark
+        local projects_json project_path
+        projects_json=$(evidence env /usr/bin/python3 -I "$tool_root/tests/fixtures/work-board-projects.py" 2>/dev/null) || projects_json=''
+        if [ -n "$projects_json" ]; then
+            while IFS= read -r project_path; do
+                [ -z "$project_path" ] || evidence cli project open "$project_path" >/dev/null 2>&1 || :
+            done < <(/usr/bin/python3 -I -c 'import json, sys; print("\n".join(json.load(sys.stdin).get("projects", [])))' <<<"$projects_json")
+            if palette_run 'Open Work board' >/dev/null 2>&1; then
+                evidence drive wait 'In review' --timeout 30 >/dev/null 2>&1 || sleep 3
+                evidence env /usr/bin/python3 -I "$tool_root/tests/fixtures/work-board-projects.py" rate-limit >/dev/null 2>&1 || :
+                evidence cli work --all --fresh >/dev/null 2>&1 || :
+                sleep 3
+                take_shot "workboard-ratelimit-dark-${width}"
+            fi
+        fi
+        evidence stop >/dev/null
+    fi
+
+    render_index "$gallery_dir" "$commit_full" "$round"
+    if [ "$shots_taken" -eq 0 ]; then
+        die "no screenshots were captured into $gallery_dir" 1
+    fi
+    printf 'captured %s screenshots in %s\n' "$shots_taken" "$gallery_dir"
+}
+
+# ---------------------------------------------------------------------------
+# Internal subcommands (for remote orchestration and contract tests)
+# ---------------------------------------------------------------------------
+
+case ${1:-} in
+    __write-settings)
+        [ "$#" -ge 3 ] && [ "$#" -le 4 ] || die 'usage: __write-settings FILE THEME [SCALE]' 2
+        write_settings "$2" "$3" "${4:-1.0}"
+        exit 0
+        ;;
+    __render-index)
+        [ "$#" -ge 3 ] && [ "$#" -le 4 ] || die 'usage: __render-index GALLERY_DIR COMMIT_FULL [ROUND]' 2
+        render_index "$2" "$3" "${4:-quick}"
+        exit 0
+        ;;
+    __capture-local)
+        shift
+        run_capture_local "$@"
+        exit 0
+        ;;
+    __start-narrow)
+        shift
+        narrow_task='' narrow_theme='dark' narrow_req=900 narrow_fb=900 narrow_h=900 narrow_repeat=1
+        while [ "$#" -gt 0 ]; do
+            case $1 in
+                --task) narrow_task=${2:-}; shift 2 || die '--task needs a directory' 2 ;;
+                --theme) narrow_theme=${2:-}; shift 2 || die '--theme needs dark or light' 2 ;;
+                --narrow-width) narrow_req=${2:-}; shift 2 || die '--narrow-width needs pixels' 2 ;;
+                --narrow-fallback) narrow_fb=${2:-}; shift 2 || die '--narrow-fallback needs pixels' 2 ;;
+                --height) narrow_h=${2:-}; shift 2 || die '--height needs pixels' 2 ;;
+                --repeat) narrow_repeat=${2:-}; shift 2 || die '--repeat needs a count' 2 ;;
+                *) die "unknown __start-narrow option: $1" 2 ;;
+            esac
+        done
+        [ -n "$narrow_task" ] || die '__start-narrow requires --task' 2
+        active_narrow_width=$narrow_req
+        for _ in $(seq "$narrow_repeat"); do
+            start_narrow_session "$narrow_task" "$narrow_theme" "$narrow_h" "$narrow_fb" 900 1800 || exit 1
+            printf '%s\n' "$active_narrow_width"
+            "$native_evidence_bin" --task "$narrow_task" stop >/dev/null 2>&1 || :
+        done
+        exit 0
+        ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Public CLI parsing
+# ---------------------------------------------------------------------------
+
+commit='HEAD'
+out=''
+remote=''
+round='quick'
+task_arg=''
+width=1500
+height=900
+narrow_width=900
+narrow_fallback=900
+wait_lock=1800
+limit=900
+dry_run=false
+list_shots=false
+
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --commit)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || die '--commit needs a Git ref or commit' 2
+            commit=$2; shift 2 ;;
+        --out)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || die '--out needs a directory' 2
+            out=$2; shift 2 ;;
+        --remote)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || die '--remote needs a host' 2
+            remote=$2; shift 2 ;;
+        --round)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || die '--round needs quick or full' 2
+            round=$2; shift 2 ;;
+        --task)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || die '--task needs a directory' 2
+            task_arg=$2; shift 2 ;;
+        --width)
+            [ "$#" -ge 2 ] || die '--width needs pixels' 2
+            width=$2; shift 2 ;;
+        --height)
+            [ "$#" -ge 2 ] || die '--height needs pixels' 2
+            height=$2; shift 2 ;;
+        --narrow-width)
+            [ "$#" -ge 2 ] || die '--narrow-width needs pixels' 2
+            narrow_width=$2; shift 2 ;;
+        --narrow-fallback)
+            [ "$#" -ge 2 ] || die '--narrow-fallback needs pixels' 2
+            narrow_fallback=$2; shift 2 ;;
+        --wait-lock)
+            [ "$#" -ge 2 ] || die '--wait-lock needs seconds' 2
+            wait_lock=$2; shift 2 ;;
+        --limit)
+            [ "$#" -ge 2 ] || die '--limit needs seconds' 2
+            limit=$2; shift 2 ;;
+        --dry-run) dry_run=true; shift ;;
+        --list-shots) list_shots=true; shift ;;
+        --help | -h) usage; exit 0 ;;
+        *) die "unknown option: $1" 2 ;;
+    esac
+done
+
+case $round in
+    quick | full) ;;
+    *) die "--round must be quick or full: $round" 2 ;;
+esac
+validate_positive_int --width "$width"
+validate_positive_int --height "$height"
+validate_positive_int --narrow-width "$narrow_width"
+validate_positive_int --narrow-fallback "$narrow_fallback"
+validate_nonneg_int --wait-lock "$wait_lock"
+validate_positive_int --limit "$limit"
+[ "$limit" -le 1800 ] || die '--limit must be between 1 and 1800 seconds' 2
+if [ -n "$remote" ]; then
+    [[ $remote =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ ]] || die "unsupported remote host: $remote" 2
+fi
+
+if [ "$list_shots" = true ]; then
+    emit_shot_manifest "$round" "$width" "$narrow_width"
+    exit 0
+fi
+
+[ -n "$out" ] || die '--out DIR is required (or pass --list-shots)' 2
+out=$(realpath -m -- "$(expand_tilde "$out")")
+
+commit_full=$(git -C "$tool_root" rev-parse --verify --quiet "${commit}^{commit}") ||
+    die "cannot resolve commit: $commit" 2
+commit10=${commit_full:0:10}
+gallery_dir="$out/$commit10"
+
+task=$(resolve_and_validate_task "$task_arg" "$remote" "$commit10")
+task_name=${task##*/}
+
+# Compute remote repository path the same way native-evidence-remote does.
+remote_repository=${CAGENTS_EVIDENCE_REMOTE_REPOSITORY:-}
+if [ -z "$remote_repository" ]; then
+    common_git=$(git -C "$tool_root" rev-parse --path-format=absolute --git-common-dir) ||
+        die "cannot determine repository root for $tool_root"
+    remote_repository=${common_git%/.git}
+fi
+
+if [ "$dry_run" = true ]; then
+    mapfile -t planned_shots < <(emit_shot_manifest "$round" "$width" "$narrow_width")
+    cat <<PLAN
+mode: $([ -n "$remote" ] && printf 'remote (%s)' "$remote" || printf 'local')
+commit: $commit_full
+commit10: $commit10
+round: $round
+width: $width
+height: $height
+narrow_width: $narrow_width (fallback: $narrow_fallback)
+task: $task
+out: $gallery_dir
+index: $gallery_dir/index.md
+shots: ${#planned_shots[@]}
+PLAN
+    if [ -n "$remote" ]; then
+        printf 'step 1 (build): %s --remote %s --task %s build before %s\n' \
+            "$native_evidence_bin" "$remote" "$task" "$commit_full"
+        printf 'step 2 (capture): ssh %s (wrapped in native_slots.py run --wait %s %s)\n' \
+            "$remote" "$wait_lock" "$native_lock"
+        printf 'step 3 (fetch): scp %s:.local/state/cev/%s/gallery-out/%s/*.webp %s/\n' \
+            "$remote" "$task_name" "$commit10" "$gallery_dir"
+        printf 'step 4 (index): render %s/index.md\n' "$gallery_dir"
+    else
+        printf 'step 1 (build): %s --task %s build before <checkout-at-%s>\n' \
+            "$native_evidence_bin" "$task" "$commit10"
+        printf 'step 2 (capture): /usr/bin/python3 -I %s/scripts/native_slots.py run --wait %s %s -- %s __capture-local ...\n' \
+            "$tool_root" "$wait_lock" "$native_lock" "$self"
+        printf 'step 3 (index): render %s/index.md\n' "$gallery_dir"
+    fi
+    printf 'manifest:\n'
+    printf '  %s\n' "${planned_shots[@]}"
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Remote execution (--remote HOST)
+# ---------------------------------------------------------------------------
+
+if [ -n "$remote" ]; then
+    mkdir -p -- "$gallery_dir"
+
+    ssh_opts=(
+        -o BatchMode=yes
+        -o ConnectTimeout=10
+        -o TCPKeepAlive=yes
+        -o ServerAliveInterval=15
+        -o ServerAliveCountMax=4
+        -o ControlMaster=no
+        -o ControlPath=none
+        -o ForkAfterAuthentication=no
+    )
+    scp_opts=(
+        -o BatchMode=yes
+        -o ConnectTimeout=10
+        -o ControlMaster=no
+        -o ControlPath=none
+    )
+
+    # 1. Build (or reuse sentinel prebuilt executables) for `before` at COMMIT.
+    "$native_evidence_bin" --remote "$remote" --task "$task" build before "$commit_full"
+
+    # 2. Run capture driver on HOST over plain SSH wrapped in native_slots.py run.
+    ssh "${ssh_opts[@]}" "$remote" bash -s <<REMOTE_SCRIPT
+set -euo pipefail
+unset CAGENTS_EVIDENCE_REMOTE CAGENTS_EVIDENCE_TASK
+repository=$(printf '%q' "$remote_repository")
+task_name=$(printf '%q' "$task_name")
+commit_full=$(printf '%q' "$commit_full")
+round=$(printf '%q' "$round")
+width=$(printf '%q' "$width")
+height=$(printf '%q' "$height")
+narrow_width=$(printf '%q' "$narrow_width")
+narrow_fallback=$(printf '%q' "$narrow_fallback")
+limit=$(printf '%q' "$limit")
+wait_lock=$(printf '%q' "$wait_lock")
+native_lock=\${CAGENTS_EVIDENCE_NATIVE_LOCK:-/var/tmp/cagents-fw16-native.lock}
+remote_task="\$HOME/.local/state/cev/\$task_name"
+remote_tool="\$repository/.worktrees/cev-\$task_name-tool"
+remote_out="\$remote_task/gallery-out"
+
+cleanup_remote() {
+    local status=\$?
+    trap - EXIT
+    if [ -x "\$remote_tool/scripts/native-evidence" ]; then
+        "\$remote_tool/scripts/native-evidence" --task "\$remote_task" stop >/dev/null 2>&1 || :
+    fi
+    exit "\$status"
+}
+trap cleanup_remote EXIT
+trap 'exit 143' TERM INT HUP
+
+/usr/bin/python3 -I "\$remote_tool/scripts/native_slots.py" run \
+    --wait "\$wait_lock" "\$native_lock" -- \
+    "\$remote_tool/scripts/capture-gallery" __capture-local \
+        --task "\$remote_task" \
+        --out "\$remote_out" \
+        --commit "\$commit_full" \
+        --round "\$round" \
+        --width "\$width" \
+        --height "\$height" \
+        --narrow-width "\$narrow_width" \
+        --narrow-fallback "\$narrow_fallback" \
+        --limit "\$limit" \
+        --wait-lock "\$wait_lock"
+REMOTE_SCRIPT
+
+    # 3. Clear stale captures locally and copy fresh .webp files into OUT/<COMMIT10>/.
+    rm -f -- "$gallery_dir"/*.webp
+    scp "${scp_opts[@]}" -- "$remote:.local/state/cev/$task_name/gallery-out/$commit10/*.webp" "$gallery_dir/"
+
+    # 4. Generate OUT/<COMMIT10>/index.md from the fetched .webp files.
+    render_index "$gallery_dir" "$commit_full" "$round"
+    printf 'gallery ready: %s/index.md\n' "$gallery_dir"
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Local execution (on a genuine User shell, such as directly on the build host)
+# ---------------------------------------------------------------------------
+
+refuse_inherited_authority
+mkdir -p -- "$gallery_dir"
+
+temp_checkout=''
+cleanup_main() {
+    local status=$?
+    trap - EXIT
+    "$native_evidence_bin" --task "$task" stop >/dev/null 2>&1 || :
+    if [ -n "$temp_checkout" ] && [ -d "$temp_checkout" ]; then
+        git -C "$tool_root" worktree remove --force "$temp_checkout" >/dev/null 2>&1 || rm -rf -- "$temp_checkout" || :
+    fi
+    exit "$status"
+}
+trap cleanup_main EXIT
+trap 'exit 143' TERM INT HUP
+
+build_checkout=$tool_root
+if [ "$(git -C "$tool_root" rev-parse HEAD)" != "$commit_full" ] ||
+    [ -n "$(git -C "$tool_root" status --porcelain=v1)" ]; then
+    temp_checkout=$(mktemp -d -- "${TMPDIR:-/var/tmp}/cagents-gallery-co.XXXXXXXX")
+    git -C "$tool_root" worktree add --quiet --force --detach "$temp_checkout" "$commit_full"
+    if [ -e "$temp_checkout/mise.toml" ] && command -v mise >/dev/null 2>&1; then
+        mise trust --quiet "$temp_checkout/mise.toml" >/dev/null 2>&1 || :
+    fi
+    build_checkout=$temp_checkout
+fi
+
+# 1. Build (or reuse sentinel prebuilt executables) for `before` at COMMIT.
+"$native_evidence_bin" --task "$task" build before "$build_checkout"
+
+# 2. Hold one native slot for all sequential capture phases.
+slot_wrapper=()
+if [ -z "${CAGENTS_EVIDENCE_SLOT_FD:-}" ]; then
+    slot_wrapper=(/usr/bin/python3 -I "$tool_root/scripts/native_slots.py" run --wait "$wait_lock" "$native_lock" --)
+fi
+"${slot_wrapper[@]}" "$self" __capture-local \
+    --task "$task" \
+    --out "$out" \
+    --commit "$commit_full" \
+    --round "$round" \
+    --width "$width" \
+    --height "$height" \
+    --narrow-width "$narrow_width" \
+    --narrow-fallback "$narrow_fallback" \
+    --limit "$limit" \
+    --wait-lock "$wait_lock"
+
+printf 'gallery ready: %s/index.md\n' "$gallery_dir"
+exit 0
+}

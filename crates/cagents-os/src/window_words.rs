@@ -4,9 +4,9 @@
 //! program of the window itself, or a keeper that outlives them both. Neither
 //! end asks which of them it speaks with.
 //!
-//! One JSON object per line over a socket pair. The two ends may be of
-//! different versions, so what an end doesn't know it skips, a line that can't
-//! be read included, and a word is only ever added.
+//! One JSON object per line over a socket pair, each with one word. The two
+//! ends may be of different versions, so what an end doesn't know it skips, a
+//! line that can't be read included, and words and fields are only ever added.
 
 use std::{
     collections::VecDeque,
@@ -25,8 +25,8 @@ use serde_json::Value;
 
 use crate::descriptor_frame::{ANCILLARY_BYTES, receive_now, send_with_fds_until};
 
-/// `WAYLAND,WORDS`: two inherited descriptors, the first empty without a
-/// keeper.
+/// `WAYLAND,WORDS`: two inherited sockets, the first empty without a keeper.
+/// What a later version puts behind them is skipped.
 pub const VARIABLE: &str = "CAGENTS_WINDOW_KEEPER";
 
 /// Set for a window's program that is started again because the next one
@@ -34,10 +34,10 @@ pub const VARIABLE: &str = "CAGENTS_WINDOW_KEEPER";
 /// follow once more.
 pub const TRIED: &str = "CAGENTS_WINDOW_TRIED";
 
-/// More than any window has to say at once.
-const MOST_BYTES: usize = 64 << 20;
+/// More than any window has to say at once. An end that hears more hangs up.
+pub const MOST_BYTES: usize = 64 << 20;
 /// How long the other end may take to read what it is told.
-const PATIENCE: Duration = Duration::from_secs(2);
+const PATIENCE: Duration = Duration::from_secs(5);
 
 /// What only the memory of a window's program holds, by name. Whoever reads
 /// one takes a missing fact for an unknown one.
@@ -100,110 +100,62 @@ pub enum Word {
     Failed(String),
 }
 
-/// How a word travels.
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
-struct Line {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    window: Option<Window>,
-    #[serde(skip_serializing_if = "is_false")]
-    closing: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    replace: Option<Program>,
-    #[serde(skip_serializing_if = "is_false")]
-    withdraw: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    ready: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cant: Option<String>,
-    #[serde(skip_serializing_if = "is_false")]
-    show: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    let_go: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    gone: Option<Facts>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    yours: Option<Facts>,
-    #[serde(skip_serializing_if = "is_false")]
-    end: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    stay: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    leave: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    failed: Option<String>,
-    /// How many descriptors come with this line. Where in the stream they
-    /// arrive differs between systems, but not their order.
-    #[serde(skip_serializing_if = "is_zero")]
-    descriptors: usize,
-}
+/// How many descriptors come with a line. Where in the stream they arrive
+/// differs between systems, but not their order.
+const DESCRIPTORS: &str = "descriptors";
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_false(value: &bool) -> bool {
-    !value
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_zero(value: &usize) -> bool {
-    *value == 0
-}
-
-impl From<Word> for Line {
-    fn from(word: Word) -> Self {
-        let mut line = Self::default();
-        match word {
-            Word::Window(window) => line.window = Some(window),
-            Word::Closing => line.closing = true,
-            Word::Replace(program) => line.replace = Some(program),
-            Word::Withdraw => line.withdraw = true,
-            Word::Ready => line.ready = true,
-            Word::Cant(why) => line.cant = Some(why),
-            Word::Show => line.show = true,
-            Word::LetGo => line.let_go = true,
-            Word::Gone(facts) => line.gone = Some(facts),
-            Word::Yours(facts) => line.yours = Some(facts),
-            Word::End => line.end = true,
-            Word::Stay => line.stay = true,
-            Word::Leave => line.leave = true,
-            Word::Failed(why) => line.failed = Some(why),
-        }
-        line
+impl Word {
+    /// The name this word travels under, and what goes with it.
+    fn written(self) -> serde_json::Result<(&'static str, Value)> {
+        Ok(match self {
+            Self::Window(window) => ("window", serde_json::to_value(window)?),
+            Self::Closing => ("closing", true.into()),
+            Self::Replace(program) => ("replace", serde_json::to_value(program)?),
+            Self::Withdraw => ("withdraw", true.into()),
+            Self::Ready => ("ready", true.into()),
+            Self::Cant(why) => ("cant", why.into()),
+            Self::Show => ("show", true.into()),
+            Self::LetGo => ("let_go", true.into()),
+            Self::Gone(facts) => ("gone", facts.into()),
+            Self::Yours(facts) => ("yours", facts.into()),
+            Self::End => ("end", true.into()),
+            Self::Stay => ("stay", true.into()),
+            Self::Leave => ("leave", true.into()),
+            Self::Failed(why) => ("failed", why.into()),
+        })
     }
-}
 
-impl Line {
-    fn word(self) -> Option<Word> {
-        Some(match self {
-            Self {
-                window: Some(window),
-                ..
-            } => Word::Window(window),
-            Self { closing: true, .. } => Word::Closing,
-            Self {
-                replace: Some(program),
-                ..
-            } => Word::Replace(program),
-            Self { withdraw: true, .. } => Word::Withdraw,
-            Self { ready: true, .. } => Word::Ready,
-            Self {
-                cant: Some(why), ..
-            } => Word::Cant(why),
-            Self { show: true, .. } => Word::Show,
-            Self { let_go: true, .. } => Word::LetGo,
-            Self {
-                gone: Some(facts), ..
-            } => Word::Gone(facts),
-            Self {
-                yours: Some(facts), ..
-            } => Word::Yours(facts),
-            Self { end: true, .. } => Word::End,
-            Self { stay: true, .. } => Word::Stay,
-            Self { leave: true, .. } => Word::Leave,
-            Self {
-                failed: Some(why), ..
-            } => Word::Failed(why),
+    /// [`Self::written`] read again, unless this version doesn't know it.
+    fn read(name: &str, value: Value) -> Option<Self> {
+        Some(match (name, value) {
+            ("window", window) => Self::Window(serde_json::from_value(window).ok()?),
+            ("closing", Value::Bool(true)) => Self::Closing,
+            ("replace", program) => Self::Replace(serde_json::from_value(program).ok()?),
+            ("withdraw", Value::Bool(true)) => Self::Withdraw,
+            ("ready", Value::Bool(true)) => Self::Ready,
+            ("cant", Value::String(why)) => Self::Cant(why),
+            ("show", Value::Bool(true)) => Self::Show,
+            ("let_go", Value::Bool(true)) => Self::LetGo,
+            ("gone", Value::Object(facts)) => Self::Gone(facts),
+            ("yours", Value::Object(facts)) => Self::Yours(facts),
+            ("end", Value::Bool(true)) => Self::End,
+            ("stay", Value::Bool(true)) => Self::Stay,
+            ("leave", Value::Bool(true)) => Self::Leave,
+            ("failed", Value::String(why)) => Self::Failed(why),
             _ => return None,
         })
+    }
+
+    fn line(self, descriptors: usize) -> serde_json::Result<Vec<u8>> {
+        let (name, value) = self.written()?;
+        let mut line = Facts::new();
+        line.insert(name.to_owned(), value);
+        if descriptors > 0 {
+            line.insert(DESCRIPTORS.to_owned(), descriptors.into());
+        }
+        let mut bytes = serde_json::to_vec(&line)?;
+        bytes.push(b'\n');
+        Ok(bytes)
     }
 }
 
@@ -223,18 +175,29 @@ impl Speaker {
     }
 
     /// [`Self::say`], with `descriptors` for the other end to own.
+    ///
+    /// Where a word can't be said the conversation is over, as half of one may
+    /// have arrived. Only a word of more than [`MOST_BYTES`] is refused and
+    /// nothing else happens.
     pub fn say_with(&self, word: Word, descriptors: &[BorrowedFd<'_>]) -> io::Result<()> {
-        let mut bytes = serde_json::to_vec(&Line {
-            descriptors: descriptors.len(),
-            ..word.into()
-        })?;
-        bytes.push(b'\n');
+        let bytes = word.line(descriptors.len())?;
+        if bytes.len() > MOST_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a window has too much to say",
+            ));
+        }
         let socket = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        send_with_fds_until(&socket, &bytes, descriptors, Instant::now() + PATIENCE)
-            .map_err(io::Error::other)
+        send_with_fds_until(&socket, &bytes, descriptors, Instant::now() + PATIENCE).map_err(
+            |error| {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+                io::Error::other(error)
+            },
+        )
     }
 
-    /// This end of the conversation, for another process to go on with.
+    /// This end of the conversation, for another process to go on with. What a
+    /// [`Listener`] has read by then, heard or not, stays with it.
     pub fn share(&self) -> io::Result<UnixStream> {
         let socket = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
         socket.try_clone()
@@ -289,7 +252,8 @@ pub fn on(socket: UnixStream) -> io::Result<(Speaker, Listener)> {
 }
 
 impl Listener {
-    /// Waits for the next word, until `deadline` where there is one.
+    /// Waits for the next word, until `deadline` where there is one. A word
+    /// that has arrived is heard after it too.
     pub fn hear(&mut self, deadline: Option<Instant>) -> Heard {
         loop {
             if let Some((word, descriptors)) = self.next_word() {
@@ -298,9 +262,12 @@ impl Listener {
             if self.ended {
                 return Heard::End;
             }
+            if self.read() {
+                continue;
+            }
             match crate::descriptor::wait_for_activity(self.socket.as_fd(), libc::POLLIN, deadline)
             {
-                Ok(true) => self.read(),
+                Ok(true) => {}
                 Ok(false) => return Heard::Nothing,
                 Err(error) => {
                     tracing::warn!(%error, "could not wait for a window's words");
@@ -318,17 +285,25 @@ impl Listener {
         {
             let line: Vec<u8> = self.unread.drain(..=self.searched + more).collect();
             self.searched = 0;
-            // A field may have changed its shape in a way this end can't read.
-            let line: Line = match serde_json::from_slice(&line) {
+            let mut line: Facts = match serde_json::from_slice(&line) {
                 Ok(line) => line,
                 Err(error) => {
                     tracing::warn!(%error, "skipped what a window said");
                     continue;
                 }
             };
-            let count = line.descriptors.min(self.descriptors.len());
+            // Also those of a word this end doesn't know, or the next word
+            // would get them.
+            let count = line
+                .remove(DESCRIPTORS)
+                .and_then(|count| usize::try_from(count.as_u64()?).ok())
+                .unwrap_or(0)
+                .min(self.descriptors.len());
             let descriptors = self.descriptors.drain(..count).collect();
-            if let Some(word) = line.word() {
+            let word = line
+                .into_iter()
+                .find_map(|(name, value)| Word::read(&name, value));
+            if let Some(word) = word {
                 return Some((word, descriptors));
             }
         }
@@ -336,13 +311,14 @@ impl Listener {
         None
     }
 
-    fn read(&mut self) {
+    /// Takes in what has arrived, and whether anything had.
+    fn read(&mut self) -> bool {
         let mut buffer = [0; 16 * 1024];
         let mut descriptors = Vec::new();
         let read = receive_now(&self.socket, &mut buffer, &mut descriptors, ANCILLARY_BYTES);
         self.descriptors.extend(descriptors);
         match read {
-            Ok(None) => {}
+            Ok(None) => return false,
             Ok(Some(0)) => self.ended = true,
             Ok(Some(count)) => {
                 self.unread.extend_from_slice(&buffer[..count]);
@@ -357,6 +333,7 @@ impl Listener {
                 self.ended = true;
             }
         }
+        true
     }
 }
 
@@ -386,35 +363,50 @@ impl Inherited {
             value
         };
         let tried = take(TRIED).and_then(|run| run.parse().ok());
-        let Some((wayland, words)) = take(VARIABLE).as_deref().and_then(numbers) else {
-            return Self {
-                tried,
-                ..Self::default()
-            };
+        let (wayland, words) = take(VARIABLE).as_deref().map(numbers).unwrap_or_default();
+        // A number that isn't a socket was meant for another program.
+        let adopt = |number: Option<RawFd>| {
+            number
+                .filter(|&number| is_stream_socket(number))
+                // SAFETY: whoever started this process opened it for it, and
+                // the variable that names it is gone.
+                .map(|number| unsafe { owned(number) })
         };
         Self {
+            wayland: adopt(wayland),
+            words: adopt(words).map(UnixStream::from),
             tried,
-            // SAFETY: whoever started this process opened them for it, and
-            // the variable that names them is gone.
-            wayland: wayland.map(|number| unsafe { owned(number) }),
-            words: words
-                .filter(|&number| crate::descriptor::validate_connected_unix_stream(number).is_ok())
-                .map(|number| UnixStream::from(unsafe { owned(number) })),
         }
     }
 }
 
-/// The two numbers of [`VARIABLE`], each of which may be empty.
-fn numbers(value: &str) -> Option<(Option<RawFd>, Option<RawFd>)> {
-    let (wayland, words) = value.split_once(',')?;
-    let number = |text: &str| {
-        if text.is_empty() {
-            Some(None)
-        } else {
-            text.parse().ok().filter(|&number| number > 2).map(Some)
-        }
+/// The two numbers of [`VARIABLE`], each of which may be missing.
+fn numbers(value: &str) -> (Option<RawFd>, Option<RawFd>) {
+    let mut numbers = value
+        .split(',')
+        .map(|number| number.parse().ok().filter(|&number: &RawFd| number > 2));
+    let wayland = numbers.next().flatten();
+    let words = numbers.next().flatten();
+    // One descriptor can't have two owners.
+    (wayland.filter(|_| wayland != words), words)
+}
+
+/// Whether `number` is an open stream socket. Its other end may be gone, with
+/// words that arrived before.
+fn is_stream_socket(number: RawFd) -> bool {
+    let mut kind: libc::c_int = 0;
+    let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `kind` and its length are writable for this call.
+    let answer = unsafe {
+        libc::getsockopt(
+            number,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&raw mut kind).cast(),
+            &mut length,
+        )
     };
-    Some((number(wayland)?, number(words)?))
+    answer == 0 && kind == libc::SOCK_STREAM
 }
 
 /// # Safety
@@ -430,6 +422,10 @@ unsafe fn owned(number: RawFd) -> OwnedFd {
 
 /// Lets `command` inherit `words`, and tells it so. `command` must close every
 /// other descriptor before this hook runs, or none.
+///
+/// Start `command` once, as two programs would take each other's words, and
+/// drop it then: as long as it lives the other end doesn't hear the program's
+/// end.
 pub fn inherit(command: &mut std::process::Command, words: UnixStream) {
     use std::os::unix::process::CommandExt as _;
 
@@ -498,7 +494,11 @@ mod tests {
         let (_, mut listener) = on(there).unwrap();
         for word in words {
             speaker.say(word.clone()).unwrap();
-            assert_eq!(heard(&mut listener).0, word);
+            // It has arrived, so no time is needed to hear it.
+            assert!(
+                matches!(listener.hear(Some(Instant::now())), Heard::Word(heard, _) if heard == word),
+                "{word:?}"
+            );
         }
         assert!(matches!(
             listener.hear(Some(Instant::now())),
@@ -506,12 +506,21 @@ mod tests {
         ));
     }
 
-    /// The words of version 0.2.20, which every later version must read.
+    /// The words of version 0.2.20, which every later version must read, and
+    /// write for as long as a window of that version may be the other end.
     #[test]
-    fn the_first_words_stay_readable() {
+    fn the_first_words_stay_as_they_are() {
         let (mut here, there) = pair().unwrap();
         let (_, mut listener) = on(there).unwrap();
         for (line, word) in [
+            (
+                r#"{"window":{"slot":"primary","arguments":["--window","primary"],"follows":41}}"#,
+                Word::Window(Window {
+                    slot: "primary".into(),
+                    arguments: vec!["--window".into(), "primary".into()],
+                    follows: Some(41),
+                }),
+            ),
             (
                 r#"{"window":{"slot":"window-2"}}"#,
                 Word::Window(Window {
@@ -541,7 +550,13 @@ mod tests {
         ] {
             writeln!(here, "{line}").unwrap();
             assert_eq!(heard(&mut listener).0, word, "{line}");
+            let object = |text: &[u8]| serde_json::from_slice::<Value>(text).unwrap();
+            assert_eq!(object(&word.line(0).unwrap()), object(line.as_bytes()));
         }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&Word::Ready.line(2).unwrap()).unwrap(),
+            serde_json::json!({"ready": true, "descriptors": 2})
+        );
     }
 
     #[test]
@@ -606,6 +621,15 @@ mod tests {
             .say_with(Word::Show, &[second_end.as_fd(), first_end.as_fd()])
             .unwrap();
         speaker.say(Word::Closing).unwrap();
+        // Words that this version can't read had their own.
+        for unknown in [
+            &b"{\"dance\":true,\"descriptors\":1}\n"[..],
+            b"{\"gone\":[\"another shape\"],\"descriptors\":1}\n",
+        ] {
+            let socket = speaker.share().unwrap();
+            send_with_fds_until(&socket, unknown, &[first_end.as_fd()], soon().unwrap()).unwrap();
+        }
+        speaker.say_with(Word::End, &[second_end.as_fd()]).unwrap();
         drop((first_end, second_end));
 
         assert_eq!(heard(&mut listener).1.len(), 0);
@@ -616,35 +640,77 @@ mod tests {
         assert_eq!(word, Word::Show);
         assert_eq!(of_show.len(), 2);
         assert_eq!(heard(&mut listener).1.len(), 0);
+        let (word, mut of_end) = heard(&mut listener);
+        assert_eq!(word, Word::End);
+        assert_eq!(of_end.len(), 1);
 
         UnixStream::from(of_gone.remove(0)).write_all(b"1").unwrap();
         UnixStream::from(of_show.remove(0)).write_all(b"2").unwrap();
+        UnixStream::from(of_end.remove(0)).write_all(b"3").unwrap();
         let mut byte = [0];
         first.read_exact(&mut byte).unwrap();
         assert_eq!(&byte, b"1");
         second.read_exact(&mut byte).unwrap();
         assert_eq!(&byte, b"2");
+        second.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"3");
+        drop(of_show);
+        // Nobody holds what came with the unknown words.
+        assert_eq!(first.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_word_that_is_too_large_is_refused_whole() {
+        let (here, there) = pair().unwrap();
+        let (speaker, _) = on(here).unwrap();
+        let (_, mut listener) = on(there).unwrap();
+        let facts = Facts::from_iter([("undo".to_owned(), "x".repeat(MOST_BYTES).into())]);
+        assert!(speaker.say(Word::Gone(facts)).is_err());
+        speaker.say(Word::Closing).unwrap();
+        assert_eq!(heard(&mut listener).0, Word::Closing);
     }
 
     #[test]
     fn the_variable_names_two_descriptors_or_one() {
-        assert_eq!(numbers("6,7"), Some((Some(6), Some(7))));
-        assert_eq!(numbers(",7"), Some((None, Some(7))));
-        assert_eq!(numbers("6,"), Some((Some(6), None)));
-        for damaged in ["", "7", "1,7", ",x", "-6,7"] {
-            assert_eq!(numbers(damaged), None, "{damaged:?}");
+        assert_eq!(numbers("6,7"), (Some(6), Some(7)));
+        assert_eq!(numbers(",7"), (None, Some(7)));
+        assert_eq!(numbers("6,"), (Some(6), None));
+        assert_eq!(numbers("6,7,8,of a later version"), (Some(6), Some(7)));
+        assert_eq!(numbers("7,7"), (None, Some(7)));
+        assert_eq!(numbers("1,7"), (None, Some(7)));
+        for damaged in ["", ",x", "-6,", "0,2"] {
+            assert_eq!(numbers(damaged), (None, None), "{damaged:?}");
         }
     }
 
     #[test]
-    fn a_program_inherits_its_end_and_nothing_else() {
+    fn only_an_open_stream_socket_is_adopted() {
+        use std::os::fd::AsRawFd as _;
+
+        let (here, there) = pair().unwrap();
+        assert!(is_stream_socket(here.as_raw_fd()));
+        // Words that arrived before the other end closed are still there.
+        drop(there);
+        assert!(is_stream_socket(here.as_raw_fd()));
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert!(!is_stream_socket(file.as_raw_fd()));
+        assert!(!is_stream_socket(RawFd::MAX));
+    }
+
+    #[test]
+    fn a_program_inherits_its_end() {
         const CHILD: &str = "CAGENTS_TEST_WINDOW_WORDS";
         if std::env::var_os(CHILD).is_some() {
             // SAFETY: this process runs this test alone.
             let inherited = unsafe { Inherited::take() };
             assert!(inherited.wayland.is_none());
             assert!(std::env::var_os(VARIABLE).is_none());
-            let (speaker, mut listener) = on(inherited.words.unwrap()).unwrap();
+            let words = inherited.words.unwrap();
+            // SAFETY: fcntl takes scalar arguments.
+            let flags =
+                unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&words), libc::F_GETFD) };
+            assert_eq!(flags, libc::FD_CLOEXEC);
+            let (speaker, mut listener) = on(words).unwrap();
             speaker.say(Word::Ready).unwrap();
             assert_eq!(heard(&mut listener).0, Word::Yours(Facts::new()));
             speaker.say(Word::Show).unwrap();

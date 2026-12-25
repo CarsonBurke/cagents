@@ -19931,10 +19931,48 @@ fn every_panel_tab_is_named() {
         assert!(
             names
                 .iter()
-                .any(|name| name.starts_with(panel.description())),
+                .any(|name| name.starts_with(panel.description(false))),
             "{panel:?} is missing from {names:?}"
         );
     }
+    assert_eq!(
+        WorktreePanel::Files.description(false),
+        "Files in this worktree"
+    );
+    assert_eq!(
+        WorktreePanel::Files.description(true),
+        "Files in this folder"
+    );
+}
+
+#[test]
+fn unbound_panel_placeholder_names_projects_and_folders() {
+    let model = SidebarModel::ready(SidebarMode::Expanded, Vec::new());
+    let state = SidebarState::default();
+    let texts: Vec<String> = laid_out_texts(
+        file_panel(&model, &state, 380.0, false),
+        Size::new(380.0, 400.0),
+    )
+    .into_iter()
+    .map(|(text, _)| text)
+    .collect();
+    assert!(
+        texts.iter().any(|text| text == "No project selected"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Choose a folder or worktree in Projects, or open a folder."),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "Open folder"), "{texts:?}");
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("No worktree selected") || text.contains("open a repository")),
+        "{texts:?}"
+    );
 }
 
 #[test]
