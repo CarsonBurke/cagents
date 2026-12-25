@@ -30,7 +30,7 @@ pub use composer_popover::composer_popover;
 mod pair;
 pub use pair::{footed, with_inspector};
 mod hover_card;
-pub use hover_card::{HoverCard, place_for_anchor};
+pub use hover_card::{HoverCard, OPEN_DELAY as HOVER_CARD_DELAY, place_for_anchor};
 pub mod hover_hold;
 pub use hover_hold::hover_region;
 mod context_menu;
@@ -292,8 +292,9 @@ pub fn control_unclaimed_key<'a, Message: 'a>(
 
 /// `content`, each of whose controls a screen reader describes as `words`: what
 /// a key does from there besides pressing it, which a sighted reader finds
-/// elsewhere. One that is off, or whose description names that key, keeps what
-/// it says, and any other description comes before `words`.
+/// elsewhere. A field and a text to select in are controls too. One that is
+/// off, or whose description names that key, keeps what it says, and any other
+/// description comes before `words`.
 /// Pass `None` rather than leave it out, which would start `content` afresh.
 pub fn describe_controls<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
@@ -5609,7 +5610,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 .map_or(words.as_str(), |(key, _)| key);
             let describe = |node: &mut iced_accessibility::A11yNode| {
                 let control = node.node();
-                if !control.supports_action(Action::Click) || control.is_disabled() {
+                let takes_keys = [Action::Click, Action::Focus]
+                    .into_iter()
+                    .any(|action| control.supports_action(action));
+                if !takes_keys || control.is_disabled() {
                     return;
                 }
                 // What it says of itself comes first. A description that names
