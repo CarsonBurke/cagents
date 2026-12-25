@@ -4153,6 +4153,15 @@ impl RefusedUpdate {
 /// no update on this computer can go on. Another computer that shares the data
 /// shows its update only while a daemon runs there, not between two of them.
 fn abandon_after(admit: impl FnOnce() -> Result<(), String>) -> Result<Abandoned, String> {
+    // Without its path no installation can be told, and nothing else needs it.
+    abandon_from(crate::process::current_executable().ok().as_deref(), admit)
+}
+
+/// `executable` is in the installation whose update jobs count.
+fn abandon_from(
+    executable: Option<&Path>,
+    admit: impl FnOnce() -> Result<(), String>,
+) -> Result<Abandoned, String> {
     // An updater holds this also while its daemons change and nobody holds the
     // locks below.
     let _launch = crate::instance::try_shared_launch_fence().map_err(|error| {
@@ -4170,6 +4179,15 @@ fn abandon_after(admit: impl FnOnce() -> Result<(), String>) -> Result<Abandoned
     // Declared after the lease, it is released first.
     let _state = crate::instance::state_claim::hold_daemon_state(&paths.lock)
         .map_err(|error| error.to_string())?;
+    // An update in another runtime directory can be between two daemons, when
+    // nobody holds the data. A macOS reservation above holds this same lease.
+    #[cfg(target_os = "macos")]
+    let job_runs = reserved.is_none() && executable.is_some_and(crate::update::job_runs);
+    #[cfg(not(target_os = "macos"))]
+    let job_runs = executable.is_some_and(crate::update::job_runs);
+    if job_runs {
+        return Err("The update can't be set aside while cagents is updating, so nothing was changed. Try again in a moment.".into());
+    }
     admit()?;
     let store = handoff::Store::discover()?;
     // Read first: an unreadable checkpoint is still archived, as abandoning is

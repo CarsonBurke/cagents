@@ -3118,6 +3118,50 @@ fn a_press_leaves_an_update_whose_agent_still_runs() {
     }
 }
 
+/// The updater of another runtime directory holds neither the data nor this
+/// one's launch fence between two of its daemons, but its installation's lease.
+#[test]
+fn an_update_is_left_alone_while_its_installation_is_updating() {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !after_a_reboot("an_update_is_left_alone_while_its_installation_is_updating") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let (_, evidence) = save_update(&store, &BootId::new("earlier"), Phase::Prepared);
+    let prefix = store.path.with_file_name("installation");
+    crate::secure_file::prepare_private_directory(&prefix).unwrap();
+    fs::write(
+        prefix.join(".cagents-install-root"),
+        "cagents install root\n",
+    )
+    .unwrap();
+    let bin = prefix.join("versions/1.2.3/bin");
+    fs::create_dir_all(&bin).unwrap();
+    for program in ["cagents", "cagentsd", "cagents-ui"] {
+        fs::write(bin.join(program), "fixture").unwrap();
+    }
+    let executable = bin.join("cagents");
+    let updates = prefix.join(".update");
+    crate::secure_file::prepare_private_directory(&updates).unwrap();
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(updates.join("lock"))
+        .unwrap();
+    let worker = crate::instance::owned_file_lock(lock, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+
+    let refusal = abandon_from(Some(&executable), || panic!("an update is running")).unwrap_err();
+    assert!(refusal.contains("cagents is updating"), "{refusal}");
+    assert_eq!(fs::read(&store.path).unwrap(), evidence);
+    assert!(store.set_aside().sources.is_empty());
+
+    // The file stays behind when the worker is gone.
+    drop(worker);
+    abandon_from(Some(&executable), || Ok(())).unwrap();
+    assert!(!store.path.exists());
+}
+
 /// Whoever uses the data can still finish the update or start a chat from it.
 /// A crash or a reboot leaves the same claim with nobody behind it.
 #[test]

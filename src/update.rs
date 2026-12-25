@@ -593,6 +593,16 @@ pub(crate) fn exclude_update_jobs(
     Ok(lock)
 }
 
+/// Whether an update job runs for the installation that holds `executable`,
+/// whichever runtime directory it updates. Its worker keeps the lease while
+/// daemons change, and a crash or a reboot releases it. A worker refuses a
+/// lock file that is unsafe to observe, so nobody holds that one.
+pub(crate) fn job_runs(executable: &Path) -> bool {
+    locate(executable).is_ok_and(|layout| {
+        crate::instance::private_lock_is_held(&layout.prefix.join(".update/lock")).unwrap_or(false)
+    })
+}
+
 /// Left by `install.sh` in a version tree whose readiness it could not
 /// verify; a later install of that release revalidates the tree.
 const RETAINED_CANDIDATE_MARKER: &str = ".cagents-retained-candidate-v1.json";
