@@ -730,6 +730,7 @@ no pull requests and no review requests except those seeded below:
 | `gh pr create -R OWNER/NAME --base B --head H --title T --body-file -` | adds an open pull request of `H` by `fixture`, numbered after the repository's highest seed, to the seeds and prints its URL; gh's `already exists` error when `H` has an open one into `B` |
 | `gh api graphql` | seeded pull requests, then seeded issues, by number for `CagentsNumbered`, with GitHub's `NOT_FOUND` for a number neither has, and what finished each of them for `CagentsIssueStatus`, seeded open pull requests, browser search results and review-request history, and review and checkout data for pull requests with `fixtureReviewFiles`, whose files `markFileAsViewed` and `unmarkFileAsViewed` mark in the seed |
 | `gh api graphql` with `mergePullRequest`, and what its commit would say | merges a seeded pull request that is open, at the expected head and ready as its `mergeStateStatus` says, which rewrites the seed, or refuses in GitHub's words; the seed's `fixtureViewerPermission`, `fixtureMergeMethods` and `fixtureMergeMessage` set who may, how, and the message |
+| `gh api graphql` with a review write, and `gh api --method POST repos/OWNER/NAME/pulls/N/comments` | starts, submits or discards the viewer's pending review, adds, answers, edits or deletes its comments and published ones, resolves a thread, or posts a comment alone, in the seed's `fixtureReviews` and `fixtureReviewThreads`; GitHub's `NOT_FOUND` for what is gone, `FORBIDDEN` for someone else's comment and `UNPROCESSABLE` for a second pending review or one already submitted |
 | `gh api repos/OWNER/NAME/issues?creator=LOGIN&...` | the creator's most recently updated seeded pull request, with an `Etag` that changes when that row does, and gh's `HTTP 304` failure when `If-None-Match` still matches it |
 | `gh api repos/OWNER/NAME/releases` | `[]`; any other REST endpoint is `404 Not Found` |
 
@@ -760,6 +761,13 @@ the reset in its headers and a `RATE_LIMITED` error in its body, and
 `gh repo view` and `gh pr`, which read GraphQL, with gh's rate-limit message
 and those headers on stderr. REST, a quota of its own, still answers, as does
 `gh auth status`. Remove the file, or let the time pass, to give it back.
+
+Each review write is a line of `home/.config/fixture-review-writes.tsv`:
+epoch time, the mutation (`comment` for one posted alone) and what it said,
+with `refused` or `limited` before one GitHub didn't make. To spend the quota
+partway through a review, write a number of seconds to
+`home/.config/fixture-review-limit-after`: the next comment added to a pending
+review is taken, and GraphQL's quota is then spent for that long.
 
 To fail only the Work board's authored listing, write what gh should say to
 `home/.config/fixture-forge-listing-error`. Every other read still answers;
@@ -866,9 +874,10 @@ The pull request browser lists the open seeds in file order, fifty a page, so
 beyond the browser's loaded pages appears under those filters as its own
 request row.
 
-Seeds still cannot support evidence of the review itself. Opening a seeded
-pull request's review asks for its conversation, which the forge answers as
-not found. Like any failed GitHub read, that pauses the app's GitHub refreshes
+A seed supports evidence of the review itself only with `fixtureReviewFiles`,
+as [a fresh review](#a-fresh-review-from-the-offline-forge) has. Without it,
+opening the review asks for its conversation, which the forge answers as not
+found. Like any failed GitHub read, that pauses the app's GitHub refreshes
 for a while. That failure is exactly what
 [an offline cached review](#an-offline-cached-review) needs.
 
