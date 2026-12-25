@@ -2404,6 +2404,11 @@ impl Cagents {
             _ => {}
         }
         self.chat_forget(card);
+        // A pane that stays goes on holding these where the reader can retry
+        // or discard them. A copy here would outlast that.
+        if matches!(self.cards.get(&card), Some(CardRuntime::Chat(_))) {
+            self.chat_ui.unsent_attachments.remove(&card);
+        }
         self.chat_ui.resuming_on_attach.remove(&card);
     }
     pub(in crate::app) fn chat_capacity_guidance(&self, card: CardId) -> Option<&'static str> {
