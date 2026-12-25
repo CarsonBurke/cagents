@@ -4277,6 +4277,8 @@ Published releases still come from `scripts/build-release-linux`; see
 
 ## Rehearsing an update
 
+This is the Linux rehearsal; [macOS](#macos) has its own.
+
 `scripts/rehearse-update` runs installed archives in a disposable user environment.
 It measures what an update does to two windows, their saved panes, channels,
 agents, chats, terminals and a long-lived terminal child. It never builds or
@@ -4797,10 +4799,33 @@ to be verified on a real Mac.
 The "macOS behavior" workflow runs `scripts/test-macos` on one of GitHub's
 standard Apple Silicon runners, which are free for a public repository, each
 night on `main` and by hand:
-`gh workflow run macos.yml --ref BRANCH`. It runs the libraries' tests, moves
+`gh workflow run macos.yml --ref BRANCH`, with `-f steps='system daemon'` for
+only some of its steps. It runs the libraries' tests, moves
 files to the Trash, detaches and reattaches a volume, and opens the window. The
 account can run five macOS jobs at once and releases need them, so don't start
 it for every pull request. The same script runs on any Mac:
 `scripts/test-macos system`, `daemon`, `ui` or `app`. A runner can't restart, sleep or be
 scrolled with a trackpad, so those still need a person at a Mac.
+
+Its second job, `scripts/test-macos update OUTPUT EXPECT`, rehearses an
+installed update. `scripts/rehearse-update-macos build` compiles the commit
+twice into one target directory, as its own version and as the next patch
+version. Both trust a key made for that run and read a feed of files, so nothing
+is published and no release key is involved. `run` installs the older version in
+a private HOME, opens four terminals and two chats with the fake Codex, and runs
+`cagents daemon upgrade`. Each program must still be the same process, launched
+once, answer its input once and have one owner.
+
+It then does the same from a fresh installation, but kills the new background
+service between its `init-start` and `init-complete` receipts. The daemon asks
+the login shell for its `PATH` there, so a startup file in the private HOME can
+hold it without a hook in the product. EXPECT is what the next starts must do:
+`refuses`, the default, or `recovers` once #4739 is fixed. Either way no program
+may be touched.
+
+`scripts/rehearse-update-macos` refuses to run outside GitHub Actions unless
+given `--on-this-mac`. Even then an install or update of your own waits for it,
+because an account has one publication lock. `cagents-ui` and `cagents-dictate`
+are stand-ins that only state their version, so this doesn't show that windows
+return after an update.
 

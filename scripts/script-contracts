@@ -474,6 +474,11 @@ JOBS = (
               sources=("tests/fixtures/rehearsal-startup-bind.c",)),
         Suite("update rehearsal Codex peer", "tests/rehearse_codex.py",
               sources=(*CODEX_PEER, "tests/fixtures/rehearsal-codex.py", "tests/fixtures/codex-permission-review.py")),
+        # The update itself runs in the nightly macOS workflow.
+        Suite("update rehearsal on a Mac", "tests/rehearse_update_macos.py",
+              sources=("scripts/rehearse-update-macos", "scripts/script_loader.py", ".github/workflows/macos.yml",
+                       "Cargo.lock", "src/update/feed.rs", "src/upgrade/recovery/ready_admission.rs"),
+              reads=MANIFESTS, syntax=(("bash", "scripts/test-macos"),)),
     )),
 )
 

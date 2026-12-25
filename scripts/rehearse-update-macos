@@ -1,0 +1,700 @@
+#!/usr/bin/python3
+"""Rehearse an installed update between two versions of this checkout on a Mac.
+
+  build --output DIR
+        build this commit twice, as its own version and as the next patch
+        version, and write both archives and a signed file feed under DIR
+  run --builds DIR --case complete|interrupted [--expect recovers|refuses]
+      [--logs DIR]
+        install the older version in a private HOME, start its background
+        service, open terminals and chats, and update with
+        `cagents daemon upgrade`. Every program must still be the same process,
+        launched once, answer its input once and have one owner.
+
+The interrupted case kills the new background service after it records
+`init-start` and before it records `init-complete`, leaves the update to
+restart it, and then starts it twice more. --expect says what those starts must
+do: `recovers` checks the programs as after a complete update, and `refuses`
+that both starts name the unfinished initialization and no program was touched.
+
+It runs only on a GitHub Actions runner unless given --on-this-mac. The HOME,
+runtime directory and processes are its own, but the account's publication lock
+and Launch Services are not private to it: an install or update of your own
+would wait for it.
+
+Nothing here is published or signed with a release key: both builds trust a key
+made for the run. cagents-ui and cagents-dictate are stand-ins that only state
+their version, so no window takes part. Runs on macOS's own Python 3.9.
+"""
+
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+CHECKOUT = Path(__file__).resolve().parents[1]
+TARGET = "aarch64-apple-darwin"
+# Workspace code unoptimized and its dependencies optimized, as
+# scripts/run-development builds it, but without what a release leaves out.
+PROFILE = "dev-runtime"
+PROFILE_SETTINGS = ("debug=0", "debug-assertions=false", "incremental=false")
+VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+UNFINISHED = "did not finish workspace initialization"
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+TERMINALS = 4
+CHATS = 2
+# The daemon gives a login shell five seconds, its start included. A kill later
+# than this may have come after it stopped waiting.
+HELD_SECONDS = 3
+UPDATE_SECONDS = 900
+
+
+class Failure(Exception):
+    """The rehearsal found the product, or its own setup, not doing what it should."""
+
+
+def require(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+def admit(environment, platform, on_this_mac):
+    """Refuse to run where a person's own installation could be involved."""
+    if "CAGENTS_AGENT_AUTHORITY" in environment:
+        raise Failure("refusing to install from inside cagents; run it from a system terminal")
+    if platform != "darwin":
+        raise Failure("needs a Mac; scripts/rehearse-update rehearses Linux updates")
+    if environment.get("GITHUB_ACTIONS") != "true" and not on_this_mac:
+        raise Failure("runs only on a GitHub Actions runner; give --on-this-mac to run it on this one")
+
+
+# Building ---------------------------------------------------------------------
+
+def next_patch(version):
+    match = VERSION.fullmatch(version)
+    require(match, f"the checkout's version is not a release version: {version}")
+    return f"{match[1]}.{match[2]}.{int(match[3]) + 1}"
+
+
+def package_version(manifest):
+    package = re.search(r"^\[package\]\n(.*?)(?=^\[|\Z)", manifest, re.MULTILINE | re.DOTALL)
+    version = package and re.search(r'^version = "([^"]+)"$', package[1], re.MULTILINE)
+    return version and version[1]
+
+
+def bump(source, old, new):
+    """Give SOURCE's packages at version OLD the version NEW, in their manifests and the lock."""
+    names = set()
+    for path in (source / "Cargo.toml", *sorted((source / "crates").glob("*/Cargo.toml"))):
+        manifest = path.read_text()
+        if package_version(manifest) != old:
+            continue
+        head, package, rest = manifest.partition("[package]\n")
+        names.add(re.search(r'^name = "([^"]+)"$', rest, re.MULTILINE)[1])
+        path.write_text(head + package + rest.replace(f'version = "{old}"', f'version = "{new}"', 1))
+    require("cagents" in names, f"the root package is not at version {old}")
+    lock = source / "Cargo.lock"
+    blocks = lock.read_text().split("[[package]]\n")
+    for at, block in enumerate(blocks):
+        name = re.match(r'name = "([^"]+)"\n', block)
+        # A package of the same name from a registry has a source.
+        if name and name[1] in names and "\nsource = " not in block:
+            require(f'version = "{old}"\n' in block, f"Cargo.lock has another version of {name[1]}")
+            blocks[at] = block.replace(f'version = "{old}"\n', f'version = "{new}"\n', 1)
+            names.remove(name[1])
+    require(not names, f"Cargo.lock lacks {', '.join(sorted(names))}")
+    lock.write_text("[[package]]\n".join(blocks))
+
+
+def digest(path):
+    hasher = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1 << 20), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def write_metadata(release, version, commit, protocol):
+    """What src/update/feed.rs reads. scripts/release-metadata writes a
+    release's, which must also have its Linux build and needs a newer Python."""
+    archive = f"cagents-{version}-{TARGET}.tar.gz"
+    names = (archive, "install-macos.sh", "SHA256SUMS-macos")
+    metadata = {
+        "schema_version": 2, "repository": "CarsonBurke/cagents", "version": version,
+        "source_commit": commit, "protocol": protocol, "notes": "",
+        "assets": {name: {"size": (release / name).stat().st_size, "sha256": digest(release / name)}
+                   for name in names},
+        "targets": [{"target": TARGET, "os": "macos", "architecture": "aarch64", "products": {
+            "cagents": {"archive": names[0], "installer": names[1], "checksums": names[2]}}}],
+    }
+    generation = re.search(r"^const GENERATION: usize = (\d+);$",
+                           (CHECKOUT / "src/update/feed.rs").read_text(), re.MULTILINE)
+    require(generation, "src/update/feed.rs no longer states its trust generation")
+    path = release / f"release-metadata-{generation[1]}.json"
+    path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
+    return path
+
+
+def stand_in(source, name, identifier, version, floor, output):
+    """An executable that only states its version, with the Info.plist packaging requires."""
+    plist = output.with_suffix(".plist")
+    template = (source / "packaging/macos/embedded-Info.plist").read_text()
+    plist.write_text(template.replace("@IDENTIFIER@", identifier).replace("@VERSION@", version))
+    code = output.with_suffix(".c")
+    code.write_text(f'''#include <stdio.h>
+#include <string.h>
+int main(int count, char **arguments) {{
+    if (count == 2 && strcmp(arguments[1], "--version") == 0) return puts("{name} {version}") < 0;
+    fputs("{name}: a stand-in for the update rehearsal\\n", stderr);
+    return 1;
+}}
+''')
+    subprocess.run(["cc", "-O1", f"-mmacosx-version-min={floor}", f"-Wl,-sectcreate,__TEXT,__info_plist,{plist}",
+                    "-o", output, code], check=True)
+    plist.unlink()
+    code.unlink()
+
+
+def build(output):
+    output.mkdir(parents=True, exist_ok=True)
+    require(not any(output.iterdir()), f"{output} is not empty")
+    output = output.resolve()
+    git = ["git", "-C", str(CHECKOUT)]
+    commit = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    if subprocess.run([*git, "status", "--porcelain"], check=True, capture_output=True, text=True).stdout:
+        print(f"Building {commit}; uncommitted changes are left out.")
+    source = output / "source"
+    source.mkdir()
+    with subprocess.Popen([*git, "archive", "HEAD"], stdout=subprocess.PIPE) as archive:
+        subprocess.run(["tar", "-xf", "-", "-C", source], stdin=archive.stdout, check=True)
+    require(archive.returncode == 0, "could not export the commit")
+
+    key = output / "rehearsal-key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "update-rehearsal", "-f", key], check=True)
+    floor = re.search(r"^MINIMUM_MACOS_MAJOR=(\d+)$", (source / "install-macos.sh").read_text(), re.MULTILINE)
+    require(floor, "install-macos.sh no longer states the macOS it needs")
+    floor = f"{floor[1]}.0"
+    # The export has no .git, and neither build takes its version from a checkout.
+    environment = {name: value for name, value in os.environ.items()
+                   if name not in ("CAGENTS_BUILD_METADATA", "CAGENTS_CHECKOUT_ROOT", "CARGO_BUILD_TARGET")}
+    environment.update(CAGENTS_BUILD_METADATA_SUPPLIED="1", MACOSX_DEPLOYMENT_TARGET=floor,
+                       CAGENTS_UPDATE_REHEARSAL_KEYS=key.with_suffix(".pub").read_text().strip())
+    settings = [argument for setting in PROFILE_SETTINGS
+                for argument in ("--config", f"profile.{PROFILE}.{setting}")]
+
+    old = package_version((source / "Cargo.toml").read_text())
+    new = next_patch(old or "")
+    for version in (old, new):
+        if version == new:
+            # The same source path and target directory: only the packages
+            # that state the version, and what depends on them, build again.
+            bump(source, old, new)
+        started = time.monotonic()
+        programs = output / "programs" / version
+        programs.mkdir(parents=True)
+        for package, program in (("cagents-cli", "cagents"), ("cagents-host", "cagentsd")):
+            subprocess.run(["cargo", "build", "--locked", "--profile", PROFILE, *settings,
+                            "--target-dir", output / "target", "--package", package, "--bin", program],
+                           cwd=source, env=environment, check=True)
+            shutil.copy2(output / "target" / PROFILE / program, programs / program)
+        print(f"Compiled {version} in {(time.monotonic() - started) / 60:.1f} minutes.", flush=True)
+        stand_in(source, "cagents-ui", "dev.cagents.Cagents", version, floor, programs / "cagents-ui")
+        stand_in(source, "cagents-dictate", "dev.cagents.Cagents.Dictate", version, floor, programs / "cagents-dictate")
+        release = output / "feed/download" / f"v{version}"
+        subprocess.run(["sh", source / "scripts/package-macos", "--prebuilt", programs, "--no-smoke",
+                        "--output", release], env={**environment, "VERSION": version}, check=True)
+        protocol = subprocess.run([programs / "cagents", "daemon", "protocol-version"],
+                                  check=True, capture_output=True, text=True).stdout
+        metadata = write_metadata(release, version, commit, int(protocol))
+        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", "cagents-release", "-f", key, metadata], check=True)
+    used = subprocess.run(["du", "-sk", output / "target"], check=True, capture_output=True, text=True).stdout
+    print(f"The build used {int(used.split()[0]) / (1 << 20):.1f} GiB.")
+    for spent in (output / "target", source, output / "programs"):
+        shutil.rmtree(spent)
+    key.unlink()
+    (output / "versions.json").write_text(json.dumps({"commit": commit, "old": old, "new": new}) + "\n")
+    print(f"Built {old} and {new} from {commit} under {output}")
+
+
+# Processes --------------------------------------------------------------------
+
+def processes():
+    """Each running process's parent, start time and command, by PID."""
+    listing = subprocess.run(["ps", "-axwwo", "pid=,ppid=,stat=,lstart=,command="], check=True, capture_output=True,
+                             text=True, errors="replace", env={"PATH": SYSTEM_PATH, "LC_ALL": "C"}).stdout
+    found = {}
+    for line in listing.splitlines():
+        # lstart is five words: Thu Dec 24 16:59:10 2026.
+        fields = line.split(None, 8)
+        if len(fields) == 9 and not fields[2].startswith("Z"):
+            found[int(fields[0])] = {"parent": int(fields[1]), "started": " ".join(fields[3:8]), "command": fields[8]}
+    return found
+
+
+def executable(pid):
+    """The file PID runs, whatever name it was given, or None once it is gone."""
+    if sys.platform != "darwin":
+        try:
+            return os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            return None
+    path = ctypes.create_string_buffer(4096)
+    length = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(pid, path, len(path))
+    return os.fsdecode(path.value) if length > 0 else None
+
+
+def wait_for(condition, seconds, message):
+    """CONDITION's first true value within SECONDS."""
+    deadline = time.monotonic() + seconds
+    while True:
+        value = condition()
+        if value:
+            return value
+        require(time.monotonic() < deadline, message)
+        time.sleep(0.05)
+
+
+# The rehearsal ----------------------------------------------------------------
+
+# Run in each terminal. It records its launch, counts, and answers each line.
+PROGRAM = r'''
+import os, sys, threading, time
+directory = sys.argv[1]
+def add(name, text):
+    with open(os.path.join(directory, name), "a") as file:
+        file.write(text + "\n")
+def count():
+    value = 0
+    while True:
+        value += 1
+        with open(os.path.join(directory, "count.next"), "w") as file:
+            file.write(str(value))
+        os.replace(os.path.join(directory, "count.next"), os.path.join(directory, "count"))
+        time.sleep(0.2)
+add("launches", str(os.getpid()))
+threading.Thread(target=count, daemon=True).start()
+print("ready", flush=True)
+for line in sys.stdin:
+    add("answers", line.strip())
+    print("answered " + line.strip(), flush=True)
+'''
+
+# The daemon asks the person's login shell for its PATH right after it records
+# init-start. Their startup files run this, which keeps that one shell from
+# answering. Every other login shell passes through.
+HOLD = r'''#!/bin/sh
+root=@ROOT@
+[ -f "$root/hold/armed" ] || exit 0
+for started in "$root/home/Library/Application Support/cagents-install/.update"/*.ready-init-start.json; do
+    [ -f "$started" ] && [ ! -e "${started%start.json}complete.json" ] || continue
+    mkdir "$root/hold/held" 2>/dev/null || exit 0
+    held=0
+    while [ "$held" -lt 100 ] && [ -d "$root/hold" ]; do
+        sleep 0.1
+        held=$((held + 1))
+    done
+    exit 0
+done
+'''
+
+
+class Rehearsal:
+    def __init__(self, root, builds, logs):
+        self.root, self.logs = root, logs
+        versions = json.loads((builds / "versions.json").read_text())
+        self.old, self.new = versions["old"], versions["new"]
+        self.feed = builds / "feed"
+        self.home = root / "home"
+        self.prefix = self.home / "Library/Application Support/cagents-install"
+        self.state = self.prefix / ".update"
+        self.project = self.home / "src/alpha"
+        self.provider_log = root / "logs/codex-provider.jsonl"
+        self.programs, self.chats = [], []
+        account = pwd.getpwuid(os.getuid())
+        self.shell = account.pw_shell
+        # Nothing of the caller's environment, so none of its accounts either.
+        self.environment = {
+            "HOME": str(self.home), "USER": account.pw_name, "LOGNAME": account.pw_name, "SHELL": self.shell,
+            "PATH": f"{root}/bin:{SYSTEM_PATH}", "TMPDIR": str(root / "tmp"), "LANG": "en_US.UTF-8",
+            "XDG_RUNTIME_DIR": str(root / "runtime"), "CAGENTS_UPDATE_FEED": self.feed.as_uri(),
+        }
+
+    def say(self, message):
+        print(message, flush=True)
+
+    def call(self, *command, timeout=180, check=True, cwd=None):
+        """COMMAND's exit code and output as this private user."""
+        with (self.logs / "commands.log").open("a") as log:
+            result = subprocess.run([str(part) for part in command], env=self.environment, timeout=timeout,
+                                    cwd=cwd or self.home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, errors="replace")
+            log.write(f"$ {' '.join(map(str, command))}\n{result.stdout}{result.stderr}[exit {result.returncode}]\n")
+        if check and result.returncode:
+            raise Failure(f"{' '.join(map(str, command))}: exit {result.returncode}: "
+                          f"{(result.stdout + result.stderr)[-2000:]}")
+        return result
+
+    def cli(self, *arguments, **options):
+        """The data the installed command answers with."""
+        result = self.call(self.home / ".local/bin/cagents", "--json", *arguments, **options)
+        try:
+            return json.loads(result.stdout)["data"]
+        except (ValueError, KeyError, TypeError):
+            raise Failure(f"cagents {' '.join(map(str, arguments))} answered {result.stdout[-1000:]!r}") from None
+
+    def prepare(self):
+        for name in ("bin/lib", "scripts", "libexec/codex", "logs", "programs", "hold", "tmp"):
+            (self.root / name).mkdir(parents=True)
+        for path in (self.root / "runtime", self.home, self.home / ".codex", self.home / ".claude", self.project):
+            path.mkdir(mode=0o700, parents=True)
+        fixtures = CHECKOUT / "tests/fixtures"
+        # The fake provider refuses to run outside a marked root.
+        (self.root / ".cagents-fixture-root").touch()
+        for source, copy, mode in (
+                (fixtures / "lib/fixture-home.sh", "bin/lib/fixture-home.sh", 0o644),
+                (CHECKOUT / "scripts/fixture_home.py", "scripts/fixture_home.py", 0o644),
+                (fixtures / "rehearsal-codex.sh", "bin/codex", 0o755),
+                (fixtures / "fixture-gh.sh", "bin/gh", 0o755),
+                *((fixtures / name, f"libexec/codex/{name}", 0o644) for name in (
+                    "rehearsal-codex.py", "codex-tool-rows.py", "codex-permission-review.py",
+                    "terminal-escape-codex.py"))):
+            shutil.copyfile(source, self.root / copy)
+            (self.root / copy).chmod(mode)
+        (self.root / "codex-fixture.json").write_text('{"pause": 0.5}\n')
+        (self.root / "programs/count.py").write_text(PROGRAM)
+        for name, text in (("hold-start", HOLD.replace("@ROOT@", str(self.root))),
+                           ("claude", "#!/bin/sh\necho 'claude: not part of the update rehearsal' >&2\nexit 1\n")):
+            (self.root / "bin" / name).write_text(text)
+            (self.root / "bin" / name).chmod(0o755)
+        for name in (".zprofile", ".bash_profile", ".profile"):
+            (self.home / name).write_text(f'export PATH="{self.environment["PATH"]}"\n"{self.root}/bin/hold-start"\n')
+        self.call("git", "init", "--quiet", self.project)
+        self.call("git", "-C", self.project, "-c", "user.name=Rehearsal", "-c", "user.email=rehearsal@example.invalid",
+                  "commit", "--quiet", "--allow-empty", "--message", "Rehearsal project")
+
+    def install(self):
+        release = self.feed / "download" / f"v{self.old}"
+        self.call("env", f"CAGENTS_ARCHIVE={release}/cagents-{self.old}-{TARGET}.tar.gz",
+                  f"CAGENTS_CHECKSUMS={release}/SHA256SUMS-macos", "sh", release / "install-macos.sh", "--no-start",
+                  timeout=600)
+        self.cli("daemon", "start")
+        self.say(f"Installed and started {self.old}.")
+
+    def daemons(self, version=None):
+        """The PIDs serving, or starting to serve, from this installation."""
+        found = {}
+        for pid, process in processes().items():
+            # A holder runs the same file under another name. A helper runs it
+            # under the same one, beneath the daemon.
+            for candidate in ([version] if version else [self.old, self.new]):
+                path = f"{self.prefix}/versions/{candidate}/bin/cagentsd"
+                if process["command"] in (path, f"{path} --await-update-handoff"):
+                    found[pid] = process["parent"]
+        return sorted(pid for pid, parent in found.items() if parent not in found)
+
+    def provider_events(self):
+        if not self.provider_log.exists():
+            return []
+        return [json.loads(line) for line in self.provider_log.read_text().splitlines()]
+
+    def turns(self):
+        """The provider process that took each prompt, in order."""
+        return [event["pid"] for event in self.provider_events()
+                if event["event"] == "request" and event["method"] == "turn/start"]
+
+    def listeners(self):
+        return [event["pid"] for event in self.provider_events() if event["event"] == "listening"]
+
+    def owner(self, pid, running):
+        """The nearest process above PID that runs this installation's file."""
+        while pid in running:
+            pid = running[pid]["parent"]
+            if (executable(pid) or "").startswith(f"{self.root}/"):
+                return pid
+        return None
+
+    def open_work(self):
+        for number in range(1, TERMINALS + 1):
+            directory = self.root / "programs" / str(number)
+            directory.mkdir()
+            spawned = self.cli("terminal", "spawn", "--cwd", self.project, "--", "/usr/bin/python3", "-I",
+                               self.root / "programs/count.py", directory)
+            self.programs.append({"name": f"terminal {number}", "directory": directory, "answers": [],
+                                  "terminal": spawned["terminal"]["session"]["id"]})
+        for program in self.programs:
+            launches = program["directory"] / "launches"
+            wait_for(lambda: launches.exists() and launches.read_text().endswith("\n"), 60,
+                     f"{program['name']} never started its program")
+            program["pid"] = int(launches.read_text().split()[0])
+        self.cli("project", "open", self.project)
+        for number in range(1, CHATS + 1):
+            before = len(self.turns())
+            self.cli("agent", "spawn", "--provider", "codex", "--surface", "chat", "--name", f"chat-{number}",
+                     "--project", self.project, "--directory", self.project, "--wait", "--timeout", "120",
+                     f"Rehearse chat {number}", cwd=self.project)
+            turns = self.turns()[before:]
+            require(len(turns) == 1, f"chat-{number}'s provider took its first prompt {len(turns)} times")
+            self.chats.append({"name": f"chat-{number}", "pid": turns[0]})
+        self.listening = self.listeners()
+        running = processes()
+        for work in self.programs + self.chats:
+            require(work["pid"] in running, f"{work['name']}'s process {work['pid']} is not running")
+            work["started"] = running[work["pid"]]["started"]
+            work["owner"] = self.owner(work["pid"], running)
+            require(work["owner"], f"{work['name']} has no owner in this installation")
+        owners = [program["owner"] for program in self.programs]
+        require(len(set(owners)) == TERMINALS, f"terminals share an owner: {owners}")
+        self.check_served(self.old)
+
+    def check_untouched(self):
+        """Every program is the process it was, was launched once and still runs under its owner."""
+        running = processes()
+        for work in self.programs + self.chats:
+            process = running.get(work["pid"])
+            require(process and process["started"] == work["started"],
+                    f"{work['name']}'s process {work['pid']} did not survive")
+            owner = self.owner(work["pid"], running)
+            require(owner == work["owner"], f"{work['name']} went from owner {work['owner']} to {owner}")
+        for program in self.programs:
+            launches = (program["directory"] / "launches").read_text().split()
+            require(launches == [str(program["pid"])], f"{program['name']}'s program was launched as {launches}")
+            count = program["directory"] / "count"
+            before = int(count.read_text())
+            wait_for(lambda: int(count.read_text()) > before, 10, f"{program['name']}'s program stopped counting")
+        require(self.listeners() == self.listening, "a chat's provider was launched again")
+
+    def check_answers(self, label):
+        """Every program takes one new line once, and its terminal shows the answer."""
+        for number, program in enumerate(self.programs, 1):
+            token = f"{label}-{number}"
+            self.cli("terminal", "write", program["terminal"], f"{token}\n")
+            program["answers"].append(token)
+            self.cli("terminal", "wait", program["terminal"], "--text", f"answered {token}")
+        for chat in self.chats:
+            before = len(self.turns())
+            self.cli("agent", "send", chat["name"], "--wait", "--timeout", "120", f"Continue {label}",
+                     cwd=self.project)
+            require(self.turns()[before:] == [chat["pid"]],
+                    f"{chat['name']}'s prompt went to {self.turns()[before:]}, not once to {chat['pid']}")
+        time.sleep(1)
+        for program in self.programs:
+            answers = (program["directory"] / "answers").read_text().splitlines()
+            require(answers == program["answers"], f"{program['name']} got {answers}, not {program['answers']}")
+
+    def check_served(self, version):
+        """One daemon of VERSION serves, and lists each terminal once."""
+        status = self.cli("--no-start", "daemon", "status")
+        require(status["running"] and status["daemon_version"] == version,
+                f"expected {version} to serve: {json.dumps(status)}")
+        wait_for(lambda: len(self.daemons()) == 1, 30, "there is not one background service")
+        require(self.daemons() == self.daemons(version), f"{version} is not the only background service")
+        listed = self.cli("--no-start", "terminal", "list", "--all")["terminals"]
+        # A chat may keep a terminal of its own.
+        ours = {program["terminal"]: [row["state"] for row in listed if row["id"] == program["terminal"]]
+                for program in self.programs}
+        require(all(states == ["running"] for states in ours.values()), f"terminals are listed as {ours}")
+
+    def check_selected(self):
+        selected = os.readlink(self.prefix / "current")
+        require(selected == f"versions/{self.new}", f"the installation selects {selected}")
+
+    def check_carried(self, label):
+        self.check_selected()
+        self.check_untouched()
+        self.check_served(self.new)
+        self.check_answers(label)
+        self.check_untouched()
+
+    def upgrade(self):
+        """Start the update. Without a terminal it cancels rather than stop a program it can't carry."""
+        output = (self.logs / "upgrade.log").open("w")
+        with output:
+            return subprocess.Popen([str(self.home / ".local/bin/cagents"), "daemon", "upgrade", "--version", self.new,
+                                     "--yes"], env=self.environment, cwd=self.home, stdin=subprocess.DEVNULL,
+                                    stdout=output, stderr=subprocess.STDOUT)
+
+    def upgrade_output(self):
+        return (self.logs / "upgrade.log").read_text(errors="replace")[-3000:]
+
+    def complete(self):
+        started = time.monotonic()
+        code = self.upgrade().wait(UPDATE_SECONDS)
+        require(code == 0, f"the update exited {code}: {self.upgrade_output()}")
+        self.say(f"Updated to {self.new} in {time.monotonic() - started:.0f} s.")
+        self.check_carried("complete")
+
+    def receipts(self):
+        return sorted(path.name.split(".", 1)[1] for path in self.state.glob("*.ready-*.json"))
+
+    def interrupt(self):
+        """Kill the new daemon between init-start and init-complete."""
+        require(Path(self.shell).name in ("bash", "sh", "zsh"),
+                f"cannot hold a login shell of this kind: {self.shell}")
+        (self.root / "hold/armed").touch()
+        upgrade = self.upgrade()
+        held = self.root / "hold/held"
+        wait_for(lambda: held.exists() or upgrade.poll() is not None, UPDATE_SECONDS,
+                 "the update neither finished nor began to initialize")
+        require(held.exists(), f"the update ended before it could be interrupted: {self.upgrade_output()}")
+        starting = self.daemons()
+        require(len(starting) == 1 and starting == self.daemons(self.new),
+                f"expected only {self.new} to be starting, found {starting}")
+        receipts = self.receipts()
+        os.kill(starting[0], signal.SIGKILL)
+        age = time.time() - held.stat().st_mtime
+        require("ready-init-start.json" in receipts and "ready-init-complete.json" not in receipts
+                and age < HELD_SECONDS,
+                f"the interruption was missed: killed after {age:.1f} s with {receipts}")
+        wait_for(lambda: starting[0] not in processes(), 10, "the killed background service is still there")
+        self.say(f"Killed {self.new}'s background service {age:.1f} s into its initialization.")
+        code = upgrade.wait(UPDATE_SECONDS)
+        self.say(f"The update then exited {code}: {self.upgrade_output().strip()}")
+        # Its worker restarts the selected version after it has reported.
+        wait_for(lambda: not any(" update-worker " in process["command"] for process in self.ours().values()),
+                 UPDATE_SECONDS, "the update's worker never ended")
+        self.check_selected()
+
+    def interrupted(self, expect):
+        self.interrupt()
+        self.check_untouched()
+        itself = self.cli("--no-start", "daemon", "status")["running"]
+        self.say(f"The update {'restarted' if itself else 'did not restart'} the background service by itself.")
+        if expect == "recovers":
+            self.cli("daemon", "start", timeout=300)
+            self.check_carried("recovered")
+            self.cli("daemon", "start", timeout=300)
+            self.check_carried("again")
+            return
+        require(not itself, "the update recovered, though it was expected to be refused")
+        for attempt in ("first", "second"):
+            start = self.call(self.home / ".local/bin/cagents", "daemon", "start", timeout=300, check=False)
+            require(start.returncode != 0, f"the {attempt} start was not refused")
+            said = start.stdout + start.stderr
+            recorded = "".join(path.read_text(errors="replace")
+                               for path in self.state.glob("*.cutover-start-failed.json"))
+            require(UNFINISHED in said + recorded, f"the {attempt} start was refused for another reason: {said}")
+            self.say(f"The {attempt} start was refused: {said.strip()}")
+            wait_for(lambda: not self.daemons(), 30, "a refused background service kept running")
+            self.check_untouched()
+
+    # Cleaning up --------------------------------------------------------------
+
+    def keep_logs(self):
+        for source in (self.state, self.home / "Library", self.root / "logs"):
+            for path in source.rglob("*") if source.is_dir() else ():
+                if path.suffix in (".log", ".jsonl") or (source == self.state and path.suffix == ".json"):
+                    if path.is_file() and not path.is_symlink():
+                        shutil.copyfile(path, self.logs / path.name)
+        (self.logs / "processes.txt").write_text("".join(
+            f"{pid} {process['parent']} {process['started']} {process['command']}\n"
+            for pid, process in sorted(self.ours().items())))
+
+    def ours(self):
+        """Processes that run a file of this root, or were given one."""
+        return {pid: process for pid, process in processes().items() if pid != os.getpid()
+                and (f"{self.root}/" in process["command"] or (executable(pid) or "").startswith(f"{self.root}/"))}
+
+    def stop(self):
+        """End what this rehearsal started and remove it, or say what is left."""
+        deadline = time.monotonic() + 30
+        while True:
+            left = self.ours()
+            if not left:
+                # What a process that just ended was starting may only now show.
+                time.sleep(0.5)
+                left = self.ours()
+                if not left:
+                    break
+            require(time.monotonic() < deadline, f"left running: {left}")
+            for pid in left:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.2)
+        # Running an executable can register its bundle, which is per account.
+        register = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework"
+                    "/Support/lsregister")
+        for app in (self.prefix / "Cagents.app", *self.prefix.glob("versions/*/Cagents.app")):
+            subprocess.run([register, "-u", app], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        shutil.rmtree(self.root)
+
+
+def interrupt_with_failure(number, _frame):
+    raise Failure(f"stopped by signal {number}")
+
+
+def run(builds, case, expect, logs):
+    logs.mkdir(parents=True, exist_ok=True)
+    # Darwin's socket paths are short, and /tmp is a link.
+    root = Path(tempfile.mkdtemp(prefix="cagents-update.", dir="/private/tmp"))
+    for number in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(number, interrupt_with_failure)
+    rehearsal = Rehearsal(root, builds.resolve(), logs.resolve())
+    try:
+        rehearsal.prepare()
+        rehearsal.install()
+        rehearsal.open_work()
+        rehearsal.check_answers("before")
+        rehearsal.check_untouched()
+        rehearsal.say(f"{TERMINALS} terminals and {CHATS} chats answer under {rehearsal.old}.")
+        if case == "complete":
+            rehearsal.complete()
+        else:
+            rehearsal.interrupted(expect)
+    finally:
+        try:
+            rehearsal.keep_logs()
+        finally:
+            rehearsal.stop()
+    outcome = case if case == "complete" else f"{case}, {expect}"
+    print(f"Update rehearsal passed ({outcome}): every program is the same process, launched once, with one owner.")
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    building = commands.add_parser("build")
+    building.add_argument("--output", type=Path, required=True)
+    running = commands.add_parser("run")
+    running.add_argument("--builds", type=Path, required=True)
+    running.add_argument("--case", choices=("complete", "interrupted"), required=True)
+    running.add_argument("--expect", choices=("recovers", "refuses"))
+    running.add_argument("--logs", type=Path, default=Path("target/rehearse-update-macos"))
+    for command in (building, running):
+        command.add_argument("--on-this-mac", action="store_true")
+    options = parser.parse_args(argv)
+    if options.command == "run" and (options.case == "interrupted") != (options.expect is not None):
+        parser.error("--expect goes with --case interrupted, which needs it")
+    return options
+
+
+def main():
+    options = arguments(sys.argv[1:])
+    try:
+        admit(os.environ, sys.platform, options.on_this_mac)
+        if options.command == "build":
+            build(options.output)
+        else:
+            run(options.builds, options.case, options.expect, options.logs)
+    except (Failure, OSError, subprocess.SubprocessError) as error:
+        # A failure to clean up doesn't hide the one before it.
+        while error is not None:
+            print(f"rehearse-update-macos: {error}", file=sys.stderr)
+            error = error.__context__
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
