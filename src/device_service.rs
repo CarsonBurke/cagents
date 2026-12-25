@@ -499,7 +499,29 @@ pub struct NavigationWorktree {
     pub bare: bool,
     pub locked: bool,
     pub lock_reason: Option<String>,
+    /// Why Git would drop its record of the worktree, in Git's words. That may
+    /// be a disk that isn't mounted or a broken `.git` file, so where the
+    /// device found that the folder itself is gone, it says
+    /// [`WORKTREE_FOLDER_GONE`] here instead.
     pub prunable_reason: Option<String>,
+}
+
+/// The device's word, in [`NavigationWorktree::prunable_reason`], that a
+/// worktree Git still records has no folder left. Older devices never say it,
+/// and older windows read it as any other reason.
+const WORKTREE_FOLDER_GONE: &str = "cagents: the worktree's folder is gone";
+
+impl NavigationWorktree {
+    /// Whether the device looked and found the worktree's folder gone, rather
+    /// than only out of Git's reach.
+    pub fn folder_gone(&self) -> bool {
+        self.prunable_reason.as_deref() == Some(WORKTREE_FOLDER_GONE)
+    }
+
+    /// Records that the device found the worktree's folder gone.
+    pub fn mark_folder_gone(&mut self) {
+        self.prunable_reason = Some(WORKTREE_FOLDER_GONE.into());
+    }
 }
 
 /// JSON's self-describing value visitor cannot run on Postcard. Keep JSON
@@ -898,10 +920,61 @@ fn navigation(directory: PathBuf, kind: crate::model::ProjectKind) -> Result<Nav
     {
         primary.path = root;
     }
+    mark_gone_folders(&repository, &mut worktrees);
     Ok(Navigation {
         repository,
         worktrees,
     })
+}
+
+/// Marks the linked worktrees whose folders are gone. Git's record of each
+/// stays: it names the branch, and may be all that holds commits made on none.
+///
+/// Git calls no locked worktree prunable, and locking is how it is told that
+/// one's disk comes and goes, so those are left alone.
+#[cfg(feature = "host")]
+fn mark_gone_folders(repository: &std::path::Path, worktrees: &mut [NavigationWorktree]) {
+    let Some((primary, linked)) = worktrees.split_first_mut() else {
+        return;
+    };
+    let project = [repository, primary.path.as_path()]
+        .into_iter()
+        .filter_map(|folder| folder.canonicalize().ok())
+        .collect::<Vec<_>>();
+    for row in linked {
+        if row.prunable_reason.is_some() && worktree_folder_gone(&row.path, &project) {
+            row.mark_folder_gone();
+        }
+    }
+}
+
+/// Whether nothing is at `path` because the folder is gone, not because the
+/// disk that holds it isn't mounted.
+///
+/// A disk that isn't mounted leaves the folder it was mounted on empty, or
+/// missing. So the folder above must still hold something, unless what is
+/// left of the path is inside one of the `project`'s own folders, which are
+/// there. Anything else, such as a folder that can't be read, is no answer.
+#[cfg(feature = "host")]
+fn worktree_folder_gone(path: &std::path::Path, project: &[PathBuf]) -> bool {
+    let missing = |path: &std::path::Path| {
+        path.symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    if !missing(path) {
+        return false;
+    }
+    let beside = path
+        .parent()
+        .and_then(|parent| std::fs::read_dir(parent).ok())
+        .and_then(|mut entries| entries.next());
+    if matches!(beside, Some(Ok(_))) {
+        return true;
+    }
+    path.ancestors()
+        .find(|folder| !missing(folder))
+        .and_then(|folder| folder.canonicalize().ok())
+        .is_some_and(|left| project.iter().any(|folder| left.starts_with(folder)))
 }
 
 #[cfg(any(feature = "host", test))]
