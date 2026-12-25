@@ -1703,7 +1703,7 @@ impl Cagents {
             // messages: this changed nothing.
             return (Task::none(), Projection::Unchanged);
         }
-        if let Some(task) = self.chat_picker_key(&event) {
+        if let Some(task) = self.chat_menu_key(&event, captured) {
             return (task, Projection::Full);
         }
         // Behind every popup, question and overlay in front of the pane.
