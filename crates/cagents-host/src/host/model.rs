@@ -87,7 +87,8 @@ pub(in crate::host) mod usage;
 pub(super) use native_actor::NativeActorEvent;
 pub(in crate::host) use native_actor_collection::collectable as collectable_native_actors;
 pub(super) use native_actor_retirement::{
-    ActorCensus, NativeActorOwnership, NativeActorRetirement,
+    ActorCensus, NativeActorOwnership, NativeActorRetirement, PreparedNativeActorOwnership,
+    unknown_providers_owner,
 };
 pub(crate) use pane_chat_starts::Succession;
 pub(super) use pane_chat_starts::{
@@ -379,6 +380,9 @@ pub(crate) struct Registry {
     /// Whether the daemon is closing its providers to exit, which is why a
     /// turn cancelled from then on ended.
     stopping: bool,
+    /// The chats whose provider this daemon saw to have ended, each with the
+    /// daemon that ran it.
+    ended_providers: HashMap<crate::model::TerminalId, crate::model::HostSessionProof>,
 }
 
 /// A read-only WAL snapshot verified to hold the current published schema.
@@ -636,6 +640,7 @@ impl Registry {
             validated_schema_cookie: schema::CookieCache::new(validated_schema_cookie),
             reserved_terminal_ids: Default::default(),
             stopping: false,
+            ended_providers: Default::default(),
             provisional_channels: Default::default(),
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
                 crate::agent_execution::concurrency::DEFAULT_TOTAL,

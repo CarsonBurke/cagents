@@ -2,8 +2,8 @@ use super::*;
 
 use crate::{
     terminal::ipc::{
-        ClientEnvelope, ClientRequest, FrameError, ProtocolErrorCode, ServerEnvelope,
-        ServerMessage, ServerResponse, read_frame, write_frame,
+        ClientEnvelope, ClientRequest, FrameError, OLDEST_PROTOCOL, ProtocolErrorCode,
+        ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
     },
     test_fixture::terminal::{accept_connection, proof},
 };
@@ -748,7 +748,7 @@ fn readiness_timeout_hands_off_a_running_child() {
 
 #[test]
 fn existing_daemon_is_preserved_before_launch_selection() {
-    for version in [PROTOCOL_VERSION, PROTOCOL_VERSION - 1] {
+    for version in [PROTOCOL_VERSION, OLDEST_PROTOCOL - 1] {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
         let listener = crate::descriptor::bind(&socket).unwrap();
@@ -1187,6 +1187,202 @@ fn a_daemon_that_leaves_what_a_newer_version_saved_is_named_for_it() {
         named(1),
         HostedTerminalStartError::HostExited { .. }
     ));
+}
+
+/// An installation with one folder per version, each with its programs and,
+/// since versions say so, the protocol they speak.
+fn installation(versions: &[(&str, Option<u16>)]) -> (tempfile::TempDir, PathBuf) {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    fs::write(root.join(".cagents-install-root"), "cagents install root\n").unwrap();
+    fs::create_dir(root.join("versions")).unwrap();
+    for folder in [root.clone(), root.join("versions")] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for (version, protocol) in versions {
+        let tree = root.join("versions").join(version);
+        fs::create_dir_all(tree.join("bin")).unwrap();
+        for program in ["cagents", "cagentsd"] {
+            fs::write(tree.join("bin").join(program), program).unwrap();
+        }
+        if let Some(protocol) = protocol {
+            let hash = "0".repeat(64);
+            let piece = serde_json::json!({"offset": 0, "size": 1, "sha256": hash});
+            let files = ["bin/cagents", "bin/cagentsd"].map(|path| {
+                serde_json::json!({"path": path, "mode": 0o755, "size": 8, "sha256": hash,
+                    "part": "base", "piece": piece})
+            });
+            let list = serde_json::json!({"schema": 1, "product": "cagents", "version": version,
+                "target": "x86_64-unknown-linux-gnu", "source_commit": "0123abc",
+                "protocol": protocol, "files": files,
+                "pieces": {"name": "cagents.pieces", "size": 1, "sha256": hash}});
+            let path = tree.join(crate::install::LIST_NAME);
+            fs::write(path, serde_json::to_vec(&list).unwrap()).unwrap();
+        }
+    }
+    (folder, root)
+}
+
+#[test]
+fn an_installation_starts_its_selected_version_whichever_one_asks() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let ours = Some(crate::terminal_ipc::PROTOCOL_VERSION);
+    let (_folder, root) = installation(&[("0.2.20", ours), ("0.2.21", ours), ("0.2.22", ours)]);
+    let daemon = |version: &str| root.join("versions").join(version).join("bin/cagentsd");
+    let window = root.join("versions/0.2.20/bin/cagents");
+    // Nothing is selected, so all that is left is the program that asks.
+    assert_eq!(startable_daemons(&window).unwrap(), [daemon("0.2.20")]);
+
+    symlink("versions/0.2.22", root.join("current")).unwrap();
+    assert_eq!(
+        startable_daemons(&window).unwrap(),
+        [daemon("0.2.22"), daemon("0.2.20")]
+    );
+    symlink("versions/0.2.21", root.join("previous")).unwrap();
+    assert_eq!(
+        startable_daemons(&window).unwrap(),
+        [daemon("0.2.22"), daemon("0.2.21"), daemon("0.2.20")]
+    );
+    // A power cut left the selected one's file empty.
+    fs::write(daemon("0.2.22"), "").unwrap();
+    let without_it = [daemon("0.2.21"), daemon("0.2.20")];
+    assert_eq!(startable_daemons(&window).unwrap(), without_it);
+    // A selected version that has gone leaves the one before it.
+    fs::remove_dir_all(root.join("versions/0.2.22")).unwrap();
+    assert_eq!(startable_daemons(&window).unwrap(), without_it);
+}
+
+#[test]
+fn a_window_does_not_start_a_version_it_cannot_share_a_daemon_with() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    let ours = crate::terminal_ipc::PROTOCOL_VERSION;
+    let (_folder, root) = installation(&[
+        ("0.2.19", None),
+        ("0.2.20", Some(ours)),
+        ("0.2.21", Some(ours + 1)),
+        ("0.2.22", Some(ours)),
+    ]);
+    let program =
+        |version: &str, name: &str| root.join("versions").join(version).join("bin").join(name);
+    let select = |link: &str, version: &str| {
+        let link = root.join(link);
+        let _ = fs::remove_file(&link);
+        symlink(format!("versions/{version}"), link).unwrap();
+    };
+    let window = program("0.2.20", "cagents");
+
+    // The update that was installed beside this window speaks another protocol,
+    // or is from before versions said which.
+    for selected in ["0.2.21", "0.2.19"] {
+        select("current", selected);
+        select("previous", "0.2.22");
+        assert_eq!(
+            startable_daemons(&window).unwrap(),
+            [program("0.2.20", "cagentsd")]
+        );
+    }
+    // Nor does it fall back on one.
+    select("current", "0.2.22");
+    select("previous", "0.2.21");
+    let selected_first = [program("0.2.22", "cagentsd"), program("0.2.20", "cagentsd")];
+    assert_eq!(startable_daemons(&window).unwrap(), selected_first);
+    // A version that waits for the older windows to close is not theirs yet,
+    // although it speaks as they do.
+    let marker = root.join("versions/0.2.22/.deferred-owner.json");
+    let staged = |shares: bool| {
+        let said = serde_json::json!({"version": 1, "owner_version": "0.2.20",
+            "daemon_compatible": shares, "candidate_protocol": ours});
+        fs::write(&marker, serde_json::to_vec(&said).unwrap()).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    staged(false);
+    assert_eq!(
+        startable_daemons(&window).unwrap(),
+        [program("0.2.20", "cagentsd")]
+    );
+    staged(true);
+    assert_eq!(startable_daemons(&window).unwrap(), selected_first);
+    fs::remove_file(&marker).unwrap();
+    // A version always understands itself, even one that doesn't say.
+    select("current", "0.2.19");
+    select("previous", "0.2.22");
+    assert_eq!(
+        startable_daemons(&program("0.2.19", "cagents")).unwrap(),
+        [program("0.2.19", "cagentsd"), program("0.2.22", "cagentsd")]
+    );
+}
+
+#[test]
+fn a_program_outside_an_installation_starts_the_daemon_beside_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let program = folder.path().join("cagents");
+    std::fs::write(&program, "").unwrap();
+    assert!(matches!(
+        startable_daemons(&program),
+        Err(HostedTerminalStartError::HostBinaryMissing(_))
+    ));
+    let beside = folder.path().join("cagentsd");
+    std::fs::write(&beside, "").unwrap();
+    assert_eq!(startable_daemons(&program).unwrap(), [beside]);
+}
+
+#[test]
+fn the_version_before_starts_only_if_the_selected_one_cannot_run() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let daemons = [PathBuf::from("selected"), PathBuf::from("before")];
+    let started = |first: fn() -> HostedTerminalStartError| {
+        let mut tried = Vec::new();
+        let result = start_first_that_runs(&daemons, |daemon| {
+            tried.push(daemon.to_owned());
+            if tried.len() == 1 {
+                Err(first())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.is_ok(), tried.len() == 2, "{result:?}");
+        tried.len()
+    };
+    fn exited(status: i32) -> HostedTerminalStartError {
+        HostedTerminalStartError::HostExited {
+            path: "daemon.sock".into(),
+            status: ExitStatus::from_raw(status),
+        }
+    }
+
+    // A library is missing, or it was built for another processor.
+    assert_eq!(started(|| exited(127 << 8)), 2);
+    assert_eq!(started(|| exited(libc::SIGILL)), 2);
+    assert_eq!(
+        started(|| HostedTerminalStartError::LaunchHost {
+            path: "selected".into(),
+            source: io::Error::from_raw_os_error(libc::ENOEXEC),
+        }),
+        2
+    );
+    // It ran and says no, somebody ended it, or there is no room for another
+    // process just now.
+    assert_eq!(started(|| exited(1 << 8)), 1);
+    assert_eq!(
+        started(|| exited(i32::from(crate::daemon::NEWER_STORE_EXIT) << 8)),
+        1
+    );
+    assert_eq!(started(|| exited(libc::SIGKILL)), 1);
+    assert_eq!(
+        started(|| HostedTerminalStartError::LaunchHost {
+            path: "selected".into(),
+            source: io::Error::from_raw_os_error(libc::EAGAIN),
+        }),
+        1
+    );
 }
 
 #[test]

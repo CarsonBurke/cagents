@@ -33,6 +33,8 @@ pub(crate) use identity::read_saved as read_saved_id;
 pub use identity::{DeviceId, IdentityError, offer_local_identity, resolve_local_device_id};
 pub use key::{DeviceKey, DeviceUnavailable};
 mod multiplex;
+mod network;
+pub use network::serve_network;
 #[cfg(test)]
 mod no_start_tests;
 pub mod placement;
@@ -1235,6 +1237,9 @@ impl CarrierDiagnostics {
 #[derive(Clone, Default)]
 struct StreamFailure {
     unreachable: Option<UnreachableReason>,
+    /// When a shared `.down` record that held this stream back without
+    /// dialling expires, if that is why it failed.
+    down_until: Option<std::time::SystemTime>,
     /// The remote bridge explicitly reported that its daemon was absent.
     daemon_missing: bool,
     /// Daemon presence reported by a bridge that found a held lease.
@@ -1365,6 +1370,15 @@ impl DeviceEndpoint {
             .and_then(|context| context_transport(context, true))
             .and_then(|transport| transport.newest_stream())
             .is_some_and(|stream| stream.failure().daemon_missing)
+    }
+
+    /// If the newest stream to this device's existing daemon was held back by
+    /// a shared `.down` record without dialling, when that record expires.
+    pub fn existing_down_until(self) -> Option<std::time::SystemTime> {
+        self.0
+            .and_then(|context| context_transport(context, true))
+            .and_then(|transport| transport.newest_stream())
+            .and_then(|stream| stream.failure().down_until)
     }
 }
 
@@ -2693,6 +2707,7 @@ impl Forwarding {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = StreamFailure {
                 unreachable,
+                down_until: None,
                 daemon_missing: status.code() == Some(i32::from(BRIDGE_ABSENT_EXIT))
                     && detail.daemon_absent,
                 held_lease_daemon_present: (status.code()
@@ -3097,6 +3112,12 @@ fn bridge_preflight() -> io::Result<()> {
             "a daemon bridge cannot target another device",
         ));
     }
+    find_runtime_directory()
+}
+
+/// Makes sure that this computer's runtime directory is known, which SSH may
+/// not say, by running the same command again with it.
+fn find_runtime_directory() -> io::Result<()> {
     // Darwin always resolves its own runtime directory; see
     // `instance::runtime_base`.
     #[cfg(target_os = "linux")]
@@ -3175,8 +3196,8 @@ pub fn serve_multiplexed(carried: Option<std::os::fd::RawFd>) -> io::Result<()> 
 /// Whoever listens is the daemon, of whatever version, and what it can do for
 /// the computer at the other end is between those two. One that only holds the
 /// lease is about to serve, or to end. Where there is neither, one is started,
-/// by the version this bridge belongs to; so not by one that was `replaced`,
-/// which would bring back the version before an update.
+/// and not by a bridge that was `replaced`: where the selected version can't be
+/// used by it, it would bring back the one before an update.
 fn connect_bridged_daemon(replaced: impl Fn() -> bool) -> io::Result<UnixStream> {
     let connect =
         |path: &Path| crate::control::connect_control_socket(path, Duration::from_secs(5));

@@ -456,7 +456,12 @@ impl RepositoryRuntime {
                     )),
                     Err(error) => Err(error),
                 };
-                let opening = matches!(self.document, DocumentState::Loading { predecessor: None });
+                // Nothing of the file was shown before, also where an earlier
+                // read of it failed.
+                let opening = matches!(
+                    self.document,
+                    DocumentState::Loading { predecessor: None } | DocumentState::Failed { .. }
+                );
                 // This pane was opened for one file, not to browse its
                 // directory, so a link out of that directory is followed the
                 // way any editor follows one: the pane is the target's.
@@ -479,11 +484,18 @@ impl RepositoryRuntime {
                     });
                     return Task::batch([load, shown]);
                 }
-                // A file that went away before its edits were saved: they are
-                // shown as they would be had it gone while they were open.
-                let gone =
-                    opening && unsaved.is_some() && matches!(&result, Err(FileIoError::Missing(_)));
-                let result = if gone {
+                // A file that went away, or that its device can't read, before
+                // its edits were saved: they are shown as they would be had
+                // that happened while they were open.
+                let problem = match &result {
+                    _ if !opening || unsaved.is_none() => None,
+                    Err(FileIoError::Missing(_)) => Some(DiskProblem::Deleted),
+                    Err(error @ FileIoError::Device(_)) => Some(DiskProblem::Unreadable {
+                        cause: error.to_string(),
+                    }),
+                    _ => None,
+                };
+                let result = if problem.is_some() {
                     Ok(LoadedFile {
                         source: identity.path.clone(),
                         content: FileContent::Editable {
@@ -661,6 +673,12 @@ impl RepositoryRuntime {
                 let kept = matches!(&self.document, DocumentState::Loading { predecessor: Some(document) }
                     if matches!(&result, Ok(LoadedFile { source, content: FileContent::Editable { .. } })
                         if *source == document.source));
+                // Where the reader was in unsaved text is no place in the
+                // file's own, and is gone to once that text is back. A place
+                // asked for since comes before it.
+                let place = self.pending_editor_navigation.clone().filter(|_| {
+                    unsaved.is_some() && self.pending_line.is_none() && self.pending_match.is_none()
+                });
                 let task = self.update_inner(RepositoryAction::FileLoaded { identity, result });
                 if matches!(self.document, DocumentState::Failed { .. }) {
                     self.pending_line = line;
@@ -687,11 +705,19 @@ impl RepositoryRuntime {
                     }
                     if opening && let Some(unsaved) = unsaved {
                         let edits = document.recover_unsaved(unsaved);
-                        if gone {
-                            document.note_disk_problem(DiskProblem::Deleted);
+                        if let Some(problem) = problem {
+                            document.note_disk_problem(problem);
                         }
                         self.push_lsp_edits(edits);
                         self.refresh_find_matches();
+                        self.pending_editor_navigation = place;
+                        if self.apply_pending_editor_navigation()
+                            && let DocumentState::Editable(document) = &mut self.document
+                        {
+                            document
+                                .content
+                                .restore_scroll_position(self.viewports.editor);
+                        }
                     }
                 }
                 if background {

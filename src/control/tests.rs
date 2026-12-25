@@ -1212,6 +1212,56 @@ fn handshake_reports_uncorrelated_capacity_only_when_requested() {
     }
 }
 
+/// A command newer than the daemon greets it once more on the same connection,
+/// in the daemon's protocol, and keeps to that.
+#[test]
+fn an_older_daemon_is_greeted_again_in_its_own_protocol() {
+    let next = PROTOCOL_VERSION + 1;
+    let (client, mut daemon) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        let proof = || proof("session", "boot", "incarnation");
+        let greeting: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+        assert_eq!(greeting.version, next);
+        write_frame(
+            &mut daemon,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(greeting.request_id),
+                proof: proof(),
+                message: ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::UnsupportedVersion,
+                    "refused",
+                    false,
+                )),
+            },
+        )
+        .unwrap();
+        let again: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+        assert_eq!(again.version, PROTOCOL_VERSION);
+        assert!(matches!(again.request, ClientRequest::Connect { .. }));
+        write_frame(
+            &mut daemon,
+            &connected_envelope(again.request_id, proof(), proof()),
+        )
+        .unwrap();
+        let ordinary: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+        assert_eq!(ordinary.version, PROTOCOL_VERSION);
+        assert!(ordinary.request_id > again.request_id);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut client = ControlClient::from_stream_at(
+        client,
+        deadline,
+        deadline,
+        HandshakePolicy::Correlated(next),
+        None::<fn() -> Instant>,
+    )
+    .unwrap();
+    assert_eq!(client.protocol(), PROTOCOL_VERSION);
+    client.list().unwrap_err();
+    server.join().unwrap();
+}
+
 #[test]
 fn pre_image_reference_daemon_revision_is_rejected_before_snapshot_or_prompt() {
     const {
