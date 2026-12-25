@@ -181,10 +181,33 @@ pub(super) fn bounded_command_with_stderr(
     cancellation: &CancellationToken,
     stderr: Stdio,
 ) -> Result<File, UpdateError> {
+    let file = anonymous_file()?;
+    bounded_command_into(
+        command,
+        operation,
+        limit,
+        timeout,
+        cancellation,
+        stderr,
+        file,
+    )
+}
+
+/// As [`bounded_command_with_stderr`], adding at most `limit` bytes to `file`,
+/// which `anonymous_file` made. A caller that keeps a duplicate of it still
+/// has what arrived when this fails.
+pub(super) fn bounded_command_into(
+    command: &mut Command,
+    operation: &'static str,
+    limit: u64,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+    stderr: Stdio,
+    mut file: File,
+) -> Result<File, UpdateError> {
     if cancellation.cancelled() {
         return Err(UpdateError::Cancelled);
     }
-    let mut file = anonymous_file()?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

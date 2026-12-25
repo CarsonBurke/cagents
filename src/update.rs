@@ -241,6 +241,9 @@ pub enum UpdateError {
     Refused(Box<impact::Refusal>),
     #[error("{0} timed out")]
     Timeout(&'static str),
+    /// The release server couldn't be reached, or the connection broke off.
+    #[error("{0}")]
+    Disconnected(String),
     /// A bounded subprocess exited unsuccessfully. Callers that know the
     /// program, like the release feed's curl, turn its status into words.
     #[error("{operation} failed ({status})")]
