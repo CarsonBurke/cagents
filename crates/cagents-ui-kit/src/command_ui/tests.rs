@@ -894,3 +894,45 @@ fn what_was_written_in_a_form_comes_back_with_it() {
     state.set_catalog(&[], Catalog::Read);
     assert!(state.unsent().is_empty());
 }
+
+#[test]
+fn the_form_that_was_open_opens_again_with_what_was_written() {
+    let next_window = |written: &State| {
+        let shown = serde_json::to_string(&written.shown()).unwrap();
+        let mut state = State::default();
+        state.restore_unsent(written.unsent());
+        state.show_again(serde_json::from_str(&shown).unwrap());
+        state
+    };
+    let mut state = State::default();
+    open(&mut state, command("Review PR", 3));
+    state.update(Action::Edit);
+    type_name(&mut state, "Review it");
+    // Ended once more before the daemon answered it.
+    let mut state = next_window(&next_window(&state));
+    let (step, left) = state.take_step().unwrap();
+    let read = state.update(step);
+    state.return_to(left);
+    assert!(state.take_step().is_none(), "it is being read");
+    let history = reply(
+        &mut state,
+        read,
+        Response::Command(Box::new(command("Review PR", 3))),
+    );
+    reply(&mut state, history, Response::History(Vec::new()));
+    let (step, left) = state.take_step().unwrap();
+    state.update(step);
+    state.return_to(left);
+    let draft = state.draft.as_ref().unwrap();
+    assert_eq!(draft.name, "Review it");
+    assert_eq!(draft.base, Some((command("", 3).id, 3)));
+    assert!(state.take_step().is_none());
+
+    let mut state = State::default();
+    state.start_new();
+    type_name(&mut state, "Triage");
+    let mut state = next_window(&state);
+    let (step, _) = state.take_step().unwrap();
+    state.update(step);
+    assert_eq!(state.draft.as_ref().unwrap().name, "Triage");
+}

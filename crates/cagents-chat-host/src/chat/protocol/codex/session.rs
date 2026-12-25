@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_execution::permission::allows_no_more;
 
 impl Codex {
     pub(super) fn observe_scalar_busy(&mut self, busy: bool) {
@@ -370,7 +371,9 @@ impl Codex {
             && origin == ChildName::Current
             && status.is_some_and(|status| !status.is_live());
         let unsubscribing = discovered && self.child_unsubscribe_pending(id);
-        let mut load = load && !observed_settlement && !unsubscribing;
+        // Once the chat's own thread is loaded, they are listed again.
+        let loaded = self.attached && !self.unloaded;
+        let mut load = load && loaded && !observed_settlement && !unsubscribing;
         let mut new_notice = false;
         let mut newly_loaded = false;
         let mut awaiting_observation = only_listed_running;
@@ -384,7 +387,17 @@ impl Codex {
             child.expected_home = self.expected_home.clone();
             child.is_child = true;
             child.parent_child = parent;
+            // One the server has loaded isn't compared to what it is given.
+            let not_loaded = match origin {
+                ChildName::Recorded => true,
+                ChildName::Listed => metadata["status"]["type"] == "notLoaded",
+                ChildName::Current => false,
+            };
+            if not_loaded {
+                child.opening = self.confirmed_policy.limit();
+            }
             let previous = self.listed_unloaded.remove(id);
+            child.began_here = origin == ChildName::Current && !retired && previous.is_none();
             awaiting_observation |= status.is_none()
                 && previous
                     .as_ref()
@@ -748,7 +761,37 @@ impl Codex {
 
     pub(super) fn resume_child(&mut self, id: &str, step: &mut Step) -> Result<(), String> {
         let mut params = json!({"threadId":id,"excludeTurns":true,"initialTurnsPage":{"limit":4,"sortDirection":"desc","itemsView":"full"}});
-        self.settle_project(&mut params, !self.chose_permissions);
+        let unloaded = self
+            .children
+            .get(id)
+            .is_some_and(|child| child.opening.is_some());
+        let began_here = self.children.get(id).is_some_and(|child| child.began_here);
+        // Its chat's mode may have changed since it was found.
+        let limit = self.confirmed_policy.limit();
+        let limit = limit.map(|limit| self.within_limits(limit));
+        // What is named is within the project's limits already.
+        let named = limit.is_some();
+        match limit {
+            // It began while this connection was there, which it told of it. So
+            // it keeps what it runs with, whatever is named.
+            Some(limit) if began_here => limit.nameable().name_in(&mut params),
+            // One the server has loaded keeps what it runs with only while some
+            // connection still follows it. This one leaves those it has no room
+            // for, and others leave a server that goes on. It is given what is
+            // named then, so that is no more than it had.
+            Some(limit) => match self.child_settings(id, limit, !unloaded) {
+                Ok(settings) => {
+                    settings.name_in(&mut params);
+                    if unloaded && let Some(child) = self.children.get_mut(id) {
+                        child.opening = Some(settings);
+                    }
+                }
+                Err(why) => return self.child_read_failed(id, why, step),
+            },
+            // Nothing of its chat is known before that is attached.
+            None => {}
+        }
+        self.settle_project(&mut params, !named && !self.chose_permissions);
         self.call(
             step,
             "thread/resume",
@@ -1145,6 +1188,27 @@ impl Codex {
         Ok(())
     }
 
+    /// Says which mode the thread has under this account, where the one it had
+    /// before allowed more.
+    fn tell_mode_left(&mut self, step: &mut Step) {
+        let provider = crate::agent::Provider::Codex;
+        let Some(left) = self.mode_left.take() else {
+            return;
+        };
+        let now = self.reported_mode();
+        if now.is_some_and(|now| allows_no_more(provider, now, &left)) {
+            return;
+        }
+        let now = now.map_or_else(
+            || chat::permission_mode::own(provider),
+            |now| chat::permission_mode::label(provider, now).to_owned(),
+        );
+        let left = chat::permission_mode::label(provider, &left);
+        step.events.push(session_notice(format!(
+            "This chat changed accounts, and its permission mode is now {now}. Before that it was {left}. To go back, choose {left} as its permission mode."
+        )));
+    }
+
     /// The first queued prompt needs the catalog to resolve skill mentions
     /// into typed inputs. Attachment and catalog responses can arrive in
     /// either order; subsequent catalog refreshes leave the session usable.
@@ -1160,6 +1224,8 @@ impl Codex {
             self.ready = true;
             self.model_events(step);
             step.events.push(Event::Ready(true));
+            self.goal_waits(step);
+            self.tell_mode_left(step);
             if self.direct_input
                 && let Err(message) = self.read_queue(step)
             {
@@ -1172,13 +1238,13 @@ impl Codex {
     }
 
     pub(super) fn read_queue(&mut self, step: &mut Step) -> Result<(), String> {
-        if !self.queue_available {
+        if !self.queue_available || self.thread.is_none() {
             return Ok(());
         }
         if self
             .pending
             .values()
-            .any(|pending| matches!(pending, Pending::QueueList))
+            .any(|pending| matches!(pending, Pending::QueueList(_)))
         {
             self.queue_stale = true;
             return Ok(());
@@ -1192,7 +1258,7 @@ impl Codex {
             step,
             "thread/queue/list",
             json!({"threadId":self.thread, "limit":64}),
-            Pending::QueueList,
+            Pending::QueueList(std::time::Instant::now()),
         )
     }
 
@@ -1205,7 +1271,7 @@ impl Codex {
             && !self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueAdd | Pending::QueueStart | Pending::QueueList
+                    Pending::QueueAdd(_) | Pending::QueueStart(..) | Pending::QueueList(_)
                 )
             })
     }
@@ -1231,13 +1297,12 @@ impl Codex {
     }
 
     pub(super) fn queue_after_turn(&mut self, interrupted: bool, step: &mut Step) {
-        self.goals.keep_turn();
         if interrupted {
             if self.stopped.is_none() {
                 self.stop_queue();
             }
             self.read_stopped_queue(step);
-        } else if !self.stop_unconfirmed() {
+        } else if !self.stop_unconfirmed() && !self.goals.may_have_begun() {
             // A goal can have begun another turn, which such a stop is for.
             self.stopped = None;
         }
@@ -1267,8 +1332,8 @@ impl Codex {
             || self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueStart
-                        | Pending::QueueDelete(_)
+                    Pending::QueueStart(..)
+                        | Pending::QueueDelete { .. }
                         | Pending::GoalStop { until: Some(_), .. }
                 )
             })
@@ -1280,7 +1345,7 @@ impl Codex {
             step,
             "thread/queue/start",
             json!({"threadId":self.thread,"queuedSubmissionId":id}),
-            Pending::QueueStart,
+            Pending::QueueStart(std::time::Instant::now(), id),
         )
     }
 
@@ -1413,7 +1478,7 @@ impl Codex {
                 step,
                 "thread/queue/list",
                 json!({"threadId":self.thread, "limit":64, "cursor":cursor}),
-                Pending::QueueList,
+                Pending::QueueList(std::time::Instant::now()),
             )?;
         } else if self.queue_stale {
             self.read_queue(step)?;
@@ -1427,6 +1492,31 @@ impl Codex {
             self.start_stopped_queue(step)?;
         }
         Ok(())
+    }
+
+    /// Start or resume the thread, and ask for what goes with it.
+    pub(super) fn attach_thread(&mut self, step: &mut Step) -> Result<(), String> {
+        self.find_settings();
+        // Only the configuration tells of a permission profile, so with these
+        // it goes on once that was read.
+        if self.opening.is_none() {
+            self.attach(None, step)?;
+        }
+        self.call(step, "model/list", json!({"limit":100}), Pending::Models)?;
+        self.read_config(step)?;
+        self.skills(step)
+    }
+
+    pub(super) fn read_config(&mut self, step: &mut Step) -> Result<(), String> {
+        self.confirmed_policy.config_asked();
+        // Configuration layers - the home's, the project's,
+        // profiles and overrides - are Codex's to resolve.
+        self.call(
+            step,
+            "config/read",
+            json!({"includeLayers":self.trusts_project(),"cwd":self.cwd}),
+            Pending::Config,
+        )
     }
 
     pub(super) fn call(
@@ -1559,6 +1649,10 @@ impl Codex {
         {
             self.latest_turn = Some(id.into());
             self.latest_turn_evidence = source_order;
+            self.goals.turn_began();
+            for item in page["data"][0]["items"].as_array().into_iter().flatten() {
+                self.goals.turn_item(item);
+            }
         }
     }
     /// Ask the account's server which skills apply to this conversation's
@@ -1704,6 +1798,7 @@ impl Codex {
             self.mode_unreported = None;
         }
         step.events.push(Event::PermissionMode(mode));
+        self.tell_let_go(step);
         let offers = self.capabilities();
         if offers != offered {
             step.events.push(Event::Capabilities(offers));
@@ -1797,15 +1892,18 @@ impl Codex {
             self.history_refresh = true;
             return Ok(());
         }
-        self.call(
-            step,
-            "thread/read",
-            json!({"threadId":self.thread,"includeTurns":false}),
-            Pending::ReadThread {
-                name_revision: self.name_revision,
-                activity_revision: (self.lifecycle_revision, self.notification_revision),
-            },
-        )?;
+        // Reading a thread that isn't loaded would tell only that.
+        if !self.unloaded {
+            self.call(
+                step,
+                "thread/read",
+                json!({"threadId":self.thread,"includeTurns":false}),
+                Pending::ReadThread {
+                    name_revision: self.name_revision,
+                    activity_revision: (self.lifecycle_revision, self.notification_revision),
+                },
+            )?;
+        }
         self.history(step, None)
     }
     pub(super) fn finish_history(&mut self, step: &mut Step) -> Result<(), String> {
@@ -2199,6 +2297,7 @@ impl Codex {
         let turn = self.turn().unwrap_or("closed").to_owned();
         self.turn_boundary.retire();
         self.history_turn = None;
+        self.named_turn = None;
         if self.held_stop == HeldStop::Waiting {
             self.held_stop = HeldStop::Dropped;
         }
@@ -2848,15 +2947,17 @@ impl Codex {
             || result["decision"]
                 .get("acceptWithExecpolicyAmendment")
                 .is_some();
+        // Codex stops the turn that asked for it, as for a Stop.
+        let params = &request.frame["params"];
+        let stopped = (result["decision"] == "cancel"
+            && params["threadId"].as_str() == self.thread.as_deref())
+        .then(|| params["turnId"].as_str().map(str::to_owned));
         step.writes
             .push(json!({"id":request.frame["id"],"result":result}));
-        // Codex stops the turn that asked for it, as for a Stop.
-        if result["decision"] == "cancel"
-            && request.frame["params"]["threadId"].as_str() == self.thread.as_deref()
-        {
-            self.stop_queue();
-        }
         self.requests.remove(&id);
+        if let Some(turn) = stopped {
+            self.stopped_by_answer(turn, step);
+        }
         step.events.push(Event::RequestResolved { id });
         Ok(())
     }

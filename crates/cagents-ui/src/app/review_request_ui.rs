@@ -131,7 +131,6 @@ fn review_interval(focused: bool, daemon_unavailable: bool) -> Duration {
 pub(super) struct RepositoryBinding {
     pub(super) local: Option<GitHubRepoKey>,
     pub(super) resolved: Option<ResolvedRepository>,
-    pub(super) default_remote: Option<String>,
     remotes: Vec<RemoteBinding>,
 }
 
@@ -217,7 +216,6 @@ impl RepositoryBinding {
             local: pull_request_review::ReviewSource::from_remotes(checkout, remotes)
                 .map(|source| source.repository),
             resolved: None,
-            default_remote: crate::repository::preferred_remote(remotes).map(str::to_owned),
             remotes: remotes
                 .iter()
                 .filter_map(|remote| {
@@ -1006,7 +1004,7 @@ mod tests {
             // Fake auth failures must not pause other fixtures' GitHub polling.
             let (availability, binding) =
                 crate::github::polling::with_scope("review-binding-replacement-fixture", || {
-                    load_repository_github(&repository, &github, false, &cancellation)
+                    load_repository_github(&repository, &[], &github, false, &cancellation)
                 });
             assert!(availability.repository_key().is_none());
             match failure {

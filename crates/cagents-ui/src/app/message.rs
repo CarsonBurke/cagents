@@ -5,6 +5,8 @@ use super::*;
 #[derive(Debug, Clone)]
 pub enum Message {
     MarkdownFencesReady,
+    /// Of this window and the programs before and after this one.
+    Succession(succession::Event),
     Device(device_ui::Action),
     DeviceUpdate(device_update_ui::Action),
     Phone(phone_ui::Action),
@@ -140,6 +142,13 @@ pub enum Message {
         terminal: TerminalId,
         result: Result<Box<StartedTerminal>, String>,
     },
+    /// Automatic recovery proved this terminal already closed on this boot, so
+    /// the pane offers relaunch with its saved transcript instead of spawning.
+    TerminalAlreadyClosed {
+        card: CardId,
+        terminal: TerminalId,
+        directory: saved_terminal::Directory,
+    },
     /// The final screen of a restored ended terminal, or `None` when the
     /// daemon no longer holds one.
     RetainedTerminalAttached {
@@ -219,7 +228,7 @@ pub enum Message {
     /// What a device's gh read of a project's GitHub came to.
     DeviceGitHubRead {
         project_id: ProjectId,
-        result: Result<crate::repository::GitHubRead, String>,
+        result: Result<crate::repository::GitHubRead, crate::device_service::ReaderError>,
     },
     /// The changes and commits a device's checkouts of a project hold.
     DeviceStatusesRead {
@@ -372,6 +381,9 @@ pub enum Message {
     /// The traffic lights' extent in points, or `None` if AppKit drew none.
     #[cfg(target_os = "macos")]
     WindowControlsMeasured(Option<sidebar::WindowControls>),
+    /// AppKit asked the application to terminate and routed the request here.
+    #[cfg(target_os = "macos")]
+    MacOsQuitRequested,
     StartupReported(Result<(), String>),
     VerifyStartupPanes,
     StartupStateInspected(startup_gate::Inspection),
@@ -515,12 +527,28 @@ pub enum Message {
         window: window::Id,
         size: iced::Size,
     },
+    /// Where a window has settled, where the system says so.
+    WindowMoved {
+        window: window::Id,
+        position: iced::Point,
+    },
+    /// The window manager changed a window state (such as maximized or full
+    /// screen) without necessarily resizing it, as on X11 `_NET_WM_STATE`.
+    WindowStateChanged(window::Id),
     WindowEdgeState {
         window: window::Id,
-        filled: bool,
+        fill: window_lifecycle::WindowFill,
+        tiled: bool,
         right_edge_tiled: bool,
     },
-    WindowFilled(window::Id, bool),
+    WindowFilled {
+        window: window::Id,
+        fill: window_lifecycle::WindowFill,
+        /// The size the window had when it was asked.
+        asked_at: Option<iced::Size>,
+        /// Which `query_window_filled` request this answers.
+        generation: u64,
+    },
     ActivateUi {
         token: Option<String>,
     },
@@ -780,11 +808,19 @@ pub enum Message {
     PullRequestDictationDownload,
     PullRequestDictationDismiss,
     SubmitPullRequest,
+    /// What the open create pull request dialog's branch would send, or why
+    /// it couldn't be read.
+    PullRequestBranchRead {
+        read_id: u64,
+        result: Result<Box<cagents_source_control::PullRequestBranch>, String>,
+    },
     PullRequestCreated {
         dialog: Box<PullRequestDialog>,
         /// Whose [`NoticeKey::PullRequestCreation`] this answers.
         submission: uuid::Uuid,
         generation: u64,
+        /// Whether its branch was pushed for it first.
+        published: bool,
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
     /// Opens the page of a pull request that was just created, once no dialog
@@ -850,6 +886,7 @@ pub enum Message {
         field: SettingsField,
         value: String,
     },
+    SettingsFontPicker(cagents_ui_settings::FontPickerAction),
     SettingsAutosave {
         field: SettingsField,
         generation: u64,
@@ -872,11 +909,12 @@ pub enum Message {
         action: pull_request_review::Action,
     },
     /// Whose work the pull request an agent is asked about on `card` is, the
-    /// session that has it now first.
+    /// session that has it now first, and its checked-out worktree when known.
     AgentAsked {
         card: CardId,
         ask: Box<pull_request_review::AgentAsk>,
         workers: Vec<TerminalId>,
+        worktree: Option<PathBuf>,
     },
     /// The same for `quote`, lines of that pull request selected on `card`
     /// while the keyboard was in `focused`.
@@ -886,6 +924,7 @@ pub enum Message {
         quote: String,
         target: Box<pull_request_review::ReviewTarget>,
         workers: Vec<TerminalId>,
+        worktree: Option<PathBuf>,
     },
     /// The same for `quote`, lines of a comparison in `worktree` shown on
     /// `card`: whose work that worktree's branch is.
@@ -972,6 +1011,8 @@ pub enum Message {
     LanguageServersReaped,
     /// The exit stopped waiting for outstanding daemon replies.
     ExitDaemonRequestsTimedOut,
+    /// Exit cleanup and the post-close flush grace period have finished.
+    FinishApplicationExit,
     RetrySessionSave,
     RetrySharedViewSeeds,
     SessionRecovery(session_recovery::Action),

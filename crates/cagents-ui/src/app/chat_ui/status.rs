@@ -257,9 +257,7 @@ impl Runtime {
     /// so itself, and none does before the Stop reaches it.
     pub(in crate::app) fn stopping_turn(&self) -> bool {
         self.snapshot.busy
-            && (self.snapshot.stopping()
-                || self.commands.stopping()
-                || self.stop_of_this_turn().is_some())
+            && (self.snapshot.stopping() || self.stopping() || self.stop_of_this_turn().is_some())
     }
 
     /// The Stop pressed here for the turn the snapshot shows.
@@ -306,7 +304,7 @@ impl Runtime {
         // Claude Code is sent no further Stop once it has accepted one, which
         // reads the same as one it is yet to answer.
         let accepted = self.session.launch.provider == Provider::Claude && self.snapshot.stopping();
-        Some(if stop.again || accepted || self.commands.stopping() {
+        Some(if stop.again || accepted || self.stopping() {
             OverdueStop::EndChat
         } else {
             OverdueStop::Again {
@@ -354,6 +352,8 @@ impl Runtime {
     }
 
     fn status_label(&self, transitioning: bool, scope: Scope) -> Label {
+        // It stands as it was while the window brings the chat back.
+        let transitioning = transitioning && !self.reconnects_quietly();
         let mut memo = self.status.borrow_mut();
         let (state, text) = self.status_inputs(&mut memo);
         memo.label(state, text, transitioning, scope)
@@ -383,19 +383,20 @@ impl Runtime {
         let working = snapshot.busy || children.working + children.waiting > 0;
         let choosing_attachments = self.choosing_attachments();
         let silently_parked = self.silently_parked();
+        let disconnected = self.disconnected && !self.reconnects_quietly();
         let state = State {
             provider: self.session.launch.provider,
             closed: self
                 .closed_elsewhere
                 .then(|| self.has_unsent_text() || !self.attachments.is_empty()),
             starting: self.queued.is_some(),
-            reconnecting: self.disconnected && self.rejoin.follows() && !choosing_attachments,
+            reconnecting: disconnected && self.rejoin.follows() && !choosing_attachments,
             choosing_attachments,
             sending: self.on_its_way() && !(working && self.queue_sending()),
             restoring_update: self.start_blocked
                 == Some(super::blocked_recovery::Reopen::UpdateRecovery)
                 && self.update_wait == super::update_recovery::UpdateWait::Restoring,
-            disconnected: self.disconnected,
+            disconnected,
             exited: snapshot.exited && !silently_parked,
             owns_listener: snapshot.exited
                 && !silently_parked

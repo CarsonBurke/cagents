@@ -12,8 +12,12 @@ use crate::agent::Provider;
 
 #[cfg(feature = "host")]
 mod claude_live;
+mod launched;
 #[cfg(feature = "host")]
 pub(crate) use claude_live::read_regular_settings_bounded;
+#[cfg(feature = "host")]
+pub use claude_live::{ClaudeLine, LiveModeOutcome, claude_terminal_mode, read_claude_line};
+pub use launched::LaunchedCeiling;
 
 /// What an agent may do without anyone approving it, from strictest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -225,6 +229,24 @@ impl Mode {
         }
     }
 
+    /// The mode of `provider` that [`Self::name`] calls `name`.
+    fn named(provider: Provider, name: &str) -> Option<Self> {
+        match provider {
+            // By meaning only, so an agent's own alias of one meaning cannot
+            // be read as another. Antigravity's bypass switch is named by its
+            // meaning too.
+            Provider::Antigravity | Provider::Muse => {
+                let meaning = *provider
+                    .permission_modes()
+                    .iter()
+                    .chain([&BYPASS])
+                    .find(|meaning| **meaning == name)?;
+                Claude::parse(meaning).map(|mode| Self::Acp(mode, meaning))
+            }
+            _ => Self::parse(provider, name),
+        }
+    }
+
     /// Whether an agent in this mode asks a person before going beyond it,
     /// rather than never asking or never needing to.
     fn asks(self) -> bool {
@@ -386,6 +408,14 @@ pub fn allows_no_more(provider: Provider, chosen: &str, mode: &str) -> bool {
             .is_some_and(|(mode, chosen)| mode.within(chosen))
 }
 
+/// Whether a chat of `provider` goes on in the mode it has, `in_force`, where
+/// its process refuses the one it is to have, `asked`, or doesn't answer in
+/// time. Only where that is known to allow no more: otherwise nothing begins a
+/// turn before it has the other.
+pub fn goes_on_without(provider: Provider, asked: &str, in_force: Option<&str>) -> bool {
+    in_force.is_some_and(|in_force| allows_no_more(provider, asked, in_force))
+}
+
 /// The draft mode among `offered` that allows the most without allowing more
 /// than `chosen`, a draft mode of `provider` that a new agent can't start in.
 /// Planning is a stance for one task and a mode that denies what it would ask
@@ -466,7 +496,7 @@ pub struct Ceiling {
 
 /// What restricts a session beyond what its provider reports of its mode,
 /// which neither the agents it starts nor its own terminals may escape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Restriction {
     /// Muse's `--disable-write` or `--disable-shell`.
     WithheldTools,
@@ -595,25 +625,6 @@ impl Ceiling {
         )
     }
 
-    /// The settings-derived ceiling a terminal starts with, captured at launch
-    /// for providers whose settings are read from local files (Claude and
-    /// Antigravity) so later settings edits cannot raise it (#7875). Returns
-    /// `None` for non-provider terminals and for providers whose settings are
-    /// read lazily on first request (Oh My Pi latches its own per-session
-    /// reading).
-    #[cfg(feature = "host")]
-    pub fn terminal_launch_snapshot(recipe: &crate::model::LaunchRecipe) -> Option<Self> {
-        let (provider, _) = Provider::launched(recipe)?;
-        if provider == Provider::Omp {
-            return None;
-        }
-        Some(Self::launched_reading(
-            recipe,
-            Settings::Unread,
-            ClaudeSettings::Configured,
-        ))
-    }
-
     #[cfg(feature = "host")]
     fn launched_reading(
         recipe: &crate::model::LaunchRecipe,
@@ -727,17 +738,6 @@ impl Ceiling {
         antigravity_terminal_restrictions(recipe, &recipe.arguments)
             .into_iter()
             .fold(ceiling, Self::restricted)
-    }
-
-    /// The Claude Code sandbox restriction present when a native conversation
-    /// launches (#7865, #8594), snapshotted so later settings edits cannot
-    /// remove either its sandbox confinement or its delegation cap.
-    #[cfg(feature = "host")]
-    pub fn conversation_launch_sandbox(
-        provider: Provider,
-        recipe: &crate::model::LaunchRecipe,
-    ) -> Option<Restriction> {
-        claude_sandbox(provider, recipe, &recipe.arguments, false)
     }
 
     /// This ceiling under `restriction`, which the provider's reported mode
@@ -1494,6 +1494,8 @@ const WITHHOLDING: [&str; 2] = ["--disable-write", "--disable-shell"];
 enum Settings<'a> {
     /// Not read: as naming none.
     Unread,
+    /// As they are now, for a session about to start with them.
+    Starting,
     /// As they are now.
     Current,
     /// As they are now, but never above what they gave this session before.
@@ -1609,11 +1611,6 @@ fn launched_mode(
                 return Mode::parse(provider, named?);
             }
             // Otherwise its settings choose, as Oh My Pi itself reads them.
-            let session = match omp_settings {
-                Settings::Unread => return None,
-                Settings::Current => None,
-                Settings::Session(session) => Some(session),
-            };
             let values = |flag: &'static str| {
                 options
                     .iter()
@@ -1625,10 +1622,15 @@ fn launched_mode(
                 config: values("--config").collect(),
                 cwd: values("--cwd").next_back(),
             };
-            Mode::parse(
-                provider,
-                &crate::agent::omp_configured_approval_mode(recipe, &scope, session)?,
-            )
+            let configured =
+                |session| crate::agent::omp_configured_approval_mode(recipe, &scope, session);
+            let mode = match omp_settings {
+                Settings::Unread => None,
+                Settings::Starting => crate::agent::omp_read_approval_mode(recipe, &scope),
+                Settings::Current => configured(None),
+                Settings::Session(session) => configured(Some(session)),
+            };
+            Mode::parse(provider, &mode?)
         }
         Provider::Antigravity | Provider::Muse => {
             // Antigravity's sandbox and settings, which can restrict any
@@ -1975,21 +1977,9 @@ impl Ceiling {
         let mode = match (&stated.mode, stated.provider) {
             (None, _) => None,
             (Some(_), None) => return Err(unreadable()),
-            (Some(name), Some(provider)) => Some(match provider {
-                // Named by meaning only, so an agent's own alias of one
-                // meaning cannot be read as another.
-                // Antigravity's bypass switch is stated by its meaning too.
-                Provider::Antigravity | Provider::Muse => {
-                    let meaning = *provider
-                        .permission_modes()
-                        .iter()
-                        .chain([&BYPASS])
-                        .find(|meaning| **meaning == name)
-                        .ok_or_else(unreadable)?;
-                    Mode::Acp(Claude::parse(meaning).ok_or_else(unreadable)?, meaning)
-                }
-                _ => Mode::parse(provider, name).ok_or_else(unreadable)?,
-            }),
+            (Some(name), Some(provider)) => {
+                Some(Mode::named(provider, name).ok_or_else(unreadable)?)
+            }
         };
         Ok(Self {
             provider: stated.provider,

@@ -292,6 +292,7 @@ impl Cagents {
             }
         }
         self.trim_warm_chats();
+        self.advance_start_line();
         tasks.push(self.leave_automation_panes());
         if update.offset_changed {
             if synchronize_scroll {
@@ -1381,6 +1382,8 @@ impl Cagents {
                 }
                 if lifecycle == crate::browser::BrowserLifecycle::Hibernated {
                     self.browser_document_slept(id);
+                    // So is the page that asked, which nothing else says.
+                    self.refuse_browser_clipboard_read(id);
                 }
             }
             BrowserEvent::Error(error) => {

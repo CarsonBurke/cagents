@@ -13,6 +13,10 @@ use std::{
 const DEFAULT_BUDGET: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 pub(super) const MAX_INPUTS: usize = 1024;
+/// Maximum number of terminal input receipts returned per page or retired per
+/// acknowledgement across every helper version. A page with fewer entries
+/// always contains every remaining terminal receipt in the journal.
+pub(super) const INPUT_RETIRE_BATCH: usize = 64;
 /// How many names of inputs a helper remembers: a daemon that stopped gives
 /// again only what it gave last.
 const MAX_NAMES: usize = 4096;
@@ -87,7 +91,8 @@ pub struct InputIdentity {
 /// Accepted includes a queued or partially written provider command. It never
 /// authorizes a retry. Acknowledged means the existing actor's reply, whose
 /// precise semantics remain the provider adapter's contract. Unknown records
-/// a terminal outcome whose effect cannot be confirmed.
+/// a terminal outcome whose effect cannot be confirmed. A daemon of any version
+/// must be able to tell what became of its input, so no version adds a state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum InputState {
     Accepted,
@@ -202,6 +207,8 @@ impl Journal {
             CREATE TABLE outcomes(sequence INTEGER PRIMARY KEY AUTOINCREMENT,payload BLOB NOT NULL,confirmed_session TEXT,turn INTEGER);
             CREATE TABLE retained_runs(run TEXT PRIMARY KEY,finished INTEGER);
             CREATE TABLE inputs(sequence INTEGER PRIMARY KEY,id TEXT UNIQUE NOT NULL,hash BLOB NOT NULL,state BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS input_names(name TEXT PRIMARY KEY, sequence INTEGER NOT NULL, taken INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS input_names_by_sequence ON input_names(sequence);
             CREATE TABLE metadata(key TEXT PRIMARY KEY,value BLOB NOT NULL);
             INSERT INTO metadata VALUES('input_sequence','0'),('outcome_ack','0');")
             .map_err(|error| error.to_string())?;
@@ -725,15 +732,29 @@ impl Journal {
         if receipt.state != InputState::Accepted {
             return Err("Input receipt already has an outcome".into());
         }
-        self.db
-            .execute(
-                "UPDATE inputs SET state=?1 WHERE sequence=?2",
-                params![
-                    serde_json::to_vec(&state).map_err(|error| error.to_string())?,
-                    identity.sequence
-                ],
+        let tx = self.db.transaction().map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE inputs SET state=?1 WHERE sequence=?2",
+            params![
+                serde_json::to_vec(&state).map_err(|error| error.to_string())?,
+                identity.sequence
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        if matches!(state, InputState::Acknowledged(Err(_))) {
+            tx.execute(
+                "DELETE FROM input_names WHERE sequence=?1",
+                [identity.sequence],
             )
             .map_err(|error| error.to_string())?;
+        } else {
+            tx.execute(
+                "UPDATE input_names SET taken=1 WHERE sequence=?1",
+                [identity.sequence],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
         if matches!(state, InputState::Acknowledged(Err(_))) {
             self.names
                 .retain(|_, named| named.sequence != identity.sequence);
@@ -751,10 +772,19 @@ impl Journal {
     }
     /// Remembers what an admitted input was named, for as long as this helper
     /// lives, which is as long as anything could be given to it twice.
-    pub fn remember_names(&mut self, identity: &InputIdentity, names: Vec<String>) {
-        for name in names {
+    pub fn remember_names(
+        &mut self,
+        identity: &InputIdentity,
+        names: Vec<String>,
+    ) -> Result<(), String> {
+        self.ensure_writable()?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut evicted = Vec::new();
+        for name in &names {
             self.names.insert(
-                name,
+                name.clone(),
                 Named {
                     sequence: identity.sequence,
                     taken: false,
@@ -768,10 +798,29 @@ impl Journal {
                 .min_by_key(|(_, named)| named.sequence)
                 .map(|(name, _)| name.clone())
             else {
-                return;
+                break;
             };
             self.names.remove(&oldest);
+            evicted.push(oldest);
         }
+        let persisted = (|| -> rusqlite::Result<()> {
+            let tx = self.db.transaction()?;
+            for name in &names {
+                tx.execute(
+                    "INSERT INTO input_names(name, sequence, taken) VALUES(?1, ?2, 0)
+                     ON CONFLICT(name) DO UPDATE SET sequence = excluded.sequence, taken = 0",
+                    params![name, identity.sequence],
+                )?;
+            }
+            for oldest in &evicted {
+                tx.execute("DELETE FROM input_names WHERE name = ?1", [oldest])?;
+            }
+            tx.commit()
+        })();
+        if let Err(error) = persisted {
+            tracing::warn!(%error, sequence = identity.sequence, "cannot persist retained input names");
+        }
+        Ok(())
     }
     /// Whether an input with any of these names is here and wasn't refused.
     pub fn was_given(&self, names: &[String]) -> bool {
@@ -780,6 +829,11 @@ impl Journal {
     /// Those of `names` whose input was taken, or may have been.
     pub fn taken(&self, mut names: Vec<String>) -> Vec<String> {
         names.retain(|name| self.names.get(name).is_some_and(|named| named.taken));
+        names
+    }
+    /// Those of `names` whose input is still admitted and awaiting settlement.
+    pub fn pending_names(&self, mut names: Vec<String>) -> Vec<String> {
+        names.retain(|name| self.names.get(name).is_some_and(|named| !named.taken));
         names
     }
     pub fn terminal_input_count(&self) -> usize {
@@ -799,7 +853,7 @@ impl Journal {
         sequences: impl Iterator<Item = &'a u64>,
     ) -> Result<Vec<InputReceipt>, String> {
         let mut page = Vec::new();
-        for sequence in sequences.take(64) {
+        for sequence in sequences.take(INPUT_RETIRE_BATCH) {
             let (id, hash, state): (String, Vec<u8>, Vec<u8>) = self
                 .db
                 .query_row(
@@ -828,7 +882,7 @@ impl Journal {
     /// The durable high-water sequence continues refusing all retired replay.
     pub fn retire_terminal_inputs(&mut self, identities: &[InputIdentity]) -> Result<(), String> {
         self.ensure_writable()?;
-        if identities.len() > 64 {
+        if identities.len() > INPUT_RETIRE_BATCH {
             return Err("Input retirement batch exceeds capacity".into());
         }
         for identity in identities {
@@ -1897,5 +1951,100 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM outcomes", [], |row| row.get(0))
             .unwrap();
         assert_eq!(queued, 0);
+    }
+
+    #[test]
+    fn input_names_persist_in_sqlite_across_admit_finish_and_refusal() {
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let mut journal = Journal::open(dir.path()).unwrap();
+        let read_rows = || -> Vec<(String, u64, i64)> {
+            let db = Connection::open_with_flags(
+                dir.path().join("actor-journal.sqlite"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let mut stmt = db
+                .prepare("SELECT name, sequence, taken FROM input_names ORDER BY name")
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let identity = |sequence| InputIdentity {
+            sequence,
+            id: uuid::Uuid::new_v4(),
+            hash: [sequence as u8; 32],
+        };
+
+        let first = identity(1);
+        journal.admit(&first).unwrap();
+        journal
+            .remember_names(&first, vec!["m1".into(), "m2".into()])
+            .unwrap();
+        assert!(journal.was_given(&["m1".into()]));
+        assert!(journal.taken(vec!["m1".into(), "m2".into()]).is_empty());
+        assert_eq!(read_rows(), [("m1".into(), 1, 0), ("m2".into(), 1, 0)]);
+
+        journal
+            .finish(&first, InputState::Acknowledged(Ok(())))
+            .unwrap();
+        assert_eq!(
+            journal.taken(vec!["m1".into(), "m2".into(), "missing".into()]),
+            ["m1", "m2"]
+        );
+        assert_eq!(read_rows(), [("m1".into(), 1, 1), ("m2".into(), 1, 1)]);
+
+        // A refused input deletes its rows from `input_names` in lockstep with `finish`.
+        let second = identity(2);
+        journal.admit(&second).unwrap();
+        journal.remember_names(&second, vec!["m3".into()]).unwrap();
+        assert_eq!(
+            read_rows(),
+            [
+                ("m1".into(), 1, 1),
+                ("m2".into(), 1, 1),
+                ("m3".into(), 2, 0)
+            ]
+        );
+        journal
+            .finish(&second, InputState::Acknowledged(Err("refused".into())))
+            .unwrap();
+        assert!(!journal.was_given(&["m3".into()]));
+        assert_eq!(read_rows(), [("m1".into(), 1, 1), ("m2".into(), 1, 1)]);
+
+        // An `Unknown` outcome marks names taken so replays are deduplicated.
+        let third = identity(3);
+        journal.admit(&third).unwrap();
+        journal.remember_names(&third, vec!["m4".into()]).unwrap();
+        journal
+            .finish(&third, InputState::Unknown("disconnected".into()))
+            .unwrap();
+        assert_eq!(journal.taken(vec!["m4".into()]), ["m4"]);
+        assert_eq!(
+            read_rows(),
+            [
+                ("m1".into(), 1, 1),
+                ("m2".into(), 1, 1),
+                ("m4".into(), 3, 1)
+            ]
+        );
+
+        // Once sealed for retirement, `remember_names` refuses mutation.
+        journal.seal_for_retirement().unwrap();
+        let fourth = identity(4);
+        assert_eq!(
+            journal.remember_names(&fourth, vec!["m5".into()]),
+            Err(SEALED.into())
+        );
+        assert!(!journal.was_given(&["m5".into()]));
+        assert_eq!(
+            read_rows(),
+            [
+                ("m1".into(), 1, 1),
+                ("m2".into(), 1, 1),
+                ("m4".into(), 3, 1)
+            ]
+        );
     }
 }

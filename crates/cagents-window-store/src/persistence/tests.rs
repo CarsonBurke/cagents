@@ -6633,6 +6633,251 @@ fn a_retained_claude_handoff_saves_after_its_terminal_exit() {
     );
 }
 
+/// What an agent's pane shows: its chat, the console the daemon opened for
+/// that chat, under the same ID, or the provider's own CLI.
+#[derive(Clone, Copy, Debug)]
+enum AgentPane {
+    Chat(TerminalId),
+    Console(TerminalId),
+    Cli(TerminalId),
+}
+
+/// A window with one agent's pane, a proof of the host that runs the agent,
+/// and what the pane's card holds for each thing the pane can show.
+fn agent_pane() -> (
+    WorkspaceState,
+    HostSessionProof,
+    impl Fn(AgentPane) -> CardKind,
+) {
+    let (workspace, mut chat) = agent_workspace(crate::agent::Provider::Claude);
+    let agent = crate::model::AgentId::from_uuid(workspace.cards[0].id.as_uuid());
+    let cli = *chat.terminal.take().unwrap();
+    let proof = cli.continuity.live_proof().unwrap();
+    chat.proof = Some(proof.clone());
+    chat.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let mut console = cli.clone();
+    console.resume_hint = None;
+    console.launch.program = "/fixture/bin/cagents".into();
+    console.launch.arguments = vec!["agent".into(), "console".into(), agent.to_string()];
+    let terminal = |id: TerminalId, terminal: &TerminalSession| {
+        CardKind::Terminal(TerminalSession {
+            id,
+            transcript_path: Some(format!("/transcripts/{id}.log").into()),
+            ..terminal.clone()
+        })
+    };
+    let shown = move |pane: AgentPane| match pane {
+        AgentPane::Chat(id) => CardKind::Chat(crate::chat::Session { id, ..chat.clone() }),
+        AgentPane::Console(id) => terminal(id, &console),
+        AgentPane::Cli(id) => terminal(id, &cli),
+    };
+    (workspace, proof, shown)
+}
+
+/// An agent's pane follows the agent: the daemon puts an ended console away
+/// and opens another, and the chat gets another ID whenever the agent goes on
+/// in a new process. Refusing any of it left the pane unsaved for good, and
+/// its window could then not be closed. A card that is not that agent's own
+/// follows nothing.
+#[test]
+fn an_agents_pane_saves_the_console_and_the_chat_its_agent_went_on_in() {
+    use AgentPane::{Chat, Cli, Console};
+
+    let [first, next] = [TerminalId::new(), TerminalId::new()];
+    let mut wrong = Vec::new();
+    for own in [true, false] {
+        for (before, after) in [
+            (Console(first), Chat(first)),
+            (Console(first), Chat(next)),
+            (Chat(first), Console(first)),
+            (Chat(first), Console(next)),
+            (Console(first), Console(next)),
+            (Cli(first), Console(next)),
+        ] {
+            let directory = tempdir().unwrap();
+            let store = StateStore::open(directory.path().join("agent.sqlite3"), boot("chat-boot"))
+                .unwrap();
+            let (mut workspace, proof, shown) = agent_pane();
+            if !own {
+                let another = CardId::new();
+                workspace.cards[0].id = another;
+                workspace.focused = Some(another);
+            }
+            let card = workspace.cards[0].id;
+            let mut lane = SaveLane::default();
+            workspace.cards[0].kind = shown(before);
+            assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+            workspace.cards[0].kind = shown(after);
+            let refused = lane.save(&store, &workspace).unwrap().refused;
+            let stored = store.load_card(card, Some(&proof)).unwrap().unwrap().kind;
+            if refused.is_empty() != own || stored != shown(if own { after } else { before }) {
+                wrong.push(format!("own {own}, {before:?} to {after:?}: {refused:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// However often the agent goes on, its pane holds one terminal, and what each
+/// of its consoles wrote stays claimed.
+#[test]
+fn an_agents_pane_keeps_the_output_of_every_console_it_went_through() {
+    use AgentPane::{Chat, Console};
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("agent.sqlite3");
+    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+    let (mut workspace, proof, shown) = agent_pane();
+    let card = workspace.cards[0].id;
+    let mut lane = SaveLane::default();
+    let [first, second, third, fourth]: [TerminalId; 4] =
+        std::array::from_fn(|_| TerminalId::new());
+    let mut showed = first;
+    for pane in [
+        Console(first),
+        // The window can follow the chat to another ID before it has saved
+        // that the console ended.
+        Chat(second),
+        Chat(third),
+        Console(third),
+        Console(fourth),
+        Chat(fourth),
+        Console(fourth),
+    ] {
+        let kind = shown(pane);
+        // A window that follows a chat to another ID says so first.
+        if let CardKind::Chat(chat) = &kind {
+            store.adopt_chat_identity(card, showed, chat).unwrap();
+        }
+        workspace.cards[0].kind = kind.clone();
+        let commit = lane.save(&store, &workspace).unwrap();
+        assert!(commit.refused.is_empty(), "{pane:?}: {:?}", commit.refused);
+        assert_eq!(
+            store.load_card(card, Some(&proof)).unwrap().unwrap().kind,
+            kind
+        );
+        let (Chat(id) | Console(id) | AgentPane::Cli(id)) = pane;
+        showed = id;
+    }
+
+    let claimed = store.claimed_transcript_names().unwrap();
+    assert!(claimed.complete);
+    for console in [first, third, fourth] {
+        assert!(
+            claimed.names.contains(&console.to_string()),
+            "{console}: {claimed:?}"
+        );
+    }
+    drop(store);
+    assert_eq!(read_navigable_session_ids(&path).unwrap(), [fourth]);
+}
+
+/// A chat keeps the row of the terminal it came from, also once it was resumed
+/// under another ID, and that row must not keep it from returning to a
+/// terminal.
+#[test]
+fn a_claude_chat_resumed_under_another_id_returns_to_a_terminal() {
+    let directory = tempdir().unwrap();
+    let store = StateStore::open(directory.path().join("chat.sqlite3"), boot("chat-boot")).unwrap();
+    let (mut workspace, mut chat) = agent_workspace(crate::agent::Provider::Claude);
+    let card = workspace.cards[0].id;
+    let source = *chat.terminal.take().unwrap();
+    let proof = source.continuity.live_proof().unwrap();
+    chat.proof = Some(proof.clone());
+    chat.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let mut lane = SaveLane::default();
+    assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+    workspace.cards[0].kind = CardKind::Chat(chat.clone());
+    assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+
+    let resumed = crate::chat::Session {
+        id: TerminalId::new(),
+        ..chat.clone()
+    };
+    store.rebind_chat_resume(card, &chat, &resumed).unwrap();
+    let launch = resumed.launch.terminal_recipe().unwrap();
+    let terminal = TerminalSession {
+        id: TerminalId::new(),
+        launch: launch.clone(),
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe: launch,
+            last_exit: None,
+        },
+        transcript_path: None,
+        ..source.clone()
+    };
+    workspace.cards[0].kind = CardKind::Terminal(terminal.clone());
+    let commit = lane.save(&store, &workspace).unwrap();
+
+    assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+    assert_eq!(
+        store.load_card(card, Some(&proof)).unwrap().unwrap().kind,
+        CardKind::Terminal(terminal.clone())
+    );
+    let claimed = store.claimed_transcript_names().unwrap();
+    for terminal in [source.id, terminal.id] {
+        assert!(claimed.names.contains(&terminal.to_string()));
+    }
+}
+
+/// The daemon opens the CLI of a native Codex thread under the chat's own ID,
+/// so there the terminal from before the resume is the only one with another.
+#[test]
+fn a_codex_chat_resumed_under_another_id_returns_to_its_cli() {
+    // The app records the CLI as the chat's source before it converts the
+    // card, but the writer may coalesce the two into one write.
+    for paired_first in [true, false] {
+        let directory = tempdir().unwrap();
+        let store =
+            StateStore::open(directory.path().join("chat.sqlite3"), boot("chat-boot")).unwrap();
+        let (mut workspace, chat) = agent_workspace(crate::agent::Provider::Codex);
+        let card = workspace.cards[0].id;
+        let source = chat.terminal.as_deref().unwrap().clone();
+        let proof = source.continuity.live_proof().unwrap();
+        let mut lane = SaveLane::default();
+        assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+        workspace.cards[0].kind = CardKind::Chat(chat.clone());
+        assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+
+        let resumed = crate::chat::Session {
+            id: TerminalId::new(),
+            proof: Some(proof.clone()),
+            terminal: None,
+            ..chat.clone()
+        };
+        store.adopt_chat_identity(card, chat.id, &resumed).unwrap();
+        let view = TerminalSession {
+            id: resumed.id,
+            launch: resumed
+                .launch
+                .terminal_recipe_with_permission_mode(None)
+                .unwrap(),
+            transcript_path: None,
+            resume_hint: None,
+            ..source.clone()
+        };
+        if paired_first {
+            workspace.cards[0].kind = CardKind::Chat(crate::chat::Session {
+                terminal: Some(Box::new(view.clone())),
+                ..resumed
+            });
+            assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+        }
+        workspace.cards[0].kind = CardKind::Terminal(view.clone());
+        let commit = lane.save(&store, &workspace).unwrap();
+
+        assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+        assert_eq!(
+            store.load_card(card, Some(&proof)).unwrap().unwrap().kind,
+            CardKind::Terminal(view.clone())
+        );
+        let claimed = store.claimed_transcript_names().unwrap();
+        for terminal in [source.id, view.id] {
+            assert!(claimed.names.contains(&terminal.to_string()));
+        }
+    }
+}
+
 /// The daemon resumes a Claude chat's terminal under the mode the provider
 /// last confirmed. Refusing that recipe left the window on a terminal
 /// while storage kept the retired chat, for every mode Claude can report.
@@ -7788,6 +8033,67 @@ fn normal_snapshot_cannot_replace_stable_terminal_identity() {
     assert!(matches!(error, StoreError::InvalidState(_)));
 }
 
+/// Restart gives a terminal another ID. A window where nobody pressed it only
+/// finds the new terminal in its pane, perhaps after several restarts, and has
+/// to save it over the one it holds. One from before that, or from another
+/// pane, is still refused.
+#[test]
+fn a_terminal_restarted_in_another_window_saves_over_the_one_before() {
+    let directory = tempdir().unwrap();
+    let boot_id = boot("boot-a");
+    let store = StateStore::open(directory.path().join("state.sqlite3"), boot_id.clone()).unwrap();
+    let mut workspace = workspace_with_terminal(&boot_id);
+    let card = workspace.cards[0].id;
+    let CardKind::Terminal(first) = workspace.cards[0].kind.clone() else {
+        panic!("expected terminal card");
+    };
+    let restarted = |before: &TerminalSession| {
+        let id = TerminalId::new();
+        TerminalSession {
+            id,
+            recovery_origin: Some(before.recovery_origin.unwrap_or(before.id)),
+            predecessor: Some(before.id),
+            transcript_path: Some(format!("/transcripts/{id}.log").into()),
+            ..before.clone()
+        }
+    };
+    let second = restarted(&first);
+    let third = restarted(&second);
+    let fourth = restarted(&third);
+    let unrelated = restarted(&TerminalSession {
+        id: TerminalId::new(),
+        ..first.clone()
+    });
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+
+    for (shown, stored) in [
+        (&second, &second),
+        (&fourth, &fourth),
+        (&third, &fourth),
+        (&first, &fourth),
+        (&unrelated, &fourth),
+    ] {
+        workspace.cards[0].kind = CardKind::Terminal(shown.clone());
+        let refused = lane.save(&store, &workspace).unwrap().refused;
+        assert_eq!(refused.is_empty(), shown.id == stored.id, "{refused:?}");
+        let held = store.load_card(card, None).unwrap().unwrap().kind;
+        assert!(
+            matches!(&held, CardKind::Terminal(held) if held.id == stored.id),
+            "{held:?}"
+        );
+    }
+
+    let claimed = store.claimed_transcript_names().unwrap();
+    for terminal in [&first, &second, &fourth] {
+        assert!(
+            claimed.names.contains(&terminal.id.to_string()),
+            "{}: {claimed:?}",
+            terminal.id
+        );
+    }
+}
+
 #[test]
 fn explicit_terminal_relaunch_atomically_replaces_identity_and_transcript() {
     let directory = tempdir().unwrap();
@@ -8610,6 +8916,118 @@ fn the_log_is_synced_with_and_without_anything_in_it() {
     drop(reading);
     store.shutdown().unwrap();
     store.sync_log().unwrap();
+}
+
+#[test]
+fn direct_writers_sync_the_log_and_track_wal_inode_changes() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite3");
+    let wal = sqlite_sidecar_path(&path, "-wal");
+    let store = StateStore::open(&path, boot("sync-direct")).unwrap();
+    assert!(store.synced_wal_inode.lock().unwrap().is_none());
+
+    let operation = PendingOperation {
+        id: OperationId::new(),
+        entity_kind: "worktree_creation".into(),
+        entity_id: "entity-sync".into(),
+        action: "create".into(),
+        base_generation: 1,
+        payload: serde_json::json!({"step": 1}),
+        status: PendingOperationStatus::Pending,
+        created_at_unix_ms: now_unix_ms(),
+        updated_at_unix_ms: now_unix_ms(),
+    };
+    store.begin_operation(&operation).unwrap();
+    let wal_id = {
+        let metadata = fs::symlink_metadata(&wal).unwrap();
+        (metadata.dev(), metadata.ino())
+    };
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    *store.synced_wal_inode.lock().unwrap() = None;
+    let updated_payload = serde_json::json!({"step": 2});
+    store
+        .update_operation(
+            operation.id,
+            &operation.payload,
+            &updated_payload,
+            PendingOperationStatus::NeedsReconciliation,
+        )
+        .unwrap();
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    *store.synced_wal_inode.lock().unwrap() = None;
+    store
+        .resolve_operation(operation.id, PendingOperationStatus::Applied)
+        .unwrap();
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    *store.synced_wal_inode.lock().unwrap() = None;
+    store.release_worktree_creation(operation.id).unwrap();
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    // A rotated WAL inode triggers a fresh parent-directory sync and updates the cache.
+    *store.synced_wal_inode.lock().unwrap() = Some((wal_id.0, wal_id.1.wrapping_add(1)));
+    store.sync_log().unwrap();
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    // A symlinked WAL is rejected without recording a synced inode.
+    let symlink_dir = tempdir().unwrap();
+    let symlink_path = symlink_dir.path().join("state.sqlite3");
+    let symlink_wal = sqlite_sidecar_path(&symlink_path, "-wal");
+    let symlink_store = StateStore::open(&symlink_path, boot("sync-symlink")).unwrap();
+    symlink_store.shutdown().unwrap();
+    let _ = fs::remove_file(&symlink_wal);
+    let target = symlink_dir.path().join("target.wal");
+    fs::write(&target, b"target").unwrap();
+    symlink(&target, &symlink_wal).unwrap();
+    *symlink_store.synced_wal_inode.lock().unwrap() = None;
+    assert!(matches!(symlink_store.sync_log(), Err(StoreError::Io(_))));
+    assert!(symlink_store.synced_wal_inode.lock().unwrap().is_none());
+}
+
+#[test]
+fn busy_checkpoint_shutdown_syncs_uncheckpointed_wal() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite3");
+    let wal = sqlite_sidecar_path(&path, "-wal");
+    let boot_id = boot("sync-busy-shutdown");
+    let store = StateStore::open_with_options(
+        &path,
+        boot_id.clone(),
+        StoreOptions {
+            busy_timeout: Duration::from_millis(20),
+        },
+    )
+    .unwrap();
+    SaveLane::default()
+        .save(&store, &workspace_with_terminal(&boot_id))
+        .unwrap();
+    assert!(store.synced_wal_inode.lock().unwrap().is_none());
+
+    // Hold a WAL read snapshot so `PRAGMA wal_checkpoint(TRUNCATE)` returns busy.
+    let reader = Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN DEFERRED").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM workspaces", [], |row| row.get(0))
+        .unwrap();
+
+    store.shutdown().unwrap();
+    let metadata = fs::symlink_metadata(&wal).unwrap();
+    assert_eq!(
+        *store.synced_wal_inode.lock().unwrap(),
+        Some((metadata.dev(), metadata.ino()))
+    );
+
+    reader.execute_batch("ROLLBACK").unwrap();
+    drop(reader);
+    drop(store);
+    let reopened = StateStore::open(&path, boot_id).unwrap();
+    assert!(!reopened.recovery_report().dirty_shutdown);
 }
 
 #[test]

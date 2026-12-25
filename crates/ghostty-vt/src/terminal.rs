@@ -51,6 +51,16 @@ impl<'cb> Terminal<'cb> {
             ffi::ghostty_terminal_new(std::ptr::null(), &raw mut raw, options.cols, options.rows)
         })?;
         let inner = NonNull::new(raw).ok_or(Error::OutOfMemory)?;
+        // SAFETY: the library just made this terminal for the caller.
+        let terminal = unsafe { Self::from_raw(inner) }?;
+        terminal.set(Opt::SCROLLBACK_MAX_BYTES, &options.max_scrollback)?;
+        Ok(terminal)
+    }
+
+    /// # Safety
+    ///
+    /// `inner` must be a live terminal without effects, which this now owns.
+    pub(crate) unsafe fn from_raw(inner: NonNull<ffi::TerminalImpl>) -> Result<Self> {
         let effects = NonNull::from(Box::leak(Box::<Effects<'cb>>::default()));
         let terminal = Self {
             inner,
@@ -58,7 +68,6 @@ impl<'cb> Terminal<'cb> {
             resize_failed: false,
             _effects: PhantomData,
         };
-        terminal.set(Opt::SCROLLBACK_MAX_BYTES, &options.max_scrollback)?;
         terminal.set_pointer(Opt::USERDATA, effects.as_ptr().cast())?;
         Ok(terminal)
     }
@@ -331,6 +340,16 @@ impl<'cb> Terminal<'cb> {
     /// The background color the program's resets return to.
     pub fn default_bg_color(&self) -> Result<Option<RgbColor>> {
         self.color(Data::COLOR_BACKGROUND_DEFAULT)
+    }
+
+    /// The cursor color, the program's when it set one.
+    pub fn cursor_color(&self) -> Result<Option<RgbColor>> {
+        self.color(Data::COLOR_CURSOR)
+    }
+
+    /// The cursor color the program's resets return to.
+    pub fn default_cursor_color(&self) -> Result<Option<RgbColor>> {
+        self.color(Data::COLOR_CURSOR_DEFAULT)
     }
 
     fn set_color(

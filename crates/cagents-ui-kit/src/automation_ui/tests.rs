@@ -454,6 +454,8 @@ fn automation_draft_close_cannot_discard_an_inflight_save() {
         sequence: 7,
         result: std::sync::Arc::new(Err("Save failed".into())),
     });
+    assert!(!state.can_discard_draft(), "it may have been saved");
+    not_made(&mut state);
     assert!(state.draft_dirty());
     assert!(state.can_discard_draft());
     assert!(state.discard_draft_before_close());
@@ -1884,7 +1886,7 @@ fn automation_switcher_selects_the_view_on_screen_and_a_run_keeps_its_origin() {
     state.run = Some(detail.clone());
     assert_eq!(selected(&state, false), Section::RunHistory);
     let [(root, back), (name, automation_link)] = state.run_trail(&detail);
-    assert_eq!((root, name), ("Run history", "Daily review"));
+    assert_eq!((&*root, &*name), ("Run history", "Daily review"));
     assert!(
         automation_link.is_none(),
         "the trail stays inside Run history"
@@ -2491,6 +2493,7 @@ fn a_run_on_an_account_not_listed_asks_for_the_accounts_once() {
         account: work.id.clone(),
         reason: AccountReason::Default,
         instead_of: None,
+        billed: None,
     });
     let mut state = State {
         run: Some(detail),
@@ -2938,6 +2941,32 @@ fn a_long_name_gives_up_width_before_the_trail_around_it() {
             "at {width} px the name is shortened instead"
         );
     }
+}
+
+/// Two names that differ only in what they hide read differently, on the page
+/// and in the way back from it.
+#[test]
+fn a_name_that_hides_something_shows_it_wherever_it_is_read() {
+    let mut owner = automation();
+    owner.definition.name = "Daily\u{200b} review".into();
+    let shown = r"Daily\u{200b} review";
+    let state = State {
+        section: Section::RunHistory,
+        run: Some(run_of(&owner)),
+        ..Default::default()
+    };
+    let outline = Outline::of(&state, 900.0, 700.0);
+    assert_eq!(
+        outline
+            .texts
+            .iter()
+            .filter(|(text, _)| text.starts_with(shown))
+            .count(),
+        2,
+        "the trail and the title: {:?}",
+        outline.texts
+    );
+    assert!(!outline.says("\u{200b}"));
 }
 
 #[test]
@@ -3704,7 +3733,7 @@ fn a_new_automation_saves_with_its_agent_visible_by_default() {
     )));
 
     let Some(Effect::Request {
-        request: Request::Create { definition },
+        request: Request::Create { definition, .. },
         ..
     }) = state.update(Action::Save)
     else {
@@ -3910,7 +3939,9 @@ fn a_new_automation_shows_what_when_and_where_first() {
         sequence,
         result: std::sync::Arc::new(Err("The account is signed out".into())),
     });
+    not_made(&mut state);
     assert!(state.draft.as_ref().unwrap().advanced);
+    assert_eq!(state.error.as_deref(), Some("The account is signed out"));
 }
 
 /// A choice under "Show more settings" is open when the automation is edited,
@@ -5153,6 +5184,7 @@ fn automation_lifecycle_create_receipt_retires_the_previous_selection_audit() {
     let Some(Effect::Request { sequence, .. }) = state.request(
         Pending::Save,
         Request::Create {
+            id: Some(created.id),
             definition: created.definition.clone(),
         },
     ) else {
@@ -5829,7 +5861,7 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
     )));
     let Some(Effect::Request {
         sequence,
-        request: Request::Create { definition },
+        request: Request::Create { definition, .. },
     }) = state.update(Action::Save)
     else {
         panic!("the ordinary new draft issues Create: {:?}", state.error);
@@ -8122,6 +8154,268 @@ fn an_edit_is_saved_over_its_own_save_whose_reply_was_lost() {
     ));
 }
 
+/// Answers the read that follows a failed save of a new automation: there is
+/// none.
+fn not_made(state: &mut State) {
+    let Some((sequence, Pending::Resave)) = state.pending else {
+        panic!("a failed save reads whether it was made");
+    };
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(refusal(crate::automations::NOT_FOUND)),
+    });
+}
+
+/// A new automation ready to be saved.
+fn writing_new() -> State {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.selected = None;
+    state.update(Action::New);
+    state.update(Action::Provider(1));
+    state.update(Action::Field(Field::Name, "Daily review".into()));
+    state.update(Action::Field(Field::Timezone, "UTC".into()));
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Insert('x'),
+    )));
+    state
+}
+
+/// Saves the open new automation, whose reply is lost, and returns it as the
+/// daemon made it with the read that follows.
+fn lose_the_reply_to_a_new_one(state: &mut State) -> (Automation, u64) {
+    let Some(Effect::Request {
+        sequence,
+        request: Request::Create {
+            id: Some(id),
+            definition,
+        },
+    }) = state.update(Action::Save)
+    else {
+        panic!("a new automation should save: {:?}", state.error);
+    };
+    let Some(Effect::Request {
+        sequence,
+        request: Request::Show { id: read },
+    }) = state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Err("Connection lost".into())),
+    })
+    else {
+        panic!("it is read whether it was made");
+    };
+    assert_eq!(read, id);
+    let mut made = automation();
+    made.id = id;
+    made.revision = 1;
+    made.definition = definition;
+    made.definition.settle_account(None);
+    (made, sequence)
+}
+
+/// Saving a new automation again, after its reply was lost, sends the ID it
+/// was first sent under, and never makes a second.
+#[test]
+fn a_new_automation_whose_reply_was_lost_is_made_once() {
+    // The daemon can be read again at once.
+    let mut state = writing_new();
+    let (made, sequence) = lose_the_reply_to_a_new_one(&mut state);
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::Automation(made.clone().into()))),
+    });
+    assert!(state.draft.is_none(), "it was saved");
+    assert!(state.error.is_none());
+    assert_eq!(state.selected.as_ref().unwrap().id, made.id);
+
+    // It can't, and the person saves again.
+    let mut state = writing_new();
+    let (first, _) = lose_the_reply_to_a_new_one(&mut state);
+    not_made(&mut state);
+    assert_eq!(state.error.as_deref(), Some("Connection lost"));
+    let (second, sequence) = lose_the_reply_to_a_new_one(&mut state);
+    assert_eq!(second.id, first.id);
+
+    // What was written since then is saved over the one already made.
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Err("Connection lost".into())),
+    });
+    state.update(Action::Field(Field::Name, "Nightly review".into()));
+    let (_, sequence) = lose_the_reply_to_a_new_one(&mut state);
+    assert!(matches!(
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::Automation(first.clone().into()))),
+        }),
+        Some(Effect::Request { request: Request::Edit { id, revision: 1, definition }, .. })
+            if id == first.id && definition.name == "Nightly review"
+    ));
+}
+
+/// A new automation is only said not to be saved when it was looked for and
+/// isn't there.
+#[test]
+fn a_new_automation_that_may_have_been_saved_says_so() {
+    let mut state = writing_new();
+    lose_the_reply_to_a_new_one(&mut state);
+    assert_eq!(answer(&mut state, refusal("Still starting")), None);
+    let error = state.error.as_deref().unwrap();
+    assert_eq!(error, format!("{SAVE_UNKNOWN}\nConnection lost"));
+    assert_eq!(state.draft.as_ref().unwrap().name, "Daily review");
+
+    lose_the_reply_to_a_new_one(&mut state);
+    not_made(&mut state);
+    assert_eq!(state.error.as_deref(), Some("Connection lost"));
+
+    // The daemon itself says that it was.
+    let otherwise = refusal(crate::automations::SAVED_OTHERWISE);
+    state.update(Action::Save);
+    assert!(matches!(
+        answer(&mut state, otherwise.clone()),
+        Some(Request::Show { .. })
+    ));
+    assert_eq!(answer(&mut state, refusal("Still starting")), None);
+    assert_eq!(state.error, otherwise.err());
+}
+
+/// One that was saved, then removed from elsewhere before that was known, is
+/// made anew only when the person saves again after reading so.
+#[test]
+fn a_new_automation_removed_since_its_save_can_be_saved_as_another() {
+    let mut state = writing_new();
+    let (first, _) = lose_the_reply_to_a_new_one(&mut state);
+    assert_eq!(answer(&mut state, refusal("Still starting")), None);
+
+    state.update(Action::Save);
+    let removed = crate::automations::REMOVED_SINCE;
+    assert!(matches!(
+        answer(&mut state, refusal(removed)),
+        Some(Request::Show { id }) if id == first.id
+    ));
+    assert_eq!(
+        answer(&mut state, refusal(crate::automations::NOT_FOUND)),
+        None
+    );
+    assert!(state.pending.is_none(), "nothing is made unasked");
+    assert!(state.error.as_deref().unwrap().contains(removed));
+
+    let (second, _) = lose_the_reply_to_a_new_one(&mut state);
+    assert_ne!(second.id, first.id);
+    assert_eq!(second.definition, first.definition);
+}
+
+/// An automation opened from elsewhere in the window during a save opens once
+/// that is done; a save that fails keeps what was written, and says why.
+#[test]
+fn an_automation_chosen_during_a_save_opens_after_it() {
+    let other = Uuid::new_v4();
+    let (mut state, mut saved) = editing(None, None);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    let Some(Effect::Request {
+        sequence,
+        request: Request::Edit { definition, .. },
+    }) = state.update(Action::Save)
+    else {
+        panic!("the edit should save: {:?}", state.error);
+    };
+    assert!(state.update(Action::Select(other)).is_none());
+    assert_eq!(state.draft.as_ref().unwrap().name, "Renamed");
+    saved.revision += 1;
+    saved.definition = definition;
+    assert!(matches!(
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::Automation(saved.into()))),
+        }),
+        Some(Effect::Request { request: Request::Show { id }, .. }) if id == other
+    ));
+
+    let mut state = writing_new();
+    let (made, sequence) = lose_the_reply_to_a_new_one(&mut state);
+    assert!(state.update(Action::Select(other)).is_none());
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Err("Connection lost".into())),
+    });
+    assert_eq!(state.draft.as_ref().unwrap().name, "Daily review");
+    assert!(state.error.is_some());
+    // Saved later, it is the one shown.
+    let (_, sequence) = lose_the_reply_to_a_new_one(&mut state);
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::Automation(made.clone().into()))),
+    });
+    assert_eq!(state.selected.as_ref().unwrap().id, made.id);
+}
+
+/// So does one opened while the open automation is changed in another way.
+#[test]
+fn an_automation_chosen_during_a_command_opens_after_it() {
+    let other = Uuid::new_v4();
+    let opens = |next| matches!(next, Some(Request::Show { id }) if id == other);
+    let pausing = || {
+        let mut state = State {
+            selected: Some(automation()),
+            ..State::default()
+        };
+        let id = state.selected.as_ref().unwrap().id;
+        assert!(state.update(Action::Pause(id)).is_some());
+        assert!(state.update(Action::Select(other)).is_none());
+        (state, id)
+    };
+    let (mut state, _) = pausing();
+    let off = saved(&state, false);
+    assert!(opens(answer(
+        &mut state,
+        Ok(Response::Automation(off.into()))
+    )));
+
+    let (mut state, id) = pausing();
+    assert_eq!(answer(&mut state, refusal("Its run is starting")), None);
+    assert!(state.error.is_some());
+    assert_eq!(state.selected.as_ref().unwrap().id, id);
+
+    // The one shown was asked for last, and is still shown.
+    let (mut state, id) = pausing();
+    assert!(state.update(Action::Select(id)).is_none());
+    let off = saved(&state, false);
+    let next = answer(&mut state, Ok(Response::Automation(off.into())));
+    assert!(matches!(next, Some(Request::History { id: Some(read), .. }) if read == id));
+
+    // Behind a new draft, the one it was started from isn't shown.
+    let mut state = writing_new();
+    let behind = automation();
+    let id = behind.id;
+    state.selected = Some(behind);
+    let (made, _) = lose_the_reply_to_a_new_one(&mut state);
+    assert!(state.update(Action::Select(id)).is_none());
+    let next = answer(&mut state, Ok(Response::Automation(made.into())));
+    assert!(matches!(next, Some(Request::Show { id: read }) if read == id));
+
+    // Confirming a folder takes several requests, and is done after the last.
+    let doubt = StartProblem::FolderUnconfirmed;
+    let mut state = paused_by_folder(doubt);
+    use_folder(&mut state).unwrap();
+    assert!(state.update(Action::Select(other)).is_none());
+    answer(&mut state, refusal(doubt.why_paused())).unwrap();
+    let off = saved(&state, false);
+    let next = answer(&mut state, Ok(Response::Automation(off.into())));
+    assert!(matches!(next, Some(Request::SetEnabled { .. })));
+    let on = saved(&state, true);
+    assert!(opens(answer(
+        &mut state,
+        Ok(Response::Automation(on.into()))
+    )));
+
+    // Reading a run to open its chat changes nothing, so it isn't waited for.
+    let mut state = State {
+        pending: Some((1, Pending::OpenRun)),
+        ..State::default()
+    };
+    assert!(opens(sent(state.update(Action::Select(other)))));
+}
+
 /// An automation read behind the saved commands is seen once they are left.
 #[test]
 fn an_automation_read_behind_the_commands_opens_when_they_are_left() {
@@ -8814,4 +9108,246 @@ fn a_reviewer_that_was_on_is_on_again_once_its_folder_is_confirmed() {
     later.diagnostic = None;
     state.history = vec![later, failed].into();
     assert!(state.folder_press().is_none());
+}
+
+/// Goes on with what `state` is yet to show, as the window does, while the
+/// daemon has `automation`.
+fn go_back(state: &mut State, automation: &Automation) {
+    while let Some((step, left)) = state.take_step() {
+        let request = sent(state.update(step));
+        state.return_to(left);
+        let answered = match request {
+            Some(Request::Show { id }) if id == automation.id => {
+                Response::Automation(Box::new(automation.clone()))
+            }
+            None => continue,
+            Some(request) => panic!("asked for {request:?}"),
+        };
+        assert!(state.take_step().is_none(), "one thing at a time");
+        if answer(state, Ok(answered)).is_some() {
+            answer(state, Err("no runs today".into()));
+        }
+    }
+}
+
+/// The window's next process, which reads what the last one kept.
+fn next_window(written: &State) -> State {
+    let shown = serde_json::to_string(&written.shown()).unwrap();
+    let mut state = State {
+        targets: written.targets.clone(),
+        accounts: written.accounts.clone(),
+        models: written.models.clone(),
+        ..State::default()
+    };
+    state.restore_unsent(written.unsent());
+    state.show_again(serde_json::from_str(&shown).unwrap());
+    state
+}
+
+#[test]
+fn the_form_that_was_open_opens_again_with_what_was_written() {
+    let (mut state, existing) = editing(None, None);
+    state.update(Action::Field(Field::Name, "Morning review".into()));
+    let written = state.draft.as_ref().unwrap().values();
+    // Ended once more before the daemon answered it.
+    let mut state = next_window(&next_window(&state));
+    assert!(
+        state.draft.is_none(),
+        "it copies what it offers as it opens"
+    );
+    go_back(&mut state, &existing);
+    assert!(state.draft.as_ref().unwrap().values() == written);
+    assert_eq!(state.selected.as_ref().unwrap().id, existing.id);
+    assert!(!state.is_returning());
+
+    let mut state = State::default();
+    state.update(Action::New);
+    state.update(Action::Field(Field::Name, "Weekly".into()));
+    let mut state = next_window(&state);
+    go_back(&mut state, &existing);
+    assert_eq!(state.draft.as_ref().unwrap().name, "Weekly");
+}
+
+/// Nobody need be at the window when its process is replaced.
+#[test]
+fn what_shows_again_was_not_opened_by_the_person() {
+    let (state, existing) = editing(None, None);
+    let mut state = next_window(&state);
+    go_back(&mut state, &existing);
+    assert_eq!(state.selected.as_ref().unwrap().id, existing.id);
+    assert_eq!(state.take_opened(), None);
+
+    let mut state = State::default();
+    state.update(Action::AllHistory);
+    let mut state = next_window(&state);
+    let (step, left) = state.take_step().unwrap();
+    assert!(matches!(
+        sent(state.update(step)),
+        Some(Request::History { id: None, .. })
+    ));
+    state.return_to(left);
+    let mut failed = history_firing(60_000, crate::automations::FiringState::Failed);
+    let run = crate::model::RunId::new();
+    failed.run = Some(run);
+    let page = Ok(Response::History(history_page(vec![failed], false)));
+    answer(&mut state, page.clone());
+    assert_eq!(state.history.len(), 1);
+    assert!(state.take_listed_runs().is_empty());
+    assert!(state.take_step().is_none() && !state.is_returning());
+
+    // Listed when the person asks for it.
+    state.update(Action::AllHistory);
+    answer(&mut state, page);
+    assert_eq!(state.take_listed_runs(), [run]);
+}
+
+/// Showing an automation leaves the runs of them all.
+#[test]
+fn the_runs_of_every_automation_show_again_once() {
+    let mut state = State::default();
+    state.show_again(
+        serde_json::from_value(serde_json::json!({
+            "history": true,
+            "automation": Uuid::from_u128(1),
+        }))
+        .unwrap(),
+    );
+    let (step, left) = state.take_step().unwrap();
+    assert!(matches!(step, Action::AllHistory));
+    state.update(step);
+    state.return_to(left);
+    answer(&mut state, Err("no runs today".into()));
+    assert!(state.take_step().is_none() && !state.is_returning());
+}
+
+#[test]
+fn what_the_person_chooses_first_is_shown_instead() {
+    let (state, existing) = editing(None, None);
+    let mut state = next_window(&state);
+    let (step, left) = state.take_step().unwrap();
+    state.update(step);
+    state.return_to(left);
+    state.update(Action::Browse);
+    assert!(!state.is_returning());
+    go_back(&mut state, &existing);
+    assert!(state.draft.is_none() && state.selected.is_none());
+}
+
+#[test]
+fn an_automation_that_is_gone_is_asked_for_once() {
+    let (state, _) = editing(None, None);
+    let mut state = next_window(&state);
+    let (step, left) = state.take_step().unwrap();
+    assert!(state.update(step).is_some());
+    state.return_to(left);
+    answer(&mut state, Err("It was removed.".into()));
+    assert!(state.take_step().is_none());
+    assert!(!state.is_returning() && state.draft.is_none());
+}
+
+#[test]
+fn escape_clears_automation_filter_when_non_empty_and_propagates_when_empty() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Operation, operation},
+    };
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Rectangle, Size, keyboard, mouse};
+
+    #[derive(Debug, Clone)]
+    enum Out {
+        Automation(Action),
+        Outer,
+    }
+
+    fn wrap(state: &State) -> Element<'_, Out> {
+        crate::interaction::focused_unclaimed_key(state.view().map(Out::Automation), |event| {
+            crate::ui_controls::is_escape(event).then_some(Out::Outer)
+        })
+    }
+
+    #[derive(Default)]
+    struct Focused(Option<widget::Id>);
+    impl Operation for Focused {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let mut state = State {
+        rows: vec![automation().summary(None)].into(),
+        list_status: ListStatus::Loaded,
+        search: "daily".into(),
+        ..Default::default()
+    };
+    let search_id = widget::Id::new("automations.filter");
+    let size = Size::new(900.0, 700.0);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+
+    let cache = {
+        let mut ui = UserInterface::build(wrap(&state), size, Cache::new(), &mut renderer);
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus::<()>(search_id.clone()),
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Out::Automation(Action::Search(value))] if value.is_empty()
+            ),
+            "{messages:?}"
+        );
+        let mut focused = Focused::default();
+        ui.operate(&renderer, &mut focused);
+        assert_eq!(focused.0, Some(search_id.clone()));
+        ui.into_cache()
+    };
+
+    state.update(Action::Search(String::new()));
+    assert!(state.search.is_empty());
+    let mut ui = UserInterface::build(wrap(&state), size, cache, &mut renderer);
+    let mut focused = Focused::default();
+    ui.operate(&renderer, &mut focused);
+    assert_eq!(focused.0, Some(search_id));
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        std::slice::from_ref(&escape),
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    assert!(
+        matches!(messages.as_slice(), [Out::Outer]),
+        "empty Escape should propagate: {messages:?}"
+    );
 }

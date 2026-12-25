@@ -29,8 +29,10 @@ use super::{
 };
 
 mod device_trust;
+mod font_picker;
 
 pub use device_trust::{DeviceAnswers, Trust, reset_trust_detail};
+pub use font_picker::{FontFocus, FontPicker, FontPickerAction, FontPickerEffect};
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -45,6 +47,7 @@ pub enum Action {
         field: SettingsField,
         value: String,
     },
+    FontPicker(FontPickerAction),
     /// Changes an answer the person gave about trusting a project.
     TrustProject {
         project: String,
@@ -62,6 +65,10 @@ pub enum Action {
     ReviewUpdate,
     CheckForUpdates,
     OpenUpdateLog,
+    /// Go on to this version.
+    UpdateTo(String),
+    /// Go back to this one.
+    GoBack(String),
     #[cfg(target_os = "linux")]
     ImportBrowserLogins,
     CancelDictationDownload,
@@ -87,7 +94,8 @@ pub struct ProjectAnswer {
     /// The project, as the settings keep it.
     pub project: String,
     pub name: String,
-    pub trusted: bool,
+    /// `None` where the person hasn't answered and trusting isn't automatic.
+    pub trusted: Option<bool>,
     /// The folder around it that is off, and it with that.
     pub off_with: Option<String>,
 }
@@ -114,6 +122,23 @@ pub struct UpdateSummary {
     /// Why this window would refuse to apply `available` right now.
     pub apply_blocker: Option<Cow<'static, str>>,
     pub detail: String,
+    /// What the background service says, which takes the place of all this.
+    pub face: Option<UpdateFace>,
+}
+
+/// An update that the background service carries out by itself.
+pub struct UpdateFace {
+    pub stands: String,
+    /// The version to go on to.
+    pub offer: Option<String>,
+    /// The label of the button that looks for one, where nothing else does.
+    pub check: Option<&'static str>,
+    /// The version to go back to.
+    pub back: Option<String>,
+    /// The address of its release notes.
+    pub notes: Option<String>,
+    /// The linked computers there is something to say about, a line each.
+    pub computers: Vec<String>,
 }
 
 const CONTENT_MAX_WIDTH: f32 = 640.0;
@@ -126,97 +151,6 @@ fn release_notes_button<'a>(url: &str) -> Element<'a, Action> {
     ui_controls::button::quiet("Release notes")
         .on_press(Action::OpenReleaseNotes(url.to_owned()))
         .into()
-}
-
-const MISSING_FONT_WARNING: &str = "Not installed; using system monospace";
-
-fn installed_monospace_fonts() -> &'static [String] {
-    static FAMILIES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
-        let fonts = cosmic::iced::advanced::graphics::text::font_system()
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut names: Vec<_> = fonts
-            .db()
-            .faces()
-            .flat_map(|face| {
-                face.families
-                    .iter()
-                    .filter(|(name, _)| face.monospaced || named_monospace(name))
-                    .map(|(name, _)| name.clone())
-            })
-            .collect();
-        names.sort_unstable();
-        names.dedup();
-        names
-    });
-    FAMILIES.as_slice()
-}
-
-fn is_installed_monospace(family: &str, installed: &[String]) -> bool {
-    let family = family.trim();
-    family.is_empty()
-        || installed
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(family))
-}
-
-/// An editable font combobox backed by the fixed-pitch families installed here.
-/// `unset` is what an empty value means. Any non-empty family not present in
-/// the installed list still saves, with an inline fallback warning.
-fn monospace_font_setting<'a>(
-    family: &'a str,
-    unset: &'static str,
-    field: SettingsField,
-    invalid: &'a HashMap<SettingsField, String>,
-) -> Setting<'a, Action> {
-    monospace_font_setting_with_families(family, unset, field, invalid, installed_monospace_fonts())
-}
-
-fn monospace_font_setting_with_families<'a>(
-    family: &'a str,
-    unset: &'static str,
-    field: SettingsField,
-    invalid: &'a HashMap<SettingsField, String>,
-    installed: &[String],
-) -> Setting<'a, Action> {
-    let mut options = Vec::with_capacity(installed.len() + 1);
-    options.push(settings_widgets::ComboboxOption::new(unset, ""));
-    options.extend(
-        installed
-            .iter()
-            .map(|name| settings_widgets::ComboboxOption::new(name.clone(), name.clone())),
-    );
-    let error = invalid.get(&field).map(String::as_str);
-    let warning = (!is_installed_monospace(family, installed)).then_some(MISSING_FONT_WARNING);
-    let mut control = settings_widgets::combobox(
-        field.label(),
-        unset,
-        family,
-        options,
-        move |value| Action::SettingsDraftChanged { field, value },
-        move |value| Action::SettingsChanged { field, value },
-    )
-    .width(Length::Fixed(TEXT_INPUT_WIDTH));
-    if let Some(error) = error {
-        control = control.error(error);
-    }
-    let detail = "Pick an installed fixed-width font, or type any family name.";
-    let mut setting = setting_field(field.label(), detail, control.into())
-        .error(error)
-        .warning(warning)
-        .keywords("font family monospace fixed-pitch installed monospace fonts nerd font")
-        .keywords(unset);
-    if !installed.is_empty() {
-        setting = setting.keywords(installed.join(" "));
-    }
-    setting
-}
-
-/// Whether a family that does not declare itself fixed-pitch is named as one.
-/// Fonts patched with extra glyphs often lose the declaration.
-fn named_monospace(name: &str) -> bool {
-    name.split_whitespace()
-        .any(|word| ["Mono", "Monospace", "Nerd"].contains(&word))
 }
 
 fn setting_input<'a>(
@@ -613,14 +547,11 @@ fn trust_settings<'a>(
         .keywords("trust folder workspace MCP hooks security trust_projects_in_chats"),
     ];
     if !answers.is_empty() {
-        let switches = answers.iter().map(|answer| project_switch(answer, true));
         settings.push(
             setting_field(
                 "Trusted projects",
                 "New chats leave out what a project you turn off brings, even if you trusted it in the agent. Muse, Antigravity and Oh My Pi can still run some of it.",
-                widget::column::with_children(switches)
-                    .spacing(space::S)
-                    .into(),
+                project_rows(answers, true),
             )
             .stacked()
             .keywords("trust project_trust"),
@@ -629,11 +560,59 @@ fn trust_settings<'a>(
     settings
 }
 
-/// Whether chats trust a project, and the folder it is off with. Turning it on
-/// there answers for this one alone.
-fn project_switch<'a>(answer: &ProjectAnswer, enabled: bool) -> Element<'a, Action> {
+/// The projects answered for one by one. While they aren't `enabled`, a change
+/// waits for the device they are on.
+fn project_rows<'a>(answers: &[ProjectAnswer], enabled: bool) -> Element<'a, Action> {
+    let rows = answers.iter().map(|answer| {
+        // A button pressed with the keyboard hands it to the switch that
+        // takes its place.
+        interaction::region_focus_fallback(
+            project_answer(answer, enabled),
+            interaction::Watch::Leaving,
+            project_switch(&answer.project),
+        )
+    });
+    widget::column::with_children(rows).spacing(space::S).into()
+}
+
+/// The switch of a project the settings list.
+fn project_switch(project: &str) -> widget::Id {
+    widget::Id::new(format!("settings.trust.{project}"))
+}
+
+/// A project's switch, or both answers where the person gave none: a switch
+/// would show it as off, while Claude Code runs what it doesn't hold back.
+fn project_answer<'a>(answer: &ProjectAnswer, enabled: bool) -> Element<'a, Action> {
     let project = answer.project.clone();
-    let toggle = ui_controls::field::toggle(answer.trusted)
+    let Some(trusted) = answer.trusted else {
+        let choose = |label: &'static str, trusted| -> Element<'a, Action> {
+            ui_controls::button::secondary(label)
+                .name(format!("{label} {}", answer.name))
+                .on_press_maybe(enabled.then(|| Action::TrustProject {
+                    project: project.clone(),
+                    trusted,
+                }))
+                // Until the device answers and the switch is there.
+                .focus_stop(true)
+                .into()
+        };
+        return ui_controls::labeled_controls(
+            widget::column::with_children(vec![
+                design::body(answer.name.clone()).into(),
+                design::caption(
+                    "Not answered. Claude Code still runs its hooks, variables, helpers and most MCP servers.",
+                )
+                .into(),
+            ]),
+            [choose("Trust", true), choose("Turn off", false)],
+        )
+        .min_label(PROJECT_LABEL_MIN_WIDTH)
+        .spacing(space::S)
+        .label_gap(space::S)
+        .into();
+    };
+    let toggle = ui_controls::field::toggle(trusted)
+        .id(project_switch(&answer.project))
         .label(answer.name.clone())
         .spacing(space::M)
         .width(Length::Fill)
@@ -646,9 +625,7 @@ fn project_switch<'a>(answer: &ProjectAnswer, enabled: bool) -> Element<'a, Acti
     };
     widget::column::with_children(vec![
         toggle.into(),
-        design::caption(format!("Off with {folder}"))
-            .class(cosmic::theme::Text::Custom(design::muted_text))
-            .into(),
+        design::caption(format!("Off with {folder}")).into(),
     ])
     .width(Length::Fill)
     .into()
@@ -799,6 +776,8 @@ pub struct SettingsContext<'a> {
     pub feedback: Option<&'a SettingsFeedback>,
     /// Refused values, by the field that refused them.
     pub invalid: &'a HashMap<SettingsField, String>,
+    /// Ephemeral dropdown state for the monospace-font comboboxes.
+    pub font_picker: &'a FontPicker,
     pub pressed_key: Option<&'a keyboard::Event>,
     pub active_layout: Option<&'a [LayoutKey]>,
     pub conflict_layout: ConflictLayout,
@@ -955,10 +934,16 @@ fn settings_category_controls<'a>(
             } else {
                 version().to_owned()
             };
-            let status = design::body(updates.status.clone())
+            let stands = match &updates.face {
+                Some(face) => &face.stands,
+                None => &updates.status,
+            };
+            let failed = updates.failed && updates.face.is_none();
+            let noticed = updates.noticed && updates.face.is_none();
+            let status = design::body(stands.clone())
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill);
-            let status: Element<'a, Action> = if updates.failed {
+            let status: Element<'a, Action> = if failed {
                 status
                     .class(cosmic::theme::Text::Custom(design::destructive_text))
                     .into()
@@ -969,14 +954,35 @@ fn settings_category_controls<'a>(
             // for updates, unless a notice says it.
             let said = interaction::said(
                 widget::Id::new("settings.updates.status"),
-                (!updates.noticed).then(|| updates.status.clone()),
+                (!noticed).then(|| stands.clone()),
             );
             let mut update_row: Vec<Element<'a, Action>> = vec![
                 widget::row::with_children(vec![status, said])
                     .width(Length::Fill)
                     .into(),
             ];
-            if let Some((url, _)) = &updates.installer {
+            let check_button = |label: &'static str| -> Element<'a, Action> {
+                ui_controls::button::secondary(label)
+                    .id(widget::Id::new("settings.updates.check"))
+                    .on_press_maybe(updates.can_check.then_some(Action::CheckForUpdates))
+                    .into()
+            };
+            let installer = updates
+                .installer
+                .as_ref()
+                .filter(|_| updates.face.is_none());
+            if let Some(face) = &updates.face {
+                update_row.extend(face.notes.as_deref().map(release_notes_button));
+                if let Some(version) = &face.offer {
+                    update_row.push(
+                        ui_controls::button::primary(format!("Update to {version}"))
+                            .id(widget::Id::new("settings.updates.update"))
+                            .on_press(Action::UpdateTo(version.clone()))
+                            .into(),
+                    );
+                }
+                update_row.extend(face.check.map(check_button));
+            } else if let Some((url, _)) = installer {
                 update_row.push(release_notes_button(url));
                 update_row.push(
                     ui_controls::button::primary("Copy installer command")
@@ -1007,20 +1013,25 @@ fn settings_category_controls<'a>(
                             .into(),
                     );
                 }
-                if let Some(label) = updates.check_label {
-                    update_row.push(
-                        ui_controls::button::secondary(label)
-                            .id(widget::Id::new("settings.updates.check"))
-                            .on_press_maybe(
-                                updates.can_check.then_some(Action::CheckForUpdates),
-                            )
-                            .into(),
-                    );
-                }
+                update_row.extend(updates.check_label.map(check_button));
             }
+            let version = design::body(version);
+            let version: Element<'a, Action> = match updates.face.as_ref().and_then(|face| face.back.as_ref()) {
+                Some(back) => widget::row::with_children(vec![
+                    version.width(Length::Fill).into(),
+                    ui_controls::button::secondary(format!("Back to {back}"))
+                        .id(widget::Id::new("settings.updates.back"))
+                        .on_press(Action::GoBack(back.clone()))
+                        .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(space::S)
+                .width(Length::Fill)
+                .into(),
+                None => version.into(),
+            };
             let mut fields = vec![
-                setting_field("Version", "", design::body(version).into())
-                    .keywords("window version build"),
+                setting_field("Version", "", version).keywords("window version build"),
             ];
             if let Some(browser_frames) = &context.browser_frames {
                 fields.push(
@@ -1038,9 +1049,10 @@ fn settings_category_controls<'a>(
             }
             fields.push(setting_field(
                 "Updates",
-                match &updates.apply_blocker {
-                    Some(reason) => format!("{} {reason}", updates.detail),
-                    None => updates.detail.clone(),
+                match (&updates.face, &updates.apply_blocker) {
+                    (Some(face), _) => face.computers.join("\n"),
+                    (None, Some(reason)) => format!("{} {reason}", updates.detail),
+                    (None, None) => updates.detail.clone(),
                 },
                 {
                     let row = widget::row::with_children(update_row)
@@ -1050,7 +1062,7 @@ fn settings_category_controls<'a>(
                     // The command is shown, across the whole field,
                     // as well as copied: the person sees what they
                     // will run.
-                    match &updates.installer {
+                    match installer {
                         Some((_, command)) => widget::column::with_children(vec![
                             row.into(),
                             design::body(command.clone())
@@ -1070,7 +1082,7 @@ fn settings_category_controls<'a>(
             fields.push(
                 toggle(
                     SettingsField::CheckForUpdates,
-                    "When cagents starts, every six hours, and when you open this page.",
+                    "cagents looks in the background. A new version starts only when you ask for it, here or on a linked computer.",
                     draft.check_for_updates,
                 )
                 .keywords("automatic checks check_for_updates"),
@@ -1467,11 +1479,12 @@ vec![settings_group("", "", fields),            settings_group(
                 "Text",
                 "",
                 vec![
-                    monospace_font_setting(
+                    font_picker::monospace_font_setting(
                         &draft.editor_font_family,
                         SAME_AS_TERMINAL,
                         SettingsField::EditorFontFamily,
                         invalid,
+                        context.font_picker,
                     )
                     .keywords("editor_font_family"),
                     editor_font_size_setting(draft, invalid),
@@ -1619,11 +1632,12 @@ vec![settings_group("", "", fields),            settings_group(
                 "Text",
                 "",
                 vec![
-                    monospace_font_setting(
+                    font_picker::monospace_font_setting(
                         &draft.terminal_font_family,
-                        "System monospace",
+                        font_picker::TERMINAL_FONT_UNSET,
                         SettingsField::TerminalFontFamily,
                         invalid,
+                        context.font_picker,
                     )
                     .keywords("terminal_font_family"),
                     setting_stepper(
@@ -1992,6 +2006,9 @@ const RAIL_WIDTH: f32 = 46.0 * design::GRID_UNIT;
 /// keys move beneath it: room for a short name, such as "Close pane", or about
 /// half of a long one on each of two lines.
 const SHORTCUT_LABEL_MIN_WIDTH: f32 = 120.0;
+/// The narrowest an unanswered project's name and caption become beside its
+/// answers before those move beneath them.
+const PROJECT_LABEL_MIN_WIDTH: f32 = 200.0;
 
 /// The settings pane's body. Its layout follows the card's width, which the
 /// user sets per card, not the window's.
@@ -2031,21 +2048,20 @@ fn settings_layout<'a>(
         5.0 * design::GRID_UNIT
     };
 
-    let mut search = ui_controls::field::search("Search settings", query)
-        .id(settings_widgets::search_id())
-        .on_input(Action::SettingsSearchChanged)
-        .width(Length::Fill);
-    if !query.is_empty() {
-        search = search.trailing_icon(ui_controls::field::clear(Action::SettingsSearchChanged(
-            String::new(),
-        )));
-    }
+    let search = ui_controls::field::clearable(
+        ui_controls::field::search("Search settings", query)
+            .id(settings_widgets::search_id())
+            .on_input(Action::SettingsSearchChanged)
+            .width(Length::Fill),
+        query,
+        Some(Action::SettingsSearchChanged(String::new())),
+    );
     // Whether the page was saved is reported beside whatever names the page:
     // its title, or in a narrow pane the category picker, so the report never
     // adds a row that pushes the settings down under the pointer.
     let mut status = save_status(feedback, invalid.len());
     let navigation: Element<'a, Action> = if narrow {
-        let mut rows: Vec<Element<'a, Action>> = vec![search.into()];
+        let mut rows: Vec<Element<'a, Action>> = vec![search];
         // Search results span every category, so the picker gives its room
         // to them while a query is active.
         if !searching {
@@ -3513,9 +3529,11 @@ mod keyboard_table_tests {
         invalid: &'a HashMap<SettingsField, String>,
         dictation: DictationSettings<'a>,
     ) -> SettingsContext<'a> {
+        static EMPTY_FONT_PICKER: FontPicker = FontPicker::new();
         SettingsContext {
             feedback: None,
             invalid,
+            font_picker: &EMPTY_FONT_PICKER,
             pressed_key: None,
             active_layout: None,
             conflict_layout: ConflictLayout::Active,
@@ -3539,6 +3557,7 @@ mod keyboard_table_tests {
                 installer: None,
                 apply_blocker: None,
                 detail: String::new(),
+                face: None,
             },
             browser_frames: None,
             testing_notification: false,
@@ -3633,7 +3652,7 @@ mod keyboard_table_tests {
                 projects: vec![ProjectAnswer {
                     project: "/work/example".into(),
                     name: "example".into(),
-                    trusted: true,
+                    trusted: Some(true),
                     off_with: None,
                 }],
                 saving,
@@ -3680,8 +3699,8 @@ mod keyboard_table_tests {
         };
         let projects = || {
             vec![
-                project("inner", false, Some("/work")),
-                project("kept", true, None),
+                project("inner", Some(false), Some("/work")),
+                project("kept", Some(true), None),
             ]
         };
         let draft = SettingsDraft::from_settings(&AppSettings::default());
@@ -3709,6 +3728,45 @@ mod keyboard_table_tests {
                     controls
                         .iter()
                         .any(|control| control.name == name && control.enabled),
+                    "{name}: {controls:#?}"
+                );
+            }
+        }
+    }
+
+    /// A project nobody answered for on the device says so there too, and is
+    /// neither on nor off. Its answers wait while the device takes a change.
+    #[test]
+    fn a_devices_project_without_an_answer_is_neither_on_nor_off() {
+        for saving in [false, true] {
+            let group = || {
+                device_trust(DeviceAnswers::Known {
+                    automatic: false,
+                    projects: vec![ProjectAnswer {
+                        project: "/work/example".into(),
+                        name: "example".into(),
+                        trusted: None,
+                        off_with: None,
+                    }],
+                    saving,
+                    automatic_error: None,
+                    projects_error: None,
+                })
+            };
+            let texts = laid_out_group(group()).1;
+            assert!(
+                texts
+                    .iter()
+                    .any(|(text, _)| text.starts_with("Not answered.")),
+                "{texts:?}"
+            );
+            let controls = announced_in(group().view("Projects", "").unwrap());
+            for name in ["Trust example", "Turn off example"] {
+                assert_eq!(
+                    controls
+                        .iter()
+                        .any(|control| control.name == name && control.enabled),
+                    !saving,
                     "{name}: {controls:#?}"
                 );
             }
@@ -3780,6 +3838,70 @@ mod keyboard_table_tests {
         };
         assert!(!labels(None));
         assert!(labels(Some("On this computer.".into())));
+    }
+
+    /// A switch can't tell a project that is off from one nobody answered for,
+    /// whose hooks still run.
+    #[test]
+    fn a_project_without_an_answer_offers_both_and_one_with_an_answer_a_switch() {
+        const NOT_ANSWERED: &str = "Not answered. Claude Code still runs its hooks, variables, helpers and most MCP servers.";
+        let row = |trusted, width| {
+            use iced::advanced::{Layout, layout, mouse, widget::Tree};
+            let renderer = ui_controls::accessibility_probe::headless_renderer();
+            let answer = ProjectAnswer {
+                project: "/work/example/.git".into(),
+                name: "example".into(),
+                trusted,
+                off_with: None,
+            };
+            let mut element = project_answer(&answer, true);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 600.0)),
+            );
+            let mut found = Focusables::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let names: Vec<_> = nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+                .collect();
+            (found, names)
+        };
+        for width in [240.0, 640.0] {
+            let (found, names) = row(None, width);
+            assert!(
+                found.1.iter().any(|(text, _)| text == NOT_ANSWERED),
+                "{:?}",
+                found.1
+            );
+            assert_eq!(found.0.len(), 2, "both answers take the keyboard");
+            for bounds in &found.0 {
+                assert!(
+                    bounds.x >= 0.0 && bounds.x + bounds.width <= width + 0.1,
+                    "{bounds:?} at {width}"
+                );
+            }
+            for name in ["Trust example", "Turn off example"] {
+                assert!(names.iter().any(|found| found == name), "{names:?}");
+            }
+            for trusted in [true, false] {
+                let (found, names) = row(Some(trusted), width);
+                assert_eq!(found.0.len(), 1, "one switch");
+                assert!(!found.1.iter().any(|(text, _)| text == NOT_ANSWERED));
+                assert_eq!(names, ["example"]);
+            }
+        }
     }
 
     /// While the sidebar's checkouts experiment is off, Settings offers
@@ -5568,7 +5690,7 @@ mod keyboard_table_tests {
         for (field, unset, category) in [
             (
                 SettingsField::TerminalFontFamily,
-                "System monospace",
+                font_picker::TERMINAL_FONT_UNSET,
                 SettingsCategory::Terminal,
             ),
             (
@@ -5593,28 +5715,22 @@ mod keyboard_table_tests {
 
             // 2. Rendering the setting shows the inline fallback warning and no
             //    outdated settings.toml instruction.
-            let mut row = settings_group(
-                "Text",
-                "",
-                vec![monospace_font_setting_with_families(
-                    value, unset, field, &invalid, &installed,
-                )],
-            )
-            .view(category.label(), "")
-            .unwrap();
+            let mut picker = FontPicker::default();
             let controls = announced_in(
                 settings_group(
                     "Text",
                     "",
-                    vec![monospace_font_setting_with_families(
-                        value, unset, field, &invalid, &installed,
+                    vec![font_picker::monospace_font_setting_with_families(
+                        value, unset, field, &invalid, &picker, &installed,
                     )],
                 )
                 .view(category.label(), "")
                 .unwrap(),
             );
             assert!(
-                controls.iter().any(|c| c.name == MISSING_FONT_WARNING),
+                controls
+                    .iter()
+                    .any(|c| c.name == font_picker::MISSING_FONT_WARNING),
                 "{field:?} should show missing-font warning: {controls:#?}"
             );
             assert!(
@@ -5626,53 +5742,50 @@ mod keyboard_table_tests {
             let page_controls =
                 announced_from(&updated, category, "", DictationSettings::default());
             assert!(
-                page_controls.iter().any(|c| c.name == MISSING_FONT_WARNING),
+                page_controls
+                    .iter()
+                    .any(|c| c.name == font_picker::MISSING_FONT_WARNING),
                 "{category:?} page should render missing-font warning: {page_controls:#?}"
             );
 
             // 3. Open the combobox dropdown via its toggle and pick an installed
             //    font ("Fira Code"), then verify saving it clears the warning.
+            let mut closed_row = settings_group(
+                "Text",
+                "",
+                vec![font_picker::monospace_font_setting_with_families(
+                    value, unset, field, &invalid, &picker, &installed,
+                )],
+            )
+            .view(category.label(), "")
+            .unwrap();
+            let toggled = click_labeled(&mut closed_row, "Choose Font");
+            let [Action::FontPicker(toggle_action)] = toggled.as_slice() else {
+                panic!("expected Toggle action from Choose Font, got {toggled:?}");
+            };
+            let _ = picker.update_with_families(toggle_action.clone(), value, &installed);
+            assert!(picker.is_open(), "combobox menu opens on chevron click");
+
+            let mut open_row = settings_group(
+                "Text",
+                "",
+                vec![font_picker::monospace_font_setting_with_families(
+                    value, unset, field, &invalid, &picker, &installed,
+                )],
+            )
+            .view(category.label(), "")
+            .unwrap();
             let renderer = ui_controls::accessibility_probe::headless_renderer();
             let viewport = Rectangle::new(Point::ORIGIN, Size::new(900.0, 2000.0));
-            let mut tree = Tree::new(row.as_widget());
-            let node = row.as_widget_mut().layout(
+            let mut tree = Tree::new(open_row.as_widget());
+            let node = open_row.as_widget_mut().layout(
                 &mut tree,
                 &renderer,
                 &layout::Limits::new(Size::ZERO, viewport.size()),
             );
-            let nodes =
-                row.as_widget()
-                    .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-            let toggle_rect = nodes
-                .root()
-                .iter()
-                .chain(nodes.children())
-                .find_map(|entry| {
-                    let entry = entry.node();
-                    if entry.label() == Some("Choose Font") {
-                        entry.bounds()
-                    } else {
-                        None
-                    }
-                })
-                .expect("combobox toggle button");
-            let toggle_center = Point::new(
-                ((toggle_rect.x0 + toggle_rect.x1) / 2.0) as f32,
-                ((toggle_rect.y0 + toggle_rect.y1) / 2.0) as f32,
-            );
             let mut messages = Vec::new();
-            row.as_widget_mut().update(
-                &mut tree,
-                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                Layout::new(&node),
-                mouse::Cursor::Available(toggle_center),
-                &renderer,
-                &mut Null,
-                &mut Shell::new(&mut messages),
-                &viewport,
-            );
             {
-                let mut overlay = row
+                let mut overlay = open_row
                     .as_widget_mut()
                     .overlay(
                         &mut tree,
@@ -5683,26 +5796,64 @@ mod keyboard_table_tests {
                     )
                     .expect("combobox menu opens on chevron click");
                 let menu_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
-                // Option 0 is unset, 1 is DejaVu Sans Mono, 2 is Fira Code.
-                let row2_center = Point::new(
-                    menu_node.bounds().center_x(),
-                    menu_node.bounds().y
-                        + design::POPOVER_INSET
-                        + 2.0 * (design::DENSE_ROW_HEIGHT + design::POPOVER_ROW_GAP)
-                        + design::DENSE_ROW_HEIGHT / 2.0,
+                drop(overlay);
+                let nodes = open_row.as_widget().a11y_nodes(
+                    Layout::new(&node),
+                    &tree,
+                    mouse::Cursor::Unavailable,
                 );
-                overlay.as_overlay_mut().update(
-                    &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                    Layout::new(&menu_node),
-                    mouse::Cursor::Available(row2_center),
-                    &renderer,
-                    &mut Null,
-                    &mut Shell::new(&mut messages),
+                let fira_rect = nodes
+                    .root()
+                    .iter()
+                    .chain(nodes.children())
+                    .find_map(|entry| {
+                        let entry = entry.node();
+                        if entry.label() == Some("Fira Code") {
+                            entry.bounds()
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("Fira Code option in open dropdown");
+                let fira_center = Point::new(
+                    ((fira_rect.x0 + fira_rect.x1) / 2.0) as f32,
+                    ((fira_rect.y0 + fira_rect.y1) / 2.0) as f32,
                 );
+                let mut overlay = open_row
+                    .as_widget_mut()
+                    .overlay(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        &viewport,
+                        Vector::ZERO,
+                    )
+                    .expect("combobox menu overlay");
+                for event in [
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ] {
+                    overlay.as_overlay_mut().update(
+                        &event,
+                        Layout::new(&menu_node),
+                        mouse::Cursor::Available(fira_center),
+                        &renderer,
+                        &mut Null,
+                        &mut Shell::new(&mut messages),
+                    );
+                }
             }
             let picked = match messages.as_slice() {
-                [Action::SettingsChanged { field: f, value }] if *f == field => value.clone(),
-                other => panic!("expected SettingsChanged for {field:?}, got {other:?}"),
+                [Action::FontPicker(pick_action)] => {
+                    let effect =
+                        picker.update_with_families(pick_action.clone(), value, &installed);
+                    assert!(!picker.is_open(), "picking an option closes the dropdown");
+                    match effect.commit {
+                        Some((f, committed)) if f == field => committed,
+                        other => panic!("expected commit for {field:?}, got {other:?}"),
+                    }
+                }
+                other => panic!("expected FontPicker Pick for {field:?}, got {other:?}"),
             };
             assert_eq!(picked, "Fira Code");
 
@@ -5721,11 +5872,12 @@ mod keyboard_table_tests {
                     settings_group(
                         "Text",
                         "",
-                        vec![monospace_font_setting_with_families(
+                        vec![font_picker::monospace_font_setting_with_families(
                             clear_value,
                             unset,
                             field,
                             &invalid,
+                            &picker,
                             &installed,
                         )],
                     )
@@ -5733,7 +5885,9 @@ mod keyboard_table_tests {
                     .unwrap(),
                 );
                 assert!(
-                    !cleared.iter().any(|c| c.name == MISSING_FONT_WARNING),
+                    !cleared
+                        .iter()
+                        .any(|c| c.name == font_picker::MISSING_FONT_WARNING),
                     "{field:?} with {clear_value:?} should clear warning: {cleared:#?}"
                 );
             }
@@ -5750,7 +5904,7 @@ mod keyboard_table_tests {
             vec![ProjectAnswer {
                 project: "/work/example".into(),
                 name: "example".into(),
-                trusted: false,
+                trusted: Some(false),
                 off_with: None,
             }]
         };
@@ -5760,12 +5914,15 @@ mod keyboard_table_tests {
             Trust::Here(projects()).settings(&draft),
         ))
         .1;
-        assert!(
-            here.iter().any(|(text, _)| text.contains(
-                "unless you already trusted the project in the agent. In a terminal, the agent asks you itself."
-            )),
-            "{here:?}"
-        );
+        for said in [
+            "unless you already trusted the project in the agent.",
+            "In a terminal, the agent asks you itself.",
+        ] {
+            assert!(
+                here.iter().any(|(text, _)| text.contains(said)),
+                "{said:?} in {here:?}"
+            );
+        }
         assert!(
             here.iter()
                 .any(|(text, _)| text.contains("even if you trusted it in the agent.")),
@@ -5786,12 +5943,15 @@ mod keyboard_table_tests {
             projects_error: None,
         }))
         .1;
-        assert!(
-            remote.iter().any(|(text, _)| text.contains(
-                "unless you already trusted the project in the agent. In a terminal, the agent asks you itself."
-            )),
-            "{remote:?}"
-        );
+        for said in [
+            "unless you already trusted the project in the agent.",
+            "In a terminal, the agent asks you itself.",
+        ] {
+            assert!(
+                remote.iter().any(|(text, _)| text.contains(said)),
+                "{said:?} in {remote:?}"
+            );
+        }
         assert!(
             remote.iter().any(|(text, _)| text.contains(
                 "New chats on amd leave out what a project you turn off brings, even if you trusted it in the agent."
@@ -5826,6 +5986,119 @@ mod keyboard_table_tests {
                     .any(|control| control.name.contains(field.label())),
                 "{query:?} no longer finds {:?}: {found:#?}",
                 field.label()
+            );
+        }
+    }
+
+    #[test]
+    fn escape_clears_settings_search_when_non_empty_and_propagates_when_empty() {
+        use iced::advanced::{
+            clipboard,
+            widget::{Id, Operation, operation},
+        };
+        use iced::runtime::{UserInterface, user_interface::Cache};
+        use iced::{Event, Rectangle, Size, mouse};
+
+        #[derive(Debug, Clone)]
+        enum Out {
+            Setting(Action),
+            Outer,
+        }
+
+        #[derive(Default)]
+        struct Focused(Option<Id>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                _: Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0 = id.cloned();
+                }
+            }
+        }
+
+        let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let context = test_context(&invalid, DictationSettings::default());
+        let mut renderer = ui_controls::accessibility_probe::headless_renderer();
+
+        for width in [400.0, 900.0] {
+            let size = Size::new(width, 800.0);
+            let build = |query: &'static str| {
+                interaction::focused_unclaimed_key(
+                    settings_layout(SettingsCategory::Appearance, &draft, query, &context, width)
+                        .map(Out::Setting),
+                    |event| {
+                        matches!(
+                            event,
+                            keyboard::Event::KeyPressed {
+                                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                                ..
+                            }
+                        )
+                        .then_some(Out::Outer)
+                    },
+                )
+            };
+
+            let mut ui = UserInterface::build(build("theme"), size, Cache::new(), &mut renderer);
+            ui.operate(
+                &renderer,
+                &mut operation::focusable::focus::<()>(settings_widgets::search_id()),
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                std::slice::from_ref(&escape),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(
+                matches!(
+                    messages.as_slice(),
+                    [Out::Setting(Action::SettingsSearchChanged(value))] if value.is_empty()
+                ),
+                "width {width}: {messages:?}"
+            );
+            let mut focused = Focused::default();
+            ui.operate(&renderer, &mut focused);
+            assert_eq!(
+                focused.0,
+                Some(settings_widgets::search_id()),
+                "width {width}: focus stays in Search settings after clearing"
+            );
+
+            let cache = ui.into_cache();
+            let mut ui = UserInterface::build(build(""), size, cache, &mut renderer);
+            messages.clear();
+            let _ = ui.update(
+                std::slice::from_ref(&escape),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(
+                matches!(messages.as_slice(), [Out::Outer]),
+                "width {width}: empty Escape should propagate: {messages:?}"
             );
         }
     }

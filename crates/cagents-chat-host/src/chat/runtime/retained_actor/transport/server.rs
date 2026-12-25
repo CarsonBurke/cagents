@@ -46,29 +46,6 @@ pub(super) struct Server {
     /// as quitting the provider's own CLI does. Decided by a close.
     pub(super) detached: DetachedWork,
 }
-pub(super) fn create_retained_adapter(
-    operational: &chat::Launch,
-    prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
-) -> Result<(ProcessSpec, Box<dyn chat::protocol::Adapter>), String> {
-    use crate::agent::Provider;
-    match operational.provider {
-        Provider::Claude => {
-            let identity =
-                prepared_identity.ok_or("Retained Claude actor launch lacks prepared identity")?;
-            chat::protocol::claude::create_prepared(operational, identity)
-        }
-        Provider::Omp => chat::protocol::omp::create(operational),
-        Provider::Antigravity => {
-            chat::protocol::acp::create(&chat::protocol::acp::antigravity::PROFILE, operational)
-        }
-        Provider::Muse => chat::protocol::acp::muse::create(operational, true),
-        Provider::Codex => Err(
-            "Codex uses the Unix WebSocket native holder rather than the JsonLines retained actor"
-                .into(),
-        ),
-    }
-}
-
 impl Server {
     fn installed_continuity(&self) -> chat::NativeContinuity {
         if self.installed {
@@ -98,12 +75,17 @@ impl Server {
         if proof.boot_id != boot {
             return Err("Retained actor launch belongs to another boot".into());
         }
-        let mut operational = startup.source.launch.clone();
-        operational.recipe.working_directory = startup.working_directory.clone();
-        operational.recipe.environment = startup.environment.clone();
-        operational.recipe.unset_environment.clear();
-        let mut spec_and_adapter =
-            create_retained_adapter(&operational, startup.prepared_identity)?;
+        let mut launch = startup
+            .launch
+            .unwrap_or_else(|| startup.source.launch.clone());
+        launch.recipe.working_directory = startup.working_directory.clone();
+        launch.recipe.environment = startup.environment.clone();
+        launch.recipe.unset_environment.clear();
+        let mut spec_and_adapter = chat::protocol::create_prepared(chat::protocol::Prepared {
+            launch,
+            claude: startup.prepared_identity,
+            acp: startup.acp,
+        })?;
         if !matches!(spec_and_adapter.0.transport, TransportSpec::JsonLines) {
             return Err("Retained actor requires JsonLines transport".into());
         }
@@ -138,7 +120,7 @@ impl Server {
         let mut initial = spec_and_adapter.1.initialize()?;
         initial
             .events
-            .extend(startup.opening.map(chat::Event::Item));
+            .extend(startup.opening.into_iter().map(chat::Event::Item));
         let mut store = super::super::super::preflight(spec, &mut initial)?;
         let journal = Arc::new(Mutex::new(Journal::open(store.retained_directory()?)?));
         let changed = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -422,6 +404,7 @@ impl Server {
         let usage = state.usage.clone();
         let requests = state.open_requests().to_vec();
         let request_readings = state.request_readings.clone();
+        let request_declines = state.request_declines.clone();
         let active_model = state.active_model.clone();
         let active_model_revision = state.active_model_revision;
         let background = state.background();
@@ -444,6 +427,7 @@ impl Server {
         let interrupt_stops_background = state.capabilities.interrupt_stops_background;
         let queued_input = !state.queued_messages.is_empty();
         let steers_courier = self.actor.courier_steerable() && self.actor.can_admit_work();
+        let takes_courier_steers = self.actor.takes_courier_steers();
         let compact = state.capabilities.compact;
         let prompt_eligible =
             super::super::super::accepts_prompt(&state) && self.actor.can_admit_work();
@@ -465,6 +449,7 @@ impl Server {
         let ready = ready && close.ready;
         let idle = prompt_eligible && !completed && !close.closing;
         let steers_courier = steers_courier && !completed && !close.closing;
+        let takes_courier_steers = takes_courier_steers && !completed && !close.closing;
         let owns_work = close.owns_work;
         let completed = close.completed;
         let provider_process = self.actor.provider_process();
@@ -507,6 +492,7 @@ impl Server {
             usage,
             requests,
             request_readings,
+            request_declines,
             binds_requests: true,
             raw_requests: Default::default(),
             notification_content: Vec::new(),
@@ -524,6 +510,7 @@ impl Server {
             idle,
             queued_input,
             steers_courier,
+            takes_courier_steers,
             compact: Some(compact),
             failure,
             finished_at: self.actor.finished_at(),
@@ -545,6 +532,11 @@ impl Server {
             stops_one_turn: true,
             takes_once: true,
             ended_turn,
+            // Read after the mode, which a restart changes only once the new
+            // process's policy is in place.
+            delegation_restrictions: Some(self.actor.delegation_restrictions()),
+            record_changes: self.actor.record_changes(),
+            preserves_tool_rules: self.actor.preserves_tool_rules(),
             work_hold: Some(work_hold),
             account_reports,
             side_answers,
@@ -962,6 +954,13 @@ impl Server {
                         .taken(names)
                 )
             }
+            "taken_or_pending" => {
+                let (names,) = decode!((Vec<String>,));
+                let journal = self.journal.lock().unwrap_or_else(|p| p.into_inner());
+                let taken = journal.taken(names.clone());
+                let pending = journal.pending_names(names);
+                value!((taken, pending))
+            }
             "input_receipt" => {
                 let (identity,) = decode!((InputIdentity,));
                 value!(
@@ -1176,7 +1175,7 @@ impl Server {
                     }
                 };
                 let receipt = journal.admit_with_run(&identity, run)?;
-                journal.remember_names(&identity, names);
+                journal.remember_names(&identity, names)?;
                 self.changed.fetch_add(1, Ordering::Release);
                 match self.actor.enqueue_actor(command) {
                     Ok(reply) => {
@@ -1255,6 +1254,10 @@ impl Server {
             "find" => {
                 let (request,) = decode!((chat::find::Request,));
                 value!(self.actor.find(&request)?)
+            }
+            "unread" => {
+                let (received, again) = decode!((u64, Vec<String>));
+                value!(self.actor.unread_after(received, &again)?)
             }
             chat::asked::METHOD => {
                 let (since,) = decode!((u64,));
@@ -1735,6 +1738,7 @@ impl Server {
             self.published_exit_queue,
             recovery.as_deref() == Some(snapshot.queued_messages.as_slice()),
             self.actor.stopped_claude_settings(),
+            self.actor.stopped_antigravity_settings(),
             #[cfg(target_os = "macos")]
             self.actor.detached_cleanup_proved(),
         )?;

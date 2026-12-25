@@ -5,8 +5,29 @@ const READ_ONLY: &str = "This saved conversation is read-only; no provider was s
 impl Adapter for Claude {
     fn provider_metadata(&self) -> super::super::ProviderMetadata {
         super::super::ProviderMetadata::Claude {
-            prepared_identity: self.prepared_identity.clone(),
+            prepared_identity: self
+                .prepared_identity
+                .clone()
+                .map(|identity| PreparedIdentity {
+                    limits: self.limits.clone(),
+                    ..identity
+                }),
         }
+    }
+
+    fn delegation_restrictions(
+        &self,
+        process: &ProcessSpec,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
+        if self.history_only {
+            return Vec::new();
+        }
+        crate::agent_execution::permission::Ceiling::conversation_launch_sandbox(
+            Provider::Claude,
+            &spawned_launch(process),
+        )
+        .into_iter()
+        .collect()
     }
 
     fn restrict(&mut self, limits: &serde_json::Map<String, Value>) {
@@ -336,14 +357,8 @@ impl Adapter for Claude {
             self.handshake()
                 .map_err(super::super::SetupError::Invalid)?
         };
-        if let Some(error) = self.history_error.take() {
-            step.events.push(Event::Item(history_notice(
-                "Earlier messages in this conversation could not be shown",
-                format!(
-                    "cagents could not read this conversation's saved transcript, so its earlier messages are not shown here. Claude Code reads the transcript itself when it resumes, so it may still have the earlier context.\n\nDetails: {error}"
-                ),
-            )));
-        }
+        step.events
+            .extend(self.history_missing.take().map(Event::Item));
         if let Some(mut history) = self.history.take() {
             history.settle_stopped();
             self.refused_agents = history.refused_launches();
@@ -963,14 +978,13 @@ impl Adapter for Claude {
     /// Claude Code takes a "next" message into the running turn at its next
     /// step, or starts the next turn with it if none is left, once the
     /// person's turn has started. It says so as it queues the message, which
-    /// stays out of the person's queue. A turn answering a correlated run,
-    /// being stopped, making way for a Send now or compacting takes none.
+    /// stays out of the person's queue. A turn being stopped, making way for
+    /// a Send now or compacting takes none.
     fn courier_steers(&self) -> bool {
         self.ready
             && self.async_input
             && self.activity.is_busy()
             && self.turn_start.is_confirmed()
-            && self.execution.is_none()
             && self.interruption.is_none()
             && self.send_now.is_none()
             && self.send_now_request.is_none()
@@ -979,6 +993,10 @@ impl Adapter for Claude {
             && self.courier_steer.is_none()
             && !self.courier_steer_pending()
             && self.courier_refused_turn != Some(self.attention_generation)
+    }
+
+    fn takes_courier_steers(&self) -> bool {
+        self.async_input
     }
 
     fn courier_steer(&mut self, command: Command) -> Result<Step, String> {

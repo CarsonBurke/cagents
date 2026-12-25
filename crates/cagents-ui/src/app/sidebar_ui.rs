@@ -610,7 +610,7 @@ impl Cagents {
                 Task::none()
             }
             SidebarAction::DragWindow => Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Drag)),
-            SidebarAction::MaximizeWindow => Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Maximize)),
+            SidebarAction::MaximizeWindow => self.native_window_action(cosmic::app::Action::Maximize),
             SidebarAction::WindowMenu => Task::done(cosmic::Action::Cosmic(cosmic::app::Action::ShowWindowMenu)),
             SidebarAction::ReorderMember { project, source, before } => self.reorder_sidebar_member(project, source, before),
             SidebarAction::ReorderProject { project, before } => self.reorder_sidebar_project(project, before),
@@ -739,16 +739,17 @@ impl Cagents {
                     project_id,
                     worktree.as_deref(),
                 );
-                let base = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
-                    .filter(|source| {
-                        source.key.project_id == project_id
-                            && worktree.as_ref().is_none_or(|path| {
-                                source.key.canonical_path == *path
-                            })
-                    })
+                let source = match worktree.as_deref() {
+                    Some(path) => self
+                        .source_control_for_worktree(path)
+                        .filter(|source| source.key.project_id == project_id),
+                    None => self
+                        .sidebar_model
+                        .source_control
+                        .as_ref()
+                        .filter(|source| source.key.project_id == project_id),
+                };
+                let base = source
                     .map(|source| {
                         proven_pull_request_base(
                             &source.branch_changes,
@@ -769,6 +770,7 @@ impl Cagents {
                     retry_confirmation: None,
                     candidate: None,
                     edited: false,
+                    reading: None,
                 })
             }
             SidebarAction::NewChannel { project_id } => {
@@ -843,7 +845,7 @@ impl Cagents {
             SidebarAction::OpenCommit { key, oid } => self.open_history_commit(key, oid),
             SidebarAction::CloseCommit { key } => {
                 if self.source_control_is_active(&key) {
-                    self.history_ui.cancel();
+                    self.history_ui.cancel_commit(&key);
                     let reading = self.reads_open_commit(&key);
                     if let Some(source) = self.source_control_model_mut(&key) {
                         source.close_commit(reading);
@@ -1235,16 +1237,12 @@ impl Cagents {
                     .and_then(|source| source.error.as_ref())
                     .and_then(|problem| problem.output.clone());
                 match output {
-                    Some(output) => {
-                        chat_ui::invalidate_copy_intent();
-                        iced::clipboard::write(output).map(cosmic::Action::App)
-                    }
+                    Some(output) => chat_ui::copy_saying(output, "Copied Git output"),
                     None => Task::none(),
                 }
             }
             SidebarAction::CopyCommand { command, .. } => {
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(command).map(cosmic::Action::App)
+                chat_ui::copy_saying(command, "Copied command")
             }
             // The publish form opens in the changes list; a chat's summary
             // shows the list, and the form takes focus, so it is in view.
@@ -1275,11 +1273,7 @@ impl Cagents {
                         .as_deref()
                         .and_then(|oid| crate::repository::Oid::parse_object(oid).ok())
                 };
-                let generation = if self.source_control_is_bound(&key) {
-                    self.history_ui.next_page_request()
-                } else {
-                    self.history_ui.next_page_request_for(&key)
-                };
+                let generation = self.history_ui.next_page_request_for(&key);
                 Self::source_control_history_task(generation, key, head, page)
             }
             SidebarAction::CloseControls => self.save_window_view_soon(),
@@ -1324,16 +1318,12 @@ impl Cagents {
                         Message::FileRevealed(file_manager::reveal(&path).await)
                     })
                 }
-                sidebar::FileCommand::CopyPath => {
-                    chat_ui::invalidate_copy_intent();
-                    iced::clipboard::write(
-                        key.canonical_path.join(path.as_path()).display().to_string(),
-                    ).map(cosmic::Action::App)
-                },
+                sidebar::FileCommand::CopyPath => chat_ui::copy_saying(
+                    key.canonical_path.join(path.as_path()).display().to_string(),
+                    "Copied path",
+                ),
                 sidebar::FileCommand::CopyRelativePath => {
-                    chat_ui::invalidate_copy_intent();
-                    iced::clipboard::write(path.display().into_owned())
-                        .map(cosmic::Action::App)
+                    chat_ui::copy_saying(path.display().into_owned(), "Copied relative path")
                 }
                 sidebar::FileCommand::Rename
                 | sidebar::FileCommand::CopyFile
@@ -1494,6 +1484,7 @@ mod tests {
                 generation,
                 cancel: None,
                 dirty: false,
+                read_for: None,
             },
         );
         generation

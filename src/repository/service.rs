@@ -649,17 +649,25 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         admin: &fs_safety::Root,
         cancellation: &CancellationToken,
     ) -> Result<WorktreeHeadLock, String> {
-        let lock = if self
-            .uses_files_ref_storage(worktree, cancellation)
+        let lock = match self
+            .ref_storage(worktree, cancellation)
             .map_err(|error| error.to_string())?
         {
-            GitFileLock::acquire_beneath(admin, OsStr::new("HEAD"))?
-        } else {
-            // The linked worktree's reftable stack owns its HEAD. Git locks
-            // the stack list, while the HEAD file is only a placeholder.
-            let stack = fs_safety::open_directory_beneath(admin, Path::new("reftable"))
-                .map_err(|error| error.to_string())?;
-            GitFileLock::acquire_beneath(&stack, OsStr::new("tables.list"))?
+            RefStorage::Files => GitFileLock::acquire_beneath(admin, OsStr::new("HEAD"))?,
+            RefStorage::Reftable => {
+                // The linked worktree's reftable stack owns its HEAD. Git locks
+                // the stack list, while the HEAD file is only a placeholder.
+                let stack = fs_safety::open_directory_beneath(admin, Path::new("reftable"))
+                    .map_err(|error| error.to_string())?;
+                GitFileLock::acquire_beneath(&stack, OsStr::new("tables.list"))?
+            }
+            RefStorage::Unsupported => {
+                return Err(
+                    "This repository uses an unsupported Git reference storage format, so nothing \
+                     was deleted."
+                        .into(),
+                );
+            }
         };
         Ok(WorktreeHeadLock(lock))
     }
@@ -849,8 +857,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 );
             }
         }
-        Err(RepositoryError::NoWorkTree {
-            git_dir: git_dir.to_path_buf(),
+        // Git knows no way from a `--separate-git-dir` one to its checkout,
+        // but that is recorded where the checkout itself was opened.
+        crate::project_location::remembered_checkout(git_dir, cancellation).ok_or_else(|| {
+            RepositoryError::NoWorkTree {
+                git_dir: git_dir.to_path_buf(),
+            }
         })
     }
 
@@ -1778,10 +1790,22 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         page: u32,
         path: Option<&RepoPath>,
     ) -> CommandSpec {
+        let skip = u64::from(page) * u64::from(HISTORY_PAGE_SIZE);
+        self.log_command(worktree, start, skip, HISTORY_PAGE_SIZE, path)
+    }
+
+    fn log_command(
+        &self,
+        worktree: &Path,
+        start: &Oid,
+        skip: u64,
+        count: u32,
+        path: Option<&RepoPath>,
+    ) -> CommandSpec {
         let mut arguments = log_arguments();
         arguments.extend([
-            format!("--skip={}", u64::from(page) * u64::from(HISTORY_PAGE_SIZE)).into(),
-            format!("--max-count={HISTORY_PAGE_SIZE}").into(),
+            format!("--skip={skip}").into(),
+            format!("--max-count={count}").into(),
             OsString::from(start.as_str()),
         ]);
         if let Some(path) = path {
@@ -1826,6 +1850,23 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let output = self.run_checked(&command, cancellation)?;
         let parsed = parse_history(&output.stdout);
         invalid_output(parsed, output)
+    }
+
+    /// The commit `HEAD` names, or with `path` the newest one it reaches that
+    /// changed the path. The walk stops there.
+    pub fn last_commit(
+        &self,
+        worktree: &Path,
+        path: Option<&RepoPath>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<CommitSummary>, RepositoryError> {
+        let Some(start) = self.resolve_head(worktree, cancellation)? else {
+            return Ok(None);
+        };
+        let command = self.log_command(worktree, &start, 0, 1, path);
+        let output = self.run_checked(&command, cancellation)?;
+        let commits: Vec<CommitSummary> = invalid_output(parse_history(&output.stdout), output)?;
+        Ok(commits.into_iter().next())
     }
 
     /// What `head` adds to `base`: the commits it reaches and `base` doesn't,
@@ -1916,6 +1957,38 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             return None;
         }
         u32::try_from(counted.checked_sub(WORK_RANGE_COMMITS)?).ok()
+    }
+
+    /// Whether `HEAD` reaches `commit`, `None` for one the repository doesn't
+    /// have.
+    pub fn in_history(
+        &self,
+        worktree: &Path,
+        commit: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<bool>, RepositoryError> {
+        let command = self
+            .git_read(
+                worktree,
+                ["merge-base", "--is-ancestor", commit.as_str(), "HEAD"],
+            )
+            .env("GIT_NO_LAZY_FETCH", "1");
+        let output = self.run(&command, cancellation)?;
+        match output.exit_code {
+            Some(0) => return Ok(Some(true)),
+            Some(1) => return Ok(Some(false)),
+            _ => {}
+        }
+        // Git fails alike for a commit it doesn't have, a branch without
+        // commits and anything else.
+        let named = self.resolve_optional_revision(worktree, commit.as_str(), cancellation)?;
+        if named.is_none() {
+            Ok(None)
+        } else if self.resolve_head(worktree, cancellation)?.is_none() {
+            Ok(Some(false))
+        } else {
+            Err(git_failure(&command, output).into())
+        }
     }
 
     /// Where the history of two commits parted, if they have any in common.
@@ -3640,6 +3713,24 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         remote_ref: &RemoteSideRef,
         inherited_count: Option<&OsStr>,
     ) -> Option<CommandSpec> {
+        self.endpoint_command(
+            worktree,
+            endpoint,
+            &["--refs", "--exit-code"],
+            remote_ref.as_str(),
+            inherited_count,
+        )
+    }
+
+    /// `git ls-remote` with `options` for `pattern` at exactly `endpoint`.
+    pub(super) fn endpoint_command(
+        &self,
+        worktree: &Path,
+        endpoint: &OsStr,
+        options: &[&str],
+        pattern: &str,
+        inherited_count: Option<&OsStr>,
+    ) -> Option<CommandSpec> {
         let count = match inherited_count {
             None => 0,
             Some(value) => value.to_str()?.parse::<u32>().ok()?,
@@ -3658,21 +3749,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // once, while retaining all inherited auth and transport configuration.
         // Environment framing also preserves '=' and non-UTF8 endpoint bytes,
         // and keeps credential-bearing URLs out of process arguments.
+        let mut arguments = vec!["ls-remote"];
+        arguments.extend(options);
+        arguments.extend(["--", &marker, pattern]);
         Some(
-            self.git_read(
-                worktree,
-                [
-                    "ls-remote",
-                    "--refs",
-                    "--exit-code",
-                    "--",
-                    &marker,
-                    remote_ref.as_str(),
-                ],
-            )
-            .env("GIT_CONFIG_COUNT", (count + 1).to_string())
-            .env(format!("GIT_CONFIG_KEY_{count}"), key)
-            .env(format!("GIT_CONFIG_VALUE_{count}"), marker),
+            self.git_read(worktree, arguments)
+                .env("GIT_CONFIG_COUNT", (count + 1).to_string())
+                .env(format!("GIT_CONFIG_KEY_{count}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{count}"), marker),
         )
     }
 
@@ -3938,9 +4022,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         };
         let existing = local.is_some() || selected_remote.is_some();
         if existing && !input.base.trim().is_empty() {
-            return Err(ValidationError::InvalidBase(
-                "An existing branch keeps its history; clear the base override or choose a new branch".into()
-            ).into());
+            return Err(ValidationError::InvalidBase(format!(
+                "{}{BASE_OF_EXISTING_BRANCH}",
+                branch.as_str()
+            ))
+            .into());
         }
         let listed = self.list_checkouts(&repository, cancellation)?;
         let (base, track) = if let Some((remote, name)) = selected_remote {
@@ -4509,11 +4595,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// The options of a read in `repository`, a checkout or the repository's
     /// Git directory.
     fn reading(&self, repository: &Path, literal_pathspecs: bool) -> CommandSpec {
-        let command = read_options(self.git_with(
+        let mut command = read_options(self.git_with(
             Some(repository),
             literal_pathspecs,
             git_read::monitor(repository),
         ));
+        // From a `.git` that is no repository, Git would go on to read the one
+        // around the folder holding it.
+        if let Some(checkout) = crate::project_location::main_checkout_of(repository) {
+            command = command.env("GIT_CEILING_DIRECTORIES", checkout);
+        }
         let bare = git_read::bare_repositories(repository);
         if self.accepts_git_directories && bare != git_read::NO_FOUND_BARE_REPOSITORY {
             // Git keeps the last value.

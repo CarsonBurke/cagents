@@ -316,11 +316,7 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
     {
         return None;
     }
-    let finished_at = if outdated {
-        handle.finished_at().unwrap_or(0)
-    } else {
-        handle.finished_at()?
-    };
+    let finished_at = handle.finished_at()?;
     Some(Spare {
         id,
         handle: handle.clone(),
@@ -391,7 +387,8 @@ pub(in crate::host) fn is_handed_work(state: &HostState, id: TerminalId, record:
 
 /// `id`'s agent, if any, when stopping it holds up nothing the daemon owes
 /// it; `Err` when it is an automation's, its agent has a run or launch
-/// unfinished, a message waits for it, or the registry can't say.
+/// unfinished or could not start again before a newer version is back, a
+/// message waits for it, or the registry can't say.
 pub(in crate::host) fn owes_nothing(
     registry: &super::super::model::Registry,
     id: TerminalId,
@@ -420,7 +417,8 @@ pub(in crate::host) fn owes_nothing(
         || registry
             .pending_agent_launch(agent.id)
             .map_err(owed)?
-            .is_some();
+            .is_some()
+        || registry.agent_waits_for_newer(agent.id).map_err(owed)?;
     if busy { Err(()) } else { Ok(Some(agent.id)) }
 }
 
@@ -528,12 +526,12 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
     let gate = candidate
         .agent
         .map(|agent| super::super::agent_execution::start_gate(host, agent));
-    let _starts = match &gate {
-        Some(gate) => match gate.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(_) => return false,
-        },
-        None => None,
+    let _starts = match gate
+        .as_deref()
+        .map(super::super::agent_execution::begin_start)
+    {
+        Some(None) => return false,
+        starts => starts.flatten(),
     };
     let generation = candidate.handle.resident_generation();
     let (fence, registry, current) = {
@@ -602,6 +600,12 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
     match stopped {
         Ok(true) => {
             drop(stopping);
+            if candidate.handle.provider_confirmed_stopped() {
+                super::super::agent_execution::note_interrupted_provider_ended(
+                    host,
+                    fence.source(),
+                );
+            }
             if candidate.outdated
                 && let Err(error) = retained_actor::finish_outdated_exited_attachment(
                     host,
@@ -643,6 +647,10 @@ pub(super) struct Reservation {
 }
 
 impl Reservation {
+    pub(super) fn source(&self) -> &Session {
+        &self.source
+    }
+
     /// Fence teardown through durable retirement, including the interval after
     /// its resident record is removed and before its old authority is retired.
     pub(super) fn closing(

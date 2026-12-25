@@ -37,6 +37,7 @@
 //! SQLite is the writer thread's alone.
 
 mod latest;
+mod picked;
 mod store;
 
 use std::{
@@ -44,6 +45,7 @@ use std::{
     path::Path,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -57,6 +59,7 @@ use crate::{
             still_running,
         },
     },
+    daemon::holder_registry::Kind,
     model::TerminalId,
 };
 
@@ -64,6 +67,7 @@ use super::{
     model::CutRun,
     state::{HostLock, HostState, SharedHost},
 };
+pub(super) use picked::Pick;
 
 /// Who told a chat to stop, or gave it something to do. What the person says
 /// counts for more than what the agent that started the chat's does.
@@ -207,6 +211,11 @@ struct Record {
     /// The turn each chat was in when last asked to stop. How it ended can
     /// be told after the chat came to rest, and then it was no failure.
     stopped: BTreeMap<TerminalId, u64>,
+    /// Chats whose reattached stopped turn has not reported its initial
+    /// activity yet, so the first `Working` observation inherits `stopping`.
+    reattaching_stopped: BTreeSet<TerminalId>,
+    /// Chats whose place in `stopped` is to be written.
+    unwritten_stopped: BTreeSet<TerminalId>,
     /// Chats that were interrupted, and by whom, who has not written to them
     /// since. Unlike the rest this outlives the daemon however the chat came
     /// to rest, and even the chat's leaving the list: until they write,
@@ -312,6 +321,8 @@ impl Record {
         }
         let id = session.id;
         let starts = working == Some(true);
+        let reattached_stopping =
+            working.is_some() && self.reattaching_stopped.remove(&id) && starts;
         let before = self
             .entries
             .get(&id)
@@ -332,7 +343,7 @@ impl Record {
                 .or_else(|| before?.conversation.clone()),
             state: State::Underway {
                 working,
-                stopping: working && was_stopping,
+                stopping: working && (was_stopping || reattached_stopping),
             },
             failed,
             settled,
@@ -498,14 +509,27 @@ impl Record {
     fn stop(&mut self, id: TerminalId, turn: u64) -> bool {
         let news = self.set_stopping(id, true);
         if news {
-            self.stopped.insert(id, turn);
+            self.set_stopped_turn(id, turn);
         }
         news
     }
 
+    fn set_stopped_turn(&mut self, id: TerminalId, turn: u64) {
+        if self.stopped.insert(id, turn) != Some(turn) {
+            self.unwritten_stopped.insert(id);
+        }
+    }
+
+    fn clear_stopped(&mut self, id: TerminalId) {
+        self.reattaching_stopped.remove(&id);
+        if self.stopped.remove(&id).is_some() {
+            self.unwritten_stopped.insert(id);
+        }
+    }
+
     /// What the chat does now is no part of what was asked to stop.
     fn not_stopping(&mut self, id: TerminalId) {
-        self.stopped.remove(&id);
+        self.clear_stopped(id);
         self.set_stopping(id, false);
     }
 
@@ -552,9 +576,9 @@ impl Record {
 
     /// The chat left the daemon's list. What it had left stays.
     fn removed(&mut self, id: TerminalId) {
-        self.stopped.remove(&id);
         self.closing.remove(&id);
         if !self.exiting {
+            self.clear_stopped(id);
             self.rest(id);
         }
     }
@@ -569,8 +593,14 @@ impl Record {
         }
     }
 
-    /// Settles what an earlier daemon left at work: `hosted` survived it.
-    fn restored(&mut self, hosted: impl Fn(TerminalId) -> bool) {
+    /// Settles what an earlier daemon left at work: `hosted` survived it, and
+    /// `keep_stopped` still has a surviving or ending provider that may yet
+    /// report on its stopped turn.
+    fn restored(
+        &mut self,
+        hosted: impl Fn(TerminalId) -> bool,
+        keep_stopped: impl Fn(TerminalId) -> bool,
+    ) {
         for (id, entry) in &mut self.entries {
             // One whose turn had failed, or that was settled, lost only what
             // it left running.
@@ -583,6 +613,15 @@ impl Record {
                 entry.state = State::Left(Left::CutOff);
                 self.unwritten.insert(*id);
             }
+        }
+        let stale: Vec<_> = self
+            .stopped
+            .keys()
+            .copied()
+            .filter(|id| !keep_stopped(*id))
+            .collect();
+        for id in stale {
+            self.clear_stopped(id);
         }
     }
 
@@ -657,6 +696,7 @@ struct Shared {
 struct Inner {
     record: Record,
     latest: latest::Exchanges,
+    modes: picked::Modes,
     /// Something changed since the writer last looked.
     pending: bool,
     /// How many batches of changes the writer took, and how many of them it
@@ -689,15 +729,15 @@ pub(super) struct Handle(Arc<Shared>);
 /// How long after a write that failed, such as on a full disk, the record is
 /// written again when nothing changes: chats at rest may change nothing for
 /// hours, and what they were doing would be lost with the daemon.
-const WRITE_AGAIN: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_millis(20)
+const WRITE_AGAIN: Duration = if cfg!(test) {
+    Duration::from_millis(20)
 } else {
-    std::time::Duration::from_secs(10)
+    Duration::from_secs(10)
 };
 
 /// How long someone's word waits to be on disk before it is acted on anyway: a
 /// Stop has to work on a disk that hangs, too.
-const KEEP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const KEEP_WAIT: Duration = Duration::from_secs(2);
 
 /// Writes the record until dropped, which waits for the last change.
 pub(super) struct Writer {
@@ -726,6 +766,75 @@ fn booted_at() -> Option<u64> {
 
 pub(super) const FILE_NAME: &str = "chats.sqlite3";
 
+/// Opens the copy at `path` and reads what a start does.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    store.load(now())?;
+    store.load_halted()?;
+    store.load_stopped()?;
+    store.load_latest(now())?;
+    store.load_picks()?;
+    Ok(())
+}
+
+/// Writes to the copy at `path` as the record's writer does.
+pub(super) fn try_writing(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    let sessions = [TerminalId::new(), TerminalId::new()];
+    let now = now();
+    for (working, who) in [(true, Who::Person), (false, Who::Owner)] {
+        let entry = Entry {
+            provider: Provider::Claude,
+            conversation: None,
+            state: State::Underway {
+                working,
+                stopping: false,
+            },
+            failed: false,
+            settled: !working,
+            commands: Vec::new(),
+            changed_at: now,
+        };
+        let latest = crate::chat::latest::Latest {
+            finished_at: (!working).then_some(now),
+            ..Default::default()
+        };
+        let pick = Pick::saved(Some("plan".into()), working.then(|| "default".into()));
+        store.write(
+            &sessions.map(|session| (session, Some(entry.clone()))),
+            &sessions.map(|session| (session, Some(who))),
+            &sessions.map(|session| (session, Some(1))),
+            &sessions.map(|session| (session, Some(latest.clone()))),
+            &sessions.map(|session| (session.to_string(), Some(pick.clone()))),
+            now,
+        )?;
+        let (entries, halted, stopped) = (
+            store.load(now)?,
+            store.load_halted()?,
+            store.load_stopped()?,
+        );
+        let latests: BTreeMap<_, _> = store.load_latest(now)?.into_iter().collect();
+        let picks = store.load_picks()?;
+        if sessions.iter().any(|session| {
+            entries.get(session) != Some(&entry)
+                || halted.get(session) != Some(&who)
+                || stopped.get(session) != Some(&1)
+                || latests.get(session) != Some(&latest)
+                || picks.get(&session.to_string()).map(Pick::to_save) != Some(pick.to_save())
+        }) {
+            return Err("a chat isn't kept as it was saved".into());
+        }
+    }
+    store.write(
+        &sessions.map(|session| (session, None)),
+        &sessions.map(|session| (session, None)),
+        &sessions.map(|session| (session, None)),
+        &sessions.map(|session| (session, None)),
+        &sessions.map(|session| (session.to_string(), None)),
+        now,
+    )
+}
+
 impl Handle {
     pub(super) fn open() -> Result<(Self, Writer), String> {
         let dirs = crate::instance::project_dirs().ok_or("The data directory is unavailable")?;
@@ -733,15 +842,17 @@ impl Handle {
     }
 
     pub(super) fn at(path: &Path) -> Result<(Self, Writer), String> {
-        let (store, entries, halted, latest) = super::damaged::open_or_repair(
+        let (store, entries, halted, stopped, latest, picks) = super::damaged::open_or_repair(
             path,
             |_, _| Ok(()),
             |path| {
                 let mut store = store::Store::open(path)?;
                 let entries = store.load(now())?;
                 let halted = store.load_halted()?;
+                let stopped = store.load_stopped()?;
                 let latest = store.load_latest(now())?;
-                Ok::<_, String>((store, entries, halted, latest))
+                let picks = store.load_picks()?;
+                Ok::<_, String>((store, entries, halted, stopped, latest, picks))
             },
         )?;
         let halted = halted
@@ -752,15 +863,18 @@ impl Handle {
             })
             .collect();
         let latest = latest::Exchanges::restored(latest);
+        let modes = picked::Modes::restored(picks);
         let handle = Self(Arc::new(Shared {
             inner: Mutex::new(Inner {
                 record: Record {
                     entries,
                     halted,
+                    stopped,
                     booted_at: booted_at(),
                     ..Record::default()
                 },
                 latest,
+                modes,
                 ..Inner::default()
             }),
             changed: Condvar::new(),
@@ -805,10 +919,14 @@ impl Handle {
     }
 
     fn write_loop(&self, mut store: store::Store) {
+        // The next start does it if this one can't.
+        if let Err(error) = store.forget_old(now()) {
+            tracing::warn!(%error, "could not forget what old chats were doing");
+        }
         // The last write failed, and what it held is still to be written.
         let mut failing = false;
         loop {
-            let (changes, halts, latest, closed) = {
+            let (changes, halts, stopped, latest, picks, closed) = {
                 let idle = |inner: &mut Inner| !inner.pending && !inner.closed;
                 let changed = &self.0.changed;
                 let mut inner = if failing {
@@ -832,13 +950,23 @@ impl Handle {
                     .into_iter()
                     .map(|id| (id, record.halted.get(&id).map(|halt| halt.who)))
                     .collect();
+                let stopped: Vec<_> = std::mem::take(&mut record.unwritten_stopped)
+                    .into_iter()
+                    .map(|id| (id, record.stopped.get(&id).copied()))
+                    .collect();
                 let latest = inner.latest.take_unwritten();
-                (changes, halts, latest, inner.closed)
+                let picks = inner.modes.take_unwritten();
+                (changes, halts, stopped, latest, picks, inner.closed)
             };
-            let written = if changes.is_empty() && halts.is_empty() && latest.is_empty() {
+            let written = if changes.is_empty()
+                && halts.is_empty()
+                && stopped.is_empty()
+                && latest.is_empty()
+                && picks.is_empty()
+            {
                 Ok(())
             } else {
-                store.write(&changes, &halts, &latest, now())
+                store.write(&changes, &halts, &stopped, &latest, &picks, now())
             };
             let failed_before = std::mem::replace(&mut failing, written.is_err());
             let mut inner = self.lock();
@@ -857,8 +985,14 @@ impl Handle {
                     .unwritten_halts
                     .extend(halts.into_iter().map(|(id, _)| id));
                 inner
+                    .record
+                    .unwritten_stopped
+                    .extend(stopped.into_iter().map(|(id, _)| id));
+                inner
                     .latest
                     .write_again(latest.into_iter().map(|(id, _)| id));
+                let picks = picks.into_iter().map(|(conversation, _)| conversation);
+                inner.modes.write_again(picks);
             }
             drop(inner);
             self.0.written.notify_all();
@@ -872,25 +1006,35 @@ impl Handle {
     /// writer takes all there is at once, so however many wait, each waits for
     /// two writes at most. The caller doesn't hold the host.
     pub(super) fn keep(&self) {
-        let inner = self.lock();
-        let batch = inner.taken + u64::from(inner.pending);
-        let waited = self
-            .0
-            .written
-            .wait_timeout_while(inner, KEEP_WAIT, |inner| {
-                inner.tried < batch && !inner.closed
-            })
-            .unwrap_or_else(PoisonError::into_inner)
-            .1;
-        if waited.timed_out() {
+        if !self.written_by(Instant::now() + KEEP_WAIT) {
             tracing::warn!("what someone said of a chat is not on disk yet");
         }
+    }
+
+    /// [`Self::keep`], but only until `deadline`. Whether it was in time.
+    pub(super) fn written_by(&self, deadline: Instant) -> bool {
+        let inner = self.lock();
+        let batch = inner.taken + u64::from(inner.pending);
+        !self
+            .0
+            .written
+            .wait_timeout_while(
+                inner,
+                deadline.saturating_duration_since(Instant::now()),
+                |inner| inner.tried < batch && !inner.closed,
+            )
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .timed_out()
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut Record) -> T) -> T {
         let mut inner = self.lock();
         let changed = change(&mut inner.record);
-        if !(inner.record.unwritten.is_empty() && inner.record.unwritten_halts.is_empty()) {
+        if !(inner.record.unwritten.is_empty()
+            && inner.record.unwritten_halts.is_empty()
+            && inner.record.unwritten_stopped.is_empty())
+        {
             inner.pending = true;
             drop(inner);
             self.0.changed.notify_one();
@@ -1054,8 +1198,41 @@ impl Handle {
         self.lock().record.exiting = true;
     }
 
-    fn restored(&self, hosted: impl Fn(TerminalId) -> bool) {
-        self.change(|record| record.restored(hosted));
+    fn restored(
+        &self,
+        hosted: impl Fn(TerminalId) -> bool,
+        keep_stopped: impl Fn(TerminalId) -> bool,
+    ) {
+        self.change(|record| record.restored(hosted, keep_stopped));
+    }
+
+    /// The chat was at work when a daemon ended that kept no record of it.
+    /// [`Self::restored`] settles whether it survived.
+    #[cfg(target_os = "linux")]
+    pub(super) fn was_at_work(
+        &self,
+        id: TerminalId,
+        provider: Provider,
+        conversation: Option<String>,
+    ) {
+        let entry = Entry {
+            provider,
+            conversation,
+            state: State::Underway {
+                working: true,
+                stopping: false,
+            },
+            failed: false,
+            settled: false,
+            commands: Vec::new(),
+            changed_at: now(),
+        };
+        self.change(|record| {
+            // One that did knows better.
+            if !record.entries.contains_key(&id) {
+                record.put(id, entry);
+            }
+        });
     }
 
     /// The chat's provider is gone, and `asked` says whether that was meant.
@@ -1216,6 +1393,7 @@ impl Handle {
     /// which is their word on it as marking it as done is.
     pub(super) fn stopped_after_cut(&self, host: &SharedHost, sessions: &[TerminalId]) {
         if self.change(|record| record.settle(sessions)) {
+            self.keep();
             host.watchers().notifications_changed();
             host.watchers().mobile_sessions_changed();
         }
@@ -1236,6 +1414,11 @@ impl Handle {
         Reply {
             chats: self.chats_beside(host, &sessions(&going_on)),
             waiting: self.waiting(&going_on),
+            waiting_for_newer: going_on
+                .iter()
+                .filter(|cut| cut.waits && cut.waits_for_newer)
+                .filter_map(|cut| Some(cut.chat()?.id))
+                .collect(),
             unchecked: Vec::new(),
             settled: self
                 .lock()
@@ -1435,14 +1618,9 @@ pub(super) fn wrote(host: &HostLock, chat: TerminalId, who: Who, before: Stops) 
     }
 }
 
-/// As [`wrote`], for a caller that can't wait for the disk: it is given the
-/// record where a Stop was lifted, to [keep](Handle::keep) before it answers.
-pub(super) fn lift_stop(
-    host: &HostLock,
-    chat: TerminalId,
-    who: Who,
-    before: Stops,
-) -> Option<Handle> {
+/// Lifts any Stop of `who` or lower from before `before` on `chat` and its
+/// predecessors, returning the record to [keep](Handle::keep) if one changed.
+fn lift_stop(host: &HostLock, chat: TerminalId, who: Who, before: Stops) -> Option<Handle> {
     let unfinished = host.services().unfinished()?;
     let earlier = host.services().execution_registry().map(|registry| {
         registry
@@ -1543,28 +1721,57 @@ pub(super) fn ask_agent_to_stop(host: &HostLock, chat: TerminalId, asked: bool) 
 }
 
 /// `id` was just put in `chats`: what it does now, which nothing announced
-/// to a daemon that did not have it.
-pub(super) fn hosted(state: &HostState, id: TerminalId) {
+/// to a daemon that did not have it. `reattached` is true when `id`
+/// reconnected to a provider that survived an earlier daemon.
+pub(super) fn hosted(state: &HostState, id: TerminalId, reattached: bool) {
     let (Some(unfinished), Some(record)) = (state.services.unfinished(), state.chats.get(&id))
     else {
         return;
     };
-    // Turns are counted anew by whatever drives the chat from here, and a close
-    // that failed once its provider had ended is over.
-    unfinished.change(|record| {
-        record.stopped.remove(&id);
-        record.set_closing(id, false);
-    });
     let handle = record.handle();
-    unfinished.latest(id, &handle.latest());
-    if handle.is_ending() || handle.is_read_only_history() {
-        return;
-    }
+    let turn = handle.turn_generation();
+    let ending = handle.is_ending();
+    let read_only = handle.is_read_only_history();
     // A provider that is still being reached has reported what it runs.
     let working = match handle.activity() {
         ActivityState::Unknown => None,
         activity => Some(activity.is_unfinished()),
     };
+    // Turns are counted anew by whatever drives the chat from here unless it
+    // reattached to a surviving provider, and a close that failed once its
+    // provider had ended is over.
+    unfinished.change(|record| {
+        record.set_closing(id, false);
+        if reattached && !read_only {
+            if handle.actor_identity().is_some() {
+                if record.stopped.get(&id).copied() == Some(turn) {
+                    record.set_stopping(id, true);
+                    if !ending {
+                        record.reattaching_stopped.insert(id);
+                    }
+                } else {
+                    record.clear_stopped(id);
+                }
+            } else if record.stopped.contains_key(&id) && (ending || working != Some(false)) {
+                // An adopted local handle counts turns anew from its reconnect,
+                // so rebase its stored stopped turn while it is still winding
+                // down or ending.
+                record.set_stopped_turn(id, turn);
+                record.set_stopping(id, true);
+                if !ending {
+                    record.reattaching_stopped.insert(id);
+                }
+            } else {
+                record.clear_stopped(id);
+            }
+        } else {
+            record.clear_stopped(id);
+        }
+    });
+    unfinished.latest(id, &handle.latest());
+    if ending || read_only {
+        return;
+    }
     let commands = handle.background_commands();
     if working.is_none() && commands.is_empty() {
         return;
@@ -1580,6 +1787,7 @@ pub(super) fn restored(host: &SharedHost) {
     let Some(unfinished) = host.services().unfinished() else {
         return;
     };
+    let returning = host.lifecycle().taking_up().still_returning(host);
     let state = host.lock().unwrap_or_else(PoisonError::into_inner);
     // A provider that ended while no daemon ran says itself what it lost,
     // and may have finished its work first.
@@ -1588,14 +1796,29 @@ pub(super) fn restored(host: &SharedHost) {
             let _ = unfinished.ended(id, false, Some(at_exit));
         }
     }
-    unfinished.restored(|id| {
-        // A held agent only lacks its console: its provider still works.
-        state.held_agent(id).is_some()
-            || state.chats.get(&id).is_some_and(|record| {
-                let handle = record.handle();
-                !handle.is_ending() && !handle.is_read_only_history() && !handle.lost_helper()
-            })
-    });
+    unfinished.restored(
+        |id| {
+            // A held agent only lacks its console: its provider still works. So
+            // may one whose helper hasn't answered yet.
+            state.held_agent(id).is_some()
+                || returning.contains(&(Kind::Native, id))
+                || state.chats.get(&id).is_some_and(|record| {
+                    let handle = record.handle();
+                    !handle.is_ending() && !handle.is_read_only_history() && !handle.lost_helper()
+                })
+        },
+        |id| {
+            // Keep `stopped` for held agents, helpers still returning, and any
+            // live or already-exited reattached provider whose unacked failure
+            // outbox may still arrive.
+            state.held_agent(id).is_some()
+                || returning.contains(&(Kind::Native, id))
+                || state.chats.get(&id).is_some_and(|record| {
+                    let handle = record.handle();
+                    !handle.is_read_only_history() && !handle.lost_helper()
+                })
+        },
+    );
 }
 
 #[cfg(test)]

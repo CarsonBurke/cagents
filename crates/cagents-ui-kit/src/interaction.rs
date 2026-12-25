@@ -49,11 +49,16 @@ pub use list_navigation::{
     selection_offset, track_child_y_bounds, track_scroll_y, track_scroll_y_changes,
     track_scroll_y_changes_with_user_scroll,
 };
+mod window_places;
+pub use window_places::{OwedPlaces, Places, Scrolled, watch_places_input, window_places};
 mod list_step;
 pub use list_step::{Ends, ListStep};
 mod reveal_focus;
 pub(crate) use reveal_focus::revealing_focused;
-pub use reveal_focus::{focus_group, focus_if_free, holds_place, reveal_focus, reveal_focused};
+pub use reveal_focus::{
+    focus_group, focus_if_free, holds_place, named_focus_group, reveal_focus, reveal_focused,
+    reveal_group, reveal_group_in_view,
+};
 mod row_focus;
 pub use row_focus::retain_row_focus;
 pub(crate) use row_focus::{
@@ -74,6 +79,8 @@ pub use second_press::closes_whole;
 #[cfg(any(test, feature = "test-support"))]
 pub use second_press::outwait_double_click;
 mod keycap;
+#[cfg(any(test, feature = "test-support"))]
+pub use keycap::printed_here;
 pub use keycap::{
     CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height, spoken_chords,
 };

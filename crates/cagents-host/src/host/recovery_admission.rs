@@ -26,13 +26,14 @@
 //! ([`HostState::hold_agent`]): its provider and accepted work go on in their
 //! helper, and attaching its pane or conversation tries the console once more.
 use super::state::{HeldAgent, Hold, HostState, SharedHost};
+use super::taking_up::ask_again;
 use crate::{
     agent::Provider,
     agent_execution::Operation as AgentOperation,
     chat::Session,
     device_service::{GitOperation, Operation as DeviceOperation},
     model::{LaunchRecipe, TerminalId, TerminalSession, agent_recovery},
-    terminal_ipc::{ClientRequest, DAEMON_TAKING_OVER, ProtocolError, ProtocolErrorCode},
+    terminal_ipc::{ClientRequest, ProtocolError, ProtocolErrorCode},
     workspace_model::ModelEdit,
 };
 use std::borrow::Cow;
@@ -72,6 +73,17 @@ enum Access<'a> {
     /// Carries, closes or removes many sessions at once, so it could take a
     /// single held original with it.
     Everything,
+}
+
+/// The one hosted session that `request` acts on. A close that asks the helper
+/// of a chat itself, and a start, need no session to be here.
+pub(super) fn session(request: &ClientRequest) -> Option<TerminalId> {
+    use ClientRequest as R;
+    match (request, access(request)) {
+        (R::ChatCloseRetained { .. } | R::BeginChatClose { .. }, _) => None,
+        (_, Access::Target(id) | Access::Attach(id) | Access::Close(Some(id))) => Some(id),
+        _ => None,
+    }
 }
 
 /// Classified without a fallback arm, so every new request has to choose.
@@ -490,15 +502,17 @@ fn admit_access(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if state.publishing_startup() && !matches!(access, Access::Open | Access::Close(_)) {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::TerminalUnavailable,
-            DAEMON_TAKING_OVER,
-            true,
-        ));
+        return Err(ask_again());
     }
     let Some(detail) = state.startup_recovery().map(str::to_owned) else {
         return admit_beside_held(state, &access);
     };
+    // Each original that is only being adopted holds itself.
+    if let Access::Target(id) | Access::Attach(id) = access
+        && state.is_back(id)
+    {
+        return admit_beside_held(state, &access);
+    }
     let admitted = match access {
         Access::Open => true,
         Access::Close(target) => {
@@ -571,7 +585,13 @@ fn admit_access(
     if admitted {
         return Ok(());
     }
-    Err(refusal(&detail))
+    // Adopting an original ends without anybody's help. A recovery that failed
+    // doesn't.
+    Err(if state.failed_recovery().is_some() {
+        refusal(&detail)
+    } else {
+        ask_again()
+    })
 }
 
 /// Refuses what reaches an original held by itself once startup is otherwise
@@ -1030,16 +1050,8 @@ impl Independence {
         self.allocations.contains(&id)
     }
 
-    fn insert(&mut self, id: TerminalId) {
+    pub(in crate::host) fn insert(&mut self, id: TerminalId) {
         self.allocations.insert(id);
-    }
-
-    /// A replacement that takes over an independent conversation, such as the
-    /// terminal it returns to, is as independent of recovery as it was.
-    pub(in crate::host) fn extend(&mut self, source: TerminalId, replacement: TerminalId) {
-        if self.contains(source) {
-            self.insert(replacement);
-        }
     }
 
     fn contains_conversation(&self, provider: Provider, id: &str) -> bool {

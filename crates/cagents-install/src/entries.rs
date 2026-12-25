@@ -19,7 +19,9 @@ const FOLDER: &str = "entries";
 const LIMIT: u64 = 64 << 10;
 const EDITOR_LAUNCHER: &str = ".ceditor-launcher";
 /// Starts the first line of every entry. The hash of the others follows, by
-/// which a change somebody made through the link is noticed.
+/// which a change somebody made through the link is noticed. A version that
+/// words it differently would take every entry for changed and leave it alone,
+/// and `install.sh` knows it too.
 const MARK: &str = "# Kept up to date by cagents until somebody changes it: ";
 
 /// Where the desktop looks for entries.
@@ -77,11 +79,15 @@ impl Install {
         self.check(lock)?;
         self.owns(tree)?;
         let folder = self.prefix().join(FOLDER);
+        let existed = folder.exists();
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o755)
             .create(&folder)
             .at(&folder)?;
+        if !existed {
+            self.sync()?;
+        }
         // One that cannot be written is no reason to leave out the others.
         let mut done = Ok(());
         for entry in &ENTRIES {
@@ -156,7 +162,14 @@ impl Install {
             _ => {}
         }
         symlink(spelled.join(entry), &new).at(&new)?;
-        self.rename(&new, link)
+        let linked = self.rename(&new, link).and_then(|()| match link.parent() {
+            Some(parent) => self.sync_at(parent),
+            None => Ok(()),
+        });
+        if linked.is_err() {
+            let _ = fs::remove_file(&new);
+        }
+        linked
     }
 }
 
@@ -474,5 +487,61 @@ mod tests {
         symlink(install.prefix().join(shared(1)), &login).unwrap();
         assert!(install.write_entries(&lock, &trees[0], desktop).is_err());
         assert_eq!(fs::read_link(&login).unwrap(), own_login);
+    }
+
+    #[test]
+    fn writing_an_entry_syncs_the_entries_and_link_directories() {
+        let (fixture, trees) = Fixture::new(&["0.2.20"]);
+        let (install, lock) = (&fixture.install, fixture.lock());
+        let share = trees[0].root().join("share/applications");
+        fs::create_dir_all(&share).unwrap();
+        fs::write(share.join(ENTRIES[0].file), BROUGHT[0]).unwrap();
+        install.write_starter(&lock).unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let (data, config) = (home.path().join("data"), home.path().join("config"));
+        let applications = data.join("applications");
+        fs::create_dir_all(&applications).unwrap();
+        let menu = applications.join(ENTRIES[0].file);
+        symlink(
+            install
+                .prefix()
+                .join("current/share/applications")
+                .join(ENTRIES[0].file),
+            &menu,
+        )
+        .unwrap();
+        let desktop = Desktop {
+            data: &data,
+            config: &config,
+        };
+
+        // Pre-create `entries/` so the cuts cover: 0 = entry rename,
+        // 1 = entries/ dir sync, 2 = symlink rename, 3 = applications/ dir sync.
+        let entries_dir = install.prefix().join(FOLDER);
+        fs::create_dir(&entries_dir).unwrap();
+
+        crate::cut::after(1);
+        let err = install
+            .write_entries(&lock, &trees[0], desktop)
+            .unwrap_err();
+        assert!(crate::cut::never());
+        assert!(
+            matches!(&err, crate::Error::Io { path, .. } if Path::new(path) == entries_dir),
+            "expected sync of entries dir, got {err:?}"
+        );
+        // The entry was already renamed before the sync cut, so remove it to
+        // exercise the full sequence through the desktop link directory sync.
+        fs::remove_file(entries_dir.join(ENTRIES[0].file)).unwrap();
+
+        crate::cut::after(3);
+        let err = install
+            .write_entries(&lock, &trees[0], desktop)
+            .unwrap_err();
+        assert!(crate::cut::never());
+        assert!(
+            matches!(&err, crate::Error::Io { path, .. } if Path::new(path) == applications),
+            "expected sync of applications dir, got {err:?}"
+        );
     }
 }

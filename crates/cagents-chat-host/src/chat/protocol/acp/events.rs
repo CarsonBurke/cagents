@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 impl Acp {
     pub(super) fn respond(&mut self, id: u64, outcome: Result<&Value, &Value>, step: &mut Step) {
@@ -38,15 +39,28 @@ impl Acp {
                 match outcome {
                     Ok(result) => self.setting_applied(&setting, setter, result, step),
                     Err(error) => {
+                        if let Setting::Mode(mode) = &setting
+                            && self.stage == Stage::Ready
+                            && !self.activity.is_busy()
+                            && !self
+                                .settings
+                                .iter()
+                                .any(|later| matches!(later, Setting::Mode(_)))
+                            && crate::chat::protocol::refuses_for_good(error)
+                        {
+                            let mode = self.shown_mode(mode);
+                            step.events.push(Event::PermissionModeRefused(mode));
+                        }
                         let (what, value) = setting.choice();
                         let message =
                             if (self.profile.sign_in_required)(error) || no_allowance(error) {
                                 self.failure(error)
                             } else {
-                                format!(
-                                    "{} did not change its {what} to {value:?}: {}",
+                                setting::not_changed(
                                     self.profile.label,
-                                    rpc::error_message(error)
+                                    what,
+                                    value,
+                                    &rpc::error_message(error),
                                 )
                             };
                         self.setting_failed(&setting, message, step);
@@ -315,6 +329,28 @@ impl Acp {
         }
         if background {
             step.events.extend(self.subagents.reopen_request(&call_id));
+        }
+        // One that outlived its turn may have been stopped with it.
+        if live
+            && !background
+            // One heard of late may be an earlier turn's.
+            && self.subagents.is_matched(&call_id)
+            // The person is already asked about this call.
+            && !self.has_request(&call_id)
+            && !tools::reviewed(params)
+            && let Some(once) = &allows
+            && self.approves_edits_unasked()
+            && self
+                .subagents
+                .calls(&call_id)
+                .is_some_and(|calls| calls.only_edits_in(&call_id, call, Path::new(&self.cwd)))
+        {
+            tracing::debug!(call = %call_id, "Approved a subagent's edit as the conversation's own");
+            step.writes.push(rpc::result(
+                rpc,
+                json!({"outcome": {"outcome": "selected", "optionId": once}}),
+            ));
+            return;
         }
         if live && !call_id.is_empty() && subagent.is_none() && !known_parent_call {
             self.observe_prompt_work(&mut step.events);

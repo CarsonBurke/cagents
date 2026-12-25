@@ -15,7 +15,8 @@ pub use form::{
     settings_update,
 };
 pub use pane::{
-    Action, DefaultChoice, DeviceAnswers, DictationSettings, ProjectAnswer, SettingsContext, Trust,
+    Action, DefaultChoice, DeviceAnswers, DictationSettings, FontFocus, FontPicker,
+    FontPickerAction, FontPickerEffect, ProjectAnswer, SettingsContext, Trust, UpdateFace,
     UpdateSummary, category_icon, record_shortcut_button, reset_trust_detail, settings_pane,
 };
 

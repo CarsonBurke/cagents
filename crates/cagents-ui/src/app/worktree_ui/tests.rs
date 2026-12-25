@@ -2402,6 +2402,186 @@ fn a_terminal_opened_in_another_project_is_marked_with_where_it_works() {
     assert_eq!(works_in("/repo-fix"), None, "the same project's checkout");
 }
 
+/// A pane shown in another project whose working project has been closed says
+/// `"Works in <name>, which is closed"` (for both main checkouts matched via
+/// `closed_projects` and linked worktrees matched via open agent records), and
+/// returns to its normal branch label once the project reopens.
+#[test]
+fn a_pane_working_in_a_closed_project_says_so_and_clears_on_reopen() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    *app.sidebar_model.projects = vec![SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "repo".into(),
+        "/repo".into(),
+        vec![SidebarWorktree::new(
+            crate::model::WorktreeId::new(),
+            "/repo".into(),
+            Some("main".into()),
+            false,
+            false,
+            None,
+            None,
+            None,
+        )],
+        Vec::new(),
+    )];
+    let (_first, shell) = open_a_terminal_elsewhere(&mut app, "/repo", "/api/src");
+    app.refresh_worktree_paths();
+
+    // Unrelated closed project: /api/src still falls back to the path.
+    app.workspace_model
+        .closed_projects
+        .push(PathBuf::from("/other/.git"));
+    drop(app.sync_chrome());
+    assert_eq!(
+        app.card_chrome[&shell].works_in.as_deref(),
+        Some("Works in /api/src")
+    );
+
+    // Once /api/.git is in closed_projects, the pane says so by project name.
+    app.workspace_model
+        .closed_projects
+        .push(PathBuf::from("/api/.git"));
+    drop(app.sync_chrome());
+    assert_eq!(
+        app.card_chrome[&shell].works_in.as_deref(),
+        Some("Works in api, which is closed")
+    );
+
+    // Reopening `api` restores the normal project + branch label on `shell`.
+    app.workspace_model
+        .closed_projects
+        .retain(|path| path != Path::new("/api/.git"));
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "api".into(),
+        "/api/.git".into(),
+        vec![SidebarWorktree::new(
+            crate::model::WorktreeId::new(),
+            "/api".into(),
+            Some("trunk".into()),
+            false,
+            false,
+            None,
+            None,
+            None,
+        )],
+        Vec::new(),
+    ));
+    app.refresh_worktree_paths();
+    drop(app.sync_chrome());
+    assert_eq!(
+        app.card_chrome[&shell].works_in.as_deref(),
+        Some("Works in api · trunk")
+    );
+
+    // An open agent working in a linked worktree outside primary_checkout
+    // also resolves through its agent record once its project closes again.
+    app.sidebar_model
+        .projects
+        .retain(|project| project.name != "api");
+    app.workspace_model
+        .closed_projects
+        .push(PathBuf::from("/api/.git"));
+    let (_first2, linked_shell) = open_a_terminal_elsewhere(&mut app, "/repo", "/wt/api-feature");
+    let linked_session = match &app.card_state(linked_shell).unwrap().kind {
+        CardKind::Terminal(session) => session.clone(),
+        _ => unreachable!(),
+    };
+    app.workspace_model
+        .agents
+        .push(crate::agent_execution::Agent {
+            name: Some("worker".into()),
+            id: crate::model::AgentId::from_uuid(linked_shell.as_uuid()),
+            origin: crate::agent_execution::Origin::User,
+            spec: crate::agent_execution::Spec {
+                provider: crate::agent::Provider::Claude,
+                account: None,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+                surface: crate::agent_execution::Surface::Terminal,
+                target: crate::agent_execution::Target {
+                    repository: PathBuf::from("/api/.git"),
+                    directory: PathBuf::from("/wt/api-feature"),
+                    placement: None,
+                },
+            },
+            placement: crate::agent_execution::Placement::Worktree {
+                repository: PathBuf::from("/repo/.git"),
+                path: PathBuf::from("/repo"),
+            },
+            session: Some(crate::agent_execution::HostedSession::Terminal(
+                linked_session,
+            )),
+            console: None,
+            created_ms: 0,
+            closed: false,
+        });
+    app.refresh_worktree_paths();
+    drop(app.sync_chrome());
+    assert_eq!(
+        app.card_chrome[&linked_shell].works_in.as_deref(),
+        Some("Works in api, which is closed")
+    );
+}
+
+/// A folder that isn't a Git project lists no checkouts, and a shell in its
+/// channel that works in a directory no project holds is marked all the same.
+/// One inside the folder is at home, also when it got there by a link.
+#[cfg(unix)]
+#[test]
+fn a_terminal_opened_outside_a_folder_project_is_marked_with_where_it_works() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let folder = root.join("notes");
+    let drafts = folder.join("drafts");
+    let outside = root.join("elsewhere");
+    let link = root.join("link");
+    std::fs::create_dir_all(&drafts).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    let works_in = |directory: &Path| {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project = ProjectId::new();
+        *app.sidebar_model.projects = vec![
+            SidebarProject::new(
+                project,
+                RepositoryId::new(),
+                "notes".into(),
+                folder.clone(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_kind(ProjectKind::Folder),
+        ];
+        drop(app.update(Message::Sidebar(SidebarAction::OpenRepository {
+            project_id: project,
+            repository: folder.clone(),
+        })));
+        assert!(app.durable.active_channel.is_some(), "the folder's channel");
+        let CardKind::Terminal(session) = &terminal(directory.to_str().unwrap()).kind else {
+            unreachable!()
+        };
+        drop(app.add_terminal_recipe(session.launch.clone()));
+        let shell = app.workspace.focused().unwrap();
+        app.refresh_worktree_paths();
+        drop(app.sync_chrome());
+        app.card_chrome[&shell].works_in.clone()
+    };
+    assert_eq!(
+        works_in(&outside),
+        Some(format!(
+            "Works in {}",
+            crate::ui_controls::display_path(&outside)
+        ))
+    );
+    assert_eq!(works_in(&drafts), None, "inside the folder");
+    assert_eq!(works_in(&link.join("drafts")), None, "inside, by a link");
+}
+
 /// Workspace home keeps a new terminal no worktree claims beside the
 /// panes it holds, and opens the view of one a worktree claims, which
 /// home cannot hold.
@@ -3008,7 +3188,6 @@ async fn repository_loaded_for_unchanged_roots_performs_no_canonicalize_calls() 
             github: GitHubAvailability::NotAssociated,
             review_binding: None,
             head_repositories: HashMap::new(),
-            default_remote: None,
         }
     };
 

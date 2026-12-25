@@ -1160,8 +1160,9 @@ impl Runtime {
             about.push(format!("Last run: {}", last_run(last)));
         }
         about.push("Opens in Automations".to_owned());
+        let shown = crate::hidden_text::shown_line(&automation.name);
         let title = crate::interaction::tooltip(
-            Element::from(crate::ui_controls::fade_text(automation.name.clone())),
+            Element::from(crate::ui_controls::fade_text(shown.clone())),
             about.join("\n"),
         );
         let faint = crate::interaction::tooltip(
@@ -1169,8 +1170,7 @@ impl Runtime {
             state.full.clone(),
         );
         let name = format!(
-            "{}, automation, {}, {}, opens in Automations",
-            automation.name,
+            "{shown}, automation, {}, {}, opens in Automations",
             lower_first(relation),
             lower_first(&state.full),
         );
@@ -2311,6 +2311,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_related_automations_name_writes_out_what_it_hides() {
+        let now = chat::now_ms().unwrap();
+        let (mut runtime, _handle) = super::super::prepared_runtime_for_test(&[]);
+        let relation = crate::automations::Relation::Channel;
+        let automations = vec![automation(
+            "Deploy\u{202e}kcehc",
+            relation,
+            false,
+            None,
+            None,
+        )];
+        runtime.set_activity(Arc::new(crate::app::chat_activity::Listing {
+            automations,
+            ..Default::default()
+        }));
+        let id = automation_row_control(runtime.activity.automations[0].id);
+        let buttons = mounted(&runtime, now);
+        let (_, name) = buttons.iter().find(|(control, _)| *control == id).unwrap();
+        assert!(
+            name.starts_with(r"Deploy\u{202e}kcehc, automation, "),
+            "{name}"
+        );
+    }
+
     /// A held run says how it stands, and one that is over leaves the row to
     /// say what comes next, or that the person has to act.
     #[test]
@@ -2374,7 +2399,6 @@ mod tests {
             ("paused: Its last run was cut off".into(), false)
         );
     }
-
     /// A channel's many automations wait behind one row, past the first
     /// few, and those the daemon left out are found in Automations; a
     /// paused one says so before why it could not run.

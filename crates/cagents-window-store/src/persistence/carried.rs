@@ -18,6 +18,8 @@
 //!   doesn't.
 //! - A new kind of key comes with facets of its own too, by which an older
 //!   version tells that it doesn't know the value.
+//! - What is too large for a value is a [file](super::CarriedFiles) that the
+//!   value names.
 //! - A value that says `"unsent": true` holds something a person typed and
 //!   hasn't sent, and a closed window that has one is not cleaned up. One that
 //!   says `"draft": true` is kept as long as the draft of a closed chat is.
@@ -44,12 +46,15 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, config::DbConfig, par
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{
-    CarriedMark, DEFAULT_BUSY_TIMEOUT, Result, StateStore, StoreError, enforce_private_database,
-    enforce_sqlite_sidecars, i64_to_u64, invalid_state, is_damaged, prepare_private_database,
-    sqlite_sidecar_path, u64_to_i64,
+    CarriedMark, DEFAULT_BUSY_TIMEOUT, Result, StateStore, StoreError, WindowViewMark,
+    enforce_private_database, enforce_sqlite_sidecars, i64_to_u64, invalid_state, is_damaged,
+    prepare_private_database, sqlite_sidecar_path, u64_to_i64,
 };
 use crate::model::{CardId, WorkspaceId};
 
+/// The versions that can be gone back to refuse a higher number, and with it the
+/// update: raise it only once all of them read what it stands for. Until then
+/// what is new goes into tables of its own.
 const SCHEMA: u32 = 1;
 const FILE: &str = "carried.sqlite3";
 
@@ -181,28 +186,36 @@ impl CarriedState {
             .map(|changes| changes + 1)
     }
 
+    /// What a save of the window's view
+    /// [says](StateStore::save_window_view_carried) if
+    /// [`Carried::open_with_view_facets`] found this but nothing more can be
+    /// carried: that it was saved later than the file.
+    pub fn view_later(&self) -> Option<u64> {
+        self.changes.map(|changes| changes + 1)
+    }
+
     /// What `database`'s window carries, read beside a window that has it
     /// open. Changes nothing.
     pub fn read(database: &Path) -> Result<Self> {
-        let path = carried_path(database);
+        let path = Carried::path_beside(database);
         if !path.try_exists()? {
             return Ok(Self::default());
         }
-        let connection = Connection::open_with_flags(
-            crate::secure_file::sqlite_path(&path),
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        connection.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+        let connection = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut state = Self::default();
-        state.load(&connection, &[], None)?;
+        state.load(&connection, &[], &[], None)?;
         Ok(state)
     }
 
     /// What the file at `path`, which nothing has open, holds, read without
     /// making a file beside it: that takes room that a full disk doesn't have.
-    fn read_alone(&mut self, path: &Path, facets: &[&str], saved: &Saved) -> Result<()> {
+    fn read_alone(
+        &mut self,
+        path: &Path,
+        facets: &[&str],
+        view_facets: &[&str],
+        saved: &Saved,
+    ) -> Result<()> {
         let logged = fs::metadata(sqlite_sidecar_path(path, "-wal")).is_ok_and(|log| log.len() > 0);
         let connection = if logged {
             // An exclusive reader keeps the index of the log in memory.
@@ -227,7 +240,7 @@ impl CarriedState {
                     | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?
         };
-        self.load(&connection, facets, Some(saved))?;
+        self.load(&connection, facets, view_facets, Some(saved))?;
         Ok(())
     }
 
@@ -237,6 +250,7 @@ impl CarriedState {
         &mut self,
         connection: &Connection,
         facets: &[&str],
+        view_facets: &[&str],
         saved: Option<&Saved>,
     ) -> Result<u64> {
         // Ended before its tables were made.
@@ -246,6 +260,8 @@ impl CarriedState {
         }
         let written = progress(connection)?;
         let missed = saved.is_some_and(|saved| saved.missed(written));
+        let view_missed =
+            !view_facets.is_empty() && saved.is_some_and(|saved| saved.view_missed(written));
         let saved_to = saved.map_or(0, Saved::changes);
         let mut statement =
             connection.prepare("SELECT key, facet, value, missed, change FROM carried")?;
@@ -259,12 +275,13 @@ impl CarriedState {
             let Some(key) = CarriedKey::parse(&row.get::<_, String>(0)?) else {
                 continue;
             };
+            let facet_missed = missed || (view_missed && view_facets.contains(&facet.as_str()));
             self.values.insert(
                 (key, facet),
                 Found {
                     json: row.get(2)?,
                     change,
-                    missed: missed || row.get(3)?,
+                    missed: facet_missed || row.get(3)?,
                     saved: change <= saved_to,
                 },
             );
@@ -275,9 +292,11 @@ impl CarriedState {
 }
 
 /// The window's store as it was last saved.
-struct Saved {
-    generation: u64,
-    mark: Option<CarriedMark>,
+pub(super) struct Saved {
+    pub(super) generation: u64,
+    pub(super) mark: Option<CarriedMark>,
+    pub(super) view_digest: String,
+    pub(super) view_mark: Option<WindowViewMark>,
 }
 
 impl Saved {
@@ -289,9 +308,23 @@ impl Saved {
         })
     }
 
+    /// Whether the window's view was saved by a process that doesn't mark it,
+    /// or with changes that the file, `written` up to one of them, never got.
+    fn view_missed(&self, written: u64) -> bool {
+        match &self.view_mark {
+            Some(mark) => mark.digest != self.view_digest || mark.changes > written,
+            None => !self.view_digest.is_empty() && written > 0,
+        }
+    }
+
     /// Up to which change a store saved by one that does had them all.
     fn changes(&self) -> u64 {
         self.mark.map_or(0, |mark| mark.changes)
+    }
+
+    /// Up to which change the stored window view had them all.
+    fn view_changes(&self) -> u64 {
+        self.view_mark.as_ref().map_or(0, |mark| mark.changes)
     }
 }
 
@@ -328,6 +361,13 @@ struct Waiting {
     /// Whether more is about to be handed over that has to be written with
     /// what is here; see [`Carried::hold`].
     held: bool,
+    /// Whether the writer thread is currently writing to the file.
+    writing: bool,
+    /// Whether the sync thread is currently touching the file.
+    syncing: bool,
+    /// Whether another program may hold the file, so nothing here writes or
+    /// syncs until it is taken back.
+    lent: bool,
     /// Since when something is written that a power cut would still take.
     unsynced: Option<Instant>,
     over: bool,
@@ -383,11 +423,43 @@ impl std::fmt::Debug for Carried {
     }
 }
 
-fn carried_path(database: &Path) -> PathBuf {
-    database.with_file_name(FILE)
-}
-
 impl Carried {
+    /// Where the window whose store is `database` keeps what it carries.
+    pub fn path_beside(database: &Path) -> PathBuf {
+        database.with_file_name(FILE)
+    }
+
+    /// Opens a copy of such a file, which nothing else has open, as a window
+    /// does, and reads all of it.
+    pub fn try_out(path: &Path) -> Result<()> {
+        CarriedState::default().load(&open(path)?, &[], &[], None)?;
+        Ok(())
+    }
+
+    /// Writes to a copy of such a file what a window writes.
+    pub fn try_writing(path: &Path) -> Result<()> {
+        let mut connection = open(path)?;
+        let saved = Saved {
+            generation: 0,
+            mark: None,
+            view_digest: String::new(),
+            view_mark: None,
+        };
+        let mut found = CarriedState::default();
+        let mut change = take_over(&mut connection, &[], &[], &saved, &mut found)?.changes;
+        let names = [CarriedKey::Window, CarriedKey::Card(CardId::new())].map(|key| (key, FILE));
+        for json in [Some("0"), Some("1"), None] {
+            change += 1;
+            let json: Option<Arc<str>> = json.map(Into::into);
+            let changes = names.map(|name| {
+                let json = json.clone();
+                (name, Value { json, change })
+            });
+            write(&mut connection, &changes, change)?;
+        }
+        Ok(())
+    }
+
     /// Opens what the window that saves `workspace` in `store` carries, which
     /// only that window may do. `facets` are all that this version keeps up
     /// to date.
@@ -399,8 +471,19 @@ impl Carried {
         workspace: WorkspaceId,
         facets: &[&'static str],
     ) -> (Result<Self>, CarriedState) {
+        Self::open_with_view_facets(store, workspace, facets, &[])
+    }
+
+    /// As [`Self::open`], noting `view_facets` as those whose state is also
+    /// saved separately in `window_view_v1`.
+    pub fn open_with_view_facets(
+        store: &StateStore,
+        workspace: WorkspaceId,
+        facets: &[&'static str],
+        view_facets: &[&'static str],
+    ) -> (Result<Self>, CarriedState) {
         let mut found = CarriedState::default();
-        let opened = Self::open_finding(store, workspace, facets, &mut found);
+        let opened = Self::open_finding(store, workspace, facets, view_facets, &mut found);
         (opened, found)
     }
 
@@ -408,22 +491,22 @@ impl Carried {
         store: &StateStore,
         workspace: WorkspaceId,
         facets: &[&'static str],
+        view_facets: &[&'static str],
         found: &mut CarriedState,
     ) -> Result<Self> {
-        let path = carried_path(&store.path);
-        let (generation, mark) = store.carried_mark(workspace)?;
-        let saved = Saved { generation, mark };
+        let path = Self::path_beside(&store.path);
+        let saved = store.carried_marks(workspace)?;
         let mut connection = match open_or_replace(&path) {
             Ok(connection) => connection,
             Err(error) => {
-                if let Err(error) = found.read_alone(&path, facets, &saved) {
+                if let Err(error) = found.read_alone(&path, facets, view_facets, &saved) {
                     tracing::error!(%error, "could not read carried state");
                 }
                 return Err(error);
             }
         };
         let mut replaced = false;
-        let (written, missed) = match take_over(&mut connection, facets, &saved, found) {
+        let taken = match take_over(&mut connection, facets, view_facets, &saved, found) {
             Err(error) if is_damaged(&error) => {
                 tracing::error!(%error, "replacing a damaged file of carried state");
                 connection = replace(&path)?;
@@ -431,12 +514,14 @@ impl Carried {
                 take_over(
                     &mut connection,
                     facets,
+                    view_facets,
                     &saved,
                     &mut CarriedState::default(),
                 )?
             }
             taken => taken?,
         };
+        let written = taken.changes;
         found.changes = Some(written);
         // Those that were missed are handed over again as they are by now.
         let values = (found.values.iter())
@@ -451,16 +536,22 @@ impl Carried {
                 Some(((*key, *facet), value))
             })
             .collect();
-        if saved.mark.is_none() || missed {
-            // Only now that this file says so itself. Failing leaves it all to
-            // be missed again.
-            let mark = CarriedMark {
-                generation: saved.generation,
-                changes: saved.changes(),
-            };
-            if let Err(error) = store.set_carried_mark(workspace, mark) {
-                tracing::warn!(%error, "could not note that carried state was read");
-            }
+        let mark = (saved.mark.is_none() || taken.missed).then(|| CarriedMark {
+            generation: saved.generation,
+            changes: saved.changes(),
+        });
+        let view_mark = (!view_facets.is_empty()
+            && (saved.view_mark.is_none() || taken.view_missed))
+            .then(|| WindowViewMark {
+                digest: saved.view_digest.clone(),
+                changes: 0,
+            });
+        // Only now that this file says so itself. Failing leaves it all to
+        // be missed again.
+        if (mark.is_some() || view_mark.is_some())
+            && let Err(error) = store.set_carried_marks(workspace, mark, view_mark.as_ref())
+        {
+            tracing::warn!(%error, "could not note that carried state was read");
         }
         let mut waiting = Waiting {
             values,
@@ -522,7 +613,9 @@ impl Carried {
         // The writer sleeps out the wait of the first change by itself.
         if waiting.since.is_none() {
             waiting.since = Some(Instant::now());
-            changed.notify_all();
+            if !waiting.lent {
+                changed.notify_all();
+            }
         }
     }
 
@@ -604,10 +697,13 @@ impl CarriedBarrier {
         let Ok(mut waiting) = lock.lock() else {
             return false;
         };
+        if waiting.lent {
+            return false;
+        }
         let (wanted, failures) = (waiting.handed_over, waiting.failures);
         while waiting.written < wanted {
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || waiting.failures != failures || waiting.ended {
+            if left.is_zero() || waiting.failures != failures || waiting.ended || waiting.lent {
                 return false;
             }
             waiting.flushing = true;
@@ -618,6 +714,115 @@ impl CarriedBarrier {
             }
         }
         true
+    }
+
+    /// Writes everything handed over so far and stops writing or syncing until
+    /// the returned guard is taken back or resumed. Dropping the guard leaves
+    /// writes stopped for the rest of the process.
+    pub fn lend(&self, limit: Duration) -> Option<LentCarried> {
+        let deadline = Instant::now() + limit;
+        let (lock, changed) = &*self.0;
+        let Ok(mut waiting) = lock.lock() else {
+            return None;
+        };
+        if waiting.lent {
+            return None;
+        }
+        let (wanted, failures) = (waiting.handed_over, waiting.failures);
+        while waiting.written < wanted {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || waiting.failures != failures || waiting.ended || waiting.lent {
+                return None;
+            }
+            waiting.flushing = true;
+            changed.notify_all();
+            match changed.wait_timeout(waiting, left) {
+                Ok((next, _)) => waiting = next,
+                Err(_) => return None,
+            }
+        }
+        if waiting.lent {
+            return None;
+        }
+        waiting.lent = true;
+        changed.notify_all();
+        while waiting.writing || waiting.syncing {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || waiting.ended {
+                waiting.lent = false;
+                if waiting.since.is_some() || waiting.unsynced.is_some() {
+                    changed.notify_all();
+                }
+                return None;
+            }
+            match changed.wait_timeout(waiting, left) {
+                Ok((next, _)) => waiting = next,
+                Err(_) => return None,
+            }
+        }
+        // An in-flight write may have replaced a damaged file and reset
+        // `written` to 0, leaving an empty database on disk until rewritten.
+        if waiting.written < wanted {
+            waiting.lent = false;
+            if waiting.since.is_some() || waiting.unsynced.is_some() {
+                changed.notify_all();
+            }
+            return None;
+        }
+        Some(LentCarried(Arc::clone(&self.0)))
+    }
+
+    /// Has all of it written once more, because another program had the file
+    /// for a while: one of another version marks what it doesn't know.
+    pub fn write_again(&self) {
+        let (lock, changed) = &*self.0;
+        if let Ok(mut waiting) = lock.lock() {
+            waiting.all_again();
+            waiting.written = 0;
+            waiting.since.get_or_insert_with(Instant::now);
+            waiting.flushing = true;
+            changed.notify_all();
+        }
+    }
+}
+
+/// Carried values lent to another program; see [`CarriedBarrier::lend`].
+pub struct LentCarried(Shared);
+
+impl std::fmt::Debug for LentCarried {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LentCarried")
+            .finish_non_exhaustive()
+    }
+}
+
+impl LentCarried {
+    /// Resumes writing without rewriting everything, when no other program was
+    /// given the file.
+    pub fn resume(self) {
+        let (lock, changed) = &*self.0;
+        if let Ok(mut waiting) = lock.lock() {
+            waiting.lent = false;
+            if waiting.since.is_some() || waiting.unsynced.is_some() {
+                changed.notify_all();
+            }
+        }
+    }
+
+    /// Takes the file back after another program may have had it, writing
+    /// everything once more: a program of another version marks what it
+    /// doesn't know.
+    pub fn take_back(self) {
+        let (lock, changed) = &*self.0;
+        if let Ok(mut waiting) = lock.lock() {
+            waiting.lent = false;
+            waiting.all_again();
+            waiting.written = 0;
+            waiting.since.get_or_insert_with(Instant::now);
+            waiting.flushing = true;
+            changed.notify_all();
+        }
     }
 }
 
@@ -644,7 +849,7 @@ fn end((lock, changed): &(Mutex<Waiting>, Condvar)) {
     changed.notify_all();
 }
 
-fn check_schema(connection: &Connection) -> Result<u32> {
+pub(super) fn check_schema(connection: &Connection) -> Result<u32> {
     let found: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if found > SCHEMA {
         return Err(StoreError::UnsupportedSchema {
@@ -680,12 +885,10 @@ fn replace(path: &Path) -> Result<Connection> {
     open(path)
 }
 
-fn connect(path: &Path) -> Result<Connection> {
+pub(super) fn connect(path: &Path, access: OpenFlags) -> Result<Connection> {
     let connection = Connection::open_with_flags(
         crate::secure_file::sqlite_path(path),
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     connection.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
     Ok(connection)
@@ -696,7 +899,7 @@ fn connect(path: &Path) -> Result<Connection> {
 /// [`sync_changes`] does all that on a thread of its own.
 fn open(path: &Path) -> Result<Connection> {
     prepare_private_database(path)?;
-    let connection = connect(path)?;
+    let connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let found = check_schema(&connection)?;
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     connection.execute_batch(
@@ -735,24 +938,39 @@ fn open(path: &Path) -> Result<Connection> {
     Ok(connection)
 }
 
+struct TakenOver {
+    changes: u64,
+    missed: bool,
+    view_missed: bool,
+}
+
 /// Reads the file into `found`, and has it say itself what of it was missed.
 /// Returns up to which change is counted by now, and whether the window's store
-/// was last saved without what is here.
+/// or its view was last saved without what is here.
 fn take_over(
     connection: &mut Connection,
     facets: &[&'static str],
+    view_facets: &[&'static str],
     saved: &Saved,
     found: &mut CarriedState,
-) -> Result<(u64, bool)> {
-    let written = found.load(connection, facets, Some(saved))?;
+) -> Result<TakenOver> {
+    let written = found.load(connection, facets, view_facets, Some(saved))?;
     let missed = saved.missed(written);
+    let view_missed = !view_facets.is_empty() && saved.view_missed(written);
     // Ahead of what the store counted, so that every save from here on is
     // known to have been made by a process that had what is here.
-    let changes = written.max(saved.changes()) + 1;
+    let changes = written.max(saved.changes()).max(saved.view_changes()) + 1;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let known = serde_json::to_string(facets).expect("facets are strings");
     if missed {
         transaction.execute("UPDATE carried SET missed = 1 WHERE missed = 0", [])?;
+    } else if view_missed {
+        let view = serde_json::to_string(view_facets).expect("facets are strings");
+        transaction.execute(
+            "UPDATE carried SET missed = 1 WHERE missed = 0
+             AND facet IN (SELECT value FROM json_each(?1))",
+            [view],
+        )?;
     }
     transaction.execute(
         "UPDATE carried SET missed = 1, change = iif(change > ?1, ?2, change)
@@ -770,7 +988,11 @@ fn take_over(
     )?;
     set_progress(&transaction, changes)?;
     transaction.commit()?;
-    Ok((changes, missed))
+    Ok(TakenOver {
+        changes,
+        missed,
+        view_missed,
+    })
 }
 
 /// Up to which change the file has them all.
@@ -808,13 +1030,16 @@ fn write_changes(
                 return;
             }
         }
-        let due = waiting.since.filter(|_| !waiting.held).map(|since| {
-            if waiting.over || waiting.flushing {
-                now
-            } else {
-                since + write_after(waiting.bytes)
-            }
-        });
+        let due = waiting
+            .since
+            .filter(|_| !waiting.held && !waiting.lent)
+            .map(|since| {
+                if waiting.over || waiting.flushing {
+                    now
+                } else {
+                    since + write_after(waiting.bytes)
+                }
+            });
         if due.is_none_or(|due| due > now) {
             // Ended while it changed something: half of that is worse than
             // none.
@@ -841,6 +1066,7 @@ fn write_changes(
         waiting.since = None;
         waiting.bytes = 0;
         waiting.flushing = false;
+        waiting.writing = true;
         drop(waiting);
         let mut written = write(&mut connection, &changes, handed_over);
         let mut emptied = false;
@@ -864,6 +1090,7 @@ fn write_changes(
             return;
         };
         waiting = next;
+        waiting.writing = false;
         match written {
             Ok(()) => {
                 replaced = false;
@@ -872,14 +1099,17 @@ fn write_changes(
             }
             // The new file has none of what was written before.
             Err(_) if emptied => {
+                waiting.written = 0;
                 waiting.all_again();
                 waiting.since = Some(now);
                 waiting.flushing = true;
+                changed.notify_all();
                 continue;
             }
             Err(error) => {
                 tracing::error!(%error, "could not write carried state");
                 if waiting.over {
+                    changed.notify_all();
                     return;
                 }
                 waiting.again(names);
@@ -899,7 +1129,7 @@ fn sync_changes(path: &Path, shared: &(Mutex<Waiting>, Condvar), named: &Mutex<(
     };
     loop {
         let now = Instant::now();
-        let due = waiting.unsynced.map(|since| {
+        let due = waiting.unsynced.filter(|_| !waiting.lent).map(|since| {
             if waiting.ended {
                 now
             } else {
@@ -923,6 +1153,7 @@ fn sync_changes(path: &Path, shared: &(Mutex<Waiting>, Condvar), named: &Mutex<(
             continue;
         }
         waiting.unsynced = None;
+        waiting.syncing = true;
         drop(waiting);
         let alone = named.lock();
         let synced = sync(path);
@@ -931,6 +1162,8 @@ fn sync_changes(path: &Path, shared: &(Mutex<Waiting>, Condvar), named: &Mutex<(
             return;
         };
         waiting = next;
+        waiting.syncing = false;
+        changed.notify_all();
         if let Err(error) = synced {
             tracing::warn!(%error, "could not sync carried state");
             if waiting.ended {
@@ -951,7 +1184,11 @@ fn sync(path: &Path) -> Result<()> {
     if log.metadata()?.len() > FOLD_LOG_AT {
         // Keeps nobody from writing meanwhile. The writer starts the log over
         // once all of it is in the database.
-        connect(path)?.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+        connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?.query_row(
+            "PRAGMA wal_checkpoint(PASSIVE)",
+            [],
+            |_| Ok(()),
+        )?;
     }
     Ok(())
 }
@@ -1019,6 +1256,16 @@ mod tests {
             (carried.unwrap(), state)
         }
 
+        fn open_with_view(
+            &self,
+            facets: &[&'static str],
+            view_facets: &[&'static str],
+        ) -> (Carried, CarriedState) {
+            let (carried, state) =
+                Carried::open_with_view_facets(&self.store, self.saved.id, facets, view_facets);
+            (carried.unwrap(), state)
+        }
+
         fn open(&self) -> (Carried, CarriedState) {
             self.open_with(FACETS)
         }
@@ -1028,7 +1275,7 @@ mod tests {
         }
 
         fn path(&self) -> PathBuf {
-            carried_path(&self.store.path)
+            Carried::path_beside(&self.store.path)
         }
 
         /// Saves the window as one that carried `changes` does, or as one that
@@ -1092,6 +1339,27 @@ mod tests {
 
     fn text(text: &str, missed: bool) -> Option<(String, bool)> {
         Some((text.to_owned(), missed))
+    }
+
+    /// The next program of a window can fail after it took over.
+    #[test]
+    fn what_another_version_passed_over_counts_again_for_the_one_that_goes_on() {
+        let window = Window::new();
+        let (carried, _) = window.open();
+        carried.keep(CarriedKey::Window, "draft", &"typed");
+        assert!(written(&carried));
+        drop(window.open_with(&["reading"]));
+        let missed = || {
+            let (_, missed) = (window.read())
+                .take::<String>(CarriedKey::Window, "draft")
+                .unwrap();
+            missed
+        };
+        assert!(missed());
+
+        carried.barrier().write_again();
+        assert!(carried.barrier().flush(Duration::from_secs(5)));
+        assert!(!missed());
     }
 
     #[test]
@@ -1467,5 +1735,215 @@ mod tests {
     fn a_long_text_waits_longer_for_its_next_change() {
         assert_eq!(write_after(0), WRITE_AFTER);
         assert_eq!(write_after(2 << 20), WRITE_AFTER + WRITE_AFTER_PER_MIB * 2);
+    }
+
+    #[test]
+    fn a_window_view_save_without_a_mark_makes_only_view_facets_missed() {
+        const ALL: &[&str] = &["draft", "view", "strip"];
+        const VIEW: &[&str] = &["view", "strip"];
+
+        let mut window = Window::new();
+        let card = CardId::new();
+        let (carried, _) = window.open_with_view(ALL, VIEW);
+        carried.keep(CarriedKey::Card(card), "draft", &"typed");
+        carried.keep(CarriedKey::Window, "view", &"v1");
+        carried.keep(CarriedKey::Window, "strip", &"s1");
+        window.save(Some(carried.changes()));
+        window
+            .store
+            .save_window_view_carried("v1", Some(carried.changes()))
+            .unwrap();
+        carried.keep(CarriedKey::Window, "view", &"v2");
+        carried.keep(CarriedKey::Window, "strip", &"s2");
+        assert!(written(&carried));
+        drop(carried);
+
+        let (carried, mut state) = window.open_with_view(ALL, VIEW);
+        assert_eq!(draft(&mut state, card), text("typed", false));
+        assert_eq!(
+            state.take::<String>(CarriedKey::Window, "view"),
+            text("v2", false)
+        );
+        assert_eq!(
+            state.take::<String>(CarriedKey::Window, "strip"),
+            text("s2", false)
+        );
+        drop(carried);
+
+        // An older version saves only the window's view, without touching the
+        // workspace or carried state.
+        window.store.save_window_view("v3").unwrap();
+        for _ in 0..2 {
+            let (_carried, mut state) = window.open_with_view(ALL, VIEW);
+            assert_eq!(draft(&mut state, card), text("typed", false));
+            assert_eq!(
+                state.take::<String>(CarriedKey::Window, "view"),
+                text("v2", true)
+            );
+            assert_eq!(
+                state.take::<String>(CarriedKey::Window, "strip"),
+                text("s2", true)
+            );
+        }
+
+        // Carried again, the newer view counts again even before window_view_v1
+        // is saved again.
+        let (carried, _) = window.open_with_view(ALL, VIEW);
+        carried.keep(CarriedKey::Window, "view", &"v4");
+        carried.keep(CarriedKey::Window, "strip", &"s4");
+        assert!(written(&carried));
+        drop(carried);
+        let (_carried, mut state) = window.open_with_view(ALL, VIEW);
+        assert_eq!(
+            state.take::<String>(CarriedKey::Window, "view"),
+            text("v4", false)
+        );
+        assert_eq!(
+            state.take::<String>(CarriedKey::Window, "strip"),
+            text("s4", false)
+        );
+    }
+
+    #[test]
+    fn a_window_view_save_with_unwritten_carried_changes_makes_view_facets_missed() {
+        const ALL: &[&str] = &["draft", "view", "strip"];
+        const VIEW: &[&str] = &["view", "strip"];
+
+        let window = Window::new();
+        let card = CardId::new();
+        let (carried, _) = window.open_with_view(ALL, VIEW);
+        carried.keep(CarriedKey::Card(card), "draft", &"typed");
+        carried.keep(CarriedKey::Window, "view", &"v1");
+        carried.keep(CarriedKey::Window, "strip", &"s1");
+        assert!(written(&carried));
+        window
+            .store
+            .save_window_view_carried("v2", Some(carried.changes() + 1))
+            .unwrap();
+        drop(carried);
+
+        let (_carried, mut state) = window.open_with_view(ALL, VIEW);
+        assert_eq!(draft(&mut state, card), text("typed", false));
+        assert_eq!(
+            state.take::<String>(CarriedKey::Window, "view"),
+            text("v1", true)
+        );
+        assert_eq!(
+            state.take::<String>(CarriedKey::Window, "strip"),
+            text("s1", true)
+        );
+    }
+
+    #[test]
+    fn lent_carried_state_writes_nothing_until_taken_back_or_resumed() {
+        let window = Window::new();
+        let (old, _) = window.open();
+        old.keep(CarriedKey::Window, "draft", &"before");
+        let lent = old
+            .barrier()
+            .lend(Duration::from_secs(5))
+            .expect("flushed and lent");
+        assert!(!old.barrier().flush(Duration::from_secs(5)));
+
+        // The next program raises the change count and writes its own value.
+        let (next, _) = window.open();
+        next.keep(CarriedKey::Window, "draft", &"next");
+        assert!(written(&next));
+        let next_changes = next.changes();
+        drop(next);
+
+        // Changes handed over to the old program while lent stay off disk.
+        old.keep(CarriedKey::Window, "draft", &"late");
+        thread::sleep(WRITE_AFTER * 2);
+        let mut on_disk = window.read();
+        assert_eq!(on_disk.changes, Some(next_changes));
+        assert_eq!(
+            on_disk.take::<String>(CarriedKey::Window, "draft"),
+            text("next", false)
+        );
+
+        // Dropping the guard leaves writes stopped even as `Carried` drops.
+        drop(lent);
+        drop(old);
+        let mut on_disk = window.read();
+        assert_eq!(on_disk.changes, Some(next_changes));
+        assert_eq!(
+            on_disk.take::<String>(CarriedKey::Window, "draft"),
+            text("next", false)
+        );
+    }
+
+    #[test]
+    fn taking_back_or_resuming_lent_carried_state_writes_what_waited() {
+        for take_back in [false, true] {
+            let window = Window::new();
+            let (carried, _) = window.open();
+            carried.keep(CarriedKey::Window, "draft", &"before");
+            let lent = carried
+                .barrier()
+                .lend(Duration::from_secs(5))
+                .expect("flushed and lent");
+            if take_back {
+                // Another version passed over a facet before failing.
+                drop(window.open_with(&["reading"]));
+            }
+            carried.keep(CarriedKey::Window, "draft", &"while still");
+            if take_back {
+                lent.take_back();
+            } else {
+                lent.resume();
+            }
+            assert!(written(&carried));
+            assert_eq!(
+                window.read().take::<String>(CarriedKey::Window, "draft"),
+                text("while still", false)
+            );
+        }
+    }
+
+    #[test]
+    fn lend_refuses_when_already_lent_or_when_an_in_flight_write_empties_the_file() {
+        let window = Window::new();
+        let (carried, _) = window.open();
+        carried.keep(CarriedKey::Window, "draft", &"before");
+        assert!(written(&carried));
+
+        let lent = carried
+            .barrier()
+            .lend(Duration::from_secs(5))
+            .expect("first lend succeeds");
+        assert!(carried.barrier().lend(Duration::from_millis(50)).is_none());
+        lent.resume();
+
+        // Simulate an in-flight write that hits a damaged file and replaces it
+        // (resetting `written` to 0 and scheduling a rewrite) while `lend`
+        // waits for `writing` to clear.
+        {
+            let mut waiting = carried.waiting.0.lock().unwrap();
+            waiting.writing = true;
+        }
+        let shared = Arc::clone(&carried.waiting);
+        let finish_write = thread::spawn(move || {
+            let (lock, changed) = &*shared;
+            let mut waiting = lock.lock().unwrap();
+            while !waiting.lent {
+                waiting = changed.wait(waiting).unwrap();
+            }
+            waiting.writing = false;
+            waiting.written = 0;
+            waiting.all_again();
+            waiting.since = Some(Instant::now());
+            waiting.flushing = true;
+            changed.notify_all();
+        });
+        assert!(carried.barrier().lend(Duration::from_secs(5)).is_none());
+        finish_write.join().unwrap();
+
+        // Writes resumed after the refused lend and flushed the rewrite.
+        assert!(written(&carried));
+        assert_eq!(
+            window.read().take::<String>(CarriedKey::Window, "draft"),
+            text("before", false)
+        );
     }
 }

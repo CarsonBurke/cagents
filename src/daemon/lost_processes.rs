@@ -37,7 +37,7 @@
 //! process on Linux. Darwin opens the recorded epoch with a kqueue pin and
 //! has the check-to-signal interval documented by `PinnedProcess`. A process
 //! found since is shown before anything ends it.
-use crate::{daemon::holder_registry::Process, pinned_process::PinnedProcess};
+use crate::{agent::Provider, daemon::holder_registry::Process, pinned_process::PinnedProcess};
 use std::{
     io,
     os::fd::AsRawFd,
@@ -72,7 +72,25 @@ mod platform;
 
 #[cfg(target_os = "macos")]
 pub use platform::listener_providers;
-pub use platform::{census, listener_census};
+pub use platform::{census, listener_census, provider_given};
+
+/// Whether a process with this `environment` was started with `authority`, as
+/// a provider is and everything that it starts.
+fn has_authority<'a>(environment: impl IntoIterator<Item = &'a [u8]>, authority: &str) -> bool {
+    let given = format!("{}={authority}", crate::agent_execution::AUTHORITY_ENV);
+    environment
+        .into_iter()
+        .any(|entry| entry == given.as_bytes())
+}
+
+/// Whether a process with this `environment` is a command that `provider` ran.
+fn is_command_of<'a>(environment: impl IntoIterator<Item = &'a [u8]>, provider: Provider) -> bool {
+    provider.marks_its_commands_with().is_some_and(|mark| {
+        environment
+            .into_iter()
+            .any(|entry| entry.split(|byte| *byte == b'=').next() == Some(mark.as_bytes()))
+    })
+}
 
 /// Trim the command line to what can be shown in the close dialog.
 fn command_for_display(argv: &[u8]) -> String {

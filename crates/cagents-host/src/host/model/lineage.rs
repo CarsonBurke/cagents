@@ -21,10 +21,16 @@ struct ResumePreparation<'a> {
 }
 
 impl ResumePreparation<'_> {
-    fn pane(self, db: &Connection) -> Result<Option<ResumePane>, String> {
+    fn pane(
+        self,
+        db: &Connection,
+        cookie_cache: &super::schema::CookieCache,
+    ) -> Result<Option<ResumePane>, String> {
         match self.origin {
-            Some(origin) if self.require_open => ResumePane::captured_open(db, origin).map(Some),
-            Some(origin) => ResumePane::captured(db, origin),
+            Some(origin) if self.require_open => {
+                ResumePane::captured_open(db, cookie_cache, origin).map(Some)
+            }
+            Some(origin) => ResumePane::captured(db, cookie_cache, origin),
             None => ResumePane::find(db, self.source),
         }
     }
@@ -492,7 +498,7 @@ impl Registry {
         origin: &PaneResumeOrigin,
     ) -> Result<(), String> {
         let snapshot = self.db.transaction().map_err(|error| error.to_string())?;
-        ResumePane::captured(&snapshot, origin).map(drop)
+        ResumePane::captured(&snapshot, &self.validated_schema_cookie, origin).map(drop)
     }
 
     pub(in crate::host) fn require_open_pane_resume_origin(
@@ -500,7 +506,7 @@ impl Registry {
         origin: &PaneResumeOrigin,
     ) -> Result<(), String> {
         let snapshot = self.db.transaction().map_err(|error| error.to_string())?;
-        ResumePane::captured_open(&snapshot, origin).map(drop)
+        ResumePane::captured_open(&snapshot, &self.validated_schema_cookie, origin).map(drop)
     }
 
     fn record_succession(
@@ -520,7 +526,7 @@ impl Registry {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
             if let Some(prepared) = prepared.filter(|prepared| prepared.origin.is_some()) {
-                prepared.pane(&tx)?;
+                prepared.pane(&tx, &self.validated_schema_cookie)?;
             }
             super::pane_chat_starts::advance(&tx, predecessor, successor)?;
             tx.commit().map_err(|error| error.to_string())?;
@@ -532,7 +538,7 @@ impl Registry {
         // pane's actual current allocation is quiescent. An already-recorded
         // successor above is a replay and never gets this authority.
         let resume_pane = prepared
-            .map(|prepared| prepared.pane(&self.db))
+            .map(|prepared| prepared.pane(&self.db, &self.validated_schema_cookie))
             .transpose()?
             .flatten();
         let pane_current = if prepared.is_some() {
@@ -577,7 +583,7 @@ impl Registry {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let current_resume_pane = prepared
-            .map(|prepared| prepared.pane(&tx))
+            .map(|prepared| prepared.pane(&tx, &self.validated_schema_cookie))
             .transpose()?
             .flatten();
         if let Some(refused) = super::pane_chat_starts::prepared_resume(&tx, predecessor)? {
@@ -832,7 +838,7 @@ fn exact_predecessors(
     Ok((Some(lineage), predecessors))
 }
 
-fn lineage_in(db: &Connection, session: TerminalId) -> Result<Option<Lineage>, String> {
+pub(super) fn lineage_in(db: &Connection, session: TerminalId) -> Result<Option<Lineage>, String> {
     db.query_row(
         "SELECT lineage FROM session_lineages WHERE session_id = ?1",
         [session.to_string()],

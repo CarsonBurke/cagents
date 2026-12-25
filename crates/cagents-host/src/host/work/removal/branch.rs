@@ -50,6 +50,10 @@ pub(super) enum BranchDeleteFailure {
 pub(super) fn git_command(repository: &std::path::Path) -> crate::repository::CommandSpec {
     crate::repository::RepositoryService::system("git")
         .git_base(repository, false)
+        .args([
+            "-c",
+            crate::repository::git_read::bare_repositories(repository),
+        ])
         .timeout(std::time::Duration::from_secs(30))
 }
 
@@ -891,7 +895,7 @@ exec /usr/bin/git "$@"
             heads.acquire().unwrap();
             let proof = directory.path().join(name);
             fs::create_dir(&proof).unwrap();
-            let script = heads.write_proof(&proof).unwrap();
+            let script = heads.write_proof(&proof, "refs/heads/topic").unwrap();
             (heads, script)
         };
         let passes = |script: &Path| Command::new(script).status().unwrap().success();
@@ -1252,5 +1256,236 @@ done
         );
         assert_eq!(git(&checkout, &["rev-parse", "refs/heads/topic"]), oid);
         assert_eq!(git(&checkout, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn reftable_force_branch_deletion_fences_linked_checkout_and_stale_oid() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let repository = root.join("repo");
+        fs::create_dir(&repository).unwrap();
+        git(
+            &repository,
+            &["init", "-q", "--ref-format=reftable", "-b", "main"],
+        );
+        fs::write(repository.join("file"), "base").unwrap();
+        git(&repository, &["add", "file"]);
+        git(&repository, &["commit", "-qm", "base"]);
+        let base = git(&repository, &["rev-parse", "HEAD"]);
+        git(&repository, &["branch", "topic"]);
+        git(
+            &repository,
+            &["config", "--local", "branch.topic.description", "cleanup"],
+        );
+        let linked = root.join("linked");
+        git(
+            &repository,
+            &["worktree", "add", "-qb", "linked", linked.to_str().unwrap()],
+        );
+        let linked_admin =
+            std::path::PathBuf::from(git(&linked, &["rev-parse", "--absolute-git-dir"]));
+        let cancel = CancellationToken::new();
+
+        // A branch checked out in a linked worktree is refused.
+        let checked =
+            delete_branch_checked_at(&repository, "linked", true, None, &cancel).unwrap_err();
+        assert!(matches!(
+            checked,
+            BranchDeleteFailure::CheckedOutElsewhere(_)
+        ));
+
+        // A stale expected OID is refused and preserves both branch and config.
+        fs::write(repository.join("file"), "next").unwrap();
+        git(&repository, &["commit", "-qam", "next"]);
+        let next = git(&repository, &["rev-parse", "HEAD"]);
+        let stale =
+            delete_branch_checked_at(&repository, "topic", true, Some(&next), &cancel).unwrap_err();
+        assert!(matches!(stale, BranchDeleteFailure::Other(_)));
+        assert_eq!(git(&repository, &["rev-parse", "refs/heads/topic"]), base);
+        assert_eq!(
+            git(
+                &repository,
+                &["config", "--local", "--get", "branch.topic.description"]
+            ),
+            "cleanup"
+        );
+
+        // Matching OID deletes the branch and its config cleanly with no leftover locks.
+        delete_branch_checked_at(&repository, "topic", true, Some(&base), &cancel).unwrap();
+        assert!(git(&repository, &["branch", "--list", "topic"]).is_empty());
+        assert_eq!(git(&linked, &["symbolic-ref", "HEAD"]), "refs/heads/linked");
+        assert!(!repository.join(".git/reftable/tables.list.lock").exists());
+        assert!(!linked_admin.join("reftable/tables.list.lock").exists());
+        let config = Command::new("git")
+            .current_dir(&repository)
+            .args(["config", "--local", "--get", "branch.topic.description"])
+            .output()
+            .unwrap();
+        assert_eq!(config.status.code(), Some(1));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn reftable_primary_head_fence_rejects_target_branch_and_primary_checkout_race() {
+        use std::{
+            os::unix::fs::PermissionsExt,
+            time::{Duration, Instant},
+        };
+        const MODE: &str = "CAGENTS_REFTABLE_BRANCH_RACE_MODE";
+        if let Ok(mode) = std::env::var(MODE) {
+            let root = std::path::PathBuf::from(
+                std::env::var_os("CAGENTS_REFTABLE_BRANCH_RACE_ROOT").unwrap(),
+            );
+            let path = root.join("repo");
+            git(
+                &path,
+                &["init", "-q", "--ref-format=reftable", "-b", "main"],
+            );
+            fs::write(path.join("file"), "base").unwrap();
+            git(&path, &["add", "file"]);
+            git(&path, &["commit", "-qm", "base"]);
+            let base = git(&path, &["rev-parse", "HEAD"]);
+            git(&path, &["branch", "topic"]);
+            git(
+                &path,
+                &[
+                    "config",
+                    "--local",
+                    "branch.topic.description",
+                    "retain on refusal",
+                ],
+            );
+            let other = root.join("other");
+            git(
+                &path,
+                &["worktree", "add", "-qb", "other", other.to_str().unwrap()],
+            );
+            fs::write(path.join("file"), "advance").unwrap();
+            git(&path, &["commit", "-qam", "advance"]);
+            let next = git(&path, &["rev-parse", "HEAD"]);
+            fs::write(root.join("advance-oid"), &next).unwrap();
+
+            // Direct proof check: `write_proof` refuses if primary HEAD already
+            // points at the branch targeted for deletion, and emits the guard
+            // forbidding `$primary_head = $CAGENTS_DELETE_REF` for other refs.
+            let service = crate::repository::RepositoryService::system("git");
+            let cancel = CancellationToken::new();
+            let guards =
+                registered_heads::RegisteredHeads::capture(&service, &path, &cancel).unwrap();
+            let proof_dir = tempfile::tempdir().unwrap();
+            let primary_err = guards
+                .write_proof(proof_dir.path(), "refs/heads/main")
+                .unwrap_err();
+            assert!(primary_err.contains("primary worktree"), "{primary_err}");
+            let proof_script = guards
+                .write_proof(proof_dir.path(), "refs/heads/topic")
+                .unwrap();
+            let script_text = fs::read_to_string(proof_script).unwrap();
+            assert!(
+                script_text.contains(r#"[ "$primary_head" != "$CAGENTS_DELETE_REF" ]"#),
+                "{script_text}"
+            );
+            drop(guards);
+
+            let result = delete_branch_checked_at(&path, "topic", true, Some(&base), &cancel);
+            if mode == "linked_checkout" {
+                result.unwrap();
+                assert_ne!(
+                    fs::read_to_string(root.join("checkout-status"))
+                        .unwrap()
+                        .trim(),
+                    "0"
+                );
+                assert_eq!(git(&other, &["symbolic-ref", "HEAD"]), "refs/heads/other");
+                assert!(git(&path, &["branch", "--list", "topic"]).is_empty());
+            } else if mode == "primary_checkout" {
+                assert!(result.is_err());
+                assert_eq!(git(&path, &["symbolic-ref", "HEAD"]), "refs/heads/topic");
+                assert_eq!(git(&path, &["rev-parse", "refs/heads/topic"]), base);
+                assert_eq!(
+                    git(
+                        &path,
+                        &["config", "--local", "--get", "branch.topic.description"]
+                    ),
+                    "retain on refusal"
+                );
+            } else {
+                assert!(result.is_err());
+                assert_eq!(git(&path, &["rev-parse", "refs/heads/topic"]), next);
+                assert_eq!(
+                    git(
+                        &path,
+                        &["config", "--local", "--get", "branch.topic.description"]
+                    ),
+                    "retain on refusal"
+                );
+            }
+            assert!(!path.join(".git/reftable/tables.list.lock").exists());
+            return;
+        }
+        for mode in ["primary_checkout", "linked_checkout", "advance"] {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let root = directory.path();
+            fs::create_dir(root.join("repo")).unwrap();
+            fs::create_dir(root.join("bin")).unwrap();
+            let wrapper = root.join("bin/git");
+            fs::write(
+                &wrapper,
+                r##"#!/bin/sh
+set -u
+case " $* " in
+  *' branch -D -- topic '*)
+    if [ "$CAGENTS_REFTABLE_BRANCH_RACE_MODE" = linked_checkout ]; then
+      /usr/bin/git -C "$CAGENTS_REFTABLE_BRANCH_RACE_ROOT/other" checkout -q topic
+      printf '%s\n' "$?" > "$CAGENTS_REFTABLE_BRANCH_RACE_ROOT/checkout-status"
+    elif [ "$CAGENTS_REFTABLE_BRANCH_RACE_MODE" = primary_checkout ]; then
+      /usr/bin/git -C "$CAGENTS_REFTABLE_BRANCH_RACE_ROOT/repo" checkout -q topic || exit 91
+    elif [ "$CAGENTS_REFTABLE_BRANCH_RACE_MODE" = advance ]; then
+      next=$(/bin/cat "$CAGENTS_REFTABLE_BRANCH_RACE_ROOT/advance-oid")
+      /usr/bin/git -C "$CAGENTS_REFTABLE_BRANCH_RACE_ROOT/repo" update-ref refs/heads/topic "$next" || exit 90
+    fi
+    ;;
+esac
+exec /usr/bin/git "$@"
+"##,
+            )
+            .unwrap();
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut path = std::ffi::OsString::from(root.join("bin"));
+            path.push(":");
+            path.push(std::env::var_os("PATH").unwrap_or_default());
+            let test = exact_test(
+                "reftable_primary_head_fence_rejects_target_branch_and_primary_checkout_race",
+            );
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(MODE, mode)
+                .env("CAGENTS_REFTABLE_BRANCH_RACE_ROOT", root)
+                .env("PATH", path)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    panic!(
+                        "reftable branch race child timed out: {:?}",
+                        child.wait_with_output()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{mode}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "{mode}: child did not execute its owning regression: {output:?}"
+            );
+        }
     }
 }

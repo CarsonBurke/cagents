@@ -1664,8 +1664,9 @@ fn navigation_cache_ignores_large_source_control_and_file_panel_interactions() {
     model.source_control = Some(source);
     assert_eq!(initial, sidebar_props(&model, &state));
 
-    state.files_query = "file".into();
+    state.worktree_view.files_query = "file".into();
     state
+        .worktree_view
         .expanded_directories
         .insert(RepoPath::parse("src").unwrap());
     state.commit_draft.message = "message".into();
@@ -1676,7 +1677,7 @@ fn navigation_cache_ignores_large_source_control_and_file_panel_interactions() {
         .perform(cosmic::iced::widget::text_editor::Action::Edit(
             cosmic::iced::widget::text_editor::Edit::Insert('x'),
         ));
-    state.changes_tab = ChangesTab::History;
+    state.worktree_view.changes_tab = ChangesTab::History;
     assert_eq!(initial, sidebar_props(&model, &state));
     assert_eq!(
         SharedRevisioned::revision(&state.nav),
@@ -1713,6 +1714,24 @@ fn navigation_cache_tracks_active_worktree_open_panes_editors_and_project_change
     previous = next;
     model.projects[0].reloading = true;
     assert_ne!(previous, sidebar_props(&model, &state));
+}
+
+/// A browser pane whose page asks something is marked until the page is
+/// answered or the pane is gone.
+#[test]
+fn a_page_dialog_marks_its_pane_until_either_goes() {
+    let (first, second) = (CardId::new(), CardId::new());
+    let mut state = SidebarState::default();
+    let marks = |state: &SidebarState| [first, second].map(|id| state.card_attention(id).state());
+    let asks = Some(AttentionState::Question);
+    assert!(state.set_page_dialogs(BTreeSet::from([first, second])));
+    assert!(!state.set_page_dialogs(BTreeSet::from([first, second])));
+    assert_eq!(marks(&state), [asks, asks]);
+    assert!(state.set_page_dialogs(BTreeSet::from([second])));
+    assert_eq!(marks(&state), [None, asks]);
+    state.forget_card_attention(second);
+    assert_eq!(marks(&state), [None, None]);
+    assert!(!state.set_page_dialogs(BTreeSet::new()));
 }
 
 /// Verifies `SidebarProjectsProps` invalidation precision:
@@ -8540,7 +8559,7 @@ fn a_comparisons_row_takes_the_keyboard_back_in_view() {
         (ChangesTab::History, ReviewScope::Commit(oid_of(1))),
     ];
     for (tab, scope) in &lists {
-        state.changes_tab = *tab;
+        state.worktree_view.changes_tab = *tab;
         for path in [&names[0], &names[30], &names[39]] {
             let row = back(&state, &panel, scope, path)
                 .unwrap_or_else(|| panic!("{tab:?}: {path} takes the keyboard"));
@@ -8567,7 +8586,7 @@ fn a_comparisons_row_takes_the_keyboard_back_in_view() {
 
     // What isn't drawn hands over to the folder it is collapsed in, and
     // failing that to its list's heading.
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     state.apply(&SidebarAction::ToggleChangeDirectory {
         key: main_key(),
         scope: ChangeTreeScope::Area(ChangeArea::Unstaged),
@@ -8838,9 +8857,9 @@ fn commit_messages_come_back_for_the_checkout_they_were_written_for() {
     // A deleted checkout takes its message along, on screen or not, and
     // leaves the others theirs.
     back.restore_unsent_commits(saved.clone());
-    back.forget_unsent_commit(&fix_key().canonical_path);
+    back.forget_worktree(&fix_key().canonical_path);
     assert_eq!(back.commit_message(), "");
-    back.forget_unsent_commit(&main_key().canonical_path);
+    back.forget_worktree(&main_key().canonical_path);
     assert!(back.unsent_commits().is_empty());
 }
 
@@ -8906,6 +8925,36 @@ fn a_message_read_to_amend_never_reaches_another_commit() {
     merging.operation = Some(merge_in_progress(Some("Merge branch 'feature'")));
     state.adopt_operation_message(&merging);
     assert_eq!(state.commit_message(), "Merge branch 'feature'");
+}
+
+#[test]
+fn parked_amend_draft_receives_read_when_no_worktree_is_active() {
+    let key = main_key();
+    let model = panel_model();
+    let mut source = SourceControlModel::ready(key.clone(), &snapshot());
+    let head = "1111111111111111111111111111111111111111";
+    source.head_oid = Some(head.into());
+
+    let mut state = panel_state(&model);
+    state.apply(&SidebarAction::AmendChanged {
+        key: key.clone(),
+        amend: true,
+    });
+    assert_eq!(state.wants_amended_message(&source).as_deref(), Some(head));
+
+    // Unbind the active worktree (parking main's amend draft) before the
+    // commit message read completes.
+    assert!(state.sync_active_worktree(&model, &SidebarFocus::Removed));
+    assert_eq!(state.active_worktree(), None);
+
+    state.apply(&SidebarAction::AmendedMessageRead {
+        key: key.clone(),
+        head: head.into(),
+        message: Some("Parked amend message".into()),
+    });
+
+    assert!(state.sync_active_worktree(&model, &focus_on(&key)));
+    assert_eq!(state.commit_message(), "Parked amend message");
 }
 
 #[test]
@@ -9062,7 +9111,7 @@ fn amending_a_pushed_commit_says_so() {
         let mut model = panel_model();
         model.source_control = Some(SourceControlModel::ready(main_key(), &snapshot));
         let mut state = panel_state(&model);
-        state.changes_tab = ChangesTab::Changes;
+        state.worktree_view.changes_tab = ChangesTab::Changes;
         state.apply(&SidebarAction::AmendChanged {
             key: main_key(),
             amend,
@@ -9452,7 +9501,6 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 primary: false,
                 known_pull_request: false,
                 unborn: false,
-                default_remote: None,
                 steward: false,
             },
             Some(1),
@@ -9656,16 +9704,14 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
 }
 
 /// An unborn branch has no commits to start a worktree from, so that entry is
-/// greyed with what makes it usable while Copy branch stays enabled. When a
-/// remote is configured the reason also suggests fetching from it, matching the
-/// repository service's error. A normal branch whose status has not arrived yet
-/// is never treated as unborn.
+/// greyed with what makes it usable while Copy branch stays enabled, even when
+/// a remote is configured (fetching does not give an unborn `HEAD` branch a
+/// commit). A normal branch whose status has not arrived yet is never treated
+/// as unborn.
 #[test]
 fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
     const NEW_WORKTREE: &str = "New worktree from this branch…";
-    const NO_REMOTE_REASON: &str = "Commit something first";
-    const ORIGIN_REASON: &str = "Fetch from origin or commit something first";
-    const UPSTREAM_REASON: &str = "Fetch from upstream or commit something first";
+    const REASON: &str = "Commit something first";
     let record = WorktreeRecord {
         id: WorktreeId::from_uuid(Uuid::from_u128(19)),
         path: PathBuf::from("/repo"),
@@ -9707,18 +9753,8 @@ fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
     row.apply_status(&committed_status);
     assert!(!row.unborn);
 
-    let mut without_remote = project();
-    let mut with_remote = without_remote.clone();
-    with_remote.default_remote = Some("origin".into());
-    assert!(
-        !without_remote.draws_as(&with_remote, true),
-        "changing configured remotes must invalidate cached sidebar menus"
-    );
-    without_remote.default_remote = Some("origin".into());
-    assert!(without_remote.draws_as(&with_remote, true));
-
     let project = project_id(17);
-    let checkout = |has_branch, unborn, default_remote| {
+    let checkout = |has_branch, unborn, github| {
         context_controls(
             widget::Space::new().width(900).height(900),
             project,
@@ -9726,43 +9762,26 @@ fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
             false,
             true,
             has_branch,
-            GitHubOffer::Absent,
+            github,
             ProjectMenus {
                 unborn,
-                default_remote,
                 ..ProjectMenus::default()
             },
             Some(1),
             RowOffers::default(),
         )
     };
-    for text in [NEW_WORKTREE, NO_REMOTE_REASON] {
-        assert_eq!(
-            chosen_in_menu(checkout(true, true, None), text),
-            Some(Vec::new()),
-            "{text}"
-        );
-    }
-    assert_eq!(
-        chosen_in_menu(checkout(true, true, None), ORIGIN_REASON),
-        None
-    );
-    for (remote, reason) in [("origin", ORIGIN_REASON), ("upstream", UPSTREAM_REASON)] {
-        for text in [NEW_WORKTREE, reason] {
+    for github in [GitHubOffer::Absent, GitHubOffer::Ready] {
+        for text in [NEW_WORKTREE, REASON] {
             assert_eq!(
-                chosen_in_menu(checkout(true, true, Some(remote)), text),
+                chosen_in_menu(checkout(true, true, github), text),
                 Some(Vec::new()),
-                "{remote}: {text}"
+                "{github:?}: {text}"
             );
         }
-        assert_eq!(
-            chosen_in_menu(checkout(true, true, Some(remote)), NO_REMOTE_REASON),
-            None,
-            "{remote}: must not show the no-remote reason"
-        );
     }
     assert_eq!(
-        chosen_in_menu(checkout(true, true, Some("origin")), "Copy branch"),
+        chosen_in_menu(checkout(true, true, GitHubOffer::Ready), "Copy branch"),
         Some(vec![SidebarAction::ProjectCommand {
             project_id: project,
             worktree_id: Some(record.id),
@@ -9770,15 +9789,11 @@ fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
         }])
     );
     assert_eq!(
-        chosen_in_menu(checkout(true, false, None), NO_REMOTE_REASON),
+        chosen_in_menu(checkout(true, false, GitHubOffer::Absent), REASON),
         None
     );
     assert_eq!(
-        chosen_in_menu(checkout(true, false, Some("origin")), ORIGIN_REASON),
-        None
-    );
-    assert_eq!(
-        chosen_in_menu(checkout(true, false, Some("origin")), NEW_WORKTREE),
+        chosen_in_menu(checkout(true, false, GitHubOffer::Ready), NEW_WORKTREE),
         Some(vec![SidebarAction::ProjectCommand {
             project_id: project,
             worktree_id: Some(record.id),
@@ -9786,11 +9801,7 @@ fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
         }])
     );
     assert_eq!(
-        chosen_in_menu(checkout(false, true, None), NO_REMOTE_REASON),
-        None
-    );
-    assert_eq!(
-        chosen_in_menu(checkout(false, true, Some("origin")), ORIGIN_REASON),
+        chosen_in_menu(checkout(false, true, GitHubOffer::Absent), REASON),
         None
     );
 }
@@ -13839,7 +13850,8 @@ fn projects_header_keeps_its_controls_whole_within_the_minimum_width() {
             )
             .contains(&(
                 "Hide Projects sidebar".to_owned(),
-                "Shortcut: Alt B".to_owned()
+                crate::interaction::printed_here("Shortcut: Alt B", "Shortcut: Option B")
+                    .to_owned()
             ))
         );
     }
@@ -18746,7 +18758,7 @@ fn change_folders_fold_independently_and_survive_view_restore() {
     let paths = |state: &SidebarState, scope, flat| {
         visible_change_rows(
             &source.files,
-            state.collapsed_change_directories.get(&scope),
+            state.worktree_view.collapsed_change_directories.get(&scope),
             flat,
         )
         .0
@@ -18815,7 +18827,7 @@ fn tree_starts_collapsed_and_flat_ignores_expansion() {
     let paths = |state: &SidebarState, flat, query: &str| {
         visible_file_rows(
             &source.files,
-            &state.expanded_directories,
+            &state.worktree_view.expanded_directories,
             query,
             flat,
             false,
@@ -18847,13 +18859,7 @@ fn tree_starts_collapsed_and_flat_ignores_expansion() {
         ["src", "src/app.rs", "src/sidebar.rs", "README.md"]
     );
     // Diff and change review always expand, independent of the file tree.
-    let (expanded, _) = visible_file_rows(
-        &source.files,
-        &SidebarState::default().expanded_directories,
-        "",
-        false,
-        true,
-    );
+    let (expanded, _) = visible_file_rows(&source.files, &BTreeSet::new(), "", false, true);
     assert_eq!(
         expanded
             .iter()
@@ -19157,7 +19163,7 @@ fn source_control_selection_tracks_comparison_changes_for_the_same_file() {
     state.select_file(&key, Some((path.as_path(), None)));
     state.select_file(&key, Some((path.as_path(), Some(&basis))));
     assert_eq!(
-        state.panel_selection,
+        state.worktree_view.panel_selection,
         Some(PanelSelection {
             path: path.clone(),
             basis: Some(basis)
@@ -19166,7 +19172,7 @@ fn source_control_selection_tracks_comparison_changes_for_the_same_file() {
 
     state.select_file(&key, Some((path.as_path(), Some(&DiffBasis::HeadToIndex))));
     assert_eq!(
-        state.panel_selection,
+        state.worktree_view.panel_selection,
         Some(PanelSelection {
             path: path.clone(),
             basis: Some(DiffBasis::HeadToIndex)
@@ -19174,12 +19180,33 @@ fn source_control_selection_tracks_comparison_changes_for_the_same_file() {
     );
     state.select_file(&key, Some((path.as_path(), None)));
     assert_eq!(
-        state.panel_selection,
+        state.worktree_view.panel_selection,
         Some(PanelSelection { path, basis: None })
     );
 
     state.select_file(&key, None);
-    assert_eq!(state.panel_selection, None);
+    assert_eq!(state.worktree_view.panel_selection, None);
+}
+
+#[test]
+fn a_file_opened_in_another_worktree_leaves_the_panels_selection() {
+    let mut state = SidebarState::default();
+    assert!(state.sync_active_worktree(&panel_model(), &focus_on(&main_key())));
+    let open = |key| SidebarAction::OpenChange {
+        key,
+        path: repo_path("src/app.rs"),
+        area: ChangeArea::Unstaged,
+    };
+    state.apply(&open(fix_key()));
+    assert_eq!(state.worktree_view.panel_selection, None);
+    state.apply(&open(main_key()));
+    assert_eq!(
+        state.worktree_view.panel_selection,
+        Some(PanelSelection {
+            path: repo_path("src/app.rs"),
+            basis: Some(DiffBasis::IndexToWorktree),
+        })
+    );
 }
 
 #[test]
@@ -19230,7 +19257,7 @@ fn rebinding_scopes_panel_drafts_and_restores_the_worktrees_commit_draft() {
         "",
         "a commit message is written for the tree it will be committed to"
     );
-    assert!(state.expanded_directories.is_empty());
+    assert!(state.worktree_view.expanded_directories.is_empty());
     assert!(
         state.pending_discard().is_none(),
         "a confirmation counted against the worktree that was left must not be answerable"
@@ -19247,6 +19274,53 @@ fn rebinding_scopes_panel_drafts_and_restores_the_worktrees_commit_draft() {
     );
     assert!(state.sync_active_worktree(&model, &focus_on(&fix_key())));
     assert_eq!(state.commit_message(), "Sibling subject\n\nSibling body");
+}
+
+/// Going back to a worktree finds its panel as it was left, except for what
+/// asked to act on it, and a deleted one leaves nothing behind.
+#[test]
+fn going_back_to_a_worktree_finds_its_panel_as_it_was_left() {
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    let key = main_key();
+    for action in [
+        SidebarAction::SetChangesTab {
+            key: key.clone(),
+            tab: ChangesTab::History,
+        },
+        SidebarAction::ToggleSection {
+            key: key.clone(),
+            section: PanelSection::Untracked,
+        },
+        SidebarAction::FilesQueryChanged {
+            key: key.clone(),
+            query: "sidebar".into(),
+        },
+        SidebarAction::ToggleDirectory {
+            key: key.clone(),
+            path: repo_path("src"),
+        },
+        SidebarAction::RequestAbortOperation {
+            key: key.clone(),
+            kind: OperationKind::Rebase,
+        },
+    ] {
+        state.apply(&action);
+    }
+    state.select_file(&key, Some((Path::new("src/app.rs"), None)));
+    assert!(state.pending_git_confirmation().is_some());
+    let left = state.worktree_view.clone();
+
+    assert!(state.sync_active_worktree(&model, &focus_on(&fix_key())));
+    assert_eq!(state.worktree_view, WorktreeView::default());
+    assert!(state.sync_active_worktree(&model, &focus_on(&key)));
+    assert_eq!(state.worktree_view, left);
+    assert!(state.pending_git_confirmation().is_none());
+
+    assert!(state.sync_active_worktree(&model, &focus_on(&fix_key())));
+    state.forget_worktree(&key.canonical_path);
+    assert!(state.sync_active_worktree(&model, &focus_on(&key)));
+    assert_eq!(state.worktree_view, WorktreeView::default());
 }
 
 #[test]
@@ -19880,7 +19954,7 @@ fn the_git_tab_strip_offers_every_view_it_is_not_already_showing() {
     let model = panel_model();
     let mut state = panel_state(&model);
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         let published = frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false));
         let offered: Vec<ChangesTab> = published
             .iter()
@@ -19963,7 +20037,7 @@ fn the_standalone_changes_panel_is_always_the_working_tree() {
     let model = panel_model();
     let mut state = panel_state(&model);
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         let published = frame_enter_presses(
             &renderer,
             worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Changes, true),
@@ -20015,7 +20089,7 @@ fn the_list_mode_toggle_follows_the_view_it_arranges() {
     let model = panel_model();
     let mut state = panel_state(&model);
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         let modes: Vec<FileListMode> =
             frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false))
                 .into_iter()
@@ -20032,7 +20106,7 @@ fn the_list_mode_toggle_follows_the_view_it_arranges() {
         };
         assert_eq!(modes, expected, "{tab:?}");
     }
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     state.apply(&SidebarAction::SetChangeListMode {
         key: main_key(),
         mode: FileListMode::Tree,
@@ -20159,7 +20233,7 @@ fn uploads_do_not_require_a_commit_subject_and_keep_their_guards() {
             .any(|action| matches!(action, SidebarAction::Push { .. }))
     };
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         for width in [240.0, 380.0] {
             let actions = frame_enter_presses_at_width(
                 &renderer,
@@ -20327,7 +20401,7 @@ fn a_clean_worktree_draws_no_commit_box() {
     clean.status.entries.clear();
     model.source_control = Some(SourceControlModel::ready(main_key(), &clean));
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     let names = accessible_names(&renderer, git_panel(&model, &state, 380.0, false));
     for absent in ["Commit subject", "Commit", "Amend"] {
         assert!(
@@ -20356,7 +20430,7 @@ fn a_clean_worktree_draws_no_commit_box() {
     };
     assert!(actions.contains(&amend), "{actions:?}");
     let mut amending = panel_state(&model);
-    amending.changes_tab = ChangesTab::Changes;
+    amending.worktree_view.changes_tab = ChangesTab::Changes;
     amending.apply(&amend);
     let names = accessible_names(&renderer, git_panel(&model, &amending, 380.0, false));
     assert!(
@@ -20619,8 +20693,8 @@ fn a_stopped_folder_search_says_how_far_it_searched() {
         );
         let model = panel_model().with_source_control(Some(source));
         let mut state = panel_state(&model);
-        state.files_filter_open = true;
-        state.files_query = "note".into();
+        state.worktree_view.files_filter_open = true;
+        state.worktree_view.files_query = "note".into();
         laid_out_texts(
             worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Files, false),
             Size::new(380.0, 4000.0),
@@ -20674,8 +20748,8 @@ fn a_folder_search_does_not_report_no_matches_while_waiting_for_its_results() {
     source.set_reloading(true);
     let model = panel_model().with_source_control(Some(source));
     let mut state = panel_state(&model);
-    state.files_filter_open = true;
-    state.files_query = "note".into();
+    state.worktree_view.files_filter_open = true;
+    state.worktree_view.files_query = "note".into();
     let texts = laid_out_texts(
         worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Files, false),
         Size::new(380.0, 4000.0),
@@ -20744,7 +20818,8 @@ fn a_folder_has_no_git_chrome() {
     assert_eq!(header(&loading).2, Some("Loading folder…"));
 
     let renderer = headless_renderer();
-    let failed = SourceControlModel::failed_folder(main_key(), "Permission denied");
+    let mut failed = SourceControlModel::loading_folder(main_key());
+    failed.read_failed("Permission denied");
     let model = panel_model().with_source_control(Some(failed));
     let state = panel_state(&model);
     let names = accessible_names(
@@ -20763,6 +20838,43 @@ fn a_folder_has_no_git_chrome() {
             .any(|name| name.starts_with("Couldn’t read this worktree")),
         "{names:?}"
     );
+}
+
+/// One read that fails, as when a device drops for a moment, says so above the
+/// rows an earlier one left.
+#[test]
+fn a_failed_refresh_keeps_the_rows_and_says_so() {
+    let renderer = headless_renderer();
+    let names = |source: &SourceControlModel| {
+        let model = panel_model().with_source_control(Some(source.clone()));
+        let state = panel_state(&model);
+        accessible_names(
+            &renderer,
+            worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Changes, false),
+        )
+    };
+    let mut source = source_control();
+    let read = names(&source);
+    source.set_reloading(true);
+    source.read_failed("The device is unreachable");
+    assert!(!source.is_reloading());
+    assert_eq!(source.failure(), Some("The device is unreachable"));
+
+    let failed = names(&source);
+    let at = failed
+        .iter()
+        .position(|name| name.starts_with("Couldn’t refresh this worktree"))
+        .unwrap_or_else(|| panic!("{failed:?}"));
+    assert_eq!(failed[at + 1], "Try again");
+    // The button's label is a node of its own, among the rows' labels.
+    let mut rest = failed;
+    rest.remove(at);
+    rest.retain(|name| name != "Try again");
+    assert_eq!(rest, read, "the rows stay");
+
+    source.read_unchanged(None);
+    assert_eq!(source.failure(), None);
+    assert_eq!(names(&source), read);
 }
 
 /// A folder project's filter is answered by reading the folder again, so
@@ -20807,7 +20919,7 @@ fn committing_is_offered_only_by_the_working_tree_view() {
         message: "a message".into(),
     });
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         let commits = frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false))
             .iter()
             .any(|action| matches!(action, SidebarAction::Commit { .. }));
@@ -20829,7 +20941,7 @@ fn commit_takes_everything_while_nothing_is_staged() {
         let model = panel_model()
             .with_source_control(Some(SourceControlModel::ready(main_key(), snapshot)));
         let mut state = panel_state(&model);
-        state.changes_tab = ChangesTab::Changes;
+        state.worktree_view.changes_tab = ChangesTab::Changes;
         state.apply(&SidebarAction::CommitMessageChanged {
             key: main_key(),
             message: "a message".into(),
@@ -20902,7 +21014,7 @@ fn every_change_group_folds_away_its_rows() {
     let renderer = headless_renderer();
     let model = panel_model();
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     for section in PanelSection::ALL {
         assert!(
             state.section_expanded(section),
@@ -20954,7 +21066,7 @@ fn no_panel_command_is_pressable_while_a_dialog_is_open() {
         project.github_ready = true;
     }
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
 
     // The Changes view contains index mutations; History and Branch are
     // separate views with their own commands, and each must stand down.
@@ -20974,7 +21086,7 @@ fn no_panel_command_is_pressable_while_a_dialog_is_open() {
              press, and do nothing. It published {gated:?}"
     );
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         let gated = frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, true));
         assert!(
             gated.is_empty(),
@@ -21168,7 +21280,7 @@ fn operation_panel(snapshot: &RepositorySnapshot) -> (SidebarModel, SidebarState
     let source = SourceControlModel::ready(main_key(), snapshot);
     let model = panel_model().with_source_control(Some(source));
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     (model, state)
 }
 
@@ -22305,7 +22417,7 @@ fn inspector_panels_are_as_tall_as_their_content_and_never_scroll_themselves() {
     let model = panel_model();
     let mut state = panel_state(&model);
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         let panel = git_inspector_panel(&model, &state, false);
         let (scrollables, height) = scrollables_and_height(&renderer, panel.body);
         assert_eq!(scrollables, 0, "{tab:?}");
@@ -22316,7 +22428,7 @@ fn inspector_panels_are_as_tall_as_their_content_and_never_scroll_themselves() {
     assert_eq!(scrollables, 0);
     assert!(height > 0.0 && height < 2_000.0, "Files is {height} tall");
     // The full-height panels keep scrolling their rows themselves.
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     let (scrollables, _) =
         scrollables_and_height(&renderer, git_panel(&model, &state, 380.0, false));
     assert_eq!(scrollables, 1);
@@ -22330,7 +22442,7 @@ fn inspector_panels_split_out_their_title_and_controls() {
     let renderer = headless_renderer();
     let model = panel_model();
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     let git = git_inspector_panel(&model, &state, false);
     assert_eq!(
         git.title.as_ref().map(|(title, _)| title.as_str()),
@@ -22411,7 +22523,7 @@ fn files_filter_toggle_uses_filter_icon_and_keeps_labels() {
         "{closed_names:?}"
     );
 
-    state.files_filter_open = true;
+    state.worktree_view.files_filter_open = true;
     let open = files_inspector_panel(&model, &state, false);
     let open_names = accessible_names(&renderer, widget::row::with_children(open.controls).into());
     assert!(
@@ -22493,7 +22605,7 @@ fn the_inspector_commit_box_heads_the_uncommitted_view_only() {
     let model = panel_model();
     let mut state = panel_state(&model);
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         let body = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
         let commit = body.iter().position(|name| name == "Commit subject");
         assert_eq!(
@@ -22517,7 +22629,7 @@ fn the_inspector_commit_box_heads_the_uncommitted_view_only() {
     let mut clean = snapshot();
     clean.status.entries.clear();
     clean_model.source_control = Some(SourceControlModel::ready(main_key(), &clean));
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     let body = accessible_names(
         &renderer,
         git_inspector_panel(&clean_model, &state, false).body,
@@ -22538,7 +22650,7 @@ fn the_inspector_offers_no_branch_view_on_the_base_branch() {
     let mut model = panel_model();
     model.source_control.as_mut().unwrap().branch_changes = BranchChanges::OnBase;
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Branch;
+    state.worktree_view.changes_tab = ChangesTab::Branch;
     let body = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
     assert!(
         !body
@@ -22600,7 +22712,7 @@ fn the_inspector_git_views_are_named_pills() {
     let renderer = headless_renderer();
     let model = panel_model();
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     assert_eq!(ChangesTab::Changes.label(), "Uncommitted");
     let names = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
     assert!(
@@ -22632,7 +22744,7 @@ fn the_inspector_git_views_are_named_pills() {
 fn a_summary_and_the_pill_beneath_it_count_the_changes_once() {
     let model = panel_model();
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     let source = model.source_control.as_ref();
     let count = source.unwrap().change_count_label.clone().unwrap();
     let counts = |panel: InspectorPanel<'_>| {
@@ -23740,6 +23852,8 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
     use std::time::{Duration, Instant};
 
     let deep_dir = "some/deeply/nested/dir";
+    // Its row shows only what `some` above it leaves out, and is named in full.
+    let deep_folder = format!("Folder {deep_dir}");
     let deep_file = "some/deeply/nested/dir/very_long_distinguishing_name.rs";
     let sibling_file = "some/sibling.rs";
     let rename_old = "old/deep/before.rs";
@@ -23909,7 +24023,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
 
     // Changes tab — tree mode (nested compact folder + all four groups + rename).
     for (button_name, expected) in [
-        ("Folder deeply/nested/dir".to_owned(), deep_dir.to_owned()),
+        (deep_folder.clone(), deep_dir.to_owned()),
         (format!("M {deep_file}"), deep_file.to_owned()),
         (format!("R {rename_label}"), rename_label.clone()),
         (
@@ -23942,7 +24056,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
             .map(|(_, description)| description.as_str())
             .unwrap_or_else(|| panic!("missing a11y node {name:?}"))
     };
-    assert_eq!(description_of("Folder deeply/nested/dir"), "");
+    assert_eq!(description_of(&deep_folder), "");
     assert_eq!(
         description_of(&format!("M {deep_file}")),
         "Space stages it, Delete discards its changes"
@@ -23965,9 +24079,9 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
         key: main_key(),
         mode: FileListMode::Tree,
     });
-    state.changes_tab = ChangesTab::Branch;
+    state.worktree_view.changes_tab = ChangesTab::Branch;
     for (button_name, expected) in [
-        ("Folder deeply/nested/dir".to_owned(), deep_dir.to_owned()),
+        (deep_folder.clone(), deep_dir.to_owned()),
         (deep_file.to_owned(), deep_file.to_owned()),
         (rename_label.clone(), rename_label.clone()),
     ] {
@@ -23977,7 +24091,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
     }
     let branch_descriptions =
         accessible_descriptions(&renderer, git_panel(&model, &state, 380.0, false));
-    for name in ["Folder deeply/nested/dir".to_owned(), deep_file.to_owned()] {
+    for name in [deep_folder, deep_file.to_owned()] {
         let (_, desc) = branch_descriptions
             .iter()
             .find(|(label, _)| label == &name)
@@ -23986,7 +24100,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
     }
 
     // History tab — commit file rows (normal + rename).
-    state.changes_tab = ChangesTab::History;
+    state.worktree_view.changes_tab = ChangesTab::History;
     for expected in [deep_file, rename_label.as_str()] {
         let (tip, open) = hover_row(git_panel(&model, &state, 380.0, false), expected);
         assert_eq!(open, 1, "commit row {expected}");
@@ -24118,4 +24232,147 @@ fn a_change_row_shows_only_one_tooltip_between_its_path_and_hover_actions() {
         "on Discard action"
     );
     assert_eq!(rest(on_row), (Some(path.to_owned()), 1), "back on the row");
+}
+
+#[test]
+fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Operation, operation},
+    };
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Rectangle, Size, keyboard, mouse};
+
+    #[derive(Debug, Clone)]
+    enum Out {
+        Sidebar(SidebarAction),
+        Outer,
+    }
+
+    #[derive(Default)]
+    struct Focused(Option<widget::Id>);
+    impl Operation for Focused {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let previous = RepoPath::parse(Path::new("other.txt")).unwrap();
+    let source = SourceControlModel::directory(main_key(), &[previous]);
+    let model = panel_model().with_source_control(Some(source));
+    let mut state = panel_state(&model);
+    state.worktree_view.files_filter_open = true;
+    state.worktree_view.files_query = "note".into();
+    let id = files_filter_focus_id(&main_key());
+    fn wrap<'a>(
+        model: &'a SidebarModel,
+        state: &'a SidebarState,
+        modal_open: bool,
+    ) -> Element<'a, Out> {
+        crate::interaction::focused_unclaimed_key(
+            worktree_sidebar(model, state, 380.0, modal_open, WorktreePanel::Files, false)
+                .map(Out::Sidebar),
+            |event| crate::ui_controls::is_escape(event).then_some(Out::Outer),
+        )
+    }
+    let size = Size::new(380.0, 600.0);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+
+    let cache = {
+        let mut ui = UserInterface::build(
+            wrap(&model, &state, false),
+            size,
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus::<()>(id.clone()),
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Out::Sidebar(SidebarAction::FilesQueryChanged { key, query })]
+                    if *key == main_key() && query.is_empty()
+            ),
+            "{messages:?}"
+        );
+        let mut focused = Focused::default();
+        ui.operate(&renderer, &mut focused);
+        assert_eq!(focused.0, Some(id.clone()));
+        ui.into_cache()
+    };
+
+    state.apply(&SidebarAction::FilesQueryChanged {
+        key: main_key(),
+        query: String::new(),
+    });
+    {
+        let mut ui = UserInterface::build(wrap(&model, &state, false), size, cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Out::Outer]),
+            "empty Escape should propagate: {messages:?}"
+        );
+    }
+
+    // While a modal is open, Escape must not clear the filter beneath it.
+    state.worktree_view.files_query = "note".into();
+    {
+        let mut ui = UserInterface::build(
+            wrap(&model, &state, true),
+            size,
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(&renderer, &mut operation::focusable::focus::<()>(id));
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Out::Outer]),
+            "modal_open Escape should propagate: {messages:?}"
+        );
+    }
 }
