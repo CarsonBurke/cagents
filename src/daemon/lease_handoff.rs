@@ -45,10 +45,7 @@ pub(crate) fn observe_owner(
     let Owner {
         proof,
         pid: expected,
-    } = {
-        let _publish = read_owner_publish_guard(&paths.lock)?;
-        read_lock_metadata_while_held(&mut lock)?
-    };
+    } = read_lock_metadata_while_held(&mut lock)?;
     let (owner, process) = crate::daemon::lease_owner_process(&paths.lock, &proof)?;
     if owner != expected {
         return Err(io::Error::other("daemon lease owner changed").into());

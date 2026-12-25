@@ -501,7 +501,7 @@ impl HostLease {
                 && recorded_owner_exited(lock)
         };
         let mut shared_probe_since = None;
-        let (lock, maintenance, publishing, lock_created) = loop {
+        let (lock, maintenance, lock_created) = loop {
             // Sharing the inventory description must not let startup publish
             // its PID while the updater is reading or converting the stopped
             // store. A wait releases it, so maintenance is not held off.
@@ -523,8 +523,8 @@ impl HostLease {
                     .read(true)
                     .write(true)
                     // Do not erase a live daemon's metadata before the lock is
-                    // acquired. The writer truncates after exclusive ownership
-                    // is proven.
+                    // acquired. The writer overwrites in place after exclusive
+                    // ownership is proven.
                     .truncate(false)
                     .mode(PRIVATE_FILE_MODE)
                     .custom_flags(LOCK_OPEN_FLAGS)
@@ -539,28 +539,11 @@ impl HostLease {
                 return Err(io::Error::last_os_error().into());
             }
             lock.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
-            // Fast-fail against a live exclusive owner before touching
-            // `cagentsd.owner.lock`, so competing starts do not contend with
-            // active status readers. Re-check exclusivity after `copies_closing`
-            // in case the predecessor released the lease during the probe.
-            if giver.is_none()
-                && instance::exclusive_lock_is_held(&lock)?
-                && !copies_closing(&lock, false)
-                && instance::exclusive_lock_is_held(&lock)?
-            {
-                return Err(PlatformError::AlreadyRunning {
-                    path: paths.socket.clone(),
-                });
-            }
-            // Fence concurrent lock readers before taking `cagentsd.lock`, so
-            // they never observe the predecessor's dead PID or a truncated
-            // record while this daemon finishes acquiring and publishing.
-            let publishing = owner_publish_guard(&paths.lock)?;
             let waiting = match try_inventory_lease(&lock, || {
                 giver.is_none() && copies_closing(&lock, false)
             })? {
                 InventoryLeaseAttempt::Acquired => {
-                    break (lock, maintenance, publishing, lock_created);
+                    break (lock, maintenance, lock_created);
                 }
                 InventoryLeaseAttempt::WaitForCopies => LeaseWait::InheritedLock,
                 InventoryLeaseAttempt::SharedProbe
@@ -577,7 +560,7 @@ impl HostLease {
                     });
                 }
             };
-            drop((lock, publishing, maintenance));
+            drop((lock, maintenance));
             wait(waiting);
         };
         // Holding the lease, only the predecessor's copies can still listen.
@@ -630,7 +613,6 @@ impl HostLease {
             }
         };
         write_lock_owner_bytes(&lock, &record)?;
-        drop(publishing);
         drop(maintenance);
         Ok(Self {
             socket_path: paths.socket.clone(),
@@ -834,98 +816,18 @@ fn store_maintenance_guard(
     })
 }
 
-const LOCK_METADATA_EOF_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
-const OWNER_PUBLISH_POLL: std::time::Duration = std::time::Duration::from_millis(2);
-#[cfg(any(feature = "host", feature = "test-support"))]
-const OWNER_PUBLISH_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-/// Exceeds `PREDECESSOR_COPY_GRACE` (5s) with margin for stale-socket recovery
-/// and syncing the owner record.
-const OWNER_PUBLISH_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const LOCK_METADATA_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(25);
+const LOCK_METADATA_RETRY_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 
-fn owner_publish_lock_path(lock_path: &Path) -> PathBuf {
-    lock_path.with_file_name("cagentsd.owner.lock")
-}
-
-/// Held exclusively by a starting daemon or standing-in supervisor while
-/// acquiring `cagentsd.lock` and publishing its owner record.
-#[cfg(any(feature = "host", feature = "test-support"))]
-pub(crate) fn owner_publish_guard(
-    lock_path: &Path,
-) -> Result<crate::instance::OwnedLock, PlatformError> {
-    let path = owner_publish_lock_path(lock_path);
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .mode(PRIVATE_FILE_MODE)
-        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
-        .open(&path)?;
-    validate_lock_file(&path, &file.metadata()?, current_uid())?;
-    file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
-    let deadline = std::time::Instant::now() + OWNER_PUBLISH_ACQUIRE_TIMEOUT;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(crate::instance::OwnedLock::held(file)),
-            Err(fs::TryLockError::WouldBlock) => {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out waiting for daemon lock metadata readers",
-                    )
-                    .into());
-                }
-                std::thread::sleep(OWNER_PUBLISH_POLL.min(remaining));
-            }
-            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
-        }
-    }
-}
-
-/// Waits out any in-progress daemon owner publication and holds a shared lock
-/// while reading `cagentsd.lock`. Never creates the file.
-fn read_owner_publish_guard(
-    lock_path: &Path,
-) -> Result<Option<crate::instance::OwnedLock>, PlatformError> {
-    let path = owner_publish_lock_path(lock_path);
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
-        .open(&path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    validate_lock_file(&path, &file.metadata()?, current_uid())?;
-    let deadline = std::time::Instant::now() + OWNER_PUBLISH_READ_TIMEOUT;
-    loop {
-        match file.try_lock_shared() {
-            Ok(()) => return Ok(Some(crate::instance::OwnedLock::held(file))),
-            Err(fs::TryLockError::WouldBlock) => {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out waiting for daemon lock metadata publication",
-                    )
-                    .into());
-                }
-                std::thread::sleep(OWNER_PUBLISH_POLL.min(remaining));
-            }
-            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
-        }
-    }
-}
-
-/// Reads `cagentsd.lock` metadata from offset 0, briefly retrying EOF while
-/// `lock` remains held (covering unguarded `write_lock_owner_bytes` callers
-/// while still failing with `LockMetadata` on a permanently empty held lock).
+/// Reads `cagentsd.lock` metadata from offset 0, briefly retrying EOF and JSON
+/// syntax errors while `lock` remains held (covering older versions that
+/// truncate before rewriting and transient in-place rewrite tearing, while
+/// still failing with `LockMetadata` on a permanently empty or damaged held
+/// lock).
 fn read_lock_metadata_while_held<T: serde::de::DeserializeOwned>(
     lock: &mut File,
 ) -> Result<T, PlatformError> {
-    read_lock_metadata_while_held_with(lock, LOCK_METADATA_EOF_RETRY, std::thread::sleep)
+    read_lock_metadata_while_held_with(lock, LOCK_METADATA_RETRY_TIMEOUT, std::thread::sleep)
 }
 
 fn read_lock_metadata_while_held_with<T: serde::de::DeserializeOwned>(
@@ -933,17 +835,30 @@ fn read_lock_metadata_while_held_with<T: serde::de::DeserializeOwned>(
     timeout: std::time::Duration,
     mut on_retry: impl FnMut(std::time::Duration),
 ) -> Result<T, PlatformError> {
+    use std::os::unix::fs::FileExt;
+
     let deadline = std::time::Instant::now() + timeout;
+    let mut buffer = [0_u8; 4096];
     loop {
-        lock.seek(SeekFrom::Start(0))?;
-        match read_lock_metadata::<T>(&mut *lock) {
+        let parsed = match lock.read_at(&mut buffer, 0) {
+            Ok(length) if length < buffer.len() => {
+                serde_json::from_slice::<T>(&buffer[..length]).map_err(PlatformError::from)
+            }
+            Ok(_) => {
+                lock.seek(SeekFrom::Start(0))?;
+                read_lock_metadata::<T>(&mut *lock)
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        match parsed {
             Ok(metadata) => return Ok(metadata),
-            Err(PlatformError::LockMetadata(error)) if error.is_eof() => {
+            Err(PlatformError::LockMetadata(error)) if error.is_eof() || error.is_syntax() => {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() || !instance::exclusive_lock_is_held(lock)? {
                     return Err(PlatformError::LockMetadata(error));
                 }
-                on_retry(OWNER_PUBLISH_POLL.min(remaining));
+                on_retry(LOCK_METADATA_RETRY_POLL.min(remaining));
             }
             Err(error) => return Err(error),
         }
@@ -1266,35 +1181,38 @@ fn next_turn(lock: &File, boot: &BootId) -> DaemonTurn {
 /// and the turn stay those of the daemon that ended, which the next one counts
 /// on from.
 #[cfg(feature = "host")]
-pub fn stand_in_for_daemon(lock: &File, lock_path: &Path) -> io::Result<()> {
+pub fn stand_in_for_daemon(lock: &File) -> io::Result<()> {
     #[derive(Deserialize)]
     struct Ended {
         proof: HostSessionProof,
         turn: DaemonTurn,
     }
-    let named = match fs::symlink_metadata(lock_path) {
-        Ok(named) => named,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let held = lock.metadata()?;
-    if !named.is_file() || (held.dev(), held.ino()) != (named.dev(), named.ino()) {
-        return Ok(());
-    }
-    validate_lock_file(lock_path, &held, current_uid()).map_err(io::Error::other)?;
-    let _publishing = owner_publish_guard(lock_path).map_err(io::Error::other)?;
     let Ended { proof, turn } = serde_json::from_slice(&lease_handoff::read_owner_bytes(lock)?)?;
     write_lock_owner_bytes(lock, &lock_owner_bytes(std::process::id(), &proof, turn)?)
 }
 
-/// Keep the inode and the single JSON record legacy readers expect. If the
-/// writer dies after truncation, the file contains a prefix of these bytes.
+/// Keep the inode and the single JSON record legacy readers expect. Overwrite
+/// in place in one write (padding with ASCII spaces when shrinking) before
+/// trimming with `set_len`, so concurrent readers observe either the old
+/// record or the new record (possibly with trailing spaces) rather than a
+/// 0-byte truncated file or trailing bytes from the prior record.
 #[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
 pub(crate) fn write_lock_owner_bytes(lock: &File, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
 
-    lock.set_len(0)?;
-    lock.write_all_at(bytes, 0)?;
+    const MAX_IN_PLACE_PAD: usize = 16 * 1024;
+    let old_len = usize::try_from(lock.metadata()?.len())
+        .unwrap_or(usize::MAX)
+        .min(MAX_IN_PLACE_PAD);
+    if old_len > bytes.len() {
+        let mut padded = Vec::with_capacity(old_len);
+        padded.extend_from_slice(bytes);
+        padded.resize(old_len, b' ');
+        lock.write_all_at(&padded, 0)?;
+    } else {
+        lock.write_all_at(bytes, 0)?;
+    }
+    lock.set_len(bytes.len() as u64)?;
     lock.sync_data()
 }
 
@@ -1304,8 +1222,8 @@ struct StoredLockMetadata {
 }
 
 /// Reads the PID currently recorded in the held daemon lock beside `socket`,
-/// waiting out any in-progress owner publication. Returns `Ok(None)` when the
-/// lock is absent or unheld.
+/// riding out transient truncation or partial writes from older versions.
+/// Returns `Ok(None)` when the lock is absent or unheld.
 pub(crate) fn locked_owner_pid_at(socket: &Path) -> Result<Option<u32>, PlatformError> {
     let lock_path = socket.with_file_name("cagentsd.lock");
     let mut lock = match OpenOptions::new()
@@ -1321,13 +1239,7 @@ pub(crate) fn locked_owner_pid_at(socket: &Path) -> Result<Option<u32>, Platform
     if !instance::exclusive_lock_is_held(&lock)? {
         return Ok(None);
     }
-    let publish = read_owner_publish_guard(&lock_path)?;
-    if !instance::exclusive_lock_is_held(&lock)? {
-        return Ok(None);
-    }
-    let result = read_lock_metadata_while_held::<StoredLockMetadata>(&mut lock);
-    drop(publish);
-    let stored = match result {
+    let stored: StoredLockMetadata = match read_lock_metadata_while_held(&mut lock) {
         Ok(stored) => stored,
         Err(error) => {
             if !instance::exclusive_lock_is_held(&lock)? {
@@ -1359,21 +1271,13 @@ pub fn daemon_process_alive_at(paths: &RuntimePaths) -> Result<bool, PlatformErr
     if !instance::exclusive_lock_is_held(&lock)? {
         return Ok(false);
     }
-    let stored: StoredLockMetadata = {
-        let publish = read_owner_publish_guard(&paths.lock)?;
-        if !instance::exclusive_lock_is_held(&lock)? {
-            return Ok(false);
-        }
-        let result = read_lock_metadata_while_held(&mut lock);
-        drop(publish);
-        match result {
-            Ok(stored) => stored,
-            Err(error) => {
-                if !instance::exclusive_lock_is_held(&lock)? {
-                    return Ok(false);
-                }
-                return Err(error);
+    let stored: StoredLockMetadata = match read_lock_metadata_while_held(&mut lock) {
+        Ok(stored) => stored,
+        Err(error) => {
+            if !instance::exclusive_lock_is_held(&lock)? {
+                return Ok(false);
             }
+            return Err(error);
         }
     };
     if stored.pid <= 1 {
@@ -1473,10 +1377,7 @@ pub(crate) fn serving_pid(paths: &RuntimePaths) -> Result<u32, PlatformError> {
         .custom_flags(LOCK_OPEN_FLAGS)
         .open(&paths.lock)?;
     validate_lock_file(&paths.lock, &lock.metadata()?, current_uid())?;
-    let metadata: Metadata = {
-        let _publish = read_owner_publish_guard(&paths.lock)?;
-        read_lock_metadata_while_held(&mut lock)?
-    };
+    let metadata: Metadata = read_lock_metadata_while_held(&mut lock)?;
     open_validated_pidfd(&lock, metadata.pid)?;
     Ok(metadata.pid)
 }
@@ -1552,21 +1453,13 @@ pub fn lease_owner_process(
     if error.kind() != io::ErrorKind::WouldBlock {
         return Err(error.into());
     }
-    let metadata: RecoveryMetadata = {
-        let publish = read_owner_publish_guard(lock_path)?;
-        if !instance::exclusive_lock_is_held(&lock)? {
-            return Err(io::Error::other("daemon ownership is not held").into());
-        }
-        let result = read_lock_metadata_while_held(&mut lock);
-        drop(publish);
-        match result {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                if !instance::exclusive_lock_is_held(&lock)? {
-                    return Err(io::Error::other("daemon ownership is not held").into());
-                }
-                return Err(error);
+    let metadata: RecoveryMetadata = match read_lock_metadata_while_held(&mut lock) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            if !instance::exclusive_lock_is_held(&lock)? {
+                return Err(io::Error::other("daemon ownership is not held").into());
             }
+            return Err(error);
         }
     };
     if !proof.is_complete() || metadata.proof != *proof || read_boot_id()? != proof.boot_id {
@@ -1687,10 +1580,7 @@ fn restart_target_at(paths: &RuntimePaths) -> Result<Option<RestartTarget>, Plat
     let Some(_discovered) = daemon_pidfd_from_lock(&mut lock, paths)? else {
         return Ok(None);
     };
-    let metadata: Metadata = {
-        let _publish = read_owner_publish_guard(&paths.lock)?;
-        read_lock_metadata_while_held(&mut lock)?
-    };
+    let metadata: Metadata = read_lock_metadata_while_held(&mut lock)?;
     let process = open_validated_pidfd(&lock, metadata.pid)?;
     if lease_owner(&paths.lock, &metadata.proof)? != metadata.pid {
         return Err(io::Error::other("daemon ownership changed while opening confirmation").into());
@@ -1813,45 +1703,22 @@ fn daemon_pidfd_from_lock(
     if lock_error.kind() != io::ErrorKind::WouldBlock {
         return Err(lock_error.into());
     }
-    let stored: StoredLockMetadata = {
-        let mut retried = false;
-        loop {
-            let publish = read_owner_publish_guard(&paths.lock)?;
-            let result = if instance::exclusive_lock_is_held(lock)? {
-                Some(read_lock_metadata_while_held(lock))
-            } else {
-                None
-            };
-            drop(publish);
-            match result {
-                Some(Ok(stored)) => break stored,
-                other => {
-                    // SAFETY: lock owns a live descriptor and flock takes scalar values.
-                    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0
-                    {
-                        let recovery = recover_stale_socket_under_current_lock(lock, paths);
-                        // SAFETY: this descriptor owns the lock acquired above.
-                        let _ = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
-                        recovery?;
-                        return Ok(None);
-                    }
-                    let retry_error = io::Error::last_os_error();
-                    if retry_error.kind() != io::ErrorKind::WouldBlock {
-                        return Err(retry_error.into());
-                    }
-                    match other {
-                        Some(Err(error)) => return Err(error),
-                        None if !retried => retried = true,
-                        None => {
-                            return Err(io::Error::other(
-                                "daemon lock ownership changed while reading metadata",
-                            )
-                            .into());
-                        }
-                        Some(Ok(_)) => unreachable!(),
-                    }
-                }
+    let stored: StoredLockMetadata = match read_lock_metadata_while_held(lock) {
+        Ok(stored) => stored,
+        Err(error) => {
+            // SAFETY: lock owns a live descriptor and flock takes scalar values.
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                let recovery = recover_stale_socket_under_current_lock(lock, paths);
+                // SAFETY: this descriptor owns the lock acquired above.
+                let _ = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+                recovery?;
+                return Ok(None);
             }
+            let retry_error = io::Error::last_os_error();
+            if retry_error.kind() != io::ErrorKind::WouldBlock {
+                return Err(retry_error.into());
+            }
+            return Err(error);
         }
     };
     open_daemon_pidfd_or_recover(lock, paths, stored.pid)

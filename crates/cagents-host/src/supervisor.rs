@@ -352,10 +352,10 @@ impl Kept {
     }
 
     /// Has the lease name this process until the next daemon has it.
-    fn stand_in(&self, lock_path: &Path) {
+    fn stand_in(&self) {
         // The last daemon may have ended while it wrote its record. Then this
         // process can only be stopped by its own number.
-        if let Err(error) = daemon::stand_in_for_daemon(&self.lock, lock_path) {
+        if let Err(error) = daemon::stand_in_for_daemon(&self.lock) {
             eprintln!("cagentsd supervisor: stand in for the daemon: {error}");
         }
     }
@@ -574,7 +574,6 @@ fn supervise() -> io::Result<()> {
     };
     let mut place = Place {
         kept,
-        lock_path: lock,
         program: None,
         arguments: serving.arguments,
         back: None,
@@ -626,11 +625,11 @@ fn supervise() -> io::Result<()> {
                     "{UNSERVED_LIMIT} daemons in a row ended before they had started"
                 )));
             };
-            place.kept.stand_in(&place.lock_path);
+            place.kept.stand_in();
             let undisturbed = pause.min(UNDISTURBED);
             thread::sleep(undisturbed);
             place.kept.await_client(pause - undisturbed)?;
-            if !place.kept.is_current(&place.lock_path)? {
+            if !place.kept.is_current(&lock)? {
                 return Ok(());
             }
             match Service::start(place.program.as_deref(), &place.arguments) {
@@ -657,7 +656,6 @@ fn supervise() -> io::Result<()> {
 /// What a daemon has while it serves, for the one after it.
 struct Place {
     kept: Kept,
-    lock_path: PathBuf,
     /// `None` for the supervisor's own.
     program: Option<PathBuf>,
     arguments: Vec<String>,
@@ -1037,7 +1035,7 @@ impl Service {
                 return Ok(Some(Outcome::Settled));
             }
         };
-        place.kept.stand_in(&place.lock_path);
+        place.kept.stand_in();
         new.go(
             Go {
                 replaces,

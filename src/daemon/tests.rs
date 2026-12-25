@@ -2150,115 +2150,195 @@ fn handoff_survives_cli_forwarding_and_successor_exit_without_leaking_to_childre
 
 #[cfg(feature = "host")]
 #[test]
-fn concurrent_readers_wait_out_stale_pid_and_truncation_during_host_lease_acquire() {
-    use std::{sync::mpsc, time::Duration};
+fn concurrent_reader_never_sees_eof_or_parse_error_during_varying_length_rewrites() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    #[derive(Deserialize)]
+    struct Metadata {
+        pid: u32,
+        proof: HostSessionProof,
+    }
 
     let root = tempdir().unwrap();
     let paths = paths(root.path().join("runtime"));
     prepare_runtime_directory(&paths.directory).unwrap();
 
-    let mut dead = std::process::Command::new("true").spawn().unwrap();
-    let dead_pid = dead.id();
-    assert!(dead.wait().unwrap().success());
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(PRIVATE_FILE_MODE)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(&paths.lock)
+        .unwrap();
+    let held = instance::owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB).unwrap();
 
-    let mut old_proof = proof();
-    old_proof.boot_id = read_boot_id().unwrap();
-    let mut new_proof = old_proof.clone();
-    new_proof.host_incarnation = HostIncarnation::new("new-incarnation");
+    let long_proof = HostSessionProof {
+        host_incarnation: HostIncarnation::new(
+            "long-incarnation-0000000000000000000000000000000000000000",
+        ),
+        ..proof()
+    };
+    let short_proof = HostSessionProof {
+        host_incarnation: HostIncarnation::new("s"),
+        ..proof()
+    };
+    let medium_proof = HostSessionProof {
+        host_incarnation: HostIncarnation::new("medium-incarnation-123456"),
+        ..proof()
+    };
+    let long_record = lock_owner_bytes(9_999_999, &long_proof, DaemonTurn::FIRST).unwrap();
+    let short_record = lock_owner_bytes(42, &short_proof, DaemonTurn::FIRST.next()).unwrap();
+    let medium_record =
+        lock_owner_bytes(123_456, &medium_proof, DaemonTurn::FIRST.next().next()).unwrap();
+    assert!(short_record.len() < medium_record.len());
+    assert!(medium_record.len() < long_record.len());
 
-    fs::write(
-        &paths.lock,
-        lock_owner_bytes(dead_pid, &old_proof, DaemonTurn::FIRST).unwrap(),
-    )
-    .unwrap();
-    fs::set_permissions(&paths.lock, fs::Permissions::from_mode(PRIVATE_FILE_MODE)).unwrap();
+    write_lock_owner_bytes(&held, &long_record).unwrap();
+    assert_eq!(held.metadata().unwrap().len(), long_record.len() as u64);
 
-    let (arrived_tx, arrived_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let writer_paths = paths.clone();
-    let writer_proof = new_proof.clone();
-    let writer = std::thread::spawn(move || {
-        HostLease::acquire_before_owner_write(&writer_paths, &writer_proof, None, |_, _| {
-            arrived_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
-            Ok(())
-        })
-    });
-
-    arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    // `cagentsd.lock` is exclusively held while still naming the dead predecessor.
-    assert!(HostLease::is_held(&paths).unwrap());
-
-    let (alive_tx, alive_rx) = mpsc::channel();
-    let alive_paths = paths.clone();
-    let alive_reader = std::thread::spawn(move || {
-        alive_tx
-            .send(daemon_process_alive_at(&alive_paths))
+    let done = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reader_done = Arc::clone(&done);
+    let reader_reads = Arc::clone(&reads);
+    let lock_path = paths.lock.clone();
+    let expected = [
+        (9_999_999, long_proof.clone()),
+        (42, short_proof.clone()),
+        (123_456, medium_proof.clone()),
+    ];
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let reader_thread = std::thread::spawn(move || {
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+            .open(&lock_path)
             .unwrap();
+        ready_tx.send(()).unwrap();
+        while !reader_done.load(Ordering::Acquire) || reader_reads.load(Ordering::Relaxed) == 0 {
+            let parsed: Metadata = read_lock_metadata_while_held(&mut reader)
+                .expect("concurrent rewrite must never yield EOF or parse error");
+            assert!(
+                expected
+                    .iter()
+                    .any(|(pid, expected_proof)| *pid == parsed.pid
+                        && expected_proof == &parsed.proof),
+                "unexpected lock metadata pid={}",
+                parsed.pid
+            );
+            reader_reads.fetch_add(1, Ordering::Relaxed);
+        }
     });
 
-    let (owner_tx, owner_rx) = mpsc::channel();
-    let owner_lock = paths.lock.clone();
-    let owner_proof = new_proof.clone();
-    let owner_reader = std::thread::spawn(move || {
-        owner_tx
-            .send(lease_owner(&owner_lock, &owner_proof))
-            .unwrap();
-    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    for _ in 0..60 {
+        for record in [
+            &long_record,
+            &short_record,
+            &medium_record,
+            &short_record,
+            &long_record,
+        ] {
+            write_lock_owner_bytes(&held, record).unwrap();
+        }
+    }
+    write_lock_owner_bytes(&held, &short_record).unwrap();
+    assert_eq!(
+        held.metadata().unwrap().len(),
+        short_record.len() as u64,
+        "set_len trims trailing padding after shrinking write"
+    );
 
-    let (exe_tx, exe_rx) = mpsc::channel();
-    let exe_paths = paths.clone();
-    let exe_reader = std::thread::spawn(move || {
-        exe_tx.send(running_executable_at(&exe_paths)).unwrap();
-    });
-
-    // Readers must wait while owner publication is still in flight.
-    assert!(matches!(
-        alive_rx.recv_timeout(Duration::from_millis(25)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ));
-    assert!(matches!(
-        owner_rx.try_recv(),
-        Err(mpsc::TryRecvError::Empty)
-    ));
-    assert!(matches!(exe_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-
-    release_tx.send(()).unwrap();
-    let lease = writer.join().unwrap().unwrap();
-    let alive = alive_rx
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap()
-        .unwrap();
-    let owner = owner_rx
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap()
-        .unwrap();
-    let executable = exe_rx
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap()
-        .unwrap();
-    assert!(alive);
-    assert_eq!(owner, std::process::id());
-    assert!(executable.is_some());
-    alive_reader.join().unwrap();
-    owner_reader.join().unwrap();
-    exe_reader.join().unwrap();
-    drop(lease);
+    done.store(true, Ordering::Release);
+    reader_thread.join().unwrap();
+    assert!(reads.load(Ordering::Relaxed) > 0);
+    drop(held);
 }
 
 #[test]
-fn reader_rides_out_transient_empty_lock_and_preserves_permanent_empty_error() {
-    use std::{
-        os::unix::fs::FileExt,
-        time::{Duration, Instant},
-    };
+fn trailing_spaces_from_interrupted_padded_write_parse_cleanly_while_garbage_is_rejected() {
+    use std::os::unix::fs::FileExt;
+
+    #[derive(Deserialize)]
+    struct Metadata {
+        pid: u32,
+        proof: HostSessionProof,
+    }
 
     let root = tempdir().unwrap();
     let paths = paths(root.path().join("runtime"));
     prepare_runtime_directory(&paths.directory).unwrap();
 
-    // Transiently empty held lock without `cagentsd.owner.lock`: reader rides
-    // out the brief truncation window once the writer populates the record.
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(PRIVATE_FILE_MODE)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(&paths.lock)
+        .unwrap();
+    let held = instance::owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+
+    let expected_proof = proof();
+    let mut padded = serde_json::to_vec(&serde_json::json!({
+        "pid": std::process::id(),
+        "proof": expected_proof,
+    }))
+    .unwrap();
+    padded.push(b'\n');
+    // Simulate a crash after the padded `write_all_at` and before `set_len`.
+    padded.extend_from_slice(b"                ");
+    held.write_all_at(&padded, 0).unwrap();
+
+    let mut reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(&paths.lock)
+        .unwrap();
+    let direct: Metadata = read_lock_metadata(&mut reader).unwrap();
+    assert_eq!(direct.pid, std::process::id());
+    assert_eq!(direct.proof, expected_proof);
+
+    let retried: Metadata = read_lock_metadata_while_held(&mut reader).unwrap();
+    assert_eq!(retried.pid, std::process::id());
+    assert_eq!(retried.proof, expected_proof);
+    assert_eq!(
+        locked_owner_pid_at(&paths.socket).unwrap(),
+        Some(std::process::id())
+    );
+    assert!(daemon_process_alive_at(&paths).unwrap());
+
+    // Non-whitespace trailing garbage must still be rejected.
+    let garbage = br#"{"pid":7} x"#;
+    held.set_len(0).unwrap();
+    held.write_all_at(garbage, 0).unwrap();
+    reader.seek(SeekFrom::Start(0)).unwrap();
+    assert!(matches!(
+        read_lock_metadata::<StoredLockMetadata>(&mut reader),
+        Err(PlatformError::LockMetadata(error)) if error.is_syntax()
+    ));
+    assert!(matches!(
+        read_lock_metadata_while_held_with(&mut reader, std::time::Duration::ZERO, |_| {}),
+        Err(PlatformError::LockMetadata(error)) if error.is_syntax()
+    ));
+    drop(held);
+}
+
+#[test]
+fn reader_rides_out_transient_empty_and_syntax_errors_and_preserves_permanent_errors() {
+    use std::{os::unix::fs::FileExt, time::Duration};
+
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    prepare_runtime_directory(&paths.directory).unwrap();
+
     let file = OpenOptions::new()
         .create_new(true)
         .read(true)
@@ -2278,6 +2358,8 @@ fn reader_rides_out_transient_empty_lock_and_preserves_permanent_empty_error() {
         .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
         .open(&paths.lock)
         .unwrap();
+
+    // Transiently empty held lock (older version's `set_len(0)` before write).
     let mut retries = 0;
     let stored: StoredLockMetadata =
         read_lock_metadata_while_held_with(&mut reader, Duration::from_secs(5), |_| {
@@ -2291,40 +2373,41 @@ fn reader_rides_out_transient_empty_lock_and_preserves_permanent_empty_error() {
     assert_eq!(stored.pid, std::process::id());
     assert!(daemon_process_alive_at(&paths).unwrap());
 
-    // Permanently empty held lock without `cagentsd.owner.lock` still fails
-    // with `PlatformError::LockMetadata(eof)` for remote status transition handling.
+    // Transient JSON syntax error (partial overwrite from an older version).
+    let partial = br#"{"pid":7}trailing"#;
+    held.set_len(0).unwrap();
+    held.write_all_at(partial, 0).unwrap();
+    let mut syntax_retries = 0;
+    let stored: StoredLockMetadata =
+        read_lock_metadata_while_held_with(&mut reader, Duration::from_secs(5), |_| {
+            syntax_retries += 1;
+            if syntax_retries == 1 {
+                held.set_len(0).unwrap();
+                held.write_all_at(&record, 0).unwrap();
+            }
+        })
+        .unwrap();
+    assert_eq!(syntax_retries, 1);
+    assert_eq!(stored.pid, std::process::id());
+    assert_eq!(
+        locked_owner_pid_at(&paths.socket).unwrap(),
+        Some(std::process::id())
+    );
+
+    // Permanently empty or damaged held lock still fails with `LockMetadata`.
     held.set_len(0).unwrap();
     assert!(matches!(
         daemon_process_alive_at(&paths),
         Err(PlatformError::LockMetadata(error)) if error.is_eof()
     ));
+    held.write_all_at(partial, 0).unwrap();
+    assert!(matches!(
+        daemon_process_alive_at(&paths),
+        Err(PlatformError::LockMetadata(error)) if error.is_syntax()
+    ));
 
-    // Unheld `cagentsd.owner.lock` beside a `LeaseHandoff`-style dead-PID lock
-    // returns `Ok(false)` immediately without blocking on owner publication.
-    let mut dead = std::process::Command::new("true").spawn().unwrap();
-    let dead_pid = dead.id();
-    assert!(dead.wait().unwrap().success());
-    let owner_lock = OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .mode(PRIVATE_FILE_MODE)
-        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
-        .open(owner_publish_lock_path(&paths.lock))
-        .unwrap();
-    drop(owner_lock);
-    let dead_record = format!("{{\"pid\":{dead_pid}}}\n");
-    held.set_len(0).unwrap();
-    held.write_all_at(dead_record.as_bytes(), 0).unwrap();
-
-    let started = Instant::now();
-    assert!(!daemon_process_alive_at(&paths).unwrap());
-    assert!(
-        started.elapsed() < Duration::from_millis(200),
-        "unheld owner lock beside a dead-PID handoff must not stall: {:?}",
-        started.elapsed()
-    );
     drop(held);
+    assert_eq!(locked_owner_pid_at(&paths.socket).unwrap(), None);
 }
 
 #[cfg(feature = "host")]
@@ -2490,247 +2573,4 @@ fn acquire_again_is_first_this_boot_only_while_pending_marker_matches_boot() {
     let lease5 = HostLease::acquire_again(&paths, &boot_b, kept).unwrap();
     assert!(lease5.first_this_boot());
     drop(lease5);
-}
-
-#[cfg(feature = "host")]
-#[test]
-fn stand_in_for_daemon_fences_readers_and_fast_fails_competing_acquire() {
-    use std::{
-        sync::mpsc,
-        time::{Duration, Instant},
-    };
-
-    let root = tempdir().unwrap();
-    let paths = paths(root.path().join("runtime"));
-    let mut boot_proof = proof();
-    boot_proof.boot_id = read_boot_id().unwrap();
-
-    let mut initial = HostLease::acquire(&paths, &boot_proof).unwrap();
-    let kept = initial.copy().unwrap();
-
-    let mut dead = std::process::Command::new("true").spawn().unwrap();
-    let dead_pid = dead.id();
-    assert!(dead.wait().unwrap().success());
-    write_lock_owner_bytes(
-        &kept,
-        &lock_owner_bytes(dead_pid, &boot_proof, DaemonTurn::FIRST).unwrap(),
-    )
-    .unwrap();
-    initial.shared_handoff = true;
-    drop(initial);
-
-    // Holding the shared reader fence delays `stand_in_for_daemon` until the
-    // reader finishes, preventing it from observing a truncated lock file.
-    let reader_fence = read_owner_publish_guard(&paths.lock)
-        .unwrap()
-        .expect("owner lock exists after initial acquire");
-    let kept_for_stand_in = kept.try_clone().unwrap();
-    let stand_in_lock = paths.lock.clone();
-    let (started_tx, started_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
-    let stand_in = std::thread::spawn(move || {
-        started_tx.send(()).unwrap();
-        done_tx
-            .send(stand_in_for_daemon(&kept_for_stand_in, &stand_in_lock))
-            .unwrap();
-    });
-    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(matches!(
-        done_rx.recv_timeout(Duration::from_millis(25)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ));
-    let still_dead: StoredLockMetadata =
-        serde_json::from_slice(&fs::read(&paths.lock).unwrap()).unwrap();
-    assert_eq!(still_dead.pid, dead_pid);
-
-    drop(reader_fence);
-    done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap()
-        .unwrap();
-    stand_in.join().unwrap();
-
-    assert_eq!(
-        locked_owner_pid_at(&paths.socket).unwrap(),
-        Some(std::process::id())
-    );
-    assert!(daemon_process_alive_at(&paths).unwrap());
-    assert_eq!(
-        lease_owner(&paths.lock, &boot_proof).unwrap(),
-        std::process::id()
-    );
-    assert_eq!(
-        next_turn(&kept, &boot_proof.boot_id),
-        DaemonTurn::FIRST.next()
-    );
-
-    // While the supervisor stands in, a competing cold start must fast-fail
-    // with `AlreadyRunning` before touching `cagentsd.owner.lock`, even when a
-    // status reader holds the shared owner fence on this same thread.
-    let reader_fence = read_owner_publish_guard(&paths.lock)
-        .unwrap()
-        .expect("owner lock exists");
-    let started = Instant::now();
-    assert!(matches!(
-        HostLease::acquire(&paths, &boot_proof),
-        Err(PlatformError::AlreadyRunning { path }) if path == paths.socket
-    ));
-    assert!(
-        started.elapsed() < Duration::from_millis(200),
-        "competing cold start must fast-fail without contending on owner.lock: {:?}",
-        started.elapsed()
-    );
-    drop(reader_fence);
-
-    // Missing or replaced lock paths return `Ok(())` without creating an orphan
-    // `cagentsd.owner.lock` in another runtime directory.
-    let replaced_dir = root.path().join("replaced");
-    fs::create_dir(&replaced_dir).unwrap();
-    let replaced_lock = replaced_dir.join("cagentsd.lock");
-    stand_in_for_daemon(&kept, &replaced_lock).unwrap();
-    assert!(!owner_publish_lock_path(&replaced_lock).exists());
-
-    fs::write(&replaced_lock, b"replacement").unwrap();
-    stand_in_for_daemon(&kept, &replaced_lock).unwrap();
-    assert!(!owner_publish_lock_path(&replaced_lock).exists());
-    assert_eq!(fs::read(&replaced_lock).unwrap(), b"replacement");
-
-    kept.unlock().unwrap();
-    drop(kept);
-}
-
-#[cfg(feature = "host")]
-#[test]
-fn acquire_again_fences_concurrent_readers_through_owner_lock() {
-    use std::{sync::mpsc, time::Duration};
-
-    let root = tempdir().unwrap();
-    let paths = paths(root.path().join("runtime"));
-    let mut old_proof = proof();
-    old_proof.boot_id = read_boot_id().unwrap();
-    let mut new_proof = old_proof.clone();
-    new_proof.host_incarnation = HostIncarnation::new("supervisor-successor");
-
-    let mut initial = HostLease::acquire(&paths, &old_proof).unwrap();
-    let kept = initial.copy().unwrap();
-
-    let mut dead = std::process::Command::new("true").spawn().unwrap();
-    let dead_pid = dead.id();
-    assert!(dead.wait().unwrap().success());
-    write_lock_owner_bytes(
-        &kept,
-        &lock_owner_bytes(dead_pid, &old_proof, DaemonTurn::FIRST).unwrap(),
-    )
-    .unwrap();
-    initial.shared_handoff = true;
-    drop(initial);
-
-    let kept_listener = crate::descriptor::bind(&paths.socket).unwrap();
-
-    let (arrived_tx, arrived_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let writer_paths = paths.clone();
-    let writer_proof = new_proof.clone();
-    let writer = std::thread::spawn(move || {
-        HostLease::acquire_with_copy_observation(
-            &writer_paths,
-            &writer_proof,
-            Some(InheritedLease {
-                lock: kept,
-                from: LeaseGiver::Supervisor,
-            }),
-            |_, _| {
-                arrived_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
-                Ok(())
-            },
-            lease_taker_exited,
-            |_| std::thread::sleep(PREDECESSOR_COPY_POLL),
-        )
-    });
-
-    arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(HostLease::is_held(&paths).unwrap());
-
-    let (alive_tx, alive_rx) = mpsc::channel();
-    let alive_paths = paths.clone();
-    let alive_reader = std::thread::spawn(move || {
-        alive_tx
-            .send(daemon_process_alive_at(&alive_paths))
-            .unwrap();
-    });
-
-    let (owner_tx, owner_rx) = mpsc::channel();
-    let owner_lock = paths.lock.clone();
-    let owner_proof = new_proof.clone();
-    let owner_reader = std::thread::spawn(move || {
-        owner_tx
-            .send(lease_owner(&owner_lock, &owner_proof))
-            .unwrap();
-    });
-
-    let (exe_tx, exe_rx) = mpsc::channel();
-    let exe_paths = paths.clone();
-    let exe_reader = std::thread::spawn(move || {
-        exe_tx.send(running_executable_at(&exe_paths)).unwrap();
-    });
-
-    let (pid_tx, pid_rx) = mpsc::channel();
-    let pid_socket = paths.socket.clone();
-    let pid_reader = std::thread::spawn(move || {
-        pid_tx.send(locked_owner_pid_at(&pid_socket)).unwrap();
-    });
-
-    // Readers must wait while supervised lease publication is in flight.
-    assert!(matches!(
-        alive_rx.recv_timeout(Duration::from_millis(25)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ));
-    assert!(matches!(
-        owner_rx.try_recv(),
-        Err(mpsc::TryRecvError::Empty)
-    ));
-    assert!(matches!(exe_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    assert!(matches!(pid_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-
-    release_tx.send(()).unwrap();
-    let lease = writer.join().unwrap().unwrap();
-    assert_eq!(lease.turn(), Some(DaemonTurn::FIRST.next()));
-    assert!(
-        alive_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap()
-    );
-    assert_eq!(
-        owner_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap(),
-        std::process::id()
-    );
-    assert!(
-        exe_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(
-        pid_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap(),
-        Some(std::process::id())
-    );
-    alive_reader.join().unwrap();
-    owner_reader.join().unwrap();
-    exe_reader.join().unwrap();
-    pid_reader.join().unwrap();
-    assert!(
-        paths.socket.exists(),
-        "acquire_again preserves the supervisor's kept listener"
-    );
-    shut_down_test_listener(kept_listener);
-    drop(lease);
 }
