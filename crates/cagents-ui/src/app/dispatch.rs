@@ -3464,33 +3464,23 @@ impl Cagents {
                 if self.daemon_health_ui.health.unavailable() {
                     self.live_panes.mark_disconnected();
                 }
-                // A device that answers again has its lost projects read now,
-                // rather than at the probe's next turn.
-                if answered_again {
-                    self.device_ui.probe.returned(Instant::now());
-                    self.device_transcripts_returned();
-                }
+                // While it is away, the terminals that lost their connection
+                // to it wait for it and look again now and then.
+                let rejoin = if answered_again {
+                    self.daemon_returned()
+                } else {
+                    self.terminal_daemon_health_changed(false)
+                };
                 // A project that lost its connection waits on the outage the
                 // banner now names, rather than offering Try again.
                 self.show_projects_awaiting_device();
                 // A daemon that answers again is asked for the conversations
                 // that could not reach it while it was away.
-                let reattach = self.chat_daemon_health_changed(Instant::now());
-                // So are the terminals that lost their connection to it; and
-                // while it is away, they wait for it and look again now and
-                // then.
-                let rejoin = self.terminal_daemon_health_changed(answered_again);
-                // And the closed panes' terminals it still owes a release, and
-                // the saved ones it couldn't be asked about.
-                let rejoin = if answered_again {
-                    Task::batch([
-                        rejoin,
-                        self.release_owed_terminals(),
-                        self.recheck_unavailable_saved_terminals(),
-                    ])
-                } else {
-                    rejoin
-                };
+                let now = Instant::now();
+                if answered_again && self.chats_lost_the_daemon() {
+                    self.notification_ui.outage_answered(now);
+                }
+                let reattach = self.chat_daemon_health_changed(now);
                 let confirmation = if !self.daemon_health_ui.health.unavailable()
                     && self.daemon_health_ui.confirmation
                 {
