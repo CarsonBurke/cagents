@@ -513,6 +513,70 @@ fn files_already_written_are_put_back_when_a_later_one_refuses() {
     assert_eq!(read(root, "b"), "changed since");
 }
 
+/// Many files are written several at a time, in shared folders and apart, and
+/// still all of them or none, with nothing left beside them.
+#[test]
+fn many_files_are_written_together_or_not_at_all() {
+    if isolated_test(
+        "repository_widget::refactor::tests::many_files_are_written_together_or_not_at_all",
+    ) {
+        return;
+    }
+    let outside = tempfile::tempdir().unwrap();
+    let root = &outside.path().join("project");
+    let names: Vec<String> = (0..60).map(|n| format!("d{}/f{n}", n % 4)).collect();
+    for name in &names {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "one").unwrap();
+    }
+    let writer = Writer {
+        files: OtherFiles {
+            root: Arc::new(crate::editor::open_read_root(root).unwrap()),
+            changes: names
+                .iter()
+                .map(|name| FileChange {
+                    path: name.into(),
+                    before: "one".into(),
+                    after: "two".into(),
+                })
+                .collect(),
+        },
+        own: None,
+        window: Default::default(),
+        scope: root.clone(),
+        known: vec![root.clone()],
+    };
+    let all_hold = |text: &str| {
+        for name in &names {
+            assert_eq!(read(root, name), text, "{name}");
+        }
+    };
+    assert_eq!(writer.write(false), Ok(()));
+    all_hold("two");
+    assert_eq!(writer.write(true), Ok(()));
+    all_hold("one");
+
+    std::fs::write(root.join(&names[40]), "changed since").unwrap();
+    assert_eq!(
+        writer.write(false),
+        Err(format!(
+            "{} has changed since. No other file was changed.",
+            names[40]
+        ))
+    );
+    assert_eq!(read(root, &names[40]), "changed since");
+    std::fs::write(root.join(&names[40]), "one").unwrap();
+    all_hold("one");
+
+    let entries = |path: &Path| std::fs::read_dir(path).unwrap().count();
+    assert_eq!(entries(outside.path()), 1);
+    assert_eq!(entries(root), 4);
+    for folder in 0..4 {
+        assert_eq!(entries(&root.join(format!("d{folder}"))), 15);
+    }
+}
+
 #[test]
 fn an_edit_of_this_file_alone_is_one_undo_step_and_unsaved() {
     let card = CardId::new();
