@@ -45,7 +45,6 @@ import script_loader
 
 land = script_loader.load_sibling(__file__, "land_pr", "land-pr", register=False)
 git, Stop = land.git, land.Stop
-MAIN = f"refs/remotes/origin/{land.BASE}"
 LEFT_OUT, FAILED = 3, 6
 # A full lane can queue for longer than the gate's own two hours.
 BUILD_SECONDS = "21600"
@@ -66,7 +65,7 @@ class Busy(Stop):
 class Change:
     """One pull request or local branch, at the head to be tested."""
 
-    def __init__(self, root, name):
+    def __init__(self, root, name, main):
         self.name = f"#{name}" if name.isdigit() else name
         if name.isdigit():
             git(root, "fetch", "--quiet", "--no-tags", "origin",
@@ -78,7 +77,7 @@ class Change:
         if found.returncode:
             raise Stop(2, f"{name} is neither a pull request number nor a local branch")
         self.head = found.stdout.strip()
-        base = git(root, "merge-base", MAIN, self.head, check=False)
+        base = git(root, "merge-base", main, self.head, check=False)
         if base.returncode:
             raise Stop(2, f"{name} shares no history with {land.BASE}")
         self.files, self.lanes = set(), set()
@@ -309,7 +308,7 @@ def report(root, base, union, aboard, left_out, statuses, logs):
 def train(root, names, chosen, evidence, merge_only):
     directory = train_directory(root)
     base = land.fetch_main(root, timeout=FETCHING)
-    union, aboard, left_out = merge(root, base, [Change(root, name) for name in names])
+    union, aboard, left_out = merge(root, base, [Change(root, name, base) for name in names])
     lanes = sorted(chosen if chosen is not None else set().union(*(change.lanes for change in aboard)))
     logs = directory / union[:12]
     commands = {}

@@ -1576,6 +1576,8 @@ def qualifiable(repository, directory, state):
     main, past the last one dispatched, with every check and test lane passed
     and main's own release workflow, which the run would otherwise refuse."""
     dispatched = state.get("qualified_dispatched")
+    # Another worktree's fetch can move the ref between the checks below.
+    main = git(repository, "rev-parse", "--verify", "origin/main^{commit}")
     for sha in reversed(state.get("checks_passed", [])):
         if sha == dispatched or is_ancestor(repository, sha, dispatched):
             return
@@ -1588,11 +1590,11 @@ def qualifiable(repository, directory, state):
         if (not isinstance(verdict, dict) or verdict.get("sha") != sha
                 or verdict.get("passed") is not True or verdict.get("outside_code")):
             continue
-        if not is_ancestor(repository, sha, "origin/main"):
+        if not is_ancestor(repository, sha, main):
             continue
         workflows = subprocess.run(
             ["git", "-C", str(repository), "rev-parse",
-             f"{sha}:{QUALIFY_WORKFLOW_PATH}", f"origin/main:{QUALIFY_WORKFLOW_PATH}"],
+             f"{sha}:{QUALIFY_WORKFLOW_PATH}", f"{main}:{QUALIFY_WORKFLOW_PATH}"],
             text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         if workflows.returncode == 0 and len(set(workflows.stdout.split())) == 1:

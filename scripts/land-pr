@@ -298,11 +298,14 @@ def read_pr(repository, number):
 
 
 def fetch(root, branch, head):
+    """Main's newest commit, with BRANCH fetched at HEAD beside it. Other fetches
+    here move the ref meanwhile, so one round of checks must use this commit."""
     git(root, "check-ref-format", "--branch", branch)
-    _, remote = fetch_branches(root, BASE, branch)
+    main, remote = fetch_branches(root, BASE, branch)
     if remote != head:
         raise Stop(HEAD_MOVED, f"origin/{branch} is at {remote[:12]} but GitHub reports {head[:12]}; "
                    "run again once they agree")
+    return main
 
 
 def worktrees(root):
@@ -354,8 +357,8 @@ def landing_lock(root, repository, number):
 
 # ---- Reverted work -----------------------------------------------------------
 
-def restorations(root, head):
-    """What HEAD's squash would undo of main's last RESTORE_WINDOW commits.
+def restorations(root, head, main):
+    """What HEAD's squash would undo of MAIN's last RESTORE_WINDOW commits.
 
     A branch whose tree came from an older main, through a soft reset onto a
     moved ref or copied files, undoes everything main changed since, however
@@ -370,7 +373,7 @@ def restorations(root, head):
 
     Content from before the window is not considered.
     """
-    base = git(root, "merge-base", f"refs/remotes/origin/{BASE}", head).stdout.strip()
+    base = git(root, "merge-base", main, head).stdout.strip()
     recent = git(root, "rev-list", f"--max-count={RESTORE_WINDOW + 1}", base).stdout.split()
     span = [f"{recent[-1]}..{base}"] if len(recent) > RESTORE_WINDOW else [base]
     # A moved file is not a deleted one; its new path is checked as any other.
@@ -615,8 +618,8 @@ def deleted_by(root, base, path, patch):
     return commits
 
 
-def check_restorations(root, number, head):
-    found = restorations(root, head)
+def check_restorations(root, number, head, main):
+    found = restorations(root, head, main)
     if found:
         raise Stop(REFUSED, f"#{number} would undo work already on {BASE}, as a branch built from an "
                    f"older {BASE} does: {listing(found, 6)}. Check `git diff --stat origin/{BASE}...HEAD` "
@@ -916,11 +919,11 @@ def says_it_repairs(text, repository, issues, suspects):
             or any(landing_checks.is_reverted(*suspect, undone) for suspect in suspects))
 
 
-def landed_fixes(root, repository, issues, failing, suspects, lanes):
-    """Of LANES, those a commit on main since the FAILING one says it repairs, and
+def landed_fixes(root, repository, issues, failing, main, suspects, lanes):
+    """Of LANES, those a commit on MAIN since the FAILING one says it repairs, and
     touches: awaiting the retest. Landing merges into all of main, so the fix need
     not be in the PR."""
-    log = git(root, "log", "--topo-order", "--format=%H%x00%B%x01", f"{failing}..refs/remotes/origin/{BASE}", check=False)
+    log = git(root, "log", "--topo-order", "--format=%H%x00%B%x01", f"{failing}..{main}", check=False)
     fixed, undone = set(), ()
     for entry in log.stdout.split("\1") if not log.returncode else []:
         commit, _, message = entry.strip("\n").partition("\0")
@@ -943,13 +946,13 @@ def lanes_named(lanes):
     return f"{lane_list(sorted(lanes))} lane{'s' if len(lanes) > 1 else ''}"
 
 
-def check_test_sentinel(root, repository, number, description, head):
+def check_test_sentinel(root, repository, number, description, head, main):
     """Refuse to add to a lane that already fails on main, in fw16's tests or in
     GitHub's own runs, unless the PR fixes it.
 
     Returns the sentinel issues that only the description says it repairs, so
     the squash message can carry the links for later landings to see."""
-    base = git(root, "merge-base", f"refs/remotes/origin/{BASE}", head, check=False)
+    base = git(root, "merge-base", main, head, check=False)
     if base.returncode:
         say(f"no merge base with {BASE}; landing without checking main's test sentinel")
         return []
@@ -959,8 +962,8 @@ def check_test_sentinel(root, repository, number, description, head):
         return []
     report = read_sentinel(root, repository)
     ran, compiled = report.get("github") or {}, report.get("github_compile") or {}
-    messages = git(root, "log", "--format=%B", f"refs/remotes/origin/{BASE}..{head}").stdout
-    found = [check_red_lanes(root, repository, number, messages, description or "", lanes, *source)
+    messages = git(root, "log", "--format=%B", f"{main}..{head}").stdout
+    found = [check_red_lanes(root, repository, number, main, messages, description or "", lanes, *source)
              for source in ((report, "main's test sentinel", "main's tests fail"),
                             (ran, "main's Rust run on GitHub", "main's Rust run on GitHub fails", compiled.get("issue")),
                             (compiled, "main's Rust compile run on GitHub", "main does not compile on GitHub"))]
@@ -977,7 +980,8 @@ def check_test_sentinel(root, repository, number, description, head):
     return list(dict.fromkeys(issue for *_, linked, _ in found for issue in linked))
 
 
-def check_red_lanes(root, repository, number, messages, description, lanes, report, source, fails, compiled=None):
+def check_red_lanes(root, repository, number, main, messages, description, lanes, report, source, fails,
+                    compiled=None):
     """`check_test_sentinel` for one issue's REPORT, on SOURCE. What repairs the
     issue COMPILED also repairs a lane that only did not compile here.
 
@@ -1010,7 +1014,7 @@ def check_red_lanes(root, repository, number, messages, description, lanes, repo
         issues = (issue, compiled) if compiled and lane in snapshot.get("unbuilt", []) else (issue,)
         alike[(snapshot.get("failed_at") or {}).get(lane, failing), issues].add(lane)
     suspects = {commit: suspected(root, snapshot.get("likely", []), commit) for commit, _ in alike}
-    if awaiting := set().union(*(landed_fixes(root, repository, issues, commit, suspects[commit], group)
+    if awaiting := set().union(*(landed_fixes(root, repository, issues, commit, main, suspects[commit], group)
                                  for (commit, issues), group in alike.items() if commit)):
         say(f"a fix for the {lanes_named(awaiting)} (#{issue}) is on main, awaiting the sentinel's retest")
         red -= awaiting
@@ -1035,11 +1039,11 @@ def check_red_lanes(root, repository, number, messages, description, lanes, repo
 
 # ---- Issues the PR closes ----------------------------------------------------
 
-def closing_issues(root, repository, pr, head):
-    """The issues that merging PR at HEAD would close: {number: issue}.
+def closing_issues(root, repository, pr, head, main):
+    """The issues that merging PR at HEAD into MAIN would close: {number: issue}.
 
     Reads nothing for a PR that closes none."""
-    messages = git(root, "log", "--format=%B%x00", f"refs/remotes/origin/{BASE}..{head}").stdout.split("\0")
+    messages = git(root, "log", "--format=%B%x00", f"{main}..{head}").stdout.split("\0")
     found = {}
     # Apart, so an unfinished code block in one hides nothing in the next.
     for text in (pr["title"], pr.get("body") or "", *messages):
@@ -1103,7 +1107,7 @@ def reword_description(repository, number, kept):
 
 # ---- Bringing the branch up to date -----------------------------------------
 
-def merged_tree(root, head, base=f"refs/remotes/origin/{BASE}"):
+def merged_tree(root, head, base):
     """The tree of BASE merged into HEAD, or None with the conflicting paths."""
     result = git(root, "merge-tree", "--write-tree", "--name-only", "--no-messages",
                  base, head, check=False)
@@ -1394,18 +1398,18 @@ def push(root, branch, commit):
         raise Stop(1, f"push to {branch} failed: {(result.stderr or result.stdout).strip()}")
 
 
-def sync(root, branch, head, update, dry_run):
-    """The head to land: HEAD itself, or HEAD with main merged in when asked to."""
-    if git(root, "merge-base", "--is-ancestor", f"refs/remotes/origin/{BASE}", head,
-           check=False).returncode == 0:
+def sync(root, branch, head, main, update, dry_run):
+    """The head to land: HEAD itself, or HEAD with MAIN merged in when asked to.
+    The tree and the parent have to be of one commit: a merge that names a newer
+    main than it holds takes back what that one added."""
+    if git(root, "merge-base", "--is-ancestor", main, head, check=False).returncode == 0:
         return head
-    tree, paths = merged_tree(root, head)
+    tree, paths = merged_tree(root, head, main)
     if tree is None:
         raise Stop(CONFLICT, f"{branch} conflicts with {BASE} in {listing(paths)}; "
                    "resolve it in your worktree and push")
     if not update:
         return head
-    main = git(root, "rev-parse", f"refs/remotes/origin/{BASE}").stdout.strip()
     # The same merge commit `git merge` would make, built without a checkout.
     sign = git(root, "config", "--bool", "commit.gpgsign", check=False).stdout.strip() == "true"
     commit = git(root, "commit-tree", *(["-S"] if sign else []), tree, "-p", head, "-p", main,
@@ -1555,21 +1559,21 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
             if expect_head is not None and head != expect_head:
                 raise Stop(HEAD_MOVED, f"#{number} is at {head[:12]}, expected reviewed head "
                            f"{expect_head[:12]}; review the current head before landing")
-            fetch(root, branch, head)
+            main = fetch(root, branch, head)
             check_local(root, branch, head)
             # Before sync can push anything for a branch that would be refused.
             if not allow_restore:
-                check_restorations(root, number, head)
+                check_restorations(root, number, head, main)
             if attempt == 0 and not allow_red_main:
-                fixes = check_test_sentinel(root, repository, number, pr.get("body"), head)
+                fixes = check_test_sentinel(root, repository, number, pr.get("body"), head, main)
             if attempt == 0:
-                closing = closing_issues(root, repository, pr, head)
+                closing = closing_issues(root, repository, pr, head, main)
                 kept = sentinel_issues(closing)
                 check_accounts(number, pr.get("body") or "", {
                     issue: read for issue, read in closing.items() if issue not in kept})
             dirty = pr.get("mergeable_state") == "dirty"
             check_hold(root, during_hold)  # Before anything is pushed.
-            target = sync(root, branch, head, expect_head is None and (update or dirty), dry_run)
+            target = sync(root, branch, head, main, expect_head is None and (update or dirty), dry_run)
             if dirty and expect_head is not None:
                 raise Stop(CONFLICT, f"GitHub reports #{number} at {head[:12]} conflicting with {BASE}, though Git "
                            "merges it cleanly; run without --expect-head to have it merged in")
