@@ -2384,7 +2384,7 @@ impl Runtime {
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,
-            earlier_page_failed: false,
+            earlier_page_failed: None,
             unseen_activity: false,
             earlier_asked: None,
             later_asked: None,
@@ -2424,7 +2424,7 @@ impl Runtime {
         self.subagent_scroll.clear();
         self.page_request = None;
         self.deferred_page = None;
-        self.earlier_page_failed = false;
+        self.earlier_page_failed = None;
         self.scroll = view::Scroll::default();
         self.history_estimate.take();
         self.sought = None;
