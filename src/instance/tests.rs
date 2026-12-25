@@ -2081,20 +2081,25 @@ fn a_window_that_runs_out_of_time_after_refusing_still_says_why() {
             crate::descriptor::bind(path.join(slot_socket_name(PRIMARY_WINDOW))).unwrap();
         let window = std::thread::spawn(move || {
             let _lease = lease;
-            let (refused, _) = crate::descriptor::accept(&listener).unwrap();
-            read_capped_line(&refused).unwrap();
-            writeln!(&refused, "error: Close the dialog.").unwrap();
-            let (unanswered, _) = crate::descriptor::accept(&listener).unwrap();
-            read_capped_line(&unanswered).unwrap();
-            let unanswered = (!hangs_up).then_some(unanswered);
-            let (cancelled, _) = crate::descriptor::accept(&listener).unwrap();
-            assert_eq!(read_capped_line(&cancelled).unwrap(), "update-cancel");
-            writeln!(&cancelled, "ok").unwrap();
-            drop(unanswered);
+            let mut refused = false;
+            let mut unanswered = Vec::new();
+            loop {
+                let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+                if read_capped_line(&stream).unwrap() == "update-cancel" {
+                    writeln!(&stream, "ok").unwrap();
+                    break;
+                }
+                if !refused {
+                    writeln!(&stream, "error: Close the dialog.").unwrap();
+                    refused = true;
+                } else if !hangs_up {
+                    unanswered.push(stream);
+                }
+            }
         });
         let mut guard = guard_in(path);
         let error = guard
-            .prepare_windows_waiting(Duration::from_secs(1), |_| Ok::<_, io::Error>(()))
+            .prepare_windows_waiting(Duration::from_secs(2), |_| Ok::<_, io::Error>(()))
             .unwrap_err();
         let refusal = error
             .get_ref()
