@@ -40,7 +40,7 @@ mod ties;
 mod transcript;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, Weak,
@@ -1236,29 +1236,40 @@ fn open_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
 /// Live sessions with their directories canonicalized, so a session started
 /// through a symlink still lands on its worktree. The sessions of
 /// automations that answer permission prompts are left out: they decide for
-/// the person, and are not their work.
-fn live_sessions(host: &SharedHost) -> Vec<board::LiveSession> {
+/// the person, and are not their work. Only a `shown` one is named and says
+/// what it is doing by everything known of it, which costs far more to read.
+fn live_sessions(host: &SharedHost, shown: bool) -> Vec<board::LiveSession> {
     let live = agent_execution::live_sessions(host);
-    let standings = agent_execution::standings(host)
-        .into_iter()
-        .collect::<HashMap<_, _>>();
+    let standings: HashMap<_, _> = if shown {
+        agent_execution::standings_of(host, &live)
+            .into_iter()
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let (reviewers, mut names) = agent_execution::registry(host)
         .and_then(|registry| {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let names: HashMap<_, _> = live
+            let names: HashMap<_, _> = if shown {
+                live.iter()
+                    .filter_map(|live| Some((live.id, live.shown_name(&registry)?)))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            let answering = registry.prompt_answering_automations()?;
+            let reviewers: HashSet<_> = registry
+                .agents_hosting(live.iter().map(|live| live.id))?
                 .iter()
-                .filter_map(|live| Some((live.id, live.shown_name(&registry)?)))
+                .filter(|agent| {
+                    matches!(
+                        agent.origin,
+                        crate::agent_execution::Origin::Automation { id } if answering.contains(&id)
+                    )
+                })
+                .filter_map(|agent| agent.session.as_ref().map(|session| session.id()))
                 .collect();
-            let mut sessions: Vec<crate::model::TerminalId> = Vec::new();
-            for id in registry.prompt_answering_automations()? {
-                sessions.extend(
-                    registry
-                        .agents(Some(&crate::agent_execution::Origin::Automation { id }))?
-                        .iter()
-                        .filter_map(|agent| agent.session.as_ref().map(|session| session.id())),
-                );
-            }
-            Ok((sessions, names))
+            Ok((reviewers, names))
         })
         .unwrap_or_default();
     live.into_iter()
@@ -1853,7 +1864,7 @@ impl Handle {
         let linear_unavailable = shared.linear_unavailable.clone();
         let stale_after_days = shared.stale_after_days;
         drop(shared);
-        let sessions = live_sessions(host);
+        let sessions = live_sessions(host, true);
         let views = projects
             .iter()
             .map(
@@ -2737,7 +2748,8 @@ impl Scanner {
     /// the agent finishes. Wakes the publisher when what the board shows of
     /// the sessions changed.
     fn sample(&mut self, handle: &Handle, host: &SharedHost) {
-        let sessions = live_sessions(host);
+        let watched = handle.shared().watching;
+        let sessions = live_sessions(host, watched);
         let now = now_unix_ms();
         let mut shared = handle.shared();
         let worktrees = shared
@@ -2940,6 +2952,8 @@ impl Scanner {
     }
 }
 
+#[cfg(test)]
+mod sample_tests;
 #[cfg(test)]
 mod steward_tests;
 #[cfg(test)]
