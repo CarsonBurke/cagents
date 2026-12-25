@@ -32,7 +32,8 @@ fn stopped_by_limit(registry: &mut Registry, run: crate::model::RunId) {
             Update::Finished {
                 state: State::Failed,
                 result: ResultSummary {
-                    text: "Half of it".into(),
+                    // Claude answers with it as well.
+                    text: format!("Half of it\n\n{STOPPED_LIMIT}"),
                     diagnostic: Some(STOPPED_LIMIT.into()),
                     ..Default::default()
                 },
@@ -46,7 +47,16 @@ fn stopped_by_hand(registry: &mut Registry, definition: Definition) -> Claimed {
     let automation = registry
         .create_automation(definition, 100, test_identity())
         .unwrap();
+    stopped_switch(registry, automation.id, true);
     stopped_run_now(registry, automation.id)
+}
+
+/// What a run says whose automation was paused as it waited at its limit, or
+/// before.
+fn stopped_by_pause() -> String {
+    format!(
+        "Stopped at a usage limit, and cagents could not carry it on: its automation was paused. {STOPPED_LIMIT}"
+    )
 }
 
 fn stopped_run_now(registry: &mut Registry, automation: Uuid) -> Claimed {
@@ -124,12 +134,7 @@ fn a_run_by_hand_whose_automation_was_paused_ends_at_its_limit() {
     assert_eq!(ended.result.text, "Half of it");
     let firing = stopped_and_let_go(&mut registry, &claim);
     assert_eq!(firing.state, FiringState::Failed);
-    assert_eq!(
-        firing.diagnostic.as_deref(),
-        Some(
-            "Stopped at a usage limit, and cagents could not carry it on: its automation was paused"
-        )
-    );
+    assert_eq!(firing.diagnostic, Some(stopped_by_pause()));
 }
 
 #[test]
@@ -145,10 +150,8 @@ fn a_run_by_hand_held_at_its_limit_ends_once_its_automation_is_paused() {
     let ended = registry.agent_run(run).unwrap();
     assert_eq!(ended.state, crate::agent_execution::State::Failed);
     assert_eq!(ended.result.text, "Half of it");
-    let said = stopped_and_let_go(&mut registry, &claim)
-        .diagnostic
-        .unwrap();
-    assert!(said.ends_with("its automation was paused"), "{said}");
+    let firing = stopped_and_let_go(&mut registry, &claim);
+    assert_eq!(firing.diagnostic, Some(stopped_by_pause()));
 }
 
 #[test]
@@ -209,6 +212,101 @@ fn a_run_by_hand_started_while_paused_is_held_and_goes_on_after_resuming() {
     let chat = agent.session.unwrap().id();
     assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
     assert!(stopped_claim(&mut registry, run));
+}
+
+/// Pausing what is paused, or enabling what is enabled, changes nothing for
+/// the run under way.
+#[test]
+fn a_switch_that_changes_nothing_ends_no_run() {
+    for on in [false, true] {
+        let (mut registry, _directory, definition) = fixture();
+        let automation = registry
+            .create_automation(definition, 100, test_identity())
+            .unwrap();
+        stopped_switch(&mut registry, automation.id, true);
+        let claim = if on {
+            let enabled = registry.automation(automation.id).unwrap();
+            let occurrence = enabled.next.clone().unwrap();
+            registry
+                .claim_automation(
+                    automation.id,
+                    enabled.execution_revision,
+                    Some(&occurrence),
+                    crate::automations::Trigger::Scheduled {
+                        occurrence: occurrence.clone(),
+                    },
+                    Some(Occurrence {
+                        due_ms: 180_000,
+                        local: "2026-09-29T09:00".into(),
+                    }),
+                    false,
+                    None,
+                    90_000,
+                )
+                .unwrap()
+        } else {
+            stopped_switch(&mut registry, automation.id, false);
+            stopped_run_now(&mut registry, automation.id)
+        };
+        let run = stopped_at_work(&mut registry, &claim);
+        let before = registry.automation(automation.id).unwrap();
+        let after = registry
+            .set_automation_enabled(
+                automation.id,
+                before.revision,
+                before.next.clone(),
+                true,
+                350,
+            )
+            .unwrap();
+        assert_eq!((before.enabled, after.enabled), (on, on));
+        assert_eq!(after.revision, before.revision + 1);
+        assert_eq!(after.execution_revision, before.execution_revision);
+        stopped_by_limit(&mut registry, run);
+        assert!(registry.held_run_may_go_on(run).unwrap());
+    }
+}
+
+/// Nothing was sent to the chat the automation reuses, whose process may be
+/// gone, so there is nothing to let go of and nothing to block it over.
+#[test]
+fn a_run_never_sent_to_a_reused_chat_ends_without_holding_its_automation() {
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    stopped_switch(&mut registry, automation.id, true);
+    let claim = stopped_run_now(&mut registry, automation.id);
+    let run = claim.accepted.as_ref().unwrap().run.id;
+    assert_eq!(claim.firing.agent, Some(agent.id));
+    stopped_switch(&mut registry, automation.id, false);
+    stopped_switch(&mut registry, automation.id, true);
+    let unsent = registry.unsent_automation_run(&claim.firing).unwrap();
+    assert!(!unsent.expect("it is tried again").current);
+    assert!(!stopped_claim(&mut registry, run));
+    let firing = registry.automation_firing(claim.firing.id).unwrap();
+    assert_eq!(firing.state, FiringState::Cancelled);
+    assert!(!firing.release_pending);
+    let owner = registry.automation(automation.id).unwrap();
+    assert!(owner.enabled && owner.blocked.is_none());
+    assert_eq!(owner.active_firing, None);
+    assert_eq!(owner.reuse_agent, Some(agent.id));
+    assert!(!registry.agent(agent.id).unwrap().closed);
+}
+
+/// A conversation opened for the run alone is let go of, sent to or not.
+#[test]
+fn a_run_never_sent_to_a_chat_of_its_own_is_held_until_that_is_let_go() {
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Fresh;
+    let claim = stopped_by_hand(&mut registry, definition);
+    let accepted = claim.accepted.as_ref().unwrap();
+    bind_fixture_agent(&mut registry, &accepted.agent);
+    stopped_switch(&mut registry, claim.firing.automation, false);
+    assert!(!stopped_claim(&mut registry, accepted.run.id));
+    let firing = stopped_and_let_go(&mut registry, &claim);
+    assert_eq!(firing.state, FiringState::Cancelled);
 }
 
 #[test]

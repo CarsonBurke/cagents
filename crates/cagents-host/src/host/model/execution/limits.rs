@@ -258,10 +258,8 @@ impl Stopped {
     /// provider can have answered with that itself, and it is over.
     fn work(self) -> ResultSummary {
         let mut work = self.result;
-        if let Some(limit) = work.diagnostic.take()
-            && let Some(before) = work.text.trim_end().strip_suffix(limit.trim())
-        {
-            work.text = before.to_owned();
+        if let Some(limit) = work.diagnostic.take() {
+            take_from_end(&mut work.text, &limit);
         }
         work.text.truncate(work.text.trim_end().len());
         work
@@ -323,13 +321,43 @@ impl Stopped {
             let reason = result.diagnostic.unwrap_or_default();
             let reason = reason.trim().trim_end_matches('.');
             let stopped = not_carried_on(self.cause);
-            ended.diagnostic = Some(if reason.is_empty() {
-                stopped.into()
+            let reason = if reason.is_empty() {
+                stopped.to_owned()
             } else {
                 format!("{stopped}: {reason}")
-            });
+            };
+            give_reason(&mut ended, reason);
         }
         (state, ended)
+    }
+}
+
+/// Takes `said`, what a provider reported a failure with, from the end of
+/// `text`, where it answered with that itself.
+fn take_from_end(text: &mut String, said: &str) {
+    if let Some(before) = text.trim_end().strip_suffix(said.trim()) {
+        let kept = before.trim_end().len();
+        text.truncate(kept);
+    }
+}
+
+/// Has `result` give `reason` for how it ended, and not say a second time what
+/// that repeats of the provider's report.
+pub(super) fn give_reason(result: &mut ResultSummary, reason: String) {
+    if let Some(said) = result.diagnostic.take()
+        && reason.contains(said.trim())
+    {
+        take_from_end(&mut result.text, &said);
+    }
+    result.diagnostic = Some(reason);
+}
+
+/// `why` a run could not go on, then what its provider `said` as it stopped,
+/// such as when the limit resets.
+fn with_report(why: &str, said: Option<&str>) -> String {
+    match said.map(str::trim) {
+        Some(said) if !said.is_empty() => format!("{why}. {said}"),
+        _ => why.to_owned(),
     }
 }
 
@@ -634,13 +662,15 @@ pub(super) fn say_why_over(
         return Ok(());
     }
     if let Some(why) = why_over(db, &agent)? {
+        let why = with_report(why, result.diagnostic.as_deref());
         // One sent on that never started says what had stopped it itself.
         let sent_on = run.state == State::Accepted && stopped(db, run.id)?.is_some();
-        result.diagnostic = Some(if sent_on {
-            why.into()
+        let reason = if sent_on {
+            why
         } else {
             format!("{}: {why}", not_carried_on(Some(cause)))
-        });
+        };
+        give_reason(result, reason);
     }
     Ok(())
 }
@@ -868,8 +898,16 @@ impl Registry {
             Some(stopped) if stopped.cut => (Settler::Daemon, over.map(String::from)),
             stopped => {
                 let said = put_away.map(String::from).or_else(|| {
-                    let cause = stopped.and_then(|stopped| stopped.cause);
-                    over.map(|why| format!("{}: {why}", not_carried_on(cause)))
+                    let why = over?;
+                    let cause = stopped.as_ref().and_then(|stopped| stopped.cause);
+                    let said = stopped
+                        .as_ref()
+                        .and_then(|stopped| stopped.result.diagnostic.as_deref());
+                    Some(format!(
+                        "{}: {}",
+                        not_carried_on(cause),
+                        with_report(why, said)
+                    ))
                 });
                 let settler = match said {
                     Some(_) => Settler::PutAway,

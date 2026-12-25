@@ -170,6 +170,20 @@ impl Fixture {
         registry.agent(agent).unwrap().spec.account
     }
 
+    /// The person turns the automation on, next due tomorrow.
+    fn turn_on(&self) {
+        let now = service::now().unwrap();
+        let mut registry = self.handle.0.registry.lock().unwrap();
+        let revision = registry.automation(self.automation.id).unwrap().revision;
+        let next = crate::automations::Occurrence {
+            due_ms: now + 86_400_000,
+            local: "tomorrow".into(),
+        };
+        registry
+            .set_automation_enabled(self.automation.id, revision, Some(next), true, now)
+            .unwrap();
+    }
+
     /// The person pauses the automation.
     fn pause(&self) {
         let id = self.automation.id;
@@ -988,6 +1002,7 @@ fn a_run_by_hand_that_waits_ends_when_its_automation_is_paused() {
     let fixture = Fixture::pinned("NO_CAPACITY");
     let firing = fixture.fire();
     fixture.waits(&firing, AWAITING_CAPACITY);
+    fixture.turn_on();
     fixture.pause();
     fixture.assert_ended_with_its_pause(&firing, State::Failed);
 }
@@ -1002,6 +1017,7 @@ fn a_run_paused_as_it_goes_on_leaves_no_chat_behind() {
     let fixture = Fixture::pinned("NO_CAPACITY");
     let firing = fixture.fire();
     fixture.waits(&firing, AWAITING_CAPACITY);
+    fixture.turn_on();
     fixture.looked();
     let run = fixture.saved(&firing).run.unwrap();
     {

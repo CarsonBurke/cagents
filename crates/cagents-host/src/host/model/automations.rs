@@ -1614,8 +1614,10 @@ impl Registry {
             firing.finished_ms = Some(now_ms);
             firing.diagnostic = Some(diagnostic.into());
             // A conversation may have been opened for it, so its automation
-            // holds it until the scheduler has let go of that.
-            firing.release_pending = current_agent.session.is_some();
+            // holds it until the scheduler has let go of that. One never sent
+            // to the chat its automation reuses left that as it was.
+            firing.release_pending = current_agent.session.is_some()
+                && (run.started_ms.is_some() || automation.reuse_agent != Some(current_agent.id));
             if !firing.release_pending {
                 automation.release(firing.id);
             }
@@ -2684,6 +2686,9 @@ pub(super) fn set_enabled_in(
         }
         by_hand
     };
+    // Nor is any where nothing changes. Another next occurrence is a change:
+    // the clock may have gone back to one that has started already.
+    let unchanged = automation.enabled == enabled && (!enabled || automation.next == next);
     automation.enabled = enabled;
     automation.next = next;
     let target_identity = read_target_identity(tx, automation.id, automation.execution_revision)?;
@@ -2691,7 +2696,7 @@ pub(super) fn set_enabled_in(
         .revision
         .checked_add(1)
         .ok_or("Automation revision overflow")?;
-    if !keeps_runs {
+    if !keeps_runs && !unchanged {
         automation.execution_revision = automation.revision;
     }
     automation.updated_ms = now_ms;

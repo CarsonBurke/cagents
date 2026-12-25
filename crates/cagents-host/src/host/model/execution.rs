@@ -4744,7 +4744,9 @@ fn apply_run_update(
                     Some(left) if settler == Settler::PutAway => {
                         let reason = result.diagnostic.take();
                         let (state, mut ended) = left.end(state, result);
-                        ended.diagnostic = reason.or(ended.diagnostic);
+                        if let Some(reason) = reason {
+                            limits::give_reason(&mut ended, reason);
+                        }
                         (state, ended)
                     }
                     Some(left) => left.end(state, result),
