@@ -579,7 +579,17 @@ impl Cagents {
             .as_ref()
             .ok_or_else(|| "this window has nowhere to save".to_owned())?
             .request_flush()?;
+        let edits = self
+            .cards
+            .values()
+            .filter_map(|runtime| match runtime {
+                CardRuntime::Repository(editor) => editor.unwritten_edits(),
+                _ => None,
+            })
+            .chain(self.device_ui.unwritten_edits())
+            .collect();
         Ok(WorkspaceSave {
+            edits,
             settings: self.capture_settings_save(),
             view: self.capture_window_view_save(),
             flush,

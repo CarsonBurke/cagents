@@ -1,7 +1,7 @@
 //! Auto-save scheduling, file/device save writers, disk comparison, and in-place reload for [`RepositoryRuntime`].
 
 use super::*;
-use crate::editor::unsaved::{Edits, Saving};
+use crate::editor::unsaved::{Edits, Saving, UnsavedCopy, Unwritten};
 
 impl RepositoryRuntime {
     /// Whether typing an opening bracket or quote also puts in its closer.
@@ -109,6 +109,19 @@ impl RepositoryRuntime {
     /// over a bad connection, or fail, so one that is due or running is no
     /// reason to go without.
     fn unsaved_copy_task(&self) -> Option<Task<RepositoryAction>> {
+        let writes = self.unsaved_copy()?.write_soon()?;
+        Some(Task::future(writes).discard())
+    }
+
+    /// Whatever of the unsaved text isn't in its copy yet, for a process
+    /// about to be replaced. None without unsaved text.
+    pub fn unwritten_edits(&self) -> Option<Unwritten> {
+        self.unsaved_copy().map(UnsavedCopy::unwritten)
+    }
+
+    /// The copy of the unsaved text, which has been given all of it. None
+    /// without unsaved text, or where it can't be kept.
+    fn unsaved_copy(&self) -> Option<&UnsavedCopy> {
         let DocumentState::Editable(document) = &self.document else {
             return None;
         };
@@ -120,7 +133,7 @@ impl RepositoryRuntime {
             .place(self.descriptor.worktree.join(&document.source))?;
         document
             .unsaved_copy
-            .keep(place, document.edited_version(), document.revision, || {
+            .take(place, document.edited_version(), document.revision, || {
                 Edits {
                     text: document.content.text_snapshot().into(),
                     saving: match &document.active_save {
@@ -132,8 +145,8 @@ impl RepositoryRuntime {
                             .map(|(_, text)| Saving::Version(*text)),
                     },
                 }
-            })
-            .map(|writes| Task::future(writes).discard())
+            });
+        Some(&document.unsaved_copy)
     }
 
     fn timed_save_task(&mut self, card: CardId) -> Task<RepositoryAction> {

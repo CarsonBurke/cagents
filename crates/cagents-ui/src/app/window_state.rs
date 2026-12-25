@@ -385,6 +385,9 @@ impl SettingsSave {
 }
 
 pub(super) struct WorkspaceSave {
+    /// The unsaved text of open files, which nothing else has once this
+    /// process is gone.
+    pub(super) edits: Vec<crate::editor::unsaved::Unwritten>,
     /// What settings.toml is to hold, or why this window can't write it. The
     /// workspace is saved either way.
     pub(super) settings: Result<SettingsSave, String>,
@@ -410,6 +413,12 @@ pub(super) async fn flush_workspace(
                 save.flush
                     .recv_timeout(Duration::from_secs(20))
                     .map_err(|error| format!("this window did not finish saving: {error}"))?
+            })
+            .and_then(|()| {
+                let kept = save.edits.iter().all(|edits| edits.write());
+                kept.then_some(()).ok_or_else(|| {
+                    "the unsaved text of an open file couldn't be kept, so save it first".into()
+                })
             });
         (saved, result)
     })

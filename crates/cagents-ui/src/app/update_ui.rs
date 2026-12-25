@@ -1375,10 +1375,11 @@ impl Cagents {
             return Some(reason.into());
         }
         for runtime in self.cards.values() {
-            if runtime.blocks_navigation() {
-                return Some("Save or discard open editor changes before updating.".into());
-            }
-            if let Some(reason) = runtime.restart_blocker() {
+            let reason = match runtime {
+                CardRuntime::Repository(editor) => editor.restart_blocker(),
+                _ => runtime.restart_blocker(),
+            };
+            if let Some(reason) = reason {
                 return Some(reason.into());
             }
         }

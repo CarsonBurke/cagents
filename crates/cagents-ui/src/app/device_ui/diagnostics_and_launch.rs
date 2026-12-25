@@ -314,32 +314,46 @@ impl State {
 
     pub(super) fn keep_unsaved(&mut self) -> Task<Message> {
         self.copy_due = false;
-        let Some(file) = self.file.as_ref().filter(|_| self.dirty()) else {
-            return Task::none();
-        };
-        self.copied_revision = self.content_revision;
-        self.unsaved_copy
-            .keep(
-                device_place(self.directory.join(file)),
-                self.edited_older
-                    .unwrap_or_else(|| blake3::hash(self.original.as_bytes())),
-                self.content_revision,
-                || unsaved::Edits {
-                    text: self.content.text().into(),
-                    saving: match &self.pending {
-                        Some(Operation::Write { content, .. }) => {
-                            Some(blake3::hash(content.as_bytes()))
-                        }
-                        // One whose answer was lost may still have landed.
-                        _ => self
-                            .unconfirmed_save
-                            .as_ref()
-                            .and_then(|save| save.submissions.iter().next().copied()),
-                    }
-                    .map(unsaved::Saving::Version),
-                },
-            )
+        self.unsaved_copy()
+            .and_then(UnsavedCopy::write_soon)
             .map_or_else(Task::none, |writes| iced::Task::future(writes).discard())
+    }
+
+    /// Whatever of the open file's unsaved text isn't in its copy yet, for a
+    /// process about to be replaced. None without unsaved text.
+    pub(in crate::app) fn unwritten_edits(&mut self) -> Option<unsaved::Unwritten> {
+        self.unsaved_copy().map(UnsavedCopy::unwritten)
+    }
+
+    /// The copy of the open file's unsaved text, which has been given all of
+    /// it.
+    fn unsaved_copy(&mut self) -> Option<&UnsavedCopy> {
+        if !self.dirty() {
+            return None;
+        }
+        let file = self.file.as_ref()?;
+        self.copied_revision = self.content_revision;
+        self.unsaved_copy.take(
+            device_place(self.directory.join(file)),
+            self.edited_older
+                .unwrap_or_else(|| blake3::hash(self.original.as_bytes())),
+            self.content_revision,
+            || unsaved::Edits {
+                text: self.content.text().into(),
+                saving: match &self.pending {
+                    Some(Operation::Write { content, .. }) => {
+                        Some(blake3::hash(content.as_bytes()))
+                    }
+                    // One whose answer was lost may still have landed.
+                    _ => self
+                        .unconfirmed_save
+                        .as_ref()
+                        .and_then(|save| save.submissions.iter().next().copied()),
+                }
+                .map(unsaved::Saving::Version),
+            },
+        );
+        Some(&self.unsaved_copy)
     }
 
     pub(super) fn load_file_content(&mut self, text: String) {

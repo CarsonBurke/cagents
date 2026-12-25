@@ -5453,6 +5453,27 @@ impl RepositoryRuntime {
             || matches!(&self.document, DocumentState::Editable(document) if document.durability_warning().is_some())
     }
 
+    /// What this editor has to finish before the window's process can be
+    /// replaced by another. Unsaved text is no reason, as its copy brings it
+    /// back, unless none can be kept.
+    pub fn restart_blocker(&self) -> Option<&'static str> {
+        if self.is_saving() || self.reload_holds_edits() {
+            Some("Wait for the open file to be saved or read before updating.")
+        } else if self.has_editor_recovery() {
+            Some(
+                "A file change didn't finish. Wait for it, or choose Retry file recovery, before updating this window.",
+            )
+        } else if self.has_durability_warning() {
+            Some(
+                "The disk didn't confirm the last save of the open file. Save it again before updating.",
+            )
+        } else if self.is_dirty() && self.unwritten_edits().is_none() {
+            Some("Save or discard open editor changes before updating.")
+        } else {
+            None
+        }
+    }
+
     /// Whether abandoning the editor buffer is sufficient to release every
     /// repository navigation fence.
     ///
