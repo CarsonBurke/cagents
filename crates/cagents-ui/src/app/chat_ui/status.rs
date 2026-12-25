@@ -303,7 +303,8 @@ impl Runtime {
 
     fn overdue_stop(&self) -> Option<OverdueStop> {
         let stop = self.stop_of_this_turn().filter(|stop| stop.overdue)?;
-        // Claude Code is sent no second Stop once it has accepted one.
+        // Claude Code is sent no further Stop once it has accepted one, which
+        // reads the same as one it is yet to answer.
         let accepted = self.session.launch.provider == Provider::Claude && self.snapshot.stopping();
         Some(if stop.again || accepted || self.commands.stopping() {
             OverdueStop::EndChat

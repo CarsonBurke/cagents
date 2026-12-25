@@ -665,7 +665,8 @@ mod tests {
         assert!(!status(&app).contains("hasn't stopped"));
     }
 
-    /// Claude Code is sent one Stop a turn, so another is not suggested.
+    /// Claude Code is sent no Stop after one it accepted, so another is not
+    /// suggested.
     #[test]
     fn a_stop_claude_accepted_offers_only_to_end_the_chat() {
         let (mut app, card, target) = live_app_for(Provider::Claude, Some("accepted"));
@@ -688,7 +689,7 @@ mod tests {
         drop(app.handle_chat_ui(Action::StopOverdue(target, pressed)));
         assert_eq!(
             chat_runtime(&app, card).conversation_status(false).1,
-            "Claude hasn't stopped yet · End chat in the tab's menu ends it"
+            "Claude Code hasn't stopped yet · End chat in the tab's menu ends it"
         );
     }
 
