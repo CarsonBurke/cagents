@@ -139,6 +139,11 @@ impl Launch {
     /// cannot prove which mode was confirmed; it proves the recipe differs from
     /// the resume by nothing else.
     pub fn resumes_in_terminal(&self, recipe: &LaunchRecipe) -> bool {
+        if self.provider == Provider::Codex {
+            // Older daemons kept the permission options of the launch.
+            return self.terminal_recipe_with_permission_mode(None).as_ref() == Ok(recipe)
+                || self.terminal_recipe().as_ref() == Some(recipe);
+        }
         let mode = if self.provider.speaks_acp() {
             // An exact resume can leave its original mode unnamed.
             if self.terminal_recipe_with_permission_mode(None).as_ref() == Ok(recipe) {
@@ -311,6 +316,8 @@ pub fn apply_terminal_permission_mode(
         if let Some(mode) = mode {
             apply_claude_permission_mode(recipe, mode);
         }
+    } else if provider == Provider::Codex {
+        crate::agent::codex::apply_permission_mode(&mut recipe.arguments, mode)?;
     } else if provider == Provider::Antigravity {
         apply_antigravity_terminal_permission_mode(recipe, mode)?;
     }

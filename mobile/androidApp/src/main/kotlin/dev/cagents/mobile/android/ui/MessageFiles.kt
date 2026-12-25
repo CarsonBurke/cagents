@@ -52,15 +52,17 @@ import kotlinx.coroutines.withContext
 
 /**
  * Opens the phone's files, to add those chosen to [attached] with
- * room for [photoLimit] photos; [tell] says why it can't. It lives with the
- * screen, as [rememberPhotoSources] does.
+ * room for [photoLimit] photos, after which it calls [onAdded]; [tell] says
+ * why it can't. It lives with the screen, as [rememberPhotoSources] does.
  */
 @Composable
-internal fun rememberFilePicker(attached: Attachments, photoLimit: Int, tell: (String) -> Unit): () -> Unit {
+internal fun rememberFilePicker(attached: Attachments, photoLimit: Int, tell: (String) -> Unit, onAdded: () -> Unit): () -> Unit {
     val context = LocalContext.current
     val latestLimit by rememberUpdatedState(photoLimit)
+    val latestOnAdded by rememberUpdatedState(onAdded)
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         attached.addFiles(context, uris, latestLimit)
+        if (uris.isNotEmpty()) latestOnAdded()
     }
     return remember(attached) {
         {

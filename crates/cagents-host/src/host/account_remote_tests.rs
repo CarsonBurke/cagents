@@ -77,6 +77,7 @@ fn host_lifecycle_never_deletes_managed_or_linked_files_without_a_permit() {
         key,
         home: home.clone(),
         recipe,
+        left_out: Vec::new(),
     })
     .unwrap();
     assert!(!value.contains("synthetic-private-login"));

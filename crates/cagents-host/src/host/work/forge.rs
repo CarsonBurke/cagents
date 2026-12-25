@@ -16,7 +16,7 @@ use super::scan::ForgeHints;
 use crate::{
     github::{
         GitHubError, GitHubRepoKey, GitHubService, ProbeOutcome, ProbeState as Probe, PullRequest,
-        issues_probe_path, remote_repository_key,
+        issues_probe_path,
     },
     repository::{CancellationToken, RemoteRecord, RepositoryService},
     work::Read,
@@ -692,6 +692,9 @@ impl Recent {
     }
 }
 
+/// A repository's pull requests, when they were read and by what validator.
+type Listed = (Vec<PullRequest>, Option<Read>, Option<ListingValidator>);
+
 /// What the probe said about the last listing.
 enum Answer {
     /// It is still current; keep this validator with it.
@@ -719,6 +722,9 @@ pub(super) struct Failure {
     /// The Unix second the refusing limit resets. Every project read with
     /// the same account shares it, so none asks before then.
     pub retry_at: Option<u64>,
+    /// Whether GitHub answered for another repository than the one asked
+    /// about, as it does once that has been renamed.
+    pub renamed: bool,
 }
 
 impl Failure {
@@ -732,6 +738,7 @@ impl From<GitHubError> for Failure {
     fn from(error: GitHubError) -> Self {
         Self {
             retry_at: error.rate_limit().map(|limit| limit.retry_at),
+            renamed: error.answers_another_repository(),
             message: error.reported_detail(),
         }
     }
@@ -742,6 +749,7 @@ impl From<String> for Failure {
         Self {
             message,
             retry_at: None,
+            renamed: false,
         }
     }
 }
@@ -773,7 +781,8 @@ fn read(
     let remotes = git
         .remotes(&target.repository, cancellation)
         .map_err(|error| Failure::from(error.to_string()))?;
-    if !gh.has_associated_remote(&remotes, cancellation)? {
+    let from = target.root.as_deref().unwrap_or(&target.repository);
+    if !gh.has_associated_remote(from, &remotes, cancellation)? {
         memory.listing = None;
         memory.others.clear();
         memory.repository = None;
@@ -784,27 +793,17 @@ fn read(
         .iter()
         .flat_map(|remote| [remote.fetch_url.as_deref(), remote.push_url.as_deref()])
         .flatten()
-        .filter_map(remote_repository_key)
+        .filter_map(|url| gh.remote_repository(from, url, cancellation))
     {
         if !keys.iter().any(|known| known.same_repository(&key)) {
             keys.push(key);
         }
     }
-    let repository = match memory.repository_for(&remotes) {
-        Some(repository) => repository.clone(),
-        None => {
-            let from = target.root.as_deref().unwrap_or(&target.repository);
-            let repository = gh.resolve_repository_cached(from, &remotes, true, cancellation)?;
-            memory.remember_repository(repository.clone(), remotes.clone());
-            repository
-        }
-    };
+    let (repository, (pull_requests, read, validator)) =
+        current_listing(&gh, from, &remotes, memory, freshness, cancellation)?;
     if !keys.iter().any(|key| key.same_repository(&repository)) {
         keys.push(repository.clone());
     }
-
-    let (pull_requests, read, validator) =
-        listing(&gh, &repository, memory, freshness, cancellation)?;
 
     let mut snapshot = Snapshot {
         repository: repository.clone(),
@@ -819,11 +818,42 @@ fn read(
         &gh,
         &target.checked_out,
         memory,
+        freshness,
         &mut snapshot,
         |worktree, branch| crate::github::worktree_head_repository(worktree, branch, cancellation),
         cancellation,
     );
     Ok(Some(snapshot))
+}
+
+/// The repository `remotes` name and its listing. One renamed since it was
+/// resolved is resolved again.
+fn current_listing<E: crate::repository::ProcessExecutor>(
+    gh: &GitHubService<E>,
+    checkout: &std::path::Path,
+    remotes: &[RemoteRecord],
+    memory: &mut Memory,
+    freshness: Freshness,
+    cancellation: &CancellationToken,
+) -> Result<(GitHubRepoKey, Listed), Failure> {
+    let mut reuse = true;
+    loop {
+        let known = memory.repository_for(remotes).filter(|_| reuse).cloned();
+        let repository = match known {
+            Some(repository) => repository,
+            None => {
+                let repository =
+                    gh.resolve_repository_cached(checkout, remotes, reuse, cancellation)?;
+                memory.remember_repository(repository.clone(), remotes.to_vec());
+                repository
+            }
+        };
+        match listing(gh, &repository, memory, freshness, cancellation) {
+            Ok(listed) => return Ok((repository, listed)),
+            Err(error) if reuse && error.renamed => reuse = false,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Looks up the pull request of each checked-out branch the listing doesn't
@@ -832,11 +862,15 @@ fn read(
 /// for, so a project's finished branches cost one lookup each, ever. Branches
 /// never asked about at their commit go first, then those asked longest ago:
 /// a project with more branches without a pull request than a few polls can
-/// ask about would otherwise ask about the first of them forever.
+/// ask about would otherwise ask about the first of them forever. A refresh
+/// asks again about all but what merged at the very commit, which nothing
+/// undoes, those shown with an open pull request first and those GitHub left
+/// unanswered last.
 fn look_up_others<E: crate::repository::ProcessExecutor>(
     gh: &GitHubService<E>,
     checked_out: &[(PathBuf, String, String)],
     memory: &mut Memory,
+    freshness: Freshness,
     snapshot: &mut Snapshot,
     head_repository: impl Fn(&std::path::Path, &str) -> Option<GitHubRepoKey>,
     cancellation: &CancellationToken,
@@ -850,6 +884,7 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
             .any(|(_, name, oid)| name == branch && oid == head)
     });
     let mut unsettled = std::mem::take(&mut memory.unsettled);
+    let refresh = freshness == Freshness::Fresh;
     // Branches the listing doesn't cover and no standing lookup answers, a
     // batch of them per poll; the rest wait their turn.
     let mut due = Vec::new();
@@ -878,8 +913,12 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
             }
         }
         let fresh = memory.others.get(branch).filter(|(at, head, found)| {
+            let found = found.as_ref().map(|(found, _)| found);
             head == oid
-                && match found.as_ref().map(|(found, _)| found.state.0.as_str()) {
+                && match found.map(|found| found.state.0.as_str()) {
+                    _ if refresh => found.is_some_and(|found| {
+                        found.state.0 == "MERGED" && found.head_ref_oid == *oid
+                    }),
                     Some("MERGED") => true,
                     Some("CLOSED") => at.elapsed() < OTHERS_CLOSED_FOR,
                     Some(_) => at.elapsed() < OTHERS_FOUND_FOR,
@@ -906,7 +945,20 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
         }
     }
     // Stable, so branches alike keep the order of their worktrees.
-    due.sort_by_key(|(asked, ..)| *asked);
+    due.sort_by_key(|(asked, _, branch, _)| {
+        let shown_open = snapshot
+            .others
+            .get(*branch)
+            .is_some_and(|found| found.state.0 == "OPEN");
+        // Asked about apart, one GitHub keeps failing on would take every
+        // refresh for itself. Those wait their turn among themselves.
+        let unanswered = memory.unanswered.contains_key(*branch);
+        (
+            refresh && unanswered,
+            refresh && !unanswered && !shown_open,
+            *asked,
+        )
+    });
     let mut ask = Vec::new();
     let mut waiting = false;
     // One branch GitHub can't answer fails its whole batch, so those it left
@@ -938,7 +990,11 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
     if !ask.is_empty() {
         let reading = crate::github::Reading::start();
         let among = ask.len();
-        let answers = gh.resolve_branch_heads(&snapshot.repository, &ask, cancellation);
+        let answers = if refresh {
+            gh.refresh_branch_heads(&snapshot.repository, &ask, cancellation)
+        } else {
+            gh.resolve_branch_heads(&snapshot.repository, &ask, cancellation)
+        };
         let read = reading.finish();
         for (head, answer) in ask.into_iter().zip(answers) {
             let found = match answer {
@@ -1119,7 +1175,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
     memory: &mut Memory,
     freshness: Freshness,
     cancellation: &CancellationToken,
-) -> Result<(Vec<PullRequest>, Option<Read>, Option<ListingValidator>), Failure> {
+) -> Result<Listed, Failure> {
     use crate::github_status::credential_fingerprint;
 
     let Ok(credential) = credential_fingerprint() else {
@@ -1546,6 +1602,7 @@ mod tests {
                 &gh,
                 &checked_out,
                 memory,
+                Freshness::Watched,
                 &mut snapshot,
                 |_, _| Some(key("me")),
                 &cancellation,
@@ -1569,7 +1626,10 @@ mod tests {
             let open = &snapshot.others[&format!("open-{number}")];
             assert_eq!(open.check_summaries().len(), 2);
             // Of its description, only what a card says is kept.
-            assert_eq!(open.summary.as_deref(), Some("What it does."));
+            assert_eq!(
+                open.summary.as_deref(),
+                Some("What it does. The rest of it.")
+            );
             assert_eq!(open.body, None);
         }
         // Finished ones stand however long; the open ones and the branch
@@ -1590,6 +1650,16 @@ mod tests {
         memory: &mut Memory,
         listed: Vec<PullRequest>,
     ) -> Snapshot {
+        look_up_as(gh, checked_out, memory, Freshness::Watched, listed)
+    }
+
+    fn look_up_as(
+        gh: &GitHubService<Others>,
+        checked_out: &[(PathBuf, String, String)],
+        memory: &mut Memory,
+        freshness: Freshness,
+        listed: Vec<PullRequest>,
+    ) -> Snapshot {
         let mut snapshot = Snapshot {
             repository: key("me"),
             remotes: vec![key("me")],
@@ -1603,6 +1673,7 @@ mod tests {
             gh,
             checked_out,
             memory,
+            freshness,
             &mut snapshot,
             |_, _| Some(key("me")),
             &CancellationToken::new(),
@@ -1721,6 +1792,86 @@ mod tests {
         assert!(gone.others.is_empty() && gone.others_read.is_empty());
     }
 
+    /// What someone merged, reopened or opened since shows on a refresh,
+    /// however lately its branch was asked about, and an open one's branch
+    /// isn't kept waiting by any number without a pull request.
+    #[test]
+    fn a_refresh_asks_again_about_all_but_what_merged() {
+        let executor = Arc::new(Others::default());
+        let gh = GitHubService::new("gh", executor.clone());
+        let batch = crate::github::BRANCH_HEAD_BATCH;
+        let checked_out = checkouts(
+            (0..batch)
+                .map(|index| format!("none-{index}"))
+                .chain(["merged-1".to_owned()]),
+        );
+        let mut memory = Memory::default();
+        for _ in 0..2 {
+            look_up(&gh, &checked_out, &mut memory, vec![]);
+        }
+        // It was still open when it was asked about.
+        let (.., found) = memory.others.get_mut("merged-1").unwrap();
+        found.as_mut().unwrap().0.state = RemoteValue("OPEN".into());
+        let state = |snapshot: Snapshot| snapshot.others["merged-1"].state.0.clone();
+        assert_eq!(
+            state(look_up(&gh, &checked_out, &mut memory, vec![])),
+            "OPEN"
+        );
+        executor.requests.lock().unwrap().clear();
+        let refresh = |memory: &mut Memory, branches: &[(PathBuf, String, String)]| {
+            let snapshot = look_up_as(&gh, branches, memory, Freshness::Fresh, vec![]);
+            let requests = std::mem::take(&mut *executor.requests.lock().unwrap());
+            (snapshot, requests)
+        };
+        let (snapshot, requests) = refresh(&mut memory, &checked_out);
+        assert_eq!(state(snapshot), "MERGED");
+        assert_eq!(requests, [format!("lookup {batch}")]);
+
+        let merged = checkouts(["merged-1".to_owned()]);
+        assert!(refresh(&mut memory, &merged).1.is_empty());
+
+        // Neither one that was closed, nor none at all, stands.
+        for closed in [true, false] {
+            let open = checkouts(["open-2".to_owned()]);
+            let mut memory = Memory::default();
+            look_up(&gh, &open, &mut memory, vec![]);
+            let (.., found) = memory.others.get_mut("open-2").unwrap();
+            if closed {
+                found.as_mut().unwrap().0.state = RemoteValue("CLOSED".into());
+            } else {
+                *found = None;
+            }
+            let (snapshot, _) = refresh(&mut memory, &open);
+            assert_eq!(snapshot.others["open-2"].state.0, "OPEN");
+        }
+    }
+
+    #[test]
+    fn a_branch_github_keeps_failing_on_does_not_take_every_refresh() {
+        let gh = GitHubService::new("gh", Arc::new(Others::default()));
+        let mut open = look_up(
+            &gh,
+            &checkouts(["open-2".to_owned()]),
+            &mut Memory::default(),
+            vec![],
+        );
+        let shown = open.others.remove("open-2").unwrap();
+        let checked_out = checkouts(["stuck-1", "merged-1"].map(str::to_owned));
+        let mut memory = Memory::default();
+        memory.others.insert(
+            "stuck-1".into(),
+            (Instant::now(), "a".into(), Some((shown, None))),
+        );
+        let mut refresh = || look_up_as(&gh, &checked_out, &mut memory, Freshness::Fresh, vec![]);
+        // Together, then the one that fails alone, then the other.
+        for _ in 0..2 {
+            assert!(!refresh().others.contains_key("merged-1"));
+        }
+        let snapshot = refresh();
+        assert_eq!(snapshot.others["merged-1"].state.0, "MERGED");
+        assert_eq!(snapshot.others["stuck-1"].state.0, "OPEN");
+    }
+
     #[test]
     fn an_outage_ends_the_quick_polls() {
         let mut memory = Memory {
@@ -1826,6 +1977,7 @@ mod tests {
                 &gh,
                 &checked_out,
                 &mut memory,
+                Freshness::Watched,
                 &mut snapshot,
                 |_, _| Some(key("me")),
                 &CancellationToken::new(),
@@ -1874,6 +2026,7 @@ mod tests {
                 &gh,
                 &[("/w/open-2".into(), "open-2".into(), head.into())],
                 memory,
+                Freshness::Watched,
                 &mut snapshot,
                 |_, _| Some(key("me")),
                 &CancellationToken::new(),
@@ -1986,6 +2139,7 @@ mod tests {
                 &gh,
                 &checked_out,
                 &mut memory,
+                Freshness::Watched,
                 &mut snapshot,
                 |_, _| Some(key("me")),
                 &CancellationToken::new(),
@@ -2787,6 +2941,76 @@ mod tests {
             assert_eq!(later.retry_at, Some(reset));
             assert_eq!(forge.take(), ["probe"], "the free probe, not the listing");
         });
+    }
+
+    /// The searches of a renamed repository's old name find nothing here, but
+    /// the listing says what it is called now, so it is resolved again.
+    #[test]
+    fn a_repository_renamed_since_it_was_resolved_is_resolved_again() {
+        struct Renamed(Arc<Forge>);
+        impl ProcessExecutor for Renamed {
+            fn execute(
+                &self,
+                command: &CommandSpec,
+                cancellation: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                let asks = |of: &str| {
+                    command
+                        .arguments
+                        .iter()
+                        .any(|argument| argument.to_string_lossy().contains(of))
+                };
+                let (call, stdout) = if asks("repo:before-rename/repo ") {
+                    let empty =
+                        serde_json::json!({"nodes": [], "pageInfo": {"hasNextPage": false}});
+                    let body = serde_json::json!({"data": {
+                        "viewer": {"login": "me"},
+                        "repository": {"nameWithOwner": "me/repo"},
+                        "open": empty, "all": empty,
+                    }});
+                    ("old listing", body.to_string())
+                } else if command.arguments.iter().any(|argument| argument == "view") {
+                    let body = r#"{"nameWithOwner":"me/repo","url":"https://github.com/me/repo"}"#;
+                    ("resolve", body.to_owned())
+                } else {
+                    return self.0.execute(command, cancellation);
+                };
+                self.0.calls.lock().unwrap().push(call);
+                Ok(ProcessOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    signal: None,
+                    stdout: stdout.into_bytes(),
+                    stderr: vec![],
+                })
+            }
+        }
+        let forge = Forge::new();
+        let gh = GitHubService::new("gh", Arc::new(Renamed(forge.clone())));
+        let remotes = [RemoteRecord {
+            name: "origin".into(),
+            fetch_url: Some("https://github.com/before-rename/repo.git".into()),
+            push_url: None,
+            gh_resolved: None,
+        }];
+        let mut memory = Memory::default();
+        memory.remember_repository(key("before-rename"), remotes.to_vec());
+        let mut poll = || {
+            let (repository, (pull_requests, ..)) = current_listing(
+                &gh,
+                std::path::Path::new("/before-rename/checkout"),
+                &remotes,
+                &mut memory,
+                Freshness::Watched,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            assert_eq!(repository, key("me"));
+            assert_eq!(pull_requests.len(), 1);
+            forge.take()
+        };
+        assert_eq!(poll(), ["old listing", "resolve", "listing"]);
+        assert!(!poll().contains(&"resolve"), "its new name is kept");
     }
 
     #[test]

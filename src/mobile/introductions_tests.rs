@@ -478,6 +478,43 @@ fn a_phone_is_told_only_of_its_own_computers_once_they_answered() {
     );
 }
 
+/// As after going back to an older cagents. The device may know what this one
+/// doesn't, and would allow it though the person was never told.
+#[test]
+fn a_device_is_asked_only_for_what_this_cagents_knows() {
+    let key = phone(1);
+    for (names, asks) in [
+        (
+            serde_json::json!(["fly", "merge", "publish", "start_work"]),
+            Allowed::asked(),
+        ),
+        (
+            serde_json::json!(["fly", "start_work"]),
+            [Ability::StartWork].into_iter().collect(),
+        ),
+        // It may still follow agents and answer them, as any phone may.
+        (serde_json::json!(["fly"]), Allowed::follow()),
+    ] {
+        let recorded: Allowed = serde_json::from_value(names).unwrap();
+        let mut desktop = Computer::new();
+        desktop.pair(&key, &recorded);
+
+        let sent = Mutex::new(Vec::new());
+        desktop
+            .introduce(&key, &|_: &Device, _: &'static str, input: Vec<u8>| {
+                sent.lock().unwrap().push(input);
+                answered(reach_of(host_key(8)))
+            })
+            .unwrap();
+        let sent = sent.into_inner().unwrap();
+        assert_eq!(sent.len(), 1);
+        let request: IntroduceRequest = serde_json::from_slice(&sent[0]).unwrap();
+        assert_eq!(request.allowed, asks);
+        // What a newer cagents recorded here is there for it again.
+        assert_eq!(desktop.daemon.allowed[&key.fingerprint()], recorded);
+    }
+}
+
 #[test]
 fn a_hostile_answer_reaches_neither_the_file_nor_the_phone() {
     let key = phone(1);

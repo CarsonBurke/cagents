@@ -592,10 +592,48 @@ fn typing_after_a_dropped_connection_is_not_sent_without_its_beginning() {
         ClientRequest::Focus { focused: false, .. }
     ));
     mock.response(kept.request_id, ServerResponse::Accepted);
+    assert!(!mock.handle.take_typing_lost(), "part of what was told");
+    assert!(!mock.handle.take_paste_held(), "nothing was pasted");
+    // So does a paste, which is told as not sent.
+    mock.handle
+        .paste("make deploy", PasteOrigin::Clipboard)
+        .unwrap();
+    mock.handle.focus(true).unwrap();
+    let kept = mock.request();
+    assert!(matches!(
+        kept.request,
+        ClientRequest::Focus { focused: true, .. }
+    ));
+    mock.response(kept.request_id, ServerResponse::Accepted);
+    assert!(mock.handle.take_paste_held());
+    assert!(!mock.handle.take_paste_held(), "told once");
     thread::sleep(TYPING_PAUSE + Duration::from_millis(100));
     mock.handle.input(b"seen again".to_vec()).unwrap();
     let typed = mock.request();
     assert!(matches!(typed.request, ClientRequest::Input { bytes, .. } if bytes == b"seen again"));
+    mock.stop();
+}
+
+/// Told of the loss while the connection is still down, someone pauses and
+/// types a new command. It is held back too, so they are told again.
+#[test]
+fn a_command_typed_anew_before_the_connection_is_back_is_told_as_lost() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    mock.handle.input(b"ec".to_vec()).unwrap();
+    mock.request();
+    mock.drop_connection();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !mock.handle.take_typing_lost() {
+        assert!(Instant::now() < deadline, "told while disconnected");
+        thread::sleep(Duration::from_millis(1));
+    }
+    mock.handle.input(b"echo hello\n".to_vec()).unwrap();
+    mock.handle.focus(true).unwrap();
+    mock.resume();
+    let kept = mock.request();
+    assert!(matches!(kept.request, ClientRequest::Focus { .. }));
+    assert!(mock.handle.take_typing_lost(), "the new command went too");
     mock.stop();
 }
 

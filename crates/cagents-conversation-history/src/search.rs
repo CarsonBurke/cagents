@@ -13,7 +13,7 @@ use crate::{
     wire::{Heard, Messages, Passage},
 };
 use memchr::memmem;
-use std::path::Path;
+use std::{cmp::Reverse, path::Path};
 #[cfg(feature = "host")]
 use std::{
     collections::HashMap,
@@ -204,7 +204,8 @@ impl Query {
     /// What one of the messages in `said` holds around what the title, the
     /// place and the messages `shown` beside it don't already show of the
     /// query, in one line: around the query as typed where that was said, else
-    /// around the first word they lack. About `lead` characters come before it.
+    /// from the message with the most of the words they lack. About `lead`
+    /// characters come before what it is around.
     pub fn passage(
         &self,
         keys: &Keys,
@@ -224,8 +225,9 @@ impl Query {
         shown: &[&str],
         lead: usize,
     ) -> Option<(usize, String)> {
-        let mut lacking = self.words.iter().filter(|word| !keys.name(word)).peekable();
-        lacking.peek()?;
+        if self.words.iter().all(|word| keys.name(word)) {
+            return None;
+        }
         let shown: Vec<_> = shown
             .iter()
             .map(|text| one_line(text).to_lowercase())
@@ -234,11 +236,35 @@ impl Query {
         if seen(&self.whole) {
             return None;
         }
-        let find = |text: &String| {
-            let mut said = said.iter().enumerate();
-            said.find_map(|(index, said)| Some((index, around(said, text, lead)?)))
+        let mut messages = said.iter().enumerate();
+        let whole =
+            messages.find_map(|(index, said)| Some((index, around(said, &self.whole, lead)?)));
+        if whole.is_some() {
+            return whole;
+        }
+        let lacking: Vec<_> = self
+            .words
+            .iter()
+            .filter(|word| !keys.name(word) && !seen(word))
+            .collect();
+        // How many of them `text` has, and the first it has before a later one.
+        let has = |text: &str| {
+            let text = text.to_lowercase();
+            let mut has = (0..lacking.len()).filter(|&word| text.contains(lacking[word].as_str()));
+            let first = has.next();
+            (usize::from(first.is_some()) + has.count(), Reverse(first))
         };
-        find(&self.whole).or_else(|| lacking.filter(|word| !seen(word)).find_map(find))
+        // The last of the greatest is taken, so the first of those alike.
+        let (index, said) = said
+            .iter()
+            .enumerate()
+            .rev()
+            .max_by_key(|(_, said)| has(said))?;
+        let passages = lacking
+            .iter()
+            .rev()
+            .filter_map(|word| around(said, word, lead));
+        Some((index, passages.max_by_key(|passage| has(passage))?))
     }
 }
 
@@ -364,6 +390,8 @@ struct Index {
     seen: std::collections::HashSet<(Provider, String)>,
     opened: Instant,
     used: Instant,
+    /// What was said of the last query, for the later pages of its answer.
+    said: Option<(String, Said)>,
 }
 
 #[cfg(feature = "host")]
@@ -397,7 +425,16 @@ impl Index {
             seen: Default::default(),
             opened: now,
             used: now,
+            said: None,
         }
+    }
+
+    /// What was said of `search` when its first page was answered. A later
+    /// page takes the same, or what was read in between could move a
+    /// conversation to a page already given, or give it twice.
+    fn said_before(&self, search: &Search) -> Option<Said> {
+        let (query, said) = self.said.as_ref()?;
+        (search.from > 0 && *query == search.query).then(|| said.clone())
     }
 
     fn reading(&self) -> bool {
@@ -597,22 +634,35 @@ impl Kept {
     }
 }
 
-/// What was said of `search`, and why that may not be all.
+/// What was said of a search, and why that may not be all.
 #[cfg(feature = "host")]
-fn heard_of(
-    search: &Search,
-    messages: Result<Messages, String>,
-) -> (Vec<Heard>, Option<Unsearched>) {
-    let (heard, unsearched) = match messages {
-        Ok(messages) => {
-            let unsearched = messages.unsearched();
-            (messages.heard, unsearched)
+#[derive(Clone, Default)]
+struct Said {
+    heard: Arc<[Heard]>,
+    unsearched: Option<Unsearched>,
+}
+
+#[cfg(feature = "host")]
+impl Said {
+    /// What came of looking for `asked` in every message.
+    fn of(asked: &str, messages: Result<Messages, String>) -> Self {
+        let said = match messages {
+            Ok(messages) => Self {
+                unsearched: messages.unsearched(),
+                heard: messages.heard.into(),
+            },
+            Err(_) => Self {
+                unsearched: Some(Unsearched::Failed),
+                ..Self::default()
+            },
+        };
+        // With nothing to look for, no message is left out.
+        let looks = !Query::new(asked).text().is_empty();
+        Self {
+            unsearched: said.unsearched.filter(|_| looks),
+            ..said
         }
-        Err(_) => (Vec::new(), Some(Unsearched::Failed)),
-    };
-    // The newest are listed whatever was said in them.
-    let looks = !Query::new(&search.query).text().is_empty();
-    (heard, unsearched.filter(|_| looks))
+    }
 }
 
 /// Searches the histories of the accounts this computer has, keeping what
@@ -623,20 +673,28 @@ pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wir
         index: Mutex::new(None),
         expiring: AtomicBool::new(false),
     };
+    let kept = || KEPT.index.lock().unwrap_or_else(|p| p.into_inner());
+    // Only for a later page: another search can hold the reading for a while.
+    let before = if search.from > 0 {
+        kept().as_ref().and_then(|index| index.said_before(&search))
+    } else {
+        None
+    };
     // What was said is searched as far as it was read: a client takes
     // `reading` to mean the listing, and asks again at once until that is
     // done. `unsearched` tells it of the rest, which can take far longer.
-    let (heard, unsearched) = match &search.exact {
-        Some(_) => (Vec::new(), None),
-        None => heard_of(
-            &search,
-            crate::messages::installation(&search.query, store.as_deref()),
-        ),
+    let said = match before {
+        Some(said) => said,
+        None if search.exact.is_some() => Said::default(),
+        None => {
+            let asked = asked_of_messages(&search.query);
+            Said::of(
+                asked,
+                crate::messages::installation(asked, store.as_deref()),
+            )
+        }
     };
-    let mut index = KEPT
-        .index
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let mut index = kept();
     let now = Instant::now();
     // Held across a new reading, which then reads only what changed.
     let cache = crate::device::cache();
@@ -666,10 +724,22 @@ pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wir
     index.used = now;
     KEPT.expire(IDLE);
     index.read_on(now + READING);
-    Ok(wire::Found {
-        unsearched,
-        ..index.search(&search, &heard)
-    })
+    let found = wire::Found {
+        unsearched: said.unsearched,
+        ..index.search(&search, &said.heard)
+    };
+    if search.exact.is_none() {
+        index.said = Some((search.query, said));
+    }
+    Ok(found)
+}
+
+/// What to look for in every message. One letter is in nearly every
+/// conversation, so only the listing is searched for it; in other scripts one
+/// character, of more bytes, can be a word.
+#[cfg(feature = "host")]
+fn asked_of_messages(query: &str) -> &str {
+    if query.trim().len() == 1 { "" } else { query }
 }
 
 #[cfg(all(test, feature = "host"))]
@@ -809,6 +879,32 @@ mod tests {
         assert_eq!(passage.as_deref(), Some("…its rounding is off"));
     }
 
+    /// One word of several is in many messages, and says little of why the
+    /// conversation was found.
+    #[test]
+    fn a_passage_is_from_the_message_with_most_of_the_words() {
+        let query = Query::new("invoice rounding fails");
+        let passage = |said: &[&str], lead| {
+            let keys = keys("Tidy up", "", &said.join("\n"));
+            query.passage_of(&keys, said, &[], lead)
+        };
+        let some = |index, passage: &str| Some((index, passage.to_owned()));
+        let most = "rounding of an invoice fails";
+        assert_eq!(
+            passage(&["an invoice came", most, "an invoice that fails"], LEAD),
+            some(1, most)
+        );
+        // The first of those alike, and the earlier word.
+        assert_eq!(
+            passage(&["it fails", "an invoice", "one invoice"], LEAD),
+            some(1, "an invoice")
+        );
+        // Around the word near which most of the others are.
+        let far = format!("invoice {} rounding fails", "a ".repeat(200));
+        let (_, near) = passage(&[&far], 5).unwrap();
+        assert!(near.ends_with("rounding fails"), "{near}");
+    }
+
     /// The row marks the match that starts a word, so its line is around that.
     #[test]
     fn a_passage_is_around_a_whole_word_before_a_part_of_one() {
@@ -873,15 +969,11 @@ mod tests {
 
     #[test]
     fn a_search_says_why_what_was_said_was_not_all_looked_through() {
-        let asked = |query: &str| Search {
-            query: query.into(),
-            ..Default::default()
-        };
         let reading = || Messages {
             reading: true,
             ..Default::default()
         };
-        let unsearched = |query, messages| heard_of(&asked(query), messages).1;
+        let unsearched = |query, messages| Said::of(asked_of_messages(query), messages).unsearched;
         assert_eq!(unsearched("invoice", Ok(Messages::default())), None);
         assert_eq!(
             unsearched("invoice", Ok(reading())),
@@ -894,6 +986,8 @@ mod tests {
         // The newest are asked for, which nothing said can add to.
         assert_eq!(unsearched(" ", Ok(reading())), None);
         assert_eq!(unsearched("", Err("damaged".into())), None);
+        // One letter is looked for in the listing alone.
+        assert_eq!(unsearched("a", Ok(reading())), None);
     }
 
     #[test]
@@ -926,6 +1020,35 @@ mod tests {
         // So does a later one.
         search();
         gone();
+    }
+
+    #[test]
+    fn a_later_page_is_of_what_the_first_was_found_by() {
+        let mut index = Index::open(Vec::new(), None, Arc::default());
+        let search = |query: &str, from| Search {
+            query: query.into(),
+            from,
+            ..Default::default()
+        };
+        assert!(index.said_before(&search("invoice", 30)).is_none());
+        let said = Said {
+            heard: Arc::default(),
+            unsearched: Some(Unsearched::Reading),
+        };
+        index.said = Some(("invoice".into(), said.clone()));
+        let page = index.said_before(&search("invoice", 30)).unwrap();
+        assert!(Arc::ptr_eq(&page.heard, &said.heard));
+        // Nor does it claim more was looked through by then.
+        assert_eq!(page.unsearched, said.unsearched);
+        assert!(index.said_before(&search("invoice", 0)).is_none());
+        assert!(index.said_before(&search("invoices", 30)).is_none());
+    }
+
+    #[test]
+    fn one_letter_is_not_looked_for_in_every_message() {
+        assert_eq!(asked_of_messages(" a "), "");
+        assert_eq!(asked_of_messages("ab"), "ab");
+        assert_eq!(asked_of_messages("税"), "税");
     }
 
     #[test]

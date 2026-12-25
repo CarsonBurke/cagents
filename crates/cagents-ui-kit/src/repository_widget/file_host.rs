@@ -14,7 +14,7 @@ use std::{path::Path, sync::Arc};
 use super::device_host;
 pub use super::device_host::DeviceFiles;
 use super::{
-    CommittedChoice, FileListRead, FileMatches, RepositoryFile, ResolvedBasis,
+    CommittedChoice, FileListRead, FileMatches, RepositoryFile, ResolvedBasis, has_commit,
     load_directory_files, load_directory_listing, read_history, read_repository_files,
     resolve_basis, resolved_branch_basis, search_directory_files,
 };
@@ -25,7 +25,7 @@ use crate::{
     file_watch::FileWatch,
     repository::{
         CancellationToken, CommitSummary, DiffBasis, DiffContent, FileInventoryDigest,
-        HistoryRevision, PullRequestGit, RepoPath, ValidatedRefName,
+        HistoryRevision, Oid, PullRequestGit, RepoPath, ValidatedRefName,
     },
 };
 
@@ -206,6 +206,15 @@ impl FileHost {
             Self::Device(device) => Self::connect(device).and_then(|mut session| {
                 device_host::history(session.as_mut(), worktree, revision, path)
             }),
+        }
+    }
+
+    /// Whether the repository still has the commit `oid`.
+    pub(super) fn has_commit(&self, worktree: &Path, oid: &Oid) -> Result<bool, String> {
+        match self {
+            Self::Local => has_commit(worktree, oid),
+            Self::Device(device) => Self::connect(device)
+                .and_then(|mut session| device_host::has_commit(session.as_mut(), worktree, oid)),
         }
     }
 

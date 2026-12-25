@@ -89,6 +89,18 @@ pub(super) struct CachedNumbered {
     pub(super) recorded_at: u64,
     pub(super) expires_at: u64,
     pub(super) value: CachedNumberedValue,
+    /// The last read that got no answer, since the one kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) missed: Option<MissedRead>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct MissedRead {
+    pub(super) at: u64,
+    /// How long it waited.
+    pub(super) wait_ms: u64,
+    /// How many have missed in a row, it included.
+    pub(super) count: u32,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -806,6 +818,7 @@ mod tests {
                     recorded_at: 100,
                     expires_at: 400,
                     value: CachedNumberedValue::PullRequest(Box::new(detailed.clone())),
+                    missed: None,
                 },
             )],
             100,
@@ -834,6 +847,7 @@ mod tests {
                     recorded_at: 110,
                     expires_at: 410,
                     value: CachedNumberedValue::PullRequest(Box::new(sparse_same_rev)),
+                    missed: None,
                 },
             )],
             110,
