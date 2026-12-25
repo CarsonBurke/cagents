@@ -574,9 +574,9 @@ mod lifecycle;
 mod runtime;
 mod unsent_answers;
 mod unsent_in_pane;
-pub(in crate::app) use unsent_in_pane::UnsentInPane;
 use account_routing::MenuKey;
 pub use action::{Action, AnswerContext, AnswerSubmission, CapacityRouteOutcome};
+pub(in crate::app) use unsent_in_pane::UnsentInPane;
 
 /// Why the daemon does not host a pane's conversation yet; see
 /// [`Cagents::chat_unhosted`].
