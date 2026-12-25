@@ -905,7 +905,7 @@ fn a_resume_message_held_while_reopening_is_kept_as_its_draft() {
         Ok(Some(Box::new(successor(&entry.session)))),
     )));
     assert!(app.chat_start_began(card));
-    assert!(!app.cards.contains_key(&card), "nothing has attached yet");
+    assert!(app.chat_start_pending(card), "nothing has attached yet");
 
     assert!(
         app.resume_lost_work(card, "Carry on".into(), None)
@@ -1752,7 +1752,10 @@ fn reopening_a_stopped_panes_draft_does_not_focus_a_detached_reader() {
         let reopened = app.workspace.focused().unwrap();
         assert_ne!(reopened, original);
         assert_ne!(reopened, history);
-        assert_eq!(app.held_chat_draft(reopened).map(str::trim), Some(draft));
+        assert_eq!(
+            app.chat_composer_text(reopened).as_deref().map(str::trim),
+            Some(draft)
+        );
         assert_eq!(saved_chat(&app, history), Some(reader));
         assert!(app.held_chat_draft(history).is_none());
         assert!(app.kept_chat_entry(original).is_none());
@@ -1833,7 +1836,10 @@ fn a_conversation_that_ended_in_a_terminal_resumes_in_its_place() {
     };
     assert!(same_conversation(session, &entry.session));
     assert!(app.chat_start_began(chat));
-    assert_eq!(app.held_chat_draft(chat), Some("unsent"));
+    assert_eq!(
+        app.chat_composer_text(chat).as_deref().map(str::trim_end),
+        Some("unsent")
+    );
     assert_eq!(app.terminal_close_state.completed_release, Some(terminal));
 }
 
@@ -2369,7 +2375,12 @@ fn a_pane_closed_while_reopening_takes_nothing_from_a_late_answer() {
         attempt,
         Ok(Some(Box::new(successor(&entry.session)))),
     )));
-    assert_eq!(app.held_chat_draft(reopened), Some("Unsent question"));
+    assert_eq!(
+        app.chat_composer_text(reopened)
+            .as_deref()
+            .map(str::trim_end),
+        Some("Unsent question")
+    );
 }
 
 #[test]
@@ -5719,7 +5730,7 @@ fn a_closed_chat_says_it_has_an_unsent_message_and_is_found_by_its_words() {
     drop(app.update_resume(Action::Resume(entry.card)));
     let card = app.workspace.focused().unwrap();
     assert_eq!(
-        app.held_chat_draft(card).map(str::trim),
+        app.chat_composer_text(card).as_deref().map(str::trim),
         Some("Ask about the zeppelin invoice")
     );
     assert!(app.kept_chat_entry(entry.card).is_none());

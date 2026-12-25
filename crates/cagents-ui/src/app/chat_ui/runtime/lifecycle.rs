@@ -304,20 +304,27 @@ impl Runtime {
             || self.send_under_way()
     }
 
-    /// Whether a message the person sent is still in the composer because it
-    /// waits to go: for an account, for a look at what its start would use,
-    /// for an attachment or the last dictated words, or for its chat's
-    /// provider. It goes by itself wherever the chat is, but not without
-    /// this window. One edited while its provider comes up no longer goes.
+    /// Whether a message the person sent has yet to leave this window because
+    /// it waits: for an account, for a look at what its start would use, for
+    /// an attachment or the last dictated words, or for its chat's provider.
+    /// It goes by itself wherever the chat is, but not without this window.
+    /// One edited while its provider comes up no longer goes.
     pub(in crate::app) fn send_under_way(&self) -> bool {
         self.send_waits
             || self.draft_permission.checking_start.is_some()
             || self.attachment_inserts.admission.has_pending_send()
             || self.has_deferred_dictation_send()
-            || matches!(
-                self.idle_resume,
-                Some((_, IdleResumeAction::Submit { revision, .. })) if revision == self.revision
-            )
+            || self.send_waits_for_provider()
+            || self.holds_until_connected()
+    }
+
+    /// Whether the message in the composer goes once the start under way has
+    /// brought its chat's provider up.
+    pub(in crate::app::chat_ui) fn send_waits_for_provider(&self) -> bool {
+        matches!(
+            self.idle_resume,
+            Some((_, IdleResumeAction::Submit { revision, .. })) if revision == self.revision
+        )
     }
 
     /// Takes what waits for the start `attempted` to have its provider up.
@@ -395,6 +402,7 @@ impl Runtime {
             // read subscriptions. A connected socket need not own its actor.
             self.release_transcript_caches();
             self.logical_prose.release();
+            self.saved_shown = None;
             self.history.release_if_idle();
             tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id,
                 resident_bytes = self.snapshot.transcript_bytes(), cache_entries = 0usize,
@@ -471,6 +479,7 @@ impl Runtime {
         self.release_transcript_caches();
         self.held_results = Default::default();
         self.logical_prose.release();
+        self.saved_shown = None;
         Snapshot::evict_shared_transcript(&mut self.snapshot);
         self.prose_layout = Arc::default();
         self.history.release_if_idle();
@@ -493,6 +502,7 @@ impl Runtime {
         // Raw parts, complete-read budgets and their subscriptions no longer
         // belong to an actor Resume can retire before its reply arrives.
         self.logical_prose.release();
+        self.saved_shown = None;
         self.history.release_if_idle();
         // Dropping the old client's interest also drops its resident body
         // synchronously. A concurrent disconnect is handled by Resume itself.
