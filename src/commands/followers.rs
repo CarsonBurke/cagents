@@ -26,38 +26,54 @@ impl Followers {
         listed(&names)
     }
 
-    /// Who does something, of those that `who` holds for: the automations by
-    /// name, or any there may be.
-    fn subject(&self, who: impl Fn(&Follower) -> bool) -> Option<String> {
+    /// Who does something, of those that `who` holds for, each by name, or any
+    /// there may be; and the word that stands for them after that.
+    fn subject(&self, who: impl Fn(&Follower) -> bool) -> Option<(String, &'static str)> {
         let Some(automations) = &self.0 else {
-            return Some("Any automation that runs this command".into());
+            return Some(("Any automation that runs this command".into(), "it"));
         };
         let names: Vec<_> = automations
             .iter()
             .filter(|one| who(one))
             .map(name)
             .collect();
-        let noun = if names.len() == 1 {
-            "automation"
+        let (noun, they) = if names.len() == 1 {
+            ("automation", "it")
         } else {
-            "automations"
+            ("automations", "they")
         };
-        listed(&names).map(|names| format!("The {noun} {names}"))
+        listed(&names).map(|names| (format!("The {noun} {names}"), they))
     }
 
-    /// What a person's own change to the instructions does to them.
+    /// What a person's own change to the instructions would do to them. It
+    /// names every enabled one: the change may be what lets one start that
+    /// can't now.
     pub fn follow(&self) -> Option<String> {
-        self.subject(goes_on).map(|subject| {
-            format!("{subject} will follow these instructions from the next run on.")
+        self.subject(|one| one.enabled).map(|(subject, they)| {
+            format!(
+                "{subject} will follow these instructions from the next run on, if {they} can run them."
+            )
         })
     }
 
-    /// What approving an agent's change to the instructions does to them.
+    /// What approving an agent's change to the instructions would do to them:
+    /// as with [`Self::follow`], to every enabled one.
     pub fn unattended(&self) -> Option<String> {
-        self.subject(goes_on).map(|subject| {
+        self.subject(|one| one.enabled).map(|(subject, they)| {
             format!(
-                "{subject} will follow this command unattended, with the permissions the automation has."
+                "{subject} will follow this command unattended, if {they} can run it, with the permissions the automation has."
             )
+        })
+    }
+
+    /// Those that go on with the instructions, once they are changed.
+    /// [`Self::wont_start`] has the others.
+    pub fn followed(&self) -> Option<String> {
+        if self.0.is_none() {
+            return self.follow();
+        }
+        self.subject(goes_on).map(|(subject, _)| {
+            format!("{subject} will follow these instructions from the next run on.")
         })
     }
 
@@ -82,7 +98,7 @@ impl Followers {
     /// What removing the command does to them.
     pub fn stop(&self) -> Option<String> {
         self.subject(|_| true)
-            .map(|subject| format!("{subject} can't run without it."))
+            .map(|(subject, _)| format!("{subject} can't run without it."))
     }
 }
 
@@ -99,8 +115,7 @@ fn listed(names: &[String]) -> Option<String> {
     match names {
         [] => None,
         [one] => Some(one.clone()),
-        [one, other] => Some(format!("{one} and {other}")),
-        [one, other, rest @ ..] => Some(format!("{one}, {other} and {} more", rest.len())),
+        [others @ .., last] => Some(format!("{} and {last}", others.join(", "))),
     }
 }
 
@@ -132,25 +147,33 @@ mod tests {
             of(&["Nightly"]).stop().as_deref(),
             Some("The automation “Nightly” can't run without it.")
         );
+        // Each is named, however many: approving is agreeing to all of them.
         let many = of(&["Nightly", "Weekly", "Hourly", "Daily"]);
         assert_eq!(
             many.follow().as_deref(),
             Some(
-                "The automations “Nightly”, “Weekly” and 2 more will follow these instructions from the next run on."
+                "The automations “Nightly”, “Weekly”, “Hourly” and “Daily” will follow these instructions from the next run on, if they can run them."
             )
         );
         let unknown = Followers::of(None);
         assert_eq!(unknown.names(), None);
         assert_eq!(unknown.wont_start(), None);
-        for text in [unknown.stop(), unknown.follow(), unknown.unattended()] {
+        for text in [
+            unknown.stop(),
+            unknown.follow(),
+            unknown.unattended(),
+            unknown.followed(),
+        ] {
             assert!(text.unwrap().starts_with("Any automation"));
         }
     }
 
-    /// Only those that start by themselves are said to follow. One that is
-    /// kept from it says why, and a paused one only that it needs the command.
+    /// Before a change every enabled one is named, also one that can't start
+    /// now, since the change may be what lets it. After it, only those that go
+    /// on are said to, and one that is kept from it says why. A paused one only
+    /// needs the command.
     #[test]
-    fn an_automation_that_does_not_go_on_is_not_said_to_follow() {
+    fn an_automation_that_cannot_start_is_named_before_a_change() {
         let paused = Follower {
             enabled: false,
             ..follower("Weekly")
@@ -162,6 +185,18 @@ mod tests {
         let all = Followers::of(Some(&[follower("Nightly"), paused.clone(), kept]));
         assert_eq!(
             all.follow().as_deref(),
+            Some(
+                "The automations “Nightly” and “Hourly” will follow these instructions from the next run on, if they can run them."
+            )
+        );
+        assert_eq!(
+            all.unattended().as_deref(),
+            Some(
+                "The automations “Nightly” and “Hourly” will follow this command unattended, if they can run it, with the permissions the automation has."
+            )
+        );
+        assert_eq!(
+            all.followed().as_deref(),
             Some("The automation “Nightly” will follow these instructions from the next run on.")
         );
         assert_eq!(
@@ -172,6 +207,7 @@ mod tests {
         let paused = Followers::of(Some(&[paused]));
         assert_eq!(paused.follow(), None);
         assert_eq!(paused.unattended(), None);
+        assert_eq!(paused.followed(), None);
         assert_eq!(paused.wont_start(), None);
     }
 }

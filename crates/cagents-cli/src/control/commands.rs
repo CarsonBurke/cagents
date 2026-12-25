@@ -327,9 +327,8 @@ fn execute_with(
     })?;
     // Whoever changes a command, or weighs an agent's change to it, is told
     // where it goes on by itself.
-    let own = name == "command.edit";
     let changes = match &response {
-        Response::Command(command) if own => Some((command.id, true)),
+        Response::Command(command) if name == "command.edit" => Some((command.id, true)),
         Response::Proposal(proposal) => match (proposal.change, proposal.state) {
             (Change::Edit { command, .. }, ProposalState::Pending) => Some((command, false)),
             (Change::Edit { command, .. }, ProposalState::Approved { .. }) => Some((command, true)),
@@ -341,13 +340,11 @@ fn execute_with(
     if let Some((command, changed)) = changes {
         let automations = transport.automations_running(command);
         let followers = Followers::of(automations.as_deref());
-        let following = if own {
-            followers.follow()
+        let (following, kept) = if changed {
+            (followers.followed(), followers.wont_start())
         } else {
-            followers.unattended()
+            (followers.unattended(), None)
         };
-        // A change still asked for keeps none of them from starting.
-        let kept = changed.then(|| followers.wont_start()).flatten();
         for line in following.into_iter().chain(kept) {
             output.human.push('\n');
             output.human.push_str(&line);

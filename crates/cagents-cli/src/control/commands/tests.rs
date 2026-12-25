@@ -823,6 +823,10 @@ fn a_changed_command_names_the_automations_that_do_not_follow_it() {
             false,
         ),
     ] {
+        let pending = matches!(
+            &reply,
+            Response::Proposal(proposal) if proposal.state == ProposalState::Pending
+        );
         let output = execute_with(
             arguments(&words),
             |_| unreachable!(),
@@ -832,11 +836,16 @@ fn a_changed_command_names_the_automations_that_do_not_follow_it() {
         let follows = output
             .human
             .contains("The automation “Nightly” will follow");
+        // Approving may be what lets one start that can't now.
+        let asked = output
+            .human
+            .contains("The automations “Nightly” and “Weekly” will follow this command unattended, if they can run it");
         let kept = output
             .human
             .contains("The automation “Weekly” won't start by itself. It asks for \"Part\".");
         assert_eq!(kept, changed, "{words:?}");
-        assert!(follows || !changed, "{words:?}");
+        assert_eq!(follows, changed, "{words:?}");
+        assert_eq!(asked, pending, "{words:?}");
         assert!(!output.human.contains("“Paused”"), "{words:?}");
         if changed {
             let told = &output.data["automations"];
