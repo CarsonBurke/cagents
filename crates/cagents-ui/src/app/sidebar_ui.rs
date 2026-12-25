@@ -877,7 +877,7 @@ impl Cagents {
             SidebarAction::RequestStageConflictMarkers { .. }
             | SidebarAction::RequestAbortOperation { .. }
             | SidebarAction::RequestDropStash { .. } => {
-                let handed_on = crate::interaction::take_keyboard_handed_on();
+                let handed_on = crate::interaction::keyboard_handed_on();
                 self.sidebar_state
                     .pending_git_confirmation()
                     .map_or_else(Task::none, |pending| {

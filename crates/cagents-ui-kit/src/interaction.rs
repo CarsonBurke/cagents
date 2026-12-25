@@ -1252,7 +1252,7 @@ thread_local! {
     static HELD_MODIFIERS: std::cell::Cell<cosmic::iced::keyboard::Modifiers> =
         const { std::cell::Cell::new(cosmic::iced::keyboard::Modifiers::empty()) };
     /// Whether the reader is on a control they didn't go to: see
-    /// [`take_keyboard_handed_on`].
+    /// [`keyboard_handed_on`].
     static KEYBOARD_HANDED_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Where the next Tab or Shift+Tab goes, once something has decided it.
     static TAB_START: RefCell<Option<NextTab>> = const { RefCell::new(None) };
@@ -1429,17 +1429,25 @@ pub fn pointer_pressed_last() -> bool {
 }
 
 /// Whether the control the reader had the keyboard on went away and a list
-/// gave the keyboard to one of its rows, and they have only pressed Enter or
-/// Space since. A press there may be a second one of the control that went, so
-/// what it asks shouldn't be agreed to by a third. Answers once.
-pub fn take_keyboard_handed_on() -> bool {
-    KEYBOARD_HANDED_ON.replace(false)
+/// gave the keyboard to one of its rows, and they have only pressed Enter,
+/// Space or Escape since. A press there may be one more of the control that
+/// went, so what it asks shouldn't be agreed to by the next. That stays so
+/// however often it asks, until they move on by key or take the pointer.
+pub fn keyboard_handed_on() -> bool {
+    KEYBOARD_HANDED_ON.get()
 }
 
-/// Has the next [`take_keyboard_handed_on`] answer that it was.
+/// Has [`keyboard_handed_on`] answer that it was.
 #[cfg(any(test, feature = "test-support"))]
 pub fn note_keyboard_handed_on() {
     KEYBOARD_HANDED_ON.set(true);
+}
+
+/// Has [`keyboard_handed_on`] answer that it wasn't, as after a key that
+/// moves the reader on.
+#[cfg(any(test, feature = "test-support"))]
+pub fn note_reader_moved_on() {
+    KEYBOARD_HANDED_ON.set(false);
 }
 
 /// Whether the pointer has pressed or moved since the last key a
@@ -1953,6 +1961,20 @@ fn is_activation(event: &Event) -> bool {
             if *key == keyboard::Key::Named(Named::Enter)
                 || *key == keyboard::Key::Character(" ".into())
     )
+}
+
+/// Enter, Space or Escape: what answers a question or presses a control, and
+/// moves the keyboard to none.
+fn is_answer(event: &Event) -> bool {
+    use cosmic::iced::keyboard::{self, key::Named};
+    is_activation(event)
+        || matches!(
+            event,
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(Named::Escape),
+                ..
+            })
+        )
 }
 
 /// A key held down long enough to repeat Enter or Space.
@@ -4093,7 +4115,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     if !is_modifier_press(event) {
                         FOCUS_STEPPED_LAST.set(tab_step(event).is_some());
                     }
-                    if !is_modifier_press(event) && !is_activation(event) {
+                    if !is_modifier_press(event) && !is_answer(event) {
                         KEYBOARD_HANDED_ON.set(false);
                     }
                     if tab_step(event).is_none() && !is_modifier_press(event) {

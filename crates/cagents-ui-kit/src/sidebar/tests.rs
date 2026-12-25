@@ -7823,20 +7823,20 @@ fn a_stash_that_goes_leaves_the_keyboard_on_the_files_or_the_next_delete() {
         let mut source = idle.clone();
         source.set_mutation(Some(kind));
         assert_eq!(panel.focused_id(&source).as_ref(), Some(&control));
-        assert!(!crate::interaction::take_keyboard_handed_on());
+        assert!(!crate::interaction::keyboard_handed_on());
 
         list(&mut panel, &[4, 1, 3]);
         if kind == MutationKind::RestoreStash {
             panel.assert_on(&idle, ChangeArea::Unstaged, "a.rs");
         } else {
             assert_eq!(panel.focused_id(&idle), Some(delete(3)));
-            assert!(crate::interaction::take_keyboard_handed_on());
+            assert!(crate::interaction::keyboard_handed_on());
             list(&mut panel, &[4, 1]);
             assert_eq!(panel.focused_id(&idle), Some(delete(1)));
             list(&mut panel, &[]);
             panel.assert_on(&idle, ChangeArea::Unstaged, "a.rs");
         }
-        let _ = crate::interaction::take_keyboard_handed_on();
+        crate::interaction::note_reader_moved_on();
 
         // With no file listed, the open view's tab stands in.
         let mut panel = PanelKeys::new();
@@ -7848,7 +7848,7 @@ fn a_stash_that_goes_leaves_the_keyboard_on_the_files_or_the_next_delete() {
             Some(clean.chrome.changes_tab_id(ChangesTab::Changes)),
             "{kind:?}"
         );
-        assert!(!crate::interaction::take_keyboard_handed_on());
+        assert!(!crate::interaction::keyboard_handed_on());
     }
 
     // Nor does it go to another stash the keyboard was on before.

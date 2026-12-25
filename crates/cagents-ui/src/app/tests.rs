@@ -15271,8 +15271,8 @@ fn aborting_says_which_operation_ended() {
 }
 
 /// The keyboard goes on from the Delete of a stash that went to the next
-/// one's, where the same key pressed again only asks. Someone who went there
-/// themselves is asked as ever.
+/// one's, where the same key pressed again only asks, however often. Someone
+/// who has moved since is asked as ever.
 #[test]
 fn a_stash_is_deleted_by_a_repeated_key_only_where_the_reader_went() {
     let mut app = context_inspector_test_app(false);
@@ -15287,15 +15287,18 @@ fn a_stash_is_deleted_by_a_repeated_key_only_where_the_reader_went() {
             unix_seconds: 0,
         },
     });
-    crate::interaction::note_keyboard_handed_on();
-    for expected in [
-        sidebar::git_confirmation_cancel_id(),
-        sidebar::git_confirmation_confirm_id(),
-    ] {
+    let mut opens_on = |control: widget::Id| {
         let opened = app.update(request.clone());
-        assert_eq!(task_focuses(opened, &expected), (true, false));
+        assert_eq!(task_focuses(opened, &control), (true, false));
         drop(app.update(Message::Sidebar(SidebarAction::CancelGitConfirmation)));
+    };
+    crate::interaction::note_keyboard_handed_on();
+    // Each Enter that cancels leaves the next one on the same Delete.
+    for _ in 0..3 {
+        opens_on(sidebar::git_confirmation_cancel_id());
     }
+    crate::interaction::note_reader_moved_on();
+    opens_on(sidebar::git_confirmation_confirm_id());
 }
 
 /// "Amend last commit" goes as the commit box comes, so the keyboard goes to

@@ -138,6 +138,7 @@ fn the_keyboard_is_handed_on_until_the_reader_moves() {
     for (event, handed_on) in [
         (key(Key::Named(Named::Enter)), true),
         (key(Key::Character(" ".into())), true),
+        (key(Key::Named(Named::Escape)), true),
         (key(Key::Named(Named::Shift)), true),
         (key(Key::Named(Named::Tab)), false),
         (key(Key::Named(Named::ArrowDown)), false),
@@ -154,8 +155,7 @@ fn the_keyboard_is_handed_on_until_the_reader_moves() {
             &mut clipboard::Null,
             &mut Vec::<()>::new(),
         );
-        assert_eq!(super::take_keyboard_handed_on(), handed_on, "{event:?}");
-        assert!(!super::take_keyboard_handed_on(), "answered once");
+        assert_eq!(super::keyboard_handed_on(), handed_on, "{event:?}");
     }
 }
 
