@@ -666,7 +666,7 @@ impl WindowLease {
         }
         mark_lease_capable_process()?;
         let legacy = share_application_lock(runtime)?;
-        if !IS_DEVELOPMENT && legacy_ui_process_running(Path::new("/proc"))? {
+        if !IS_DEVELOPMENT && legacy_ui_process_running(Path::new("/proc"), PEER_NAMING_PATIENCE)? {
             return Err(io::Error::other(ApplicationLeaseError::AlreadyRunning));
         }
         if let Some(slot) = requested {
@@ -1676,6 +1676,11 @@ const UNLEASED_OWNER_POLL: Duration = Duration::from_millis(25);
 /// How long a launcher waits for a peer's lock probe to finish.
 pub(crate) const PEER_PROBE_ALLOWANCE: Duration = Duration::from_millis(250);
 pub(crate) const PEER_PROBE_POLL: Duration = Duration::from_millis(5);
+/// How long a starting window gives another process to say that it isn't a
+/// legacy UI. One started at the same moment names itself first thing in
+/// `main`, which can take a while on a busy computer. The window shares the
+/// application lock meanwhile, so this stays below [`UNLEASED_OWNER_PATIENCE`].
+const PEER_NAMING_PATIENCE: Duration = Duration::from_secs(1);
 const OLDER_WINDOW_RUNNING: &str = "an older cagents window is running; close it and try again";
 
 fn verified_windows_in(runtime: &Path, proc_root: &Path) -> io::Result<Vec<VerifiedWindow>> {
@@ -2934,12 +2939,16 @@ fn peer_ui_predates_lease(peer_directory: &Path) -> bool {
 
 /// No macOS release predates the session-store lease.
 #[cfg(target_os = "macos")]
-fn legacy_ui_process_running(_proc_root: &Path) -> io::Result<bool> {
+fn legacy_ui_process_running(_proc_root: &Path, _patience: Duration) -> io::Result<bool> {
     Ok(false)
 }
 
+/// Whether a UI that predates the session-store lease runs. A current one also
+/// carries the old name until it reaches `main`, so a process with that name
+/// is looked at again for `patience` before it counts.
 #[cfg(target_os = "linux")]
-fn legacy_ui_process_running(proc_root: &Path) -> io::Result<bool> {
+fn legacy_ui_process_running(proc_root: &Path, patience: Duration) -> io::Result<bool> {
+    let mut suspects = Vec::new();
     for entry in fs::read_dir(proc_root)? {
         let Ok(entry) = entry else {
             continue;
@@ -2960,49 +2969,72 @@ fn legacy_ui_process_running(proc_root: &Path) -> io::Result<bool> {
         if metadata.uid() != current_uid() {
             continue;
         }
-        let Ok(name) = fs::read_to_string(entry.path().join("comm")) else {
-            continue;
-        };
-        if name.trim_end() == LEGACY_PROCESS_NAME {
-            let stat = match fs::read_to_string(entry.path().join("stat")) {
-                Ok(stat) => stat,
-                Err(error) if process_exited(&error) => continue,
-                Err(error) => return Err(error),
-            };
-            let fields = stat
-                .rsplit_once(')')
-                .map(|(_, fields)| fields.split_whitespace().collect::<Vec<_>>())
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid legacy UI process state",
-                    )
-                })?;
-            let state = fields.first().copied().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "missing legacy UI process state",
-                )
-            })?;
-            // An exited single-thread UI has released its descriptors and
-            // cannot write the store, even if its parent never collects it.
-            // A zombie leader may still have live worker threads.
-            if matches!(state, "Z" | "X") && fields.get(17) == Some(&"1") {
-                continue;
-            }
-            // Every helper mode postdates the lease, so one still carrying the
-            // old name is a lease-aware build's helper. A launcher started
-            // before an update can open the progress window from a build that
-            // does not rename its helpers; refusing on it would block the
-            // update's own windows.
-            match runs_helper_mode(&entry.path()) {
-                Ok(true) => continue,
-                Err(error) if process_exited(&error) => continue,
-                Ok(false) | Err(_) => return Ok(true),
-            }
+        let process = entry.path();
+        if looks_like_legacy_ui(&process)? {
+            suspects.push(process);
         }
     }
+    let started = Instant::now();
+    while let Some(process) = suspects.last() {
+        if !looks_like_legacy_ui(process)? {
+            suspects.pop();
+            continue;
+        }
+        let remaining = patience.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Ok(true);
+        }
+        std::thread::sleep(PEER_PROBE_POLL.min(remaining));
+    }
     Ok(false)
+}
+
+/// Whether the process at this `/proc` entry has a legacy UI's name, runs none
+/// of the helper modes, and is still alive.
+#[cfg(target_os = "linux")]
+fn looks_like_legacy_ui(process: &Path) -> io::Result<bool> {
+    let Ok(name) = fs::read_to_string(process.join("comm")) else {
+        return Ok(false);
+    };
+    if name.trim_end() != LEGACY_PROCESS_NAME {
+        return Ok(false);
+    }
+    let stat = match fs::read_to_string(process.join("stat")) {
+        Ok(stat) => stat,
+        Err(error) if process_exited(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let fields = stat
+        .rsplit_once(')')
+        .map(|(_, fields)| fields.split_whitespace().collect::<Vec<_>>())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid legacy UI process state",
+            )
+        })?;
+    let state = fields.first().copied().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing legacy UI process state",
+        )
+    })?;
+    // An exited single-thread UI has released its descriptors and
+    // cannot write the store, even if its parent never collects it.
+    // A zombie leader may still have live worker threads.
+    if matches!(state, "Z" | "X") && fields.get(17) == Some(&"1") {
+        return Ok(false);
+    }
+    // Every helper mode postdates the lease, so one still carrying the
+    // old name is a lease-aware build's helper. A launcher started
+    // before an update can open the progress window from a build that
+    // does not rename its helpers; refusing on it would block the
+    // update's own windows.
+    match runs_helper_mode(process) {
+        Ok(true) => Ok(false),
+        Err(error) if process_exited(&error) => Ok(false),
+        Ok(false) | Err(_) => Ok(true),
+    }
 }
 
 /// A process that ended after its name was read: opening one of its `/proc`

@@ -2175,10 +2175,11 @@ fn relaunch_closed_windows_cancels_open_prepared_windows_and_preserves_their_lea
 #[test]
 fn legacy_ui_detection_ignores_unrelated_process_names() {
     let proc_root = tempdir().unwrap();
+    let running = || legacy_ui_process_running(proc_root.path(), Duration::ZERO);
     let legacy = proc_root.path().join("4294967294");
     fs::create_dir(&legacy).unwrap();
     fs::write(legacy.join("comm"), "unrelated\n").unwrap();
-    assert!(!legacy_ui_process_running(proc_root.path()).unwrap());
+    assert!(!running().unwrap());
 
     fs::write(legacy.join("comm"), "cagents-ui\n").unwrap();
     fs::write(
@@ -2192,49 +2193,86 @@ fn legacy_ui_detection_ignores_unrelated_process_names() {
     fields[17] = "1";
     let stat = |fields: &[&str]| format!("4294967294 (cagents-ui) {}", fields.join(" "));
     fs::write(legacy.join("stat"), stat(&fields)).unwrap();
-    assert!(legacy_ui_process_running(proc_root.path()).unwrap());
+    assert!(running().unwrap());
     fs::write(legacy.join("comm"), "cagents-ui").unwrap();
-    assert!(legacy_ui_process_running(proc_root.path()).unwrap());
+    assert!(running().unwrap());
     for state in ["Z", "X"] {
         fields[0] = state;
         fs::write(legacy.join("stat"), stat(&fields)).unwrap();
-        assert!(!legacy_ui_process_running(proc_root.path()).unwrap());
+        assert!(!running().unwrap());
     }
     fields[17] = "2";
     fs::write(legacy.join("stat"), stat(&fields)).unwrap();
-    assert!(legacy_ui_process_running(proc_root.path()).unwrap());
+    assert!(running().unwrap());
     for mode in HELPER_MODES {
         fs::write(
             legacy.join("cmdline"),
             format!("/old/cagents-ui\0{mode}\0payload\0"),
         )
         .unwrap();
-        assert!(!legacy_ui_process_running(proc_root.path()).unwrap());
+        assert!(!running().unwrap());
     }
     fs::write(
         legacy.join("cmdline"),
         "/old/cagents-ui\0--window\0primary\0",
     )
     .unwrap();
-    assert!(legacy_ui_process_running(proc_root.path()).unwrap());
+    assert!(running().unwrap());
     // A helper flag is only a mode in first position.
     fs::write(
         legacy.join("cmdline"),
         "/old/cagents-ui\0--window\0--startup-update\0",
     )
     .unwrap();
-    assert!(legacy_ui_process_running(proc_root.path()).unwrap());
+    assert!(running().unwrap());
     // Arguments that cannot be read are not evidence of a helper.
     fs::remove_file(legacy.join("cmdline")).unwrap();
     fs::create_dir(legacy.join("cmdline")).unwrap();
-    assert!(legacy_ui_process_running(proc_root.path()).unwrap());
+    assert!(running().unwrap());
     fs::remove_dir(legacy.join("cmdline")).unwrap();
     // A process that exited after its name was read is gone.
-    assert!(!legacy_ui_process_running(proc_root.path()).unwrap());
+    assert!(!running().unwrap());
     fs::write(legacy.join("stat"), "malformed").unwrap();
-    assert!(legacy_ui_process_running(proc_root.path()).is_err());
+    assert!(running().is_err());
     fs::remove_file(legacy.join("stat")).unwrap();
-    assert!(!legacy_ui_process_running(proc_root.path()).unwrap());
+    assert!(!running().unwrap());
+}
+
+/// Windows an update reopens together scan for legacy UIs while others of them
+/// have not reached `main` yet, where a process takes its current name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_still_being_started_is_not_a_legacy_ui() {
+    let proc_root = tempdir().unwrap();
+    let mut names = Vec::new();
+    for (pid, window) in [("4294967293", "primary"), ("4294967294", "window-2")] {
+        let peer = proc_root.path().join(pid);
+        fs::create_dir(&peer).unwrap();
+        fs::write(peer.join("comm"), "cagents-ui\n").unwrap();
+        fs::write(
+            peer.join("cmdline"),
+            format!("/bin/cagents-ui\0--window\0{window}\0"),
+        )
+        .unwrap();
+        fs::write(
+            peer.join("stat"),
+            format!("{pid} (cagents-ui) S{}", " 1".repeat(17)),
+        )
+        .unwrap();
+        names.push(peer.join("comm"));
+    }
+    let short = Duration::from_millis(20);
+    // One that keeps the old name is a legacy UI once the wait is over.
+    assert!(legacy_ui_process_running(proc_root.path(), short).unwrap());
+
+    let naming = std::thread::spawn(move || {
+        for name in names {
+            std::thread::sleep(short);
+            fs::write(name, "cagents-ui-v2\n").unwrap();
+        }
+    });
+    assert!(!legacy_ui_process_running(proc_root.path(), Duration::from_secs(30)).unwrap());
+    naming.join().unwrap();
 }
 
 #[test]
