@@ -1155,9 +1155,10 @@ mod tests {
         fresh.launch.program = "claude".into();
         drop(app.observe_hosted_terminals(vec![fresh.clone()]));
         let fresh_card = cards_for(&app, fresh.id)[0].id;
-        while app.terminal_starts_in_flight() > 0 {
+        while app.terminal_start_in_flight(fresh_card) {
             drop(app.finish_terminal_start(fresh_card));
         }
+        assert_eq!(app.terminal_starts_in_flight(), 0);
         let cards_before = app.durable.cards.len();
 
         let fresh_id = fresh.id;
@@ -1198,9 +1199,10 @@ mod tests {
         let shell_id = shell.id;
         drop(app.observe_hosted_terminals(vec![shell.clone()]));
         let shell_card = cards_for(&app, shell_id)[0].id;
-        while app.terminal_starts_in_flight() > 0 {
+        while app.terminal_start_in_flight(shell_card) {
             drop(app.finish_terminal_start(shell_card));
         }
+        assert_eq!(app.terminal_starts_in_flight(), 0);
         let cards_before = app.durable.cards.len();
 
         let mut observed_agent = shell.launch.clone();

@@ -5761,9 +5761,11 @@ mod keyboard_table_tests {
             .unwrap();
             let toggled = click_labeled(&mut closed_row, "Choose Font");
             assert!(
-                toggled.contains(&Action::FontPicker(font_picker::FontPickerAction::Toggle(
-                    field
-                ))),
+                toggled.iter().any(|action| matches!(
+                    action,
+                    Action::FontPicker(font_picker::FontPickerAction::Toggle(action_field))
+                        if *action_field == field
+                )),
                 "expected Toggle action from Choose Font, got {toggled:?}"
             );
             for action in toggled {
