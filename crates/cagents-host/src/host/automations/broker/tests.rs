@@ -409,6 +409,15 @@ fn a_definition_that_can_no_longer_start_pauses_before_its_precheck() {
 /// and says why, and one due after it still has its turn.
 #[test]
 fn a_schedule_that_no_longer_resolves_pauses_only_its_own_automation() {
+    // A tick claims nothing while an update holds the runtime folder's fence,
+    // which other test programs share.
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::a_schedule_that_no_longer_resolves_pauses_only_its_own_automation",
+    )
+    .is_some()
+    {
+        return;
+    }
     let (_directory, host, handle, broken) = manual_precheck_fixture();
     let now = service::now().unwrap();
     let registry = || handle.0.registry.lock().unwrap();
@@ -564,13 +573,139 @@ fn a_replaced_directory_pauses_an_automation_whose_channel_is_gone() {
     assert!(!registry.automation(firing.automation).unwrap().enabled);
 }
 
+/// Run now is refused before there is a run, and a run that was due fails, in
+/// the words the automation's page has for a folder that is gone.
+#[test]
+fn a_deleted_folder_starts_nothing_and_is_told_the_same_by_hand_and_on_time() {
+    use crate::{automations::StartProblem, model::ProjectKind, workspace_model::ModelEdit};
+
+    let name = "host::automations::broker::tests::a_deleted_folder_starts_nothing_and_is_told_the_same_by_hand_and_on_time";
+    if crate::host::agent_execution::tests::isolated(name).is_some() {
+        return;
+    }
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let project = directory.path().canonicalize().unwrap().join("project");
+    let worktree = project.join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let identity = crate::host::automations::target::Identity::capture(
+        &std::fs::File::open(&worktree).unwrap(),
+    )
+    .unwrap();
+    let mut definition = automation.definition;
+    definition.agent.target = crate::agent_execution::Target {
+        repository: project.clone(),
+        directory: worktree.clone(),
+        placement: None,
+    };
+    let registry = || handle.0.registry.lock().unwrap();
+    let due = crate::automations::Occurrence {
+        due_ms: 60_000,
+        local: "1970-01-01T00:01".into(),
+    };
+    let automation = {
+        let mut registry = registry();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: project,
+                name: "Project".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        let automation = registry
+            .create_automation(definition, 100, identity)
+            .unwrap();
+        registry
+            .set_automation_enabled(
+                automation.id,
+                automation.revision,
+                Some(due.clone()),
+                true,
+                110,
+            )
+            .unwrap();
+        registry.automation(automation.id).unwrap()
+    };
+    let run_now = || {
+        let request = Uuid::new_v4();
+        let refusal = handle
+            .run_now(automation.id, automation.execution_revision, request, true)
+            .unwrap_err()
+            .to_string();
+        let registry = registry();
+        assert!(registry.active_automation_firings().unwrap().is_empty());
+        assert!(
+            registry
+                .previous_manual_automation_firing(
+                    automation.id,
+                    automation.execution_revision,
+                    request
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(registry.automation(automation.id).unwrap(), automation);
+        refusal
+    };
+
+    std::fs::remove_dir(&worktree).unwrap();
+    let gone = StartProblem::Folder.why_paused();
+    assert_eq!(run_now(), gone);
+
+    // Something that isn't a folder is there: nothing says it was deleted.
+    std::fs::write(&worktree, "").unwrap();
+    let refusal = run_now();
+    assert_ne!(refusal, gone);
+    assert!(refusal.contains("is not a folder"), "{refusal}");
+    std::fs::remove_file(&worktree).unwrap();
+
+    let claim = registry()
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            Some(&due),
+            Trigger::Scheduled {
+                occurrence: due.clone(),
+            },
+            Some(crate::automations::Occurrence {
+                due_ms: 86_460_000,
+                local: "1970-01-02T00:01".into(),
+            }),
+            false,
+            None,
+            60_000,
+        )
+        .unwrap();
+    let firing = claim.firing.id;
+    handle.launch(&host, claim).unwrap();
+    let registry = registry();
+    let firing = registry.automation_firing(firing).unwrap();
+    assert_eq!(firing.state, FiringState::Failed);
+    assert_eq!(firing.diagnostic.as_deref(), Some(gone));
+    assert_eq!(firing.stopped_by, Some(StartProblem::Folder));
+    assert!(!registry.automation(automation.id).unwrap().enabled);
+}
+
 #[test]
 fn an_unremovable_retired_precheck_receipt_does_not_block_due_work() {
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_unremovable_retired_precheck_receipt_does_not_block_due_work",
+    )
+    .is_some()
+    {
+        return;
+    }
     retired_precheck_receipt_does_not_block_due_work(true);
 }
 
 #[test]
 fn an_unverifiable_retired_precheck_receipt_does_not_block_due_work() {
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_unverifiable_retired_precheck_receipt_does_not_block_due_work",
+    )
+    .is_some()
+    {
+        return;
+    }
     retired_precheck_receipt_does_not_block_due_work(false);
 }
 
@@ -654,6 +789,13 @@ fn retired_precheck_receipt_does_not_block_due_work(block_unlink: bool) {
 fn a_failed_precheck_retirement_ack_does_not_block_due_work() {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::a_failed_precheck_retirement_ack_does_not_block_due_work",
+    )
+    .is_some()
+    {
+        return;
+    }
     for startup in [false, true] {
         let (_directory, host, handle, original) = manual_precheck_fixture();
         let now = service::now().unwrap();
@@ -1204,7 +1346,8 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
     let handle = idle_handle(&host, &registry, &path);
     let project = spec.target.directory.clone();
     let away = project.with_extension("away");
-    for answers in [true, false] {
+    // Also where the daemon before left the run unsent.
+    for (answers, left) in [(true, false), (false, false), (true, true), (false, true)] {
         let automation = service::create(
             &host,
             Definition {
@@ -1256,14 +1399,140 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
             };
         }
         let firing = claim.firing.id;
+        if left && answers {
+            let registry = registry.lock().unwrap();
+            let mut saved = registry.automation(automation.id).unwrap();
+            saved.definition.when = claim.definition.when.clone();
+            registry
+                .fixture_connection()
+                .execute(
+                    "UPDATE automations SET record=?2 WHERE id=?1",
+                    [
+                        automation.id.to_string(),
+                        serde_json::to_string(&saved).unwrap(),
+                    ],
+                )
+                .unwrap();
+        }
         std::fs::rename(&project, &away).unwrap();
-        let launched = handle.launch(&host, claim);
+        let launched = if left {
+            // Its first try comes a while after it is found.
+            let found = handle.retry_unsent(&host, 210);
+            for unsent in handle.0.unsent.lock().unwrap().values_mut() {
+                unsent.retry = Instant::now();
+            }
+            found.and_then(|_| handle.retry_unsent(&host, 220).map(|_| ()))
+        } else {
+            handle.launch(&host, claim)
+        };
         std::fs::rename(&away, &project).unwrap();
         launched.unwrap();
         let registry = registry.lock().unwrap();
         let firing = registry.automation_firing(firing).unwrap();
         assert_eq!(firing.state, FiringState::Failed, "{firing:?}");
         assert!(firing.diagnostic.is_some());
+        let automation = registry.automation(automation.id).unwrap();
+        assert_eq!(automation.enabled, answers, "{automation:?}");
+        assert_eq!(automation.active_firing, None);
+    }
+}
+
+/// As when it is first started, a folder problem met as a run is tried again
+/// pauses an automation, unless that answers prompts.
+#[test]
+fn a_retry_without_its_folder_pauses_only_an_automation_that_answers_no_prompts() {
+    use crate::{
+        agent_execution::Destination,
+        automations::{Definition, PromptScope, Schedule, SchedulePattern, When},
+        host::agent_execution::{
+            self,
+            tests::{fixture, isolated},
+        },
+    };
+    if isolated("host::automations::broker::tests::a_retry_without_its_folder_pauses_only_an_automation_that_answers_no_prompts").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let registry = agent_execution::registry(&host).unwrap();
+    let handle = idle_handle(&host, &registry, &path);
+    let project = spec.target.directory.clone();
+    let away = project.with_extension("away");
+    for answers in [true, false] {
+        let automation = service::create(
+            &host,
+            Definition {
+                name: "Refused retry fixture".into(),
+                prompt: "Never sent".into(),
+                agent: spec.clone(),
+                when: When::Schedule(Schedule {
+                    pattern: SchedulePattern::Hourly { minute: 0 },
+                    timezone: "UTC".into(),
+                }),
+                builtin: None,
+                visibility: None,
+                session_mode: SessionMode::Reuse,
+                reuse_minutes: None,
+                account_chosen: false,
+                precheck: None,
+            },
+        )
+        .unwrap();
+        let (firing, unsent) = {
+            let mut registry = registry.lock().unwrap();
+            let next = Some(crate::automations::Occurrence {
+                due_ms: 300,
+                local: "fixture".into(),
+            });
+            let enabled = registry
+                .set_automation_enabled(automation.id, automation.revision, next, true, 100)
+                .unwrap();
+            let claim = registry
+                .claim_automation(
+                    enabled.id,
+                    enabled.execution_revision,
+                    None,
+                    Trigger::Manual {
+                        request: Uuid::new_v4(),
+                    },
+                    None,
+                    true,
+                    None,
+                    200,
+                )
+                .unwrap();
+            if answers {
+                // The fixture's provider isn't one that may answer prompts, so
+                // the saved definition is made one that does.
+                let mut saved = registry.automation(automation.id).unwrap();
+                saved.definition.when = When::PermissionPrompt {
+                    scope: PromptScope::Everywhere,
+                };
+                registry
+                    .fixture_connection()
+                    .execute(
+                        "UPDATE automations SET record=?2 WHERE id=?1",
+                        [saved.id.to_string(), serde_json::to_string(&saved).unwrap()],
+                    )
+                    .unwrap();
+            }
+            let unsent = registry.unsent_automation_run(&claim.firing).unwrap();
+            (claim.firing, unsent.expect("the run is yet to be sent"))
+        };
+        let due = Unsent {
+            failures: 1,
+            retry: Instant::now(),
+            starting: false,
+        };
+        std::fs::rename(&project, &away).unwrap();
+        let retried = handle.retry_run(&host, &firing, unsent, Some(due), 300);
+        std::fs::rename(&away, &project).unwrap();
+        assert!(retried.unwrap().is_none());
+        let registry = registry.lock().unwrap();
+        let firing = registry.automation_firing(firing.id).unwrap();
+        assert_eq!(firing.state, FiringState::Failed, "{firing:?}");
         let automation = registry.automation(automation.id).unwrap();
         assert_eq!(automation.enabled, answers, "{automation:?}");
         assert_eq!(automation.active_firing, None);
@@ -1421,6 +1690,11 @@ struct OneChat {
 
 impl OneChat {
     fn new() -> Self {
+        Self::with(SessionMode::Reuse, None)
+    }
+
+    /// One that runs `prompt`, or the fixture's own.
+    fn with(session_mode: SessionMode, prompt: Option<&str>) -> Self {
         use crate::{
             agent_execution::Destination,
             automations::{Definition, Occurrence, Schedule, SchedulePattern, When},
@@ -1435,7 +1709,7 @@ impl OneChat {
             &host,
             Definition {
                 name: "One chat fixture".into(),
-                prompt: request.prompt,
+                prompt: prompt.map_or(request.prompt, str::to_owned),
                 agent,
                 when: When::Schedule(Schedule {
                     pattern: SchedulePattern::Hourly { minute: 0 },
@@ -1443,7 +1717,7 @@ impl OneChat {
                 }),
                 builtin: None,
                 visibility: None,
-                session_mode: SessionMode::Reuse,
+                session_mode,
                 reuse_minutes: None,
                 account_chosen: false,
                 precheck: None,
@@ -1574,6 +1848,51 @@ fn soon(what: &str, mut done: impl FnMut() -> bool) {
         assert!(std::time::Instant::now() < deadline, "still not: {what}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// A mode chosen in a run's chat can wait for what the run left running. The
+/// chat is busy until then rather than one that can't be closed, so the
+/// automation stays on and lets go of it later.
+#[test]
+fn an_automation_stays_on_while_a_mode_chosen_in_its_chat_waits() {
+    use crate::chat::Command;
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_stays_on_while_a_mode_chosen_in_its_chat_waits",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::with(SessionMode::Fresh, Some("LEAVE_DEV_SERVER"));
+    std::fs::write(fixture.root.join("refuse-unlaunched-bypass"), "").unwrap();
+    let run = fixture.succeed(200);
+    let id = fixture.chat_id(run.agent);
+    let chat = fixture.host.lock().unwrap().chats[&id].handle();
+    let choose = |mode: &str| {
+        chat.command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap()
+    };
+    choose("bypassPermissions");
+    soon("the mode waiting for the command", || {
+        chat.mode_wait().is_some()
+    });
+
+    let firing = fixture.firing(run.id);
+    // Past the few seconds in which a close may fail.
+    let now = service::now().unwrap() + 10_000;
+    assert!(
+        !fixture
+            .handle
+            .release_run(&fixture.host, &firing, now)
+            .unwrap()
+    );
+    let kept = fixture.saved();
+    assert!(kept.enabled && kept.blocked.is_none(), "{kept:?}");
+    assert_eq!(kept.active_firing, Some(firing.id));
+    assert!(!chat.is_completed());
+
+    choose("plan");
+    fixture.release(run.id);
 }
 
 /// A chat to go on in can lose its provider just after a run is done, before
@@ -1710,6 +2029,49 @@ fn an_automation_starts_a_new_chat_while_a_window_shows_its_last_ones_history() 
     let third = fixture.succeed(600);
     assert_ne!(third.agent, first.agent);
     agent_execution::reconcile_agent_run(&fixture.host, &third, true).unwrap();
+}
+
+/// Why a chat can't be let go of is for the log: the person is told what to do.
+#[test]
+fn an_automation_whose_chat_cannot_be_closed_says_what_to_do() {
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_whose_chat_cannot_be_closed_says_what_to_do",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::new();
+    let mut run = fixture.succeed(200);
+    fixture.end_provider(run.agent);
+    // As if its provider had ended in the middle of the run.
+    run.state = crate::agent_execution::State::Failed;
+    fixture
+        .registry
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute(
+            "UPDATE agent_runs SET state='failed',record=?2 WHERE id=?1",
+            [run.id.to_string(), serde_json::to_string(&run).unwrap()],
+        )
+        .unwrap();
+    let firing = fixture.firing(run.id);
+    assert!(firing.release_pending, "{firing:?}");
+    let now = service::now().unwrap() + 10_000;
+    soon("the automation being paused", || {
+        fixture
+            .handle
+            .release_run(&fixture.host, &firing, now)
+            .unwrap();
+        !fixture.saved().enabled
+    });
+    assert_eq!(
+        fixture.saved().blocked.as_deref(),
+        Some(
+            "The run ended, but its chat can't be used again as it is. End the chat, then enable the automation again."
+        )
+    );
 }
 
 /// A provider stopped only for now, to be started again in the same chat, has
@@ -2117,6 +2479,13 @@ fn a_tick_with_nothing_scheduled_or_owned_sets_no_deadline() {
         host::model::Registry,
         model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
     };
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::a_tick_with_nothing_scheduled_or_owned_sets_no_deadline",
+    )
+    .is_some()
+    {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
     let host = Arc::new(crate::host::state::HostLock::new(HostState::new(
@@ -2151,6 +2520,13 @@ fn update_write_gate_defers_precheck_observation_without_blocking_scheduler_shut
         model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, ProjectKind},
         workspace_model::ModelEdit,
     };
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::update_write_gate_defers_precheck_observation_without_blocking_scheduler_shutdown",
+    )
+    .is_some()
+    {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
     registry
@@ -2497,6 +2873,13 @@ fn a_tick_shows_a_background_run_already_waiting() {
         automations::Visibility,
         model::{BootId, CardId, HostIncarnation, HostSessionId, HostSessionProof, TerminalId},
     };
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::a_tick_shows_a_background_run_already_waiting",
+    )
+    .is_some()
+    {
+        return;
+    }
     let (_directory, host, handle, automation) = manual_precheck_fixture();
     let registry = &handle.0.registry;
     let (card, run) = {

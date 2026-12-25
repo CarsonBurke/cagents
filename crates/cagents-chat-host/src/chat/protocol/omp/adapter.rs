@@ -1,6 +1,15 @@
 use super::*;
 
 impl Adapter for Omp {
+    fn courier_prompt(&mut self, command: Command) -> Result<Step, String> {
+        let step = self.command(command)?;
+        // Another agent's words use nothing offered to the reader.
+        if let Some(prompt) = self.interactive_prompts.back_mut() {
+            prompt.said.clear();
+        }
+        Ok(step)
+    }
+
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {
         let step = self.command(Command::Interrupt)?;
         // Keep attribution separate from the provider's abort and its
@@ -48,12 +57,26 @@ impl Adapter for Omp {
         Ok(step)
     }
 
+    fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
+        let request = self.requests.get(request_id)?;
+        // Submitting or cancelling answers this request alone; what a chosen
+        // option means beyond it is only in the question's own words.
+        let offered = request.actions.iter().any(|choice| choice.id == action);
+        offered.then_some(false)
+    }
     fn compaction_pending(&self) -> bool {
         self.compact_request.is_some()
     }
 
     fn compacting(&self) -> bool {
         self.activity.is_compacting()
+    }
+
+    fn unread_prompts(&self) -> chat::UnreadPrompts {
+        if self.lost_track {
+            return chat::UnreadPrompts::Lost;
+        }
+        chat::UnreadPrompts::Known(self.steers.iter().map(Handed::listed).collect())
     }
 
     fn command_for_run(
@@ -134,9 +157,7 @@ impl Adapter for Omp {
 
     fn initialize(&mut self) -> Result<Step, String> {
         let mut step = Step::default();
-        if let Some(mode) = self.approval_mode {
-            step.events.push(Event::PermissionMode(Some(mode.into())));
-        }
+        self.publish_approval_mode(&mut step);
         Ok(step)
     }
 
@@ -177,7 +198,10 @@ impl Adapter for Omp {
             || self.history_recovery_deadline.is_some())
             && matches!(&command, Command::Answer { request_id, .. }
                 if self.requests.contains_key(request_id));
-        if !self.ready && !answers_pending {
+        // A turn can run in a session whose history waits for it to end, as
+        // after an extension moved OMP to a new one. Stopping needs neither.
+        let stops_turn = self.started && command == Command::Interrupt;
+        if !self.ready && !answers_pending && !stops_turn {
             if command == Command::Refresh && self.started && self.history_retry.is_some() {
                 self.history_recovery_deadline
                     .get_or_insert(Instant::now() + HISTORY_RECOVERY_TIMEOUT);
@@ -218,6 +242,7 @@ impl Adapter for Omp {
                     let mime = super::super::file_references::image_extension_mime(&ext);
                     prepared.push((attachment, path, mime));
                 }
+                let typed = message.clone();
                 let mut message = message;
                 let mut images = Vec::new();
                 let mut room = super::super::file_references::MAX_INLINE_IMAGES;
@@ -289,15 +314,21 @@ impl Adapter for Omp {
                     // should OMP never report one.
                     if handed.len() == MAX_FOLLOW_UPS {
                         handed.pop_front();
+                        self.lost_track = true;
                     }
+                    let id = text(&request, "id").to_owned();
                     handed.push_back(Handed {
-                        request: text(&request, "id").into(),
+                        request: id,
                         sequence: self.sequence,
                         said: text(&request, "message").into(),
+                        typed,
+                        attachments,
                         images: request["images"].is_array(),
                         answered: None,
                         stop: None,
                         unclear: false,
+                        counted_out: false,
+                        doubted: false,
                         reading: false,
                         told: false,
                     });
@@ -449,16 +480,18 @@ impl Adapter for Omp {
                 let command = if restored { "abort" } else { command };
                 if command == "prompt" {
                     let id = text(&frame, "id");
-                    if self.unresolved_legacy_slash.as_deref() == Some(id) {
+                    if let Some(slash) = self
+                        .unresolved_legacy_slash
+                        .take_if(|slash| slash.request == id)
+                    {
                         if frame["success"] == false {
-                            self.unresolved_legacy_slash = None;
                             let reason = prompt_failure_reason(frame["error"].as_str(), None);
                             self.detached_failures
                                 .retain(|failure| failure.request != id);
                             if self.previous_session_request(id) {
                                 publish_detached_failure(
                                     id,
-                                    &earlier_chat_failure(reason),
+                                    &earlier_chat_failure(slash.chat.as_deref(), reason),
                                     &mut step,
                                 );
                             } else {
@@ -466,8 +499,8 @@ impl Adapter for Omp {
                             }
                             return Ok(step);
                         }
-                        if frame["success"] == true && frame["data"]["agentInvoked"] == false {
-                            self.unresolved_legacy_slash = None;
+                        if frame["success"] != true || frame["data"]["agentInvoked"] != false {
+                            self.unresolved_legacy_slash = Some(slash);
                         }
                     }
                     let exact_result = self.execution.as_ref().is_some_and(|execution| {
@@ -688,7 +721,10 @@ impl Adapter for Omp {
                                 // ended. Keep an unrelated loop's reply out of
                                 // this run and hold managed sends for its receipt.
                                 execution.discard_capture(None, &mut step);
-                                self.unresolved_legacy_slash = Some(execution.request.clone());
+                                self.unresolved_legacy_slash = Some(UnresolvedSlash {
+                                    request: execution.request.clone(),
+                                    chat: self.session_title.clone(),
+                                });
                             }
                             execution.finish(
                                 crate::notifications::Kind::Cancelled,
@@ -757,6 +793,7 @@ impl Adapter for Omp {
                             .is_some_and(|previous| previous != id)
                         {
                             self.settle_switched_run(data.get("isSettled").is_none(), &mut step);
+                            self.session_title = None;
                             self.previous_session_sequence = self.sequence;
                             requested_at = self.activity.switch_conversation(request.activity);
                             self.direct_prompt = None;
@@ -785,11 +822,17 @@ impl Adapter for Omp {
                             self.configured_reasoning = None;
                             self.plan.clear();
                             self.usage = chat::Usage::default();
-                            self.leave_handed(&mut step);
-                            step.events.push(Event::Reset {
-                                reason: "OMP changed the current conversation.".into(),
-                            });
+                            self.reset_conversation(
+                                "OMP changed the current conversation.",
+                                &mut step,
+                            );
                             step.events.push(Event::Ready(false));
+                            // After the reset, which clears what is shown.
+                            self.leave_handed(
+                                state_sequence.unwrap_or(self.sequence),
+                                data,
+                                &mut step,
+                            );
                         }
                         self.session_id = Some(id.into());
                         // Every release that counts these has the Stop that
@@ -799,6 +842,7 @@ impl Adapter for Omp {
                             self.settle_overtaken(requested, data, &mut step);
                             self.forget_read(requested, data);
                         }
+                        self.doubt_live_steers(&data["queuedMessages"]["liveSteered"]);
                         let streaming = data["isStreaming"].as_bool();
                         let compacting = data["isCompacting"].as_bool();
                         let idle = streaming == Some(false) && compacting == Some(false);
@@ -901,7 +945,7 @@ impl Adapter for Omp {
                             self.load_history_when_idle(&mut step);
                         }
                         if let Some(text) = self.branch_draft.take() {
-                            step.events.push(Event::Composer { text });
+                            self.suggest_draft(text, &mut step);
                         }
                         if let Some(mode) = data["interruptMode"].as_str() {
                             step.events.push(Event::InterruptMode(mode.into()));
@@ -921,9 +965,13 @@ impl Adapter for Omp {
                                     .collect(),
                             ));
                         }
+                        let title = session_title(&data["sessionName"]);
+                        if title.is_some() {
+                            self.session_title.clone_from(&title);
+                        }
                         step.events.push(Event::Session {
                             id: id.into(),
-                            title: session_title(&data["sessionName"]),
+                            title,
                         });
                         step.events.push(if self.ready {
                             self.activity_status()
@@ -1155,6 +1203,7 @@ impl Adapter for Omp {
                 }
             }
             "queue_update" => {
+                self.doubt_live_steers(&frame["liveSteered"]);
                 step.writes.push(self.request("get_state"));
             }
             kind @ ("message_start" | "message_end") => {
@@ -1276,7 +1325,12 @@ impl Adapter for Omp {
                     .map(|most| format!(" of {most}"))
                     .unwrap_or_default();
                 step.events.push(Event::Item(deliveries::notice(
-                    format!("retry:{}:{}", self.process_tag.0, self.retries),
+                    format!(
+                        "{}{}:{}",
+                        chat::OMP_RETRY_PREFIX,
+                        self.process_tag.0,
+                        self.retries
+                    ),
                     format!("The model didn't answer · retry {attempt}{of}"),
                     text(&frame, "errorMessage").trim(),
                 )));
@@ -1436,8 +1490,9 @@ impl Adapter for Omp {
                     frame["status"].as_str(),
                     Some("completed" | "aborted" | "error")
                 ) || (!invoked && frame["status"].is_null());
-                if valid_result && self.unresolved_legacy_slash.as_deref() == Some(request) {
-                    self.unresolved_legacy_slash = None;
+                if valid_result {
+                    self.unresolved_legacy_slash
+                        .take_if(|slash| slash.request == request);
                 }
                 if self.previous_session_request(request) {
                     self.observe_detached_receipt(request, &frame, &mut step);

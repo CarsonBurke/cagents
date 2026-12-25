@@ -82,6 +82,12 @@ pub(super) fn start_chat(
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
 ) -> Result<ServerResponse, ProtocolError> {
     let session = normalize_start_session(host, session)?;
+    if source.is_none()
+        && !terminate_source
+        && let Some(resumed) = codex_reconnect::resume_finished_run(host, client, &session)?
+    {
+        return attachment::attach(host, client, resumed);
+    }
     let id = session.id;
     let response = start(
         host,
