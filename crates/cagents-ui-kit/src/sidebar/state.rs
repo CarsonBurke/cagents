@@ -322,18 +322,18 @@ impl SidebarState {
         nav.collapsed_projects.hash(state);
         nav.expanded_worktree_groups.hash(state);
         nav.selection.hash(state);
-        self.expanded_directories.hash(state);
-        self.collapsed_change_directories.hash(state);
+        self.worktree_view.expanded_directories.hash(state);
+        self.worktree_view.collapsed_change_directories.hash(state);
         nav.in_progress_open.hash(state);
         nav.filter.hash(state);
-        self.toggled_sections.hash(state);
+        self.worktree_view.toggled_sections.hash(state);
         self.panel_open.hash(state);
-        self.files_query.hash(state);
-        self.files_filter_open.hash(state);
+        self.worktree_view.files_query.hash(state);
+        self.worktree_view.files_filter_open.hash(state);
         self.change_list_mode.hash(state);
         self.change_list_mode_chosen.hash(state);
-        self.changes_tab.hash(state);
-        self.changes_tab_chosen.hash(state);
+        self.worktree_view.changes_tab.hash(state);
+        self.worktree_view.changes_tab_chosen.hash(state);
     }
 
     /// How changed files are arranged: the user's choice, or flat until they

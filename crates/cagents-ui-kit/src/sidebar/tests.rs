@@ -24225,8 +24225,8 @@ fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
     let source = SourceControlModel::directory(main_key(), &[previous]);
     let model = panel_model().with_source_control(Some(source));
     let mut state = panel_state(&model);
-    state.files_filter_open = true;
-    state.files_query = "note".into();
+    state.worktree_view.files_filter_open = true;
+    state.worktree_view.files_query = "note".into();
     let id = files_filter_focus_id(&main_key());
     fn wrap<'a>(
         model: &'a SidebarModel,
@@ -24296,7 +24296,7 @@ fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
     }
 
     // While a modal is open, Escape must not clear the filter beneath it.
-    state.files_query = "note".into();
+    state.worktree_view.files_query = "note".into();
     {
         let mut ui = UserInterface::build(
             wrap(&model, &state, true),
