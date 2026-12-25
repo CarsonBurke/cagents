@@ -5048,11 +5048,13 @@ impl OpeningTitle {
 
     pub fn from_text_with_images(text: &str, has_image: bool) -> Option<Self> {
         let text = text.trim();
-        // What cagents or another agent sent names nothing the person asked.
+        // What cagents or another agent sent names nothing the person asked,
+        // nor does what stands in for a goal whose words were lost.
         if text.is_empty()
             || mailbox_prompt(text)
             || worded_by_cagents(text)
             || prompt_end(text).is_some()
+            || text == crate::agent::codex::LONG_GOAL
         {
             return None;
         }
