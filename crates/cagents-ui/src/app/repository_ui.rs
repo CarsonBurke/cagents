@@ -198,6 +198,7 @@ impl Cagents {
             _ => None,
         };
         let basis_resolved = matches!(action, RepositoryAction::DiffBasisResolved { .. });
+        let searched = matches!(action, RepositoryAction::DiffBasisRefreshed { .. });
         let save_finished = matches!(
             action,
             RepositoryAction::SaveFinished { .. }
@@ -279,6 +280,9 @@ impl Cagents {
             }
             _ => Task::none(),
         };
+        if searched {
+            self.expedite_device_search();
+        }
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
             && let Some(reverted) = runtime.take_reverted()
         {
