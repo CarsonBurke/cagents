@@ -2642,7 +2642,12 @@ fn terminal_output(
             let transcript_path = if cagents::account::login::is_sign_in(&recipe) {
                 None
             } else {
-                client.prepare_terminal_transcript(id, None).ok().flatten()
+                match client.prepare_terminal_transcript(id, None) {
+                    Ok(path) => path,
+                    Err(ControlError::Remote { .. }) => None,
+                    // Its late answer would be taken for the next request's.
+                    Err(error) => return Err(protocol_error(error)),
+                }
             };
             let session = TerminalSession {
                 owned_codex_listener: None,
