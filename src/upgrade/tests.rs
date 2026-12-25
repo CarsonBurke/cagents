@@ -545,6 +545,30 @@ fn shell_recovery_keeps_selected_provider_homes_without_accepting_other_override
 }
 
 #[test]
+fn a_shell_restarts_after_the_login_shell_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let mut checkpoint = checkpoint(directory.path());
+    let source = &mut checkpoint.terminals[0].source;
+    let install = |name: &str| {
+        let program = directory.path().join(name);
+        fs::write(&program, "").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        program.display().to_string()
+    };
+    source.launch.program = install("fish");
+    assert_eq!(recovery_plan(source).unwrap().1, RecoveryKind::Shell);
+    source.launch.arguments = vec!["-c".into(), "touch already-ran".into()];
+    assert!(recovery_plan(source).is_err());
+    source.launch.arguments.clear();
+    source.launch.program = install("deploy");
+    assert!(recovery_plan(source).is_err());
+    // A shell that is no longer installed starts nothing.
+    source.launch.program = directory.path().join("zsh").display().to_string();
+    assert!(recovery_plan(source).is_err());
+}
+
+#[test]
 fn agent_without_exact_identity_reopens_its_picker_from_the_best_evidence() {
     let directory = tempfile::tempdir().unwrap();
     let mut checkpoint = checkpoint(directory.path());

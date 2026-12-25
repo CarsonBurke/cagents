@@ -379,7 +379,7 @@ fn passwd_shell() -> Option<String> {
     }
 }
 
-fn is_valid_shell(candidate: &str) -> bool {
+pub(crate) fn is_valid_shell(candidate: &str) -> bool {
     let path = Path::new(candidate);
     if candidate.is_empty() || !path.is_absolute() {
         return false;

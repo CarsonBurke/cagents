@@ -81,13 +81,12 @@ pub fn recovery_plan(session: &TerminalSession) -> Result<(LaunchRecipe, Recover
 
 /// A shell cagents made can carry the selected provider homes. Other
 /// environment overrides can change what the shell executes and are not
-/// enough evidence to replay a command during an upgrade.
+/// enough evidence to replay a command during an upgrade. The login shell can
+/// have changed since the terminal started its own.
 fn recoverable_shell(recipe: &LaunchRecipe) -> bool {
-    let Ok(shell) = LaunchRecipe::shell(recipe.working_directory.clone()) else {
-        return false;
-    };
-    shell.program == recipe.program
-        && shell.arguments == recipe.arguments
+    recipe.arguments.is_empty()
+        && ((recipe.is_interactive_shell() && crate::model::is_valid_shell(&recipe.program))
+            || crate::model::login_shell().is_ok_and(|shell| shell == recipe.program))
         && recipe.environment.iter().all(|(name, home)| {
             matches!(name.as_str(), "CODEX_HOME" | "CLAUDE_CONFIG_DIR")
                 && std::path::Path::new(home).is_absolute()

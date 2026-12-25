@@ -157,7 +157,7 @@ fn a_terminal_the_daemon_lost_does_not_promise_reconnecting() {
     let details = app.terminal_details(card).unwrap();
     assert_eq!(details.code, "terminal_not_hosted");
     assert_eq!(details.message, "This terminal is no longer running.");
-    assert_eq!(details.consequence, RETRY_FRESH);
+    assert_eq!(details.consequence, RETRY_SHELL);
 }
 #[test]
 fn a_lost_terminal_names_what_retry_will_actually_do() {
@@ -485,8 +485,8 @@ fn a_pane_refused_while_its_daemon_restores_says_so_and_when_retry_helps() {
         "Terminals are still being restored after Cagents restarted."
     );
     // Without a live proof Retry starts a new terminal; it has nothing
-    // to reconnect. This one runs a saved command.
-    assert_eq!(details.consequence, RETRY_AFTER_RESTORING_FRESH);
+    // to reconnect. This one is a plain shell.
+    assert_eq!(details.consequence, RETRY_AFTER_RESTORING_SHELL);
     // Until then a press can't say what it will start.
     assert_eq!(details.attempt_title(), "Checking terminal…");
     assert_eq!(
@@ -505,6 +505,9 @@ fn a_pane_refused_while_its_daemon_restores_says_so_and_when_retry_helps() {
         host_incarnation: crate::model::HostIncarnation::new("old"),
     };
     assert_eq!(restoring_consequence(&live), RETRY_AFTER_RESTORING);
+    let mut command = session.clone();
+    command.launch.arguments = vec!["-c".into(), "make".into()];
+    assert_eq!(restoring_consequence(&command), RETRY_AFTER_RESTORING_FRESH);
     let mut agent = session;
     agent.launch.program = "/usr/bin/codex".into();
     agent.launch.arguments = vec![
@@ -656,10 +659,19 @@ fn a_pane_that_says_to_open_a_new_terminal_offers_one() {
         let (app, card, _) = app_and_session();
         (app, card)
     };
+    let command = || {
+        let (mut app, card) = shell();
+        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+            unreachable!()
+        };
+        session.launch.arguments = vec!["-c".into(), "make".into()];
+        (app, card)
+    };
     for ((mut app, card), message, consequence, offered) in [
         (shell(), TERMINAL_RETIRED, RETRY_BLOCKED_RETIRED, true),
         (refused(), TERMINAL_SUPERSEDED, RETRY_BLOCKED_REFUSED, true),
-        (shell(), TERMINAL_SUPERSEDED, RETRY_BLOCKED_FRESH, false),
+        (shell(), TERMINAL_SUPERSEDED, RETRY_BLOCKED_SHELL, false),
+        (command(), TERMINAL_SUPERSEDED, RETRY_BLOCKED_FRESH, false),
     ] {
         app.fail_runtime(card, message.into());
         assert_eq!(app.terminal_details(card).unwrap().consequence, consequence);
