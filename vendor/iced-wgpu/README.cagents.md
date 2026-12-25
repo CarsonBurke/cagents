@@ -170,3 +170,18 @@ for a display device no driver lists still load them all.
 Upstream scanned the installed fonts before parsing the first SVG.
 `vector::Cache` now does so before the first SVG that could have text.
 `only_an_svg_with_text_reads_the_installed_fonts` covers it.
+
+# A failing graphics device is reported
+
+wgpu ends the application on an error nobody handles, and panics where memory
+it could not map is written to, so a driver reset or a lack of video memory
+closed every window. `window::compositor::Health` notes both, and presenting
+answers `SurfaceError::DeviceLost`. A frame of a lost device is given back with
+its texture destroyed: dropping it panics, as does dropping a surface that
+still holds one. A screenshot of a lost device is transparent.
+
+Only the first compositor picks which Vulkan drivers are loaded. That goes
+through environment variables, which can't be changed safely once other
+threads run. The tests in `window::compositor::tests` need an adapter, and are
+skipped without one. Remove this when the pinned dependency reports a lost
+device.

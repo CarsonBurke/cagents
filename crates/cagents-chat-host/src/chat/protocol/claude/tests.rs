@@ -2618,6 +2618,33 @@ fn a_tool_call_reads_whole_only_as_its_single_argument() {
     assert_eq!(read("Edit", json!({"file_path":"src/app.rs"})).1, 0);
 }
 
+/// Another model answering in the chosen one's place is said by name, where
+/// Claude Code gives it.
+#[test]
+fn a_refusal_answered_by_another_model_names_it() {
+    for (fallback, named) in [
+        (json!("claude-other-5"), "claude-other-5"),
+        (Value::Null, "a fallback model"),
+    ] {
+        let mut adapter = Claude::default();
+        let step = adapter
+            .receive(
+                json!({"type":"system","subtype":"model_refusal_fallback","uuid":"switch",
+                "original_model":"claude-chosen-5","fallback_model":fallback}),
+            )
+            .unwrap();
+        assert!(
+            step.events
+                .iter()
+                .any(|event| matches!(event, Event::Item(Item {
+                role: Role::System, content: ItemContent::Text { text, .. }, ..
+            }) if text.ends_with(&format!("is answering with {named}.")))),
+            "{:?}",
+            step.events
+        );
+    }
+}
+
 #[test]
 fn permission_denials_preserve_exact_input_and_advisory_reason() {
     let mut adapter = Claude::default();
@@ -15321,6 +15348,7 @@ fn vcs_notifications_do_not_interrupt_pending_permission_controls() {
             .all(|event| matches!(event, Event::Session { .. }))
             && quiet.writes.is_empty()
     );
+    assert!(adapter.mode_pending());
     let mode = adapter
         .receive(reply(
             change.writes[0]["request_id"].as_str().unwrap(),
@@ -15332,6 +15360,7 @@ fn vcs_notifications_do_not_interrupt_pending_permission_controls() {
             |event| matches!(event, Event::PermissionMode(Some(mode)) if mode == "acceptEdits")
         )
     );
+    assert!(!adapter.mode_pending());
     let approved = adapter
         .command(Command::Answer {
             request_id: "approve-edit".into(),
@@ -22054,6 +22083,11 @@ fn a_queued_attachment_past_the_retained_room_goes_by_path() {
             .iter()
             .any(|attached| *attached == path)
     );
+    // `/clear` leaves the message queued, so it may still read the file.
+    adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    assert!(adapter.attached_files.contains(&path));
 }
 
 /// A path longer than Claude takes as a document's title gives the title

@@ -571,10 +571,14 @@ fn prepare_directory_using<T: Send + 'static>(
             return Err(RecoveryDirectoryError::Retained { cause, recovery });
         }
         Err(mut error) => {
-            let cause = io::Error::other(error.to_string());
+            let message = error.to_string();
             let Some(mut preparation) = error.take_recovery() else {
-                return Err(RecoveryDirectoryError::Rejected(cause));
+                // Typed, for a caller that explains some of the reasons.
+                return Err(RecoveryDirectoryError::Rejected(io::Error::other(
+                    error.cause().clone(),
+                )));
             };
+            let cause = io::Error::other(message);
             let ReservedDirectoryOwner {
                 owner,
                 context,

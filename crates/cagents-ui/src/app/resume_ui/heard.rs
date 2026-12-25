@@ -122,11 +122,7 @@ impl Listening {
     /// What `row`'s conversation has of `query` beyond what the row keeps.
     pub(super) fn told(&self, row: &Row, query: &Query) -> Told {
         match self.of(row) {
-            Some(heard) if self.answered == query.text() => Told {
-                words: heard.words,
-                whole: heard.whole,
-                together: heard.together,
-            },
+            Some(heard) if self.answered == query.text() => heard.into(),
             Some(heard) => query.told(heard.passages.iter().map(|passage| passage.text.as_str())),
             None => Told::default(),
         }

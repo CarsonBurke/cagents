@@ -237,12 +237,6 @@ impl Claude {
         self.streams
             .retain_parents(|parent| !parent.is_empty() && surviving_set.contains(parent));
 
-        let waiting: Vec<String> = self
-            .queued
-            .iter()
-            .map(|message| message.id.clone())
-            .collect();
-
         macro_rules! reset {
             ($this:expr, keep: [$($kept:ident),* $(,)?], forget: [$($forgotten:ident),* $(,)?] $(,)?) => {
                 let Self { $($kept: _,)* $($forgotten,)* } = $this;
@@ -363,6 +357,8 @@ impl Claude {
                 usage,
                 context_usage_stale,
                 submissions,
+                queued,
+                attached_files,
                 awaiting_courier,
                 tracked_compaction,
                 // The reader's still, and listed again below.
@@ -376,7 +372,6 @@ impl Claude {
                 pending,
                 retired,
                 permissions,
-                queued,
                 send_now,
                 send_now_request,
                 hand_over,
@@ -393,7 +388,6 @@ impl Claude {
                 tools,
                 tool_bodies,
                 visible_task_rows,
-                attached_files,
                 plan_calls,
                 plan_tasks,
                 dismissed_denials,
@@ -469,9 +463,23 @@ impl Claude {
             if submission.courier {
                 self.drop_courier_steer(submission.admitted, submission.released, "cleared", step);
             } else if submission.hold.is_some() {
-                let place = waiting.iter().position(|waiting| *waiting == id);
+                let place = self.queued.iter().position(|queued| queued.id == id);
                 stopped.push((place.unwrap_or(usize::MAX), submission));
+            } else if submission.deferred.is_some() {
+                // Claude Code's queue outlives the conversation, and what
+                // the person wrote behind `/clear` starts the next one.
+                self.submissions.insert(id, submission);
             }
+        }
+        self.queued
+            .retain(|message| self.submissions.contains_key(&message.id));
+        // A message still to run reads the files it was given by path.
+        if self
+            .queued
+            .iter()
+            .all(|message| message.attachments.is_empty())
+        {
+            self.attached_files.clear();
         }
         stopped.sort_by_key(|(place, _)| *place);
         self.held
@@ -491,7 +499,7 @@ impl Claude {
         step.events.push(Event::Reset {
             reason: "Claude reset the conversation".into(),
         });
-        if !self.held.is_empty() {
+        if !self.held.is_empty() || !self.queued.is_empty() {
             self.publish_held(step);
         }
         step.events.push(Event::OpeningHistoryComplete);

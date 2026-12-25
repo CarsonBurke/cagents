@@ -1040,13 +1040,32 @@ mod tests {
             assert_eq!(checks.passed, 100, "{state}");
             assert_eq!(checks.outcome(), Some(expected), "{state}");
         }
-        // A complete listing is its own verdict: GitHub's state calls a
-        // cancelled check a failure, which the board keeps distinct.
+        // Nor does a complete listing hide what GitHub says beyond it.
         pr.status_check_count = Some(100);
+        for (state, expected) in [
+            ("FAILURE", CheckOutcome::Failing),
+            ("EXPECTED", CheckOutcome::Pending),
+            ("SUCCESS", CheckOutcome::Passing),
+        ] {
+            pr.status_check_state = Some(crate::github::RemoteValue(state.into()));
+            let checks = pr.to_work(true).checks.unwrap();
+            assert_eq!(checks.outcome(), Some(expected), "{state}");
+        }
+        // GitHub's state calls a cancelled check a failure, which the board
+        // keeps distinct.
+        let cancelled = serde_json::json!({
+            "__typename": "CheckRun", "name": "lint", "status": "COMPLETED",
+            "conclusion": "CANCELLED",
+        });
+        pr.status_check_rollup
+            .as_mut()
+            .unwrap()
+            .push(serde_json::from_value(cancelled).unwrap());
+        pr.status_check_count = Some(101);
         pr.status_check_state = Some(crate::github::RemoteValue("FAILURE".into()));
         assert_eq!(
             pr.to_work(true).checks.unwrap().outcome(),
-            Some(CheckOutcome::Passing)
+            Some(CheckOutcome::Cancelled)
         );
     }
 

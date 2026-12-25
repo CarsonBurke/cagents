@@ -34,17 +34,25 @@ def check(home, cwd, codex="codex", limit=20, log=print):
         process.stdin.write(json.dumps(message) + "\n")
         process.stdin.flush()
 
+    # What was read past the last line taken. select sees only the pipe, so
+    # nothing may be left in a buffer of Python's.
+    unread = b""
+
     def wait(request):
+        nonlocal unread
         deadline = time.monotonic() + limit
         while time.monotonic() < deadline:
-            ready, _, _ = select.select([process.stdout], [], [], 1)
-            if ready:
-                line = process.stdout.readline()
-                if not line:
-                    break
+            line, ended, rest = unread.partition(b"\n")
+            if ended:
+                unread = rest
                 message = json.loads(line)
                 if message.get("id") == request:
                     return message
+            elif select.select([process.stdout], [], [], 1)[0]:
+                data = os.read(process.stdout.fileno(), 1 << 16)
+                if not data:
+                    break
+                unread += data
         return {"error": {"message": "no answer"}}
 
     try:

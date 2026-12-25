@@ -2958,6 +2958,11 @@ impl Cagents {
         if let Some(task) = self.reopen_while_closing(&entry, read_history) {
             return task;
         }
+        if !read_history && let Some(running) = self.agent_left_without_pane(&entry.session) {
+            return self
+                .place_resumed_conversation(entry, running, None, false)
+                .1;
+        }
         let session = &entry.session;
         if read_history {
             let reader = history_reader(entry.session.clone());
@@ -2982,6 +2987,34 @@ impl Cagents {
         let session = unprepared_resume(entry.session.clone());
         self.place_resumed_conversation(entry, session, None, false)
             .1
+    }
+
+    /// The conversation of `session` as an open agent still runs it, where the
+    /// agent's own pane was closed without stopping it, as a pane that couldn't
+    /// confirm its agent's session is. No view gives such an agent a pane
+    /// again, and a second process on its conversation is refused, so
+    /// resuming goes to the one that runs.
+    pub(super) fn agent_left_without_pane(&self, session: &chat::Session) -> Option<chat::Session> {
+        use crate::agent_execution::{HostedSession, Origin};
+        session.launch.session_id.as_ref()?;
+        self.workspace_model.agents.iter().find_map(|agent| {
+            let Some(HostedSession::Chat(running)) = &agent.session else {
+                return None;
+            };
+            (!agent.closed
+                && agent.console.is_none()
+                && !matches!(agent.origin, Origin::Automation { .. })
+                && self
+                    .shared_views
+                    .closed
+                    .contains(&CardId::from_uuid(agent.id.as_uuid()))
+                && running
+                    .proof
+                    .as_ref()
+                    .is_some_and(crate::model::HostSessionProof::is_complete)
+                && same_conversation(running, session))
+            .then(|| running.clone())
+        })
     }
 
     fn resume_while_workspace_held(&mut self, entry: &SavedConversation) -> Option<Task<Message>> {
@@ -3018,12 +3051,17 @@ impl Cagents {
 
     fn reveal_resume_card(&mut self, card: CardId, session: &chat::Session) -> Task<Message> {
         let (revealed, task) = self.reveal_conversation_card(card, session);
-        if revealed {
-            self.close_resume();
-        } else {
+        if !revealed {
             self.report_conversation_scope_refusal();
+            return task;
         }
-        task
+        self.close_resume();
+        // While the workspace reopens, its saved copy may yet replace this
+        // one and bring the kept text back: it stays kept until then.
+        if self.workspace_write_held() {
+            return task;
+        }
+        Task::batch([task, self.return_kept_text(card)])
     }
 
     /// Selects where the open `card` is and focuses it.
@@ -3712,6 +3750,7 @@ impl Cagents {
             }
             if !draft.is_empty() {
                 drafts.insert(card, draft);
+                self.move_kept_attachments(source, card);
             }
         }
     }
@@ -3728,18 +3767,19 @@ impl Cagents {
         self.update_resume(Action::Prepared(card, attempt, result, None))
     }
 
-    /// Puts a pane in place beside `beside` for `session`, as a reopen does
-    /// while the service prepares it.
+    /// Puts a pane in place beside `beside` for `session`, whose pane
+    /// `closed` closed, as a reopen does while the service prepares it.
     #[cfg(test)]
     pub(super) fn place_reopening_beside(
         &mut self,
         beside: CardId,
+        closed: CardId,
         session: chat::Session,
     ) -> CardId {
         let reopening = Reopening {
             attempt: 0,
             entry: SavedConversation {
-                card: CardId::new(),
+                card: closed,
                 title: "Reopened".into(),
                 session: session.clone(),
                 open: false,

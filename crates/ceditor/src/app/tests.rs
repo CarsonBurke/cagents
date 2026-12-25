@@ -952,7 +952,7 @@ fn a_command_on_several_files_reaches_git() {
         &mut app,
         group(ChangeArea::Unstaged, ChangeGroupCommand::Stage),
     );
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(staged(), "tracked.txt");
     sidebar_action(
         &mut app,
@@ -982,7 +982,7 @@ fn a_command_on_several_files_reaches_git() {
             command: ChangeGroupCommand::Stage,
         },
     );
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(staged(), "new.txt\ntracked.txt");
 }
 
@@ -1020,7 +1020,7 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
             amend: false,
         },
     );
-    assert!(app.notice.as_deref().unwrap().contains("Couldn't commit."));
+    assert!(app.notices_text().unwrap().contains("Couldn't commit."));
     assert_eq!(
         app.tab(id).unwrap().navigation.commit_message(),
         "Keep my message"
@@ -1050,7 +1050,7 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
             .busy()
     );
     run_tasks(&mut app, task);
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(git(root, &["log", "-1", "--format=%s"]), "Keep my message");
     assert!(app.tab(id).unwrap().navigation.commit_message().is_empty());
     assert!(app.tab(id).unwrap().mutation.is_none());
@@ -1083,7 +1083,7 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
             amend: true,
         },
     );
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(
         git(root, &["log", "--format=%s"]),
         "Reworded\nInitial",
@@ -1110,7 +1110,7 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
         .push_action()
         .unwrap();
     sidebar_action(&mut app, publish);
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(
         git(remote.path(), &["rev-parse", "refs/heads/main"]),
         git(root, &["rev-parse", "HEAD"])
@@ -1154,7 +1154,7 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
             target,
         },
     );
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(
         git(remote.path(), &["rev-parse", "refs/heads/main"]),
         git(root, &["rev-parse", "HEAD"])
@@ -1222,7 +1222,7 @@ fn git_actions_discard_requires_the_mounted_confirmation_and_escape_cancels() {
     let confirm = app.pending_discard().unwrap().confirm_action();
     sidebar_action(&mut app, confirm);
     assert!(!app.modal_open());
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(
         std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
         "original\n"
@@ -1293,7 +1293,7 @@ fn git_actions_reject_stale_keys_and_dirty_buffers_in_other_tabs() {
             amend: false,
         },
     );
-    assert!(app.notice.as_deref().unwrap().contains("Save open files"));
+    assert!(app.notices_text().unwrap().contains("Save open files"));
     assert!(app.tabs.iter().all(|tab| tab.mutation.is_none()));
     assert_eq!(git(root, &["log", "-1", "--format=%s"]), "Initial");
     assert!(app.tab(dirty).unwrap().runtime.is_dirty());
@@ -1318,7 +1318,7 @@ fn git_actions_reject_stale_keys_and_dirty_buffers_in_other_tabs() {
     );
     let confirm = app.pending_discard().unwrap().confirm_action();
     sidebar_action(&mut app, confirm);
-    assert!(app.notice.as_deref().unwrap().contains("Save open files"));
+    assert!(app.notices_text().unwrap().contains("Save open files"));
     assert!(app.tab(dirty).unwrap().runtime.is_dirty());
     assert_eq!(
         std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
@@ -1381,7 +1381,7 @@ fn git_actions_discard_serializes_sibling_tabs_and_refreshes_their_buffers() {
         },
     );
     assert!(
-        app.notice
+        app.notices_text()
             .as_deref()
             .unwrap()
             .contains("pending Git operations")
@@ -1392,7 +1392,7 @@ fn git_actions_discard_serializes_sibling_tabs_and_refreshes_their_buffers() {
         Some(MutationKind::Discard)
     );
     run_tasks(&mut app, task);
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert!(app.tabs.iter().all(|tab| tab.mutation.is_none()));
     assert_eq!(
         app.tab(file).unwrap().runtime.editor_text().as_deref(),
@@ -1415,13 +1415,40 @@ fn git_actions_discard_serializes_sibling_tabs_and_refreshes_their_buffers() {
     );
     racing_edit(&mut app);
     run_tasks(&mut app, task);
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert_eq!(
         app.tab(file).unwrap().runtime.editor_text().as_deref(),
         Some("changed\n")
     );
     let offered = &app.tab(folder).unwrap().navigation;
     assert!(offered.discard_undo(&key).is_none());
+}
+
+#[test]
+fn marks_refused_after_their_tab_closed_are_said() {
+    let mut app = editor();
+    app.notice = Some("a.txt couldn't be saved.".into());
+    let refused = pull_request_review::ViewedOutcome::NotApplied("GitHub refused.".into());
+    drop(app.update(Message::PullRequestReview(
+        CardId::new(),
+        pull_request_review::Action::ViewedApplied {
+            sending: 1,
+            number: 7,
+            results: vec![(
+                cagents::repository::RepoPath::parse("a.rs").unwrap(),
+                true,
+                refused,
+            )],
+        },
+    )));
+    assert_eq!(
+        app.notice.as_deref(),
+        Some(
+            "a.txt couldn't be saved.\n\
+             Pull request #7: Could not mark a.rs as viewed. GitHub refused."
+        ),
+        "a notice nobody has read stays beside it"
+    );
 }
 
 fn editor() -> Editor {
@@ -1452,6 +1479,7 @@ fn editor() -> Editor {
         settings_writable: false,
         quick_open_generation: 0,
         notice: None,
+        sourced_notices: BTreeMap::new(),
         clipboard_read_failed: false,
         clipboard_copy: 0,
         notices_open: false,
@@ -1495,6 +1523,8 @@ fn editor() -> Editor {
             applied: [0; PreferenceFile::COUNT],
             settings_base: AppSettings::default(),
             resets_written: 0,
+            shortcuts_base: crate::preferences::EditorShortcuts::default(),
+            shortcut_resets_written: 0,
         })),
         preference_generation: 0,
         settings_resets: 0,
@@ -2378,6 +2408,72 @@ fn closing_quick_open_gives_the_keyboard_back_to_the_file() {
     drop(app.update(Message::GoToLine));
     assert_eq!(app.update(Message::GoToLine).units(), focus);
     assert!(app.quick_open.is_none());
+}
+
+/// Answers the Git list `id` is reading, or one it no longer waits for.
+fn git_files_loaded(app: &mut Editor, id: CardId, generation: u64, result: Result<&[&str], &str>) {
+    let worktree = app.tab(id).unwrap().runtime.descriptor.worktree.clone();
+    drop(
+        app.update(Message::Repository(RepositoryAction::FilesLoaded {
+            identity: AsyncIdentity {
+                card: id,
+                worktree,
+                path: ".".into(),
+                generation,
+            },
+            result: result.map_err(str::to_owned).map(|paths| {
+                paths
+                    .iter()
+                    .map(|path| RepositoryFile {
+                        path: PathBuf::from(path),
+                        ..RepositoryFile::default()
+                    })
+                    .collect()
+            }),
+        })),
+    );
+}
+
+#[test]
+fn quick_open_over_a_repository_still_listing_fills_when_the_list_arrives() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = editor();
+    let id = open_git(&mut app, directory.path(), None, Vec::new());
+    drop(app.update(Message::QuickOpen));
+    assert!(app.quick_open.as_ref().unwrap().listing);
+    drop(app.update(Message::QuickOpenQueryChanged("b".into())));
+    // A list the tab no longer waits for says nothing.
+    git_files_loaded(&mut app, id, 9, Ok(&["stale-b.rs"]));
+    let palette = app.quick_open.as_ref().unwrap();
+    assert!(palette.listing);
+    assert_eq!(palette.path(0), None);
+
+    git_files_loaded(&mut app, id, 1, Ok(&["a.rs", "b.rs"]));
+    let palette = app.quick_open.as_ref().unwrap();
+    assert!(!palette.listing);
+    assert_eq!(palette.query, "b");
+    assert_eq!(palette.path(0), Some(Path::new("b.rs")));
+    // Once listed, a palette opens with its files.
+    drop(app.update(Message::CloseQuickOpen));
+    drop(app.update(Message::QuickOpen));
+    let palette = app.quick_open.as_ref().unwrap();
+    assert!(!palette.listing);
+    assert_eq!(palette.path(0), Some(Path::new("a.rs")));
+}
+
+#[test]
+fn quick_open_says_when_a_repository_could_not_be_listed() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = editor();
+    let id = open_git(&mut app, directory.path(), None, Vec::new());
+    drop(app.update(Message::QuickOpen));
+    git_files_loaded(&mut app, id, 1, Err("status failed"));
+    let palette = app.quick_open.as_ref().unwrap();
+    assert!(!palette.listing);
+    assert_eq!(
+        palette.trouble.as_deref(),
+        Some("Couldn't list this repository's files (status failed).")
+    );
 }
 
 #[test]
@@ -4170,7 +4266,7 @@ fn the_keyboard_moves_to_close_when_dismiss_notices_goes() {
     let open = |notice: &str| {
         let mut app = editor();
         let id = add(&mut app, "/workspace", None);
-        app.notice = Some(notice.into());
+        app.set_notice(NoticeSource::Git("/workspace".into()), Some(notice.into()));
         drop(app.update(Message::Notices));
         assert!(app.notices_open);
         (app, id)
@@ -5452,14 +5548,14 @@ fn mutation_refresh_discards_superseded_snapshot_results() {
     // The old read must not publish even an error after a mutation has
     // requested a replacement.
     drop(app.update(Message::Snapshot(id, Box::new(Err("superseded".into())))));
-    assert!(app.notice.is_none());
+    assert!(app.notices_text().is_none());
     drop(app.update(Message::Snapshot(id, Box::new(Err("current".into())))));
-    assert_eq!(app.notice.as_deref(), Some("current"));
+    assert_eq!(app.notices_text().as_deref(), Some("current"));
 
     // Several forced requests coalesce to one replacement, not a queue
     // that can keep publishing results after that replacement completes.
     drop(app.update(Message::Snapshot(id, Box::new(Err("unexpected".into())))));
-    assert_eq!(app.notice.as_deref(), Some("current"));
+    assert_eq!(app.notices_text().as_deref(), Some("current"));
 }
 
 #[test]
@@ -5875,7 +5971,7 @@ fn launches_wait_for_the_saved_tabs_and_for_a_cancelled_close() {
         )],
     )));
     assert_eq!(app.tabs.len(), 2);
-    assert!(app.notice.is_none());
+    assert!(app.notices_text().is_none());
 
     // A launch arriving while exiting is declined immediately.
     let while_exiting = hand_over(&mut app, vec![target("/workspace/b.rs")]);
@@ -6153,6 +6249,55 @@ fn an_editor_without_the_saved_tabs_asks_about_notes_when_it_closes() {
 }
 
 #[test]
+fn cancelling_window_close_keeps_a_note_already_discarded() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    app.owns_session = false;
+    let (first, first_scratch) = write_note(&mut app);
+    let (second, _) = write_note(&mut app);
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(app.closing, Some(first));
+    drop(app.update(Message::DiscardClose));
+    assert_eq!(app.closing, Some(second));
+    drop(app.update(Message::CancelClose));
+    assert!(
+        app.tab(first).is_some(),
+        "the window stayed without its note"
+    );
+    assert_eq!(std::fs::read_to_string(first_scratch).unwrap(), "draft\n");
+}
+
+#[test]
+fn a_discarded_note_is_not_autosaved_while_the_next_prompt_waits() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    app.owns_session = false;
+    let mut notes = Vec::new();
+    for _ in 0..2 {
+        let task = app.update(Message::NewTab);
+        run_tasks(&mut app, task);
+        let note = app.active.unwrap();
+        paste(&mut app, note, "draft");
+        notes.push((note, app.untitled_scratch_path(note).unwrap()));
+    }
+    let (first, scratch) = &notes[0];
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(app.closing, Some(*first));
+    drop(app.update(Message::DiscardClose));
+    assert_eq!(app.closing, Some(notes[1].0));
+    let due = app.save_now(*first);
+    run_tasks(&mut app, due);
+    assert_eq!(std::fs::read_to_string(scratch).unwrap(), "");
+    assert!(app.tab(*first).unwrap().runtime.is_dirty());
+
+    // Staying keeps the text, and saves it as any other.
+    let cancel = app.update(Message::CancelClose);
+    run_tasks(&mut app, cancel);
+    assert_eq!(std::fs::read_to_string(scratch).unwrap(), "draft");
+    assert!(!app.tab(*first).unwrap().runtime.is_dirty());
+}
+
+#[test]
 fn an_editor_that_does_not_keep_the_saved_tabs_never_writes_them() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = editor();
@@ -6354,7 +6499,7 @@ fn a_saved_tab_reopens_when_git_cannot_read_its_repository() {
     app.restoring_session = true;
     let opened = Editor::resolve_startup(saved.startup_paths(true));
     drop(app.update(Message::SessionOpened(0, opened, Vec::new())));
-    assert_eq!(app.notice, None);
+    assert_eq!(app.notices_text(), None);
     assert_eq!(app.session().paths, saved.paths);
 }
 
@@ -6504,7 +6649,7 @@ fn review_alert_waits_for_its_repository_and_ignores_superseded_verification() {
         )))),
     );
     assert!(
-        app.notice
+        app.notices_text()
             .as_deref()
             .unwrap()
             .contains("Open this review's repository")
@@ -6546,6 +6691,405 @@ fn review_alert_waits_for_its_repository_and_ignores_superseded_verification() {
     assert_eq!(app.active, Some(wanted));
     assert!(app.sidebar_open);
     assert_eq!(app.sidebar_panel, WorktreePanel::PullRequests);
+}
+
+/// A repository that stays unreadable is read again every few seconds, so
+/// its error is told once, and not again after it is dismissed.
+#[test]
+fn a_repository_error_is_told_once_until_the_repository_reads_again() {
+    let mut app = editor();
+    let id = add(&mut app, "/workspace", None);
+    app.tab_mut(id).unwrap().git = true;
+    let read = |app: &mut Editor, result: Result<RepositorySnapshot, String>| {
+        drop(app.refresh_snapshot(id, false));
+        drop(app.update(Message::Snapshot(id, Box::new(result))));
+    };
+    app.push_notice("An earlier save failed".into());
+    read(&mut app, Err("gone".into()));
+    read(&mut app, Err("gone".into()));
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed\ngone")
+    );
+
+    drop(app.update(Message::Dismiss));
+    read(&mut app, Err("gone".into()));
+    assert_eq!(app.notices_text(), None);
+    assert!(!app.has_notices());
+
+    read(&mut app, Ok(changes_snapshot(Vec::new())));
+    read(&mut app, Err("gone".into()));
+    assert_eq!(app.notices_text().as_deref(), Some("gone"), "a new failure");
+    read(&mut app, Ok(changes_snapshot(Vec::new())));
+    assert_eq!(app.notices_text(), None);
+
+    read(&mut app, Err("gone".into()));
+    drop(app.update(Message::CloseTab(id)));
+    assert!(app.tab(id).is_none());
+    assert_eq!(app.notices_text(), None, "no tab shows it any more");
+}
+
+#[test]
+fn a_finished_git_action_clears_only_its_own_worktrees_git_notice() {
+    let mut app = editor();
+    let id = add(&mut app, "/workspace", None);
+    let other = add(&mut app, "/other", None);
+    let finish = |app: &mut Editor, id, result| drop(app.update(Message::Mutation(id, result)));
+    let applied = || Ok(MutationOutcome::Applied { paths: Vec::new() });
+    app.push_notice("An earlier save failed".into());
+    finish(&mut app, id, Err("push refused".into()));
+    finish(&mut app, other, applied());
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed\npush refused")
+    );
+    finish(&mut app, id, applied());
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed")
+    );
+
+    // The same failure after a dismissal is a new one.
+    finish(&mut app, id, Err("push refused".into()));
+    drop(app.update(Message::Dismiss));
+    finish(&mut app, id, Err("push refused".into()));
+    assert_eq!(app.notices_text().as_deref(), Some("push refused"));
+}
+
+#[test]
+fn a_message_joins_the_unread_ones_and_is_not_repeated_beside_them() {
+    let mut app = editor();
+    let card = add(&mut app, "/workspace", None);
+    app.push_notice("An earlier save failed".into());
+    for _ in 0..2 {
+        drop(app.update(Message::Opened(0, Err("No such file".into()))));
+    }
+    drop(
+        app.update(Message::Checkout(checkout::Action::JournalLoaded(Err(
+            "locked".into(),
+        )))),
+    );
+    drop(
+        app.update(Message::Repository(RepositoryAction::LinesRefused {
+            card,
+            reason: "Those lines changed",
+        })),
+    );
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some(
+            "An earlier save failed\nNo such file\n\
+             Worktree creation unavailable: locked\nThose lines changed."
+        )
+    );
+}
+
+/// Trying again answers for the last try, and for nothing else.
+#[test]
+fn a_success_replaces_the_failure_of_the_same_action() {
+    use cagents_ui_kit::file_manager::RevealOutcome;
+    let mut app = editor();
+    app.push_notice("An earlier save failed".into());
+    drop(app.update(Message::FileRevealed(Err("no file manager".into()))));
+    drop(app.update(Message::ImageEncoded(
+        app.clipboard_copy,
+        Err("too large".into()),
+    )));
+    drop(app.update(Message::FileRevealed(Ok(RevealOutcome::Selected))));
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed\nCould not copy the image: too large\nShown in file manager")
+    );
+}
+
+#[test]
+fn a_shortcut_error_goes_once_the_shortcut_is_valid() {
+    let mut app = editor();
+    app.push_notice("An earlier save failed".into());
+    drop(app.update(Message::ShortcutChanged(
+        EditorShortcut::Back,
+        "Ctrl+Tab".into(),
+    )));
+    assert_ne!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed")
+    );
+    drop(app.update(Message::ShortcutChanged(
+        EditorShortcut::Back,
+        "Alt+Left".into(),
+    )));
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed")
+    );
+}
+
+#[test]
+fn an_ignored_shortcut_entry_costs_only_itself_and_survives_an_edit() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings_path = directory.path().join("settings.toml");
+    let path = directory.path().join("shortcuts.toml");
+    std::fs::write(
+        &path,
+        "search_files = \"Alt+F\"\ngo_to_line = 5\nsplit_editor = \"Ctrl+E\"\nback = \"Ctrl+G\"\n",
+    )
+    .unwrap();
+    let mut app = started(&settings_path, true, |_| Ok(()));
+    assert_eq!(app.shortcuts.find_in_file, "Alt+F");
+    assert_eq!(app.shortcuts.back, "Ctrl+G");
+    assert_eq!(app.shortcuts.go_to_line, "", "Ctrl+G is Back's");
+    let notices = app.notices_text().unwrap();
+    assert!(notices.contains("go_to_line") && notices.contains("split_editor"));
+    assert!(!notices.contains("search_files"));
+
+    // The entry another version wrote stays, though this one can't use it.
+    app.settings_writable = true;
+    let task = app.update(Message::ShortcutChanged(
+        EditorShortcut::QuickOpen,
+        "Alt+P".into(),
+    ));
+    run_tasks(&mut app, task);
+    let saved: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let entry = |key: &str| saved.get(key).and_then(toml::Value::as_str);
+    assert_eq!(entry("split_editor"), Some("Ctrl+E"));
+    assert_eq!(entry("find_in_file"), Some("Alt+F"));
+    assert_eq!(entry("search_files"), None);
+    assert_eq!(entry("quick_open"), Some("Alt+P"));
+    assert_eq!(entry("back"), Some("Ctrl+G"));
+    let unread = saved.get("go_to_line").and_then(toml::Value::as_integer);
+    assert_eq!(unread, Some(5));
+}
+
+#[test]
+fn a_shortcut_file_that_cannot_be_read_is_replaced_only_by_a_reset() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = loaded(&directory);
+    let path = directory.path().join("shortcuts.toml");
+    let broken = "back = \"Alt+B\"\nforward = \"Alt+N\n";
+    std::fs::write(&path, broken).unwrap();
+    let task = app.update(Message::ShortcutChanged(
+        EditorShortcut::GoToLine,
+        "Alt+G".into(),
+    ));
+    run_tasks(&mut app, task);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+    assert!(
+        app.notices_text()
+            .unwrap()
+            .contains("Shortcuts weren't saved")
+    );
+
+    app.settings_open = true;
+    drop(app.update(Message::ResetSettings));
+    let task = app.update(Message::ResetSettings);
+    run_tasks(&mut app, task);
+    assert_eq!(
+        crate::preferences::load_shortcuts(&app.settings_path),
+        Ok((crate::preferences::EditorShortcuts::default(), None))
+    );
+}
+
+fn change_shortcut(app: &mut Editor, action: EditorShortcut, chord: &str) {
+    let task = app.update(Message::ShortcutChanged(action, chord.into()));
+    run_tasks(app, task);
+}
+
+#[test]
+fn a_shortcut_file_repaired_while_the_window_is_open_keeps_its_entries() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings_path = directory.path().join("settings.toml");
+    let path = directory.path().join("shortcuts.toml");
+    std::fs::write(&path, "back = \"Alt+B\"\nforward = \"Alt+N\n").unwrap();
+    let mut app = started(&settings_path, true, |_| Ok(()));
+    app.settings_writable = true;
+    assert_eq!(
+        app.shortcuts,
+        crate::preferences::EditorShortcuts::default()
+    );
+    change_shortcut(&mut app, EditorShortcut::GoToLine, "Alt+G");
+    std::fs::write(&path, "back = \"Alt+B\"\nforward = \"Alt+N\"\n").unwrap();
+    change_shortcut(&mut app, EditorShortcut::QuickOpen, "Alt+P");
+
+    let (saved, notice) = crate::preferences::load_shortcuts(&settings_path).unwrap();
+    assert_eq!(notice, None);
+    assert_eq!(saved.back, "Alt+B");
+    assert_eq!(saved.forward, "Alt+N");
+    // Refused while the file was broken, so it is still to be saved.
+    assert_eq!(saved.go_to_line, "Alt+G");
+    assert_eq!(saved.quick_open, "Alt+P");
+}
+
+#[test]
+fn two_windows_keep_each_others_shortcut_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut first = loaded(&directory);
+    let mut second = loaded(&directory);
+    change_shortcut(&mut first, EditorShortcut::GoToLine, "Alt+G");
+    change_shortcut(&mut second, EditorShortcut::QuickOpen, "Alt+P");
+    change_shortcut(&mut first, EditorShortcut::Back, "Alt+B");
+    let (saved, _) = crate::preferences::load_shortcuts(&first.settings_path).unwrap();
+    assert_eq!(saved.go_to_line, "Alt+G");
+    assert_eq!(saved.quick_open, "Alt+P");
+    assert_eq!(saved.back, "Alt+B");
+}
+
+#[test]
+fn a_shortcut_changed_right_after_a_reset_carries_the_reset() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = loaded(&directory);
+    let path = directory.path().join("shortcuts.toml");
+    std::fs::write(&path, "back = \"Alt+B\"\n").unwrap();
+    app.settings_open = true;
+    drop(app.update(Message::ResetSettings));
+    let reset = app.update(Message::ResetSettings);
+    // The newer write reaches the disk first.
+    change_shortcut(&mut app, EditorShortcut::QuickOpen, "Alt+P");
+    run_tasks(&mut app, reset);
+    let (saved, _) = crate::preferences::load_shortcuts(&app.settings_path).unwrap();
+    assert_eq!(
+        saved,
+        crate::preferences::EditorShortcuts {
+            quick_open: "Alt+P".into(),
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn a_review_alert_without_its_repository_says_so_once_and_is_dropped_by_dismiss() {
+    use cagents::notifications::{Target, review::ReviewRequest};
+    use cagents_ui_kit::notifications_ui::Action as Observed;
+    use notification_ui::Action;
+    let request = ReviewRequest {
+        host: "github.com".into(),
+        port: None,
+        owner: "o".into(),
+        repository: "r".into(),
+        number: 51,
+        viewer: "viewer".into(),
+        request: "first".into(),
+    };
+    let activate = |app: &mut Editor| {
+        drop(app.update(Message::Notification(Action::Observed(
+            Observed::Activated(Target::PullRequest(request.clone())),
+        ))));
+    };
+    let open_repository =
+        |app: &mut Editor| {
+            let id = add(app, "/wanted", None);
+            drop(app.tab_mut(id).unwrap().review.set_source(Some(
+                pull_request_review::ReviewSource {
+                    repository: request.repository_key(),
+                    worktree: "/wanted".into(),
+                },
+            )));
+            id
+        };
+    // Any message: the alert is looked at again after each.
+    let settle = |app: &mut Editor| drop(app.update(Message::DismissClipboardRead));
+    let waiting = |app: &Editor| {
+        app.notices_text()
+            .is_some_and(|text| text.contains("Open this review's repository"))
+    };
+
+    let mut app = editor();
+    app.push_notice("An earlier save failed".into());
+    activate(&mut app);
+    settle(&mut app);
+    assert!(waiting(&app));
+    assert!(
+        app.notices_text()
+            .unwrap()
+            .starts_with("An earlier save failed\n")
+    );
+    drop(app.update(Message::Dismiss));
+    settle(&mut app);
+    assert_eq!(app.notices_text(), None);
+
+    // Dismissing gave up on the alert, so the repository opens as usual.
+    open_repository(&mut app);
+    let other = add(&mut app, "/other", None);
+    drop(app.update(Message::Notification(Action::Verified {
+        request: request.clone(),
+        result: Ok(()),
+    })));
+    assert_eq!(app.active, Some(other));
+
+    // Without a dismissal the notice goes once the repository is open, and
+    // the saved tabs get to bring that about before anything is said.
+    let mut app = editor();
+    app.restoring_session = true;
+    activate(&mut app);
+    assert_eq!(app.notices_text(), None);
+    drop(app.update(Message::SessionOpened(0, Vec::new(), Vec::new())));
+    assert!(waiting(&app));
+    let wanted = open_repository(&mut app);
+    add(&mut app, "/other", None);
+    settle(&mut app);
+    assert_eq!(app.notices_text(), None);
+    drop(app.update(Message::Notification(Action::Verified {
+        request: request.clone(),
+        result: Ok(()),
+    })));
+    assert_eq!(app.active, Some(wanted));
+    assert_eq!(app.notices_text(), None);
+}
+
+#[test]
+fn a_review_alert_outage_is_told_once_and_goes_when_the_daemon_is_back() {
+    use cagents_ui_kit::notifications_ui::Action as Observed;
+    use notification_ui::Action;
+    let mut app = editor();
+    let observe = |app: &mut Editor, observed| {
+        drop(app.update(Message::Notification(Action::Observed(observed))));
+    };
+    let failed = || Observed::Failed("connection closed".into());
+    app.push_notice("An earlier save failed".into());
+    observe(&mut app, failed());
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed\nReview alerts: connection closed")
+    );
+    observe(&mut app, Observed::Snapshot(Default::default()));
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("An earlier save failed")
+    );
+
+    observe(&mut app, failed());
+    drop(app.update(Message::Dismiss));
+    observe(&mut app, failed());
+    assert_eq!(app.notices_text(), None);
+}
+
+#[test]
+fn a_failed_review_report_is_told_only_when_failures_last() {
+    use notification_ui::Action;
+    let mut app = editor();
+    let report = |app: &mut Editor, result| {
+        drop(app.update(Message::Notification(Action::Reported(result))));
+    };
+    let failed = || Err("connection closed".into());
+    report(&mut app, failed());
+    report(&mut app, failed());
+    assert_eq!(app.notices_text(), None, "a daemon still restarting");
+
+    // Reports have been failing for a minute.
+    let mut outage = cagents_ui_kit::notifications_ui::Outage::default();
+    outage.failed(Instant::now().checked_sub(Duration::from_secs(60)).unwrap());
+    app.notifications.report_outage = outage;
+    report(&mut app, failed());
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("Review alerts: connection closed")
+    );
+    drop(app.update(Message::Dismiss));
+    report(&mut app, failed());
+    assert_eq!(app.notices_text(), None);
+
+    report(&mut app, Ok(()));
+    report(&mut app, failed());
+    assert_eq!(app.notices_text(), None, "a new outage starts over");
 }
 
 #[test]
@@ -6867,6 +7411,33 @@ fn renaming_a_dirty_file_carries_its_unsaved_edits_to_the_new_name() {
     );
     drop(app.update(Message::CancelFileOperation));
     assert!(app.tab(id).unwrap().runtime.is_dirty());
+}
+
+#[test]
+fn renaming_a_file_or_its_folder_keeps_the_language_chosen_for_it() {
+    let (_directory, root) = plain_folder();
+    // Markdown by its content, but the reader said plain text.
+    std::fs::write(root.join("sub/plan"), "## Plan\n\n- **ship** it\n").unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("sub/plan"));
+    choose_language(&mut app, id, Some(DocumentLanguage::PlainText));
+    assert_eq!(shown_language(&app, id), Some(DocumentLanguage::PlainText));
+
+    for (from, to, opened) in [
+        ("sub/plan", "notes", "sub/notes"),
+        ("sub", "moved", "moved/notes"),
+    ] {
+        file_command(&mut app, id, from, FileCommand::Rename);
+        submit_file_dialog(&mut app, Some(to));
+        let runtime = &app.tab(id).unwrap().runtime;
+        assert_eq!(runtime.selected_path(), Some(Path::new(opened)));
+        assert!(runtime.editor_text().is_some());
+        assert_eq!(
+            shown_language(&app, id),
+            Some(DocumentLanguage::PlainText),
+            "renaming {from} forgot the language"
+        );
+    }
 }
 
 /// Unsaved edits must not be saved over what an agent wrote meanwhile just
@@ -7477,7 +8048,7 @@ fn deleting_a_symlink_notifies_a_canonicalized_tab_and_leaves_direct_tabs_alone(
     app.notice = None;
     delete_permanently(&mut app, tab_b, "link_b.txt");
     assert!(!root.join("link_b.txt").exists());
-    assert!(app.notice.is_none());
+    assert!(app.notices_text().is_none());
     assert_eq!(
         app.tab(tab_b).unwrap().runtime.selected_path(),
         Some(Path::new("sub/b.txt"))
@@ -7523,7 +8094,7 @@ fn deleting_a_symlink_target_still_closes_clean_tabs_and_prompts_dirty_tabs() {
         tab.runtime.editor_text().as_deref(),
         Some("unsaved inner\n")
     );
-    assert!(app.notice.is_none());
+    assert!(app.notices_text().is_none());
 }
 
 #[test]
@@ -8892,6 +9463,7 @@ fn changes_snapshot(
         remote_heads: Vec::new(),
         operation: None,
         upstream_replaced: 0,
+        upstream_others: None,
         created_base: None,
     }
 }
@@ -8986,7 +9558,7 @@ fn clicking_a_deleted_change_opens_its_diff() {
     assert_eq!(context.diff_state, Some("Loading"));
     assert!(runtime.comparison_old_path().is_none());
     assert!(app.tab(id).unwrap().pending_file.is_none());
-    assert!(app.notice.is_none());
+    assert!(app.notices_text().is_none());
     let repeated = duplicate_custom_ids(&mut app.view());
     assert!(
         repeated.is_empty(),
@@ -9030,6 +9602,14 @@ fn line_height_setting_applies_to_open_buffers_within_range() {
     drop(app.update(Message::LineHeightChanged("5.0".into())));
     assert_eq!(app.settings.terminal_line_height, 1.8);
     assert_eq!(app.line_height_draft, "5.0");
+
+    // Resetting shows the height it put back, not what was typed.
+    app.settings_writable = true;
+    drop(app.update(Message::ResetSettings));
+    drop(app.update(Message::ResetSettings));
+    let default = AppSettings::default().terminal_line_height;
+    assert_eq!(app.settings.terminal_line_height, default);
+    assert_eq!(app.line_height_draft, default.to_string());
 }
 
 #[test]
@@ -9061,7 +9641,7 @@ fn clicking_a_renamed_change_opens_the_diff_against_its_old_path() {
         runtime.comparison_old_path().as_deref(),
         Some(Path::new("original.txt"))
     );
-    assert!(app.notice.is_none());
+    assert!(app.notices_text().is_none());
 }
 
 #[test]
@@ -9116,7 +9696,7 @@ fn a_change_row_waits_for_autosave_or_opens_beside_unsaved_edits() {
         app.tab(id).unwrap().runtime.selected_path(),
         Some(Path::new("notes.txt"))
     );
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
 }
 
 #[test]
@@ -9179,6 +9759,108 @@ fn opening_a_change_tracks_that_file_instead_of_the_one_already_open() {
     );
 }
 
+/// A repository tab on its folder, and another holding `notes.txt`, which
+/// both list as changed. The folder tab is in front.
+fn a_changed_file_open_in_another_tab(root: &Path) -> (Editor, CardId, CardId) {
+    use cagents::repository::{ChangeArea, ChangeKind};
+    std::fs::write(root.join("notes.txt"), "alpha\n").unwrap();
+    let entries = || {
+        vec![changed_path(
+            "notes.txt",
+            None,
+            ChangeArea::Unstaged,
+            ChangeKind::Modified,
+        )]
+    };
+    let mut app = editor();
+    app.settings.editor_auto_save = false;
+    let owner = open_git(&mut app, root, Some("notes.txt"), entries());
+    file_loaded(&mut app, owner, root, "notes.txt");
+    let folder = open_git(&mut app, root, None, entries());
+    files_loaded(&mut app, folder);
+    assert_ne!(owner, folder);
+    (app, folder, owner)
+}
+
+#[test]
+fn a_change_opens_in_the_tab_that_already_has_its_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (mut app, folder, owner) = a_changed_file_open_in_another_tab(root);
+    open_change(&mut app, folder, "notes.txt", ChangeArea::Unstaged);
+    assert_eq!(app.active, Some(owner));
+    assert!(app.tab(owner).unwrap().runtime.shows_diff());
+    let clicked = app.tab(folder).unwrap();
+    assert_eq!(
+        clicked.runtime.selected_path(),
+        None,
+        "a second copy opened"
+    );
+    assert!(clicked.owned_file.is_none());
+    // Back returns to the folder the change was chosen in.
+    drop(app.update(Message::Navigate(Direction::Back)));
+    assert_eq!(app.active, Some(folder));
+}
+
+#[test]
+fn a_change_to_a_file_with_unsaved_edits_elsewhere_shows_those_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (mut app, folder, owner) = a_changed_file_open_in_another_tab(root);
+    paste(&mut app, owner, "typed ");
+    open_change(&mut app, folder, "notes.txt", ChangeArea::Unstaged);
+    assert_eq!(app.active, Some(owner));
+    let tab = app.tab(owner).unwrap();
+    assert!(tab.runtime.is_dirty());
+    assert_eq!(tab.runtime.editor_text().as_deref(), Some("typed alpha\n"));
+    assert_eq!(app.tab(folder).unwrap().runtime.selected_path(), None);
+}
+
+#[test]
+fn back_to_a_change_another_tab_took_over_goes_to_that_tab() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (mut app, folder, owner) = a_changed_file_open_in_another_tab(root);
+    drop(app.update(Message::CloseTab(owner)));
+    // The change is read here, then left for the folder.
+    open_change(&mut app, folder, "notes.txt", ChangeArea::Unstaged);
+    drop(
+        app.update(Message::Repository(RepositoryAction::BackToFiles {
+            card: folder,
+        })),
+    );
+    assert_eq!(app.tab(folder).unwrap().runtime.selected_path(), None);
+    // Its file opens in a tab of its own meanwhile.
+    let taken = open_git(
+        &mut app,
+        root,
+        Some("notes.txt"),
+        vec![changed_path(
+            "notes.txt",
+            None,
+            ChangeArea::Unstaged,
+            cagents::repository::ChangeKind::Modified,
+        )],
+    );
+    file_loaded(&mut app, taken, root, "notes.txt");
+    drop(app.update(Message::Select(folder)));
+    // Back over the two selections to the change itself.
+    for _ in 0..2 {
+        drop(app.update(Message::Navigate(Direction::Back)));
+    }
+    assert_eq!(app.active, Some(folder));
+    drop(app.update(Message::Navigate(Direction::Back)));
+    assert_eq!(app.active, Some(taken));
+    assert_eq!(
+        app.tab(folder).unwrap().runtime.selected_path(),
+        None,
+        "a second copy opened"
+    );
+    // The step was taken: Forward leads to where Back was pressed.
+    drop(app.update(Message::Navigate(Direction::Forward)));
+    assert_eq!(app.active, Some(folder));
+}
+
 /// A plain folder with `a.txt` and `b.txt`, nested in a private parent
 /// as a real checkout is, and a tab open on `a.txt` with an unsaved
 /// edit.
@@ -9223,7 +9905,7 @@ fn dirty_tab(auto_save: bool) -> (tempfile::TempDir, PathBuf, Editor, CardId) {
 fn autosave_saves_the_file_being_left_and_then_opens_the_one_asked_for() {
     let (_parent, root, mut app, id) = dirty_tab(true);
     let task = app.request_file(id, "b.txt".into());
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     assert!(
         app.tab(id)
             .unwrap()
@@ -9241,7 +9923,7 @@ fn autosave_saves_the_file_being_left_and_then_opens_the_one_asked_for() {
     assert_eq!(tab.runtime.selected_path(), Some(Path::new("b.txt")));
     assert_eq!(tab.title, "b.txt");
     assert_eq!(app.tabs.len(), 1);
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
     // Back returns to the file that was saved on the way out.
     let task = app.update(Message::Navigate(Direction::Back));
     run_tasks(&mut app, task);
@@ -9335,6 +10017,54 @@ fn closing_with_autosave_saves_and_closes_without_asking() {
         "typed alpha"
     );
     assert!(!app.closed_tabs.is_empty());
+}
+
+#[test]
+fn closing_two_files_of_one_folder_saves_both_without_asking() {
+    use cosmic::iced::futures::StreamExt;
+    let (_parent, root, mut app, first) = dirty_tab(true);
+    let task = app.add(
+        Opened {
+            root: root.clone(),
+            file: Some("b.txt".into()),
+            snapshot: None,
+            language: None,
+            symlinks: Vec::new(),
+        },
+        true,
+    );
+    run_tasks(&mut app, task);
+    let second = app.active.unwrap();
+    assert_ne!(first, second);
+    paste(&mut app, second, "typed ");
+    let closes = Task::batch([
+        app.update(Message::CloseTab(first)),
+        app.update(Message::CloseTab(second)),
+    ]);
+    let saves = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut saves = Vec::new();
+            let mut due = iced::runtime::task::into_stream(closes).unwrap();
+            while let Some(action) = due.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                    saves.push(app.update(message));
+                }
+            }
+            saves
+        });
+    // The second waits for the first rather than being refused.
+    for id in [first, second] {
+        assert!(app.tab(id).unwrap().runtime.is_saving());
+    }
+    run_tasks(&mut app, Task::batch(saves));
+    assert_eq!(app.closing, None);
+    assert!(app.tabs.is_empty());
+    for (file, text) in [("a.txt", "typed alpha"), ("b.txt", "typed beta")] {
+        assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), text);
+    }
 }
 
 /// Runs `task` as [`run_tasks`] does, pasting `typed` into `id` once,
@@ -9450,6 +10180,133 @@ fn back_over_a_refused_save_refuses_rather_than_opening_beside() {
     );
 }
 
+/// A folder tab with `a.txt` opened from it and edited, which autosave
+/// still owes a save.
+fn edited_file_opened_from_its_folder() -> (tempfile::TempDir, PathBuf, Editor, CardId) {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().canonicalize().unwrap().join("folder");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "saved\n").unwrap();
+    std::fs::write(root.join("b.txt"), "beta\n").unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, None);
+    app.settings.editor_auto_save = true;
+    app.tab_mut(id).unwrap().runtime.set_auto_save(true);
+    let open = app.request_file(id, "a.txt".into());
+    run_tasks(&mut app, open);
+    paste(&mut app, id, "typed ");
+    assert!(app.tab(id).unwrap().runtime.blocks_navigation());
+    (parent, root, app, id)
+}
+
+#[test]
+fn back_to_the_folder_waits_for_the_file_to_be_saved() {
+    let (_parent, root, mut app, id) = edited_file_opened_from_its_folder();
+    let back = app.update(Message::Navigate(Direction::Back));
+    // Until then the tab is still the file's, and pressing Back again asks
+    // for nothing more.
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("a.txt")));
+    assert_eq!(tab.title, "a.txt");
+    assert_eq!(tab.shown_file(), Some(root.join("a.txt").as_path()));
+    drop(app.update(Message::Navigate(Direction::Back)));
+    run_tasks_typing_during_save(&mut app, back, id, "more ");
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.runtime.selected_path(), None);
+    assert!(tab.owned_file.is_none());
+    assert_eq!(tab.title, root.file_name().unwrap().to_string_lossy());
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "typed more saved\n"
+    );
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
+    let forward = app.update(Message::Navigate(Direction::Forward));
+    run_tasks(&mut app, forward);
+    assert_eq!(app.tab(id).unwrap().title, "a.txt");
+}
+
+#[test]
+fn back_to_the_folder_goes_ahead_once_quick_open_closes() {
+    for close in [Message::CloseQuickOpen, Message::QuickOpen] {
+        let (_parent, _root, mut app, id) = edited_file_opened_from_its_folder();
+        let back = app.update(Message::Navigate(Direction::Back));
+        drop(app.update(Message::QuickOpen));
+        run_tasks(&mut app, back);
+        let tab = app.tab(id).unwrap();
+        assert!(!tab.runtime.blocks_navigation(), "the save landed");
+        assert_eq!(tab.runtime.selected_path(), Some(Path::new("a.txt")));
+        let closed = app.update(close);
+        run_tasks(&mut app, closed);
+        assert!(app.quick_open.is_none());
+        assert_eq!(app.tab(id).unwrap().runtime.selected_path(), None);
+    }
+}
+
+#[test]
+fn a_choice_in_quick_open_supersedes_a_step_back_to_the_folder() {
+    for (query, pick, shown) in [
+        (":1", None, "a.txt"),
+        ("", Some("a.txt"), "a.txt"),
+        ("", Some("b.txt"), "b.txt"),
+    ] {
+        let (_parent, _root, mut app, id) = edited_file_opened_from_its_folder();
+        let back = app.update(Message::Navigate(Direction::Back));
+        drop(app.update(Message::QuickOpen));
+        drop(app.update(Message::QuickOpenQueryChanged(query.into())));
+        run_tasks(&mut app, back);
+        let picked = app.update(Message::QuickOpenPick(pick.map(PathBuf::from)));
+        run_tasks(&mut app, picked);
+        assert!(app.quick_open.is_none());
+        let selected = |app: &Editor| {
+            let path = app.tab(id).unwrap().runtime.selected_path();
+            path.map(Path::to_path_buf)
+        };
+        assert_eq!(selected(&app), Some(shown.into()));
+        // Nor does a later save take the reader away.
+        paste(&mut app, id, "more ");
+        let save = app.save_now(id);
+        run_tasks(&mut app, save);
+        assert!(!app.tab(id).unwrap().runtime.is_dirty());
+        assert_eq!(selected(&app), Some(shown.into()));
+    }
+}
+
+#[test]
+fn back_to_the_folder_over_a_refused_save_keeps_the_file_and_the_step() {
+    let (_parent, _root, mut app, id) = edited_file_opened_from_its_folder();
+    refuse_saves(&mut app, id);
+    let back = app.update(Message::Navigate(Direction::Back));
+    run_tasks(&mut app, back);
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.title, "a.txt");
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("a.txt")));
+    assert!(tab.runtime.is_dirty());
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("Save or discard changes in a.txt before navigating.")
+    );
+    let runtime = &mut app.tab_mut(id).unwrap().runtime;
+    assert!(runtime.abandon_unsaved_changes());
+    let back = app.update(Message::Navigate(Direction::Back));
+    run_tasks(&mut app, back);
+    assert_eq!(app.tab(id).unwrap().runtime.selected_path(), None);
+}
+
+#[test]
+fn choosing_a_file_supersedes_a_step_back_to_the_folder() {
+    let (_parent, root, mut app, id) = edited_file_opened_from_its_folder();
+    let back = app.update(Message::Navigate(Direction::Back));
+    let open = app.request_file(id, "b.txt".into());
+    run_tasks(&mut app, Task::batch([back, open]));
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("b.txt")));
+    assert_eq!(tab.title, "b.txt");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "typed saved\n"
+    );
+}
+
 #[test]
 fn closing_over_a_refused_save_asks_instead() {
     let (_parent, _root, mut app, id) = dirty_tab(true);
@@ -9492,6 +10349,44 @@ fn closing_while_an_open_waits_on_the_save_just_closes() {
         std::fs::read_to_string(root.join("a.txt")).unwrap(),
         "typed alpha"
     );
+}
+
+#[test]
+fn cancelling_window_close_keeps_edits_already_discarded() {
+    let (_parent, root, mut app, first) = dirty_tab(false);
+    let task = app.add(
+        Opened {
+            root: root.clone(),
+            file: Some("b.txt".into()),
+            snapshot: None,
+            language: None,
+            symlinks: Vec::new(),
+        },
+        true,
+    );
+    run_tasks(&mut app, task);
+    let second = app.active.unwrap();
+    paste(&mut app, second, "typed ");
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(app.closing, Some(first));
+    drop(app.update(Message::DiscardClose));
+    assert_eq!(app.closing, Some(second));
+    drop(app.update(Message::CancelClose));
+    let runtime = &app.tab(first).unwrap().runtime;
+    assert!(runtime.is_dirty());
+    assert_eq!(runtime.editor_text().as_deref(), Some("typed alpha"));
+
+    // The next close asks about both again, and discards them once every
+    // answer is in.
+    drop(app.update(Message::CloseWindow));
+    for id in [first, second] {
+        assert_eq!(app.closing, Some(id));
+        drop(app.update(Message::DiscardClose));
+    }
+    assert!(app.tabs.is_empty());
+    for (file, text) in [("a.txt", "alpha"), ("b.txt", "beta")] {
+        assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), text);
+    }
 }
 
 #[test]
@@ -9572,6 +10467,13 @@ fn a_closed_tab_whose_file_is_gone_reopens_on_its_folder() {
     let root = root.canonicalize().unwrap();
     let mut app = editor();
     let id = add(&mut app, root.to_str().unwrap(), Some("a.txt"));
+    load_selected(&mut app, id);
+    drop(
+        app.tab_mut(id)
+            .unwrap()
+            .runtime
+            .restore_find(id, "a".into()),
+    );
     drop(app.update(Message::CloseTab(id)));
     std::fs::remove_file(root.join("a.txt")).unwrap();
     let task = app.update(Message::ReopenClosedTab);
@@ -9580,7 +10482,63 @@ fn a_closed_tab_whose_file_is_gone_reopens_on_its_folder() {
     let reopened = &app.tabs[0];
     assert_eq!(reopened.runtime.descriptor.worktree, root);
     assert_eq!(reopened.runtime.selected_path(), None);
-    assert!(app.notice.is_none(), "{:?}", app.notice);
+    // Find stays closed for whichever file is chosen next.
+    assert_eq!(reopened.pending_find, None);
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
+}
+
+#[test]
+fn a_reopened_tab_shows_its_file_as_it_was_left() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("folder");
+    std::fs::create_dir_all(&root).unwrap();
+    let lines: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+    for name in ["code.txt", "notes.md", "last.txt"] {
+        std::fs::write(root.join(name), &lines).unwrap();
+    }
+    let root = root.canonicalize().unwrap();
+    let mut app = editor();
+    let ids: Vec<_> = ["code.txt", "notes.md", "last.txt"]
+        .into_iter()
+        .map(|file| {
+            let id = add(&mut app, root.to_str().unwrap(), Some(file));
+            load_selected(&mut app, id);
+            id
+        })
+        .collect();
+    drop(app.update(Message::Select(ids[0])));
+    drop(app.go_to_line_here(
+        ids[0],
+        LineTarget {
+            line: 120,
+            column: Some(3),
+        },
+    ));
+    let code = &mut app.tab_mut(ids[0]).unwrap().runtime;
+    drop(code.restore_find(ids[0], "line 12".into()));
+    drop(app.update(Message::CloseTab(ids[0])));
+    let task = app.update(Message::ReopenClosedTab);
+    run_tasks(&mut app, task);
+    // Back at its place in the strip, not on the tab that was last.
+    let code = &app.tabs[0].runtime;
+    assert_eq!(code.selected_path(), Some(Path::new("code.txt")));
+    let caret = code
+        .navigation()
+        .and_then(|navigation| navigation.editor)
+        .map(|editor| (editor.caret.line, editor.caret.column));
+    assert_eq!(caret, Some((119, 2)));
+    assert_eq!(code.find_query(), Some("line 12"));
+
+    drop(app.update(Message::Select(ids[1])));
+    let notes = &mut app.tab_mut(ids[1]).unwrap().runtime;
+    drop(notes.preview_at(ids[1], 520.0));
+    drop(app.update(Message::CloseTab(ids[1])));
+    let task = app.update(Message::ReopenClosedTab);
+    run_tasks(&mut app, task);
+    let notes = &app.tabs[1].runtime;
+    assert_eq!(notes.selected_path(), Some(Path::new("notes.md")));
+    assert!(notes.preview_surface_visible());
+    assert_eq!(notes.preview_scroll(), Some(520.0));
 }
 
 #[test]
@@ -9732,12 +10690,12 @@ fn copy_image_copies_the_pixels_a_tab_shows() {
         .into_rgba8();
     assert_eq!(decoded.dimensions(), (3, 2));
     assert!(decoded.pixels().all(|pixel| pixel.0 == [10, 20, 30, 200]));
-    assert_eq!(app.notice.as_deref(), Some("Copied image"));
+    assert_eq!(app.notices_text().as_deref(), Some("Copied image"));
 
-    app.notice = None;
+    drop(app.update(Message::Dismiss));
     let stale = app.clipboard_copy - 1;
     drop(app.update(Message::ImageEncoded(stale, Ok(png))));
-    assert_eq!(app.notice, None);
+    assert_eq!(app.notices_text(), None);
 }
 
 #[test]
@@ -9750,7 +10708,7 @@ fn external_links_route_through_shared_system_url_opener() {
     let task = app.open_external_link(url.clone());
     run_tasks_observing(&mut app, task, |_| {});
     assert_eq!(*opened.lock().unwrap(), vec![url]);
-    assert_eq!(app.notice, None);
+    assert_eq!(app.notices_text(), None);
 }
 
 /// #7841: Escape gives up the keyboard in the standalone editor's buffer

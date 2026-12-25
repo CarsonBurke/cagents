@@ -284,6 +284,9 @@ struct HostedPublishedState {
     typing_unanswered: AtomicUsize,
     /// Whether something typed may not have arrived, for the UI to read once.
     typing_lost: AtomicBool,
+    /// Whether a paste was held back after lost typing, for the UI to read
+    /// once.
+    paste_held: AtomicBool,
     scrollback_clear: Mutex<ScrollbackClearUpdates>,
     output_observation: Mutex<OutputObservation>,
     visibility: AtomicU8,
@@ -332,6 +335,7 @@ impl HostedPublishedState {
             input_resumed: AtomicBool::new(false),
             typing_unanswered: AtomicUsize::new(0),
             typing_lost: AtomicBool::new(false),
+            paste_held: AtomicBool::new(false),
             scrollback_clear: Mutex::default(),
             output_observation: Mutex::new(OutputObservation::default()),
             visibility: AtomicU8::new(Self::visibility_code(if visible {
@@ -660,6 +664,12 @@ impl HostedPublishedState {
     /// when its inbox is full.
     fn lose_typing(&self) {
         self.typing_lost.store(true, Ordering::Release);
+        self.request_semantic_wake();
+    }
+
+    /// A paste wasn't sent, as it followed lost typing too closely.
+    fn hold_paste(&self) {
+        self.paste_held.store(true, Ordering::Release);
         self.request_semantic_wake();
     }
 
@@ -1416,6 +1426,16 @@ impl HostedTerminalHandle {
             .swap(false, Ordering::AcqRel)
     }
 
+    /// Whether a paste wasn't sent because it followed lost typing without a
+    /// pause. Someone who types on is told once, by
+    /// [`Self::take_typing_lost`]; a paste is a whole that they expect to see.
+    pub fn take_paste_held(&self) -> bool {
+        self.inner
+            .published
+            .paste_held
+            .swap(false, Ordering::AcqRel)
+    }
+
     /// Acknowledge the scope even if this terminal never became onscreen.
     pub fn acknowledge_updates(&self) -> Result<(), TerminalSendError> {
         let mut observation = self
@@ -1885,6 +1905,40 @@ struct ConnectionContext<'a> {
     stop: &'a WorkerStop,
 }
 
+/// What the daemon was last told of this view. It keeps that for one
+/// connection only, and the view, which outlives connections, says it once.
+#[derive(Default)]
+struct SentView {
+    size: Option<TerminalSize>,
+    focused: Option<bool>,
+}
+
+impl SentView {
+    /// Notes a command as it goes out. One still queued when the connection
+    /// drops goes out on the next, after what [`Self::restore`] repeats.
+    fn sending(&mut self, command: &ClientCommand) {
+        match command {
+            ClientCommand::Resize(size) => self.size = Some(*size),
+            ClientCommand::Focus(focused) => self.focused = Some(*focused),
+            _ => {}
+        }
+    }
+
+    /// The commands that give a new connection the view the last one had,
+    /// scrolled as in `frame`, the last one shown.
+    fn restore(&self, frame: &RenderSnapshot) -> impl Iterator<Item = ClientCommand> {
+        let scroll = frame.scroll;
+        let scrolled = scroll.scrollable() && scroll.offset < scroll.max_offset();
+        [
+            self.size.map(ClientCommand::Resize),
+            scrolled.then_some(ClientCommand::Scroll(TerminalScroll::Row(scroll.offset))),
+            self.focused.map(ClientCommand::Focus),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 fn client_loop(
     socket: &Path,
     terminal_id: TerminalId,
@@ -1898,6 +1952,7 @@ fn client_loop(
     let mut carried = None;
     let mut reconnect_started = None;
     let mut pending = BTreeMap::new();
+    let mut sent_view = SentView::default();
     // Something typed may not have arrived, and what followed it was held
     // back, last at this time. The rest of a command must not run without its
     // beginning, so typing goes on only after a pause.
@@ -1921,6 +1976,7 @@ fn client_loop(
             &connection,
             &mut carried,
             &mut pending,
+            &mut sent_view,
             &mut typing_held,
             &mut verified_device_identity,
             || {
@@ -2208,6 +2264,7 @@ fn serve_connection(
     context: &ConnectionContext<'_>,
     carried: &mut Option<ClientCommand>,
     pending: &mut BTreeMap<u64, PendingRequest>,
+    sent_view: &mut SentView,
     typing_held: &mut Option<Instant>,
     verified_device_identity: &mut bool,
     mut did_attach: impl FnMut(),
@@ -2775,6 +2832,22 @@ fn serve_connection(
             && !awaiting_spawn_probe
             && (!intent.requires_checked_attachment() || attached)
         {
+            // Before the reveal, whose first frame and whose program then
+            // find the view as it was.
+            for command in sent_view.restore(&published.frame()) {
+                if send_request(
+                    connection.writer(),
+                    &proof,
+                    &mut next_request_id,
+                    pending,
+                    PendingRequest::Command(command.operation()),
+                    command.into_request(terminal_id),
+                )
+                .is_err()
+                {
+                    return ConnectionEnd::Retry;
+                }
+            }
             if send_request(
                 connection.writer(),
                 &proof,
@@ -2855,6 +2928,9 @@ fn serve_connection(
                 if !attached || last.elapsed() < TYPING_PAUSE {
                     *last = Instant::now();
                     published.typing_settled(1);
+                    if matches!(command, ClientCommand::Paste(..)) {
+                        published.hold_paste();
+                    }
                     continue;
                 }
                 *typing_held = None;
@@ -2876,6 +2952,7 @@ fn serve_connection(
                 }
                 _ => PendingRequest::Command(operation),
             };
+            sent_view.sending(&command);
             if send_request(
                 connection.writer(),
                 &proof,

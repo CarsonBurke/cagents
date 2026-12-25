@@ -92,6 +92,7 @@ pub mod github;
 pub use cagents_repository::git_requirement;
 pub use cagents_repository::github_identity;
 pub use cagents_repository::github_status;
+pub mod hidden_text;
 #[doc(hidden)]
 pub mod install_guard;
 use cagents_os::instance_identity;

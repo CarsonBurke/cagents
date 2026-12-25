@@ -1141,25 +1141,29 @@ impl MainTranscriptShell {
         .center_x(Length::Fill);
         crate::ui_memory::gate(crate::context_tree::keep(
             (self.target, None::<String>),
-            selection::transcript_virtualized(
-                scroll::transcript_observed_with_aliases(
-                    transcript,
+            selection::with_menu(
+                selection::transcript_virtualized(
+                    scroll::transcript_observed_with_aliases(
+                        transcript,
+                        self.target,
+                        None,
+                        Vec::new(),
+                        self.follow_end,
+                        self.aliases.clone(),
+                        self.observed_scroll.clone(),
+                        self.scroll_memory.clone(),
+                        self.restoration_pending,
+                        self.preparing.clone(),
+                        self.find_intent.clone(),
+                        self.history.clone(),
+                    ),
                     self.target,
                     None,
-                    Vec::new(),
-                    self.follow_end,
-                    self.aliases.clone(),
-                    self.observed_scroll.clone(),
-                    self.scroll_memory.clone(),
-                    self.restoration_pending,
-                    self.preparing.clone(),
-                    self.find_intent.clone(),
-                    self.history.clone(),
+                    self.catalog.clone(),
+                    self.request_context,
+                    self.bookmark.clone(),
                 ),
                 self.target,
-                None,
-                self.catalog.clone(),
-                self.request_context,
                 self.bookmark.clone(),
             ),
         ))
@@ -2501,28 +2505,6 @@ fn submit_chord(
     }
 }
 
-/// The editing binding for a word-wise delete chord, or `None` for any other
-/// press.
-///
-/// The default bindings map Ctrl+Backspace (Option+Backspace on macOS) to
-/// deleting one character, so the chord every other text field on the
-/// desktop uses to remove a word silently did the same thing as Backspace
-/// alone. Selecting the word first and then deleting the selection is how the
-/// editor already removes a range, so this needs no new editing primitive.
-/// Delete is included because the two directions are one habit, and on macOS
-/// Command deletes to the line's edge, as it does in every Mac text field.
-fn word_delete(press: &text_editor::KeyPress) -> Option<text_editor::Binding<Message>> {
-    if !matches!(press.status, text_editor::Status::Focused { .. }) {
-        return None;
-    }
-    let motion =
-        crate::repository_widget::text_editor::deletion_motion(press.modifiers, &press.key)?;
-    Some(text_editor::Binding::Sequence(vec![
-        text_editor::Binding::Select(motion),
-        text_editor::Binding::Backspace,
-    ]))
-}
-
 /// `binding`, noting first what it copies or cuts from the composer, with the
 /// images its references name, so a paste into another draft brings them along.
 fn noting_copy(
@@ -3492,7 +3474,6 @@ impl Cagents {
     }
 
     /// Whether `card`'s composer is drawn read-only now.
-    #[cfg(test)]
     pub(in crate::app) fn chat_composer_read_only(&self, card: CardId) -> bool {
         let transitioning = !matches!(self.chat_pane_transition(card), ViewTransition::Idle);
         matches!(
@@ -3736,6 +3717,7 @@ impl Cagents {
                 runtime
                     .continuing
                     .set(self.chat_ui.continuing_on.contains_key(&card));
+                runtime.has_keyboard.set(self.card_holds_keyboard(card));
                 runtime.left_unfinished(self.left_unfinished(&runtime.session));
                 let reset_controls = self.chat_reset_controls(
                     runtime.session.launch.provider,

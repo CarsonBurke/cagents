@@ -504,6 +504,94 @@ fn only_selecting_text_catalogs_the_transcript() {
     ));
 }
 
+/// What is selected in a transcript of two lines, `selected` at first, after
+/// its menu is opened at each of `points` in turn.
+fn menu_opened_at<const N: usize>(
+    selected: Option<Range<usize>>,
+    points: [(f32, f32); N],
+) -> [Option<&'static str>; N] {
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let text = "the first of them\nand the second";
+    let identity = logical_identity("quoted", &[0]);
+    let at = |byte| Endpoint { identity, byte };
+    let bookmark = Rc::new(RefCell::new(Bookmark {
+        anchor: selected.as_ref().map(|range| at(range.start)),
+        end: selected.as_ref().map(|range| at(range.end)),
+        ..Bookmark::default()
+    }));
+    let mut element = transcript_virtualized(
+        scroll::transcript(
+            selectable_prose::logical_text(
+                vec![iced::widget::text::Span::new(text.to_owned())].into(),
+                14.0.into(),
+                iced::Font::MONOSPACE,
+                target,
+                None,
+                selectable_prose::Logical::new(identity, 0),
+            ),
+            target,
+            None,
+            vec![],
+            true,
+            vec![],
+        ),
+        target,
+        None,
+        None,
+        Some(RequestContext {
+            document: find_navigation::State::default().document_epoch(),
+            building: false,
+        }),
+        bookmark.clone(),
+    );
+    let mut tree = Tree::new(&element);
+    let limits = layout::Limits::new(Size::ZERO, Size::new(300.0, 200.0));
+    let node = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    points.map(|(x, y)| {
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            Layout::new(&node),
+            mouse::Cursor::Available(Point::new(x, y)),
+            &renderer,
+            &mut ClipboardText::default(),
+            &mut Shell::new(&mut Vec::new()),
+            &Rectangle::with_size(Size::new(300.0, 400.0)),
+        );
+        let selected = *bookmark.borrow();
+        selected.range().is_some().then(|| {
+            let (anchor, end) = (selected.anchor.unwrap(), selected.end.unwrap());
+            &text[anchor.byte..end.byte]
+        })
+    })
+}
+
+#[test]
+fn a_menu_is_for_the_selection_it_opens_on_or_else_the_paragraph_there() {
+    let first = Some("the first of them");
+    let beside = (20.0, 150.0);
+    assert_eq!(
+        menu_opened_at(None, [beside, (20.0, 8.0), (60.0, 8.0), beside]),
+        [None, first, first, first]
+    );
+    // On a word selected, past the middle of its last letter, and elsewhere.
+    assert_eq!(
+        menu_opened_at(Some(0..3), [(4.0, 8.0), (23.0, 8.0), (100.0, 8.0)]),
+        [Some("the"), Some("the"), first]
+    );
+    // In the space after a shorter line's last letter.
+    assert_eq!(
+        menu_opened_at(Some(22..32), [(135.0, 26.0)]),
+        [Some("the second")]
+    );
+}
+
 #[test]
 fn a_saved_selection_over_changed_text_is_forgotten_at_layout() {
     let renderer = crate::app::tests::headless_renderer();
@@ -523,7 +611,7 @@ fn a_saved_selection_over_changed_text_is_forgotten_at_layout() {
         end: Some(end),
         anchor_prefix: saved.fingerprint(anchor),
         end_prefix: saved.fingerprint(end),
-        document: None,
+        ..Default::default()
     }));
     // The selection's end now falls inside different words.
     let current = catalog("other words now stand there instead");

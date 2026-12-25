@@ -149,7 +149,7 @@ class Lane(unittest.TestCase):
         self.root = Path(temporary.name)
         scripts = self.root / "scripts"
         scripts.mkdir()
-        for name in ("cargo-lane", "cargo_warnings.py"):
+        for name in ("cargo-lane", "cargo_tests.py", "cargo_warnings.py"):
             shutil.copy(ROOT / "scripts" / name, scripts / name)
         (scripts / "cargo-gate").write_text(GATE)
         (scripts / "cargo-gate").chmod(0o755)
@@ -338,6 +338,62 @@ class Lane(unittest.TestCase):
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=HANG_GUARD)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, output)
+
+    def ran(self, *tests, filtered=0):
+        """What a test program prints that ran TESTS, `!` marking an ignored one."""
+        ignored = sum(test.startswith("!") for test in tests)
+        lines = [f"test {test.strip('!')} ... {'ignored, slow' if test.startswith('!') else 'ok'}\n" for test in tests]
+        return ["\n", f"running {len(tests)} tests\n", *lines,
+                f"\ntest result: ok. {len(tests) - ignored} passed; 0 failed; {ignored} ignored; 0 measured; "
+                f"{filtered} filtered out; finished in 0.01s\n"]
+
+    def test_a_test_command_ends_with_how_many_ran(self):
+        result = self.lane("test", "--lib", messages=self.ran("a::one", "a::two", "!a::slow") + self.ran("b::one"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.splitlines()[-1],
+                         "cargo-lane: 3 tests ran: 3 passed, 0 failed (1 ignored, 0 filtered out)")
+        failed = self.lane("test", "nothing", status=101, messages=["test result: FAILED. 1 passed; 2 failed; "
+                           "0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"])
+        self.assertEqual(failed.returncode, 101)
+        self.assertEqual(failed.stderr.splitlines()[-1],
+                         "cargo-lane: 3 tests ran: 1 passed, 2 failed (0 ignored, 0 filtered out)")
+
+    def test_a_name_that_matches_no_test_fails_the_command_and_is_named(self):
+        none, some = self.ran(filtered=9), self.ran("a::one", "a::two", "!a::slow", filtered=6)
+        for arguments, messages, why in (
+            (("--lib", "wrong::"), none + none, "no test ran: wrong:: matches none"),
+            (("--lib", "--", "wrong::"), none, "no test ran: wrong:: matches none"),
+            (("--lib", "--", "--exact", "a::on"), none, "no test ran: a::on matches none"),
+            (("--test", "gated"), self.ran(), "no test ran: what was chosen has no tests"),
+            (("--lib", "slow"), self.ran("!a::slow", filtered=8), "no test ran: slow matches only ignored tests"),
+            (("--lib", "--", "a::", "wrong::", "slow"), some, "no test ran for wrong::, slow"),
+            (("--lib", "--", "a::one", "--exact", "a::"), some, "no test ran for a::"),
+        ):
+            with self.subTest(arguments=arguments):
+                result = self.lane("test", *arguments, messages=messages)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                last = result.stderr.splitlines()[-1]
+                self.assertTrue(last.startswith(f"cargo-lane: FAILED, {why}"), last)
+                self.assertIn(" ran: ", last)
+
+    def test_what_only_looks_like_a_name_or_a_miss_passes(self):
+        some = self.ran("a::one", "a::two - should panic", filtered=6)
+        quiet = [line for line in some if not line.startswith("test a::")]
+        for arguments, messages in (
+            (("-p", "cagents", "--features", "ui", "--test", "cli", "a::"), some),
+            (("--lib", "--", "--skip", "b::", "--test-threads", "1", "a::two"), some),
+            (("--lib", "--", "--quiet", "a::", "wrong::"), quiet),
+            # What a test prints first can follow its name, and look like a verdict.
+            (("--lib", "--", "--nocapture", "a::one"),
+             ["test a::one ... ignored the first try\n", *self.ran("a::one")[-1:]]),
+            (("--no-run", "wrong::"), []),
+            (("--lib", "--", "--list", "wrong::"), ["0 tests, 0 benchmarks\n"]),
+        ):
+            with self.subTest(arguments=arguments):
+                result = self.lane("test", *arguments, messages=messages)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        # Only `cargo test` is judged by its tests.
+        self.assertEqual(self.lane("run", "wrong::", messages=self.ran()).returncode, 0)
 
     def test_the_closing_line_locates_ten_warnings_and_counts_the_rest(self):
         result = self.lane("check", messages=[diagnostic(OWN_LIB, "warning", f"unused {n}", "src/lib.rs", n)

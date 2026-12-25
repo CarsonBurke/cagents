@@ -1831,8 +1831,8 @@ pub(super) fn folded_contents(channels: usize, others: usize, noun: &str) -> Str
 #[derive(Default)]
 pub(super) struct ProjectIdentityDetails<'a> {
     contents: Option<&'a str>,
-    /// Whether the list draws the project's checkouts under this row.
-    checkouts_shown: bool,
+    /// What the list draws under this row besides the project's channels.
+    listed: navigation::Listed,
     scheduled: Option<&'a str>,
     /// What the header's trailing indicator shows, which its name says in
     /// the words the indicator's tooltip does, as a channel or pane row's
@@ -1911,7 +1911,7 @@ pub(super) fn project_identity_row(
         .id(chrome.open_id.clone())
         .name(name)
         .on_press_maybe(
-            project_heading_action(project, details.checkouts_shown)
+            project_heading_action(project, details.listed)
                 .and_then(|action| gated(action, modal_open)),
         );
     let mut tip = if compact {
@@ -1937,10 +1937,9 @@ pub(super) fn row_open(current: navigation::Current<'_>) -> SidebarAction {
 
 pub(super) fn project_heading_action(
     project: &SidebarProject,
-    checkouts_shown: bool,
+    listed: navigation::Listed,
 ) -> Option<SidebarAction> {
-    navigation::Activation::project_heading(project, checkouts_shown)
-        .map(SidebarAction::ActivateRow)
+    navigation::Activation::project_heading(project, listed).map(SidebarAction::ActivateRow)
 }
 
 /// The project's name, on one line, fading rather than wrapping so a long
@@ -2269,7 +2268,7 @@ fn unreachable_project<'a>(
             },
             stand_in,
             reloading: project.reloading,
-            retry: project_heading_action(project, nav.shows_checkouts(project.id)),
+            retry: project_heading_action(project, nav.listed_under(project)),
             remove: (!waiting).then(|| remove_project(project)),
             open_id: Some(chrome.open_id.clone()),
             retry_id: Some(chrome.retry_id.clone()),
@@ -2681,9 +2680,11 @@ pub(super) fn worktree_group_row(
 }
 
 /// Whether the project's checkouts sit behind a "Worktrees" disclosure. The
-/// Attention list lists no checkout rows, so it has none to fold away.
+/// Attention list lists no checkout rows, so it has none to fold away, and a
+/// search shows every checkout it finds.
 fn has_worktree_group(project: &SidebarProject, nav: &NavigationListState) -> bool {
     nav.filter != SidebarFilter::Attention
+        && !nav.has_search_query()
         && nav.worktree_display(project.id) == crate::settings::SidebarWorktrees::Grouped
         && project
             .worktrees
@@ -2883,7 +2884,7 @@ pub(super) fn project_view<'a>(
         &nav.query,
         ProjectIdentityDetails {
             contents: contents.as_deref(),
-            checkouts_shown: nav.shows_checkouts(project_id),
+            listed: nav.listed_under(entity),
             scheduled,
             attention: header_attention,
             unfinished,
@@ -2892,7 +2893,9 @@ pub(super) fn project_view<'a>(
         },
     );
 
-    let disclosure: Element<'static, SidebarAction> = if has_children {
+    // A search shows what it finds whether or not the project is folded, so
+    // folding would do nothing but surprise the person once it ends.
+    let disclosure: Element<'static, SidebarAction> = if has_children && !nav.has_search_query() {
         icon_action(
             if expanded {
                 Icon::ChevronDown
@@ -3244,7 +3247,7 @@ pub(super) fn compact_project_identity(
         .id(project.chrome.open_id.clone())
         .name(description)
         .on_press_maybe(
-            project_heading_action(project, nav.shows_checkouts(project.id))
+            project_heading_action(project, nav.listed_under(project))
                 .and_then(|action| gated(action, modal_open)),
         );
     grid.mount(crate::interaction::tooltip(control, tip))
@@ -4582,7 +4585,7 @@ pub(super) fn in_progress_section(
     let count = rows.len();
     // A channel can have more than one agent at work, so the header counts
     // agents, as its accessible name does, rather than the rows below it.
-    let agents: usize = rows.iter().map(|row| row.attention().working).sum();
+    let agents: usize = rows.iter().map(|row| row.attention().in_progress()).sum();
     let name = format!(
         "{} Working, {agents} agent{} working",
         if collapsed { "Expand" } else { "Collapse" },

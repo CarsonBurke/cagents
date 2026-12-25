@@ -45,6 +45,10 @@ fn header_selection(
     super::header_selection(project, &state.nav, state.drawn_followed_card(), selection)
 }
 
+fn project_heading_action(project: &SidebarProject, state: &SidebarState) -> Option<SidebarAction> {
+    super::project_heading_action(project, state.listed_under(project))
+}
+
 fn undrawn_attention<'a>(
     state: &SidebarState,
     project: ProjectId,
@@ -6989,6 +6993,21 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
         let names = accessible_names(&renderer, git_panel(&model, &state, 380.0, false));
         (pulls, names.join("\n"))
     };
+    // Each pressed by keyboard, in a narrow panel.
+    let copies = |source: SourceControlModel| {
+        let mut model = panel_model();
+        model.source_control = Some(source);
+        let mut commands =
+            frame_enter_presses_at_width(&renderer, git_panel(&model, &state, 240.0, false), 240.0)
+                .into_iter()
+                .filter_map(|action| match action {
+                    SidebarAction::CopyCommand { command, .. } => Some(command),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        commands.dedup();
+        commands
+    };
     assert_eq!(shows(refused(clean("main", 0), true)).0, 2);
     assert_eq!(
         shows(refused(clean("main", 0), false)).0,
@@ -6998,9 +7017,36 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     // Joining them would undo the amend that made the remote refuse.
     let (pulls, names) = shows(refused(clean("main", 1), true));
     assert_eq!(pulls, 0);
-    assert!(names.contains("would bring them back"), "{names}");
-    assert!(names.contains("--force-if-includes"), "{names}");
-    assert!(names.contains("deletes 1 commit there too"), "{names}");
+    assert!(
+        names.contains(
+            "main dropped 1 commit of origin/main. Pulling would bring it back. In a terminal, this deletes it"
+        ),
+        "{names}"
+    );
+    let push = "git push --force-with-lease=main:aaaaaaaaaaaa origin main:main";
+    assert_eq!(copies(refused(clean("main", 1), true)), [push]);
+    // The name is another's to choose, and the command is pasted.
+    assert_eq!(
+        copies(refused(clean("a;id", 1), true)),
+        ["git push --force-with-lease=main:aaaaaaaaaaaa origin 'a;id:main'"]
+    );
+    // Nor is a command given that couldn't name what it deletes.
+    let mut unknown = clean("main", 1);
+    unknown.upstream_oid = None;
+    let unknown = refused(unknown, true);
+    assert_eq!(copies(unknown.clone()), Vec::<String>::new());
+    let (_, names) = shows(unknown);
+    assert!(
+        names.contains("Replacing origin/main in a terminal deletes it"),
+        "{names}"
+    );
+    // As where the branch was switched while it was read.
+    let mut switched = snapshot();
+    if let HeadState::Branch { name, .. } = &mut switched.status.head {
+        *name = "other".into();
+    }
+    let switched = SourceControlModel::ready(main_key(), &switched);
+    assert_eq!(switched.upstream_oid, None);
     // Without an upstream there is nothing to pull from, only words.
     let mut unpublished = clean("main", 0);
     unpublished.upstream = None;
@@ -7013,13 +7059,58 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     shared.tracking = TrackingState::Compared {
         upstream: "refs/remotes/origin/main".into(),
         ahead: 1,
-        behind: 2,
+        behind: 3,
     };
-    let (pulls, names) = shows(refused(shared, true));
+    let shared = |others: Option<&[u8]>| {
+        let mut shared = shared.clone();
+        shared.upstream_others = others.map(|seeds| UpstreamOthers {
+            missing: seeds.iter().copied().map(oid_of).collect(),
+            noted: false,
+        });
+        refused(shared, true)
+    };
+    let (pulls, names) = shows(shared(Some(&[0xbb, 0xcc])));
     assert_eq!(pulls, 0);
-    assert!(names.contains("1 commit from elsewhere"), "{names}");
-    assert!(names.contains("cherry-pick it onto main"), "{names}");
-    assert!(!names.contains("--force-if-includes"), "{names}");
+    assert!(
+        names.contains("origin/main also has 2 commits from elsewhere."),
+        "{names}"
+    );
+    // The push waits for the copies, and is not offered beside them.
+    let bring =
+        |commits: &str| format!("git switch main && git cherry-pick -x {commits} && {push}");
+    assert_eq!(
+        copies(shared(Some(&[0xbb, 0xcc]))),
+        [bring("bbbbbbbbbbbb cccccccccccc")]
+    );
+    // With one brought over, only the other is left to name.
+    let one = shared(Some(&[0xcc]));
+    assert_eq!(copies(one.clone()), [bring("cccccccccccc")]);
+    let (_, names) = shows(one);
+    assert!(
+        names.contains("also has 1 commit from elsewhere"),
+        "{names}"
+    );
+    let (_, names) = shows(shared(Some(&[])));
+    assert!(names.contains("has the changes of the rest"), "{names}");
+    assert_eq!(copies(shared(Some(&[]))), [push]);
+    // A mark says nothing of what the copy kept.
+    let marked = |seeds: &[u8]| {
+        let mut marked = shared(Some(seeds));
+        if let Some(others) = &mut marked.upstream_others {
+            others.noted = true;
+        }
+        marked
+    };
+    let (_, names) = shows(marked(&[]));
+    assert!(names.contains("marked as copies of the rest"), "{names}");
+    assert!(!names.contains("has the changes"), "{names}");
+    assert_eq!(copies(marked(&[])), [push]);
+    let (_, names) = shows(marked(&[0xcc]));
+    assert!(names.contains("marked as copies of others"), "{names}");
+    // Nothing here can tell whether what a list shows was brought over.
+    assert_eq!(copies(shared(None)), ["git log main..aaaaaaaaaaaa"]);
+    let (_, names) = shows(shared(None));
+    assert!(!names.contains("git push"), "{names}");
     // Read again, the offer stays with the refusal, and only on its branch.
     let reread = |branch: &str| {
         let mut next = clean(branch, 0);
@@ -12958,6 +13049,86 @@ fn a_highlighted_title_keeps_its_width_and_its_place_gives_way() {
     }
 }
 
+/// An agent whose turn waits for its background is listed under Working, so
+/// the header counts it: a list of one said "0 agents working".
+#[test]
+fn the_working_header_counts_agents_waiting_for_their_background() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let project = project_id(1);
+    let feature = model.projects[0].worktrees[1].clone();
+    let waiting = CardId::from_uuid(Uuid::from_u128(91));
+    let durable = pane_workspace(&[(waiting, &feature.path)]);
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    state.set_agent_activity(
+        waiting,
+        project,
+        feature.id,
+        Activity::new(Provider::Claude, ActivityState::Background),
+    );
+    refresh_attention(&mut state, &mut model, &durable);
+    let renderer = headless_renderer();
+    for compact in [false, true] {
+        let names = accessible_names(&renderer, project_list(&model, &state, compact, false));
+        assert!(
+            names
+                .iter()
+                .any(|name| name.ends_with(" Working, 1 agent working")),
+            "compact={compact}: {names:?}"
+        );
+    }
+}
+
+/// A search lists its matches whether or not their project is folded, so
+/// nothing offers to fold them: the press would show only once the search
+/// ends. The project's name opens the project instead.
+#[test]
+fn a_search_offers_nothing_to_fold() {
+    let renderer = headless_renderer();
+    let mut entry = display_project();
+    let id = entry.id;
+    let folds = |action: &SidebarAction| {
+        matches!(
+            action,
+            SidebarAction::ToggleProject(_) | SidebarAction::ToggleWorktrees(_)
+        )
+    };
+    let mut state = SidebarState::default();
+    state.apply(&SidebarAction::ToggleControls);
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
+    let presses = |model: &SidebarModel, state: &SidebarState, compact| {
+        frame_enter_presses(&renderer, project_list(model, state, compact, false))
+    };
+    assert!(!heading_opens(&entry, &state));
+    for compact in [false, true] {
+        assert!(presses(&model, &state, compact).iter().any(folds));
+    }
+
+    state.apply(&SidebarAction::SearchChanged("cagents".into()));
+    assert!(heading_opens(&entry, &state));
+    let open = project_heading_action(&entry, &state).unwrap();
+    for compact in [false, true] {
+        let actions = presses(&model, &state, compact);
+        assert!(!actions.iter().any(folds), "compact={compact}: {actions:?}");
+        assert!(actions.contains(&open), "compact={compact}: {actions:?}");
+    }
+
+    // One that could not be read is read again: there is nothing to open.
+    entry.unreachable = Some("No folder found at /repo/cagents".into());
+    let retry = project_heading_action(&entry, &state).unwrap();
+    let SidebarAction::ActivateRow(activation) = &retry else {
+        panic!("a heading activates its row: {retry:?}");
+    };
+    assert!(!activation.opens_workspace());
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    let current = activation.resolve(&model).unwrap();
+    assert!(matches!(
+        activation.heading_action(&current),
+        Some(SidebarAction::RefreshProject { project_id, .. }) if project_id == id
+    ));
+}
+
 /// A search whose only matches are working rows shows them under In
 /// progress with no "No matches" above them, while an empty Attention
 /// list with no search still says nothing needs the user.
@@ -14650,11 +14821,11 @@ fn cached_project_list_preserves_actual_accessibility_press_focus_and_overlay_st
     let mut folder = project().with_kind(ProjectKind::Folder);
     folder.worktrees.clear();
     // Nothing is under this folder's heading, so pressing it opens the folder.
-    let expected = project_heading_action(&folder, true).unwrap();
+    let state = SidebarState::default();
+    let expected = project_heading_action(&folder, &state).unwrap();
     let id = folder.chrome.open_id.clone();
     let name = format!("Project {}", folder.name);
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![folder]);
-    let state = SidebarState::default();
     thread_local! {
         static BUILDS: Cell<usize> = const { Cell::new(0) };
     }
@@ -15331,7 +15502,8 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
         ),
     );
     assert!(
-        actions.contains(&project_heading_action(&sidebar.model.projects[0], true).unwrap()),
+        actions
+            .contains(&project_heading_action(&sidebar.model.projects[0], &sidebar.state).unwrap()),
         "the unchanged actual Folder control folds it, as a repository's does"
     );
 }
@@ -15628,7 +15800,8 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
     entry.revoke_github();
     // A folder with nothing under its heading has nothing to fold, so its
     // heading opens it; once it holds a channel, its heading folds it.
-    let open = project_heading_action(&entry, true).unwrap();
+    let state = SidebarState::default();
+    let open = project_heading_action(&entry, &state).unwrap();
     let empty = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
     entry.channels.push(SidebarChannel::new(
         ChannelId::from_uuid(Uuid::from_u128(21)),
@@ -15640,9 +15813,8 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
         true,
         1,
     ));
-    let toggle = project_heading_action(&entry, true).unwrap();
+    let toggle = project_heading_action(&entry, &state).unwrap();
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
-    let state = SidebarState::default();
     for compact in [false, true] {
         let actions = frame_enter_presses(&renderer, body(&empty, &state, compact, false));
         assert!(actions.contains(&open), "{actions:?}");
@@ -15669,16 +15841,99 @@ fn a_repository_with_nothing_under_its_heading_opens() {
     entry.worktrees[0].path = entry.repository.clone();
     entry.channels.clear();
     entry.panes.clear();
-    let opens = |entry: &SidebarProject, checkouts_shown| {
-        navigation::Activation::project_heading(entry, checkouts_shown)
-            .unwrap()
-            .opens_workspace()
-    };
-    assert!(opens(&entry, true));
+    let mut shown = SidebarState::default();
+    shown.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Expanded);
+    let mut hidden = SidebarState::default();
+    hidden.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Hidden);
+    assert!(heading_opens(&entry, &shown));
+    // An open pane has a row in place of the checkouts, or its checkout's.
+    let mut with_pane = entry.clone();
+    with_pane.panes.push(quiet_pane());
+    assert!(!heading_opens(&with_pane, &shown));
+    assert!(!heading_opens(&with_pane, &hidden));
     // Another worktree is a row to fold, where checkouts have rows.
     entry.worktrees.push(worktree(3, "fix-sidebar", true));
-    assert!(!opens(&entry, true));
-    assert!(opens(&entry, false));
+    assert!(!heading_opens(&entry, &shown));
+    assert!(heading_opens(&entry, &hidden));
+}
+
+fn heading_opens(project: &SidebarProject, state: &SidebarState) -> bool {
+    navigation::Activation::project_heading(project, state.listed_under(project))
+        .unwrap()
+        .opens_workspace()
+}
+
+fn quiet_pane() -> SidebarCard {
+    SidebarCard::new(
+        CardId::from_uuid(Uuid::from_u128(93)),
+        "Fix login".into(),
+        false,
+        None,
+        AttentionSummary::default(),
+    )
+}
+
+/// The projects list gives a folder's open panes no rows, so with a chat open
+/// in it there is still nothing under its heading: pressing that folded
+/// nothing, and the folder no longer opened.
+#[test]
+fn a_folder_opens_until_something_is_listed_under_its_heading() {
+    let renderer = headless_renderer();
+    let mut entry = project().with_kind(ProjectKind::Folder);
+    let id = entry.id;
+    entry.worktrees.clear();
+    entry.channels.clear();
+    entry.panes = vec![quiet_pane()];
+    let pane = SelectionRow::Card(entry.panes[0].id);
+    let mut with_channel = entry.clone();
+    let channel = ChannelId::from_uuid(Uuid::from_u128(21));
+    with_channel.channels.push(SidebarChannel::new(
+        channel,
+        "Draft the notes".into(),
+        false,
+        None,
+        false,
+        0,
+        false,
+        1,
+    ));
+    let heading = SelectionRow::Project(id);
+    for mode in [
+        crate::settings::SidebarWorktrees::Hidden,
+        crate::settings::SidebarWorktrees::Expanded,
+    ] {
+        let mut state = SidebarState::default();
+        state.set_sidebar_worktrees(mode);
+        for (entry, rows) in [
+            (&entry, vec![heading]),
+            (&with_channel, vec![heading, SelectionRow::Channel(channel)]),
+        ] {
+            let opens = rows.len() == 1;
+            assert_eq!(heading_opens(entry, &state), opens, "{mode:?}");
+            let press = project_heading_action(entry, &state).unwrap();
+            let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
+            assert_eq!(visible_selection_rows(&model, &state, false), rows);
+            for compact in [false, true] {
+                let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
+                assert!(
+                    actions.contains(&press),
+                    "{mode:?} compact {compact}: {actions:?}"
+                );
+            }
+        }
+    }
+
+    // The Attention list names a folder's pane that needs the person, which
+    // its heading folds.
+    entry.panes[0].attention.waiting = 1;
+    let mut state = SidebarState::default();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    assert!(!heading_opens(&entry, &state));
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    assert_eq!(
+        visible_selection_rows(&model, &state, false),
+        [heading, pane]
+    );
 }
 
 #[test]
@@ -15686,14 +15941,14 @@ fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
     let renderer = headless_renderer();
     let mut entry = project();
     entry.unreachable = Some("fatal: not a git repository".into());
-    let reload = project_heading_action(&entry, true).unwrap();
+    let state = SidebarState::default();
+    let reload = project_heading_action(&entry, &state).unwrap();
     let remove = SidebarAction::ProjectCommand {
         project_id: entry.id,
         worktree_id: None,
         command: ProjectCommand::Remove,
     };
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
-    let state = SidebarState::default();
     for compact in [false, true] {
         let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
         assert!(
@@ -15778,7 +16033,7 @@ fn an_unreadable_project_lists_its_channels_and_panes_under_the_reason() {
     let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
     let mut state = SidebarState::default();
     state.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Hidden);
-    let fold = project_heading_action(&model.projects[0], state.nav.shows_checkouts(id)).unwrap();
+    let fold = project_heading_action(&model.projects[0], &state).unwrap();
     assert_ne!(fold, retry);
 
     let rows = visible_selection_rows(&model, &state, false);
@@ -16152,21 +16407,21 @@ fn a_project_waiting_on_its_device_keeps_its_listing_or_waits_quietly() {
     let mut entry = project();
     entry.unreachable = Some("lost the connection to studio".into());
     entry.awaiting = Some("studio".into());
+    let state = expanded_worktree_state();
     // What Try again presses for the same row once the device answers.
     let retry = project_heading_action(
         &SidebarProject {
             awaiting: None,
             ..entry.clone()
         },
-        true,
+        &state,
     )
     .unwrap();
-    let fold = project_heading_action(&entry, true).unwrap();
+    let fold = project_heading_action(&entry, &state).unwrap();
     assert_ne!(fold, retry);
     let failure = |name: &String| name.starts_with("Couldn’t read");
 
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
-    let state = expanded_worktree_state();
     for compact in [false, true] {
         let names = accessible_names(&renderer, body(&model, &state, compact, false));
         assert!(
@@ -17160,8 +17415,8 @@ fn every_pane_state_offers_its_action_under_an_accessible_name() {
     assert!(
         button_labels(error("disk on fire", false, false))
             .iter()
-            .any(|label| label == "Try again"),
-        "the error state's retry button must carry its own accessible name"
+            .any(|label| label == "Choose a folder"),
+        "the error state's button must carry its own accessible name"
     );
 
     for (query, filter, expected) in [
@@ -17662,6 +17917,7 @@ fn branch_only_changes_keep_historical_paths_and_accent() {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            upstream_others: None,
             created_base: None,
         },
     );
@@ -20129,6 +20385,29 @@ fn the_prepared_merge_message_fills_only_an_untouched_draft() {
     assert_eq!(aborted.commit_message(), "");
 }
 
+/// A worktree shown in a second inspector gets the message Git prepared for
+/// its merge too, in its own draft and not the panel's.
+#[test]
+fn a_second_inspectors_merge_fills_its_own_draft() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries.clear();
+    snapshot.operation = Some(merge_in_progress(Some("Merge branch 'side'")));
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    let merging = SourceControlModel::ready(fix_key(), &snapshot);
+
+    state.adopt_operation_message(&merging);
+    assert_eq!(state.commit_message_for(&fix_key()), "", "shown nowhere");
+    state.set_secondary_worktrees(std::collections::HashSet::from([fix_key()]));
+    state.adopt_operation_message(&merging);
+    assert_eq!(state.commit_message_for(&fix_key()), "Merge branch 'side'");
+    assert_eq!(state.commit_message(), "");
+
+    snapshot.operation = None;
+    state.adopt_operation_message(&SourceControlModel::ready(fix_key(), &snapshot));
+    assert_eq!(state.commit_message_for(&fix_key()), "");
+}
+
 /// A conflicted row's stage control says what staging it means.
 #[test]
 fn a_conflicted_row_offers_to_mark_it_resolved() {
@@ -21390,6 +21669,34 @@ fn the_inspector_git_views_are_named_pills() {
             })
             .collect();
     assert_eq!(tabs, vec![ChangesTab::Branch, ChangesTab::History]);
+}
+
+/// Under a summary that counts them, the uncommitted files aren't counted
+/// again on their pill, whose name still says how many there are.
+#[test]
+fn a_summary_and_the_pill_beneath_it_count_the_changes_once() {
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    state.changes_tab = ChangesTab::Changes;
+    let source = model.source_control.as_ref();
+    let count = source.unwrap().change_count_label.clone().unwrap();
+    let counts = |panel: InspectorPanel<'_>| {
+        laid_out_texts(panel.body, Size::new(400.0, 2000.0))
+            .iter()
+            .filter(|(text, _)| text.as_str() == &*count)
+            .count()
+    };
+    let scope = PanelScope::Standalone;
+    let alone = git_inspector_panel_for(&model, &state, source, scope, false);
+    let beneath = || summarized_git_inspector_panel_for(&model, &state, source, scope, false);
+    assert_eq!(counts(alone), counts(beneath()) + 1);
+    let names = accessible_names(&headless_renderer(), beneath().body);
+    assert!(
+        names
+            .iter()
+            .any(|name| name == "Uncommitted changes in this worktree: 4"),
+        "{names:?}"
+    );
 }
 
 /// Changed files list flat until someone picks the tree, and a saved pick

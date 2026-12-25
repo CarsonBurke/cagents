@@ -325,6 +325,47 @@ pub fn succeeded(host: &str) {
     }
 }
 
+/// What GitHub last said is left of an hour's quota.
+struct Quota {
+    limit: u64,
+    remaining: u64,
+    reset: u64,
+}
+/// By [`budget_key`] and resource.
+static QUOTAS: LazyLock<Mutex<HashMap<(String, String), Quota>>> = LazyLock::new(Default::default);
+
+/// Keeps the quota an answer's headers name.
+pub(super) fn observed(host: &str, head: &[u8]) {
+    let header = |name: &str| {
+        super::conditional::response_header(head, name).and_then(|value| value.parse::<u64>().ok())
+    };
+    if let (Some(limit), Some(remaining), Some(reset)) = (
+        header("x-ratelimit-limit"),
+        header("x-ratelimit-remaining"),
+        header("x-ratelimit-reset"),
+    ) {
+        let quota = Quota {
+            limit,
+            remaining,
+            reset,
+        };
+        QUOTAS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((budget_key(host), resource()), quota);
+    }
+}
+
+/// Whether less than a fifth of the quota was left when GitHub last said, so
+/// a read nobody would miss should leave it. Unknown, it isn't low.
+pub(super) fn runs_low(host: &str) -> bool {
+    QUOTAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(budget_key(host), resource()))
+        .is_some_and(|quota| quota.reset > now() && quota.remaining < quota.limit / 5)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -275,8 +275,7 @@ pub(super) fn saved_definition(
 }
 
 /// Whether the firing of `automation` that `agent` runs may still go on by
-/// itself once it was stopped: one the schedule or an event started doesn't
-/// after its automation was paused or removed.
+/// itself once it was stopped, as its dispatch claim will decide too.
 pub(super) fn firing_may_go_on(
     db: &Connection,
     automation: Uuid,
@@ -286,7 +285,26 @@ pub(super) fn firing_may_go_on(
         return Ok(false);
     };
     Ok(active_firing_of(db, &automation, agent)?
-        .is_some_and(|firing| !firing.trigger.follows_enabled() || automation.enabled))
+        .is_some_and(|firing| still_current(&automation, &firing)))
+}
+
+/// What happened to `automation` that keeps the firing `agent` runs from
+/// going on by itself, if anything did.
+pub(super) fn why_firing_is_over(
+    db: &Connection,
+    automation: Uuid,
+    agent: crate::model::AgentId,
+) -> Result<Option<&'static str>, String> {
+    let Some(automation) = find_automation(db, automation)? else {
+        return Ok(Some("its automation was removed"));
+    };
+    let over = active_firing_of(db, &automation, agent)?
+        .is_some_and(|firing| !still_current(&automation, &firing));
+    Ok(over.then_some(if automation.enabled {
+        "its automation was changed, or paused and resumed"
+    } else {
+        "its automation was paused"
+    }))
 }
 
 /// Has the firing whose `run` is held say what it waits for. Returns whether
@@ -701,6 +719,34 @@ impl Registry {
         });
         tx.commit().map_err(|e| e.to_string())?;
         Ok(matches)
+    }
+
+    /// The conversation a finished run's agent still holds, when `reader` is
+    /// its saved transcript. The agent keeps the proof of the daemon that ran
+    /// it, so a start from the reader has to name this one to take it over.
+    /// Only the process is known to have ended: a prompt still queued goes to
+    /// the resumed one, as for any stopped chat.
+    pub(in crate::host) fn finished_run_source(
+        &self,
+        reader: &crate::chat::Session,
+    ) -> Result<Option<crate::chat::Session>, String> {
+        use crate::agent_execution::{HostedSession, Origin};
+
+        let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let Some(agent) = super::execution::agent_for_session_in(&tx, reader.id)? else {
+            return Ok(None);
+        };
+        let ended = matches!(agent.origin, Origin::Automation { .. })
+            && super::execution::process_ended(&tx, agent.id)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(match agent.session {
+            Some(HostedSession::Chat(bound))
+                if ended && reader.is_saved_history_projection_of(&bound) =>
+            {
+                Some(bound)
+            }
+            _ => None,
+        })
     }
 
     /// A History or notification Open gives the user ownership of the
@@ -1552,10 +1598,9 @@ impl Registry {
         {
             return Err("The accepted run and automation firing ownership disagree".into());
         }
-        if automation.execution_revision != firing.revision
-            || automation.blocked.is_some()
-            || (!automation.enabled && firing.trigger.follows_enabled())
-        {
+        // A block alone ends nothing: it turns the automation off, which ends
+        // what follows that, and a run started by hand goes on beside it.
+        if !still_current(&automation, &firing) {
             // The caller proved no dispatch claim exists in this transaction.
             // This is a known cancellation, not an uncertain provider outcome.
             let diagnostic = if accepted.run.started_ms.is_some() {
@@ -1570,6 +1615,9 @@ impl Registry {
                 .checked_add(1)
                 .ok_or("Agent run revision overflow")?;
             run.finished_ms = Some(now_ms);
+            if let Some(work) = super::execution::limits::work_so_far(tx, run.id)? {
+                run.result = work;
+            }
             run.result.diagnostic = Some(diagnostic.into());
             tx.execute(
                 "UPDATE agent_runs SET state='cancelled',revision=?2,record=?3 WHERE id=?1",
@@ -1590,9 +1638,17 @@ impl Registry {
                 }
             }
             firing.state = FiringState::Cancelled;
+            firing.started_ms = run.started_ms;
             firing.finished_ms = Some(now_ms);
             firing.diagnostic = Some(diagnostic.into());
-            automation.release(firing.id);
+            // A conversation may have been opened for it, so its automation
+            // holds it until the scheduler has let go of that. One never sent
+            // to the chat its automation reuses left that as it was.
+            firing.release_pending = current_agent.session.is_some()
+                && (run.started_ms.is_some() || automation.reuse_agent != Some(current_agent.id));
+            if !firing.release_pending {
+                automation.release(firing.id);
+            }
             automation.updated_ms = now_ms;
             write_firing(tx, &firing)?;
             if accepted.run.started_ms.is_none() {
@@ -2410,7 +2466,7 @@ impl Registry {
         now_ms: u64,
     ) -> Result<Automation, String> {
         if enabled && !confirmed {
-            return Err("Confirm unattended execution before enabling this automation".into());
+            return Err(crate::automations::CONFIRM_ENABLING.into());
         }
         let tx = self
             .db
@@ -2658,6 +2714,9 @@ pub(super) fn set_enabled_in(
         }
         by_hand
     };
+    // Nor is any where nothing changes. Another next occurrence is a change:
+    // the clock may have gone back to one that has started already.
+    let unchanged = automation.enabled == enabled && (!enabled || automation.next == next);
     automation.enabled = enabled;
     automation.next = next;
     let target_identity = read_target_identity(tx, automation.id, automation.execution_revision)?;
@@ -2665,7 +2724,7 @@ pub(super) fn set_enabled_in(
         .revision
         .checked_add(1)
         .ok_or("Automation revision overflow")?;
-    if !keeps_runs {
+    if !keeps_runs && !unchanged {
         automation.execution_revision = automation.revision;
     }
     automation.updated_ms = now_ms;
@@ -3108,7 +3167,7 @@ impl Registry {
         now_ms: u64,
     ) -> Result<Claimed, String> {
         use crate::automations::{SkipReason, Trigger};
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3330,7 +3389,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                limits,
+                slots,
             )?
         } else {
             None
@@ -3395,7 +3454,7 @@ impl Registry {
         now_ms: u64,
     ) -> Result<Option<crate::agent_execution::Accepted>, String> {
         use crate::{automations::SkipReason, host::automations::precheck::Outcome};
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3469,7 +3528,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                limits,
+                slots,
             )?
         };
         let was_enabled = automation.enabled;
@@ -3512,7 +3571,7 @@ impl Registry {
     }
 
     /// Whether asking again for a waiting firing's agent slot would change
-    /// it: a slot is free for its automation, or the firing no longer waits
+    /// it: a slot is free, or the firing no longer waits
     /// or is no longer its automation's to start. It reads only, so the
     /// scheduler can ask on every wake. It neither notices what else would
     /// refuse the firing, such as a reused agent left with an interrupted
@@ -3559,7 +3618,7 @@ impl Registry {
         route: &AccountRoute,
         now_ms: u64,
     ) -> Result<SlotRetry, String> {
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3584,7 +3643,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                limits,
+                slots,
             )?
         } else {
             firing.state = FiringState::Skipped;
@@ -3713,21 +3772,17 @@ fn active_firing_waits(db: &Connection, automation: &Automation) -> Result<bool,
     Ok(automation.active_firing.is_some())
 }
 
-/// Whether a firing claimed earlier may still start: its definition is the
-/// one it was claimed under, and a scheduled one's automation is enabled.
+/// Whether a firing claimed earlier may still start, or go on once it was
+/// stopped: its definition is the one it was claimed under, and a scheduled
+/// one's automation is enabled.
 fn still_current(automation: &Automation, firing: &Firing) -> bool {
     automation.execution_revision == firing.revision
         && (!firing.trigger.follows_enabled() || automation.enabled)
 }
 
 fn slot_wait_diagnostic(refusal: &crate::agent_execution::concurrency::LimitReached) -> String {
-    use crate::agent_execution::concurrency::Scope;
-    let allowed = match refusal.scope {
-        Scope::Caller => "agent runs this automation may have at once",
-        Scope::Global => "agent runs allowed at once",
-    };
     format!(
-        "Waiting for an agent slot: {} of the {} {allowed} are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run keeps its slot until its agent is closed.",
+        "Waiting for an agent slot: {} of the {} agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run keeps its slot until its agent is closed.",
         refusal.running, refusal.limit
     )
 }
@@ -3740,7 +3795,7 @@ fn accept_firing(
     key: &str,
     route: &AccountRoute,
     now_ms: u64,
-    limits: crate::agent_execution::concurrency::Limits,
+    slots: usize,
 ) -> Result<Option<crate::agent_execution::Accepted>, String> {
     use crate::{
         agent_execution::{Destination, Origin, Submit},
@@ -3892,7 +3947,7 @@ fn accept_firing(
             &request,
             false,
             now_ms,
-            limits,
+            slots,
         )?;
         Ok((accepted, rehomed))
     })();

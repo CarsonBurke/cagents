@@ -1,6 +1,7 @@
 package dev.cagents.mobile.android.ui
 
 import dev.cagents.mobile.client.AgentsTree
+import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.protocol.Work
 import dev.cagents.mobile.protocol.WorkItem
@@ -19,6 +20,8 @@ internal class ListedWork(
     val live: Boolean = true,
     /** What each session's row would mark, by its ID. */
     val states: Map<String, RowState> = emptyMap(),
+    /** The sessions that finished since the person last read what they did. */
+    val finished: Set<String> = emptySet(),
 )
 
 /** A branch or pull request, and the computer to read it on. */
@@ -31,8 +34,11 @@ internal class PlacedWork(
     val state: RowState?,
     /** The session it opens, on a computer that can't show the work itself. */
     val session: String? = null,
+    /** Whether an agent finished on it since the person last read it. */
+    val unread: Boolean = false,
 ) {
     val key: String get() = "$computer/${item.id}"
+    val place: WorkPlace get() = WorkPlace(computer, item.id)
 }
 
 /** The worktrees agents of [tree] work in, by branch, for a computer whose cagents doesn't list its work. */
@@ -69,7 +75,7 @@ internal data class MergedWork(
             val placed = all.flatMap { one ->
                 val names = one.work?.projects.orEmpty().associate { it.id to it.name }
                 one.work?.items.orEmpty().map { item ->
-                    PlacedWork(one.computer, item, names[item.project].orEmpty(), item.sessions.mapNotNull(one.states::get).minOrNull(), item.sessions.firstOrNull().takeIf { one.outdated })
+                    PlacedWork(one.computer, item, names[item.project].orEmpty(), item.sessions.mapNotNull(one.states::get).minOrNull(), item.sessions.firstOrNull().takeIf { one.outdated }, item.sessions.any(one.finished::contains))
                 }
             }
             val live = all.filter { it.live }.mapTo(HashSet()) { it.computer }
@@ -81,7 +87,7 @@ internal data class MergedWork(
                 .map { same ->
                     val shown = same.minWith(best)
                     // Agents on it elsewhere count too.
-                    if (same.size == 1) shown else PlacedWork(shown.computer, shown.item, shown.project, same.mapNotNull { it.state }.minOrNull(), shown.session)
+                    if (same.size == 1) shown else PlacedWork(shown.computer, shown.item, shown.project, same.mapNotNull { it.state }.minOrNull(), shown.session, shown.unread)
                 }
                 .sortedByDescending { it.item.touchedAt }
             return MergedWork(
@@ -109,6 +115,36 @@ internal data class MergedWork(
             return listOfNotNull(own?.let { it to whole }) +
                 projects.filter { it.problem != null }.groupBy { it.problem.orEmpty() }
                     .map { (problem, having) -> problem to if (having.size == projects.size) whole else having.joinToString { it.name } }
+        }
+    }
+}
+
+/**
+ * What agents finished since the person last looked, told apart by where it
+ * is read: work of their own in Work's list, and everything else, such as a
+ * question answered, in the chat.
+ */
+internal class FinishedWork(
+    val toRead: List<PlacedWork>,
+    val others: List<PlacedEntry>,
+    /** Whether a computer has yet to say which of the two some of it is. */
+    val unsorted: Boolean = false,
+) {
+    val isEmpty: Boolean get() = toRead.isEmpty() && others.isEmpty() && !unsorted
+
+    companion object {
+        fun of(finished: List<PlacedEntry>, listed: List<ListedWork>): FinishedWork {
+            // Only what Work can show: an older computer's is only its agents' branches.
+            val work = MergedWork.of(listed.filterNot { it.outdated }).items.filter { it.unread }
+            val read = work.flatMapTo(HashSet()) { one -> one.item.sessions.map { one.computer to it } }
+            // Not listed yet, it isn't known which it is: a card would only turn into the other.
+            val unknown = listed.filter { !it.outdated && it.live && it.work == null && it.failure == null }.mapTo(HashSet()) { it.computer }
+            val (unsorted, sorted) = finished.partition { it.entry.ask == Ask.Finished && it.computer in unknown && it.entry.session?.worktree != null }
+            return FinishedWork(
+                work,
+                sorted.filterNot { it.entry.ask == Ask.Finished && (it.computer to it.entry.session?.id) in read },
+                unsorted.isNotEmpty(),
+            )
         }
     }
 }

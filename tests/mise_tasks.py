@@ -444,7 +444,7 @@ class Behavior(unittest.TestCase):
     def test_macos_sentinel_forwards_cargo_json_format_through_mise(self):
         sentinel = load_sentinel()
         (self.checkout / "Cargo.toml").write_text('[package]\nname = "cagents"\n')
-        for script in ("check-macos", "cargo-lane", "cargo_warnings.py"):
+        for script in ("check-macos", "cargo-lane", "cargo_tests.py", "cargo_warnings.py"):
             shutil.copy(ROOT / "scripts" / script, self.checkout / "scripts" / script)
         gate = self.checkout / "scripts/cargo-gate"
         gate.write_text(RECORDER)
@@ -467,6 +467,12 @@ class Behavior(unittest.TestCase):
         # Both the shipped and the all-target checks of each lane.
         self.assertEqual(sorted(call[-3] for call in calls),
                          ["--all-targets"] * 3 + ["--bins"] * 3)
+        # A compile error comes through the task as Cargo's status, which the
+        # sentinel reports. The gate's refusal does too, and leaves the other lanes their turn.
+        for status in (101, 2):
+            with patch.dict(os.environ, self.environment | {"MISE_TASKS_STATUS": str(status)}, clear=True):
+                statuses, _ = sentinel.check_commit(self.checkout, self.root, "HEAD", sentinel.MACOS_CHECKS)
+            self.assertEqual(statuses, dict.fromkeys(sentinel.MACOS_CHECKS, status))
 
     def test_a_failure_keeps_its_exit_status(self):
         result = self.mise_run("check:cli", status=7)
