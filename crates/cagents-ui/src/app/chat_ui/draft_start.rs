@@ -3207,6 +3207,13 @@ impl Cagents {
         let id = runtime.next_command;
         let mut pending = commands::PendingCommand::new(id, &command);
         pending.queued = step;
+        if let Some(answered) = &pending.request {
+            let mut requests = runtime.snapshot.requests.iter();
+            pending.asked = requests
+                .find(|request| &request.id == answered)
+                .map(unsent_answers::AskedField::all_of)
+                .unwrap_or_default();
+        }
         if command == Command::Interrupt {
             pending.saw = runtime.name_seen_turn();
         }

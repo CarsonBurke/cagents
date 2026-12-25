@@ -22,8 +22,37 @@ fn asked(request: &chat::Request, field: &chat::Field) -> String {
     asked.finalize().to_hex().to_string()
 }
 
-/// Whether `now` asks what `before`, a request with the same ID, did. It goes
-/// by what [`asked`] does.
+/// A question as it was put: a field of a request, told from the same field of
+/// another request that has its ID by what it [`asked`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct AskedField {
+    request: String,
+    asked: String,
+}
+
+impl AskedField {
+    fn of(request: &chat::Request, field: &chat::Field) -> Self {
+        Self {
+            request: request.id.clone(),
+            asked: asked(request, field),
+        }
+    }
+
+    /// Everything `request` asks.
+    pub(super) fn all_of(request: &chat::Request) -> Vec<Self> {
+        let fields = request.fields.iter();
+        fields.map(|field| Self::of(request, field)).collect()
+    }
+
+    /// Whether `answer` was given to this.
+    fn takes(&self, answer: &UnsentAnswer) -> bool {
+        self.request == answer.request && self.asked == answer.asked
+    }
+}
+
+/// Whether `now` asks what `before`, a request with the same ID, did, and takes
+/// the same answers. It goes by what [`asked`] does, and by what decides
+/// whether an answer to one can stand in the other.
 fn asks_the_same(before: &chat::Request, now: &chat::Request) -> bool {
     before.title == now.title
         && before.description == now.description
@@ -32,6 +61,8 @@ fn asks_the_same(before: &chat::Request, now: &chat::Request) -> bool {
             before.id == now.id
                 && before.label == now.label
                 && before.description == now.description
+                && before.secret == now.secret
+                && (!now.choices_only || before.choices_only && before.choices == now.choices)
         })
 }
 
@@ -109,17 +140,20 @@ impl Runtime {
     fn begun_answers(&self) -> impl Iterator<Item = UnsentAnswer> + '_ {
         self.changed_answers()
             .filter(|(_, field, _)| !field.secret)
-            .map(move |(request, field, values)| UnsentAnswer {
-                chat: self.session.id,
-                request: request.id.clone(),
-                field: field.id.clone(),
-                asked: asked(request, field),
-                values: values.to_vec(),
-                typed: values
-                    .iter()
-                    .position(|value| field.choices.iter().all(|c| c.id != *value)),
-                sent: self.doubtful_answers.contains(&request.id)
-                    || self.commands.answering(&request.id),
+            .map(move |(request, field, values)| {
+                let question = AskedField::of(request, field);
+                UnsentAnswer {
+                    chat: self.session.id,
+                    field: field.id.clone(),
+                    values: values.to_vec(),
+                    typed: values
+                        .iter()
+                        .position(|value| field.choices.iter().all(|c| c.id != *value)),
+                    sent: self.doubtful_answers.contains(&question)
+                        || self.commands.answering_field(&question),
+                    request: question.request,
+                    asked: question.asked,
+                }
             })
     }
 
@@ -196,26 +230,52 @@ impl Runtime {
         }
         self.denial_notes.retain(|id| asks(id));
         // An answer set aside says for itself whether it was sent.
-        self.doubtful_answers
-            .retain(|id| asks(id) || self.commands.answering(id));
+        self.doubtful_answers.retain(|question| {
+            self.commands.answering_field(question)
+                || snapshot
+                    .requests
+                    .iter()
+                    .filter(|request| request.id == question.request)
+                    .any(|request| AskedField::all_of(request).contains(question))
+        });
     }
 
     /// The connection their answers left on is gone, with what became of them.
     pub(super) fn doubt_sent_answers(&mut self) {
-        let sent: Vec<_> = self.commands.sent_answers().map(str::to_owned).collect();
-        self.doubtful_answers.extend(sent);
+        self.doubtful_answers
+            .extend(self.commands.sent_answers().cloned());
     }
 
-    /// The answer to `request` failed, or may have arrived all the same.
-    pub(super) fn answer_failed(&mut self, request: &str, in_doubt: bool) {
-        if in_doubt {
-            self.doubtful_answers.insert(request.to_owned());
+    /// The provider took the answer to `questions`. What was given to another
+    /// question that has the ID of their request stays.
+    pub(super) fn answer_accepted(&mut self, questions: &[AskedField]) {
+        if questions.is_empty() {
+            return;
         }
-        // One refused after an earlier one in doubt stays in doubt.
-        let sent = self.doubtful_answers.contains(request);
+        let shown = Arc::clone(&self.snapshot);
+        for request in &shown.requests {
+            for field in &request.fields {
+                if questions.contains(&AskedField::of(request, field)) {
+                    self.answers.remove(&(request.id.clone(), field.id.clone()));
+                }
+            }
+        }
+        self.doubtful_answers
+            .retain(|question| !questions.contains(question));
+        self.saved_answers.retain(|answer| {
+            !(answer.sent && questions.iter().any(|question| question.takes(answer)))
+        });
+    }
+
+    /// The answer to `questions` failed, or may have arrived all the same.
+    pub(super) fn answer_failed(&mut self, questions: &[AskedField], in_doubt: bool) {
+        if in_doubt {
+            self.doubtful_answers.extend(questions.iter().cloned());
+        }
         for answer in &mut self.saved_answers {
-            if answer.request == request && answer.sent {
-                answer.sent = sent;
+            if let Some(question) = questions.iter().find(|question| question.takes(answer)) {
+                // One refused after an earlier one in doubt stays in doubt.
+                answer.sent &= self.doubtful_answers.contains(question);
             }
         }
         self.put_answers_back();
@@ -253,7 +313,10 @@ impl Runtime {
                 .entry((saved.request.clone(), saved.field))
                 .or_insert_with(|| initial(field));
             if saved.sent {
-                self.doubtful_answers.insert(saved.request.clone());
+                self.doubtful_answers.insert(AskedField {
+                    request: saved.request.clone(),
+                    asked: saved.asked,
+                });
             }
             // What was answered since is newer. A refusal's note comes back
             // closed, under "Return to your note", so that none is sent unseen.
@@ -869,7 +932,7 @@ pub(super) mod tests {
             let runtime = app.chat_runtime_mut(target).unwrap();
             runtime.replace_draft(text_editor::Content::with_text(draft));
             if sent {
-                runtime.answer_failed("1", true);
+                doubt(runtime);
             }
             if !asked {
                 let mut snapshot = (*runtime.snapshot).clone();
@@ -993,25 +1056,137 @@ pub(super) mod tests {
         }
     }
 
-    /// An answer that may have arrived was to the question it was given to,
-    /// not to the one that has its ID now.
-    #[test]
-    fn another_question_with_the_same_id_is_not_in_doubt() {
-        let (mut app, card) = begun();
-        chat_runtime_mut(&mut app, card).answer_failed("1", true);
-        ask(&mut app, card, "Another question", "Two reports");
-        let target = chat_runtime(&app, card).target;
+    /// The answer to the question shown may have arrived.
+    fn doubt(runtime: &mut Runtime) {
+        let questions = AskedField::all_of(&runtime.snapshot.requests[0]);
+        runtime.answer_failed(&questions, true);
+    }
+
+    /// Asks `card` another question under the same ID, and types for it.
+    fn ask_another(app: &mut Cagents, card: CardId) {
+        ask(app, card, "Another question", "Two reports");
+        let target = chat_runtime(app, card).target;
         drop(app.update(Message::ChatUi(Action::Field(
             target,
             "1".into(),
             "why".into(),
             "It is newer".into(),
         ))));
-        let answers = app.unsent_text().answers;
-        assert_eq!(answers.len(), 3);
-        for answer in answers {
-            let newer = answer.values == ["It is newer"];
-            assert_eq!(answer.sent, !newer, "{:?}", answer.values);
+    }
+
+    /// Sends the answer to the question shown.
+    fn submit_answer(app: &mut Cagents, card: CardId) {
+        let target = chat_runtime(app, card).target;
+        drop(app.enqueue_chat_command(
+            target,
+            Command::Answer {
+                request_id: "1".into(),
+                action: "submit".into(),
+                answers: Vec::new(),
+            },
+            Carrying::Nothing,
+            None,
+            LatestReader::Follow,
+        ));
+        assert!(chat_runtime(app, card).commands.answering("1"));
+    }
+
+    /// What `app` has begun to answer, in order, and whether each may have
+    /// arrived.
+    fn begun_values(app: &Cagents) -> Vec<(String, bool)> {
+        let answers = app.unsent_text().answers.into_iter();
+        let mut values: Vec<_> = answers
+            .map(|answer| (answer.values.join(" "), answer.sent))
+            .collect();
+        values.sort();
+        values
+    }
+
+    fn values(expected: &[(&str, bool)]) -> Vec<(String, bool)> {
+        expected
+            .iter()
+            .map(|(value, sent)| ((*value).to_owned(), *sent))
+            .collect()
+    }
+
+    /// An answer that may have arrived was to the question it was given to,
+    /// not to the one that has its ID now, whose own answer settles neither
+    /// its words nor its doubt.
+    #[test]
+    fn another_question_with_the_same_id_is_not_in_doubt() {
+        let older = [("It has the trace", true), ("second", true)];
+        let both = [older[0], ("It is newer", false), older[1]];
+        for (result, left) in [
+            (Ok(()), &older[..]),
+            (Err("The agent refused the answer".to_owned()), &both[..]),
+        ] {
+            let (mut app, card) = begun();
+            doubt(chat_runtime_mut(&mut app, card));
+            ask_another(&mut app, card);
+            assert_eq!(begun_values(&app), values(&both));
+
+            submit_answer(&mut app, card);
+            settle(&mut app, card, result);
+            assert_eq!(begun_values(&app), values(left));
+        }
+    }
+
+    /// The outcome of an answer can come once another question has its ID. It
+    /// is not the outcome of what was typed for that one.
+    #[test]
+    fn a_late_outcome_leaves_another_question_with_the_same_id_alone() {
+        let newer = ("It is newer", false);
+        for (result, left) in [
+            (Ok(()), vec![newer]),
+            (
+                Err("The agent refused the answer".to_owned()),
+                vec![("It has the trace", false), newer, ("second", false)],
+            ),
+        ] {
+            let (mut app, card) = begun();
+            submit_answer(&mut app, card);
+            ask_another(&mut app, card);
+            assert_eq!(
+                begun_values(&app),
+                values(&[("It has the trace", true), newer, ("second", true)])
+            );
+
+            settle(&mut app, card, result);
+            assert_eq!(begun_values(&app), values(&left));
+        }
+    }
+
+    /// The same words can ask for what isn't secret, or offer other options.
+    /// A secret never stands where it would be saved, nor a pick where it is
+    /// no longer offered.
+    #[test]
+    fn a_question_in_the_same_words_takes_only_answers_it_allows() {
+        let (mut app, card) = begun();
+        type_secret(&mut app, card);
+        let publish = |app: &mut Cagents, change: &dyn Fn(&mut [chat::Field])| {
+            let mut snapshot = (*chat_runtime(app, card).snapshot).clone();
+            snapshot.generation += 1;
+            change(&mut snapshot.requests[0].fields);
+            show_chat_snapshot_for_test(app, card, snapshot);
+        };
+        publish(&mut app, &|fields| fields[2].secret = false);
+        assert!(answer(&app, card, "token").is_empty());
+        assert_eq!(answer(&app, card, "report"), ["second"]);
+        assert_eq!(answer(&app, card, "why"), ["It has the trace"]);
+        assert_secret_is_nowhere(&app);
+
+        for (offered, picked) in [
+            (["second", "third"], vec!["second"]),
+            (["first", "third"], vec![]),
+        ] {
+            publish(&mut app, &|fields| {
+                fields[0] = chat::Field {
+                    choices_only: true,
+                    ..field("report", &offered, false)
+                };
+            });
+            assert_eq!(answer(&app, card, "report"), picked);
+            assert_eq!(answer(&app, card, "why"), ["It has the trace"]);
         }
     }
 
@@ -1122,7 +1297,7 @@ pub(super) mod tests {
             vec!["Neither of them".into(), "first".into()],
         );
         runtime.answers.remove(&("1".into(), "why".into()));
-        runtime.answer_failed("1", true);
+        doubt(runtime);
         let mut snapshot = (*runtime.snapshot).clone();
         snapshot.generation += 1;
         snapshot.busy = false;
@@ -1157,18 +1332,7 @@ pub(super) mod tests {
             sent: false,
         };
         runtime.saved_answers.push(older.clone());
-        drop(app.enqueue_chat_command(
-            target,
-            Command::Answer {
-                request_id: "1".into(),
-                action: "submit".into(),
-                answers: Vec::new(),
-            },
-            Carrying::Nothing,
-            None,
-            LatestReader::Follow,
-        ));
-        assert!(chat_runtime(&app, card).commands.answering("1"));
+        submit_answer(&mut app, card);
         let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
         snapshot.generation += 1;
         snapshot.requests.clear();

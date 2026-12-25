@@ -40,6 +40,7 @@
 use super::*;
 use crate::model::{BootId, MessageSending, UnconfirmedMessage};
 use std::collections::VecDeque;
+use unsent_answers::AskedField;
 
 /// How long a model or permission mode the provider took reads as chosen
 /// while the conversation still reports the one before it. A provider
@@ -74,6 +75,9 @@ pub(super) struct PendingCommand {
     pub(super) recall: Option<String>,
     pub(super) id: u64,
     pub(super) request: Option<String>,
+    /// What that request asked as this command answered it. Another can have
+    /// its ID by the time the outcome is known.
+    pub(super) asked: Vec<AskedField>,
     /// The first user prompt, used to name a new channel once locally queued.
     pub(super) first_prompt: Option<(String, bool)>,
     /// The provider conversation and storage selected for the prompt.
@@ -140,6 +144,7 @@ impl PendingCommand {
             recall: None,
             id,
             request: command.answered_request().map(str::to_owned),
+            asked: Vec::new(),
             first_prompt,
             prompt_source: None,
             choice: Choice::of(command),
@@ -976,12 +981,17 @@ impl Commands {
             .any(|pending| pending.request.as_deref() == Some(request))
     }
 
-    /// The requests whose answer has left for the provider.
-    pub(super) fn sent_answers(&self) -> impl Iterator<Item = &str> {
+    /// Whether an answer to `question` is on its way.
+    pub(super) fn answering_field(&self, question: &AskedField) -> bool {
+        self.iter().any(|pending| pending.asked.contains(question))
+    }
+
+    /// The questions whose answer has left for the provider.
+    pub(super) fn sent_answers(&self) -> impl Iterator<Item = &AskedField> {
         self.in_flight
             .iter()
             .chain(&self.ahead)
-            .filter_map(|pending| pending.request.as_deref())
+            .flat_map(|pending| &pending.asked)
     }
 
     /// Whether a command is carrying held follow-ups to the provider.
