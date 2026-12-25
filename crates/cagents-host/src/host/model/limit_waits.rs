@@ -5,7 +5,10 @@
 //! names the revision it was made from, so that of the daemon, about to ask a
 //! conversation to go on, and the person, who ends its work, only one wins.
 
-use super::{Cause, Registry};
+use super::{
+    Cause, Registry,
+    records::{over_stored, readable},
+};
 use crate::{
     account::AccountId,
     agent_execution::Lineage,
@@ -198,21 +201,15 @@ impl Registry {
     pub(in crate::host) fn limit_waits(&self) -> Result<Vec<LimitWait>, String> {
         let rows = self
             .db
-            .prepare_cached("SELECT revision, record FROM chat_limit_waits")
+            .prepare_cached("SELECT revision, record, lineage FROM chat_limit_waits")
             .map_err(sql)?
-            .query_map([], columns)
+            .query_map([], |row| Ok((row.get::<_, String>(2)?, columns(row)?)))
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(sql)?;
         // One this daemon can't read must not keep the others from going on.
         let mut waits: Vec<_> = rows
             .into_iter()
-            .filter_map(|row| match decode(row) {
-                Ok(wait) => Some(wait),
-                Err(error) => {
-                    tracing::warn!(%error, "cannot read how a limited conversation goes on");
-                    None
-                }
-            })
+            .filter_map(|(lineage, row)| readable("chat_limit_waits", &lineage, decode(row)))
             .collect();
         waits.sort_by_key(|wait| (wait.until_ms().unwrap_or(0), wait.stopped_ms, wait.lineage));
         Ok(waits)
@@ -288,12 +285,18 @@ impl Registry {
         &mut self,
         wait: &mut LimitWait,
     ) -> Result<bool, String> {
+        let record = over_stored(
+            &self.db,
+            "SELECT record FROM chat_limit_waits WHERE lineage = ?1",
+            wait.lineage,
+            wait,
+        )?;
         let changed = self
             .db
             .execute(
                 "UPDATE chat_limit_waits SET revision = revision + 1, record = ?3
                  WHERE lineage = ?1 AND revision = ?2",
-                params![wait.lineage.to_string(), wait.revision, encode(wait)?],
+                params![wait.lineage.to_string(), wait.revision, record],
             )
             .map_err(sql)?
             > 0;

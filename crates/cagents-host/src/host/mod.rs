@@ -60,6 +60,7 @@ mod service;
 #[cfg(all(test, target_os = "linux"))]
 mod shutdown_tests;
 mod state;
+mod try_out;
 mod unfinished;
 mod update_recovery;
 #[cfg(all(test, target_os = "linux"))]
@@ -288,6 +289,19 @@ pub enum HostError {
     /// shown to be this computer's.
     #[error("{}", crate::terminal::HostedTerminalStartError::UpdateFromAnotherBoot)]
     UpdateFromAnotherBoot,
+    /// Only a newer release can use the shared workspace store.
+    #[error("{why} (schema {schema})", why = crate::terminal::HostedTerminalStartError::NewerStore, schema = .0)]
+    NewerStore(u32),
+}
+
+impl HostError {
+    /// What the daemon exits with, by which who started it can tell why.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::NewerStore(_) => daemon::NEWER_STORE_EXIT,
+            _ => 1,
+        }
+    }
 }
 
 impl From<PlatformError> for HostError {
@@ -295,6 +309,8 @@ impl From<PlatformError> for HostError {
         Self::Platform(error.to_string())
     }
 }
+
+pub use try_out::{Outcome as TriedOut, try_back, try_out};
 
 /// Private retained-provider owner mode. Invoke before ordinary daemon setup;
 /// its captured account context and cleanup status belong to the launch owner.
@@ -1353,6 +1369,15 @@ fn open_workspace(
             "the agent concurrency limit cannot be configured; the default applies"
         ),
     }
+    prepare_workspace(registry, require_durable_workspace, managed_candidate)
+}
+
+/// Does a start's own work in `registry` and opens its writers.
+fn prepare_workspace(
+    mut registry: model::Registry,
+    require_durable_workspace: bool,
+    managed_candidate: bool,
+) -> io::Result<(state::WorkspaceConnections, bool)> {
     // A failed best-effort repair leaves the old strips readable. Only the
     // strict Darwin cutover requires this repair as part of its publication.
     let repaired = match registry.adopt_worktree_views() {
@@ -1693,6 +1718,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         },
     };
+    // Before anything is adopted or written. Without its projects and agents
+    // cagents would look emptied, where the release that saved them has them.
+    match model::Registry::newer_schema() {
+        Ok(None) => {}
+        Ok(Some(schema)) => return Err(HostError::NewerStore(schema)),
+        // Opening it says why, and repairs it where that helps.
+        Err(error) => {
+            tracing::warn!(%error, "could not read which releases can use the workspace store")
+        }
+    }
     // Drop before saved_state_claim so a successor cannot publish into the
     // shared directory while this daemon is still reclaiming it.
     let recovered_archives = saved_state_claim

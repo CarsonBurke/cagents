@@ -357,11 +357,26 @@ impl Continuations {
         limits: &BTreeMap<TerminalId, UsageLimit>,
         now: u64,
     ) -> Result<Look, String> {
-        if let Some(run) = wait.run
-            && !held.values().any(|held| held.run == run && held.may_go_on)
-        {
-            // Whoever ended it, or took the agent over, decides what is next.
-            return Ok(Look::Over(wait.into(), None));
+        if let Some(run) = wait.run {
+            let held = held.values().find(|held| held.run == run);
+            if held.is_none() && with_registry(host, |registry| registry.agent_run_is_held(run))? {
+                // `held` leaves out one this version can't read, which still
+                // waits.
+                return Ok(Look::At(Some(after(now, RETRY))));
+            }
+            match held {
+                Some(held) if held.waits_for_newer => return Ok(Look::At(None)),
+                Some(held) if held.may_go_on => {}
+                // Whoever ended it, or took the agent over, decides what is next.
+                _ => return Ok(Look::Over(wait.into(), None)),
+            }
+        } else if with_registry(host, |registry| {
+            match registry.lineage_agent(wait.lineage)? {
+                Some(agent) => registry.agent_waits_for_newer(agent.id),
+                None => Ok(false),
+            }
+        })? {
+            return Ok(Look::At(None));
         }
         let live = match hosted(host, &wait)? {
             Some((_, Availability::Retiring, _)) => {

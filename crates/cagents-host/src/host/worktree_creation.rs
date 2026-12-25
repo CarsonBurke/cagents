@@ -28,7 +28,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicUsize, Ordering},
@@ -37,7 +37,18 @@ use std::{
     time::Instant,
 };
 
-const FILE_NAME: &str = "worktree-creations.sqlite3";
+pub(super) const FILE_NAME: &str = "worktree-creations.sqlite3";
+
+/// Opens the copy at `path` and reads what it says is under way, without
+/// settling any of it: that is about real checkouts.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    let boot = crate::model::current_boot_id().map_err(|error| error.to_string())?;
+    let store = StateStore::open(path, boot).map_err(|error| error.to_string())?;
+    store
+        .journaled_worktree_operations()
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
 
 /// Creations running at once. Each is a checkout, so more would only slow the
 /// others down.

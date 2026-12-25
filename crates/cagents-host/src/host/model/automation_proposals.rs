@@ -3,7 +3,11 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
-use super::{Registry, automations::create_requested_automation_in};
+use super::{
+    Registry,
+    automations::create_requested_automation_in,
+    records::{over_stored, read_list},
+};
 use crate::{
     agent_execution::Origin,
     automations::{
@@ -126,28 +130,23 @@ impl Registry {
         let mut query = self
             .db
             .prepare(
-                "SELECT summary FROM automation_proposals
+                "SELECT id,summary FROM automation_proposals
             WHERE pending=1 AND repository=?1 AND (?2 IS NULL OR
                 (json_extract(record,'$.created_ms'),id)>
                 (SELECT json_extract(record,'$.created_ms'),id
                     FROM automation_proposals WHERE id=?2))
-            ORDER BY json_extract(record,'$.created_ms'),id LIMIT ?3",
+            ORDER BY json_extract(record,'$.created_ms'),id",
             )
             .map_err(|error| error.to_string())?;
-        let rows = query
-            .query_map(
-                params![
-                    super::repository_key(repository)?,
-                    after.map(|id| id.to_string()),
-                    limit.clamp(1, crate::automations::MAX_HISTORY_PAGE)
-                ],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(|error| error.to_string())?;
-        rows.map(|record| {
-            let record = record.map_err(|error| error.to_string())?;
-            serde_json::from_str(&record).map_err(|error| error.to_string())
-        })
+        read_list(
+            "automation_proposals",
+            &mut query,
+            params![
+                super::repository_key(repository)?,
+                after.map(|id| id.to_string())
+            ],
+        )?
+        .take(limit.clamp(1, crate::automations::MAX_HISTORY_PAGE))
         .collect()
     }
 
@@ -275,9 +274,15 @@ impl Registry {
         } else {
             ProposalState::Declined
         };
+        let record = over_stored(
+            &tx,
+            "SELECT record FROM automation_proposals WHERE id=?1",
+            current.id,
+            &current,
+        )?;
         tx.execute(
             "UPDATE automation_proposals SET pending=0,record=?2 WHERE id=?1",
-            params![current.id.to_string(), encode(&current)?],
+            params![current.id.to_string(), record],
         )
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;

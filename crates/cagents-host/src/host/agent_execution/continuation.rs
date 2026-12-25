@@ -585,8 +585,11 @@ impl Continuations {
         }
         let mut due = self.settle_held(host, &mut held, &waits, limits, now);
         for (chat, stop) in open {
-            if held.get(&chat).is_some_and(HeldRun::is_automation) {
-                // Followed by what stopped the run.
+            if held
+                .get(&chat)
+                .is_some_and(|held| held.is_automation() || held.waits_for_newer)
+            {
+                // Followed by what stopped the run, or by a later version.
                 self.settle(chat, stop.turn, Next::Settled);
                 continue;
             }
@@ -642,6 +645,9 @@ impl Continuations {
     ) -> Option<u64> {
         let mut due: Option<u64> = None;
         held.retain(|chat, held| {
+            if held.waits_for_newer {
+                return true;
+            }
             if held.may_go_on && waits.iter().any(|wait| wait.run == Some(held.run)) {
                 return true;
             }
@@ -2848,7 +2854,7 @@ pub(super) fn give_up_undecided(host: &SharedHost) {
     }
     match held_runs(host) {
         Ok(held) => {
-            for held in held.values() {
+            for held in held.values().filter(|held| !held.waits_for_newer) {
                 give_up(host, held.run);
             }
         }

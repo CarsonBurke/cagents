@@ -5045,6 +5045,32 @@ fn an_agents_run_that_waits_outlives_a_reboot() {
     assert!(prompts[2].contains(chat::CARRY_ON), "{prompts:?}");
 }
 
+/// A later release can save a run in a way this one can't read, which doesn't
+/// end what it waits for.
+#[test]
+fn a_run_that_cannot_be_read_still_waits() {
+    if isolated("host::agent_execution::continuation::tests::a_run_that_cannot_be_read_still_waits")
+        .is_some()
+    {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let run = agent.waiting_run();
+    let changed = agent.registry(|registry| {
+        registry.fixture_connection().execute(
+            "UPDATE agent_runs SET record = json_set(record, '$.state', 'Later') WHERE id = ?1",
+            [run.to_string()],
+        )
+    });
+    assert_eq!(changed.unwrap(), 1);
+    agent.chat.look_now();
+    agent.chat.scan();
+    assert!(agent.is_held(run));
+    assert_eq!(agent.chat.wait().and_then(|wait| wait.run), Some(run));
+}
+
 /// Taking back the prompt that carries a run on, as a Stop does while its
 /// provider gets ready, doesn't make a run that already worked one that was
 /// never sent.

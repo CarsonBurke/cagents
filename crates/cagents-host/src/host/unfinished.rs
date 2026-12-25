@@ -679,6 +679,15 @@ fn booted_at() -> Option<u64> {
 
 pub(super) const FILE_NAME: &str = "chats.sqlite3";
 
+/// Opens the copy at `path` and reads what a start does.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    store.load(now())?;
+    store.load_halted()?;
+    store.load_latest(now())?;
+    Ok(())
+}
+
 impl Handle {
     pub(super) fn open() -> Result<(Self, Writer), String> {
         let dirs = crate::instance::project_dirs().ok_or("The data directory is unavailable")?;
@@ -1091,7 +1100,7 @@ impl Handle {
             let registry = registry
                 .as_ref()
                 .map(|registry| registry.lock().unwrap_or_else(PoisonError::into_inner));
-            let going_on = registry
+            let mut going_on = registry
                 .as_ref()
                 .map_or_else(
                     || Ok(Vec::new()),
@@ -1101,6 +1110,7 @@ impl Handle {
                     tracing::warn!(%error, "cannot read which agents go on after they were cut off");
                     Vec::new()
                 });
+            going_on.retain(|cut| !cut.waits_for_newer);
             let all = sessions(&going_on);
             let waiting = sessions(going_on.iter().filter(|cut| cut.waits));
             let mut inner = self.lock();

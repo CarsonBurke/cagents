@@ -78,6 +78,7 @@ pub(in crate::host) use late_sync::LateSync;
 pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
+pub(in crate::host) use mailbox::{delivered_frames_beside, try_delivered_frames};
 pub(super) mod automation_prompts;
 mod native_actor;
 mod native_actor_collection;
@@ -101,6 +102,7 @@ mod page_titles;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;
+mod records;
 mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
@@ -116,7 +118,11 @@ mod workspace_snapshot_tests;
 mod worktree_repair;
 pub(in crate::host) use worktree_repair::strip_checkout;
 
-const SCHEMA_VERSION: u32 = 72;
+/// The projects' database in the data directory.
+pub(in crate::host) const FILE_NAME: &str = "workspace-model.sqlite3";
+/// The number this version leaves a store at: the oldest schema that may use it.
+/// Added tables [don't raise it](schema).
+const SCHEMA_VERSION: u32 = 73;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -155,6 +161,9 @@ const STEWARD_QUEUE_RETIRED_SCHEMA: u32 = 67;
 const STEWARD_QUEUE_SCHEMA: u32 = 71;
 /// An agent keeps its sandbox setting, and whether an agent started it.
 const AGENT_SANDBOX_SCHEMA: u32 = 72;
+/// A release leaves the tables it doesn't know as they are, so that a later one
+/// can add its own and still be followed by this one.
+const ADDITIONS_SCHEMA: u32 = 73;
 pub(in crate::host) use execution::live_agent_source;
 pub(in crate::host) use execution::sandbox::{Led, Sandbox, started_by_person};
 
@@ -549,7 +558,7 @@ impl Registry {
     ) -> Result<T, String> {
         let dirs = crate::instance::project_dirs()
             .ok_or_else(|| "the data directory is unavailable".to_owned())?;
-        let path = dirs.data_dir().join("workspace-model.sqlite3");
+        let path = dirs.data_dir().join(FILE_NAME);
         Self::read_reopening_workspace_at(&path, read)
     }
 
@@ -594,7 +603,7 @@ impl Registry {
     fn installed_path() -> Result<std::path::PathBuf, String> {
         let dirs = crate::instance::project_dirs()
             .ok_or_else(|| "the data directory is unavailable".to_owned())?;
-        Ok(dirs.data_dir().join("workspace-model.sqlite3"))
+        Ok(dirs.data_dir().join(FILE_NAME))
     }
 
     /// The schema of this installation's store, or `None` if it has none; see
@@ -603,13 +612,22 @@ impl Registry {
         schema::stored_version(&Self::installed_path()?)
     }
 
+    /// The schema of this installation's store, if only a newer release can use
+    /// it.
+    pub(crate) fn newer_schema() -> Result<Option<u32>, String> {
+        Self::newer_schema_at(&Self::installed_path()?)
+    }
+
+    fn newer_schema_at(path: &Path) -> Result<Option<u32>, String> {
+        Ok(schema::stored_version(path)?.filter(|&stored| stored > SCHEMA_VERSION))
+    }
+
     /// Converts this installation's store back to schema `target`; see
     /// [`schema::downgrade`].
     pub(crate) fn downgrade(target: u32) -> Result<Option<u32>, String> {
         schema::downgrade(&Self::installed_path()?, target)
     }
 
-    #[cfg(test)]
     pub(crate) fn stored_schema_at(path: &Path) -> Result<Option<u32>, String> {
         schema::stored_version(path)
     }
@@ -1040,13 +1058,14 @@ impl Registry {
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?
             .into_iter()
-            .map(|(repository, items)| {
-                Ok(crate::workspace_model::NavigationOrder {
+            .filter_map(|(repository, items)| {
+                let items = serde_json::from_str(&items);
+                Some(crate::workspace_model::NavigationOrder {
+                    items: records::readable("navigation_orders", &repository, items)?,
                     repository: PathBuf::from(repository),
-                    items: serde_json::from_str(&items).map_err(|error| error.to_string())?,
                 })
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect();
         Ok(WorkspaceModel {
             navigation_orders,
             project_order: project_order::read(&self.db)?,
@@ -2363,6 +2382,11 @@ fn migrate_through(
     if version < AGENT_SANDBOX_SCHEMA && target >= AGENT_SANDBOX_SCHEMA {
         execution::sandbox::migrate(tx)?;
         schema::migration_checkpoint(AGENT_SANDBOX_SCHEMA)?;
+    }
+    // Changes nothing the store has. An earlier release refuses one with any
+    // table it doesn't know.
+    if version < ADDITIONS_SCHEMA && target >= ADDITIONS_SCHEMA {
+        schema::migration_checkpoint(ADDITIONS_SCHEMA)?;
     }
     Ok(())
 }
