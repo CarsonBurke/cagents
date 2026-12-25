@@ -2301,6 +2301,82 @@ mod tests {
             .collect()
     }
 
+    /// Under steady changes every read ends with its worktree changed again.
+    /// The panes out of view don't keep the reads to themselves then.
+    #[test]
+    fn a_pane_in_view_gets_the_next_read_when_hidden_ones_change_meanwhile() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_pane_in_view_gets_the_next_read_when_hidden_ones_change_meanwhile",
+        ) {
+            return;
+        }
+        for folder_answers in [false, true] {
+            let (mut app, _, bound, other) = showing_two_device_folders();
+            land_folders(&mut app, &bound, &other, "");
+            app.sidebar_model.projects.push(
+                SidebarProject::new(
+                    ProjectId::new(),
+                    RepositoryId::new(),
+                    "Papers".into(),
+                    "/remote/papers".into(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .with_kind(ProjectKind::Folder),
+            );
+            let folder = app
+                .sidebar_model
+                .worktree_at(Path::new("/remote/papers"))
+                .unwrap();
+            let checkout = ActiveWorktreeKey {
+                worktree_id: crate::model::WorktreeId::new(),
+                canonical_path: "/remote/checkout".into(),
+                ..other.clone()
+            };
+            assert!(app.folder_scope(&folder) && !app.folder_scope(&checkout));
+            for key in [&folder, &checkout] {
+                app.inspector_sources.store_demoted(
+                    key.clone(),
+                    SourceControlModel::loading(key.clone()),
+                    false,
+                );
+                drop(app.secondary_source_snapshot_task(key.clone()));
+            }
+            app.inspector_sources.mark_changed("");
+            assert!(
+                app.inspector_sources
+                    .entries
+                    .values()
+                    .all(|entry| entry.dirty)
+            );
+            drop(app.reload_dirty_secondary_sources());
+            assert!(
+                !reading_others(&app).contains(&other),
+                "both reads are taken"
+            );
+
+            let (answered, waiting) = if folder_answers {
+                (folder, checkout)
+            } else {
+                (checkout, folder)
+            };
+            let request = app.inspector_sources.entries[&answered].generation;
+            let lost = "Lost it".to_owned();
+            if folder_answers {
+                drop(app.secondary_directory_files_loaded(answered.clone(), request, Err(lost)));
+            } else {
+                drop(app.secondary_source_control_loaded(answered.clone(), request, Err(lost)));
+            }
+            let next = reading_others(&app);
+            assert_eq!(next.len(), 2);
+            assert!(next.contains(&other) && next.contains(&waiting));
+            assert!(
+                app.inspector_sources.entries[&answered].dirty,
+                "it still has its turn to come"
+            );
+        }
+    }
+
     /// What changed on a device while it was away is reported for every pane
     /// at once, which doesn't have them all read at once.
     #[test]

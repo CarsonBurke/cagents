@@ -1069,7 +1069,7 @@ impl Cagents {
         self.secondary_source_read(&key, failed, changed);
         let amended = self.load_amended_message(&key);
         let follow_up = if dirty_during_read {
-            self.secondary_source_snapshot_task(key)
+            self.read_secondary_source_again(key)
         } else {
             self.load_pending_history()
         };
@@ -1108,9 +1108,19 @@ impl Cagents {
         }
         self.secondary_source_read(&key, failed, changed);
         if dirty_during_read {
-            self.secondary_source_snapshot_task(key)
+            self.read_secondary_source_again(key)
         } else {
             Task::none()
+        }
+    }
+
+    /// Follows a read during which its worktree changed. On a device the
+    /// panes share a few reads, so this one takes its turn with the others.
+    fn read_secondary_source_again(&mut self, key: ActiveWorktreeKey) -> Task<Message> {
+        if crate::device::is_remote() {
+            self.reload_dirty_secondary_sources()
+        } else {
+            self.secondary_source_snapshot_task(key)
         }
     }
 }
