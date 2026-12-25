@@ -1280,6 +1280,7 @@ fn start_publishing_inner(
     };
     let mut managed_startup = None;
     let mut remote_startup = None;
+    let mut closed_remote_before_install = false;
     let result = (|| {
         if let Some((original, _, _)) = direct_resume {
             original.require_current(host)?;
@@ -1748,6 +1749,7 @@ fn start_publishing_inner(
             )
         {
             let _ = handle.close();
+            closed_remote_before_install = true;
             return Err(retryable_unavailable(failure));
         }
         if let Some((source, mut frozen)) = pending_fresh {
@@ -1777,6 +1779,7 @@ fn start_publishing_inner(
             });
             if let Err(failure) = committed {
                 let _ = handle.close();
+                closed_remote_before_install = true;
                 // The still-uncommitted pidfd guard resumes the source on drop.
                 return Err(failure);
             }
@@ -2395,7 +2398,11 @@ fn start_publishing_inner(
             })
     })();
     let result = result.map_err(|mut failure| {
-        if let Some((source, context)) = remote_startup {
+        if let Some((source, context)) = remote_startup
+            && (!failure.retryable
+                || closed_remote_before_install
+                || context.startup_census_source().is_some())
+        {
             retained_actor::cleanup_refused_start(host, &source, &context);
         }
         if let Some(pending) = managed_startup {

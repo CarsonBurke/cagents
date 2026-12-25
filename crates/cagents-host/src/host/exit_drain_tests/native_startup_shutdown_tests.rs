@@ -1193,7 +1193,7 @@ fn committed_startup_shutdown(cut: StartupCut) {
             .shutdown_waiting()
             .as_deref()
             .is_some_and(|waiting| {
-                waiting.contains("pending Claude helper")
+                waiting.contains("pending Claude Code helper")
                     && waiting.contains("fixture retirement write refused")
             })
     });
