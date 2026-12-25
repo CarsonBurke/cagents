@@ -41220,16 +41220,8 @@ fn retained_exit_queue_replay_restores_only_unseen_messages_after_reopen() {
         drop(app.begin_chat_close(card));
         assert!(!app.card_state(card).unwrap().existence.is_open());
         let drafts = &mut Arc::make_mut(&mut app.durable).kept_chat_drafts;
-        for index in 0..=crate::model::KeptChatDraft::LIMIT {
-            drafts.insert(
-                CardId::new(),
-                crate::model::KeptChatDraft {
-                    text: format!("other draft {index}"),
-                    closed_at_unix_ms: unix_millis() + index as i64,
-                    ..Default::default()
-                },
-            );
-        }
+        let kept = drafts.get_mut(&card).expect("the close kept its draft");
+        kept.closed_at_unix_ms -= crate::model::KeptChatDraft::RETENTION_MS + 1;
         store
             .save_workspace(
                 &app.persistent_workspace(),
@@ -41322,7 +41314,7 @@ fn refused_direct_queue_recovery_is_committed_before_an_immediate_close() {
 
     // No flush separates confirmation, close, and the final autosave. The
     // writer must keep the snapshot containing the composer out of that
-    // coalesced lane even after every ordinary draft displaced its kept copy.
+    // coalesced lane even after its kept copy has aged out.
     drop(app.begin_chat_close(card));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     // Recoveries return in delivery order: the later actor's queue follows
@@ -41332,16 +41324,8 @@ fn refused_direct_queue_recovery_is_committed_before_an_immediate_close() {
         "Then summarize the complete result\nA later actor's queue",
     );
     let drafts = &mut Arc::make_mut(&mut app.durable).kept_chat_drafts;
-    for index in 0..=crate::model::KeptChatDraft::LIMIT {
-        drafts.insert(
-            CardId::new(),
-            crate::model::KeptChatDraft {
-                text: format!("other draft {index}"),
-                closed_at_unix_ms: unix_millis() + index as i64,
-                ..Default::default()
-            },
-        );
-    }
+    let kept = drafts.get_mut(&card).expect("the close kept its draft");
+    kept.closed_at_unix_ms -= crate::model::KeptChatDraft::RETENTION_MS + 1;
     app.persist();
     flush_session(&app);
     let store = app.session.as_ref().unwrap().operation_store();
