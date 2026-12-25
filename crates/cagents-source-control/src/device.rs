@@ -313,7 +313,10 @@ impl DeadlineExecutor {
             }
             RepositoryRequest::Fetch { .. } => (Duration::from_secs(110), Duration::from_secs(105)),
             // What is left settles what became of it, and takes it off the list.
-            RepositoryRequest::Stash { .. } | RepositoryRequest::RestoreStash { .. } => {
+            RepositoryRequest::Stash { .. }
+            | RepositoryRequest::RestoreStash { .. }
+            | RepositoryRequest::AbortWithSnapshot { .. }
+            | RepositoryRequest::RestoreAbortSnapshot { .. } => {
                 (Duration::from_secs(110), Duration::from_secs(60))
             }
             // The fetch's share; joining gets what is left of the budget.
