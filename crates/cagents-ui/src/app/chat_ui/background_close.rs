@@ -42,6 +42,9 @@ pub(in crate::app) struct Closing {
     /// When the person asked for the stop, so that a later try ends only what
     /// they asked it for.
     asked_at: SystemTime,
+    /// Whether an earlier run of this window asked, so that the conversation
+    /// may have stopped, and gone on elsewhere, before this one hears of it.
+    restored: bool,
     receipt: Option<Uuid>,
     /// Whether the try under way sends its stop or the person takes it back.
     claim: Claim,
@@ -304,6 +307,10 @@ const PARKED_RETRY: Duration = Duration::from_secs(5);
 /// The longest such a retry waits.
 const PARKED_RETRY_CAP: Duration = Duration::from_secs(60);
 
+/// How soon after it was asked for a stop is heard of, where nothing delays
+/// it.
+const PROMPT_STOP: Duration = Duration::from_secs(60);
+
 /// How a closed chat's stop settled.
 enum CloseSettled {
     Stopped,
@@ -493,6 +500,7 @@ impl Cagents {
                     session: session.clone(),
                     device,
                     asked_at,
+                    restored: false,
                     receipt: None,
                     claim: Claim::default(),
                     reader: ReceiptReader::default(),
@@ -528,6 +536,7 @@ impl Cagents {
                 session: session.clone(),
                 device,
                 asked_at,
+                restored: false,
                 receipt: Some(receipt),
                 claim: Claim::default(),
                 reader: ReceiptReader::default(),
@@ -915,6 +924,7 @@ impl Cagents {
                     // Only a stop still to be sent asks when, and this one's
                     // receipt says it was.
                     asked_at: SystemTime::now(),
+                    restored: true,
                     receipt,
                     claim: Claim::default(),
                     reader: ReceiptReader::default(),
@@ -1155,6 +1165,13 @@ impl Cagents {
         };
         let device = closing.device;
         let reader = closing.reader.clone();
+        // What a conversation wrote up to a stop heard of at once is its own.
+        let stopped_now = (!closing.restored
+            && closing
+                .asked_at
+                .elapsed()
+                .is_ok_and(|waited| waited < PROMPT_STOP))
+        .then(|| closing.session.clone());
         if outcome.is_ok()
             && let Some(closing) = self.chat_ui.background_closes.get_mut(&target)
         {
@@ -1208,6 +1225,11 @@ impl Cagents {
                 return self.read_close_receipt(target, receipt, true, delay);
             }
         };
+        if result.is_ok()
+            && let Some(session) = stopped_now
+        {
+            self.note_conversation_stopped(&session);
+        }
         // The acknowledgement and the applied outcome must enter the same
         // snapshot, including when applying the outcome removes the stop.
         let device = crate::device::registry().canonical(device);
@@ -3583,6 +3605,29 @@ mod tests {
         place_card_on(&mut app, next, away());
         app.chat_discard(next);
         assert_eq!(app.durable.closed_card_devices, [(next, away_id)].into());
+    }
+
+    /// Resume doesn't take what a chat did until this window stopped it for
+    /// another program at work. One stopped before this run of the window may
+    /// have gone on in a terminal since.
+    #[test]
+    fn a_stop_confirmed_at_once_is_remembered_for_resume() {
+        for (restored, ok) in [(false, true), (true, true), (false, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let (_, target, session) = closing_chat(&mut app, directory.path());
+            let closing = app.chat_ui.background_closes.get_mut(&target).unwrap();
+            closing.restored = restored;
+            let receipt = closing.receipt.unwrap();
+            assert!(!app.knows_conversation_stopped(&session));
+            let result = if ok { Ok(()) } else { Err("busy".into()) };
+            drop(app.background_close_outcome(
+                target,
+                receipt,
+                Ok(ChatCloseOutcome::Finished(result)),
+            ));
+            assert_eq!(app.knows_conversation_stopped(&session), ok && !restored);
+        }
     }
 
     /// A stop whose receipt can't be read because its device went away keeps

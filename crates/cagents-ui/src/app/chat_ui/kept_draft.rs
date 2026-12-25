@@ -72,13 +72,20 @@ impl Cagents {
     }
 
     /// [`Self::draft_to_keep`] for a close that ends the chat, with what was
-    /// typed for its questions, which end with it, ahead of the rest. Where
-    /// the agent goes on, its question does too and keeps them.
+    /// typed for its questions, which end with it. Where the agent goes on,
+    /// its question does too and keeps them.
     fn draft_of_closing_chat(&self, card: CardId, loss: Option<ConfirmedLoss>) -> KeptChatDraft {
-        let mut draft = self.draft_to_keep(card, loss);
+        let draft = self.draft_to_keep(card, loss);
         if self.close_only_removes_pane(card) {
-            return draft;
+            draft
+        } else {
+            self.with_words_for_questions(card, draft)
         }
+    }
+
+    /// `draft` with what was typed for the questions of `card`'s chat, which
+    /// this pane no longer shows, ahead of the rest.
+    fn with_words_for_questions(&self, card: CardId, mut draft: KeptChatDraft) -> KeptChatDraft {
         if let Some((words, sent)) = self.words_for_questions(card) {
             draft.text = if draft.text.is_empty() {
                 words
@@ -281,8 +288,11 @@ impl Cagents {
     /// its actor. Save the window's unfinished work for the same CardId.
     pub(in crate::app) fn keep_unsent_on_automation_hide(&mut self, card: CardId) {
         self.checkpoint_card_recovered_prompts(card);
-        let draft = self.draft_to_keep(card, None);
+        let draft = self.with_words_for_questions(card, self.draft_to_keep(card, None));
         let unsent = self.attachments_left_unsent(card);
+        if let Some(chat) = self.chat_return_session(card) {
+            self.forget_unsent_answers(card, chat.id);
+        }
         self.forget_archived_work(card);
         let kept = self.record_kept_draft(card, draft, unsent);
         if kept != KeptWork::Nothing {
@@ -421,11 +431,12 @@ impl Cagents {
             return KeptWork::Nothing;
         };
         let existing = self.terminal_return_draft(terminal, Some(&source));
-        let mut draft = self.collect_unsent_work(
+        let draft = self.collect_unsent_work(
             card,
             None,
             existing.and_then(|origin| self.durable.kept_chat_drafts.get(&origin)),
         );
+        let mut draft = self.with_words_for_questions(card, draft);
         if existing.is_none() && draft.is_empty() {
             return KeptWork::Nothing;
         }
@@ -522,7 +533,11 @@ impl Cagents {
             .filter(chat::Session::is_unstarted)
             .and_then(|_| conversion(terminal).ok())
             .filter(|chat| chat.launch.session_id.is_some());
+        let chat = self.chat_return_session(card);
         let kept = self.keep_chat_on_terminal_return(card, terminal.id, started);
+        if let Some(chat) = chat {
+            self.forget_unsent_answers(card, chat.id);
+        }
         if kept != KeptWork::Nothing {
             // A chat that wasn't connected here held it for its pane, which
             // would hand it to whatever chat the pane shows next.
@@ -999,23 +1014,19 @@ impl Cagents {
         }
         let mut ask = false;
         for (_, origin) in &origins {
-            let drafts = &mut Arc::make_mut(&mut self.durable).kept_chat_drafts;
-            let Some(draft) = drafts.get_mut(origin) else {
+            let Some((written, unsent)) = self.take_kept_text(*origin) else {
                 continue;
             };
-            let text = std::mem::take(&mut draft.text);
-            let attachments = std::mem::take(&mut draft.attachments);
-            let unconfirmed = std::mem::take(&mut draft.unconfirmed);
-            let sent_after = std::mem::take(&mut draft.sent_after);
-            let sent_after = std::mem::take(&mut draft.sending).then_some(sent_after);
-            draft.unsent_attachments = false;
-            if !draft.has_saved_data() {
-                drafts.remove(origin);
-            }
-            self.resolve_notice(NoticeKey::KeptDraft(*origin));
-            ask |= !unconfirmed.is_empty();
-            self.put_kept_text(card, text, attachments, unconfirmed, sent_after);
-            if let Some(unsent) = self.chat_ui.kept_attachments.remove(origin) {
+            ask |= !written.unconfirmed.is_empty();
+            let sent_after = written.sending.then_some(written.sent_after);
+            self.put_kept_text(
+                card,
+                written.text,
+                written.attachments,
+                written.unconfirmed,
+                sent_after,
+            );
+            if let Some(unsent) = unsent {
                 self.put_kept_attachments(card, unsent);
             }
         }
@@ -1029,6 +1040,36 @@ impl Cagents {
             }
             _ => Task::none(),
         }
+    }
+
+    /// Takes the words and files kept from the closed pane `origin`, with the
+    /// attachments its device never received. A queue, and the record of one,
+    /// stay kept.
+    fn take_kept_text(
+        &mut self,
+        origin: CardId,
+    ) -> Option<(KeptChatDraft, Option<attachment_inserts::Unsent>)> {
+        let drafts = &mut Arc::make_mut(&mut self.durable).kept_chat_drafts;
+        let draft = drafts.get_mut(&origin)?;
+        let taken = KeptChatDraft {
+            text: std::mem::take(&mut draft.text),
+            attachments: std::mem::take(&mut draft.attachments),
+            unconfirmed: std::mem::take(&mut draft.unconfirmed),
+            sending: std::mem::take(&mut draft.sending),
+            sent_after: std::mem::take(&mut draft.sent_after),
+            unsent_attachments: std::mem::take(&mut draft.unsent_attachments),
+            ..KeptChatDraft::default()
+        };
+        if !draft.has_saved_data() {
+            drafts.remove(&origin);
+        }
+        self.resolve_notice(NoticeKey::KeptDraft(origin));
+        Some((taken, self.chat_ui.kept_attachments.remove(&origin)))
+    }
+
+    /// Lets go of the words and files kept from the closed pane `origin`.
+    pub(in crate::app) fn discard_kept_text(&mut self, origin: CardId) {
+        drop(self.take_kept_text(origin));
     }
 
     /// The closed panes that keep words or files for the open chat `card`,

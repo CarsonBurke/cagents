@@ -579,6 +579,9 @@ pub enum BrowserEvent {
         reason: String,
         backtrace: Option<String>,
     },
+    /// The browser didn't start, as another cagents window's runs with the
+    /// profile they share.
+    InUse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

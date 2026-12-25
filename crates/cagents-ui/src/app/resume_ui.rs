@@ -16,6 +16,7 @@ use cosmic::iced::futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 mod arrive;
+mod discard;
 mod heard;
 mod unsent;
 mod view;
@@ -45,12 +46,16 @@ pub(super) struct State {
     /// What was said of it, beyond what the rows keep.
     listening: heard::Listening,
     rows: Vec<Row>,
+    /// Whether the search was emptied by a key this has yet to be told of.
+    emptied: bool,
+    /// Unsent work thrown away since the picker opened, the latest last.
+    discarded: Vec<discard::Discarded>,
     /// What this window's terminals held when the listing began.
     in_terminals: HashSet<(Identity, PathBuf)>,
     /// Indices of the rows the query and scope admit, best first.
     visible: Vec<usize>,
     /// How many rows the query admits at each reach, for the scope choice.
-    counts: [usize; 3],
+    counts: [usize; Reach::ALL.len()],
     /// The sessions found conversations resume with, and their accounts' names.
     seeds: Arc<[chat::Session]>,
     seed_accounts: Vec<String>,
@@ -73,6 +78,9 @@ pub(super) struct State {
     asking: Vec<usize>,
     /// What each agent last listed, kept from one opening to the next.
     listings: HashMap<AccountId, Listing>,
+    /// When the conversations this window closed lately were known to have
+    /// stopped. What they did before then was done here.
+    stopped: HashMap<Identity, i64>,
     /// The agents being asked now, whichever opening asked them, so opening
     /// the picker again starts no second one.
     in_flight: HashSet<AccountId>,
@@ -151,6 +159,12 @@ impl Selection {
 }
 
 impl State {
+    /// Whether any chat listed, whatever the search, holds something unsent,
+    /// or did until it was thrown away, which Undo can still take back.
+    fn holds_unsent(&self) -> bool {
+        !self.discarded.is_empty() || self.rows.iter().any(|row| row.unsent.is_some())
+    }
+
     fn row_at(&self, index: usize) -> Option<&Row> {
         self.visible
             .get(index)
@@ -251,6 +265,9 @@ struct Row {
     directory: PathBuf,
     account: String,
     updated_at_unix_ms: i64,
+    /// When its transcript was last written, once found. Unlike the time
+    /// above, saving, renaming or closing its pane leaves this alone.
+    written_at_unix_ms: Option<i64>,
     open: bool,
     /// Whether it is open in another window, which this one can't go to.
     elsewhere: bool,
@@ -265,6 +282,8 @@ struct Row {
     bytes: Option<u64>,
     /// What was not sent when it closed, which going back to it puts back.
     unsent: Option<unsent::Unsent>,
+    /// Whether it is off the list, as what it was listed for was thrown away.
+    gone: bool,
     keys: Keys,
     /// What makes it the conversation it is, for one cagents saved, so a
     /// listing of the same conversation is matched to it.
@@ -301,6 +320,7 @@ impl Row {
             directory: launch.recipe.working_directory.clone(),
             account,
             updated_at_unix_ms: entry.updated_at_unix_ms,
+            written_at_unix_ms: None,
             open: entry.open,
             elsewhere: false,
             held: false,
@@ -308,6 +328,7 @@ impl Row {
             summary: None,
             bytes: None,
             unsent: None,
+            gone: false,
             keys: Keys::default(),
             identity: None,
             source: Source::Saved(Box::new(entry)),
@@ -324,6 +345,7 @@ impl Row {
             directory: found.directory().to_path_buf(),
             account,
             updated_at_unix_ms: found.updated_at_unix_ms,
+            written_at_unix_ms: Some(found.updated_at_unix_ms),
             open: false,
             elsewhere: false,
             held: false,
@@ -331,6 +353,7 @@ impl Row {
             summary: Some(found.summary.clone()),
             bytes: Some(found.bytes),
             unsent: None,
+            gone: false,
             keys: Keys::default(),
             identity: None,
             source: Source::Found(found),
@@ -357,6 +380,7 @@ impl Row {
             directory: listed.directory.clone(),
             account,
             updated_at_unix_ms: listed.updated_at_unix_ms.unwrap_or(0),
+            written_at_unix_ms: None,
             open: false,
             elsewhere: false,
             held: false,
@@ -364,6 +388,7 @@ impl Row {
             summary: None,
             bytes: None,
             unsent: None,
+            gone: false,
             keys: Keys::default(),
             identity: None,
             source: Source::Listed {
@@ -426,10 +451,18 @@ pub enum Reach {
     Worktree,
     Project,
     Everywhere,
+    /// What was never sent, wherever its chat ran. Offered only while there
+    /// is some.
+    Unsent,
 }
 
 impl Reach {
-    const ALL: [Self; 3] = [Self::Worktree, Self::Project, Self::Everywhere];
+    const ALL: [Self; 4] = [
+        Self::Worktree,
+        Self::Project,
+        Self::Everywhere,
+        Self::Unsent,
+    ];
 
     fn index(self) -> usize {
         self as usize
@@ -456,9 +489,11 @@ pub(super) struct WorktreeScope {
 }
 
 impl Scope {
-    fn admits(&self, reach: Reach, directory: &Path) -> bool {
+    fn admits(&self, reach: Reach, row: &Row) -> bool {
+        let directory = &row.directory;
         match reach {
             Reach::Everywhere => true,
+            Reach::Unsent => row.unsent.is_some(),
             Reach::Project => self.roots.iter().any(|root| directory.starts_with(root)),
             Reach::Worktree => self.worktree.as_ref().is_some_and(|worktree| {
                 worktree
@@ -499,11 +534,14 @@ impl Scope {
         }
     }
 
-    /// The reaches the reader can choose between.
-    fn reaches(&self) -> impl Iterator<Item = Reach> + '_ {
-        Reach::ALL
-            .into_iter()
-            .filter(|reach| *reach != Reach::Worktree || self.worktree.is_some())
+    /// The reaches the reader can choose between. `unsent` is whether any
+    /// chat holds something unsent.
+    fn reaches(&self, unsent: bool) -> impl Iterator<Item = Reach> + '_ {
+        Reach::ALL.into_iter().filter(move |reach| match reach {
+            Reach::Worktree => self.worktree.is_some(),
+            Reach::Project | Reach::Everywhere => true,
+            Reach::Unsent => unsent,
+        })
     }
 
     fn label(&self, reach: Reach) -> String {
@@ -514,6 +552,7 @@ impl Scope {
                 .map_or_else(String::new, |worktree| worktree.label.clone()),
             Reach::Project => self.project.clone(),
             Reach::Everywhere => "Everywhere".into(),
+            Reach::Unsent => "Unsent".into(),
         }
     }
 }
@@ -561,6 +600,9 @@ pub enum Action {
     /// What the daemon heard said of the search, by the question's number.
     Heard(u64, heard::Answer),
     Resume(CardId),
+    /// Throws away what this row's chat had not sent.
+    Discard(CardId),
+    UndoDiscard,
     TranscriptChecked {
         generation: u64,
         attempt: u64,
@@ -1151,13 +1193,43 @@ impl Cagents {
         if !self.resume_ui.open {
             return None;
         }
-        let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+        let keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            physical_key,
+            repeat,
+            ..
+        } = event
+        else {
             return None;
         };
+        // The field answers keys first, several where they come together, so
+        // the search is already as the last of them left it. Only a key that
+        // can have emptied it answers for that.
+        use keyboard::key::Named;
+        let emptied = (matches!(key, keyboard::Key::Named(Named::Delete | Named::Backspace))
+            || modifiers.command() && key.to_latin(*physical_key) == Some('x'))
+            && std::mem::take(&mut self.resume_ui.emptied);
+        if *modifiers == keyboard::Modifiers::COMMAND
+            && key.to_latin(*physical_key) == Some('z')
+            && !self.resume_ui.discarded.is_empty()
+        {
+            return Some(self.undo_discard_unsent());
+        }
         let keyboard::Key::Named(key) = key else {
             return None;
         };
-        use keyboard::key::Named;
+        // Held down, it doesn't go on to the chats after this one, nor from the
+        // last letter of the search to a chat.
+        if *key == Named::Delete
+            && modifiers.is_empty()
+            && !repeat
+            && !emptied
+            && self.delete_discards()
+        {
+            let card = self.resume_ui.selected_row()?.card;
+            return Some(self.discard_unsent(card));
+        }
         if *key == Named::Tab && !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
             return Some(self.step_resume_reach(modifiers.shift()));
         }
@@ -1178,7 +1250,9 @@ impl Cagents {
         let Some(scope) = &self.resume_ui.scope else {
             return Task::none();
         };
-        let reaches = scope.reaches().collect::<Vec<_>>();
+        let reaches = scope
+            .reaches(self.resume_ui.holds_unsent())
+            .collect::<Vec<_>>();
         let at = reaches
             .iter()
             .position(|reach| *reach == scope.reach)
@@ -1416,8 +1490,10 @@ impl Cagents {
         }
         state.generation = state.generation.wrapping_add(1);
         state.query.clear();
+        state.emptied = false;
         state.listening.clear();
         state.rows.clear();
+        state.discarded.clear();
         state.visible.clear();
         state.top = None;
         state.seeds = Arc::from([]);
@@ -1428,7 +1504,7 @@ impl Cagents {
         state.hidden = None;
         state.scope = scope;
         state.missing.clear();
-        state.counts = [0; 3];
+        state.counts = Default::default();
         state.replace = None;
         state.asked_from = None;
         state.error = None;
@@ -1626,6 +1702,28 @@ impl Cagents {
     }
 
     pub(super) fn update_resume(&mut self, action: Action) -> Task<Message> {
+        self.choosing_over_dialog(|app| app.answer_resume(action))
+    }
+
+    /// Runs `choose`, which may close the picker to show a conversation. A
+    /// dialog the picker covered is what the person sees next, so that has the
+    /// keyboard, and the pane shown beneath it doesn't.
+    fn choosing_over_dialog(
+        &mut self,
+        choose: impl FnOnce(&mut Self) -> Task<Message>,
+    ) -> Task<Message> {
+        if self.shows_unasked().is_some() || !self.resume_covers_dialog() {
+            return choose(self);
+        }
+        // Chosen here, it takes the place of no pane someone was typing in.
+        let shown = self.unasked_after(None, choose);
+        if self.resume_ui.open {
+            return shown;
+        }
+        Task::batch([shown, self.focus_after_dialog()])
+    }
+
+    fn answer_resume(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Open => {
                 if self.refuse_resume_here_elsewhere() {
@@ -1643,7 +1741,11 @@ impl Cagents {
                 self.resume_ui.generation = self.resume_ui.generation.wrapping_add(1);
                 self.focus_after_dialog()
             }
+            // The field says so of a Delete that found nothing to take, which
+            // must not lose the chosen row.
+            Action::Query(query) if query == self.resume_ui.query => Task::none(),
             Action::Query(query) => {
+                self.resume_ui.emptied = query.is_empty();
                 self.resume_ui.query = query;
                 let listening = self.listen();
                 self.refilter_resume();
@@ -1706,6 +1808,8 @@ impl Cagents {
                 }
                 self.resume_picked_row(card)
             }
+            Action::Discard(card) => self.discard_unsent(card),
+            Action::UndoDiscard => self.undo_discard_unsent(),
             Action::TranscriptChecked {
                 generation,
                 attempt,
@@ -2001,7 +2105,7 @@ impl Cagents {
         let mut tasks = Vec::new();
         for (registry, completion) in std::mem::take(&mut self.resume_ui.held_completions) {
             if registry == self.workspace_model.identity {
-                tasks.push(self.complete_resume(completion));
+                tasks.push(self.choosing_over_dialog(|app| app.complete_resume(completion)));
             } else {
                 self.cancel_held_resume(completion.operation());
             }
@@ -2178,6 +2282,9 @@ impl Cagents {
                         }
                         row.title.clone_from(shown);
                     }
+                    // It may have gone on in a terminal since it was saved.
+                    row.written_at_unix_ms = Some(found.updated_at_unix_ms);
+                    row.updated_at_unix_ms = row.updated_at_unix_ms.max(found.updated_at_unix_ms);
                     row.summary = Some(found.summary.clone());
                     row.bytes = Some(found.bytes);
                     row.place.clone_from(place);
@@ -2605,6 +2712,44 @@ impl Cagents {
         let terminals = &self.resume_ui.in_terminals;
         !terminals.is_empty()
             && terminals.contains(&(conversation.clone(), directory.to_path_buf()))
+    }
+
+    /// Notes that the closed conversation of `session` has stopped, so that
+    /// what it did until now isn't taken for another program at work.
+    pub(super) fn note_conversation_stopped(&mut self, session: &chat::Session) {
+        let launch = &session.launch;
+        let (Some(id), Some(now)) = (launch.session_id.as_deref(), chat::now_ms()) else {
+            return;
+        };
+        let now = i64::try_from(now).unwrap_or(i64::MAX);
+        let stopped = &mut self.resume_ui.stopped;
+        stopped.retain(|_, at| now - *at < RECENT_MS);
+        stopped.insert(identity(launch.provider, Some(id), &launch.recipe), now);
+    }
+
+    #[cfg(test)]
+    pub(super) fn knows_conversation_stopped(&self, session: &chat::Session) -> bool {
+        let launch = &session.launch;
+        let identity = identity(
+            launch.provider,
+            launch.session_id.as_deref(),
+            &launch.recipe,
+        );
+        self.resume_ui.stopped.contains_key(&identity)
+    }
+
+    /// Whether what `row` last did was done by this window's own chat, which
+    /// has stopped or which resuming it waits for.
+    fn last_ran_here(&self, row: &Row) -> bool {
+        let Source::Saved(entry) = &row.source else {
+            return false;
+        };
+        let stopped = row
+            .identity
+            .as_ref()
+            .and_then(|identity| self.resume_ui.stopped.get(identity));
+        stopped.is_some_and(|stopped| row.written_at_unix_ms <= Some(*stopped))
+            || self.has_background_close(&entry.session)
     }
 
     /// Whether `entry` is open where this window can't go to it, so that
@@ -3160,7 +3305,7 @@ impl Cagents {
             return self.place_resumed_conversation(entry, reader, None, true).1;
         }
         if self.directory_gone(&session.launch.recipe.working_directory) {
-            if self.kept_chat_entry(entry.card).is_some() {
+            if self.kept_chat_entry(entry.card).is_some() && !self.is_discarded(entry.card) {
                 return self.recover_kept_chat_in_active_workspace(entry);
             }
             self.resume_error(&missing_directory(session));
@@ -3261,14 +3406,15 @@ impl Cagents {
         if !selected {
             return (false, scope);
         }
-        (
-            true,
-            Task::batch([
-                scope,
-                self.check_saved_reopened_queue_scope(card),
-                cosmic::task::message(Message::FocusCard(card)),
-            ]),
-        )
+        let queue = self.check_saved_reopened_queue_scope(card);
+        // The message is refused while a dialog the picker covered is open.
+        let focus = if self.resume_covers_dialog() {
+            self.set_terminal_review_owner(None);
+            self.choose_workspace_card(card)
+        } else {
+            cosmic::task::message(Message::FocusCard(card))
+        };
+        (true, Task::batch([scope, queue, focus]))
     }
 
     /// Selects the channel or worktree whose strip shows the open `card`, and
@@ -4150,12 +4296,9 @@ impl Cagents {
             self.resume_error("The channel changed while reopening. Select the chat again.");
             return Task::none();
         }
-        self.complete_resume(ResumeCompletion::Channel(
-            Box::new(entry),
-            generation,
-            replace,
-            read_history,
-        ))
+        let completion =
+            ResumeCompletion::Channel(Box::new(entry), generation, replace, read_history);
+        self.choosing_over_dialog(|app| app.complete_resume(completion))
     }
 
     pub(super) fn fail_deferred_conversation(&mut self, generation: u64, error: &str) -> bool {
@@ -4214,6 +4357,8 @@ impl Cagents {
     /// Closes the picker and stops indexing. Focus is left to whatever the
     /// caller shows next.
     pub(super) fn close_resume(&mut self) {
+        // Before a chat opened from it takes back what is kept for it.
+        self.finish_discards();
         if let Some(restore) = self.resume_ui.restore_keyboard_nav.take() {
             self.core.set_keyboard_nav(restore);
         }
@@ -4278,11 +4423,12 @@ fn resume_matches(
     heard: &heard::Listening,
     scope: Option<&Scope>,
     chosen: Option<usize>,
-) -> (Vec<usize>, [usize; 3]) {
+) -> (Vec<usize>, [usize; Reach::ALL.len()]) {
     let query = Query::new(query);
     let mut ranked = rows
         .iter()
         .enumerate()
+        .filter(|(_, row)| !row.gone)
         .filter_map(|(index, row)| {
             let fit = query.fit_told(&row.keys, heard.told(row, &query))?;
             Some((fit, index))
@@ -4296,23 +4442,23 @@ fn resume_matches(
     // to rather than one here that only has its letters.
     keep_written(&mut ranked, |(fit, _)| *fit);
     let kept = chosen.filter(|chosen| !ranked.contains(chosen));
-    let mut counts = [0; 3];
+    let mut counts = [0; Reach::ALL.len()];
     ranked.retain(|(_, index)| {
-        let directory = &rows[*index].directory;
+        let row = &rows[*index];
         let Some(scope) = scope else {
             counts[Reach::Everywhere.index()] += 1;
             return true;
         };
         for reach in Reach::ALL {
-            if scope.admits(reach, directory) {
+            if scope.admits(reach, row) {
                 counts[reach.index()] += 1;
             }
         }
-        scope.admits(scope.reach, directory)
+        scope.admits(scope.reach, row)
     });
     if let Some(kept) = kept {
         let reach = scope.map_or(Reach::Everywhere, |scope| scope.reach);
-        if scope.is_none_or(|scope| scope.admits(reach, &rows[kept.1].directory)) {
+        if scope.is_none_or(|scope| scope.admits(reach, &rows[kept.1])) {
             // Only here: looking elsewhere lists the rows anew, without it.
             counts[reach.index()] += 1;
             ranked.push(kept);

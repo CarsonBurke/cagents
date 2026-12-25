@@ -3265,10 +3265,17 @@ pub fn shell() -> Option<&'static str> {
         .map(String::as_str)
 }
 pub fn prepare() -> io::Result<()> {
+    prepare_with(crate::agent_execution::Authority::from_environment())
+}
+/// [`prepare`] for a caller that has settled whose authority it acts with.
+pub fn prepare_with(authority: crate::agent_execution::Authority) -> io::Result<()> {
     if !is_remote() {
         return Ok(());
     }
-    match crate::device_service::request_refusable(crate::device_service::Operation::Home) {
+    match crate::device_service::request_refusable(
+        crate::device_service::Operation::Home,
+        authority,
+    ) {
         Ok(crate::device_service::Reply::Home {
             path,
             shell,

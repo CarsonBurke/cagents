@@ -2026,9 +2026,9 @@ fn a_saved_workspace_transcript_survives_firing_release() {
 }
 
 #[test]
-fn a_fresh_automation_replaces_its_previous_pane_through_run_65() {
+fn a_fresh_automation_replaces_its_previous_pane_every_run() {
     use crate::{
-        agent_execution::{HostedSession, MAX_CHILDREN},
+        agent_execution::HostedSession,
         model::{CardId, CardKind},
         workspace_model::views::{Change, Pane},
     };
@@ -2042,7 +2042,7 @@ fn a_fresh_automation_replaces_its_previous_pane_through_run_65() {
     let mut previous = None;
     let mut first = None;
     let mut first_channel = None;
-    for index in 0..=MAX_CHILDREN {
+    for index in 0..=8 {
         let now = 200 + (index as u64) * 50;
         let claim = registry
             .claim_automation(

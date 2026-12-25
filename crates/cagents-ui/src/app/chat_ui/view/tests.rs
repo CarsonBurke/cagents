@@ -2961,13 +2961,14 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
     let mut failed = native_child_fixture();
     failed.status = chat::ToolStatus::Failed;
     failed.description = "Check restart safety".into();
-    failed.detail = "The soak test crashed".into();
+    failed.detail = format!("The soak test crashed\n{}", "trace ".repeat(400));
     Arc::make_mut(&mut runtime.snapshot).subagents.push(failed);
     let mut renderer = crate::app::tests::headless_renderer();
     let mut ui = UserInterface::build(
         activity_row(
             TurnStateGlyph::Icon(Icon::Error),
             String::new(),
+            None,
             runtime.agent_failure_control(),
         ),
         iced::Size::new(800.0, 36.0),
@@ -2979,6 +2980,16 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
         .find(|node| node.node().label() == Some("Open failed subagent: Check restart safety"))
         .and_then(|node| node.node().bounds())
         .expect("an actionable named failure");
+    let described = |nodes: &iced_accessibility::A11yTree, name: &str| {
+        a11y_nodes(nodes)
+            .find(|node| node.node().label() == Some(name))
+            .and_then(|node| node.node().description().map(str::to_owned))
+            .expect("a described failure")
+    };
+    // It describes itself by the start of the error, not all of it.
+    let said = described(&nodes, "Open failed subagent: Check restart safety");
+    assert!(said.starts_with("The soak test crashed"), "{said}");
+    assert!(said.chars().count() <= FAILURE_SPOKEN_CHARS + 1, "{said}");
     let pointer = iced::Point::new(
         (bounds.x0 + bounds.x1) as f32 / 2.0,
         (bounds.y0 + bounds.y1) as f32 / 2.0,
@@ -3020,6 +3031,7 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
         activity_row(
             TurnStateGlyph::Icon(Icon::Error),
             String::new(),
+            None,
             runtime.agent_failure_control(),
         ),
         iced::Size::new(800.0, 36.0),
@@ -3031,6 +3043,12 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
         .find(|node| node.node().label() == Some("Show 2 failed subagents in the inspector"))
         .and_then(|node| node.node().bounds())
         .expect("a control naming both failures");
+    let said = described(&nodes, "Show 2 failed subagents in the inspector");
+    assert!(
+        said.starts_with("First: Check restart safety: The soak test crashed"),
+        "{said}"
+    );
+    assert_eq!(said.matches("The soak test").count(), 1, "{said}");
     let pointer = iced::Point::new(
         (bounds.x0 + bounds.x1) as f32 / 2.0,
         (bounds.y0 + bounds.y1) as f32 / 2.0,
@@ -3069,12 +3087,187 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
     assert!(app.pane_inspectors.is_open(target.card));
 }
 
+/// The time beside "Responding" counts from the message that asked for the
+/// turn, and is left out where the agent began the turn by itself.
+#[test]
+fn a_turn_that_only_writes_counts_from_the_message_that_began_it() {
+    use crate::app::chat_ui::tests::publish_runtime;
+
+    let said = |id: &str, role: chat::Role, at: u64| {
+        Arc::new(chat::Item {
+            id: id.into(),
+            role,
+            content: ItemContent::Text {
+                text: id.into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            started_at: Some(at),
+            at: Some(at),
+        })
+    };
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    let counts = |runtime: &Runtime| {
+        let (glyph, label) = runtime.closing_activity(false, None).expect("it works");
+        let (shown, _) = runtime
+            .closing_line(glyph, label, false, None)
+            .expect("no row says so");
+        runtime.closing_elapsed(shown).is_some()
+    };
+
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+        snapshot.items.push(said("ask", chat::Role::User, 10_000));
+    });
+    assert_eq!(runtime.turn_began, Some(10_000), "nothing is written yet");
+    assert!(counts(&runtime));
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot
+            .items
+            .push(said("answer", chat::Role::Assistant, 20_000));
+    });
+    assert_eq!(runtime.turn_began, Some(10_000), "the same turn goes on");
+    assert!(counts(&runtime));
+
+    publish_runtime(&mut runtime, &handle, |snapshot| snapshot.busy = false);
+    assert_eq!(runtime.turn_began, None);
+
+    // Woken by itself, with an old message and its answer above.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 2;
+    });
+    assert_eq!(runtime.turn_began, None);
+    assert!(!counts(&runtime));
+
+    // The next message and the first words of its answer come at once.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.turn_generation = 3;
+        snapshot.items.push(said("next", chat::Role::User, 50_000));
+        snapshot
+            .items
+            .push(said("reply", chat::Role::Assistant, 52_000));
+    });
+    assert_eq!(runtime.turn_began, Some(50_000));
+}
+
+/// A message stopped before it had an answer began neither the turn after it
+/// nor one the agent begins by itself, and what ran in the background says it
+/// finished without having asked for anything.
+#[test]
+fn a_turn_counts_neither_from_a_stopped_message_nor_from_a_notice() {
+    use crate::app::chat_ui::tests::publish_runtime;
+
+    let user = |id: &str, content: ItemContent, at: u64| {
+        Arc::new(chat::Item {
+            id: id.into(),
+            role: chat::Role::User,
+            content,
+            started_at: Some(at),
+            at: Some(at),
+        })
+    };
+    let asks = |id: &str, at: u64| {
+        let content = ItemContent::Text {
+            text: id.into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        };
+        user(id, content, at)
+    };
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+        snapshot.items.push(asks("stopped", 10_000));
+    });
+    assert_eq!(runtime.turn_began, Some(10_000));
+    publish_runtime(&mut runtime, &handle, |snapshot| snapshot.busy = false);
+
+    // The turn begins before its message is here.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 2;
+    });
+    assert_eq!(runtime.turn_began, None);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.push(asks("again", 610_000));
+    });
+    assert_eq!(runtime.turn_began, Some(610_000));
+
+    // Taken from the queue once that was answered, in the same turn.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        let mut answer = Arc::unwrap_or_clone(asks("answer", 620_000));
+        answer.role = chat::Role::Assistant;
+        snapshot.items.push(Arc::new(answer));
+    });
+    assert_eq!(runtime.turn_began, Some(610_000));
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.push(asks("queued", 900_000));
+    });
+    assert_eq!(runtime.turn_began, Some(900_000));
+
+    // A whole turn missed, and then one the agent begins by itself.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.turn_generation = 3;
+        snapshot.items.push(asks("missed", 910_000));
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 4;
+    });
+    assert_eq!(runtime.turn_began, None);
+    // An older page brings a message from before all that is shown.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.retain(|item| !item.reader_message());
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.insert(0, asks("older", 5_000));
+    });
+    assert_eq!(runtime.turn_began, None);
+
+    // Opened at rest with its one message, long answered or not.
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.items.push(asks("old", 10_000));
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+    });
+    assert_eq!(runtime.turn_began, None);
+
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        let notice = ItemContent::Delivery {
+            kind: chat::DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary: "Background command finished".into(),
+            body: String::new(),
+        };
+        snapshot.items.push(user("notice", notice, 600_000));
+    });
+    assert_eq!(runtime.turn_began, None);
+}
+
 #[test]
 fn long_activity_remains_one_line_in_a_narrow_pane() {
     let renderer = crate::app::tests::headless_renderer();
     let mut row = activity_row(
         TurnStateGlyph::Spinner,
         "7 subagents working\n1 waiting on background work · ".repeat(20),
+        None,
         None,
     );
     let (_, node) = laid_out(&mut row, &renderer, iced::Size::new(240.0, 200.0));
@@ -3561,11 +3754,13 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         height(activity_row(
             TurnStateGlyph::Spinner,
             "Thinking".into(),
+            None,
             None
         )),
         height(activity_row(
             TurnStateGlyph::WorkingDot,
             "1 subagent working".into(),
+            None,
             None
         ))
     );
@@ -3573,11 +3768,13 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         height(activity_row(
             TurnStateGlyph::Spinner,
             "Thinking".into(),
+            None,
             None
         )),
         height(turn_state_row(
             TurnStateGlyph::Icon(Icon::Check),
             "Finished 10 min ago".into(),
+            None,
             None,
             None
         ))
@@ -7565,6 +7762,8 @@ pub(super) struct Laid {
     pub(super) placed_text: Vec<(iced::Rectangle, String)>,
     /// What assistive technology is told inside the footer.
     footer_names: Vec<String>,
+    /// How each of `footer_names` that has a description is described.
+    footer_descriptions: HashMap<String, String>,
     /// Where each of `footer_names` is drawn.
     footer_name_bounds: Vec<iced::Rectangle>,
     /// The far edge of whatever the footer draws, text or named glyph.
@@ -7713,6 +7912,13 @@ fn lay_out_in_transition(
         })
         .filter(|(bounds, _)| footer.contains(bounds.center()))
         .collect();
+    let footer_descriptions = a11y_nodes(&accessible)
+        .filter_map(|node| {
+            let node = node.node();
+            Some((node.label()?.to_owned(), node.description()?.to_owned()))
+        })
+        .filter(|(label, _)| named.iter().any(|(_, name)| name == label))
+        .collect();
     let all_text = probe.text.iter().map(|(_, text)| text.clone()).collect();
     let placed_text = probe.text.clone();
     let text: Vec<(iced::Rectangle, String)> = probe
@@ -7732,6 +7938,7 @@ fn lay_out_in_transition(
             .fold(f32::MIN, f32::max),
         footer_text: text.into_iter().map(|(_, text)| text).collect(),
         footer_name_bounds: named.iter().map(|(bounds, _)| *bounds).collect(),
+        footer_descriptions,
         footer_names: named.into_iter().map(|(_, name)| name).collect(),
     }
 }
@@ -8090,9 +8297,8 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
         ] {
             assert!(names.contains(choice), "{choice:?} at {width}: {names}");
         }
-        assert_eq!(
+        assert!(
             names.contains("Account: Synthetic account with a long name"),
-            fit != FooterFit::Wide,
             "{names}"
         );
         let ring = laid
@@ -8575,10 +8781,10 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
             };
             let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
             let names = laid.footer_names.join(" | ");
-            let expected = match (fit == FooterFit::Wide, choosable) {
-                (_, true) => format!("Choose an account, now {name}, {}", gauge.label),
-                (true, false) => gauge.label.clone(),
-                (false, false) => format!("Account: {name}, {}", gauge.label),
+            let expected = if choosable {
+                format!("Choose an account, now {name}, {}", gauge.label)
+            } else {
+                format!("Account: {name}, {}", gauge.label)
             };
             let (bounds, _) = laid
                 .footer_name_bounds
@@ -8588,6 +8794,14 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 .unwrap_or_else(|| {
                     panic!("{expected:?} is said at {width}, choosable {choosable}: {names}")
                 });
+            if !choosable {
+                // The fixed account is one node, which its tooltip describes.
+                let described = laid.footer_descriptions.get(&expected);
+                assert!(
+                    described.is_some_and(|said| said.contains("The only account signed in")),
+                    "why it is fixed is said at {width}: {described:?}"
+                );
+            }
             let footer = laid.footer;
             assert!(
                 bounds.x >= footer.x && bounds.x + bounds.width <= footer.x + footer.width,

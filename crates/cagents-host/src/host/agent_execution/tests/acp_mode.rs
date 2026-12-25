@@ -4,7 +4,11 @@ use serde_json::Value;
 #[path = "../../../../tests/support/acp_settings.rs"]
 mod acp_settings;
 
-fn install_fixture_provider(root: &Path, program: &str, shape: &str) -> std::path::PathBuf {
+pub(in crate::host) fn install_fixture_provider(
+    root: &Path,
+    program: &str,
+    shape: &str,
+) -> std::path::PathBuf {
     let state = root.join("acp").join(shape);
     std::fs::create_dir_all(&state).unwrap();
     let executable = root.join("bin").join(program);
@@ -33,7 +37,7 @@ fn frames(state: &Path) -> Vec<Value> {
         .collect()
 }
 
-fn install_fixture_scripts(root: &Path) {
+pub(in crate::host) fn install_fixture_scripts(root: &Path) {
     std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
     std::fs::create_dir(root.join("scripts")).unwrap();
     std::fs::write(

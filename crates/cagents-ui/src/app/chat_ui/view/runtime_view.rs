@@ -436,6 +436,23 @@ impl Runtime {
                 Action::ShowInInspector(self.target, crate::app::context_sections::Section::Agents),
             ),
         };
+        // The tip lists every failure whole; a screen reader, which the name
+        // tells how many there are, hears the start of the first.
+        let detail = Self::short_description(
+            &reasoning::one_line(&failed[0].detail),
+            FAILURE_SPOKEN_CHARS,
+        );
+        let spoken = if failed.len() == 1 {
+            detail
+        } else {
+            let task = Self::agent_failure_task(failed[0]);
+            let task = Self::short_description(&task, FAILURE_SPOKEN_CHARS);
+            if detail.is_empty() {
+                format!("First: {task}")
+            } else {
+                format!("First: {task}: {detail}")
+            }
+        };
         let tooltip = failed
             .iter()
             .map(|agent| {
@@ -457,6 +474,12 @@ impl Runtime {
         .padding(0)
         .class(crate::ui_controls::control_style(false, None))
         .on_press(action(on_press));
+        // With no error to tell, the tip is only the task the name gives.
+        let button = if spoken.is_empty() {
+            button
+        } else {
+            button.description(spoken)
+        };
         Some(crate::interaction::tooltip_above(button, tooltip))
     }
 
@@ -903,12 +926,30 @@ impl Runtime {
         let (shown, words) =
             self.closing_line(glyph, label.clone(), failure.is_some(), selected)?;
         let named = failure.is_none() && words != label;
-        let row = activity_row(shown, words, failure);
+        let elapsed = selected
+            .is_none()
+            .then(|| self.closing_elapsed(shown))
+            .flatten();
+        let row = activity_row(shown, words, elapsed, failure);
         Some(if named {
             crate::ui_controls::labelled(row, label)
         } else {
             row
         })
+    }
+
+    /// How long the turn under way has taken, for a closing line that alone
+    /// says it is: where a step or a thought does, its own row counts.
+    pub(super) fn closing_elapsed(&self, shown: TurnStateGlyph) -> Option<disclosure::Elapsed> {
+        if shown != TurnStateGlyph::Spinner
+            || !self.snapshot.busy
+            || self.snapshot.has_later
+            || self.stopping_turn()
+        {
+            return None;
+        }
+        self.turn_began
+            .map(|start_ms| disclosure::Elapsed::live(start_ms, self.shared_source_clock()))
     }
 
     /// The settled turn-state row closing an idle transcript (e.g.
@@ -929,6 +970,7 @@ impl Runtime {
             TurnStateGlyph::Icon(outcome.icon()),
             caption,
             Some(full),
+            None,
             again.map(|words| self.closing_schedule_control(words)),
         );
         let mut controls = Vec::new();
@@ -2762,7 +2804,7 @@ impl Runtime {
             match main_transcript {
                 Some(built) => {
                     let preparing_owned: HashSet<Cow<'static, str>> =
-                        if self.scroll_memory.preserve_arrived(None) {
+                        if self.scroll_memory.awaits_rows(None) {
                             snapshot
                                 .items
                                 .iter()
@@ -2866,6 +2908,7 @@ impl Runtime {
                         catalog,
                         request_context,
                         bookmark,
+                        menu_link: self.selection_menu_link.clone(),
                     });
                     let shell_for_layout = std::rc::Rc::clone(&shell);
                     let reset_controls_for_layout = std::rc::Rc::new(reset_controls);
@@ -2919,7 +2962,7 @@ impl Runtime {
                     .center_x(Length::Fill);
                     let preparing: HashSet<Cow<'_, str>> = if self
                         .scroll_memory
-                        .preserve_arrived(self.selected_subagent.as_deref())
+                        .awaits_rows(self.selected_subagent.as_deref())
                     {
                         selected
                             .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice())
@@ -2961,9 +3004,11 @@ impl Runtime {
                                     catalog,
                                     request_context,
                                     bookmark.clone(),
+                                    self.selection_menu_link.clone(),
                                 ),
                                 target,
                                 bookmark,
+                                self.selection_menu_link.clone(),
                             ),
                         )),
                     )

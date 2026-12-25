@@ -53,6 +53,7 @@ pub mod file_download;
 pub mod file_replace;
 pub mod file_upload;
 pub mod image_upload;
+pub mod project_trust;
 pub mod stored_image;
 pub mod worktree_removal;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2362,7 +2363,17 @@ mod tests;
 /// Convenience boundary for background UI/CLI tasks; all paths are interpreted
 /// by the daemon selected for this process.
 pub fn request(operation: Operation) -> Result<Reply, String> {
-    let authority = crate::agent_execution::Authority::from_environment();
+    request_with(
+        operation,
+        crate::agent_execution::Authority::from_environment(),
+    )
+}
+
+/// [`request`] for a caller that has settled whose authority it acts with.
+pub fn request_with(
+    operation: Operation,
+    authority: crate::agent_execution::Authority,
+) -> Result<Reply, String> {
     request_as(
         operation,
         authority,
@@ -3239,7 +3250,8 @@ pub enum Unanswered {
     /// The daemon predates the operation, so it wasn't asked, in what the
     /// caller's `outdated` says.
     Outdated(String),
-    /// The daemon carried the operation out and refused it, in its own words.
+    /// The daemon refused the operation, or carried it out and it failed, in
+    /// its own words. Asking again gets the same answer.
     Refused(String),
     /// The daemon wasn't reached, or didn't take the operation up, as when it
     /// is busy; asking again may do.
@@ -3289,7 +3301,9 @@ pub(crate) fn request_named<R: crate::terminal_ipc::named::Operation>(
             cannot,
         ))),
         Err(crate::control::ControlError::Remote {
-            code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+            code:
+                crate::terminal_ipc::ProtocolErrorCode::InvalidRequest
+                | crate::terminal_ipc::ProtocolErrorCode::PermissionDenied,
             message,
             ..
         }) => Err(Unanswered::Refused(message)),
@@ -3483,11 +3497,14 @@ impl From<String> for Failure {
     }
 }
 
-/// [`request`] that tells a refusal from a failure to reach the device.
-pub(crate) fn request_refusable(operation: Operation) -> Result<Reply, Failure> {
+/// [`request_with`] that tells a refusal from a failure to reach the device.
+pub(crate) fn request_refusable(
+    operation: Operation,
+    authority: crate::agent_execution::Authority,
+) -> Result<Reply, Failure> {
     request_described(
         operation,
-        crate::agent_execution::Authority::from_environment(),
+        authority,
         crate::control::daemon_autostart_disabled(),
         || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
         ready_client,

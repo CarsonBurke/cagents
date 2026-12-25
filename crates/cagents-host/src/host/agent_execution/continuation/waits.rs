@@ -958,6 +958,7 @@ impl Attempt<'_> {
                 account: self.wait.on.clone(),
                 until_ms: Some(back),
                 seen_ms: back,
+                closed: Vec::new(),
             });
             if let Some(automation) = &mut self.wait.automation {
                 *automation = AutomationWait {
@@ -991,6 +992,9 @@ impl Attempt<'_> {
                 .chat_presentation()
                 .availability_and_handle(from)
                 .is_some_and(|(availability, _)| availability == Availability::Running);
+        // One that runs goes on as it is.
+        let given = (!runs).then(|| self.given_back(kept, &source));
+        let kept = given.as_ref().unwrap_or(kept);
         if !runs && !self.begin.pressed {
             match went_on(&self.wait, &source.launch, None) {
                 Some(true) => return Err(Outcome::after(After::Over).into()),
@@ -1334,6 +1338,7 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     let mut left = wait.still_out(host, &accounts, here, model, effort)?;
     left.insert(on.clone());
     left.extend(barred.iter().map(Account::id));
+    left.extend(waits.closed.iter().cloned());
     // Close to the reset, an agent isn't moved by an old reading alone.
     let near = waits
         .until_ms

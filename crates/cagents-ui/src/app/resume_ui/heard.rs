@@ -9,7 +9,7 @@ use super::*;
 use cagents_conversation_history::{
     remote::{self, Unheard},
     search::Told,
-    wire::{Heard, Messages, Passage},
+    wire::{Heard, Messages, Passage, much_left},
 };
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
@@ -27,9 +27,6 @@ const LATEST: u32 = 16;
 const REST: u32 = 4;
 /// How soon it is asked again when it couldn't look through everything.
 const LATER: Duration = Duration::from_secs(60);
-/// Transcripts still to be read that aren't worth telling of: the chats at
-/// work always have something new.
-const FEW: usize = 10;
 
 pub type Answer = Result<Messages, Unheard>;
 
@@ -87,11 +84,10 @@ impl Listening {
     /// How much of what was said has been read, while much isn't.
     pub(super) fn progress(&self) -> Option<String> {
         let (read, total) = self.reading?;
-        let Some(percent) = (read * 100).checked_div(total) else {
-            return Some("still reading chats".to_owned());
-        };
-        (total.saturating_sub(read) > FEW.max(total / 100))
-            .then(|| format!("still reading chats, {percent}%"))
+        much_left(read, total).then(|| match (read * 100).checked_div(total) {
+            Some(percent) => format!("still reading chats, {percent}%"),
+            None => "still reading chats".to_owned(),
+        })
     }
 
     /// Why what was said wasn't all searched, for the reader.

@@ -21,6 +21,7 @@ mod checkout_watch;
 mod client;
 mod commands;
 mod control_gate;
+mod damaged;
 mod delivery;
 mod device_stats;
 mod device_trust;
@@ -1288,19 +1289,32 @@ fn open_chat_deliveries(
 #[cfg(target_os = "linux")]
 mod workspace_reopen;
 
-/// Reads all of the registry once, when the start's own work is done: a fault
-/// of the disk can lie for long where nothing reads.
-fn look_for_registry_damage() {
+/// Reads all of the service's databases once, when the start's own work is
+/// done: a fault of the disk can lie for long where nothing reads.
+fn look_for_damage() {
     let looked = std::thread::Builder::new()
-        .name("cagents-registry-check".into())
+        .name("cagents-damage-check".into())
         .spawn(|| {
             std::thread::sleep(Duration::from_secs(60));
             if let Err(error) = model::Registry::look_for_damage() {
                 tracing::warn!(%error, "the workspace registry could not be checked for damage");
             }
+            let Some(directories) = crate::instance::project_dirs() else {
+                return;
+            };
+            for store in [
+                schedules::FILE_NAME,
+                unfinished::FILE_NAME,
+                work::FILE_NAME,
+                notifications::FILE_NAME,
+            ] {
+                if let Err(error) = damaged::look(&directories.data_dir().join(store)) {
+                    tracing::warn!(%error, store, "a database could not be checked for damage");
+                }
+            }
         });
     if let Err(error) = looked {
-        tracing::warn!(%error, "the workspace registry is not checked for damage");
+        tracing::warn!(%error, "the service's databases are not checked for damage");
     }
 }
 
@@ -1546,7 +1560,7 @@ fn initialize_serving_host(
         }
     };
     collect_transcript_caches(&paths.directory);
-    look_for_registry_damage();
+    look_for_damage();
     // There can be thousands, and nothing waits for them.
     let swept = std::thread::Builder::new()
         .name("cagents-codex-temp".into())

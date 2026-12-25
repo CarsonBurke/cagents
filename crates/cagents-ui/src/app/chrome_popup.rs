@@ -1041,7 +1041,8 @@ impl Cagents {
     /// is still opening, which nothing in it can take yet: it goes into the
     /// field as it would have. The rename's title, selected to be typed
     /// over, is replaced by the first of it. The Space that pressed the
-    /// control which opened it isn't typing, however long it is held.
+    /// control which opened it isn't typing, however long it is held. Nor is
+    /// text typed at a dialog over them, which hides their surface.
     pub(super) fn window_overlay_type_ahead(
         &mut self,
         event: &keyboard::Event,
@@ -1066,7 +1067,7 @@ impl Cagents {
                 .shown
                 .as_ref()
                 .is_none_or(|shown| shown.shows != Shows::Overlay || !shown.opened);
-        if !typed || !opening {
+        if !typed || !opening || self.modal_is_open() {
             return None;
         }
         if let Some(task) = self.command_run_type_ahead(text) {
@@ -1331,6 +1332,12 @@ pub(super) mod tests {
         drop(app.reconcile_chrome_popup(Task::none()));
         drop(app.update_palette(PaletteAction::Open));
         assert!(app.window_overlay_type_ahead(&typed("t")).is_some());
+        assert_eq!(app.palette.query(), Some("t"));
+        app.device_ui.open = true;
+        assert!(
+            app.window_overlay_type_ahead(&typed("a")).is_none(),
+            "text typed at a dialog is the dialog's"
+        );
         assert_eq!(app.palette.query(), Some("t"));
     }
 
@@ -2036,7 +2043,9 @@ pub(super) mod tests {
     }
 
     /// Every open dialog has something to show, so its surface is never an
-    /// invisible one over the window, taking its presses.
+    /// invisible one over the window, taking its presses. A screen reader is
+    /// told it is a dialog, which gives its surface the reader's focus from
+    /// its first frame, before the keyboard moves into it.
     #[test]
     fn an_open_dialog_has_a_view() {
         let opens: [(&str, fn(&mut Cagents)); 4] = [
@@ -2055,7 +2064,18 @@ pub(super) mod tests {
             let mut app = sized_app();
             open(&mut app);
             assert!(app.modal_is_open(), "{name} opens a dialog");
-            assert!(app.modal_view().is_some(), "the {name} dialog has a view");
+            let mut view = app
+                .modal_view()
+                .unwrap_or_else(|| panic!("the {name} dialog has a view"));
+            let modals = crate::app::tests::accessible_nodes(
+                &mut view,
+                &crate::app::tests::headless_renderer(),
+                iced::Size::new(1600.0, 1000.0),
+            )
+            .iter()
+            .filter(|node| node.node().is_modal())
+            .count();
+            assert_eq!(modals, 1, "the {name} dialog says it is one");
         }
     }
 

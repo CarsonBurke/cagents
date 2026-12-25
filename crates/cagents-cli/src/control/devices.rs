@@ -466,7 +466,7 @@ fn on_device<T>(
     request: impl FnOnce(&mut ControlClient) -> Result<T, ControlError>,
 ) -> Result<(), AppError> {
     cagents::device::select(Some(name)).map_err(|error| AppError::new("device", error))?;
-    cagents::device::prepare().map_err(super::device_app_error)?;
+    cagents::device::prepare_with(effective_authority()).map_err(super::device_app_error)?;
     let mut remote = control_daemon_client()?;
     request(&mut remote).map_err(protocol_error)?;
     Ok(())

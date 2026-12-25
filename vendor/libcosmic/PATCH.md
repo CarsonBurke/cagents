@@ -261,7 +261,8 @@ A context menu is an overlay, which iced's accessibility tree never reads, and
 its rows are shared widgets with no names of their own (cagents #9687).
 `menu_items` now names each row it makes and `Tree::named` names a custom one;
 `ContextMenu::open_menus` lists the menus open now with their rows' names,
-states and bounds. cagents' menu surface makes its accessibility nodes from it.
+states, key bindings and bounds. cagents' menu surface makes its accessibility
+nodes from it, each item described by its shortcut in words (cagents #4751).
 `ContextMenu::activation` is the message a row sends, for the surface to publish
 when a screen reader chooses that row's node.
 

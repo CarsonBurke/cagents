@@ -5722,6 +5722,59 @@ fn escape_goes_back_to_what_was_read_before_find_moved_it() {
     }
 }
 
+/// Rows that are prepared anew while the reader scrolls are measured again
+/// only then. The one they were at says meanwhile where they were.
+#[test]
+fn escape_goes_back_to_where_rows_were_still_prepared() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    let memory = &chat_runtime(&app, card).scroll_memory;
+    memory.save_window(None, &["step-30", "step-31"]);
+    memory.pass_unprepared(50.0);
+    search_needles(&mut app, target);
+    drop(found_before_the_window(&mut app, target));
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    drop(app.handle_chat_ui(Action::LeaveFind(target)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.scroll_memory.returning(), Some((230, -50.0)));
+    assert_eq!(runtime.deferred_page, Some(HistoryNavigation::Seek));
+}
+
+/// A window on its way to a match can't be called back. Where the reader was is
+/// loaded still, and is asked for again once that window took it away.
+#[test]
+fn escape_goes_back_though_a_match_is_still_on_its_way() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    chat_runtime(&app, card)
+        .scroll_memory
+        .save_window(None, &["step-30"]);
+    search_needles(&mut app, target);
+    drop(found_before_the_window(&mut app, target));
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    assert!(
+        chat_runtime(&app, card)
+            .commands
+            .repeats(&Command::Seek { index: 100 })
+    );
+    drop(app.handle_chat_ui(Action::LeaveFind(target)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.scroll_memory.returning(), Some((230, 0.0)));
+    assert_eq!(runtime.deferred_page, Some(HistoryNavigation::Seek));
+
+    publish_around_the_match(&mut app, target, &handle);
+    let runtime = chat_runtime(&app, card);
+    runtime.observed_scroll.borrow_mut().insert(
+        None,
+        live_history_scroll(22_500.0).with_history_layout(Some(runtime.history_layout())),
+    );
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::Seek { index: 230 }));
+    assert_eq!(runtime.scroll_memory.landing(), Some(230));
+    assert_eq!(runtime.scroll_memory.returning(), Some((230, 0.0)));
+}
+
 /// Messages that arrive before the reader's place move it, both while Find is
 /// open and while the chat can't be asked for that place yet.
 #[test]
@@ -15286,7 +15339,7 @@ fn default_pane_keeps_unsent_work_and_in_flight_starts() {
 }
 
 #[test]
-fn window_close_protects_attachments_and_request_answers() {
+fn window_close_protects_attachments_and_secret_answers() {
     for kind in 0..2 {
         let (mut app, card, _) = draft_app();
         let runtime = chat_runtime_mut(&mut app, card);
@@ -15297,18 +15350,19 @@ fn window_close_protects_attachments_and_request_answers() {
                 .attachments
                 .push(malformed_image("/workspace/draft.png")),
             _ => {
+                // An answer begun is saved, except to a secret.
                 Arc::make_mut(&mut runtime.snapshot).requests = vec![chat::Request {
                     kind: chat::RequestKind::Question,
                     id: "request".into(),
-                    title: "Questions".into(),
+                    title: "Sign in".into(),
                     description: String::new(),
                     fields: vec![chat::Field {
                         id: "question".into(),
-                        label: "Question".into(),
+                        label: "Token".into(),
                         description: String::new(),
                         choices: Vec::new(),
                         multiple: false,
-                        secret: false,
+                        secret: true,
                         initial: String::new(),
                         choices_only: false,
                     }],
@@ -15319,7 +15373,7 @@ fn window_close_protects_attachments_and_request_answers() {
                     ("request".into(), "question".into()),
                     FieldValue {
                         chosen: Vec::new(),
-                        typed: "partial answer".into(),
+                        typed: "partial secret".into(),
                     },
                 );
             }
@@ -20288,6 +20342,27 @@ fn a_conversations_activity_projects_nothing() {
     // the first update of any kind pays.
     assert_eq!(read(&mut app, false), 1);
     assert_eq!(read(&mut app, true), 0);
+}
+
+/// Only the inspector shows what a conversation set going, so a hidden window
+/// doesn't ask for it.
+#[test]
+fn a_hidden_window_does_not_read_a_conversations_activity() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1600.0);
+    let card = live_chat(&mut app, Some("session"));
+    app.open_pane_inspector_now(card);
+
+    // Where nothing says whether it is hidden, it reads without focus too.
+    app.refresh_ui.focused = false;
+    assert_eq!(app.refresh_ui.occluded, None);
+    assert_eq!(app.chat_activity_subscription().units(), 1);
+
+    drop(app.main_window_occlusion_changed(true));
+    assert_eq!(app.chat_activity_subscription().units(), 0);
+
+    drop(app.main_window_occlusion_changed(false));
+    assert_eq!(app.chat_activity_subscription().units(), 1);
 }
 
 #[test]
@@ -46942,6 +47017,11 @@ fn chat_subscription_omits_one_second_tick_for_busy_chats_and_live_subagents() {
         idle_subs.is_subset(&schedule_subs) && schedule_subs.len() == idle_subs.len() + 1,
         "lists_automation_due() must add the single 15s SCHEDULE_CHECK_INTERVAL tick"
     );
+
+    // A hidden window has no "runs in 5 min" to keep current.
+    app.refresh_ui.occluded = Some(true);
+    let tick = &schedule_subs - &idle_subs;
+    assert!(fingerprints(app.chat_subscription()).is_disjoint(&tick));
 }
 
 #[test]

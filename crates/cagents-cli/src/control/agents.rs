@@ -4,7 +4,7 @@ use super::*;
 use cagents::control::grammar::agents::*;
 #[cfg(test)]
 use cagents::control::transcript_output::read_run;
-use cagents::control::transcript_output::{ARRIVED, PLACED_IN, PlacedIn};
+use cagents::control::transcript_output::{ARRIVED, PLACED_IN, PlacedIn, WORK_ACCEPTED};
 use cagents::{
     agent_execution::{
         Accepted, Agent, Authority, Control, Destination, HostedSession, Operation, Placement,
@@ -1110,9 +1110,17 @@ impl Session {
 
     fn call(&mut self, operation: Operation) -> Result<Reply, AppError> {
         let authority = self.context.authority.clone();
-        self.client()?
-            .agent(authority, operation)
-            .map_err(protocol_error)
+        let reply = self.client()?.agent(authority, operation);
+        if reply
+            .as_ref()
+            .is_err_and(|error| !matches!(error, ControlError::Remote { .. }))
+        {
+            // A refusal answered this request. After any other failure the
+            // answer may still come, and must not be taken for that of this
+            // session's next request, such as a prompt.
+            self.connection = None;
+        }
+        reply.map_err(protocol_error)
     }
 
     /// Changes `agent`'s settings, refused by a daemon too old to take them
@@ -1764,8 +1772,7 @@ pub(super) fn execute_with_context(
             }
             if let Some(applied) = applied {
                 let name = session.handles(&[agent.to_string()]).name(agent);
-                output.human = format!("{}\n{}", settings_line(&name, &applied), output.human);
-                output.data["settings"] = json!(applied);
+                add_settings(&mut output, &name, &applied);
             }
             Ok(output)
         }
@@ -2005,15 +2012,33 @@ pub(super) fn execute_with_context(
         } => {
             let agent = session.agent(&agent)?;
             let answers = answers(&fields)?;
-            let requests = requests_reply(session.call(Operation::Control {
+            // The ID alone wouldn't say what was answered.
+            let title = if super::human_output() {
+                session
+                    .call(Operation::Requests(agent))
+                    .and_then(requests_reply)
+                    .ok()
+                    .and_then(|asked| asked.into_iter().find(|asked| asked.id == request))
+                    .map(|asked| asked.title)
+            } else {
+                None
+            };
+            let answered = session.call(Operation::Control {
                 agent,
                 command: Control::Answer {
                     request_id: request.clone(),
                     action: action.clone(),
                     answers,
                 },
-            })?)?;
-            let mut human = format!("Answered {request} with {action}");
+            });
+            let requests = match answered {
+                Ok(reply) => requests_reply(reply)?,
+                Err(error) => {
+                    let handles = session.handles_about(agent, None);
+                    return Err(unanswered(error, &handles.name(agent)));
+                }
+            };
+            let mut human = answered_line(title.as_deref(), &request, &action);
             if !requests.is_empty() {
                 human.push_str("\n\n");
                 human.push_str(&requests_lines(
@@ -2117,6 +2142,17 @@ fn interrupted_queue(
         ));
     }
     said
+}
+
+/// Adds to a follow-up's `output` the settings it changed, after the first
+/// line, which readers of the output parse.
+fn add_settings(
+    output: &mut CommandOutput,
+    name: &str,
+    applied: &cagents::agent_execution::AppliedSettings,
+) {
+    output.human = with_second_line(&output.human, &settings_line(name, applied));
+    output.data["settings"] = json!(applied);
 }
 
 /// What an agent's settings are now, and when they apply.
@@ -2836,7 +2872,7 @@ fn accepted_wait_error(
     );
     error.details = Some(Value::Object(details));
     error.message = format!(
-        "{}; work was accepted as agent {} run {} with idempotency key {key:?}; recover with cagents --device={device} agent wait {}; repeat the submission only with the same idempotency key",
+        "{}{WORK_ACCEPTED}{} run {} with idempotency key {key:?}; recover with cagents --device={device} agent wait {}; repeat the submission only with the same idempotency key",
         error.message, accepted.agent.id, accepted.run.id, accepted.run.id
     );
     error
@@ -3151,7 +3187,13 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
             if !field.choices.is_empty() {
                 let choices: Vec<_> = field.choices.iter().map(|c| c.id.as_str()).collect();
                 line.push_str(&format!(" (one of {}", choices.join(", ")));
+                if !field.choices_only {
+                    line.push_str(", or an answer of your own");
+                }
                 line.push_str(if field.multiple { "; repeatable)" } else { ")" });
+            }
+            if field.secret {
+                line.push_str(" (secret, and this command shows what you type)");
             }
             lines.push(line);
         }
@@ -3174,6 +3216,27 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
         "answers it",
     )]));
     printable_lines(&lines.join("\n"))
+}
+
+/// Says which prompt was answered, by its title where that is known.
+fn answered_line(title: Option<&str>, request: &str, action: &str) -> String {
+    match title.map(str::trim).filter(|title| !title.is_empty()) {
+        Some(title) => format!("Answered \"{}\" with {action}", printable(title)),
+        None => format!("Answered {request} with {action}"),
+    }
+}
+
+/// A refused answer to `agent`, saying how to read what it asks now when the
+/// prompt it was for is gone.
+fn unanswered(mut error: AppError, agent: &str) -> AppError {
+    if error.message.contains(cagents::chat::PROMPT_GONE) {
+        error.message.push_str("\n\n");
+        error.message.push_str(&super::format::hint(&[(
+            format!("{} agent requests {agent}", super::format::program()),
+            "lists what it asks now",
+        )]));
+    }
+    error
 }
 
 /// What a request asks, as a terminal may print it. A model or a file it

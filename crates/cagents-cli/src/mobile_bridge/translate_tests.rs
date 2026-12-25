@@ -543,6 +543,12 @@ fn the_phone_reads_what_an_answer_grants_from_its_label() {
         ),
         ("decision-2", "Always deny", "Deny and remember"),
         ("allow", "Allow once", "Allow once"),
+        // It reads "in this chat" as lasting past the request.
+        (
+            "accept",
+            "Allow this folder in this chat",
+            "Allow this folder in this chat",
+        ),
     ] {
         assert_eq!(label(id, desktop), phone);
     }

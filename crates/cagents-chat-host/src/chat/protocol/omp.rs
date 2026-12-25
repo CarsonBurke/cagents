@@ -232,6 +232,9 @@ struct Omp {
     /// Each message the reader steered with, until OMP reads it. A Stop
     /// leaves it queued, and OMP starts again on it by itself.
     steers: VecDeque<Handed>,
+    /// Whether OMP may still read a message that nothing follows any more: its
+    /// state couldn't tell what a Stop did to it, or too many were waiting.
+    lost_track: bool,
     /// Whether OMP has a Stop that hands back what it hasn't read.
     restores_queue: bool,
     /// Last local request sequence from before the current conversation.
@@ -349,6 +352,8 @@ struct Handed {
     sequence: u64,
     /// What it said, as sent.
     said: String,
+    /// What the reader typed and attached.
+    message: chat::QueuedMessage,
     images: bool,
     /// The last request sent by the time OMP answered that it took it.
     answered: Option<u64>,
@@ -358,6 +363,9 @@ struct Handed {
     stop: Option<OvertakingStop>,
     /// Whether OMP read a message since that may have been this one.
     unclear: bool,
+    /// Whether OMP has read it if the messages queued with it all still wait.
+    /// A count of both together can't tell.
+    counted_out: bool,
     /// Whether OMP has started on it and not yet reported all of it.
     reading: bool,
     /// Whether a Stop has told the reader that OMP will still read it.
@@ -1097,20 +1105,14 @@ impl Omp {
             .as_u64()
             .and_then(|count| usize::try_from(count).ok());
         let listed = |queue: &str| state["queuedMessages"][queue].as_array().map(Vec::len);
-        // Older releases count both queues together.
-        let queued = self
-            .follow_ups
-            .iter()
-            .filter(|message| !message.reading && message.sequence < requested)
-            .count();
-        let steers = listed("steering").or(count.map(|count| count.saturating_sub(queued)));
         // One on its way into the model is in no queue, and still begins an
         // exchange once OMP reports it.
         let whole =
             state["queuedMessages"]["liveSteered"].is_u64() || state["isStreaming"] == false;
         let follow_ups = listed("followUp").or(count).filter(|_| whole);
+        // Older releases count both queues together.
         for (handed, waiting) in [
-            (&mut self.steers, steers),
+            (&mut self.steers, listed("steering").or(count)),
             (&mut self.follow_ups, follow_ups),
         ] {
             let Some(waiting) = waiting else {
@@ -1126,6 +1128,37 @@ impl Omp {
                 read -= usize::from(gone);
                 !gone
             });
+        }
+        if listed("steering").is_none()
+            && let Some(count) = count
+        {
+            // One queued may be read already, in words OMP made of it. So
+            // these may still wait, though a Stop can't say that they do.
+            let queued = self
+                .follow_ups
+                .iter()
+                .filter(|message| !message.reading && message.sequence < requested)
+                .count();
+            let held = self.steers.iter_mut();
+            let held = held.filter(|steer| steer.held_before(requested));
+            let held = held.collect::<Vec<_>>();
+            let read = held.len().saturating_sub(count.saturating_sub(queued));
+            for steer in held.into_iter().take(read) {
+                steer.counted_out = true;
+            }
+        }
+        let waiting = match (listed("steering"), listed("followUp")) {
+            (Some(steers), Some(follow_ups)) => Some(steers + follow_ups),
+            _ => count,
+        };
+        if whole
+            && waiting == Some(0)
+            && matches!(
+                state["queuedMessages"]["liveSteered"].as_u64(),
+                None | Some(0)
+            )
+        {
+            self.lost_track = false;
         }
     }
 
@@ -1215,7 +1248,7 @@ impl Omp {
     fn tell_unread_steers(&mut self, stop: u64, step: &mut Step) {
         let mut unread = 0;
         for steer in &mut self.steers {
-            if steer.sequence < stop && !steer.unsettled() && !steer.told {
+            if steer.sequence < stop && !steer.unsettled() && !steer.told && !steer.counted_out {
                 steer.told = true;
                 unread += 1;
             }
@@ -1258,7 +1291,9 @@ impl Omp {
             .steers
             .iter()
             .chain(&self.follow_ups)
-            .filter(|message| !message.reading && message.sequence < requested)
+            .filter(|message| {
+                !message.reading && !message.counted_out && message.sequence < requested
+            })
             .count();
         let mut settled = Vec::new();
         for (queue, handed) in [
@@ -1286,6 +1321,7 @@ impl Omp {
         }
         let mut last_stop = None;
         for (request, fate, stop) in settled {
+            self.lost_track |= matches!(fate, Fate::Unclear);
             let result = match fate {
                 Fate::Queued => {
                     last_stop = last_stop.max(stop);
@@ -1304,6 +1340,7 @@ impl Omp {
     /// Lets go of what was handed to a conversation OMP has left. It no longer
     /// says what became of a message a Stop overtook there.
     fn leave_handed(&mut self, step: &mut Step) {
+        self.lost_track = false;
         let left = std::mem::take(&mut self.steers)
             .into_iter()
             .chain(std::mem::take(&mut self.follow_ups));
