@@ -773,8 +773,8 @@ newest_qualified_actions() {
     local qualified_rows=$1 status=$2 released=$3
     local sha has_macos version behind
     local best_both='' fewest_both='' best_linux='' fewest_linux=''
-    while IFS=$'\t' read -r sha has_macos; do
-        [[ $sha =~ ^[0-9a-f]{40}$ ]] || continue
+    while IFS=$'\t' read -r sha has_macos _; do
+        [[ $sha =~ ^[0-9a-f]{40}$ && ( $has_macos == true || $has_macos == false ) ]] || continue
         repository_git merge-base --is-ancestor "$sha" "$MAIN" 2>/dev/null || continue
         jq -e --arg sha "$sha" '.verdicts[$sha] == true' <<< "$status" >/dev/null || continue
         version=$(version_at "$sha" 2>/dev/null) || continue
@@ -797,6 +797,19 @@ newest_qualified_actions() {
     else
         return 1
     fi
+}
+
+# The commits newer than CHOSEN, or all when it is empty, that Actions built but
+# did not qualify, with what each lacks.
+print_unqualified() {
+    local qualified_rows=$1 chosen=$2 sha state reason
+    while IFS=$'\t' read -r sha state reason; do
+        [[ $state == unchecked ]] || continue
+        repository_git merge-base --is-ancestor "$sha" "$MAIN" 2>/dev/null || continue
+        if [[ -z $chosen ]] || ! repository_git merge-base --is-ancestor "$sha" "$chosen"; then
+            printf 'GitHub Actions has not qualified %s: %s.\n' "${sha:0:12}" "$reason"
+        fi
+    done <<< "$qualified_rows"
 }
 
 # A pinned bundle is kept from eviction while it is chosen and copied.
@@ -902,6 +915,7 @@ cut_release() {
     else
         sha=
     fi
+    print_unqualified "$qualified_rows" "$sha"
     if [[ $WAIT == false && -z $COMMIT && -n $sha && $behind -gt 0 ]]; then
         printf 'The newest bundle with passing tests, %s, is %s commit(s) behind main (%s):\n' \
             "${sha:0:12}" "$behind" "${tip:0:12}"
@@ -987,6 +1001,10 @@ cut_release() {
             || [[ $(repository_git rev-parse "refs/tags/$TAG^{commit}") == "$sha" ]] || fail "cannot tag $sha as $TAG"
         printf '\nTagged %s at %s for GitHub Actions to qualify and sign. Its notes will be:\n\n' "$TAG" "$sha"
         cut_notes "$sha" "$tags" | sed 's/^/  /'
+        if [[ $qualified_selected == false ]] \
+            && ! CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY "$ROOT_DIR/scripts/release-actions" require-checked-files "$sha"; then
+            printf 'scripts/release publish pushes %s only after that.\n' "$TAG" >&2
+        fi
         printf '\nPush it, which has the release workflow leave a signed draft; rehearse that draft; then publish it:\n  scripts/release publish %s --actions\n  scripts/release rehearse %s --from-draft\n  scripts/release publish %s --actions\n' \
             "$VERSION" "$VERSION" "$VERSION"
         return
@@ -1481,7 +1499,7 @@ record_fw16_tests() {
 # Records the admitted tag's test verdict before pushing it to start the
 # workflow. A later invocation publishes the rehearsed draft.
 publish_in_actions() {
-    local tag_object sha answer state admitted variables pushed status=0
+    local tag_object sha answer state admitted variables pushed reason status=0
     local -x GIT_NO_REPLACE_OBJECTS=1
     tag_object=$(repository_git rev-parse --verify --quiet "refs/tags/$TAG") \
         || fail "tag $TAG does not exist here; make it with scripts/release cut --actions"
@@ -1503,11 +1521,14 @@ publish_in_actions() {
         CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
             "$ROOT_DIR/scripts/release-actions" require-tests "$sha" || status=$?
         if ((status == 0)); then
-            printf '%s is pushed and has no draft yet; the release workflow is building it, or failed:\n' "$TAG" >&2
-            printf '  https://github.com/%s/actions/workflows/release.yml\n' "$GITHUB_REPOSITORY" >&2
-            return 1
+            reason=$(draft_not_ready)
+            fail "$TAG is pushed and has no draft yet: ${reason:-its workflow run succeeded but left none}"
         fi
         ((status == 3)) || fail "cannot verify the fw16 test status for $TAG on origin"
+    else
+        CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
+            "$ROOT_DIR/scripts/release-actions" require-checked-files "$sha" \
+            || fail "$TAG would use up its version if its files then failed; nothing is pushed"
     fi
     # A pushed tag cannot be moved or deleted, so ask first what the
     # workflow's admission will: a refused tag would leave its version used.

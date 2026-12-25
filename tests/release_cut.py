@@ -155,6 +155,7 @@ case "$1 $2" in
                 cat "$FIXTURE/qualified-artifacts-${run##*/}" ;;
             repos/*/actions/runs/*/jobs)
                 run=${4%/jobs}
+                run=${run%/attempts/1}
                 [[ -e $FIXTURE/run-jobs-${run##*/} ]] || exit 1
                 cat "$FIXTURE/run-jobs-${run##*/}" ;;
             repos/*/*)
@@ -2153,6 +2154,82 @@ exec /usr/bin/git "$@"
         self.assertIn(f"on origin at {self.feature} but not published", result.stderr)
         self.assertIn(f"scripts/release cut --commit {self.feature} --key KEY", result.stderr)
 
+    def qualification(self, run_id, sha, platforms):
+        """A Release run on main that succeeded at `sha` and keeps the bundles of `platforms`."""
+        artifacts = []
+        for idx, platform in enumerate(platforms, start=1):
+            artifacts.append({
+                "id": run_id * 10 + idx,
+                "name": f"qualified-{platform}-1",
+                "expired": False,
+                "workflow_run": {
+                    "id": run_id,
+                    "repository_id": 94,
+                    "head_repository_id": 94,
+                    "head_sha": sha,
+                    "head_branch": "main",
+                },
+            })
+        (self.root / f"qualified-artifacts-{run_id}").write_text(json.dumps({"artifacts": artifacts}))
+        return {
+            "id": run_id,
+            "run_attempt": 1,
+            "path": ".github/workflows/release.yml",
+            "head_branch": "main",
+            "event": "workflow_dispatch",
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": sha,
+            "display_title": "Release",
+            "repository": {"id": 94},
+            "head_repository": {"id": 94},
+        }
+
+    def test_from_0_2_20_on_a_commit_whose_files_failed_is_neither_picked_nor_pushed(self):
+        workflow = self.repo / ".github/workflows/release.yml"
+        workflow.parent.mkdir(parents=True)
+        shutil.copy2(ROOT / ".github/workflows/release.yml", workflow)
+        self.set_version("0.2.20")
+        checked = self.commit("feat(update): fetch only what changed")
+        failed = self.commit("fix(editor): a name release-files refuses")
+        self.git("push", "-q", "origin", "main")
+        for sha in (checked, failed):
+            self.verdict(sha)
+        page = "https://github.com/CarsonBurke/cagents/actions/runs/"
+
+        def files_job(run_id, sha, conclusion):
+            (self.root / f"run-jobs-{run_id}").write_text(json.dumps({"jobs": [
+                {"name": name, "status": "completed", "conclusion": ended, "head_sha": sha, "run_id": run_id, "run_attempt": 1,
+                 "started_at": "2026-12-25T01:00:00Z", "completed_at": "2026-12-25T02:00:00Z"}
+                for name, ended in (("Qualify the Linux bundle", "success"), ("Compress the files updates fetch", conclusion))]}))
+
+        runs = [self.qualification(11, checked, ("linux",)), self.qualification(12, failed, ("linux",)) | {"conclusion": "failure"}]
+        (self.root / "qualified-runs").write_text(json.dumps({"workflow_runs": runs}))
+        files_job(11, checked, "success")
+        files_job(12, failed, "failure")
+        why = f'the job "Compress the files updates fetch" of its qualification run ended failure ({page}12)'
+        behind = self.release("cut", "--actions")
+        self.assertIn(f"GitHub Actions has not qualified {failed[:12]}: {why}.\n", behind.stdout)
+        self.assertIn(f"run with --wait to release main's tip, or --commit {checked} to release this bundle", behind.stderr)
+
+        # Named all the same, the cut says that it will not be pushed, and publish does not push it.
+        cut = self.release("cut", "--actions", "--commit", failed)
+        self.assertEqual(cut.returncode, 0, cut.stderr)
+        self.assertIn(f"{failed} is not qualified: {why}", cut.stderr)
+        self.assertIn("scripts/release publish pushes v0.2.20 only after that.", cut.stderr)
+        refused = self.release("publish", "0.2.20", "--actions", "--yes")
+        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertIn(f"{failed} is not qualified: {why}", refused.stderr)
+        self.assertIn(f"gh workflow run release.yml -R CarsonBurke/cagents --ref main -f commit={failed}", refused.stderr)
+        self.assertIn("nothing is pushed", refused.stderr)
+        self.assertEqual(self.git("tag", "--list", "v0.2.20", cwd=self.origin), "")
+
+        # A rerun of the job that passes is all it lacked.
+        files_job(12, failed, "success")
+        pushed = self.release("publish", "0.2.20", "--actions", "--yes")
+        self.assertIn("Pushed v0.2.20", pushed.stdout, pushed.stderr)
+        self.assertEqual(self.git("rev-parse", "v0.2.20^{commit}", cwd=self.origin), failed)
+
     def test_cut_for_actions_prefers_qualified_actions_bundles_over_missing_local_prebuild(self):
         # Neither commit has a local fw16 prebuild bundle, only passing fw16 test verdicts.
         verdicts = self.host / ".local/state/cagents-main-sentinel/verdicts"
@@ -2160,40 +2237,11 @@ exec /usr/bin/git "$@"
         for sha in (self.feature, self.fix):
             (verdicts / f"{sha}.json").write_text(json.dumps({"sha": sha, "passed": True}))
 
-        def write_run(run_id, sha, platforms):
-            artifacts = []
-            for idx, platform in enumerate(platforms, start=1):
-                artifacts.append({
-                    "id": run_id * 10 + idx,
-                    "name": f"qualified-{platform}-1",
-                    "expired": False,
-                    "workflow_run": {
-                        "id": run_id,
-                        "repository_id": 94,
-                        "head_repository_id": 94,
-                        "head_sha": sha,
-                        "head_branch": "main",
-                    },
-                })
-            (self.root / f"qualified-artifacts-{run_id}").write_text(json.dumps({"artifacts": artifacts}))
-            return {
-                "id": run_id,
-                "path": ".github/workflows/release.yml",
-                "head_branch": "main",
-                "event": "workflow_dispatch",
-                "status": "completed",
-                "conclusion": "success",
-                "head_sha": sha,
-                "display_title": "Release",
-                "repository": {"id": 94},
-                "head_repository": {"id": 94},
-            }
-
         # Tip (self.fix) has both Linux and macOS qualified on Actions, even with zero local fw16 prebuilds.
         (self.root / "qualified-runs").write_text(json.dumps({
             "workflow_runs": [
-                write_run(11, self.feature, ("linux",)),
-                write_run(12, self.fix, ("linux", "macos")),
+                self.qualification(11, self.feature, ("linux",)),
+                self.qualification(12, self.fix, ("linux", "macos")),
             ]
         }))
         result = self.release("cut", "--actions")

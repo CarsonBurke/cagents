@@ -909,7 +909,8 @@ class ReleaseActions(unittest.TestCase):
     def prepared_job(self, sha, run_id, attempt=1, platform="linux", conclusion="success", ran_in=None):
         """A job as attempt `attempt` lists it. GitHub lists a job carried over from an earlier attempt
         under the later one's number, with a new ID but the times of attempt `ran_in`, which ran it."""
-        name = {"linux": "Qualify the Linux bundle", "macos": "Qualify the Apple Silicon bundle"}[platform]
+        name = {"linux": "Qualify the Linux bundle", "macos": "Qualify the Apple Silicon bundle",
+                "files": "Compress the files updates fetch"}[platform]
         ran_in = ran_in or attempt
         return {
             "id": run_id * 100 + attempt * 10 + len(platform), "run_id": run_id, "run_attempt": attempt,
@@ -1317,6 +1318,71 @@ class ReleaseActions(unittest.TestCase):
         result = self.run_actions("qualified-commits", env={"GITHUB_REPOSITORY_ID": "94"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [f"{partial_linux_ok}\tfalse", f"{good}\ttrue"])
+
+    def declare(self, version):
+        (self.repo / "Cargo.toml").write_text(f'[package]\nname = "cagents"\nversion = "{version}"\n')
+        self.git("commit", "-qam", f"chore(release): start {version}")
+        return self.git("rev-parse", "HEAD")
+
+    def test_from_0_2_20_on_a_commit_is_qualified_only_with_its_files_checked(self):
+        page = "https://github.com/CarsonBurke/cagents/actions/runs/27"
+        started = "gh workflow run release.yml -R CarsonBurke/cagents --ref main -f commit={0} -f verify_macos=true"
+        ready = ("linux", "macos")
+
+        def qualified(sha, *files, status="completed", conclusion="success"):
+            self.write_prepared_runs(self.prepared_run(sha, 27, conclusion=conclusion) | {"status": status})
+            self.write_prepared_artifacts(27, *(self.prepared_artifact(sha, 27, 101 + n, platform=platform)
+                                                for n, platform in enumerate(ready)))
+            self.write_prepared_jobs(27, 1, *(self.prepared_job(sha, 27, platform=platform) for platform in ready), *files)
+            listed = self.run_actions("qualified-commits", env={"GITHUB_REPOSITORY_ID": "94"})
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            return listed.stdout.splitlines(), self.run_actions("require-checked-files", sha)
+
+        for version in ("0.2.19", "0.2.20", "0.10.0"):
+            sha = self.declare(version)
+            job = self.prepared_job(sha, 27, platform="files")
+            lines, required = qualified(sha, job)
+            self.assertEqual((lines, required.returncode), ([f"{sha}\ttrue"], 0), required.stderr)
+            for files, status, reason in (
+                ([], "completed", f'its qualification run has no job "Compress the files updates fetch" ({page})'),
+                ([], "in_progress", f'the job "Compress the files updates fetch" of its qualification run has not finished ({page})'),
+                ([job | {"status": "queued", "conclusion": None}], "in_progress",
+                 f'the job "Compress the files updates fetch" of its qualification run has not finished ({page})'),
+                ([job | {"conclusion": "failure"}], "completed",
+                 f'the job "Compress the files updates fetch" of its qualification run ended failure ({page})'),
+            ):
+                with self.subTest(version=version, reason=reason, status=status):
+                    lines, required = qualified(sha, *files, status=status,
+                                                conclusion=None if status == "in_progress" else "success")
+                    if version == "0.2.19":
+                        self.assertEqual((lines, required.returncode), ([f"{sha}\ttrue"], 0), required.stderr)
+                    else:
+                        self.assertEqual(lines, [f"{sha}\tunchecked\t{reason}"])
+                        self.assertEqual(required.returncode, 1)
+                        self.assertIn(f"{sha} is not qualified: {reason}; ", required.stderr)
+                        self.assertIn(started.format(sha), required.stderr)
+
+        # An older run that passed counts whatever became of a newer one, and no other commit's does.
+        self.write_prepared_artifacts(28, self.prepared_artifact(sha, 28, 111))
+        self.write_prepared_jobs(28, 1, self.prepared_job(sha, 28), self.prepared_job(sha, 28, platform="files",
+                                                                                    conclusion="failure"))
+        self.write_prepared_jobs(27, 1, *(self.prepared_job(sha, 27, platform=name) for name in (*ready, "files")))
+        self.write_prepared_runs(self.prepared_run(sha, 27), self.prepared_run(sha, 28, conclusion="failure"))
+        listed = self.run_actions("qualified-commits", sha, env={"GITHUB_REPOSITORY_ID": "94"})
+        self.assertEqual(listed.stdout.splitlines(), [f"{sha}\ttrue"], listed.stderr)
+        other = self.declare("0.10.1")
+        self.assertEqual(self.run_actions("qualified-commits", other).stdout, "")
+        required = self.run_actions("require-checked-files", other)
+        self.assertEqual(required.returncode, 1)
+        self.assertIn(f"{other} is not qualified: no recent qualification run on GitHub has finished its Linux bundle; ",
+                      required.stderr)
+
+        # Jobs that cannot be read are no answer.
+        self.write_prepared_runs(self.prepared_run(other, 29))
+        self.write_prepared_artifacts(29, self.prepared_artifact(other, 29, 121))
+        required = self.run_actions("require-checked-files", other)
+        self.assertEqual(required.returncode, 1)
+        self.assertIn("cannot list the jobs of prepared release run 29 attempt 1", required.stderr)
 
     def test_prepared_bundle_and_qualified_commits_accept_macos_fallback_job(self):
         sha = self.git("rev-parse", "HEAD")
