@@ -613,7 +613,8 @@ fn a_shell_location_title_gives_way_to_the_foreground_command() {
     // and its builtin read keeps it there until the worker drops.
     let (mut worker, events) = capture_worker_for(LaunchRecipe {
         unset_environment: Default::default(),
-        program: "/bin/sh".into(),
+        // A Mac's /bin/sh becomes bash, and is named so.
+        program: "/bin/bash".into(),
         arguments: vec!["-c".into(), "printf ready; IFS= read -r release".into()],
         working_directory: working.clone(),
         environment: BTreeMap::new(),
@@ -666,7 +667,7 @@ fn a_shell_location_title_gives_way_to_the_foreground_command() {
         "{shown:?}"
     );
     let fallback = worker.display_title.clone();
-    assert_eq!(fallback, "sh · billing-service");
+    assert_eq!(fallback, "bash · billing-service");
     worker.process_output(b"\x1b]2;main.rs - VIM\x07".to_vec());
     assert_eq!(titles(&events), vec!["main.rs - VIM".to_owned()]);
     worker.process_output(format!("\x1b]2;cargo build {}\x07", canonical.display()).into_bytes());
@@ -691,7 +692,7 @@ fn a_recognized_agent_replaces_the_shells_title() {
     agent_sleep_fixture(&executable);
     let (mut worker, events) = capture_worker_for(LaunchRecipe {
         unset_environment: Default::default(),
-        program: "/bin/sh".into(),
+        program: "/bin/bash".into(),
         arguments: vec![
             "-c".into(),
             "printf ready; read line; exec \"$AGENT\" 10".into(),
@@ -722,8 +723,8 @@ fn a_recognized_agent_replaces_the_shells_title() {
     };
     // The shell's location title, which the agent never replaces.
     worker.process_output(format!("\x1b]2;{}\x07", working.display()).into_bytes());
-    assert_eq!(worker.display_title, "sh · casmi");
-    // As bash and zsh write it; `sh · casmi` still names the shell.
+    assert_eq!(worker.display_title, "bash · casmi");
+    // As bash and zsh write it; `bash · casmi` still names the shell.
     let located = format!("\x1b]2;marvin@fw16: {}\x07", working.display());
     worker.process_output(located.clone().into_bytes());
     worker.write_pty(b"start\n", "fixture input");
