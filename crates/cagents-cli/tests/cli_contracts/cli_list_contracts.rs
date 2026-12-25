@@ -1409,7 +1409,7 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
             Listing::Channels,
             "CHANNEL",
             "No channels",
-            "Fixture channel",
+            "/fixture    Fixture channel",
         ),
         (
             Listing::Automations,

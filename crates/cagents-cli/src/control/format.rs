@@ -685,6 +685,24 @@ mod tests {
     }
 
     #[test]
+    fn project_locations_strip_only_a_dot_git_component_and_shorten_home() {
+        let home = Some(Path::new("/home/me"));
+        let shown = |repository: &str| {
+            location_in(
+                cagents::workspace_model::primary_checkout(Path::new(repository)),
+                None,
+                home,
+            )
+        };
+        assert_eq!(shown("/tmp/atlas/.git"), "/tmp/atlas");
+        assert_eq!(shown("/home/me/atlas/.git"), "~/atlas");
+        assert_eq!(shown("/tmp/atlas.git"), "/tmp/atlas.git");
+        assert_eq!(shown("/home/me/atlas.git"), "~/atlas.git");
+        assert_eq!(shown("/tmp/nongit"), "/tmp/nongit");
+        assert_eq!(shown("/home/me/nongit"), "~/nongit");
+    }
+
+    #[test]
     fn hints_are_runnable_commands_in_one_line() {
         assert_eq!(hint::<&str>(&[]), "");
         assert_eq!(
