@@ -1620,35 +1620,43 @@ impl<'a> View<'a> {
             .size(design::ROW_ICON_SIZE)
             .into()
         };
-        let mut identity = vec![
-            glyph,
-            crate::ui_controls::FadeText::heading(worktree.label())
-                .width(Length::Shrink)
-                .into(),
-        ];
+        let mut marks: Vec<Element<'a, Action>> = Vec::new();
         let current = self.current == Some((project.id, worktree.id));
         if primary {
-            identity.push(mark(Icon::Home, "Main checkout"));
+            marks.push(mark(Icon::Home, "Main checkout"));
         }
         if current {
-            identity.push(crate::interaction::tooltip(
+            marks.push(crate::interaction::tooltip(
                 badge("Current", Tone::Themed(design::accent_color)),
                 "The worktree of the pane you were last in",
             ));
         }
         if worktree.detached {
-            identity.push(mark(Icon::Info, "Detached HEAD"));
+            marks.push(mark(Icon::Info, "Detached HEAD"));
         }
         if worktree.locked {
-            identity.push(mark(Icon::Lock, "Locked worktree"));
+            marks.push(mark(Icon::Lock, "Locked worktree"));
         }
-        identity.push(match indicators.pull_request {
-            Some(pr) => crate::ui_controls::fade_text(format!("#{} {}", pr.number, pr.title))
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .width(Length::Fill)
-                .into(),
-            None => widget::Space::new().width(Length::Fill).into(),
-        });
+        let branch: Element<'a, Action> = if marks.is_empty() {
+            crate::ui_controls::FadeText::heading(worktree.label()).into()
+        } else {
+            crate::ui_controls::trailing(
+                crate::ui_controls::FadeText::heading(worktree.label()),
+                widget::row::with_children(marks)
+                    .spacing(space::S)
+                    .align_y(Alignment::Center),
+                space::S,
+            )
+        };
+        let mut identity = vec![glyph, branch];
+        if let Some(pr) = indicators.pull_request {
+            identity.push(
+                crate::ui_controls::fade_text(format!("#{} {}", pr.number, pr.title))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
         // Keep the worktree's facts and actions pinned at the trailing edge
         // even when a long branch name fills a narrow pane.
         let mut title = vec![
@@ -2303,19 +2311,16 @@ fn worktree_path_label(project: &SidebarProject, worktree: &SidebarWorktree) -> 
         return None;
     }
     if let Ok(relative) = worktree.path.strip_prefix(folder) {
-        if let Some(standard) = relative.strip_prefix(".worktrees").ok().and_then(|rest| {
-            let mut components = rest.components();
-            let name = components.next()?.as_os_str().to_str()?;
-            components.next().is_none().then_some(name)
-        }) {
+        if let Ok(rest) = relative.strip_prefix(".worktrees") {
             let label = worktree.label();
-            if standard == label || standard == label.replace('/', "-") {
+            let slug = label.replace('/', "-");
+            if rest == std::path::Path::new(label) || rest == std::path::Path::new(&slug) {
                 return None;
             }
         }
         return Some(relative.display().to_string());
     }
-    Some(crate::ui_controls::display_path(&worktree.path))
+    Some(crate::ui_controls::display_path(&worktree.path).into_owned())
 }
 
 #[cfg(test)]

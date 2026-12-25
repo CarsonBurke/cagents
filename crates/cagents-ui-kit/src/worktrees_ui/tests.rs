@@ -1684,23 +1684,32 @@ fn a_worktree_with_only_untracked_files_shows_dirty_icon_and_label() {
 fn worktree_path_label_hides_standard_locations_and_highlights_custom_ones() {
     let primary = worktree("/src/acme-api", "main", 0);
     let standard = worktree("/src/acme-api/.worktrees/feat-search", "feat-search", 1);
-    let slugged = worktree("/src/acme-api/.worktrees/fix-cache-key", "fix/cache-key", 2);
-    let custom_inside = worktree("/src/acme-api/.worktrees/cache-key", "fix/cache-key", 3);
-    let external = worktree("/scratch/acme-hotfix", "hotfix/login", 4);
+    let nested_slashed = worktree("/src/acme-api/.worktrees/fix/cache-key", "fix/cache-key", 2);
+    let slugged = worktree("/src/acme-api/.worktrees/fix-cache-key", "fix/cache-key", 3);
+    let custom_inside = worktree("/src/acme-api/.worktrees/cache-key", "fix/cache-key", 4);
+    let external = worktree("/scratch/acme-hotfix", "hotfix/login", 5);
     let repo = project(
         "acme-api",
-        vec![primary, standard, slugged, custom_inside, external],
+        vec![
+            primary,
+            standard,
+            nested_slashed,
+            slugged,
+            custom_inside,
+            external,
+        ],
     );
 
     assert_eq!(worktree_path_label(&repo, &repo.worktrees[0]), None);
     assert_eq!(worktree_path_label(&repo, &repo.worktrees[1]), None);
     assert_eq!(worktree_path_label(&repo, &repo.worktrees[2]), None);
+    assert_eq!(worktree_path_label(&repo, &repo.worktrees[3]), None);
     assert_eq!(
-        worktree_path_label(&repo, &repo.worktrees[3]).as_deref(),
+        worktree_path_label(&repo, &repo.worktrees[4]).as_deref(),
         Some(".worktrees/cache-key")
     );
     assert_eq!(
-        worktree_path_label(&repo, &repo.worktrees[4]).as_deref(),
+        worktree_path_label(&repo, &repo.worktrees[5]).as_deref(),
         Some("/scratch/acme-hotfix")
     );
 }
@@ -1745,11 +1754,12 @@ fn long_branch_name_keeps_trailing_facts_and_menu_inside_narrow_row() {
         long_branch,
         1,
     );
-    wt.dirty = Some(crate::sidebar::DirtySummary {
-        staged: 0,
-        unstaged: 2,
-        untracked: 0,
-        conflicted: 0,
+    wt.apply_status(&crate::repository::StatusSnapshot {
+        dirty: crate::repository::DirtyState {
+            unstaged: 2,
+            ..Default::default()
+        },
+        ..Default::default()
     });
     let repo = project("acme-api", vec![worktree("/src/acme-api", "main", 0), wt]);
     let state = State::default();
@@ -1765,26 +1775,26 @@ fn long_branch_name_keeps_trailing_facts_and_menu_inside_narrow_row() {
         shortcuts: &shortcuts,
     };
     let action_name = format!("{long_branch} actions");
-    let action_bounds = |width: f32| {
-        crate::ui_controls::accessibility_probe::named_controls(
+    let control_rect = |width: f32, target: &str| {
+        crate::ui_controls::accessibility_probe::control_bounds(
             view.worktree(&repo, &repo.worktrees[1]),
             width,
         )
         .into_iter()
-        .find(|control| control.name == action_name)
-        .expect("worktree actions button is present")
-        .bounds
+        .find(|(name, _)| name == target)
+        .unwrap_or_else(|| panic!("missing {target:?} at width {width}"))
+        .1
     };
-    let wide = action_bounds(1200.0);
+    let wide_actions = control_rect(1200.0, &action_name);
     for width in [900.0, 420.0, 320.0] {
-        let narrow = action_bounds(width);
+        let narrow_actions = control_rect(width, &action_name);
         assert!(
-            narrow.x >= 0.0 && narrow.x + narrow.width <= width + 0.5,
-            "{width}: actions button left row bounds: {narrow:?}"
+            narrow_actions.x >= 0.0 && narrow_actions.x + narrow_actions.width <= width + 0.5,
+            "{width}: actions button left row bounds: {narrow_actions:?}"
         );
         assert!(
-            (narrow.width - wide.width).abs() < 0.5,
-            "{width}: actions button was cut to {narrow:?} from {wide:?}"
+            (narrow_actions.width - wide_actions.width).abs() < 0.5,
+            "{width}: actions button was cut to {narrow_actions:?} from {wide_actions:?}"
         );
     }
 }
