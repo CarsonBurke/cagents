@@ -933,8 +933,15 @@ pub(super) fn conflict_strip<'a>(
     let count = conflicts.whole.len();
     let within = conflicts.at(line);
     let said = match (within, count, conflicts.broken.first()) {
-        (Some(index), ..) => format!("Conflict {} of {count}", index + 1),
-        (None, 0, None) => "No conflict markers in this file".to_owned(),
+        (Some(index), ..) => format!(
+            "Conflict {} of {count}, from line {}",
+            index + 1,
+            conflicts.whole[index].lines.start + 1
+        ),
+        (None, 0, None) => {
+            "No conflict markers found. Check that the file has what you want from both sides."
+                .to_owned()
+        }
         (None, 0, Some(broken)) => format!(
             "Line {} has a conflict marker without its counterpart. Edit it by hand.",
             broken + 1
@@ -1000,10 +1007,10 @@ pub(super) fn conflict_strip<'a>(
                 .compact()
                 .description("Stage the file as it is now")
                 .on_press_maybe(
-                    runtime
-                        .selected_staging_selection(true)
-                        .is_some()
-                        .then_some(RepositoryAction::StageSelected { card, stage: true }),
+                    // Staging a file that is gone would delete it.
+                    (!runtime.deleted_on_disk()
+                        && runtime.selected_staging_selection(true).is_some())
+                    .then_some(RepositoryAction::StageSelected { card, stage: true }),
                 )
                 .into()
         });

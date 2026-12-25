@@ -17,7 +17,7 @@ pub enum KeptLines {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Conflicted {
     /// With its markers.
-    lines: Range<usize>,
+    pub(super) lines: Range<usize>,
     upper: Range<usize>,
     lower: Range<usize>,
     /// What the markers call the two sides, which may be nothing.
@@ -35,6 +35,8 @@ pub(super) struct Conflicts {
 
 struct Open {
     start: usize,
+    /// How long its markers are, which an attribute can change.
+    width: usize,
     upper: String,
     base: Option<usize>,
     separator: Option<usize>,
@@ -43,10 +45,16 @@ struct Open {
     unclear: bool,
 }
 
-/// What follows `mark` where `line` starts with exactly that marker.
-fn marker<'a>(line: &'a str, mark: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(mark)?;
-    (rest.is_empty() || rest.starts_with(' ')).then(|| rest.trim())
+/// The length of Git's markers where nothing sets another.
+const USUAL_WIDTH: usize = 7;
+
+/// How long the marker of `mark`s that `line` starts with is, and what follows
+/// it.
+fn marker(line: &str, mark: char) -> Option<(usize, &str)> {
+    let rest = line.trim_start_matches(mark);
+    let width = line.len() - rest.len();
+    (width >= USUAL_WIDTH && (rest.is_empty() || rest.starts_with(' ')))
+        .then(|| (width, rest.trim()))
 }
 
 impl Conflicts {
@@ -63,16 +71,24 @@ impl Conflicts {
     }
 
     fn read_line(&mut self, open: &mut Option<Open>, number: usize, line: &str) {
-        if let Some(name) = marker(line, "<<<<<<<") {
+        // Longer markers inside a conflict are those of one Git met while
+        // merging the bases, and part of its text.
+        let width = open.as_ref().map(|open| open.width);
+        if let Some((width, name)) =
+            marker(line, '<').filter(|(own, _)| width.is_none_or(|width| *own <= width))
+        {
             let unclosed = open.replace(Open {
                 start: number,
+                width,
                 upper: name.to_owned(),
                 base: None,
                 separator: None,
                 unclear: false,
             });
             self.broken.extend(unclosed.map(|open| open.start));
-        } else if let Some(name) = marker(line, ">>>>>>>") {
+        } else if let Some((_, name)) =
+            marker(line, '>').filter(|(own, _)| *own == width.unwrap_or(USUAL_WIDTH))
+        {
             match open.take() {
                 Some(Open {
                     start,
@@ -80,6 +96,7 @@ impl Conflicts {
                     base,
                     separator: Some(separator),
                     unclear: false,
+                    ..
                 }) => self.whole.push(Conflicted {
                     lines: start..number + 1,
                     upper: start + 1..base.unwrap_or(separator),
@@ -90,9 +107,9 @@ impl Conflicts {
                 None => self.broken.push(number),
             }
         } else if let Some(open) = open {
-            if line == "=======" {
+            if marker(line, '=') == Some((open.width, "")) {
                 open.unclear |= open.separator.replace(number).is_some();
-            } else if marker(line, "|||||||").is_some() {
+            } else if marker(line, '|').is_some_and(|(own, _)| own == open.width) {
                 open.unclear |= open.separator.is_some() || open.base.replace(number).is_some();
             }
         }
@@ -229,13 +246,17 @@ impl RepositoryRuntime {
         };
         // Any other conflict is over the file and not its lines, and leaves no
         // markers in it.
-        matches!(self.subject_file()?.status.as_deref(), Some("UU" | "AA")).then_some(document)
+        matches!(
+            self.subject_file()?.status.as_deref(),
+            Some("UU" | "AA" | "AU" | "UA")
+        )
+        .then_some(document)
     }
 
     /// The conflicts of the text on screen, with the text's revision and the
     /// caret's line.
     pub(super) fn shown_conflicts(&self) -> Option<(Arc<Conflicts>, u64, usize)> {
-        if !self.editable_surface_visible() {
+        if !self.editable_surface_visible() || self.current_disk_comparison().is_some() {
             return None;
         }
         let document = self.conflicted_document()?;
@@ -410,8 +431,24 @@ mod tests {
             (nested.broken.as_slice(), nested.whole.len()),
             (&[0][..], 1)
         );
-        // A heading's underline, and longer or shorter runs, are text.
-        assert!(read("Title\n=======\n<<<<<<<<\n<<<<<<\n>>>>>>>x\n").is_empty());
+        // A heading's underline, quotes, and shorter runs are text.
+        assert!(read("Title\n=======\n>>>>>>>> said\n<<<<<<\n>>>>>>>x\n").is_empty());
+        // Markers of another length, around ones of the usual length.
+        let wide = read("<<<<<<<<< a\n1\n=======\n2\n=========\n3\n>>>>>>> x\n>>>>>>>>> b\n");
+        assert_eq!(wide.broken, Vec::<usize>::new());
+        assert_eq!(
+            (&wide.whole[0].upper, &wide.whole[0].lower),
+            (&(1..4), &(5..7))
+        );
+        // A conflict met while merging the bases is text of this one's base.
+        let base = read(
+            "<<<<<<< a\n1\n||||||| base\n<<<<<<<<< x\n2\n=========\n3\n>>>>>>>>> y\n=======\n4\n>>>>>>> b\n",
+        );
+        assert_eq!(base.broken, Vec::<usize>::new());
+        assert_eq!(
+            (&base.whole[0].upper, &base.whole[0].lower),
+            (&(1..2), &(9..10))
+        );
     }
 
     #[test]
