@@ -26,7 +26,7 @@ fn a_created_job_is_described_and_runs_next_at_its_time() {
     let mut schedule = Schedule::default();
     let job = create(&mut schedule, "*/5  * * * *", true);
     assert_eq!(job.cron, "*/5 * * * *");
-    assert_eq!(job.description, "Every 5 minutes");
+    assert_eq!(job.description, "Every 5 min");
     assert_eq!(job.id.len(), 8);
     assert!(!job.durable);
     let next = job.next_at.unwrap();
@@ -37,6 +37,22 @@ fn a_created_job_is_described_and_runs_next_at_its_time() {
     let once = create(&mut schedule, "0 0 1 1 *", false);
     assert_eq!(once.expires_at, None);
     assert_ne!(once.id, job.id);
+}
+
+#[test]
+fn a_job_is_described_by_when_it_really_runs() {
+    let mut schedule = Schedule::default();
+    for (cron, recurring, description) in [
+        // Minutes 0 and 45, not every 45 minutes.
+        ("*/45 * * * *", true, "*/45 * * * *"),
+        ("*/90 * * * *", true, "Every hour"),
+        ("0 */5 * * *", true, "0 */5 * * *"),
+        ("0 */2 * * *", true, "Every 2 h"),
+        ("30 14 * * *", false, "30 14 * * *"),
+    ] {
+        let job = create(&mut schedule, cron, recurring);
+        assert_eq!(job.description, description, "{cron}");
+    }
 }
 
 #[test]
@@ -382,7 +398,7 @@ mod service {
         },
         host::chat::tests::{attached_command, completion_wake_host, completion_wake_record},
         model::LaunchRecipe,
-        terminal_ipc::ServerResponse,
+        terminal_ipc::{ClientRequest, ServerResponse},
     };
     use serde_json::{Value, json};
     use std::{
@@ -1772,6 +1788,31 @@ mod service {
         assert!(fixture.schedule(&chat).is_empty());
         let reopened = store::Store::open(&fixture.directory.path().join(FILE_NAME)).unwrap();
         assert!(reopened.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_conversation_closed_to_be_resumed_keeps_its_schedule() {
+        let close = |reopens: bool| {
+            let fixture = Fixture::new();
+            let chat = fixture.chat(true, false);
+            let authority = fixture.authority(&chat);
+            request(&fixture.host, &authority, create("check")).unwrap();
+            let client = 17;
+            attached_command(&fixture.host, client, chat.id, Command::Refresh).unwrap();
+            if reopens {
+                fixture.host.client_standing().reopens(client, chat.id);
+            }
+            crate::host::chat::process(
+                &fixture.host,
+                client,
+                ClientRequest::ChatClose { chat_id: chat.id },
+            )
+            .unwrap();
+            fixture.tick();
+            fixture.schedule(&chat).jobs.len()
+        };
+        assert_eq!(close(true), 1, "the person can resume it after an update");
+        assert_eq!(close(false), 0, "a reader closed it for good");
     }
 
     #[test]

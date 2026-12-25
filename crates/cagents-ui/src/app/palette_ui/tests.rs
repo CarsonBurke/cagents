@@ -678,7 +678,8 @@ fn page_home_and_end_move_the_selection_without_wrapping() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     drop(app.update(Message::Palette(Action::Open)));
     let count = app.palette.matches.len();
-    assert!(count > 2 * PAGE, "the fixture offers pages of results");
+    let page = ROWS.page(RESULTS_HEIGHT);
+    assert!(count > 2 * page, "the fixture offers pages of results");
     let press = |app: &mut Cagents, key: keyboard::key::Named, modifiers: keyboard::Modifiers| {
         let event = super::super::tests::KeyPress::named(key)
             .modifiers(modifiers)
@@ -689,9 +690,9 @@ fn page_home_and_end_move_the_selection_without_wrapping() {
     use keyboard::key::Named;
     let none = keyboard::Modifiers::empty();
     assert_eq!(app.selected_palette_index(), Some(0));
-    assert_eq!(press(&mut app, Named::PageDown, none), Some(PAGE));
-    assert_eq!(press(&mut app, Named::PageDown, none), Some(2 * PAGE));
-    assert_eq!(press(&mut app, Named::PageUp, none), Some(PAGE));
+    assert_eq!(press(&mut app, Named::PageDown, none), Some(page));
+    assert_eq!(press(&mut app, Named::PageDown, none), Some(2 * page));
+    assert_eq!(press(&mut app, Named::PageUp, none), Some(page));
     assert_eq!(press(&mut app, Named::End, none), Some(count - 1));
     assert_eq!(
         press(&mut app, Named::PageDown, none),
@@ -1687,6 +1688,38 @@ fn held_palette_pane_action_refuses_deleting_workspaces_and_closing_projects() {
 }
 
 #[test]
+fn a_pane_or_workspace_chosen_during_a_save_says_to_wait() {
+    const WAIT: &str = "Wait for the file to finish saving, then try again.";
+    let (mut app, target, _) = inactive_palette_pane(false);
+    let focused = app.workspace.focused().unwrap();
+    let runtime = repository_widget::RepositoryRuntime::post_persist_failure_fixture(focused).0;
+    app.card_state_mut(focused).unwrap().kind = CardKind::Repository(runtime.descriptor.clone());
+    app.cards
+        .insert(focused, CardRuntime::Repository(Box::new(runtime)));
+    assert!(app.focused_repository_is_saving());
+    let recents = app.settings.palette_recents.clone();
+
+    drop(app.cycle_workspace(
+        crate::workspace::FocusDirection::Right,
+        keyboard::Modifiers::ALT,
+    ));
+    assert_eq!(
+        app.status.take().map(|notice| notice.message).as_deref(),
+        Some(WAIT)
+    );
+
+    drop(app.update(Message::Palette(Action::Open)));
+    drop(app.update(Message::Palette(Action::Query("@held pane".into()))));
+    assert_eq!(app.palette.selected, Some(EntryIdentity::Pane(target)));
+    drop(app.update(Message::Palette(Action::Submit)));
+
+    assert!(app.palette.is_open(), "the choice can be made again");
+    assert_eq!(app.palette_refusal(), Some(WAIT));
+    assert_eq!(app.workspace.focused(), Some(focused));
+    assert_eq!(app.settings.palette_recents, recents);
+}
+
+#[test]
 fn captured_pane_focus_refuses_a_closed_target_and_a_modal() {
     let mut app = settings_focus_fixture();
     let focused = app.workspace.focused();
@@ -2238,6 +2271,37 @@ fn keyboard_selection_refuses_a_removed_pane_and_a_replaced_workspace_path() {
             Some("That palette result is no longer available. Choose another result.")
         );
     }
+}
+
+#[test]
+fn a_highlighted_channel_stays_highlighted_when_its_checkout_is_first_read() {
+    use crate::{model::WorktreeId, sidebar::SidebarWorktree};
+
+    let (mut app, _, ids) = super::super::sidebar_selection_ui::tests::fixture();
+    Arc::make_mut(&mut app.durable).channels[0].checkout = Some("/selection-project/work".into());
+    app.refresh_sidebar_channels();
+    drop(app.update(Message::Palette(Action::Query("#Channel 0".into()))));
+    assert!(app.selected_palette_index().is_some());
+
+    app.sidebar_model.projects.last_mut().unwrap().worktrees = [
+        ("/selection-project", "main"),
+        ("/selection-project/work", "work"),
+    ]
+    .map(|(path, branch)| {
+        SidebarWorktree::from_durable(WorktreeId::new(), path.into(), Some(branch.into()))
+    })
+    .into();
+    app.refresh_sidebar_channels();
+    app.refresh_palette();
+
+    let index = app
+        .selected_palette_index()
+        .expect("the channel is still highlighted");
+    assert!(matches!(
+        &app.palette.results().nth(index).unwrap().message,
+        Message::Sidebar(SidebarAction::ActivateRow(activation))
+            if activation.row() == SelectionRow::Channel(ids[0])
+    ));
 }
 
 #[test]

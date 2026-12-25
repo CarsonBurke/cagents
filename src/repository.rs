@@ -18,6 +18,9 @@ pub use isolated_git::IsolatedGitChild;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use managed_worktrees::{isolated_git_test, retained_managed_fixture_directory};
+#[cfg(feature = "host")]
+pub use missing_worktree::may_be_disconnected;
+pub use missing_worktree::{MissingWorktree, RecordedWork};
 mod operation_store;
 mod parse;
 #[cfg(target_os = "macos")]
@@ -60,13 +63,15 @@ use worktree_journal::{
     WorktreeJournal, canonical_future_path, canonical_managed_directory,
     destination_within_managed_root, inherited_worktree_lease, journal_identity,
 };
-#[cfg(feature = "ui")]
-use worktree_journal::{lease_file_identity, lock_worktree_lease, open_worktree_lease};
+#[cfg(any(feature = "ui", feature = "host"))]
+use worktree_journal::{
+    is_recorded_lease, lease_file_identity, lock_worktree_lease, open_worktree_lease,
+};
 mod private_index;
 pub use private_index::{IndexCopy, PrivateIndexes};
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 mod stale_worktree_lock;
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 pub use stale_worktree_lock::WorktreeLockStatus;
 mod stashed_work;
 mod worktree_setup_intent;
@@ -90,7 +95,9 @@ use std::{
 mod complete_inventory;
 mod created_base;
 mod default_branch;
-pub use default_branch::is_ref_of_branch;
+pub use default_branch::{KEEPING_REFS, is_ref_of_branch};
+pub mod conflict;
+pub use conflict::{Conflict, ConflictSide, IndexVersion, ResolveConflictRequest, ShownConflict};
 mod discard_checkout;
 pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
@@ -1794,6 +1801,10 @@ pub enum DiffContent {
         ours: DiffSide,
         theirs: DiffSide,
         worktree: DiffSide,
+        /// What choosing a side takes, read before the sides. `None` when it
+        /// couldn't be read, or from a device that predates it.
+        #[serde(default)]
+        conflict: Option<Box<Conflict>>,
     },
 }
 
@@ -2810,6 +2821,10 @@ pub enum RepositoryError {
     /// reviewing. The private ref now names `actual`; nothing else moved.
     #[error("pull request head moved from {expected} to {actual}")]
     PullRequestHeadMoved { expected: Oid, actual: Oid },
+    /// A new worktree would need the record of a missing one gone that may
+    /// hold work, in words for the person who asked.
+    #[error("{0}")]
+    ReplacesWork(String),
     /// An editor pane's file could not be read or saved, in words for the
     /// person who asked.
     #[error("{0}")]

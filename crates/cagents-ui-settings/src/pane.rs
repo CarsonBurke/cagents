@@ -463,6 +463,20 @@ fn trust_settings<'a>(
     settings
 }
 
+/// `setting`, which the daemon reads from the settings of the computer it runs
+/// on. A window that works with `device` can't change it there, so it says
+/// where to.
+fn daemon_setting<'a>(setting: Setting<'a, Action>, device: Option<&str>) -> Setting<'a, Action> {
+    match device {
+        Some(device) => setting.set_elsewhere(chosen_on(device)),
+        None => setting,
+    }
+}
+
+fn chosen_on(device: &str) -> String {
+    format!("Chosen on {device}")
+}
+
 /// The switch for one experiment, saying when it waits for a restart.
 fn experiment_setting<'a>(
     experiment: settings::Experiment,
@@ -585,6 +599,8 @@ pub struct SettingsContext<'a> {
     pub active_layout: Option<&'a [LayoutKey]>,
     pub conflict_layout: ConflictLayout,
     pub device: Option<&'a str>,
+    /// After how many days `device` calls work stale, once it has said.
+    pub device_stale_after_days: Option<u16>,
     pub accounts: Vec<(agent::Provider, Vec<DefaultChoice>)>,
     /// Every provider, in the order the app lists them, and how it stands.
     pub providers: Vec<(agent::Provider, Cow<'a, str>)>,
@@ -693,12 +709,15 @@ fn settings_category_controls<'a>(
                             draft.notifications.get(Field::MessagePreviews),
                         )
                         .keywords("show message previews message_previews"),
-                        toggle(
-                            SettingsField::NotifyMergedWorktrees,
-                            "Such as uncommitted changes or an ignored .env file. Nothing is deleted.",
-                            draft.notify_merged_worktrees,
-                        )
-                        .keywords("notify about merged worktrees merged_worktrees notify_merged_worktrees delete"),
+                        daemon_setting(
+                            toggle(
+                                SettingsField::NotifyMergedWorktrees,
+                                "Such as uncommitted changes or an ignored .env file. Nothing is deleted.",
+                                draft.notify_merged_worktrees,
+                            )
+                            .keywords("notify about merged worktrees merged_worktrees notify_merged_worktrees delete"),
+                            context.device,
+                        ),
                     ],
                 ),
                 settings_group(
@@ -870,10 +889,10 @@ vec![settings_group("", "", fields),            settings_group(
                 .map(|(provider, choices)| default_account_choice(*provider, choices))
                 .collect();
             // The choices say the rest. That a chosen account is not used
-            // strictly shows nowhere else, and matters once there are others
-            // to stand in for it.
+            // strictly, and where one is, shows nowhere else, and matters
+            // once there are others to stand in for it.
             let explanation = if context.accounts.iter().any(|(_, choices)| choices.len() > 1) {
-                "When the account you choose runs out, another stands in until it’s back."
+                "When the account you choose runs out, work moves to another. To keep a project on one account, open the project, then Accounts, and choose “Use for … only” in the account’s menu."
             } else {
                 ""
             };
@@ -952,6 +971,14 @@ vec![settings_group("", "", fields),            settings_group(
                     .map(|mode| (mode.label(), mode.key(), draft.sidebar_worktrees == mode)),
             )
             .keywords("checkouts in sidebar sidebar_worktrees");
+            let stale_after = setting_amount(
+                "Without a commit, a changed file or an agent working on it.",
+                &draft.work_stale_after_days,
+                "days",
+                SettingsField::WorkStaleAfterDays,
+                invalid,
+            )
+            .keywords("stale after (days) work_stale_after_days");
             vec![
                 settings_group(
                     "New channels and worktrees",
@@ -964,13 +991,16 @@ vec![settings_group("", "", fields),            settings_group(
                             draft.default_worktree_pane,
                         )
                         .keywords("default worktree pane native chat default_worktree_pane"),
-                        setting_input(
-                            "A folder inside the project, or a full path. Each worktree gets its own folder there.",
-                            &draft.managed_worktree_directory,
-                            SettingsField::ManagedWorktreeDirectory,
-                            invalid,
-                        )
-                        .keywords("managed worktree directory location managed_worktree_directory"),
+                        daemon_setting(
+                            setting_input(
+                                "A folder inside the project, or a full path. Each worktree gets its own folder there.",
+                                &draft.managed_worktree_directory,
+                                SettingsField::ManagedWorktreeDirectory,
+                                invalid,
+                            )
+                            .keywords("managed worktree directory location managed_worktree_directory"),
+                            context.device,
+                        ),
                         settings_choice(
                             "",
                             SettingsField::WorktreeSort,
@@ -996,19 +1026,33 @@ vec![settings_group("", "", fields),            settings_group(
                     )
                     .collect(),
                 ),
-                settings_group("Trust", "", trust_settings(draft, &context.project_trust)),
+                settings_group(
+                    "Trust",
+                    "",
+                    match context.device {
+                        // One line for the switch and the projects under it.
+                        Some(_) => trust_settings(draft, &[])
+                            .into_iter()
+                            .map(|setting| {
+                                daemon_setting(setting, context.device)
+                                    .keywords("trusted projects project_trust")
+                            })
+                            .collect(),
+                        None => trust_settings(draft, &context.project_trust),
+                    },
+                ),
                 settings_group(
                     "Work",
                     "",
                     vec![
-                        setting_amount(
-                            "Without a commit, a changed file or an agent working on it.",
-                            &draft.work_stale_after_days,
-                            "days",
-                            SettingsField::WorkStaleAfterDays,
-                            invalid,
-                        )
-                        .keywords("stale after (days) work_stale_after_days"),
+                        match context.device.zip(context.device_stale_after_days) {
+                            Some((device, days)) => stale_after.set_elsewhere(format!(
+                                "{days} {}. {}",
+                                if days == 1 { "day" } else { "days" },
+                                chosen_on(device)
+                            )),
+                            None => daemon_setting(stale_after, context.device),
+                        },
                         toggle(
                             SettingsField::CandidatesEnabled,
                             "Work that agents hand you to review before it becomes a pull request.",
@@ -1019,12 +1063,15 @@ vec![settings_group("", "", fields),            settings_group(
                     .into_iter()
                     // Only Linux can say that no other program uses a folder.
                     .chain(cfg!(target_os = "linux").then(|| {
-                        toggle(
-                            SettingsField::DeleteFinishedWorktrees,
-                            "A day after its pull request merged, if it holds no unsaved work and nothing in cagents uses it. Its branch stays.",
-                            draft.delete_finished_worktrees,
+                        daemon_setting(
+                            toggle(
+                                SettingsField::DeleteFinishedWorktrees,
+                                "A day after its pull request merged, if it holds no unsaved work and nothing in cagents uses it. Its branch stays.",
+                                draft.delete_finished_worktrees,
+                            )
+                            .keywords("clean up cleanup merged landed remove disk space automatic delete_finished_worktrees"),
+                            context.device,
                         )
-                        .keywords("clean up cleanup merged landed remove disk space automatic delete_finished_worktrees")
                     }))
                     .collect(),
                 ),
@@ -1032,24 +1079,30 @@ vec![settings_group("", "", fields),            settings_group(
                     "Commits",
                     "",
                     vec![
-                        toggle(
-                            SettingsField::CreditCagentsInCommits,
-                            "Adds a Co-authored-by line, from an agent’s next start. Your own commits don’t change. Needs Git 2.54.",
-                            draft.credit_cagents_in_commits,
-                        )
-                        .keywords("co-author coauthor attribution trailer git commit credit_cagents_in_commits"),
+                        daemon_setting(
+                            toggle(
+                                SettingsField::CreditCagentsInCommits,
+                                "Adds a Co-authored-by line, from an agent’s next start. Your own commits don’t change. Needs Git 2.54.",
+                                draft.credit_cagents_in_commits,
+                            )
+                            .keywords("co-author coauthor attribution trailer git commit credit_cagents_in_commits"),
+                            context.device,
+                        ),
                     ],
                 ),
                 settings_group(
                     "Pull requests",
                     "",
                     vec![
-                        toggle(
-                            SettingsField::SendProblemsBack,
-                            "When it conflicts, fails a check or is refused by a reviewer. Counts against your usage limit. Only for work started from the command line or your phone.",
-                            draft.send_problems_back,
-                        )
-                        .keywords("PR merge conflict failed check CI review changes requested send_problems_back"),
+                        daemon_setting(
+                            toggle(
+                                SettingsField::SendProblemsBack,
+                                "When it conflicts, fails a check or is refused by a reviewer. Counts against your usage limit. Only for work started from the command line or your phone.",
+                                draft.send_problems_back,
+                            )
+                            .keywords("PR merge conflict failed check CI review changes requested send_problems_back"),
+                            context.device,
+                        ),
                     ],
                 ),
             ]
@@ -1070,15 +1123,21 @@ vec![settings_group("", "", fields),            settings_group(
             )
             .keywords("general confirmations confirm don't ask again"),
             settings_group(
-                "When this computer restarts",
+                match context.device {
+                    Some(_) => "After a restart",
+                    None => "When this computer restarts",
+                },
                 "",
                 vec![
-                    toggle(
-                        SettingsField::ResumeSessionsAfterReboot,
-                        "They wait for your next message.",
-                        draft.resume_sessions_after_reboot,
-                    )
-                    .keywords("resume sessions when this computer starts restarts reboot boot headless resume_sessions_after_reboot"),
+                    daemon_setting(
+                        toggle(
+                            SettingsField::ResumeSessionsAfterReboot,
+                            "They wait for your next message. Agents cut off in a task from another agent, the command line or a phone go on by themselves, even when this is off. Agent apps in terminals, such as Claude Code, aren’t reopened.",
+                            draft.resume_sessions_after_reboot,
+                        )
+                        .keywords("resume sessions when this computer starts restarts reboot boot headless resume_sessions_after_reboot"),
+                        context.device,
+                    ),
                 ],
             )
             .keywords("general"),
@@ -1978,10 +2037,24 @@ fn settings_layout<'a>(
                     .into(),
             );
         }
-        let scope = if searching || category == SettingsCategory::Accounts {
-            format!(
-                "Preferences are saved on this computer. Default accounts and sign-ins are on {device}."
-            )
+        // Said once for the rows that have nothing to press.
+        let chosen_there = format!(
+            "To change a setting that says \u{201c}{}\u{201d}, use cagents on {device} or its settings.toml.",
+            chosen_on(device)
+        );
+        let accounts =
+            "Preferences are saved on this computer. Default accounts and sign-ins are on";
+        let scope = if searching {
+            format!("{accounts} {device}. {chosen_there}")
+        } else if category == SettingsCategory::Accounts {
+            format!("{accounts} {device}.")
+        } else if matches!(
+            category,
+            SettingsCategory::General
+                | SettingsCategory::Projects
+                | SettingsCategory::Notifications
+        ) {
+            format!("{chosen_there} Other settings are saved on this computer.")
         } else {
             "Settings are saved on this computer.".into()
         };
@@ -3199,6 +3272,7 @@ mod keyboard_table_tests {
             active_layout: None,
             conflict_layout: ConflictLayout::Active,
             device: None,
+            device_stale_after_days: None,
             accounts: Vec::new(),
             providers: account::Account::REPORTED
                 .into_iter()
@@ -3490,6 +3564,26 @@ mod keyboard_table_tests {
                     "default accounts",
                     "Default accounts and sign-ins are on amd.",
                 ),
+                (
+                    SettingsCategory::General,
+                    "",
+                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                ),
+                (
+                    SettingsCategory::Projects,
+                    "",
+                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                ),
+                (
+                    SettingsCategory::Notifications,
+                    "",
+                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                ),
+                (
+                    SettingsCategory::Appearance,
+                    "send_problems_back",
+                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                ),
             ] {
                 let scope_is_visible = |device| {
                     laid_out_with(category, width, None, query, device)
@@ -3500,6 +3594,84 @@ mod keyboard_table_tests {
                 assert!(scope_is_visible(Some("amd")), "{category:?} at {width}");
                 assert!(!scope_is_visible(None), "{category:?} at {width}");
             }
+        }
+    }
+
+    /// What only the daemon reads is set on the computer it runs on, so a
+    /// device's window says where instead of offering a control, and a search
+    /// still finds it.
+    #[test]
+    fn a_device_window_says_where_what_its_daemon_reads_is_set() {
+        const CHOSEN: &str = "Chosen on amd";
+        for (category, key, lines) in [
+            (
+                SettingsCategory::Notifications,
+                "notify_merged_worktrees",
+                1,
+            ),
+            (SettingsCategory::General, "resume_sessions_after_reboot", 1),
+            (SettingsCategory::Projects, "managed_worktree_directory", 1),
+            (SettingsCategory::Projects, "trust_projects_in_chats", 1),
+            (SettingsCategory::Projects, "project_trust", 1),
+            (SettingsCategory::Projects, "work_stale_after_days", 1),
+            #[cfg(target_os = "linux")]
+            (SettingsCategory::Projects, "delete_finished_worktrees", 1),
+            (SettingsCategory::Projects, "credit_cagents_in_commits", 1),
+            (SettingsCategory::Projects, "send_problems_back", 1),
+            // The window reads these itself.
+            (SettingsCategory::Projects, "candidates_enabled", 0),
+            (SettingsCategory::Projects, "worktree_sort", 0),
+        ] {
+            let shown = |device| {
+                laid_out_with(category, 900.0, None, key, device)
+                    .1
+                    .iter()
+                    .filter(|(text, _)| text == CHOSEN)
+                    .count()
+            };
+            assert_eq!(shown(Some("amd")), lines, "{key}");
+            assert_eq!(shown(None), 0, "{key}");
+        }
+    }
+
+    /// A device says after how long it calls work stale, so its window shows
+    /// that rather than this computer's own number.
+    #[test]
+    fn a_device_window_shows_when_the_device_calls_work_stale() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        for (days, expected) in [(1, "1 day. Chosen on amd"), (30, "30 days. Chosen on amd")] {
+            let mut context = test_context(&invalid, DictationSettings::default());
+            context.device = Some("amd");
+            context.device_stale_after_days = Some(days);
+            let work =
+                settings_category_controls(SettingsCategory::Projects, &draft, &context, false)
+                    .into_iter()
+                    .find(|group| group.title() == "Work")
+                    .unwrap();
+            let found = laid_out_group(work);
+            assert!(
+                found.1.iter().any(|(text, _)| text == expected),
+                "{:?}",
+                found.1
+            );
+        }
+    }
+
+    /// Reopened chats wait, while an agent cut off in a task it was given goes
+    /// on whether they are reopened or not.
+    #[test]
+    fn reopening_says_which_agents_go_on_and_which_stay_closed() {
+        let said = laid_out(SettingsCategory::General, 900.0).1;
+        for words in [
+            "wait for your next message",
+            "go on by themselves, even when this is off",
+            "Agent apps in terminals, such as Claude Code, aren’t reopened",
+        ] {
+            assert!(
+                said.iter().any(|(text, _)| text.contains(words)),
+                "{words:?} is not said: {said:?}"
+            );
         }
     }
 
@@ -3871,8 +4043,9 @@ mod keyboard_table_tests {
         }
     }
 
-    /// The choices speak for themselves, so the page says only that another
-    /// account stands in for a chosen one, once there is another. A search
+    /// The choices speak for themselves, so the page says only that work moves
+    /// on from a chosen account, and where to keep it on one, once there is
+    /// another. A search
     /// for what it no longer says still finds each row.
     #[test]
     fn default_accounts_say_only_what_the_choices_cannot() {
@@ -3908,7 +4081,7 @@ mod keyboard_table_tests {
         context.accounts = vec![(agent::Provider::Claude, choices(2))];
         assert_eq!(
             detail(&context),
-            "When the account you choose runs out, another stands in until it’s back."
+            "When the account you choose runs out, work moves to another. To keep a project on one account, open the project, then Accounts, and choose “Use for … only” in the account’s menu."
         );
         for query in [
             "automatic",

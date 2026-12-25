@@ -94,8 +94,7 @@ fn turns_stopped_by_updates() -> HashSet<String> {
 /// The step that shows context a hook added for the model, whichever
 /// provider ran the hook.
 pub(crate) const HOOK_CONTEXT: &str = "Hook context";
-/// The name of the step that replaces a conversation's context with a summary.
-pub(crate) const COMPACT_CONTEXT: &str = "Compact context";
+pub(crate) use crate::chat::COMPACT_CONTEXT;
 
 /// Why a follow-up doesn't stop a turn: the stop could reach the message
 /// instead, which starts by itself.
@@ -991,6 +990,18 @@ pub trait Adapter: Send {
         StoppedContinuity::None
     }
 
+    /// The permission mode the person last chose, where the provider hasn't
+    /// shown it. It may have taken it all the same.
+    fn unanswered_permission_mode(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the provider may begin work by itself as soon as the
+    /// conversation is opened again, or could for all that is known.
+    fn may_begin_by_itself(&self) -> bool {
+        false
+    }
+
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
     fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}
@@ -1013,6 +1024,12 @@ pub trait Adapter: Send {
     /// the turn it is for.
     fn held_stop(&self) -> HeldStop {
         HeldStop::None
+    }
+    /// Whether a turn is under way that no interrupt was sent for. A provider
+    /// that starts turns by itself can start one as the turn that closing
+    /// interrupted ends, and closing then interrupts that one too.
+    fn unstopped_turn_runs(&self) -> bool {
+        false
     }
     /// Whether a settled turn's outcome still waits on a provider reply, such
     /// as the acknowledgement of an interrupt sent before its result arrived.
@@ -1073,8 +1090,12 @@ pub trait Adapter: Send {
         self.command(Command::Interrupt)
     }
 
-    /// The daemon's own interrupt, for an update. Closing a chat sends
-    /// [`Command::Interrupt`] itself.
+    /// The interrupt that closing the chat sends.
+    fn interrupt_for_close(&mut self) -> Result<Step, String> {
+        self.command(Command::Interrupt)
+    }
+
+    /// The daemon's own interrupt, for an update.
     fn interrupt_for_daemon(&mut self) -> Result<Step, String> {
         self.command(Command::Interrupt)
     }

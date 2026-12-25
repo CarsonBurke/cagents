@@ -671,6 +671,8 @@ pub enum FocusStep {
     Next,
     /// As Shift+Tab does: back from the focused stop, round to the last.
     Previous,
+    /// To the last stop.
+    Last,
 }
 
 /// Whether an operation's walk is inside `scope`: a container calls
@@ -794,7 +796,7 @@ pub fn focus_within<T: Send + 'static>(scope: widget::Id, step: FocusStep) -> ic
             };
             let target = match (self.step, self.focused) {
                 (FocusStep::First, _) | (FocusStep::Next, None) => 0,
-                (FocusStep::Previous, None) => last,
+                (FocusStep::Last, _) | (FocusStep::Previous, None) => last,
                 (FocusStep::Next, Some(focused)) => (focused + 1) % self.total,
                 (FocusStep::Previous, Some(focused)) => (focused + last) % self.total,
             };
