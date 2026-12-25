@@ -652,6 +652,27 @@ class CodexToolRowsFixture(unittest.TestCase):
                 "threadId": restored.thread}}, home)
             self.assertEqual(resumed["result"]["reasoningEffort"], "low")
 
+    def test_chosen_permissions_are_kept_for_a_resumed_thread(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            scenario = PEER["Scenario"]()
+            [started] = scenario.request({"id": 1, "method": "thread/start", "params": {}}, home)
+            self.assertEqual(started["result"]["sandbox"], {"type": "readOnly"})
+            chosen = {"approvalPolicy": "never", "sandboxPolicy": {"type": "workspaceWrite"}}
+            self.assertEqual(
+                scenario.request({"id": 2, "method": "thread/settings/update",
+                                  "params": {"threadId": scenario.thread, **chosen}}, home),
+                [{"id": 2, "result": {}},
+                 {"method": "thread/settings/updated", "params": {
+                     "threadId": scenario.thread, "threadSettings": {
+                         **chosen, "model": scenario.model, "effort": scenario.reasoning}}}])
+            restored = PEER["Scenario"]()
+            restored.restore(scenario.state())
+            [resumed] = restored.request({"id": 3, "method": "thread/resume", "params": {
+                "threadId": restored.thread}}, home)
+            self.assertEqual(resumed["result"]["approvalPolicy"], "never")
+            self.assertEqual(resumed["result"]["sandbox"], {"type": "workspaceWrite"})
+
     def test_a_configured_model_is_what_runs_though_model_list_flags_another(self):
         import json
         catalog = {"data": [{"model": "offline-mini", "isDefault": True},
