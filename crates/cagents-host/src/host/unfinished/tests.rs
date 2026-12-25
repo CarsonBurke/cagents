@@ -691,6 +691,11 @@ fn what_nobody_went_back_to_is_forgotten_after_a_month() {
     let day = 24 * 60 * 60 * 1000;
     assert_eq!(store.load(NOW + 29 * day).unwrap().len(), 1);
     assert_eq!(store.load(NOW + 31 * day).unwrap().len(), 0);
+    // A start only passes over it, so that it doesn't wait for the disk.
+    assert_eq!(on_disk(&path, "unfinished"), 1);
+    drop(store);
+    drop(Handle::at(&path).unwrap());
+    assert_eq!(on_disk(&path, "unfinished"), 0);
 }
 
 /// A daemon restart keeps what each chat was asked and said.

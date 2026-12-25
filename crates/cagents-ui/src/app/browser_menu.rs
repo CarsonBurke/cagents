@@ -596,17 +596,14 @@ impl Cagents {
                         link.map_or_else(Task::none, |url| self.open_external_url(url))
                     }
                     Entry::CopyLink | Entry::CopyImage => {
-                        match if entry == Entry::CopyLink {
-                            link
+                        let (url, copied) = if entry == Entry::CopyLink {
+                            (link, "Copied link")
                         } else {
-                            image
-                        } {
-                            Some(url) => {
-                                chat_ui::invalidate_copy_intent();
-                                iced::clipboard::write(url.to_string()).map(cosmic::Action::App)
-                            }
-                            None => Task::none(),
-                        }
+                            (image, "Copied image link")
+                        };
+                        url.map_or_else(Task::none, |url| {
+                            chat_ui::copy_saying(url.to_string(), copied)
+                        })
                     }
                     Entry::Cut | Entry::Copy | Entry::Paste | Entry::SelectAll => Task::none(),
                 };

@@ -147,6 +147,22 @@ fn has_metadata(db: &Connection) -> Result<bool, String> {
     .map_err(|e| e.to_string())
 }
 
+fn in_wal_mode(db: &Connection) -> Result<bool, String> {
+    let mode: String = db
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    Ok(mode.eq_ignore_ascii_case("wal"))
+}
+
+/// Whether opening the store needs nothing in it changed or added.
+fn is_current(db: &Connection, version: u32, layout: AdmittedLayout) -> Result<bool, String> {
+    Ok(version == SCHEMA_VERSION
+        && layout == AdmittedLayout::Complete
+        && in_wal_mode(db)?
+        && has_metadata(db)?
+        && super::command_rollback::has_no_custody(db)?)
+}
+
 fn open_existing(path: &Path) -> Result<(Connection, i64), String> {
     reject_unjournaled_layout(path)?;
     // A read transaction pins rollback-journal inspection until writer
@@ -158,6 +174,7 @@ fn open_existing(path: &Path) -> Result<(Connection, i64), String> {
     // Every admitted published layout remains exact after later migrations.
     // Refuse damage before opening a writer can recreate missing objects.
     let admitted_layout = require_openable(&inspected)?;
+    let current = is_current(&pin, inspected.version, admitted_layout)?;
     checkpoint("inspected")?;
     let mut db = connect(path, false)?;
     // SQLite silently falls back to read-only when opening a 0o400 database
@@ -185,16 +202,24 @@ fn open_existing(path: &Path) -> Result<(Connection, i64), String> {
     {
         return Err("SQLite synchronous mode could not be set to FULL".into());
     }
+    if current {
+        // All that is written then is which build opens the store. A power cut
+        // may undo it: the next commit that waits for the disk takes it along,
+        // so whatever this build wrote is there only with it. A start that
+        // waited for a busy disk here would keep everyone waiting.
+        db.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(|e| e.to_string())?;
+    }
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     if inspect(&tx)? != inspected {
         return Err("workspace registry changed during admission".into());
     }
-    let journal: String = tx
-        .pragma_query_value(None, "journal_mode", |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    let convert = !journal.eq_ignore_ascii_case("wal");
+    if current && !is_current(&tx, inspected.version, admitted_layout)? {
+        return Err("workspace registry changed during admission".into());
+    }
+    let convert = !in_wal_mode(&tx)?;
     if convert {
         // Reserved writer ownership precedes releasing the reader. Once a
         // write takes EXCLUSIVE, exclusive locking retains that database lock
@@ -205,12 +230,7 @@ fn open_existing(path: &Path) -> Result<(Connection, i64), String> {
     pin.commit().map_err(|e| e.to_string())?;
     drop(reader);
     checkpoint("admitted")?;
-    let fast_current = !convert
-        && inspected.version == SCHEMA_VERSION
-        && admitted_layout == AdmittedLayout::Complete
-        && has_metadata(&tx)?
-        && super::command_rollback::has_no_custody(&tx)?;
-    let mut cookie = if fast_current {
+    let mut cookie = if current {
         inspected.cookie
     } else {
         super::migrate_through(&tx, inspected.version, SCHEMA_VERSION)?;
@@ -241,6 +261,10 @@ fn open_existing(path: &Path) -> Result<(Connection, i64), String> {
             .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
+    if current {
+        db.pragma_update(None, "synchronous", "FULL")
+            .map_err(|e| e.to_string())?;
+    }
     if let Some(build) = other {
         tracing::info!(%build, "another build of cagents had the workspace registry last");
     }

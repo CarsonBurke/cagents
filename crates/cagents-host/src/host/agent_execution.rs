@@ -1591,11 +1591,16 @@ fn start_with_interrupt(
         created: true,
     };
     // Ends a run that can't go on with the turn it was cut off in.
+    let agent_id = agent.id;
     let give_up = |chat: Option<&chat::Session>, error: String| {
         if cut_off
             && let Some(chat) = chat
-            && settle_cut_turn(host, &registry, id, chat, CutTurn::Over)
+            && matches!(
+                settle_cut_turn(host, &registry, id, chat, CutTurn::Over),
+                Ok(true)
+            )
         {
+            host.execution().reopening_ended(agent_id);
             return Ok((Start::Sent { resumed: false }, None));
         }
         Err(fail(error))
@@ -1621,8 +1626,20 @@ fn start_with_interrupt(
         }
         Some(Provider::Gone(source)) => {
             // Its turn was completed after all: nothing to open it for.
-            if cut_off && settle_cut_turn(host, &registry, id, &source, CutTurn::MayGoOn) {
-                return Ok((Start::Sent { resumed: false }, None));
+            if cut_off {
+                match settle_cut_turn(host, &registry, id, &source, CutTurn::MayGoOn) {
+                    Ok(true) => {
+                        host.execution().reopening_ended(agent.id);
+                        return Ok((Start::Sent { resumed: false }, None));
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        if resumes && reopens_later(host, agent.id, id, &error) {
+                            return Ok((Start::Queued { behind: None }, None));
+                        }
+                        return Err(fail(error));
+                    }
+                }
             }
             // Nothing was ever sent to it, so there is nothing to reopen.
             let unused = registry
@@ -2542,7 +2559,10 @@ fn waits_to_reopen(
         {
             return Err((State::Cancelled, "its owner interrupted it".into()));
         }
-        // What settles a lost helper can have put it back already.
+        // What settles a lost helper can have put it back already, or ended it.
+        if registry.agent_run(run).map_err(before)?.state.is_terminal() {
+            return Ok(false);
+        }
         if registry.agent_run_is_queued(run).map_err(before)? {
             return Ok(true);
         }
@@ -3071,7 +3091,6 @@ fn dispatch_with_claim(
         };
         return Err((state, error));
     }
-    host.execution().reopening_ended(accepted.agent.id);
     save_identity();
     let automatic_dispatch_permitted =
         automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)?;
@@ -3094,11 +3113,31 @@ fn dispatch_with_claim(
     if resumes {
         // No turn is under way, so the one it was cut off in is over, and
         // may have been completed by a process that outlived the daemon.
-        if settle_cut_turn(host, &registry, accepted.run.id, &session, CutTurn::Over) {
-            return Ok(());
+        match settle_cut_turn(host, &registry, accepted.run.id, &session, CutTurn::Over) {
+            Ok(true) => {
+                host.execution().reopening_ended(accepted.agent.id);
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                if waits_to_reopen(
+                    host,
+                    &registry,
+                    accepted,
+                    resumes,
+                    &error,
+                    staged_claim.as_ref(),
+                )? {
+                    drop(dispatch);
+                    mailbox::wake(host);
+                    return Ok(());
+                }
+                return Err(before(error));
+            }
         }
         continues_after_update(&registry, accepted)?;
     }
+    host.execution().reopening_ended(accepted.agent.id);
     if !host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -3324,7 +3363,10 @@ fn fail_dispatch(
     };
     if let Some(session) = hosted_chat(&accepted.agent)
         && let Ok(store) = &store
-        && settle_cut_turn(host, store, accepted.run.id, session, turn)
+        && matches!(
+            settle_cut_turn(host, store, accepted.run.id, session, turn),
+            Ok(true)
+        )
     {
         return;
     }
@@ -3350,7 +3392,7 @@ fn keep_cut_turn(host: &SharedHost, registry: &SharedRegistry, run: RunId) {
     if let Ok(agent) = agent
         && let Some(session) = hosted_chat(&agent)
     {
-        settle_cut_turn(host, registry, run, session, CutTurn::Stopped);
+        let _ = settle_cut_turn(host, registry, run, session, CutTurn::Stopped);
     }
 }
 
@@ -3438,33 +3480,39 @@ pub(super) fn said_after(
 
 /// Reads the turn `run` was cut off in from the conversation its provider
 /// saved, unless it was read before or the run wasn't cut off. Where the
-/// provider completed it, as when its process outlived the daemon, the run
-/// ends with its answer, which this returns, instead of asking the agent to
-/// look at finished work again. Otherwise what the turn said and used is
+/// provider ended it, as when its process outlived the daemon, the run ends
+/// with its answer, or stopped, which this returns, instead of asking the agent
+/// to look at finished work again. Otherwise what the turn said and used is
 /// added to the run's result once it is over: no process is left to report it,
 /// and the run's owner hears nothing more of it.
 ///
-/// Where it can't be read, the run goes on without it.
+/// Where a Codex rollout can't be read, returns an error without marking the
+/// turn counted, so callers retry once the rollout is readable instead of
+/// duplicating a turn that may already have completed. Other providers'
+/// transcripts never record turn completion, so a read error leaves the run to
+/// go on without it.
 fn settle_cut_turn(
     host: &SharedHost,
     registry: &SharedRegistry,
     run: RunId,
     chat: &chat::Session,
     turn: CutTurn,
-) -> bool {
+) -> Result<bool, String> {
     let locked = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let mut codex = chat.launch.provider == crate::agent::Provider::Codex;
     let settled = (|| {
         let uncounted = locked().uncounted_cut_turn(run)?;
         let Some(key) = uncounted else {
             return Ok(None);
         };
+        codex |= key.starts_with("codex:");
         let chat = named_chat(registry, chat)?;
         // Read outside the registry: a long conversation takes a while.
         let Some(saved) = transcript::turn(host, &chat, &key)? else {
             return Ok(None);
         };
-        if saved.answered && turn != CutTurn::Stopped {
-            let ended = locked().finish_cut_turn(run, &key, saved.did, now())?;
+        if let Some(state) = saved.ended.filter(|_| turn != CutTurn::Stopped) {
+            let ended = locked().finish_cut_turn(run, &key, state, saved.did, now())?;
             return Ok(ended.then(|| chat.into_owned()));
         }
         if turn != CutTurn::MayGoOn {
@@ -3480,11 +3528,15 @@ fn settle_cut_turn(
                 }
                 announce(host, registry);
             }
-            ended.is_some()
+            Ok(ended.is_some())
+        }
+        Err(error) if codex => {
+            tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
+            Err(error)
         }
         Err(error) => {
             tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
-            false
+            Ok(false)
         }
     }
 }

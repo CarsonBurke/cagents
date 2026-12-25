@@ -118,6 +118,11 @@ pub struct Hosted {
     /// The conversations that ended with it by the names their providers gave
     /// them, which it may have kept to itself.
     pub names: Vec<EndedName>,
+    /// The Codex conversations whose provider went on without it, unless they
+    /// were being stopped.
+    pub stayed: Vec<StayedChat>,
+    /// When it was about to be killed, in Unix milliseconds.
+    pub ended_ms: u64,
     /// Whether the update's record has the windows offer to resume them.
     pub offered: bool,
 }
@@ -143,6 +148,14 @@ pub struct EndedMode {
     /// Whether it was launched in this mode, which its next process then has
     /// anyway.
     pub as_launched: bool,
+}
+
+/// A conversation whose provider goes on without the service that asked it.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct StayedChat {
+    pub chat: TerminalId,
+    /// The permission mode it has.
+    pub permission_mode: Option<String>,
 }
 
 /// What a provider calls the conversation of a chat. It is opened again by that.
@@ -176,8 +189,9 @@ impl Hosted {
 
     /// Asks the running service, whose answers stay in `self` as far as it
     /// gave any. A chat whose helper keeps its provider isn't touched by the
-    /// kill. The windows saved the messages their providers hadn't taken yet,
-    /// and give them back.
+    /// kill, but the service saved nothing that tells whether a Codex agent was
+    /// being stopped. The windows saved the messages their providers hadn't
+    /// taken yet, and give them back.
     fn observe(&mut self, paths: &RuntimePaths) -> Result<(), UpdateError> {
         let mut asked = Asked::of(paths)?;
         let service = &mut asked.service;
@@ -199,6 +213,11 @@ impl Hosted {
                 });
             if session.is_some_and(|session| session.disposition == impact::Disposition::Continues)
             {
+                if chat.launch.provider == Provider::Codex {
+                    let shown = asked.about(chat);
+                    self.stayed
+                        .extend(shown.and_then(|shown| StayedChat::observe(chat, &shown)));
+                }
                 keep.push(chat.clone());
                 continue;
             }
@@ -391,6 +410,16 @@ fn name_of<'a>(
 ) -> Option<&'a String> {
     let shown = snapshot.and_then(|snapshot| snapshot.session_id.as_ref());
     chat.launch.session_id.as_ref().or(shown)
+}
+
+impl StayedChat {
+    fn observe(chat: &crate::chat::Session, snapshot: &crate::chat::Snapshot) -> Option<Self> {
+        // Whoever stops a turn doesn't want it to go on.
+        (!snapshot.stopping()).then(|| Self {
+            chat: chat.id,
+            permission_mode: mode_had(snapshot).map(str::to_owned),
+        })
+    }
 }
 
 impl EndedChat {
@@ -605,6 +634,7 @@ impl Service {
         if let Err(error) = hosted.observe(&self.paths) {
             eprintln!("Could not see all the previous version hosts: {error}");
         }
+        hosted.ended_ms = crate::chat::now_ms().unwrap_or_default();
         self.kept.note_hosted(&hosted)?;
         self.stop(running)
     }
@@ -1452,6 +1482,14 @@ mod tests {
         assert!(ended.outcome.work.turn);
         assert!(ended.outcome.lost());
         assert_eq!(ended.outcome.label, "Fix the build");
+
+        // One that goes on without the service is asked about there later.
+        assert_eq!(StayedChat::observe(&chat, &stopping), None);
+        let stayed = StayedChat {
+            chat: chat.id,
+            permission_mode: Some("plan".into()),
+        };
+        assert_eq!(StayedChat::observe(&chat, &at_work), Some(stayed));
     }
 
     fn mode_of(chat: &crate::chat::Session, mode: &str, as_launched: bool) -> EndedMode {
