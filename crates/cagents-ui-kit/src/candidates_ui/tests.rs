@@ -9,7 +9,7 @@ use cosmic::iced::{
 use iced_accessibility::accesskit::Role;
 
 use super::{
-    rows::tests::{NOW, board, branch, pull_request},
+    test_support::{NOW, board, branch, pull_request, read, viewing},
     *,
 };
 use crate::{
@@ -83,24 +83,6 @@ fn two_projects() -> Board {
             branch("comet", "c", "Third", 3),
         ],
     )
-}
-
-/// Reads what was filed again, which the daemon answers with this.
-fn read(state: &mut State, answer: Result<Vec<Candidate>, String>) {
-    let effects = state.update(Action::Refresh);
-    let [Effect::List(ticket, _), ..] = effects[..] else {
-        panic!("{effects:?}");
-    };
-    let answer = answer.map(|candidates| Some(Listed::new(candidates, Vec::new(), None)));
-    state.update(Action::Listed(ticket, answer));
-}
-
-/// The list of a board's work and of what was filed, once both are read.
-fn viewing(board: Board, candidates: Vec<Candidate>) -> State {
-    let mut state = State::default();
-    state.show_board(Some(&Arc::new(board)));
-    read(&mut state, Ok(candidates));
-    state
 }
 
 /// The list of candidates whose projects aren't open.
@@ -958,9 +940,11 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
         &[(session(1), cut_off(None)), (session(2), cut_off(None))],
     );
     two.update(Action::SelectAll);
-    let Some(Effect::Settle(mut settled)) = two.update(Action::SettleSelected).pop() else {
+    let effects = two.update(Action::SettleSelected);
+    let [Effect::Settle(settled), ..] = &effects[..] else {
         panic!("both stopped");
     };
+    let mut settled = settled.clone();
     settled.sort();
     assert_eq!(settled, [session(1), session(2)]);
     item.sessions = vec![agent(2, ActivityState::Approval)];
@@ -1206,9 +1190,14 @@ fn the_selected_work_whose_agents_stopped_is_marked_as_done() {
     state.update(Action::SelectAll);
     let effects = state.update(Action::SettleSelected);
     assert!(
-        matches!(&effects[..], [Effect::Settle(chats)] if *chats == [session(1)]),
+        matches!(
+            &effects[..],
+            [Effect::Settle(chats), Effect::LeaveKeyboardOn(_)] if *chats == [session(1)]
+        ),
         "{effects:?}"
     );
+    // It is shown as done from here on, so only the other is still selected.
+    assert_eq!(state.selected(), [filed(2)]);
 }
 
 /// A page on `candidate`, read once.
@@ -1642,7 +1631,7 @@ fn a_look_outlives_answers_that_miss_it_but_not_a_refusal() {
     state.update(Action::Listed(ticket, Ok(Some(listed))));
     assert!(unread(&state).is_empty());
 
-    let effects = state.update(Action::MarkedRead(Err("gone".into())));
+    let effects = state.update(Action::MarkedRead(Vec::new(), Err("gone".into())));
     // The refused look moved no revision, so the read may not name one.
     let [Effect::List(ticket, None), ..] = effects[..] else {
         panic!("{effects:?}");
@@ -1686,7 +1675,7 @@ fn a_selection_is_marked_as_read() {
     read_looks(&mut state, vec![fresh.clone()], looks);
     state.update(Action::SelectAll);
     let effects = state.update(Action::ReadSelected);
-    let [Effect::MarkRead(read), ..] = &effects[..] else {
+    let [Effect::MarkRead(read, rows), Effect::LeaveKeyboardOn(_)] = &effects[..] else {
         panic!("{effects:?}");
     };
     let look = Look {
@@ -1698,13 +1687,26 @@ fn a_selection_is_marked_as_read() {
     assert!(unread(&state).is_empty());
     assert!(state.update(Action::ReadSelected).is_empty());
 
-    let effects = state.update(Action::MarkedRead(Err("gone".into())));
+    let rows = rows.clone();
+    let refused = Action::MarkedRead(rows.clone(), Err("gone".into()));
+    let effects = state.update(refused);
     assert!(
         matches!(
             effects[..],
             [Effect::List(..), Effect::Notice { warning: true, .. }]
         ),
         "{effects:?}"
+    );
+    assert_eq!(
+        picked(&state).len(),
+        3,
+        "a refusal leaves them all selected"
+    );
+    state.update(Action::MarkedRead(rows, Ok(())));
+    assert_eq!(
+        picked(&state),
+        ["First"],
+        "what it was done to is let go of"
     );
 }
 
@@ -1759,7 +1761,7 @@ fn work_marked_as_read_is_so_later_than_it_was_last_opened() {
     assert_eq!(unread(&state), ["First"]);
     state.update(Action::SelectAll);
     let effects = state.update(Action::ReadSelected);
-    let [Effect::MarkRead(read), ..] = &effects[..] else {
+    let [Effect::MarkRead(read, _), ..] = &effects[..] else {
         panic!("{effects:?}");
     };
     assert!(read.items[0].1.at_unix_ms > opened.at_unix_ms);
@@ -3529,9 +3531,11 @@ fn a_menu_opened_on_one_of_several_selected_rows_marks_them_all() {
 }
 
 /// The selected rows are marked together, in the list's order, and stay
-/// selected.
+/// selected until the queue has them. The keyboard goes to the row it was on,
+/// as the bar goes with the selection.
 #[test]
 fn the_selected_work_is_marked_for_the_steward_queue() {
+    use crate::steward_ui::test_support::entry;
     let items = [
         branch("atlas", "a", "First", 1),
         branch("atlas", "b", "Second", 2),
@@ -3542,7 +3546,11 @@ fn the_selected_work_is_marked_for_the_steward_queue() {
     assert!(state.update(mark.clone()).is_empty(), "there is no queue");
     state.set_steward(Some(Arc::default()));
     let effects = state.update(mark);
-    let [Effect::Steward(steward_ui::Command::Ask(asked))] = &effects[..] else {
+    let [
+        Effect::Steward(steward_ui::Command::Ask(asked), rows),
+        Effect::LeaveKeyboardOn(_),
+    ] = &effects[..]
+    else {
         panic!("{effects:?}");
     };
     assert_eq!(
@@ -3553,6 +3561,20 @@ fn the_selected_work_is_marked_for_the_steward_queue() {
         }
     );
     assert_eq!(picked(&state), ["First", "Second"]);
+
+    // The second is still worked on without its merge, so it stays.
+    let marked = |item, mode, stage| steward::Entry {
+        mode,
+        ..entry(ItemRef::of(item), stage)
+    };
+    let queue = steward::Queue {
+        entries: vec![
+            marked(&items[1], steward::Mode::Soft, steward::State::Running),
+            marked(&items[0], steward::Mode::Merge, steward::State::Queued),
+        ],
+    };
+    state.steward_answered(rows, asked, &queue);
+    assert_eq!(picked(&state), ["Second"]);
 }
 
 /// One key puts the row it is on in the steward queue and takes it off again,
@@ -3571,7 +3593,7 @@ fn s_marks_for_stewarding_and_takes_the_mark_back() {
     assert!(state.key(&key).is_none(), "there is no queue");
     let asked = |state: &mut State| match &press(state, "s", Modifiers::empty())[..] {
         [] => None,
-        [Effect::Steward(steward_ui::Command::Ask(asked))] => Some(asked.clone()),
+        [Effect::Steward(steward_ui::Command::Ask(asked), _)] => Some(asked.clone()),
         effects => panic!("{effects:?}"),
     };
     let marks = |items: &[Item]| {
@@ -3589,9 +3611,35 @@ fn s_marks_for_stewarding_and_takes_the_mark_back() {
         entries: vec![waiting],
     })));
     assert_eq!(asked(&mut state), Some(Request::Remove { ids }));
-    // Of two selected, the one not marked yet is.
+    // Of two selected, the one not marked yet is. Both are let go of then, or
+    // the key would take the first off again.
     state.update(Action::SelectAll);
-    assert_eq!(asked(&mut state), marks(&items[1..]));
+    let effects = press(&mut state, "s", Modifiers::empty());
+    let [Effect::Steward(steward_ui::Command::Ask(request), rows)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(Some(request.clone()), marks(&items[1..]));
+    let queue = Queue {
+        entries: items
+            .iter()
+            .map(|item| entry(ItemRef::of(item), Stage::Queued))
+            .collect(),
+    };
+    state.steward_answered(rows, request, &queue);
+    assert!(state.selected().is_empty());
+
+    // One that an agent took meanwhile is still on the queue, so it stays.
+    state.update(Action::SelectAll);
+    let taken = entry(ItemRef::of(&items[0]), Stage::Running);
+    let request = Request::Remove {
+        ids: vec![taken.id],
+    };
+    let rows: Vec<_> = items.iter().map(CardRef::of).collect();
+    let queue = Queue {
+        entries: vec![taken],
+    };
+    state.steward_answered(&rows, &request, &queue);
+    assert_eq!(picked(&state), ["First"]);
 
     // An agent has it, so there is nothing to take back.
     state.update(Action::ClearSelection);

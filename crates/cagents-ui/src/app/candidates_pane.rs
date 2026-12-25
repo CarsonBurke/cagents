@@ -442,9 +442,11 @@ impl Cagents {
             }
             Effect::Settle(chats) => self.mark_chats_done(&chats),
             Effect::Opened(read) => remember_read(read, Action::LookKept),
-            Effect::MarkRead(read) => remember_read(read, Action::MarkedRead),
-            Effect::Steward(command) => {
-                self.steward_command(command, steward_ui::Place::Candidates)
+            Effect::MarkRead(read, rows) => {
+                remember_read(read, move |result| Action::MarkedRead(rows, result))
+            }
+            Effect::Steward(command, rows) => {
+                self.steward_command(command, steward_ui::Place::Candidates(rows))
             }
             Effect::ConfirmDismiss(targets) => self.ask_candidates_dismissal(targets),
             Effect::ConfirmDelete(worktrees) => self.ask_candidates_deletion(worktrees),
@@ -957,7 +959,10 @@ fn looks(
 }
 
 /// Has the daemon remember that the person has seen this work.
-fn remember_read(read: Read, answer: fn(Result<(), String>) -> Action) -> Task<Message> {
+fn remember_read(
+    read: Read,
+    answer: impl FnOnce(Result<(), String>) -> Action + Send + 'static,
+) -> Task<Message> {
     candidates_request(
         false,
         transport::Purpose::Mutation,

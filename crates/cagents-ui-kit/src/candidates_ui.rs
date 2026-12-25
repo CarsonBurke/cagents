@@ -17,6 +17,8 @@ mod outbox;
 pub mod page;
 mod rows;
 pub mod selection;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
 mod tests;
 
@@ -380,7 +382,8 @@ pub enum Action {
     /// The person says they need not open the selected rows.
     ReadSelected,
     /// The daemon's answer to that.
-    MarkedRead(Result<(), String>),
+    /// These rows were marked as read, or why they weren't.
+    MarkedRead(Vec<CardRef>, Result<(), String>),
     /// Copies a comment that didn't surely arrive on work no longer listed.
     CopyComment(uuid::Uuid),
     /// Drops it.
@@ -525,10 +528,11 @@ pub enum Effect {
     Settle(Vec<TerminalId>),
     /// Remember that the person opened this work. Nothing answers it.
     Opened(Read),
-    /// Mark this work as read, answering [`Action::MarkedRead`].
-    MarkRead(Read),
-    /// Change the steward queue, or open the agent that works on it.
-    Steward(steward_ui::Command),
+    /// Mark this work as read, answering [`Action::MarkedRead`] with its rows.
+    MarkRead(Read, Vec<CardRef>),
+    /// Change the steward queue, or open the agent that works on it. Once the
+    /// queue changed, [`State::steward_answered`] is told of these rows.
+    Steward(steward_ui::Command, Vec<CardRef>),
     /// Dismiss each candidate, answering [`Action::Dismissed`].
     Discard {
         ids: Vec<CandidateId>,
@@ -866,9 +870,7 @@ impl State {
             .filter(|row| self.selection.contains(&row.card) && self.deletes_worktree(row))
             .map(|row| row.card.clone())
             .collect();
-        for card in &going {
-            self.selection.remove(card);
-        }
+        self.let_go(&going);
     }
 
     /// What became of deleting the worktree of `row`'s work.
@@ -1120,6 +1122,91 @@ impl State {
             .filter_map(move |row| self.item_to_steward(row))
     }
 
+    /// The same rows, and what the queue calls their work.
+    fn selected_to_steward(&self) -> (Vec<CardRef>, Vec<ItemRef>) {
+        self.selected_rows()
+            .into_iter()
+            .filter_map(|row| {
+                let item = self.item_to_steward(row)?;
+                Some((row.card.clone(), ItemRef::of(item)))
+            })
+            .unzip()
+    }
+
+    /// The selected rows `command`, which a menu or a row offered, changes the
+    /// queue for.
+    fn selected_in(&self, command: &steward_ui::Command) -> Vec<CardRef> {
+        use steward::Request;
+        let steward_ui::Command::Ask(request) = command else {
+            return Vec::new();
+        };
+        let (rows, items) = self.selected_to_steward();
+        let concerns = |item: &ItemRef| match request {
+            Request::Mark { items, .. } => items.contains(item),
+            Request::Remove { ids } => (self.steward.as_deref())
+                .and_then(|queue| queue.of(item))
+                .is_some_and(|entry| ids.contains(&entry.id)),
+            Request::Read | Request::Move { .. } => false,
+        };
+        rows.into_iter()
+            .zip(items)
+            .filter(|(_, item)| concerns(item))
+            .map(|(row, _)| row)
+            .collect()
+    }
+
+    /// The steward queue changed as `request` asked and is now `queue`: the
+    /// `rows` that was about leave the selection, so that what is done next
+    /// isn't done to them again. One the queue doesn't have as it was asked,
+    /// such as one a run already works on in the other mode, stays selected,
+    /// and its row says how it stands.
+    pub fn steward_answered(
+        &mut self,
+        rows: &[CardRef],
+        request: &steward::Request,
+        queue: &steward::Queue,
+    ) {
+        let kept: HashSet<&CardRef> = match request {
+            steward::Request::Mark { items, mode } => self
+                .rows
+                .iter()
+                .filter(|row| {
+                    self.item(row).map(ItemRef::of).is_some_and(|item| {
+                        items.iter().any(|asked| steward::same_work(asked, &item))
+                            && !queue.of(&item).is_some_and(|entry| {
+                                entry.mode == *mode && entry.finished_at_unix_ms.is_none()
+                            })
+                    })
+                })
+                .map(|row| &row.card)
+                .collect(),
+            // An agent that took one meanwhile keeps it.
+            steward::Request::Remove { ids } => self
+                .rows
+                .iter()
+                .filter(|row| {
+                    self.item(row)
+                        .and_then(|item| queue.of(&ItemRef::of(item)))
+                        .is_some_and(|entry| ids.contains(&entry.id))
+                })
+                .map(|row| &row.card)
+                .collect(),
+            steward::Request::Read | steward::Request::Move { .. } => HashSet::new(),
+        };
+        let done: Vec<_> = (rows.iter())
+            .filter(|row| !kept.contains(row))
+            .cloned()
+            .collect();
+        self.let_go(&done);
+    }
+
+    /// Takes rows out of the selection, as what it was made for is done.
+    fn let_go(&mut self, rows: &[CardRef]) {
+        for row in rows {
+            self.selection.remove(row);
+        }
+    }
+
     /// The branch or pull request a row is, where the steward queue can take
     /// it: one that isn't work any more has it refuse all it is marked with.
     fn item_to_steward(&self, row: &Row) -> Option<&crate::work::Item> {
@@ -1331,17 +1418,19 @@ impl State {
 
     /// Every chat that stopped on each selected row that has one, so that a
     /// row marked as done doesn't go on to tell of another.
-    fn selected_stopped(&self) -> Vec<Vec<TerminalId>> {
+    fn selected_stopped(&self) -> Vec<(&Row, Vec<TerminalId>)> {
         self.selected_rows()
             .into_iter()
             .map(|row| {
-                self.halts(row)
+                let stopped = self
+                    .halts(row)
                     .into_iter()
                     .filter(|(_, halt)| matches!(halt, Halt::Stopped(_)))
                     .map(|(chat, _)| chat)
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (row, stopped)
             })
-            .filter(|stopped| !stopped.is_empty())
+            .filter(|(_, stopped)| !stopped.is_empty())
             .collect()
     }
 
@@ -1688,15 +1777,25 @@ impl State {
                 .collect(),
             Action::OpenChat(chat) => vec![Effect::OpenChat(chat)],
             Action::SettleSelected => {
-                let stopped = self.selected_stopped().concat();
-                if stopped.is_empty() {
+                let (rows, stopped): (Vec<_>, Vec<_>) = self
+                    .selected_stopped()
+                    .into_iter()
+                    .map(|(row, stopped)| (row.card.clone(), stopped))
+                    .unzip();
+                if rows.is_empty() {
                     return Vec::new();
                 }
-                vec![Effect::Settle(stopped)]
+                // The window shows them as done at once.
+                let mut effects = vec![Effect::Settle(stopped.concat())];
+                effects.extend(self.left_on());
+                self.let_go(&rows);
+                effects
             }
             Action::ReadSelected => {
                 let mut read = Read::default();
+                let mut rows = Vec::new();
                 for row in self.selected_unread() {
+                    rows.push(row.card.clone());
                     match (self.filed_page(row), self.item(row)) {
                         (Some(filed), _) => read.filed.push((filed.id, filed.updated_ms)),
                         (None, Some(item)) => read.items.push(self.as_listed(row, item)),
@@ -1708,17 +1807,21 @@ impl State {
                 }
                 self.take_read(&read);
                 // Its button goes, and the keyboard with it.
-                let mut effects = vec![Effect::MarkRead(read)];
+                let mut effects = vec![Effect::MarkRead(read, rows)];
                 effects.extend(self.left_on());
                 effects
             }
-            Action::MarkedRead(Ok(())) | Action::LookKept(Ok(())) => Vec::new(),
+            Action::MarkedRead(rows, Ok(())) => {
+                self.let_go(&rows);
+                Vec::new()
+            }
+            Action::LookKept(Ok(())) => Vec::new(),
             // The work opened all the same. Its title goes back to bold.
             Action::LookKept(Err(_)) => {
                 self.look_refused = true;
                 self.update(Action::Refresh)
             }
-            Action::MarkedRead(Err(error)) => {
+            Action::MarkedRead(_, Err(error)) => {
                 self.look_refused = true;
                 let mut effects = self.update(Action::Refresh);
                 effects.push(Effect::Notice {
@@ -1729,28 +1832,39 @@ impl State {
                 effects
             }
             Action::StewardSelected(mode) => {
-                let items: Vec<_> = self.stewardable().map(ItemRef::of).collect();
+                let (rows, items) = self.selected_to_steward();
                 if self.steward.is_none() || items.is_empty() {
                     return Vec::new();
                 }
-                vec![Effect::Steward(steward_ui::Command::Ask(
-                    steward::Request::Mark { items, mode },
-                ))]
+                let command = steward_ui::Command::Ask(steward::Request::Mark { items, mode });
+                // The bar goes once the queue has them, and the keyboard with
+                // it.
+                let mut effects = vec![Effect::Steward(command, rows)];
+                effects.extend(self.left_on());
+                effects
             }
-            Action::Steward(command) => vec![Effect::Steward(command)],
+            Action::Steward(command) => {
+                let rows = self.selected_in(&command);
+                vec![Effect::Steward(command, rows)]
+            }
             Action::ToggleSteward => {
-                let command = if self.selection.is_empty() {
-                    match self.current() {
+                let (command, rows) = if self.selection.is_empty() {
+                    let command = match self.current() {
                         Some((_, Line::Row(row))) => self.steward_toggle(&self.rows[row]),
                         _ => None,
-                    }
+                    };
+                    (command, Vec::new())
                 } else {
-                    let items: Vec<_> = self.stewardable().map(ItemRef::of).collect();
-                    self.steward
-                        .as_deref()
-                        .and_then(|queue| steward_ui::toggle(queue, &items))
+                    // Those that already are as the key leaves the others are
+                    // done with too, so that it doesn't undo them next.
+                    let (rows, items) = self.selected_to_steward();
+                    let command = (self.steward.as_deref())
+                        .and_then(|queue| steward_ui::toggle(queue, &items));
+                    (command, rows)
                 };
-                command.map(Effect::Steward).into_iter().collect()
+                (command.map(|command| Effect::Steward(command, rows)))
+                    .into_iter()
+                    .collect()
             }
             Action::DismissConfirmed {
                 ids,
@@ -2391,11 +2505,10 @@ impl State {
     }
 
     /// Leaves the keyboard on the row a press just acted on, so that no key
-    /// goes to another that had it.
+    /// goes to another that had it. Where the keyboard was on none, or on one
+    /// no longer listed, it is on the first.
     fn left_on(&self) -> Option<Effect> {
-        self.cursor
-            .as_ref()
-            .map(|cursor| Effect::LeaveKeyboardOn(cursor.control()))
+        self.keyboard_focus().map(Effect::LeaveKeyboardOn)
     }
 
     /// Selects a row or takes it out, or with Shift held, selects from the
