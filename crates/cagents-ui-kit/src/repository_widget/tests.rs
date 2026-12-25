@@ -10548,6 +10548,7 @@ fn a_comparison_without_rows_reports_what_it_is() {
             ours: text(),
             theirs: text(),
             worktree: DiffSide::Absent,
+            conflict: None,
         })),
     );
     assert_eq!(runtime.inspector_context().diff_state, Some("Conflicted"));
@@ -10597,6 +10598,43 @@ fn a_comparison_without_rows_reports_what_it_is() {
         // #45's reduced content type had no variant for.
         let _ = diff_surface(card, &runtime, None);
     }
+}
+
+/// A side is named by its branch, and only the conflict on screen can be
+/// resolved, while nothing else is changing it.
+#[test]
+fn a_conflict_offers_each_side_by_name() {
+    let card = CardId::new();
+    let (mut runtime, shown) = RepositoryRuntime::shown_conflict_fixture(card);
+    let labels = element_labels(diff_surface(card, &runtime, None));
+    for label in [
+        "Keep the version of main (this branch)",
+        "Delete the file, as in topic (being merged)",
+    ] {
+        assert!(labels.iter().any(|said| said == label), "{labels:?}");
+    }
+    assert_eq!(
+        runtime.conflict_resolution(&shown, ConflictSide::Theirs),
+        Some(ResolveConflictRequest {
+            worktree: "/repo".into(),
+            path: RepoPath::parse("notes.txt").unwrap(),
+            shown: shown.clone(),
+            keep: ConflictSide::Theirs,
+        })
+    );
+    let edited = ShownConflict {
+        file: "other".into(),
+        ..shown.clone()
+    };
+    assert_eq!(
+        runtime.conflict_resolution(&edited, ConflictSide::Theirs),
+        None
+    );
+    runtime.index_mutation_started();
+    assert_eq!(
+        runtime.conflict_resolution(&shown, ConflictSide::Theirs),
+        None
+    );
 }
 
 /// A runtime with one selected file that has both working halves and the

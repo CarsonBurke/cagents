@@ -15237,6 +15237,7 @@ fn undoing_a_discard_waits_for_a_fetch_or_pull_and_nothing_waits_behind_it() {
         crate::repository::SavedDiscard {
             recovery: "discard-1".into(),
             paths: vec![RepoPath::parse("a.rs").unwrap()],
+            conflict: false,
         },
     );
     let press = |app: &mut Cagents, action| drop(app.update(Message::Sidebar(action)));
@@ -20581,6 +20582,54 @@ fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
 }
 
 #[test]
+fn a_conflict_is_resolved_in_its_own_worktree_and_offers_undo() {
+    let mut app = context_inspector_test_app(true);
+    let shown = install_panel(&mut app);
+    let sibling = app
+        .sidebar_model
+        .worktree_at(Path::new("/repo/fix-sidebar"))
+        .unwrap();
+    let card = app.workspace.focused().unwrap();
+    let (mut runtime, conflict) = RepositoryRuntime::shown_conflict_fixture(card);
+    runtime.descriptor.worktree = sibling.canonical_path.clone();
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    drop(
+        app.update(Message::Repository(RepositoryAction::ResolveConflict {
+            card,
+            shown: Box::new(conflict),
+            keep: crate::repository::ConflictSide::Theirs,
+        })),
+    );
+    assert!(
+        !app.source_control_mutations
+            .contains_key(&shown.canonical_path)
+    );
+    let mutation = &app.source_control_mutations[&sibling.canonical_path];
+    assert_eq!(mutation.kind, MutationKind::ResolveConflict);
+    let operation = mutation.id;
+    drop(app.update(Message::SourceControlDiscarded {
+        key: sibling.clone(),
+        operation,
+        report: None,
+        undo: Ok(Some(crate::repository::SavedDiscard {
+            recovery: "1".into(),
+            paths: vec![RepoPath::parse("notes.txt").unwrap()],
+            conflict: true,
+        })),
+    }));
+    assert!(app.sidebar_state.discard_undo(&sibling).is_some());
+    assert_eq!(
+        latest_notice(&app).message,
+        "Resolved notes.txt. You can undo it in Changes."
+    );
+    assert!(
+        !app.source_control_mutations
+            .contains_key(&sibling.canonical_path)
+    );
+}
+
+#[test]
 fn undo_in_a_diff_brings_back_the_change_reverted_there() {
     let mut app = context_inspector_test_app(true);
     install_panel(&mut app);
@@ -21806,6 +21855,7 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         undo: Ok(Some(crate::repository::SavedDiscard {
             recovery: "discard-1".into(),
             paths: vec![RepoPath::parse("a.rs").unwrap()],
+            conflict: false,
         })),
     }));
     assert!(app.sidebar_state.discard_undo(&key).is_some());
@@ -21833,7 +21883,7 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         if failed {
             assert_eq!(
                 latest_notice(&app).message,
-                format!("Couldn't restore the discarded files in {shown}.")
+                format!("Couldn't put the files back in {shown}.")
             );
         }
     }
