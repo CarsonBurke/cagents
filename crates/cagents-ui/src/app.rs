@@ -2035,6 +2035,7 @@ impl Application for Cagents {
             return (app, Task::batch([chrome, protections]));
         }
         let scope = app.restore_window_view(window_view, scope_project);
+        app.restore_looks();
         // Closed/exited replacements can still owe a lost durable acknowledgement.
         for card in &app.durable.cards {
             let terminal = match &card.kind {
@@ -2757,6 +2758,13 @@ impl Application for Cagents {
         // projection that names the window.
         let task = match self.sync_waiting_in_title() {
             Some(title) => Task::batch([task, title]),
+            None => task,
+        };
+        let task = match (self.dispatching == 0)
+            .then(|| self.take_up_looks())
+            .flatten()
+        {
+            Some(taken_up) => Task::batch([task, taken_up]),
             None => task,
         };
         // After every handler has placed its panes, as for the slots.
