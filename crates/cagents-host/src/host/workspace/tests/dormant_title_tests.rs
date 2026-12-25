@@ -1465,7 +1465,7 @@ fn a_console_terminal_agent_falls_back_to_its_agent_record_without_leaking_ids()
         task_channel,
         task_agent,
         &task_session,
-        Some("reviewer"),
+        Some("auditor"),
         Some("Audit the token cache"),
     );
     insert_live_console_agent(
