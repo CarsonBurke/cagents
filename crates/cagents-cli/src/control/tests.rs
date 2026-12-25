@@ -3512,6 +3512,8 @@ fn diagnostics_accepts_explicit_local_device_and_refuses_remotes() {
         );
         return;
     }
+    // The harness has just printed this test's name, without a line break.
+    println!();
     assert_eq!(
         run_from_with_staged_lookup(["cagents", "--json", "diagnostics"], |_, _| panic!(
             "diagnostics routed"
