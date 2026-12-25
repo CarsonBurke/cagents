@@ -83,6 +83,8 @@ pub struct Pages {
     batches: Vec<Batch>,
     /// How many of the batches, oldest first, were not handed over yet.
     remaining: usize,
+    /// The steps read so far that finished after their turn, by ID.
+    late: HashSet<String>,
 }
 
 impl Pages {
@@ -95,6 +97,7 @@ impl Pages {
             remaining: batches.len(),
             rollout,
             batches,
+            late: HashSet::new(),
         })
     }
 
@@ -114,7 +117,9 @@ impl Pages {
         let mut read = Vec::new();
         let (mut count, mut text) = (0, 0);
         while remaining > 0 && count < PAGE_ITEMS && text < PAGE_TEXT {
-            let items = self.rollout.replay_as_live(&self.batches[remaining - 1])?;
+            let items = self
+                .rollout
+                .replay_as_live(&self.batches[remaining - 1], &mut self.late)?;
             remaining -= 1;
             count += items.len();
             text += items
@@ -328,8 +333,13 @@ impl Rollout {
         })
     }
 
-    /// [`Self::replay`], under the IDs the live chat gives the items.
-    fn replay_as_live(&self, batch: &Batch) -> std::io::Result<Vec<Item>> {
+    /// [`Self::replay`], under the IDs the live chat gives the items. `late`
+    /// goes from each batch to the one before it.
+    fn replay_as_live(
+        &self,
+        batch: &Batch,
+        late: &mut HashSet<String>,
+    ) -> std::io::Result<Vec<Item>> {
         self.replay_with(batch, |reader| {
             let mut ids = LiveIds::default();
             let rows = parse_rows(
@@ -338,7 +348,7 @@ impl Rollout {
                 &self.stopped_by_updates,
                 Some(&mut ids),
             );
-            ids.apply(rows)
+            ids.apply(rows, late)
         })
     }
 
@@ -1990,6 +2000,66 @@ mod tests {
         }
         assert_eq!(read.concat(), whole);
         assert!(pages.earlier().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_step_that_outlived_its_turn_never_shares_the_id_of_its_call() {
+        let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+        let started = |turn: &str| event(json!({"type":"task_started","turn_id":turn}));
+        let ended = |turn: &str| event(json!({"type":"task_complete","turn_id":turn}));
+        let ids = |turns: &[&str]| {
+            let mut records = vec![
+                started("first"),
+                json!({"type":"response_item","payload":{"type":"function_call",
+                    "call_id":"call","name":"exec_command","arguments":"{}"}}),
+                ended("first"),
+            ];
+            for turn in turns {
+                records.extend([
+                    started(turn),
+                    message("assistant", &"x".repeat(PAGE_BYTES as usize)),
+                    ended(turn),
+                ]);
+            }
+            records.extend([
+                started("last"),
+                event(json!({"type":"item_completed","turn_id":"first","item":{
+                    "type":"CommandExecution","id":"call","command":["/bin/sh","-lc","make"],
+                    "cwd":"/repo","status":"completed","exit_code":0,
+                    "aggregated_output":"ok"}})),
+                ended("last"),
+            ]);
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("rollout.jsonl");
+            let records: String = records.iter().map(|record| format!("{record}\n")).collect();
+            std::fs::write(&path, records).unwrap();
+            let mut pages = Pages::open(&path).unwrap();
+            assert!(pages.are_several());
+            let mut read: Vec<Vec<String>> = Vec::new();
+            while pages.has_earlier() {
+                let page = pages.earlier().unwrap();
+                read.insert(0, page.into_iter().map(|item| item.id).collect());
+            }
+            read
+        };
+        // Read separately, but handed over together.
+        assert_eq!(
+            ids(&["a"]),
+            [["first/line-1", "a/line-4", "first/call"].map(str::to_owned)]
+        );
+        // On pages of their own.
+        let pages = ids(&["a", "b", "c"]);
+        assert!(pages.len() > 1);
+        assert_eq!(
+            pages.concat(),
+            [
+                "first/line-1",
+                "a/line-4",
+                "b/line-7",
+                "c/line-10",
+                "first/call"
+            ]
+        );
     }
 
     #[test]

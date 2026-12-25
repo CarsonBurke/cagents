@@ -35,6 +35,9 @@ pub(super) struct LiveIds {
     compactions: Vec<String>,
     /// The lines that say what failed the turn.
     failures: Vec<usize>,
+    /// The steps that finished after their turn, which can have begun in
+    /// records read separately.
+    late: Vec<String>,
 }
 
 struct Name {
@@ -141,6 +144,9 @@ impl LiveIds {
             }
             _ => {
                 let live = id.map(|id| item_key(&turn, id));
+                if self.turn.as_ref() != Some(&turn) {
+                    self.late.extend(live.clone());
+                }
                 self.name(line, &turn, live, Source::TurnItem);
                 return;
             }
@@ -225,9 +231,13 @@ impl LiveIds {
     }
 
     /// Gives each item, read from the line beside it, the live chat's ID.
-    /// One outside any turn keeps the ID it has in the rollout.
-    pub fn apply(mut self, rows: Vec<(usize, Item)>) -> Vec<Item> {
+    /// One outside any turn keeps the ID it has in the rollout. `late` holds
+    /// the steps read so far that finished after their turn: a rollout is read
+    /// from its end, so the calls that began them come later and need IDs of
+    /// their own.
+    pub fn apply(mut self, rows: Vec<(usize, Item)>, late: &mut HashSet<String>) -> Vec<Item> {
         self.settle();
+        late.extend(std::mem::take(&mut self.late));
         // A call can share its ID with the turn item that describes it.
         let mut taken: HashSet<String> = rows
             .iter()
@@ -238,9 +248,10 @@ impl LiveIds {
         rows.into_iter()
             .map(|(line, mut item)| {
                 if let Some(name) = self.names.remove(&line) {
-                    let live = name
-                        .live
-                        .filter(|id| name.source == Source::TurnItem || taken.insert(id.clone()));
+                    let live = name.live.filter(|id| {
+                        name.source == Source::TurnItem
+                            || (!late.contains(id) && taken.insert(id.clone()))
+                    });
                     item.id = live.unwrap_or_else(|| {
                         let own = item_key(&name.turn, &line_id(line));
                         if name.source == Source::Prompt {
@@ -397,7 +408,10 @@ mod tests {
         let rollout: String = records.iter().map(|record| format!("{record}\n")).collect();
         let mut ids = LiveIds::default();
         let rows = super::super::parse_rows(rollout.as_bytes(), 0, &HashSet::new(), Some(&mut ids));
-        ids.apply(rows).into_iter().map(|item| item.id).collect()
+        ids.apply(rows, &mut HashSet::new())
+            .into_iter()
+            .map(|item| item.id)
+            .collect()
     }
 
     #[test]
