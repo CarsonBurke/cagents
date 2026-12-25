@@ -570,6 +570,29 @@ class Installers(unittest.TestCase):
         installer.until = 3.5
         self.assertTrue(installer.met(1.0, 3.6))
 
+    def test_a_run_that_failed_does_not_wait_for_the_installer(self):
+        with tempfile.NamedTemporaryFile() as fence:
+            begun = threading.Event()
+            began = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "over"):
+                with proof.Installer(fence.name, begun, 0.0, 30.0) as installer:
+                    begun.set()
+                    self.assertTrue(installer.at_work.wait(5.0))
+                    raise RuntimeError("the run is over")
+            self.assertLess(time.monotonic() - began, 5.0)
+            self.assertFalse(installer.is_alive())
+
+    def test_a_switch_waits_for_an_installer_that_was_there_first_and_not_much_longer(self):
+        run = proof.Proof.__new__(proof.Proof)
+        for flushes, usable, found in ((False, 14.4, ["installer_ignored"]), (False, 15.2, []),
+                                       (False, 21.0, ["update_held_up"]), (True, 21.0, []),
+                                       (True, 14.4, ["installer_ignored"])):
+            with self.subTest(flushes=flushes, usable=usable):
+                run.options, failures, leg = SimpleNamespace(flushes=flushes), [], {"leg": 1}
+                run.record_failure = lambda kind, area, detail, kill_index: failures.append(kind)
+                self.assertEqual(run.verify_after_installer(leg, 15.0, usable), usable > 15.0)
+                self.assertEqual((failures, leg["after_installer_ms"]), (found, round((usable - 15.0) * 1000)))
+
 
 class Switching(unittest.TestCase):
     """What the old service says while nobody serves yet, and what the run makes of it."""

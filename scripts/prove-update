@@ -30,6 +30,7 @@ from contextlib import closing, nullcontext
 from dataclasses import dataclass
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -422,8 +423,8 @@ class Installer(threading.Thread):
         self.start()
         return self
 
-    def __exit__(self, *_):
-        if self.until is None and self.begun.is_set():
+    def __exit__(self, failed, *_):
+        if failed is None and self.until is None and self.begun.is_set():
             self.join(timeout=self.seconds + 5.0)
         self.stopped.set()
         self.begun.set()
@@ -803,6 +804,7 @@ class Proof(torture.TortureRun):
         options.binaries = str(self.versions[self.route[0]])
         super().__init__(options)
         self.patience += options.installer or 0.0
+        options.hold += math.ceil(options.installer or 0)  # a turn has to outlast it to be there when the service changes
         self.legs = []
         self.held = {}  # chat -> token of the turn that spans the switch
         self.modes = {}  # chat -> the permission mode it was changed to
@@ -1138,17 +1140,14 @@ class Proof(torture.TortureRun):
         if installer:
             leg["installer_ms"] = [round((at - pressed) * 1000.0) for at in (installer.since, installer.until) if at]
             ended = family.ended(pinned_pid)
-            leg["installer_met"] = "put_off" in leg or ended is not None and installer.met(ended, usable)
+            if self.asks_itself:
+                leg["installer_met"] = "put_off" in leg or ended is not None and installer.met(ended, usable)
+            else:
+                leg["installer_met"] = self.verify_after_installer(leg, installer.until, usable)
             if leg["leg"] == len(self.route) - 1 and not any(leg.get("installer_met") for leg in self.legs):
                 self.record_failure("installer_missed", "harness", "it was in the way of no switch: "
                                     f"{[leg['installer_ms'] for leg in self.legs]} ms after each press",
                                     kill_index=leg["leg"])
-            if not self.asks_itself:
-                # The service goes on by itself, and nobody tells it that the installer is done.
-                leg["after_installer_ms"] = round((usable - installer.until) * 1000.0)
-                if leg["after_installer_ms"] > AFTER_INSTALLER_MS:
-                    self.record_failure("update_held_up", "switch", f"it took {leg['after_installer_ms']} ms after the "
-                                        f"installer was done, not {AFTER_INSTALLER_MS}", kill_index=leg["leg"])
         leg["traffic"] = traffic.summary() if traffic else {}
         if self.options.steps:
             leg["steps"] = self.steps_since(said)
@@ -1178,6 +1177,19 @@ class Proof(torture.TortureRun):
         self.service_ended(leg, pressed if survived else max(pressed, watch.last_from(pinned_pid) or pressed))
         self.serving_since = usable
         return pressed, usable, checked
+
+    def verify_after_installer(self, leg, done, usable):
+        """Whether an installer that was at work before the press was in the way of the switch until it was done.
+
+        The service goes on by itself then, and nobody tells it that the installer is done."""
+        leg["after_installer_ms"] = after = round((usable - done) * 1000.0)
+        if after < 0:
+            self.record_failure("installer_ignored", "switch", f"another version served {-after} ms before the "
+                                "installer was done", kill_index=leg["leg"])
+        elif after > AFTER_INSTALLER_MS and not self.options.flushes:
+            self.record_failure("update_held_up", "switch", f"it took {after} ms after the installer was done, "
+                                f"not {AFTER_INSTALLER_MS}", kill_index=leg["leg"])
+        return after >= 0
 
     def trace(self, leg):
         """Watch the service, its supervisor and every helper of a chat or terminal, and all they start."""
@@ -1538,7 +1550,9 @@ class InstalledProof(Proof):
                 leg["next_ready_ms"] = self.next_ready_ms[target]
             self.watch_windows(leg)
             return self.update(leg, target, pinned_pid, pinned_fd)
-        if ignored := [f"--{name}" for name in ("strikes", "unasked", "flushes", "steps") if getattr(self.options, name)]:
+        ignored = [f"--{name}" for name in ("strikes", "unasked", "installer", "flushes", "steps")
+                   if getattr(self.options, name)]
+        if ignored:
             self.record_failure("option_without_effect", "harness", f"{self.version} replaces itself from outside the "
                                 f"service, where nothing listens to {', '.join(ignored)}", kill_index=kill_index)
         self.watch_windows(leg)
@@ -1861,8 +1875,8 @@ def main(argv=None):
         parser.error("--steps goes with --way update or --install, and without --strikes")
     if options.unasked and not options.strikes:
         parser.error("--unasked goes with --strikes")
-    if options.installer is not None and options.installer <= 0:
-        parser.error("--installer works for some time")
+    if options.installer is not None and not 0 < options.installer <= 60:  # a command waits two minutes at most
+        parser.error("--installer works for up to 60 seconds")
     if options.installer and (options.way != "update" and not options.install or options.strikes or options.computers):
         parser.error("--installer goes with --way update or --install, on one computer and without --strikes")
     if options.unasked and options.install:
