@@ -837,6 +837,23 @@ impl ControlClient {
         self.request_named_until(request, deadline)
     }
 
+    /// What `ask` returns, except that a failure before any request was written
+    /// whole is [`ControlError::NotSent`].
+    #[cfg(feature = "ui")]
+    pub(crate) fn or_not_sent<T>(
+        &mut self,
+        ask: impl FnOnce(&mut Self) -> Result<T, ControlError>,
+    ) -> Result<T, ControlError> {
+        let written = self.requests_written;
+        ask(self).map_err(|error| {
+            if self.requests_written == written {
+                ControlError::NotSent(Box::new(error))
+            } else {
+                error
+            }
+        })
+    }
+
     /// A handle to this connection, whose shutdown ends a wait for its answer.
     #[cfg(feature = "ui")]
     pub(crate) fn connection(&self) -> Result<std::os::unix::net::UnixStream, ControlError> {

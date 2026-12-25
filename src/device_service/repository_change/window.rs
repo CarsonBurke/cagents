@@ -228,7 +228,7 @@ pub fn change_whole(request: String, steps: &mut Steps) -> Result<String, Failur
 }
 
 fn whole_through(client: &mut ControlClient, request: String) -> Result<String, Failure> {
-    match client.device_operation(Operation::Repository(request)) {
+    match client.or_not_sent(|client| client.device_operation(Operation::Repository(request))) {
         Ok(device_service::Reply::Repository(reply)) => Ok(reply),
         Ok(_) => Err(unreadable()),
         Err(error) => Err(failure(error)),
@@ -282,7 +282,9 @@ fn change_through<C: Change>(
     .map_err(|error| Failure::Failed(format!("Couldn't start a thread: {error}")))?;
     let asked = Instant::now();
     let answer = client
-        .request_named_until(RepositoryChange(request), asked + C::WITHIN)
+        .or_not_sent(|client| {
+            client.request_named_until(RepositoryChange(request), asked + C::WITHIN)
+        })
         .map_err(failure)
         .and_then(|reply| {
             reply
@@ -308,7 +310,14 @@ fn unreadable() -> Failure {
 /// reports an internal error, or nothing, may have done all of it or be at it
 /// still.
 fn failure(error: ControlError) -> Failure {
+    let device = crate::device::selected().map_or("The device", |device| device.name.as_str());
     match &error {
+        ControlError::NotSent(cause) if cause.is_connection_closed() => {
+            tracing::warn!(%error, "a change never reached the device");
+            return Failure::Failed(format!(
+                "{device} was disconnected before it heard of this change, so it wasn't made. Try again."
+            ));
+        }
         ControlError::Remote {
             code: ProtocolErrorCode::Internal,
             ..
@@ -319,7 +328,6 @@ fn failure(error: ControlError) -> Failure {
         _ => {}
     }
     tracing::warn!(%error, "a change on the device was never answered");
-    let device = crate::device::selected().map_or("The device", |device| device.name.as_str());
     Failure::Unknown(format!(
         "{device} stopped answering before it said what became of it."
     ))

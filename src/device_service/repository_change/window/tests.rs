@@ -494,6 +494,29 @@ fn only_a_devices_refusal_says_that_a_whole_change_was_not_made() {
     assert!(matches!(changing.join().unwrap(), Err(Failure::Failed(_))));
 }
 
+/// The device can't have made a change that it never heard of.
+#[test]
+fn a_change_that_never_left_was_not_made() {
+    let (connect, peers) = device(true);
+    let lost = || {
+        let client = connect().unwrap();
+        drop(peers.recv_timeout(SOON).unwrap());
+        client
+    };
+    let whole = whole_through(&mut lost(), "commit".into());
+    assert!(matches!(whole, Err(Failure::Failed(_))));
+
+    let cancel = CancellationToken::new();
+    let changed = change_through(
+        Command("commit".into()),
+        &cancel,
+        &mut Steps::default(),
+        || Ok(lost()),
+        Arc::new(|| panic!("there is nothing to cancel")),
+    );
+    assert!(matches!(changed, Err(Failure::Failed(_))));
+}
+
 type CheckingOut = thread::JoinHandle<Result<VerifiedPrCheckout, Failure>>;
 
 fn begin_checkout(
