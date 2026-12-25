@@ -190,11 +190,14 @@ impl Writer {
         self.drop_settled_fronts();
     }
 
-    fn mark_settled(&mut self, number: u64) {
-        if !self.is_settled(number) && number <= self.through + WINDOW {
+    /// Whether that is new.
+    fn mark_settled(&mut self, number: u64) -> bool {
+        let new = !self.is_settled(number) && number <= self.through + WINDOW;
+        if new {
             let (word, bit) = Self::bit(number);
             self.later[word] |= bit;
         }
+        new
     }
 
     fn settle(&mut self, number: u64) {
@@ -206,14 +209,16 @@ impl Writer {
 
     /// An interrupt drops what was typed before it, also what was turned away
     /// and would come again. The program still gets the rest of what it has
-    /// the start of.
-    fn overtake(&mut self, interrupt: u64) {
+    /// the start of. Returns whether there was anything to drop.
+    fn overtake(&mut self, interrupt: u64) -> bool {
+        let mut dropped = false;
         for number in self.through + 1..interrupt.min(self.through + WINDOW) {
             if !self.pending.contains(&number) && self.front(number).is_none() {
-                self.mark_settled(number);
+                dropped |= self.mark_settled(number);
             }
         }
         self.advance();
+        dropped
     }
 
     fn drop_settled_fronts(&mut self) {
@@ -642,11 +647,18 @@ impl Typed {
     }
 
     /// It is an interrupt that is on its way, and drops what was typed before.
+    /// The program can have it already, so the next daemon must know of that
+    /// even if this one gets no further.
     pub(super) fn overtake(&self) {
-        self.ledger.change(self.writer, |writer| {
-            writer.overtake(self.number);
-            false
-        });
+        let mut state = self.ledger.state();
+        if let Some(index) = state.position(self.writer)
+            && state.writers[index].overtake(self.number)
+            // The next daemon may have the file by now, and hears of it from
+            // the writer.
+            && !state.frozen
+        {
+            state.store(index);
+        }
     }
 
     fn front(&self) -> Option<Front> {
@@ -998,6 +1010,49 @@ mod tests {
         assert_eq!(ledger.known(writer).through, 2);
         drop((waiting, interrupt));
         assert_eq!(ledger.known(writer).through, 6);
+    }
+
+    #[test]
+    fn what_an_interrupt_dropped_is_dropped_for_the_next_daemon_too() {
+        let terminal = Terminal::new();
+        let writer = Uuid::new_v4();
+        let first = terminal.open();
+        first.begin(writer, 1).unwrap();
+        let refused = take(&first, number(writer, 1, 1));
+        refused.refuse();
+        drop(refused);
+        // The program has the interrupt before the one who sent it goes on.
+        let interrupt = take(&first, number(writer, 2, 1));
+        interrupt.writing(0, 1);
+        interrupt.wrote(1, 1);
+        interrupt.overtake();
+        std::mem::forget(interrupt);
+
+        let second = terminal.open();
+        assert_eq!(second.begin(writer, 1).unwrap().through, 1);
+        assert!(is_taken(&second, number(writer, 1, 1)));
+    }
+
+    #[test]
+    fn what_an_interrupt_drops_as_the_terminal_goes_is_only_said() {
+        let terminal = Terminal::new();
+        let writer = Uuid::new_v4();
+        let first = terminal.open();
+        first.begin(writer, 1).unwrap();
+        let refused = take(&first, number(writer, 1, 1));
+        refused.refuse();
+        drop(refused);
+        let interrupt = take(&first, number(writer, 2, 1));
+        first.freeze();
+        interrupt.overtake();
+        assert_eq!(first.known(writer).through, 1);
+        drop(interrupt);
+
+        let second = terminal.open();
+        assert_eq!(second.begin(writer, 1).unwrap().through, 0);
+        // It heard, and keeps no more than the interrupt.
+        drop(take(&second, number(writer, 2, 2)));
+        assert_eq!(second.known(writer).through, 2);
     }
 
     #[test]

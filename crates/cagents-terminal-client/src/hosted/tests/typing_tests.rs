@@ -367,10 +367,7 @@ fn input_for_a_program_that_is_gone_goes_to_no_other() {
 #[test]
 fn a_release_says_that_an_earlier_daemon_had_the_press() {
     let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
-    let release = KeyInput {
-        action: KeyAction::Release,
-        ..press.clone()
-    };
+    let release = released(&press);
     let left = Some(MouseButton::Left);
     let click = mouse(MouseAction::Press, left, 1.0);
     let unclick = mouse(MouseAction::Release, left, 2.0);
@@ -625,10 +622,7 @@ fn a_forgotten_view_introduces_itself_again() {
 #[test]
 fn a_release_arrives_though_something_before_it_may_be_missing() {
     let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
-    let release = KeyInput {
-        action: KeyAction::Release,
-        ..press.clone()
-    };
+    let release = released(&press);
     let mut service = Service::begin();
     service.type_all(&[ClientCommand::Key(press.clone())]);
     service.serve(1);
@@ -657,37 +651,271 @@ fn a_release_arrives_though_something_before_it_may_be_missing() {
 }
 
 /// Ctrl+C drops what was typed before it, but the program saw that key go down.
+/// The view hears of the drop from the answer or from the next daemon.
 #[test]
 fn a_release_arrives_though_an_interrupt_dropped_it() {
     let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
-    let release = KeyInput {
-        action: KeyAction::Release,
-        ..press.clone()
-    };
+    let release = released(&press);
+    for answered in [true, false] {
+        let mut service = Service::begin();
+        service.type_all(&[ClientCommand::Key(press.clone())]);
+        service.serve(1);
+        service.type_all(&[
+            ClientCommand::Key(release.clone()),
+            ClientCommand::Input(vec![3]),
+        ]);
+        let (second, _) = service.typing();
+        let (third, interrupt) = service.typing();
+        service.turn_away(second);
+        service.take(interrupt);
+        service.known.through = 3;
+        if answered {
+            service.reply(third);
+        }
+        service.end(false);
+        service.resume();
+        service.meet();
+        service.serve(1);
+        assert_eq!(
+            service.got,
+            [
+                TypedInput::Key(press.clone()),
+                TypedInput::Bytes(vec![3]),
+                TypedInput::HeldKey(release.clone()),
+            ]
+        );
+        service.finish(false);
+    }
+}
+
+/// A paste that is part written goes on after Ctrl+C, so the daemon can't say
+/// yet that everything before that is settled.
+#[test]
+fn a_release_arrives_though_a_paste_before_it_goes_on() {
+    let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
+    let release = released(&press);
     let mut service = Service::begin();
     service.type_all(&[ClientCommand::Key(press.clone())]);
     service.serve(1);
     service.type_all(&[
+        ClientCommand::Paste("long".into(), PasteOrigin::Clipboard),
         ClientCommand::Key(release.clone()),
         ClientCommand::Input(vec![3]),
     ]);
     let (second, _) = service.typing();
-    let (third, interrupt) = service.typing();
-    service.turn_away(second);
+    let (third, _) = service.typing();
+    let (fourth, interrupt) = service.typing();
+    service.reply(second);
+    service.turn_away(third);
     service.take(interrupt);
-    service.known.through = 3;
-    service.reply(third);
+    service.reply(fourth);
     service.end(false);
     service.resume();
     service.meet();
-    service.serve(1);
+    service.serve(3);
     assert_eq!(
         service.got,
         [
             TypedInput::Key(press),
             TypedInput::Bytes(vec![3]),
+            TypedInput::Paste {
+                text: "long".into(),
+                origin: PasteOrigin::Clipboard,
+            },
             TypedInput::HeldKey(release),
         ]
     );
     service.finish(false);
+}
+
+/// What was typed after a refused input is refused only by the daemon that
+/// refused that. The next one gets it, also if it has to be met twice.
+#[test]
+fn what_followed_a_refused_input_goes_to_the_next_daemon() {
+    let mut service = Service::begin();
+    for text in ["1", "2", "3"] {
+        service.type_text(text);
+    }
+    service.serve(1);
+    let (second, _) = service.typing();
+    service.typing();
+    service
+        .mock
+        .refuse(Some(second), ProtocolErrorCode::QueueFull, true);
+    service.expect_rejection();
+    service.end(true);
+    service.resume();
+    service.meet();
+    let (third, _) = service.typing();
+    service.forget();
+    service.lacks(third);
+    service.meet();
+    service.serve(1);
+    assert_eq!(service.got, texts(&["1", "3"]));
+    service.finish(false);
+}
+
+/// The program holds the key down whatever was refused since.
+#[test]
+fn a_release_arrives_though_something_before_it_was_refused() {
+    let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
+    let release = released(&press);
+    let mut service = Service::begin();
+    service.type_all(&[ClientCommand::Key(press.clone())]);
+    service.serve(1);
+    service.type_all(&[
+        ClientCommand::Input(b"2".to_vec()),
+        ClientCommand::Key(release.clone()),
+        ClientCommand::Input(b"4".to_vec()),
+    ]);
+    let (second, _) = service.typing();
+    let (third, _) = service.typing();
+    let (fourth, _) = service.typing();
+    service
+        .mock
+        .refuse(Some(second), ProtocolErrorCode::QueueFull, true);
+    service.lacks(third);
+    service.lacks(fourth);
+    service.expect_rejection();
+    service.expect_rejection();
+    service.meet();
+    service.serve(1);
+    assert_eq!(
+        service.got,
+        [TypedInput::Key(press), TypedInput::HeldKey(release)]
+    );
+    service.finish(false);
+}
+
+fn released(press: &KeyInput) -> KeyInput {
+    KeyInput {
+        action: KeyAction::Release,
+        ..press.clone()
+    }
+}
+
+/// A view that met its first daemon and then typed `commands`.
+fn typist(commands: &[&KeyInput]) -> Typist {
+    let mut typist = Typist::new();
+    typist.met(says(Known::default()));
+    for command in commands {
+        typist.keep(ClientCommand::Key((*command).clone()));
+    }
+    typist
+}
+
+fn says(known: Known) -> TypingReply {
+    TypingReply {
+        execution: PROGRAM,
+        taken: true,
+        known,
+    }
+}
+
+fn settled(through: u64) -> Known {
+    Known {
+        before: true,
+        through,
+        uncertain: 0,
+    }
+}
+
+/// What goes out next, all of it.
+fn sends(typist: &mut Typist) -> Vec<TypedInput> {
+    let terminal = TerminalId::new();
+    std::iter::from_fn(|| typist.send(terminal))
+        .map(|(_, typing)| typing.input.unwrap().input)
+        .collect()
+}
+
+#[test]
+fn a_release_the_daemon_took_is_not_owed_again() {
+    let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
+    let mut typist = typist(&[&press, &released(&press)]);
+    assert_eq!(sends(&mut typist).len(), 2);
+    typist.answered(1, settled(1));
+    typist.answered(2, settled(1));
+    // The program gets it while the view meets the same daemon twice.
+    for through in [1, 2] {
+        typist.disconnected(false);
+        typist.met(says(settled(through)));
+    }
+    assert_eq!(sends(&mut typist), []);
+}
+
+#[test]
+fn a_release_is_owed_for_the_press_and_not_for_its_repeat() {
+    let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
+    let repeat = KeyInput {
+        action: KeyAction::Repeat,
+        ..press.clone()
+    };
+    let release = released(&press);
+    let mut typist = typist(&[&press, &repeat, &release]);
+    typist.keep(ClientCommand::Input(vec![3]));
+    assert_eq!(sends(&mut typist).len(), 4);
+    typist.answered(1, settled(1));
+    typist.turned_away(2);
+    typist.turned_away(3);
+    // It dropped the two.
+    typist.answered(4, settled(4));
+    typist.disconnected(true);
+    typist.met(says(settled(4)));
+    assert_eq!(sends(&mut typist), [TypedInput::HeldKey(release)]);
+}
+
+#[test]
+fn a_dropped_release_is_not_owed_once_the_key_is_down_again() {
+    let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
+    let release = released(&press);
+    let mut typist = typist(&[&press, &release]);
+    typist.keep(ClientCommand::Input(vec![3]));
+    typist.keep(ClientCommand::Key(press.clone()));
+    assert_eq!(sends(&mut typist).len(), 4);
+    typist.answered(1, settled(1));
+    typist.turned_away(2);
+    typist.answered(3, settled(3));
+    typist.disconnected(true);
+    typist.keep(ClientCommand::Key(release.clone()));
+    typist.met(says(settled(3)));
+    assert_eq!(
+        sends(&mut typist),
+        [TypedInput::Key(press), TypedInput::Key(release)]
+    );
+}
+
+#[test]
+fn a_release_is_owed_though_the_key_went_down_again_in_what_was_dropped() {
+    let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
+    let release = released(&press);
+    let mut typist = typist(&[&press, &release, &press, &release]);
+    typist.keep(ClientCommand::Input(vec![3]));
+    assert_eq!(sends(&mut typist).len(), 5);
+    typist.answered(1, settled(1));
+    for number in 2..=4 {
+        typist.turned_away(number);
+    }
+    typist.answered(5, settled(5));
+    assert_eq!(sends(&mut typist), [TypedInput::Key(release.clone())]);
+    typist.disconnected(true);
+    typist.met(says(settled(5)));
+    assert_eq!(sends(&mut typist), [TypedInput::HeldKey(release)]);
+}
+
+#[test]
+fn a_release_arrives_though_only_what_came_before_its_press_may_be_missing() {
+    let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
+    let release = released(&press);
+    let mut typist = typist(&[]);
+    typist.keep(ClientCommand::Input(b"1".to_vec()));
+    typist.keep(ClientCommand::Key(press));
+    typist.keep(ClientCommand::Key(release.clone()));
+    assert_eq!(sends(&mut typist).len(), 3);
+    typist.disconnected(false);
+    let account = typist.met(says(Known {
+        uncertain: 1,
+        ..settled(2)
+    }));
+    assert!(account.lost);
+    assert_eq!(sends(&mut typist), [TypedInput::HeldKey(release)]);
 }

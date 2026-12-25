@@ -2462,6 +2462,12 @@ fn client_loop(
         published: &published,
         stop: &stop,
     };
+    // What its agent did last stands until the terminal is given up, as the
+    // next connection says a moment later what it does now.
+    let forget_activity = || {
+        published.invalidate_activity();
+        let _ = published.observe_agent_activity(&events, None);
+    };
     loop {
         published.expire_retained(Instant::now());
         if stop.is_requested() {
@@ -2484,8 +2490,6 @@ fn client_loop(
             untaken,
             lost_typing,
         } = Unanswered::new(std::mem::take(&mut pending), left);
-        published.invalidate_activity();
-        let _ = published.observe_agent_activity(&events, None);
         match end {
             ConnectionEnd::Stop => break,
             ConnectionEnd::Retry | ConnectionEnd::Left => {
@@ -2505,6 +2509,7 @@ fn client_loop(
                     break;
                 }
                 if reconnect.is_exhausted() {
+                    forget_activity();
                     let reason = published.take_refusal().unwrap_or_else(|| {
                         "daemon connection was lost; rediscovery is required before this terminal can continue".to_owned()
                     });
@@ -2524,6 +2529,7 @@ fn client_loop(
             break;
         }
     }
+    forget_activity();
     if !stop.is_requested() && published.typing_unanswered.load(Ordering::Acquire) > 0 {
         // Typed while the failure itself waited to be told.
         published.lose_typing();
