@@ -107,6 +107,12 @@ impl TerminalSurface {
         self.handle.attachment_expected()
     }
 
+    /// See [`HostedTerminalHandle::typing_waiting`]. A paste still being read
+    /// waits too, with what was typed behind it.
+    pub fn typing_waiting(&self) -> bool {
+        self.input_held() || self.handle.typing_waiting()
+    }
+
     /// See [`HostedTerminalHandle::attachment_failure`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn attachment_failure(&self) -> Option<String> {

@@ -518,6 +518,46 @@ fn what_waits_behind_a_paste_for_another_program_is_told() {
     mock.stop();
 }
 
+/// The window's next program doesn't know what was typed into this one, so this
+/// one stays until all of it has arrived.
+#[cfg(feature = "ui")]
+#[test]
+fn typing_waits_until_a_daemon_answers_it() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    let surface = crate::TerminalSurface::from(mock.handle.clone());
+    assert!(!surface.typing_waiting());
+
+    surface.input("one").unwrap();
+    surface.input("two").unwrap();
+    assert!(surface.typing_waiting());
+    assert_eq!(taken(&mut mock, 1).len(), 1);
+    settle(&mut mock, 1);
+    mock.request();
+    assert!(surface.typing_waiting(), "the second isn't answered");
+    mock.leave();
+    assert!(surface.typing_waiting(), "nobody is there to take it");
+    mock.resume();
+    mock.attach();
+    assert_eq!(taken(&mut mock, 1).len(), 1);
+    settle(&mut mock, 1);
+    assert!(!surface.typing_waiting());
+
+    let paste = surface.reserve_input().unwrap();
+    assert!(
+        surface.typing_waiting(),
+        "the clipboard is still being read"
+    );
+    paste.release().unwrap();
+    assert!(!surface.typing_waiting());
+
+    surface.input("three").unwrap();
+    mock.request();
+    assert!(surface.typing_waiting());
+    mock.stop();
+    assert!(!surface.typing_waiting(), "nothing can come of it any more");
+}
+
 /// The daemon that takes over says what runs in the terminal. What was typed for
 /// one program must not reach another.
 #[test]

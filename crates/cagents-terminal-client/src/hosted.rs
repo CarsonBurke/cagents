@@ -1502,6 +1502,18 @@ impl HostedTerminalHandle {
                 .is_none()
     }
 
+    /// Whether something typed or pasted here waits for a daemon to take it, or
+    /// to say that it did. Only this handle knows of it, so it's lost with it.
+    pub fn typing_waiting(&self) -> bool {
+        !self.inner.stop.is_requested()
+            && self
+                .inner
+                .published
+                .typing_unanswered
+                .load(Ordering::Acquire)
+                > 0
+    }
+
     /// Waits for a successful terminal attach, spawn, or reconnect resume.
     /// Semantic events remain queued for the UI; authenticating the daemon alone
     /// does not confirm that it accepted this terminal.
