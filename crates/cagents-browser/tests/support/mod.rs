@@ -218,24 +218,34 @@ impl Host {
     }
 
     /// Ends the processes that show the host's pages, as a crash of one does.
+    /// Chromium forks them from its sandboxed zygote, whose command line they
+    /// keep: they are the ones that started nothing themselves.
     pub fn kill_pages(&self) {
         let parent = |pid: u32| -> Option<u32> {
             let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
             let line = status.lines().find_map(|line| line.strip_prefix("PPid:"))?;
             line.trim().parse().ok()
         };
-        let pages: Vec<u32> = std::fs::read_dir("/proc")
+        let forks: Vec<u32> = std::fs::read_dir("/proc")
             .unwrap()
             .flatten()
             .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
             .filter(|pid| {
-                std::fs::read(format!("/proc/{pid}/cmdline"))
-                    .is_ok_and(|line| String::from_utf8_lossy(&line).contains("--type=renderer"))
+                std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| {
+                    let line = String::from_utf8_lossy(&line);
+                    line.contains("--type=renderer")
+                        || line.contains("--type=zygote") && !line.contains("--no-zygote-sandbox")
+                })
             })
             .filter(|&pid| {
                 std::iter::successors(Some(pid), |&pid| parent(pid))
                     .any(|pid| pid == self.child.id())
             })
+            .collect();
+        let parents: Vec<u32> = forks.iter().filter_map(|&pid| parent(pid)).collect();
+        let pages: Vec<u32> = forks
+            .into_iter()
+            .filter(|pid| !parents.contains(pid))
             .collect();
         assert!(!pages.is_empty(), "no process shows a page");
         for pid in pages {

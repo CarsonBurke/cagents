@@ -10,6 +10,7 @@ mod support;
 use std::{
     io::{BufRead, BufReader, Write},
     net::TcpListener,
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -21,6 +22,9 @@ use support::{Host, PANE};
 
 /// `ada:engine`, as a browser sends it.
 const ADA: &str = "Basic YWRhOmVuZ2luZQ==";
+
+/// A server hung up on who was signed in, at `/private/cut`.
+static HUNG_UP: AtomicBool = AtomicBool::new(false);
 
 /// Asks for `ada:engine` under `/private`, whose page says what it could read
 /// there itself; the page at `/` holds parts that ask. A page that is opened at
@@ -49,6 +53,7 @@ fn serve() -> String {
                     std::thread::sleep(Duration::from_secs(2));
                 }
                 if path == "/private/cut" && known {
+                    HUNG_UP.store(true, Ordering::SeqCst);
                     return;
                 }
                 let (status, page) = match path {
@@ -261,36 +266,40 @@ fn an_answer_that_is_refused_is_forgotten() {
     assert_eq!(asked(&host).kind, asks(false));
 }
 
-/// Signs in at `path`, whose server then opens no page, and expects to be
-/// asked anew elsewhere there.
-fn forgotten_after(name: &str, path: &str) {
-    let base = serve();
-    let host = Host::start(name);
-    host.open(format!("{base}{path}"), None);
-    sign_in(&host, &asked(&host), "engine");
-    let again = host.within(Duration::from_secs(2), |event| {
-        matches!(
-            event,
-            Event::Dialog {
-                dialog: Some(_),
-                ..
-            }
-        )
-        .then_some(())
-    });
-    assert_eq!(again, None);
-    go(&host, format!("{base}/private/"));
-    assert_eq!(asked(&host).kind, asks(false));
+/// The next question within two seconds.
+fn asked_soon(host: &Host) -> Option<DialogKind> {
+    host.within(Duration::from_secs(2), |event| match event {
+        Event::Dialog {
+            dialog: Some(dialog),
+            ..
+        } => Some(dialog.kind.clone()),
+        _ => None,
+    })
 }
 
 #[test]
 fn a_sign_in_for_a_page_that_then_fails_is_forgotten() {
-    forgotten_after("sign-in-broken", "/private/broken");
+    let base = serve();
+    let host = Host::start("sign-in-broken");
+    host.open(format!("{base}/private/broken"), None);
+    sign_in(&host, &asked(&host), "engine");
+    assert_eq!(asked_soon(&host), None);
+    go(&host, format!("{base}/private/"));
+    assert_eq!(asked(&host).kind, asks(false));
 }
 
+/// Chromium tries such a page again by itself, which then asks anew.
 #[test]
 fn a_sign_in_for_a_page_that_never_comes_is_forgotten() {
-    forgotten_after("sign-in-cut", "/private/cut");
+    let base = serve();
+    let host = Host::start("sign-in-cut");
+    host.open(format!("{base}/private/cut"), None);
+    sign_in(&host, &asked(&host), "engine");
+    let again = asked_soon(&host);
+    assert!(HUNG_UP.load(Ordering::SeqCst), "the server got no answer");
+    assert!(again.is_none_or(|kind| kind == asks(false)));
+    go(&host, format!("{base}/private/"));
+    assert_eq!(asked(&host).kind, asks(false));
 }
 
 /// Chromium drops the answer that was refused, but not one given before it.
@@ -408,7 +417,7 @@ fn a_sign_in_for_a_download_is_forgotten() {
 fn a_sign_in_is_forgotten_when_its_pane_closes() {
     const BESIDE: PaneId = PaneId(PANE.0 + 1);
     let base = serve();
-    let host = Host::start("sign-in-closed");
+    let host = Host::start("sign-in-pane-closed");
     host.open_in(BESIDE, format!("{base}/plain"), None);
     opened(&host, "plain");
     host.open(format!("{base}/private/"), None);
