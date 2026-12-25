@@ -20,6 +20,8 @@ pub(crate) const TARGET: &str = "x86_64-unknown-linux-gnu";
 struct Server {
     files: RefCell<BTreeMap<String, Vec<u8>>>,
     latest: RefCell<Option<String>>,
+    /// Whether nobody can reach it.
+    away: Cell<bool>,
     /// Bytes of pieces it sent.
     sent: Cell<u64>,
     requests: Cell<u32>,
@@ -39,6 +41,9 @@ impl Read for Connection {
 
 impl Fetch for Rc<Server> {
     fn latest(&self, _: &str) -> Result<Option<String>, FetchError> {
+        if self.away.get() {
+            return Err(FetchError::Offline("nobody answers".into()));
+        }
         Ok(self.latest.borrow().clone())
     }
 
@@ -548,7 +553,7 @@ fn a_look_without_an_answer_forgets_nothing() {
     let world = World::new("0.2.19", &old());
     world.publish("0.2.20", &new(), &old());
     assert!(world.prepare().unwrap().is_some());
-    *world.server.cuts.borrow_mut() = vec![0; 10];
+    world.server.away.set(true);
     assert!(world.prepare().unwrap_err().offline());
     let checked = world.install.state().checked.unwrap();
     assert!(checked.error.is_some());
