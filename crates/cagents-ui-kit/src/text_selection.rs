@@ -4,10 +4,13 @@
 //! the shaped paragraph that a selection is hit-tested and painted against.
 //! [`scope`] holds one selection across every [`rich`] text inside it, so a
 //! drag runs from one paragraph or list item into the next, and copies it.
+//! Tab stops at each link, as it does at any other control; see [`links`].
 //! The chat transcript selects its own prose (`chat_ui::selection` in the
 //! application) and shares this module's glyph geometry.
 
-use std::cell::RefCell;
+use std::any::Any;
+use std::cell::OnceCell;
+use std::hash::Hash;
 use std::ops::Range;
 
 use cosmic::iced::advanced::Renderer as _;
@@ -28,6 +31,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub mod document;
 pub mod links;
+
+use links::{LinkStop, StopFocus};
 
 /// The shaped text a selection is hit-tested and painted against.
 pub type Paragraph = <Renderer as iced::advanced::text::Renderer>::Paragraph;
@@ -86,7 +91,7 @@ pub struct FindBlock {
 /// Rich text of `spans`, selectable inside a [`scope`].
 pub fn rich<'a, Link, Message>(spans: impl AsRef<[Span<'a, Link>]> + 'a) -> Rich<'a, Link, Message>
 where
-    Link: Clone + 'static,
+    Link: Clone + Eq + Hash + 'static,
 {
     Rich {
         spans: Box::new(spans),
@@ -139,8 +144,8 @@ impl<'a, Link, Message> Rich<'a, Link, Message> {
         self
     }
 
-    /// The message a click on a link sends. A press that moves further
-    /// than a click selects instead.
+    /// The message a click on a link sends, or Enter while it has the
+    /// keyboard. A press that moves further than a click selects instead.
     pub fn on_link_click(mut self, on_link_click: impl Fn(Link) -> Message + 'a) -> Self {
         self.on_link_click = Some(Box::new(on_link_click));
         self
@@ -200,13 +205,82 @@ struct State<Link> {
     /// The link a press landed on, and where.
     pressed: Option<(usize, Point)>,
     a11y_id: Id,
-    /// One for each span, used by those that are links.
-    link_ids: RefCell<Vec<Id>>,
+    /// The links Tab stops at, which are those a click opens.
+    links: Vec<LinkStop<Link>>,
+    /// Which of `links` has the keyboard.
+    focused_link: Option<usize>,
+    /// Where each of `links` is, once something has asked since the text was
+    /// last shaped.
+    link_lines: OnceCell<Vec<Vec<Rectangle>>>,
+}
+
+impl<Link: Clone + Eq + Hash> State<Link> {
+    /// Reads the links of `spans`, keeping each one's identity, and with it
+    /// the keyboard, when they have changed.
+    fn sync_links(&mut self, spans: &[Span<'_, Link>]) {
+        let unchanged = self
+            .links
+            .iter()
+            .map(|stop| (stop.spans.clone(), stop.bytes.clone(), &stop.link))
+            .eq(linked(spans));
+        if unchanged {
+            return;
+        }
+        let mut stops: Vec<_> = linked(spans)
+            .map(|(spans, bytes, link)| LinkStop {
+                id: Id::unique(),
+                spans,
+                bytes,
+                link: link.clone(),
+                tip: (),
+            })
+            .collect();
+        links::keep_ids(&self.links, &mut stops);
+        self.focused_link = self
+            .focused_link
+            .and_then(|index| self.links.get(index))
+            .and_then(|stop| links::near(&stops, stop));
+        self.links = stops;
+        self.link_lines.take();
+    }
+
+    /// The bounds of each link on every line it is on, in the text's frame.
+    fn link_lines(&self) -> &[Vec<Rectangle>] {
+        self.link_lines
+            .get_or_init(|| links::shaped_lines(&self.text.paragraph, &self.links))
+    }
+}
+
+/// The links of `spans` in reading order, each as its spans, its bytes among
+/// all of their text, and its address. Spans beside each other that share an
+/// address are one link, as one with bold or code in it is several spans.
+fn linked<'s, Link: PartialEq>(
+    spans: &'s [Span<'_, Link>],
+) -> impl Iterator<Item = (Range<usize>, Range<usize>, &'s Link)> {
+    let (mut index, mut byte) = (0, 0);
+    std::iter::from_fn(move || {
+        let link = loop {
+            let span = spans.get(index)?;
+            if let Some(link) = &span.link {
+                break link;
+            }
+            index += 1;
+            byte += span.text.len();
+        };
+        let start = (index, byte);
+        while let Some(span) = spans.get(index)
+            && span.link.as_ref() == Some(link)
+        {
+            index += 1;
+            byte += span.text.len();
+        }
+        Some((start.0..index, start.1..byte, link))
+    })
 }
 
 impl<'a, Link, Message> Widget<Message, Theme, Renderer> for Rich<'a, Link, Message>
 where
-    Link: Clone + 'static,
+    Link: Clone + Eq + Hash + 'static,
 {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State<Link>>()
@@ -219,7 +293,9 @@ where
             hovered: None,
             pressed: None,
             a11y_id: Id::unique(),
-            link_ids: RefCell::default(),
+            links: Vec::new(),
+            focused_link: None,
+            link_lines: OnceCell::new(),
         })
     }
 
@@ -240,11 +316,12 @@ where
         let wrapping = self.wrapping;
         let line_height = self.line_height;
         state.text.row = self.row.as_ref().map(|(_, side, row)| (*side, *row));
-        layout::sized(limits, Length::Shrink, Length::Shrink, |limits| {
+        let node = layout::sized(limits, Length::Shrink, Length::Shrink, |limits| {
             let bounds = limits.max();
             if state.spans.as_slice() != spans {
                 state.text.paragraph =
                     Paragraph::with_spans(text(spans, bounds, size, font, wrapping, line_height));
+                state.link_lines.take();
                 state.spans = spans.iter().cloned().map(Span::to_static).collect();
                 let plain: String = spans.iter().map(|span| span.text.as_ref()).collect();
                 // Highlighting that arrives late recolors the spans but
@@ -267,6 +344,7 @@ where
                     iced::advanced::text::Difference::None => {}
                     iced::advanced::text::Difference::Bounds => {
                         state.text.paragraph.resize(bounds);
+                        state.link_lines.take();
                     }
                     iced::advanced::text::Difference::Shape => {
                         state.text.paragraph = Paragraph::with_spans(text(
@@ -277,11 +355,18 @@ where
                             wrapping,
                             line_height,
                         ));
+                        state.link_lines.take();
                     }
                 }
             }
             state.text.paragraph.min_bounds()
-        })
+        });
+        state.sync_links(if self.on_link_click.is_some() {
+            spans
+        } else {
+            &[]
+        });
+        node
     }
 
     fn draw(
@@ -432,6 +517,12 @@ where
                 }
             }
         }
+        if let Some(lines) = state
+            .focused_link
+            .and_then(|index| state.link_lines().get(index))
+        {
+            links::draw_focus(renderer, theme, lines, translation);
+        }
         renderer.fill_paragraph(paragraph, bounds.position(), ink, *viewport);
     }
 
@@ -454,23 +545,22 @@ where
         let mut node = Node::new(Role::Paragraph);
         node.set_label(state.text.plain.as_str());
         node.set_bounds(rect(bounds));
-        let spans = self.spans.as_ref().as_ref();
-        if self.on_link_click.is_none() || spans.iter().all(|span| span.link.is_none()) {
+        if state.links.is_empty() {
             return A11yTree::leaf(node, state.a11y_id.clone());
         }
-        let mut ids = state.link_ids.borrow_mut();
-        ids.resize_with(spans.len(), Id::unique);
-        let links = spans.iter().zip(ids.iter()).enumerate();
-        let links = links.filter(|(_, (span, _))| span.link.is_some());
-        let links = A11yTree::join(links.map(|(index, (span, id))| {
+        let links = state.links.iter().zip(state.link_lines());
+        let links = A11yTree::join(links.map(|(stop, lines)| {
             let mut link = Node::new(Role::Link);
-            link.set_label(&*span.text);
+            link.set_label(state.text.plain.get(stop.bytes.clone()).unwrap_or_default());
+            if let Some(uri) = (&stop.link as &dyn Any).downcast_ref::<markdown::Uri>() {
+                link.set_url(uri.as_str());
+            }
+            link.add_action(Action::Focus);
             link.add_action(Action::Click);
-            let runs = state.text.paragraph.span_bounds(index).into_iter();
-            if let Some(shown) = runs.reduce(|all, run| all.union(&run)) {
+            if let Some(shown) = links::enclosing(lines) {
                 link.set_bounds(rect(shown + origin));
             }
-            A11yTree::leaf(link, id.clone())
+            A11yTree::leaf(link, stop.id.clone())
         }));
         A11yTree::node_with_child_tree(A11yNode::new(node, state.a11y_id.clone()), links)
     }
@@ -491,19 +581,57 @@ where
         };
         let state = tree.state.downcast_mut::<State<Link>>();
         let spans = self.spans.as_ref().as_ref();
-        if let Event::A11y(target, request) = event {
-            if request.action == Action::Click
-                && let Some(link) = state
-                    .link_ids
-                    .get_mut()
+        match event {
+            // An assistive technology acts on a link through its accessible
+            // node, which shares the stop's id.
+            Event::A11y(target, request) => {
+                let link = state
+                    .links
                     .iter()
-                    .position(|id| IdEq::eq(id, target))
-                    .and_then(|index| spans.get(index)?.link.clone())
-            {
-                shell.publish(on_link_click(link));
-                shell.capture_event();
+                    .position(|stop| IdEq::eq(&stop.id, target));
+                match (link, request.action) {
+                    (Some(index), Action::Focus) => {
+                        state.focused_link = Some(index);
+                        shell.request_redraw();
+                    }
+                    (Some(index), Action::Click) => {
+                        shell.publish(on_link_click(state.links[index].link.clone()));
+                        shell.capture_event();
+                    }
+                    _ => {}
+                }
+                return;
             }
-            return;
+            // A press moves the keyboard to what it lands on.
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(iced::touch::Event::FingerPressed { .. })
+                if state.focused_link.is_some() =>
+            {
+                state.focused_link = None;
+                shell.request_redraw();
+            }
+            // Space is left to the window, which has it press whatever has the
+            // keyboard as Enter does. Enter is taken while it is held down
+            // too, when it does nothing more.
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                modifiers,
+                repeat,
+                ..
+            }) if !shell.is_event_captured()
+                && !(modifiers.control()
+                    || modifiers.alt()
+                    || modifiers.logo()
+                    || modifiers.shift()) =>
+            {
+                if let Some(stop) = state.focused_link.and_then(|index| state.links.get(index)) {
+                    shell.capture_event();
+                    if !repeat {
+                        shell.publish(on_link_click(stop.link.clone()));
+                    }
+                }
+            }
+            _ => {}
         }
         let hovered = cursor
             .position_in(layout.bounds())
@@ -582,12 +710,35 @@ where
             operation.custom(Some(marks.target), layout.bounds(), &mut block);
         }
         operation.custom(None, layout.bounds(), &mut state.text);
+        if state.links.is_empty() {
+            return;
+        }
+        state.link_lines();
+        let origin = layout.bounds().position() - Point::ORIGIN;
+        let State {
+            links: stops,
+            focused_link,
+            link_lines,
+            ..
+        } = state;
+        let lines = link_lines.get().into_iter().flatten();
+        for (index, (stop, lines)) in stops.iter().zip(lines).enumerate() {
+            let bounds = links::enclosing(lines).map_or(layout.bounds(), |lines| lines + origin);
+            operation.focusable(
+                Some(&stop.id),
+                bounds,
+                &mut StopFocus {
+                    focused: focused_link,
+                    index,
+                },
+            );
+        }
     }
 }
 
 impl<'a, Link, Message> From<Rich<'a, Link, Message>> for Element<'a, Message>
 where
-    Link: Clone + 'static,
+    Link: Clone + Eq + Hash + 'static,
     Message: 'a,
 {
     fn from(rich: Rich<'a, Link, Message>) -> Self {
@@ -624,7 +775,7 @@ fn text<Content>(
 /// dragging on extends by those. Shift with a press extends the selection.
 /// Once a press has landed inside, Ctrl+A selects all of it and Ctrl+C
 /// copies the selection, a line between blocks. A press elsewhere clears
-/// it. Links still open on a click.
+/// it. Links still open on a click, or by key from Tab.
 pub fn scope<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     Element::new(Scope {
         content: content.into(),
@@ -1786,6 +1937,19 @@ pub mod markdown_blocks {
         .into()
     }
 
+    /// An image that isn't shown: its description, as `Viewer::image` draws
+    /// it.
+    pub fn image<'a, Message: 'a>(
+        settings: markdown::Settings,
+        alt: &markdown::Text,
+        on_link_click: impl Fn(markdown::Uri) -> Message + 'a,
+    ) -> Element<'a, Message> {
+        cosmic::widget::container(rich(alt.spans(settings.style)).on_link_click(on_link_click))
+            .padding(settings.spacing.0)
+            .class(<Theme as markdown::Catalog>::code_block())
+            .into()
+    }
+
     /// The box of a task that is done or not, set in the text's own scale.
     pub fn task<'a, Message: Clone + 'a>(
         settings: markdown::Settings,
@@ -1800,5 +1964,7 @@ pub mod markdown_blocks {
     }
 }
 
+#[cfg(test)]
+mod link_tests;
 #[cfg(test)]
 mod tests;
