@@ -143,8 +143,9 @@ CHECKOUT = "CAGENTS_LAND_PR_CHECKOUT"
 BESIDE = ("mise.toml", "crates/cagents-repository/src/github/merging/ai_credit.txt")
 # How long fetching main may take before the version here runs.
 MAIN_SECONDS = 60
-# Read with the rules here, so it comes from the same commit.
+# Run with the rules here, so they come from the same commit.
 SENTINEL_READER = f"{SCRIPTS}/gh-test-sentinel"
+EVIDENCE_REMOTE = f"{SCRIPTS}/native-evidence-remote"
 # A tree this old was left by a landing that was killed.
 TREE_LEFT_SECONDS = 24 * 60 * 60
 
@@ -1501,12 +1502,17 @@ def merged_evidence_tasks(root, target):
 def clean_evidence(root, target):
     """Cleans the build host's side of the landed PR's native-evidence tasks,
     reporting each; never fails the landing."""
-    script = root / "scripts/native-evidence-remote"
-    for task, host in merged_evidence_tasks(root, target):
+    tasks = merged_evidence_tasks(root, target)
+    if not tasks:
+        return
+    # It would look for the repository around itself, which isn't there for main's version of it.
+    common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False).stdout.strip()
+    environment = {"CAGENTS_EVIDENCE_REMOTE_REPOSITORY": common.removesuffix("/.git"), **os.environ}
+    for task, host in tasks:
         try:
-            result = subprocess.run([str(script), "--remote", host, "--task", str(task), "clean", "--if-idle"],
+            result = subprocess.run([str(EVIDENCE_REMOTE), "--remote", host, "--task", str(task), "clean", "--if-idle"],
                                     stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                    timeout=EVIDENCE_CLEAN_SECONDS)
+                                    timeout=EVIDENCE_CLEAN_SECONDS, env=environment)
         except (OSError, subprocess.SubprocessError) as error:
             say(f"left native-evidence task {task.name} on {host}: {error}")
             continue

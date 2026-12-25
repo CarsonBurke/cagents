@@ -270,7 +270,7 @@ class LandTests(unittest.TestCase):
         self.git(self.repo, "switch", "-q", "-c", "follow-up")
         follow_up = self.commit("feat: build on the feature")
         self.git(self.repo, "switch", "-q", "feature")
-        script = self.repo / "scripts/native-evidence-remote"
+        script = self.root / "native-evidence-remote"
         script.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$FIXTURE_ROOT/evidence-calls"\n'
                           'case $4 in */busy) echo "task busy has a session running" >&2; exit 75 ;; esac\n')
         script.chmod(0o755)
@@ -284,7 +284,8 @@ class LandTests(unittest.TestCase):
         # Built from uncommitted changes on the PR's head, which never land.
         snapshot = self.git(self.repo, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "snapshot")
         self.evidence_task("dirty", {"before": base, "after": head}, built={"after": snapshot})
-        self.assertEqual(self.run_land(), 0, self.output)
+        with patch.object(land, "EVIDENCE_REMOTE", script):
+            self.assertEqual(self.run_land(), 0, self.output)
         calls = (self.root / "evidence-calls").read_text().splitlines()
         self.assertEqual(calls, [f"--remote buildhost --task {busy} clean --if-idle",
                                  f"--remote buildhost --task {landed} clean --if-idle"])
@@ -2089,6 +2090,27 @@ unittest.main()
         self.assertEqual(self.run_script("7", "-R", "o/r", "--dry-run"), (0, []), self.output)
         self.assertIn("using main's version", self.output)
         self.assertIn("dry run: would merge", self.output)
+
+    def test_mains_version_cleans_evidence_with_mains_scripts(self):
+        self.mains_version()
+        script = self.repo / "scripts/land-pr"
+        script.write_text(script.read_text() + "# Newer.\n")
+        self.commit("fix: a newer version")
+        self.git(self.repo, "push", "-q", "-f", "origin", "HEAD:main")
+        base = self.git(self.repo, "rev-parse", "HEAD")
+        self.git(self.repo, "switch", "-q", "-C", "feature", "HEAD~")
+        (self.repo / "scripts/native-evidence-remote").write_text("#!/bin/sh\necho 'the older one ran' >&2\nexit 1\n")
+        head = self.commit("feat: add more")
+        self.git(self.repo, "push", "-q", "-f", "origin", "feature")
+        ssh = self.root / "bin/ssh"
+        ssh.write_text('#!/bin/sh\ncat > "$FIXTURE_ROOT/ssh-input"\n')
+        ssh.chmod(0o755)
+        self.evidence_task("landed", {"before": base, "after": head})
+        self.assertEqual(self.run_script("7", "-R", "o/r"), (0, []), self.output)
+        self.assertIn("using main's version", self.output)
+        self.assertIn("cleaned native-evidence task landed from buildhost", self.output)
+        # The host has its repository where this checkout's is.
+        self.assertIn(f"\nrepository={self.repo}\n", (self.root / "ssh-input").read_text())
 
 
 if __name__ == "__main__":
