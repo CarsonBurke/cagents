@@ -9174,6 +9174,19 @@ fn a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_fo
 }
 
 #[test]
+fn a_limit_on_some_of_an_account_s_models_lets_a_follow_up_try_another() {
+    let limit = crate::agent_execution::directory::UsageLimit {
+        summary: "weekly limit reached".into(),
+        reset: None,
+        resets_at: Some(1_798_200_000),
+    };
+    let holds = |provider| follow_up_limit(provider, limit.clone()).resets_at.is_some();
+    assert!(holds(Provider::Claude));
+    assert!(holds(Provider::Codex));
+    assert!(!holds(Provider::Antigravity));
+}
+
+#[test]
 fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
     use crate::agent_execution::mailbox::{Outgoing, State as Delivery, To};
     if isolated("a_usage_limited_session_lists_its_limit_and_holds_its_messages").is_some() {
