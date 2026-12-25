@@ -422,13 +422,18 @@ fn a_picture_opened_in_the_box_closes_with_it() {
     let target = shown(&app).target;
     attach(&mut app, target.card, vec![staged_picture()]);
     let runtime = chat_runtime_mut(&mut app, target.card);
-    runtime.show_image(images::Gallery::attachment(
+    let gallery = images::Gallery::attachment(
         None,
         staged_picture(),
         iced::widget::image::Handle::from_rgba(1, 1, vec![255; 4]),
-    ));
+    );
+    runtime.show_image(gallery, None);
     // Another is still being read when the box closes.
-    runtime.opening_attachment = Some((uuid::Uuid::from_u128(7), staged_picture()));
+    runtime.opening_attachment = Some(OpeningAttachment {
+        request: uuid::Uuid::from_u128(7),
+        attachment: staged_picture(),
+        opener: None,
+    });
 
     drop(app.close_quick_chat());
     drop(app.open_quick_chat());

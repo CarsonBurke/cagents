@@ -11682,9 +11682,10 @@ mod repository_clone_navigation {
         assert!(app.return_to_review_row().is_none(), "opened from a chat");
     }
 
-    /// Lines of a comparison opened from a chat go back to that chat, also
-    /// after stepping to the next file, and only while that is what the pane
-    /// shows.
+    /// Lines of a comparison opened from a chat's Changes panel go to whoever
+    /// worked there, and with no one known back to that chat, also after
+    /// stepping to the next file. Opened from a change the chat reported, they
+    /// go to it at once. A file of an old commit isn't that review.
     #[tokio::test]
     async fn lines_of_a_comparison_go_to_the_chat_it_was_opened_from() {
         use crate::agent::Provider;
@@ -11716,23 +11717,61 @@ mod repository_clone_navigation {
         assert_shows(&app, diff, "current.txt", &DiffBasis::IndexToWorktree);
         assert_eq!(
             runtime(&app, diff).opened_from,
-            Some(("current.txt".into(), opener))
+            Some(repository_widget::OpenedFrom {
+                file: "current.txt".into(),
+                chat: opener,
+                reported: false,
+            })
         );
         let task = app.step_review_file(diff, true);
         settle(&mut app, task).await;
         assert_shows(&app, diff, "other.txt", &DiffBasis::IndexToWorktree);
+        let writer = chat_runtime_mut(&mut app, other).session.id;
+        let answer = |app: &mut Cagents, lines: &str, workers: &[TerminalId]| {
+            let (lines, root) = (lines.to_owned(), fixture.root.clone());
+            drop(app.put_diff_lines_in_agents_chat(diff, Some(diff), lines, root, workers));
+        };
         drop(app.ask_about_lines(diff, LINES.into()));
-        let mut draft = |chat| chat_runtime_mut(&mut app, chat).unsent_text();
-        assert_eq!(draft(opener).trim_end(), LINES.trim_end());
-        assert_eq!(draft(other).trim(), "");
+        assert_eq!(runtime(&app, diff).asking_about[0].opener, Some(opener));
+        let more = LINES.replace(":1", ":2");
+        drop(app.ask_about_lines(diff, more.clone()));
+        let draft = |app: &mut Cagents, chat| chat_runtime_mut(app, chat).unsent_text();
+        for chat in [opener, other] {
+            assert_eq!(draft(&mut app, chat).trim(), "", "who to ask isn't known");
+        }
+        answer(&mut app, LINES, &[]);
+        assert_eq!(draft(&mut app, opener).trim_end(), LINES.trim_end());
+        assert_eq!(draft(&mut app, other).trim(), "");
+        answer(&mut app, &more, &[writer]);
+        assert_eq!(draft(&mut app, opener).trim_end(), LINES.trim_end());
+        assert_eq!(draft(&mut app, other).trim_end(), more.trim_end());
         assert!(runtime(&app, diff).asking_about.is_empty());
 
         // Another file shown here since says nothing of who to ask.
-        super::repository_runtime_mut(&mut app, diff).opened_from =
-            Some(("current.txt".into(), opener));
-        let more = LINES.replace(":1", ":2");
-        drop(app.ask_about_lines(diff, more.clone()));
-        assert_eq!(runtime(&app, diff).asking_about, [more]);
+        let shown = super::repository_runtime_mut(&mut app, diff);
+        shown.opened_from.as_mut().unwrap().file = "current.txt".into();
+        let third = LINES.replace(":1", ":3");
+        drop(app.ask_about_lines(diff, third.clone()));
+        assert_eq!(runtime(&app, diff).asking_about[0].opener, None);
+        answer(&mut app, &third, &[writer]);
+
+        let file = fixture.root.join("other.txt");
+        let task = app.try_open_worktree_diff(opener, &file, None).unwrap();
+        let diff = app.workspace.focused().unwrap();
+        settle(&mut app, task).await;
+        assert_shows(&app, diff, "other.txt", &DiffBasis::IndexToWorktree);
+        let fourth = LINES.replace(":1", ":4");
+        drop(app.ask_about_lines(diff, fourth.clone()));
+        assert!(runtime(&app, diff).asking_about.is_empty());
+        assert!(draft(&mut app, opener).contains(fourth.trim_end()));
+
+        // The pane's own panel can go back through the history.
+        let commit = DiffBasis::CommitToParent {
+            oid: crate::repository::Oid::parse("a".repeat(40)).unwrap(),
+            parent: None,
+        };
+        drop(app.open_committed_file(key.clone(), path("other.txt"), None, commit, Some(diff)));
+        assert_eq!(runtime(&app, diff).opened_from, None);
 
         let task = app.open_working_change(key, path("other.txt"), area, None);
         settle(&mut app, task).await;
@@ -16355,11 +16394,15 @@ fn pane_navigation_past_an_end_preserves_editor_and_find_focus() {
         repository_widget::editor_focus_id(pane),
         repository_widget::find_focus_id(pane),
     ] {
-        for direction in [
-            crate::workspace::FocusDirection::Left,
-            crate::workspace::FocusDirection::Right,
+        for step in [
+            Message::FocusAdjacent(crate::workspace::FocusDirection::Left),
+            Message::FocusAdjacent(crate::workspace::FocusDirection::Right),
+            KeyPress::named(keyboard::key::Named::Tab)
+                .code(keyboard::key::Code::Tab)
+                .modifiers(keyboard::Modifiers::CTRL)
+                .message(false),
         ] {
-            let navigation = app.update(Message::FocusAdjacent(direction));
+            let navigation = app.update(step);
             let task = iced::widget::operation::focus(target.clone())
                 .map(cosmic::Action::App)
                 .chain(navigation);
