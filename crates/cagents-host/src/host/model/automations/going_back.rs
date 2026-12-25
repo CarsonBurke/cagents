@@ -2,7 +2,7 @@
 
 use rusqlite::Transaction;
 
-use super::{decode, fail_unsent_run, read_automation, write_automation_alone, write_firing};
+use super::{HELD, decode, fail_unsent_run, read_automation, write_automation_alone, write_firing};
 use crate::automations::{Firing, FiringState};
 
 /// Fails each automation's run that is accepted and not dispatched: never
@@ -10,23 +10,32 @@ use crate::automations::{Firing, FiringState};
 /// run whose outcome was lost, and stops the automation until someone clears
 /// it. One that waits before it has a run starts there by itself, and one
 /// that an update or the end of its process stopped is settled with those.
-pub(in crate::host::model) fn settle_unsent(tx: &Transaction<'_>) -> Result<(), String> {
+///
+/// Schema 71 goes back by taking the steward queue's automations' hold of
+/// their runs, so theirs are settled first, with `steward_queue`; a release
+/// in between still carries on the others.
+pub(in crate::host::model) fn settle_unsent(
+    tx: &Transaction<'_>,
+    steward_queue: bool,
+) -> Result<(), String> {
     let now_ms = crate::chat::now_ms().unwrap_or(0);
     let waiting = tx
-        .prepare(
-            "SELECT f.record, l.result FROM automations a
-             JOIN automation_firings f ON f.id = a.active_firing
+        .prepare(&format!(
+            "SELECT f.record, l.result FROM {HELD}
+             JOIN automations a ON a.id = held.automation
+             JOIN automation_firings f ON f.id = held.firing
              JOIN agent_runs r ON r.id = f.run_id
              LEFT JOIN agent_run_limits l ON l.run = r.id
              WHERE r.state = 'accepted'
+               AND (NOT ?1 OR json_type(a.record, '$.definition.steward_queue') = 'object')
                AND COALESCE(l.cut, 0) = 0
                AND NOT EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id)
                AND (l.run IS NOT NULL OR NOT EXISTS(
-                   SELECT 1 FROM agent_run_update_resumptions u WHERE u.run = r.id))",
-        )
+                   SELECT 1 FROM agent_run_update_resumptions u WHERE u.run = r.id))"
+        ))
         .and_then(|mut query| {
             query
-                .query_map([], |row| {
+                .query_map([steward_queue], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -45,7 +54,7 @@ pub(in crate::host::model) fn settle_unsent(tx: &Transaction<'_>) -> Result<(), 
         firing.state = FiringState::Failed;
         firing.finished_ms = Some(now_ms);
         firing.diagnostic = Some(diagnostic.into());
-        automation.active_firing = None;
+        automation.release(firing.id);
         automation.updated_ms = now_ms;
         write_firing(tx, &firing)?;
         write_automation_alone(tx, &automation)?;
