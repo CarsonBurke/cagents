@@ -1040,9 +1040,15 @@ fn widening_session_during_pane_inspection_returns_to_review_naming_the_session(
     let confirmed = result.expect("renewed review should succeed even when Beta retires");
     assert_eq!(attempts, 2);
     assert_eq!(confirmed.daemon.unwrap().sessions.len(), 2);
-    let saved = recovery::Census::load(&recovery::census_path(state.path(), &job_id)).unwrap();
+    let census_file = recovery::census_path(state.path(), &job_id);
+    let saved = recovery::Census::load(&census_file).unwrap();
     assert_eq!(
         saved.source, last_census.source,
         "the update must act on the inventory it read last"
+    );
+    assert_eq!(
+        crate::digest::sha256_hex(fs::read(&census_file).unwrap()),
+        saved.digest().unwrap(),
+        "a receipt names the inventory by the digest of its file"
     );
 }

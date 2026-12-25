@@ -312,11 +312,11 @@ impl Census {
         census.validate()?;
         Ok(census)
     }
-    /// The census as its file holds it, with room for a closing newline.
+    /// The census as its file holds it: the bytes [`Self::digest`] covers.
     fn encoded(&self) -> Result<Vec<u8>, UpdateError> {
         self.validate()?;
         let bytes = serde_json::to_vec(self)?;
-        if bytes.len() as u64 >= JOB_STATE_LIMIT {
+        if bytes.len() as u64 > JOB_STATE_LIMIT {
             return Err(invalid(
                 "The terminal census exceeds its private size limit; keep the service running and close some terminals before retrying",
             ));
@@ -338,8 +338,7 @@ impl Census {
     /// Saves this as `job`'s census, in place of one from an earlier
     /// confirmation: only the inventory the update last read is acted on.
     pub(super) fn save_for(&self, state: &Path, job: &str) -> Result<(), UpdateError> {
-        self.encoded()?;
-        write_state_file(state, &census_name(job), self)
+        write_state_bytes(state, &census_name(job), &self.encoded()?)
     }
     fn receipt(&self, outcome: Outcome) -> Result<Receipt, UpdateError> {
         Ok(Receipt {
