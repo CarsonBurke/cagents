@@ -1270,7 +1270,8 @@ ID on each entry; `displayName`, `supportedReasoningEfforts`,
 A new thread reports the requested model or the catalog's default (the first
 entry when none is marked), and reports an effort only when the launch chose
 one. Model and effort overrides sent with later turns are retained when the
-fixture thread resumes. Without the file, it keeps the usual `fixture-mini`
+fixture thread resumes. So are permissions
+chosen in the chat, which count over `home/.codex/fixture-permissions.json`. Without the file, it keeps the usual `fixture-mini`
 catalog. This exercises catalog and selection handling, without checking
 which models or efforts a live account can use.
 With `home/.codex/fixture-unconfirmed-model` present, thread start/resume omits

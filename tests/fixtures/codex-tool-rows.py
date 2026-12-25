@@ -1062,6 +1062,7 @@ class Scenario:
                 self.model = params.get("model") or self.config(codex_home).get("model") \
                     or default["model"]
                 self.reasoning = params.get("config", {}).get("model_reasoning_effort")
+                self.permissions = {}
             result = {"thread": self.metadata(thread), "model": self.model,
                       "reasoningEffort": self.reasoning,
                       "approvalPolicy": "on-request", "sandbox": {"type": "readOnly"},
@@ -1099,6 +1100,10 @@ class Scenario:
             self.permissions = {"approvalPolicy": params["approvalPolicy"],
                                 "sandbox": params["sandboxPolicy"]}
             result = {}
+            after = [{"method": "thread/settings/updated", "params": {
+                "threadId": params["threadId"], "threadSettings": {
+                    "approvalPolicy": params["approvalPolicy"], "sandboxPolicy": params["sandboxPolicy"],
+                    "model": self.model, "effort": self.reasoning}}}]
         elif method == "thread/goal/get" and idle_goal.is_file():
             if params.get("threadId") != self.thread:
                 return [{"id": identifier, "error": {"code": -32602, "message": "Unknown fixture thread"}}]

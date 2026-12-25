@@ -658,9 +658,14 @@ class CodexToolRowsFixture(unittest.TestCase):
             scenario = PEER["Scenario"]()
             [started] = scenario.request({"id": 1, "method": "thread/start", "params": {}}, home)
             self.assertEqual(started["result"]["sandbox"], {"type": "readOnly"})
-            self.assertEqual(scenario.request({"id": 2, "method": "thread/settings/update", "params": {
-                "threadId": scenario.thread, "approvalPolicy": "never",
-                "sandboxPolicy": {"type": "workspaceWrite"}}}, home), [{"id": 2, "result": {}}])
+            chosen = {"approvalPolicy": "never", "sandboxPolicy": {"type": "workspaceWrite"}}
+            self.assertEqual(
+                scenario.request({"id": 2, "method": "thread/settings/update",
+                                  "params": {"threadId": scenario.thread, **chosen}}, home),
+                [{"id": 2, "result": {}},
+                 {"method": "thread/settings/updated", "params": {
+                     "threadId": scenario.thread, "threadSettings": {
+                         **chosen, "model": scenario.model, "effort": scenario.reasoning}}}])
             restored = PEER["Scenario"]()
             restored.restore(scenario.state())
             [resumed] = restored.request({"id": 3, "method": "thread/resume", "params": {
