@@ -15,6 +15,13 @@ impl Cagents {
         if matches!(action, Action::ReopeningReady(..)) {
             return self.handle_chat_ui_inner(action);
         }
+        if let Action::Ready(target, ready) = &action
+            && ready.connects()
+            && self.page_waits_for_attachments(*target)
+        {
+            self.chat_ui.held_ready.push((*target, ready.clone()));
+            return Task::none();
+        }
         if self.workspace_write_held() {
             let completing = match &action {
                 Action::Ready(target, ready)
@@ -676,7 +683,8 @@ impl Cagents {
         }
         if let Some(target) = action.mutation_target()
             && (self.chat_awaiting_admission(target.card)
-                || self.chat_start_pending(target.card)
+                || (self.chat_start_pending(target.card)
+                    && !self.page_takes_while_connecting(target.card, &action))
                 || self
                     .card_state(target.card)
                     .is_none_or(|state| !state.existence.is_open()))
@@ -1468,6 +1476,7 @@ impl Cagents {
             }
             Action::Wake(target, wake) => return self.handle_chat_wake(target, wake),
             Action::SavedViewOpened(view, ready) => return self.saved_view_opened(view, &ready),
+            Action::PageWaited(start) => self.page_waited(start),
             Action::SignIn(target, account) => return self.sign_in_chat(target, account),
             Action::ResumeAfterSignIn(target) => {
                 return self.resume_after_sign_in(target);
