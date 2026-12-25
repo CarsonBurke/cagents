@@ -597,7 +597,11 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                if !self.chat_reconnects_quietly(target.card) {
+                if self.chat_reconnects_quietly(target.card) {
+                    // Between the end of the connection and this, the queue
+                    // reads its decision as one to look at again.
+                    self.sync_decision_inbox_summary();
+                } else {
                     self.chat_loss_shows(target.card);
                 }
                 rejoin
