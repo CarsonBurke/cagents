@@ -196,6 +196,11 @@ pub enum RepositoryRequest {
     /// the conflict back as it was. A request of its own, so that a device
     /// from before it refuses it. Appended.
     ResolveConflict(ResolveConflictRequest),
+    /// [`RepositoryService::in_history`]. Appended.
+    InHistory {
+        worktree: PathBuf,
+        commit: Oid,
+    },
 }
 
 /// Work put aside in the stash, which all worktrees of a repository share.
@@ -260,6 +265,8 @@ pub enum RepositoryReply {
     /// The checkouts that could be read, without the changed files' names
     /// and without looking for untracked files.
     Statuses(Vec<(PathBuf, StatusSnapshot)>),
+    /// `None` for a commit the repository doesn't have.
+    InHistory(Option<bool>),
 }
 
 /// One discard whose files can be put back.
@@ -338,7 +345,8 @@ impl RepositoryRequest {
             | Self::Stash { worktree, .. }
             | Self::RestoreStash { worktree, .. }
             | Self::DropStash { worktree, .. }
-            | Self::Statuses { worktree, .. } => worktree,
+            | Self::Statuses { worktree, .. }
+            | Self::InHistory { worktree, .. } => worktree,
             Self::ReadFile(request) => &request.worktree,
             Self::WriteFile(request) => &request.worktree,
             Self::History(request) => &request.worktree,
@@ -383,6 +391,7 @@ impl RepositoryRequest {
                 | Self::PushPreview { .. }
                 | Self::Stashes { .. }
                 | Self::Statuses { .. }
+                | Self::InHistory { .. }
         )
     }
 
@@ -432,7 +441,8 @@ impl RepositoryRequest {
             | Self::PushRemote { .. }
             | Self::PushPreview { .. }
             | Self::Stashes { .. }
-            | Self::Statuses { .. } => return,
+            | Self::Statuses { .. }
+            | Self::InHistory { .. } => return,
         };
         *worktree = selected.to_path_buf();
     }
@@ -559,6 +569,13 @@ impl RepositoryReply {
         match self {
             Self::WorkRange(range) => Ok(range),
             _ => Err(unexpected("a range of commits")),
+        }
+    }
+
+    pub fn into_in_history(self) -> Result<Option<bool>, String> {
+        match self {
+            Self::InHistory(reached) => Ok(reached),
+            _ => Err(unexpected("whether `HEAD` has a commit")),
         }
     }
 
@@ -782,6 +799,7 @@ mod tests {
                     ..StatusSnapshot::default()
                 },
             )]),
+            RepositoryReply::InHistory(Some(true)),
         ]);
         for reply in replies {
             let json = serde_json::to_string(&reply).unwrap();
@@ -856,7 +874,11 @@ mod tests {
             },
             RepositoryRequest::DropStash {
                 worktree: "/srv/demo".into(),
-                stash,
+                stash: stash.clone(),
+            },
+            RepositoryRequest::InHistory {
+                worktree: "/srv/demo".into(),
+                commit: stash,
             },
             RepositoryRequest::Statuses {
                 worktree: "/srv/demo".into(),
