@@ -487,7 +487,7 @@ pub(super) fn index_activity(
     ambiguous: &HashSet<String>,
     notices: &[(u64, u64, usize)],
 ) -> Result<(), crate::chat::protocol::SetupError> {
-    use super::{ToolStatus, string};
+    use super::{FailedLaunch, ToolStatus, string};
     use std::collections::{BTreeMap, BTreeSet};
     let mut identities = HashMap::new();
     let mut raw_calls = HashSet::new();
@@ -648,11 +648,19 @@ pub(super) fn index_activity(
                 } else {
                     ToolStatus::Succeeded
                 };
-                if status == ToolStatus::Failed && stopped.is_none() && node.result.agent.is_none()
-                {
-                    history
-                        .failed_launches
-                        .insert(identity.clone(), node.result.refused_starts.contains(block));
+                let failed = match status {
+                    _ if stopped.is_some() || node.result.agent.is_some() => None,
+                    ToolStatus::Stopped if node.result.errors.contains_key(block) => {
+                        Some(FailedLaunch::Stopped)
+                    }
+                    ToolStatus::Failed if node.result.refused_starts.contains(block) => {
+                        Some(FailedLaunch::Refused)
+                    }
+                    ToolStatus::Failed => Some(FailedLaunch::Unclear),
+                    _ => None,
+                };
+                if let Some(failed) = failed {
+                    history.failed_launches.insert(identity.clone(), failed);
                 } else {
                     history.failed_launches.remove(identity);
                 }

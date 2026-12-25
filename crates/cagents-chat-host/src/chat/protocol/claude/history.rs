@@ -1394,26 +1394,39 @@ impl History {
     /// Claude Code writes a file for each agent it starts, naming the call,
     /// so where those files are whole a failed call none of them names
     /// started nothing. Where they are gone, only the refusal's own words
-    /// tell it from an agent that ran and failed.
+    /// tell it from an agent that ran and failed. A stop has no such words,
+    /// but a conversation that never had such a file started no agent.
     pub(super) fn refused_launches(&self) -> HashSet<String> {
         if self.failed_launches.is_empty() {
             return HashSet::new();
         }
-        let (named, whole) = self.sidecar_calls();
+        let (named, files) = self.sidecar_calls();
         self.failed_launches
             .iter()
-            .filter(|(tool, worded)| {
+            .filter(|(tool, failed)| {
                 let raw = self.agent_raw_tools.get(*tool).unwrap_or(tool);
-                !named.contains(raw) && (whole || **worded)
+                !named.contains(raw)
+                    && match failed {
+                        FailedLaunch::Refused => true,
+                        FailedLaunch::Unclear => files == AgentFiles::Whole,
+                        FailedLaunch::Stopped => files != AgentFiles::Partial,
+                    }
             })
             .map(|(tool, _)| tool.clone())
             .collect()
     }
-    /// The Agent calls this conversation's sidecar files name, and whether
-    /// those files look whole: each can be read, and every agent whose ID
-    /// the transcript gave has one.
-    fn sidecar_calls(&self) -> (HashSet<String>, bool) {
+    /// The Agent calls this conversation's sidecar files name, and how much
+    /// those files can be relied on to name every agent that ran.
+    fn sidecar_calls(&self) -> (HashSet<String>, AgentFiles) {
         let mut calls = HashSet::new();
+        if self.agent_addresses.is_empty()
+            && self.subagent_dir.as_ref().is_some_and(|dir| {
+                std::fs::symlink_metadata(dir)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            })
+        {
+            return (calls, AgentFiles::Never);
+        }
         // As [`Self::subagent_frames`], never through a link.
         let entries = self
             .subagent_dir
@@ -1423,7 +1436,7 @@ impl History {
             })
             .and_then(|dir| std::fs::read_dir(dir).ok());
         let Some(entries) = entries else {
-            return (calls, false);
+            return (calls, AgentFiles::Partial);
         };
         let mut agents = HashSet::new();
         let mut whole = true;
@@ -1453,7 +1466,12 @@ impl History {
                 .agent_addresses
                 .values()
                 .all(|agent| agents.contains(agent));
-        (calls, whole)
+        let files = if whole {
+            AgentFiles::Whole
+        } else {
+            AgentFiles::Partial
+        };
+        (calls, files)
     }
     /// Load only children linked by a tool-use ID in this exact parent session.
     /// A bounded tail keeps reopening a long-running session cheap.

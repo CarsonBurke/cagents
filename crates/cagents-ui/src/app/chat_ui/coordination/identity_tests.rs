@@ -740,6 +740,37 @@ fn a_failed_launch_inside_an_agent_is_not_said_to_have_started_none() {
     assert_eq!(nested.state.text, "Failed");
 }
 
+/// The daemon drops the oldest finished agents of a long list, so that one
+/// isn't in it doesn't say that it never ran.
+#[test]
+fn a_failed_launch_missing_from_a_long_list_is_not_said_to_have_started_none() {
+    let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let input = r#"{"description":"Audit","prompt":"Audit it."}"#;
+    for (status, listed, verb) in [
+        (ToolStatus::Failed, 2, "Couldn't start"),
+        (ToolStatus::Stopped, 2, "Didn't start"),
+        (ToolStatus::Failed, 256, "Started"),
+        (ToolStatus::Stopped, 256, "Started"),
+    ] {
+        let item = tool("Agent", input, "The audit ended.", status);
+        Arc::make_mut(&mut runtime.snapshot).subagents = (0..listed)
+            .map(|index| {
+                super::super::tests::subagent(
+                    &format!("other-{index}"),
+                    ToolStatus::Succeeded,
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let row = only_row(
+            &runtime,
+            &item,
+            chat::coordination::recognize(&item, Provider::Claude),
+        );
+        assert_eq!(row.verb, verb, "{status:?}, {listed} listed");
+    }
+}
+
 /// The CLI names the agent a launch started, so a launch that failed and
 /// names none started none.
 #[test]

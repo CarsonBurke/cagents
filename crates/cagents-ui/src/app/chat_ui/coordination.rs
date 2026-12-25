@@ -1415,6 +1415,11 @@ const HIDDEN: &str = "Its output was hidden, so nothing shows whether it went th
 /// Why an agent didn't start, where its launch gave no reason.
 const NO_REASON: &str = "No reason was given.";
 
+/// How many agents a chat can list and still be sure to list every one it
+/// started. The daemon drops the oldest finished ones past 256; half of that
+/// leaves room for the rows of refused launches, taken off the list since.
+const WHOLE_AGENT_LIST: usize = 128;
+
 /// Why a later invocation of a command that stopped early did nothing.
 const NOT_REACHED: &str = "The command ended before it ran this.";
 
@@ -3286,9 +3291,11 @@ impl Runtime {
     fn reached_no_agent(&self, reading: &Coordination) -> bool {
         match (self.session.launch.provider, reading.subagents.as_slice()) {
             // These list every agent of the conversation that starts, by the
-            // call that made it. One made inside another agent is in no list.
+            // call that made it. One made inside another agent is in no list,
+            // and a long list has dropped its oldest finished agents.
             (Provider::Claude | Provider::Antigravity, [call]) => {
-                !self.agent_addresses.values().any(|known| known == call)
+                self.snapshot.subagents.len() < WHOLE_AGENT_LIST
+                    && !self.agent_addresses.values().any(|known| known == call)
                     && !self
                         .snapshot
                         .subagents

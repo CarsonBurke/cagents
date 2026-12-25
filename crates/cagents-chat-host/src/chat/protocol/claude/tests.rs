@@ -9687,6 +9687,104 @@ fn a_reopened_conversation_without_agent_files_reads_a_refusal_by_its_words() {
     }
 }
 
+/// A stop says the same of a launch still waiting to be allowed and of an
+/// agent at work, so reopened, the conversation's agent files tell which it
+/// was: with none ever made no agent ran, and with some missing the agent
+/// stays listed.
+#[test]
+fn a_reopened_conversation_lists_only_the_stopped_agents_that_ran() {
+    #[derive(Debug)]
+    enum Files {
+        NeverMade,
+        Named,
+        OthersOnly,
+        SomeMissing,
+        OutOfReach,
+    }
+    for (files, listed) in [
+        (Files::NeverMade, false),
+        (Files::Named, true),
+        (Files::OthersOnly, false),
+        (Files::SomeMissing, true),
+        (Files::OutOfReach, true),
+    ] {
+        let earlier = !matches!(files, Files::NeverMade | Files::OutOfReach);
+        let mut frames =
+            vec![json!({"type":"user","uuid":"prompt","message":{"content":"Review it"}})];
+        if earlier {
+            frames.push(scoped_call(
+                None,
+                "earlier-call",
+                "earlier",
+                "Agent",
+                json!({"description":"Read the change"}),
+            ));
+            frames.push(json!({"type":"user","uuid":"earlier-result","toolUseResult":{"agentId":"a1"},"message":{"content":[{"type":"tool_result","tool_use_id":"earlier","content":"Read"}]}}));
+        }
+        frames.push(scoped_call(
+            None,
+            "call",
+            "worker",
+            "Agent",
+            json!({"description":"Review the change"}),
+        ));
+        frames.push(json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"worker","is_error":true,"content":REFUSED_FOR_STOP}]}}));
+        frames.push(stop_record_frame(
+            "stop-record",
+            "[Request interrupted by user for tool use]",
+        ));
+        let mut history = correlation_history(frames);
+        let directory = tempfile::tempdir().unwrap();
+        let name = |agent: &str, call: &str| {
+            std::fs::write(
+                directory.path().join(format!("agent-{agent}.meta.json")),
+                json!({"toolUseId":call,"agentType":"Explore"}).to_string(),
+            )
+            .unwrap();
+        };
+        history.subagent_dir = match files {
+            Files::NeverMade => Some(directory.path().join("subagents")),
+            Files::OutOfReach => None,
+            Files::Named => {
+                name("a1", "earlier");
+                name("a2", "worker");
+                Some(directory.path().into())
+            }
+            Files::OthersOnly => {
+                name("a1", "earlier");
+                Some(directory.path().into())
+            }
+            Files::SomeMissing => {
+                name("a3", "another");
+                Some(directory.path().into())
+            }
+        };
+        let mut lead = Lead {
+            adapter: Claude {
+                history: Some(history),
+                ..Claude::default()
+            },
+            ..Lead::default()
+        };
+        let replayed = lead.adapter.initialize().unwrap().events;
+        lead.snapshot.apply(replayed);
+        assert_eq!(
+            subagent_ids(&lead.snapshot).contains(&"worker"),
+            listed,
+            "{files:?}"
+        );
+        assert_eq!(
+            lead.snapshot
+                .items
+                .iter()
+                .find(|item| item.id == "worker")
+                .and_then(|item| item.content.status()),
+            Some(ToolStatus::Stopped),
+            "{files:?}"
+        );
+    }
+}
+
 #[test]
 fn recent_failure_retires_only_when_human_input_is_consumed() {
     for queued in [false, true] {

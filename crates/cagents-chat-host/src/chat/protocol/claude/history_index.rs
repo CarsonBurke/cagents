@@ -61,9 +61,9 @@ pub(super) struct History {
     /// that records only the agent's type, must not leave it nameless.
     pub(super) agent_labels: HashMap<String, AgentLabel>,
     pub(super) agent_status: HashMap<String, ToolStatus>,
-    /// The Agent calls that failed with nothing in the transcript from their
-    /// agent, each with whether its words are a refusal to start one.
-    pub(super) failed_launches: HashMap<String, bool>,
+    /// The Agent calls that failed, or were stopped, with nothing in the
+    /// transcript from their agent.
+    pub(super) failed_launches: HashMap<String, FailedLaunch>,
     /// Latest actual user prompt on the displayed chain; provider notices and
     /// tool-result carriers never advance the current failure scope.
     pub(super) latest_prompt: Option<u64>,
@@ -563,6 +563,31 @@ pub(super) fn index_stop_markers(
         }
     }
     markers
+}
+
+/// What the transcript alone says of an Agent call that failed without a
+/// sign of its agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FailedLaunch {
+    /// In words Claude Code refuses to start an agent with.
+    Refused,
+    /// In words that don't tell.
+    Unclear,
+    /// By a stop, whose words are the same whether the call still waited to
+    /// be allowed or its agent was at work.
+    Stopped,
+}
+
+/// How much a conversation's sidecar files say of which agents ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AgentFiles {
+    /// Each can be read, and every agent whose ID the transcript gave has
+    /// one, so an agent without one never ran.
+    Whole,
+    /// Some are missing or out of reach.
+    Partial,
+    /// None was ever made, and the transcript gave no agent's ID.
+    Never,
 }
 
 /// Project a stop onto the calls of its saved turn. Walking the original
