@@ -925,7 +925,7 @@ mod tests {
         let chat: crate::chat::Session = serde_json::from_value(serde_json::json!({
             "id": TerminalId::new(),
             "launch": {
-                "provider": "codex",
+                "provider": "Codex",
                 "recipe": {
                     "program": "codex",
                     "arguments": [],
