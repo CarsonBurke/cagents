@@ -3,7 +3,7 @@
 #[cfg(feature = "host")]
 use crate::{
     worktree_cleanup::WORKTREE_CHANGED,
-    worktree_snapshot::{self, KeptCommits, MissingWorktree},
+    worktree_snapshot::{self, KeptCommits},
 };
 #[cfg(feature = "host")]
 use cagents_os::credentials::lines_without_credentials;
@@ -1252,9 +1252,10 @@ fn recreate_worktree_command(
     // recreated worktree takes over. A locked record is kept as Git keeps it.
     if recorded.is_some_and(|worktree| worktree.locked) {
         return Err(format!(
-            "Git keeps a locked record of a worktree at {path}. Unlock it with `git worktree \
-             unlock {path}`, then recreate it again.",
-            path = path.display()
+            "Git keeps a locked record of a worktree at {}. Unlock it with `git worktree unlock \
+             {}`, then recreate it again.",
+            path.display(),
+            crate::process::shell_quote(&path.to_string_lossy())
         ));
     }
     let replaces_missing = recorded.is_some_and(|worktree| !worktree.bare);
@@ -1326,7 +1327,7 @@ fn keep_missing(
         .iter()
         .find(|record| record.path == path)
         .ok_or("Git no longer records a worktree there. Try again.")?;
-    MissingWorktree::check(
+    crate::repository::MissingWorktree::check(
         service,
         root,
         common,

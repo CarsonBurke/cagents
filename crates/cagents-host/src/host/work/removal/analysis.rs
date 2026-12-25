@@ -7,7 +7,9 @@ use crate::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
     },
     repository::{KEEPING_REFS, git_read},
-    worktree_content::{Blocker, IgnoredEntry, Inspection, Request, Snapshot, Verdict},
+    worktree_content::{
+        Blocker, IgnoredEntry, Inspection, Request, Snapshot, Verdict, unfinished_operation,
+    },
     worktree_snapshot::{self, Contents, IDENTITY},
 };
 use sha2::{Digest, Sha256};
@@ -21,7 +23,7 @@ use std::time::{Duration, SystemTime};
 #[cfg(test)]
 mod tests;
 
-pub(super) use crate::worktree_snapshot::{ContentError, abandoned, been_at, forget, record_loss};
+pub(super) use crate::worktree_snapshot::{ContentError, abandoned, been_at, forget};
 
 /// `merge-tree --merge-base` and `check-attr --source` arrived in 2.40.
 /// Before it no merge proves that content landed, so only ancestry, a clean
@@ -1085,7 +1087,7 @@ fn analyze_with(
     else {
         return Ok(blocked(path, Blocker::UnbornHead));
     };
-    if let Some(operation) = worktree_snapshot::unfinished_operation(&admin) {
+    if let Some(operation) = unfinished_operation(&admin) {
         return Ok(blocked(path, Blocker::Operation(operation)));
     }
     // Per-worktree refs live in the admin directory removal deletes.

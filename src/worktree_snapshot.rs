@@ -17,11 +17,9 @@ use std::{
 
 mod abandoned;
 mod hidden;
-mod record;
 
 pub use abandoned::{abandoned, been_at, forget};
 pub use hidden::hidden_edit;
-pub use record::{MissingWorktree, record_loss, unfinished_operation};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ContentError {
@@ -55,26 +53,6 @@ impl From<ProcessFailure> for ContentError {
 }
 
 const TIMEOUT: Duration = Duration::from_secs(120);
-/// Inherited variables that would change what Git reads, ignores, merges or
-/// fetches. The daemon's environment is not the user's repository config.
-const SCRUBBED: [&str; 16] = [
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_ATTR_SOURCE",
-    "GIT_SHALLOW_FILE",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_QUARANTINE_PATH",
-    "GIT_LITERAL_PATHSPECS",
-    "GIT_GLOB_PATHSPECS",
-    "GIT_NOGLOB_PATHSPECS",
-    "GIT_ICASE_PATHSPECS",
-    "GIT_TEST_SPLIT_INDEX",
-    "GIT_LFS_SKIP_SMUDGE",
-];
 /// Who makes a snapshot's commits.
 pub const IDENTITY: [(&str, &str); 4] = [
     ("GIT_AUTHOR_NAME", "cagents"),
@@ -112,7 +90,7 @@ pub fn git_command(directory: &Path) -> CommandSpec {
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         // A partial clone must not fetch while it is judged.
         .env("GIT_NO_LAZY_FETCH", "1");
-    for name in SCRUBBED {
+    for name in git_read::INHERITED_OVERRIDES {
         command = command.env_remove(name);
     }
     command

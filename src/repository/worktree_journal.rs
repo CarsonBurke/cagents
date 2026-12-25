@@ -704,8 +704,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             }
             journal.pr_checkout = Some(consent.clone());
         }
-        // Admission lets go of the creation that made the missing worktree, so
-        // a refusal has to come before it. It is asked again right before Git.
+        // Before anything is journaled: admission lets go of the creation that
+        // made the missing worktree, and reconciling would take its record for
+        // this creation's own. It is asked again right before Git.
         if journal.request.replaces_missing
             && let Err(error) = self.replaced_worktree(&journal, cancellation)
         {

@@ -152,7 +152,7 @@ fn moved_away_from(
 }
 
 fn shell_word(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+    crate::process::shell_quote(&path.to_string_lossy())
 }
 
 /// The way out for a worktree that is there without its work. Git removes none

@@ -1,6 +1,6 @@
 use super::*;
 use crate::process::{CancellationToken, DEFAULT_STDERR_LIMIT};
-use crate::repository::MAX_FILE_INVENTORY_OUTPUT_BYTES;
+use crate::repository::{MAX_FILE_INVENTORY_OUTPUT_BYTES, RecordedWork, RepositoryService};
 use crate::worktree_content::{Operation, SNAPSHOT_REFS};
 use std::path::Path;
 use std::time::Duration;
@@ -1270,11 +1270,9 @@ fn a_missing_worktree_of_a_bare_repository_keeps_what_it_moved_away_from() {
 #[test]
 fn the_record_of_a_missing_worktree_stays_where_its_log_cannot_be_read() {
     let fixture = Fixture::with_init(&["--ref-format=reftable"]);
-    let loss = record_loss(&fixture.admin(), &CancellationToken::new());
-    assert_eq!(
-        loss.unwrap().as_deref(),
-        Some("reflogs that cagents can't read")
-    );
+    let work =
+        RepositoryService::system("git").recorded_work(&fixture.admin(), &CancellationToken::new());
+    assert_eq!(work.unwrap(), Some(RecordedWork::Reflogs));
 }
 
 #[test]

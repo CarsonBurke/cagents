@@ -10,6 +10,7 @@ mod ignored_worktree_files;
 #[path = "../tests/support/isolated_git.rs"]
 mod isolated_git;
 mod managed_worktrees;
+mod missing_worktree;
 pub use ignored_worktree_files::{default_disposable_ignored_directories, ignored_beyond};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -17,6 +18,7 @@ pub use isolated_git::IsolatedGitChild;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use managed_worktrees::{isolated_git_test, retained_managed_fixture_directory};
+pub use missing_worktree::{MissingWorktree, RecordedWork};
 mod operation_store;
 mod parse;
 #[cfg(target_os = "macos")]

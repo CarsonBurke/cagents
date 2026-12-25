@@ -178,7 +178,10 @@ fn refuse_losing_record(
     let common = Path::new(std::ffi::OsStr::from_bytes(output.stdout.trim_ascii_end()));
     let admin = crate::workspace_model::registered_linked_worktree(common, path)
         .ok_or("Git's record of this worktree could not be read. Nothing was deleted.")?;
-    match analysis::record_loss(&admin, cancellation).map_err(|error| error.to_string())? {
+    match service()
+        .recorded_work(&admin, cancellation)
+        .map_err(|error| error.to_string())?
+    {
         None => Ok((common.to_owned(), admin)),
         Some(work) => Err(format!(
             "This worktree's folder is gone, but Git still keeps {work} for it. If the folder \

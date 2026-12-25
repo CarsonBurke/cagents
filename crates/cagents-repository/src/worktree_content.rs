@@ -26,7 +26,7 @@
 //! snapshot.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What to inspect, and the refs whose content counts as landed besides the
 /// repository's default branch.
@@ -172,6 +172,25 @@ impl std::fmt::Display for Operation {
             Self::Sequencer => "sequence of picks",
         })
     }
+}
+
+/// What an unfinished operation leaves in a worktree's Git directory.
+const OPERATIONS: [(&str, Operation); 7] = [
+    ("MERGE_HEAD", Operation::Merge),
+    ("rebase-merge", Operation::Rebase),
+    ("rebase-apply", Operation::Rebase),
+    ("CHERRY_PICK_HEAD", Operation::CherryPick),
+    ("REVERT_HEAD", Operation::Revert),
+    ("BISECT_LOG", Operation::Bisect),
+    ("sequencer", Operation::Sequencer),
+];
+
+/// What the worktree whose Git directory is `admin` is in the middle of.
+pub fn unfinished_operation(admin: &Path) -> Option<Operation> {
+    OPERATIONS
+        .into_iter()
+        .find(|(name, _)| admin.join(name).symlink_metadata().is_ok())
+        .map(|(_, operation)| operation)
 }
 
 /// Where snapshots live. Shared by every worktree, unlike `refs/worktree/`.

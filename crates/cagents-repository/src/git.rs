@@ -16,16 +16,6 @@ pub struct RemoteRecord {
     pub gh_resolved: Option<String>,
 }
 
-/// `word` as a shell reads it back, quoted only if it has to be.
-pub fn shell_word(word: &str) -> String {
-    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_./:=@+,%".contains(&byte);
-    if !word.is_empty() && word.bytes().all(plain) {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 pub enum ValidationError {
     #[error("branch name is invalid: {0}")]
@@ -90,7 +80,7 @@ impl ValidationError {
         // mounted.
         format!(
             "{place}, but that folder is gone. `git worktree remove {}` frees the branch",
-            shell_word(&path.to_string_lossy())
+            crate::process::shell_quote(&path.to_string_lossy())
         )
     }
 }
