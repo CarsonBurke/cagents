@@ -625,6 +625,95 @@ fn finishing_initial_restore_returns_default_remote_connections_to_the_ordinary_
     );
 }
 
+/// A person told to stop a device's daemon, so that cagents can be updated
+/// there, must be able to: the window's own readers find out that it is back
+/// without starting it, while what the person asks for still may.
+#[cfg(feature = "ui")]
+#[test]
+fn an_incompatible_daemon_is_not_started_again_by_the_windows_readers() {
+    use crate::{control::ControlError, daemon_health, terminal::ipc::daemon_socket_path};
+    const CHILD: &str = "CAGENTS_TEST_INCOMPATIBLE_DEVICE_STAYS_STOPPED";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("CAGENTS_NO_START")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let context = ConnectionContext::new(Device {
+        name: "fixture".into(),
+        host: "must-not-connect".into(),
+        executable: "/fixture/cagents".into(),
+    });
+    let mut sockets = Vec::new();
+    for no_start in [false, true] {
+        // Named as a bridge's own directory, which its owner is known by.
+        let directory = root.path().join(if no_start {
+            "device-000000000001"
+        } else {
+            "device-000000000000"
+        });
+        fs::create_dir(&directory).unwrap();
+        context.directories.lock().unwrap().push(directory.clone());
+        sockets.push(directory.join("daemon.sock"));
+        let mut transport = fixture_transport(context.device.clone(), directory);
+        Arc::get_mut(&mut transport).unwrap().no_start = no_start;
+        context.bridges.lock().unwrap()[usize::from(no_start)] = Some(Bridge {
+            transport,
+            worker: None,
+        });
+    }
+    let [ordinary, existing] = &sockets[..] else {
+        unreachable!()
+    };
+    REGISTRY.select_primary(context).unwrap();
+    let device = registry().primary();
+    let answered = |socket: &Path, result: Result<(), ControlError>| {
+        daemon_health::connection(socket, &result, daemon_health::begin());
+    };
+    let refused = || ControlError::Connect(io::ErrorKind::ConnectionRefused.into());
+
+    // An ordinary outage is waited out by starting the daemon, as before.
+    assert_eq!(&daemon_socket_path().unwrap(), ordinary);
+    answered(ordinary, Err(refused()));
+    assert_eq!(&daemon_socket_path().unwrap(), ordinary);
+    assert!(unattended_start_allowed());
+
+    // The one that replaces it may answer the window's readers, or what the
+    // person asked for.
+    for back in [existing, ordinary] {
+        answered(
+            &daemon_socket_path().unwrap(),
+            Err(ControlError::UnsupportedVersion { actual: 1 }),
+        );
+        for _ in 0..2 {
+            assert_eq!(&daemon_socket_path().unwrap(), existing);
+            assert_eq!(&device.socket_path().unwrap(), existing);
+            assert!(!unattended_start_allowed());
+            assert_eq!(&device.socket_path_for_explicit_action().unwrap(), ordinary);
+            // Stopped by the person.
+            answered(existing, Err(refused()));
+        }
+        answered(back, Ok(()));
+        assert_eq!(daemon_health::current(), daemon_health::State::Responsive);
+        assert_eq!(&daemon_socket_path().unwrap(), ordinary);
+        assert!(unattended_start_allowed());
+    }
+}
+
 #[test]
 fn remote_absence_is_published_before_eof_and_requires_both_typed_receipts() {
     use std::io::Read;

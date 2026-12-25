@@ -830,7 +830,7 @@ pub fn requires_offline_update(protocol: u16) -> bool {
 /// The next step for a device whose running daemon cannot transfer its sessions.
 pub fn offline_update_instructions(device: &str) -> String {
     format!(
-        "Save your work and quit every Cagents window on {device}. Then stop its cagents daemon and update cagents there before reconnecting."
+        "Save your work and quit every Cagents window on {device}. Then stop its background service, update cagents there, and open {device} here again."
     )
 }
 
@@ -1963,12 +1963,27 @@ pub fn socket_path() -> io::Result<Option<PathBuf>> {
 }
 
 fn bridge_no_start() -> bool {
-    primary_context().is_some_and(|context| context.no_start) || process_no_start()
+    primary_context().map_or_else(process_no_start, context_no_start)
 }
 
 /// Whether ordinary work through `context` may not start its daemon.
 fn context_no_start(context: &ConnectionContext) -> bool {
-    context.no_start || process_no_start()
+    context.no_start || process_no_start() || awaits_update(context)
+}
+
+/// Whether `context` is this window's device and its daemon last spoke a
+/// protocol the window can't use. The window then asks for that daemon to be
+/// stopped so cagents can be updated there, so its own readers must not bring
+/// it back; what a person asks for still may.
+#[cfg(feature = "ui")]
+fn awaits_update(context: &ConnectionContext) -> bool {
+    primary_context().is_some_and(|primary| std::ptr::eq(primary, context))
+        && crate::daemon_health::incompatible_now()
+}
+/// Only a window has readers of its own to hold back.
+#[cfg(not(feature = "ui"))]
+fn awaits_update(_context: &ConnectionContext) -> bool {
+    false
 }
 
 fn process_no_start() -> bool {

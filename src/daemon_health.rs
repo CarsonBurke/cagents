@@ -395,17 +395,28 @@ fn follow_silence() {
 pub fn current() -> State {
     monitor().sender.borrow().clone()
 }
+/// Whether the primary daemon last spoke a protocol this process can't use.
+pub(crate) fn incompatible_now() -> bool {
+    matches!(*monitor().sender.borrow(), State::Incompatible { .. })
+}
 pub fn subscribe() -> watch::Receiver<State> {
     monitor().sender.subscribe()
 }
 fn selected_socket(path: &Path) -> bool {
     crate::terminal::ipc::daemon_socket_path().is_ok_and(|selected| selected == path)
 }
+fn reaches_primary(path: &Path) -> bool {
+    let registry = crate::device::registry();
+    registry.endpoint_of_socket(path) == Some(registry.primary())
+}
 /// Whose daemon `path` reaches, if this process watches its health: the
 /// primary's, as before, or another connected device's that has reported
 /// its ID.
 fn socket_target(path: &Path) -> Option<Target> {
-    if selected_socket(path) {
+    // A device's daemon that can't be used is watched for over the bridge that
+    // never starts it, while a person's action may bring back another over the
+    // ordinary one. Either's answer ends the mismatch.
+    if selected_socket(path) || incompatible_now() && reaches_primary(path) {
         return Some(Target::Primary);
     }
     socket_target_beside(crate::device::registry(), path, || {
