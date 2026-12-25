@@ -5913,6 +5913,72 @@ fn every_mode_muse_offers_can_be_chosen_in_an_open_conversation() {
     assert!(error.contains("does not offer the mode"), "{error}");
 }
 
+/// A choice Muse refuses, or answers without making, is told as an error, and
+/// the conversation goes on in the mode it had.
+#[test]
+fn a_mode_muse_does_not_take_is_told_and_leaves_the_one_in_force() {
+    let mut acp = Acp {
+        cwd: "/work/project".into(),
+        ..Acp::new(&muse::PROFILE)
+    };
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    acp.receive(reply(only_write(&opened), muse_new())).unwrap();
+
+    let unchanged = json!({"configOptions": muse_new()["configOptions"]});
+    for (refuses, told) in [
+        (
+            true,
+            "Muse did not change its mode to \"allowAll\": Not allowed here",
+        ),
+        (false, "Muse did not confirm permission mode \"allowAll\"."),
+    ] {
+        let step = acp
+            .command(Command::SetPermissionMode {
+                mode: "bypassPermissions".into(),
+            })
+            .unwrap();
+        // Asked for is not in force.
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::PermissionMode(_))),
+            "{:?}",
+            step.events
+        );
+        let request = only_write(&step);
+        let answer = if refuses {
+            refusal(request, -32602, "Not allowed here")
+        } else {
+            reply(request, unchanged.clone())
+        };
+        let step = acp.receive(answer).unwrap();
+        let errors: Vec<_> = step
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Error { message, fatal } => Some((message.as_str(), *fatal)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, [(told, false)]);
+        assert!(
+            !step.events.iter().any(|event| matches!(
+                event,
+                Event::PermissionMode(Some(mode)) if mode == "bypassPermissions"
+            )),
+            "{:?}",
+            step.events
+        );
+        assert_eq!(acp.config.current_mode(), Some("onRequest"));
+        assert!(acp.stage == Stage::Ready);
+        assert!(acp.accepts_turn().is_ok());
+    }
+}
+
 // Antigravity 1.5.17's subagents, in the frames it sent for one started
 // alone, two started together and one stopped mid-command.
 const CHILD: &str = "8b1b5963-48e3-438e-8d6f-318ff25b3c04";
