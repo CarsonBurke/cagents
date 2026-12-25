@@ -214,6 +214,15 @@ impl Shared {
         }
     }
 
+    fn end_and_forget_process(&self) {
+        let mut process = self.process();
+        if let Some(pid) = process.take() {
+            // SAFETY: it leads a group of its own and nobody has waited for
+            // it, so the number is still its.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+
     fn preparing(&self) -> MutexGuard<'_, Option<Preparing>> {
         self.preparing
             .lock()
@@ -692,11 +701,42 @@ fn look_within(shared: &Shared, mut cagentsd: Command, limit: Duration) -> Looke
             }
         }
     }
-    if timed_out {
-        shared.end_process();
+    let mut ended = None;
+    if !timed_out {
+        loop {
+            {
+                let mut slot = shared.process();
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        *slot = None;
+                        ended = Some(Ok(status));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        *slot = None;
+                        ended = Some(Err(error));
+                        break;
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
+            if shared.wake.generation().is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
-    let ended = child.wait();
-    *shared.process() = None;
+    let ended = match ended {
+        Some(ended) => ended,
+        None => {
+            shared.end_and_forget_process();
+            child.wait()
+        }
+    };
     if timed_out && shared.wake.generation().is_some() {
         tracing::warn!(?ended, "looking for a new version took too long");
         shared.say(&Event::Offline {
@@ -1014,7 +1054,6 @@ sleep 60"#,
             r#"echo $$ > "${0%/*}/number.new"
 mv "${0%/*}/number.new" "${0%/*}/number"
 echo '{"event":"fetching","version":"0.2.21","received":1,"size":100}'
-sleep 0.05
 echo '{"event":"fetching","version":"0.2.21","received":2,"size":100}'
 exec sleep 60"#,
         )
@@ -1023,7 +1062,7 @@ exec sleep 60"#,
         let mut command = Command::new("/bin/sh");
         command.arg(&script);
         let started = Instant::now();
-        let outcome = look_within(&shared, command, Duration::from_millis(200));
+        let outcome = look_within(&shared, command, Duration::from_millis(500));
         assert_eq!(outcome, Looked::Offline);
         assert!(started.elapsed() < Duration::from_secs(5));
         let preparing = shared.preparing().clone().unwrap();
