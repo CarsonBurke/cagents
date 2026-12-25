@@ -632,8 +632,13 @@ impl Claude {
             .queued
             .iter()
             .map(|message| message.id.clone())
+            .filter(|id| self.turn_prompt.as_deref() != Some(id.as_str()))
             .filter(|id| !self.taking_back(id))
-            .filter(|id| self.submissions.get(id).is_none_or(&wanted))
+            .filter(|id| {
+                self.submissions
+                    .get(id)
+                    .is_none_or(|submission| submission.deferred.is_some() && wanted(submission))
+            })
             .collect::<Vec<_>>()
         {
             // One per queued message, which the queue itself bounds.
@@ -1122,11 +1127,23 @@ impl Claude {
         }
     }
 
+    pub(super) fn confirm_staged_prompt(&mut self, id: &str) {
+        if self
+            .staged_queue
+            .as_ref()
+            .is_some_and(|(_, held)| held.input.preview.id == id)
+        {
+            self.staged_queue = None;
+        }
+    }
+
     pub(super) fn retire_turn_submission(&mut self, step: &mut Step) {
         let Some(id) = self.turn_prompt.as_deref() else {
             return;
         };
-        self.submissions.remove(id);
+        let id = id.to_owned();
+        self.confirm_staged_prompt(&id);
+        self.submissions.remove(&id);
         let previous_len = self.queued.len();
         self.queued.retain(|queued| queued.id != id);
         if self.queued.len() != previous_len {
@@ -1156,6 +1173,15 @@ impl Claude {
         self.end_stream("", &mut step);
         if self.interruption == Some(StopProgress::Accepted { reader: true }) {
             step.events.push(Event::ReaderStopAccepted);
+        }
+        if self.turn_is_user_prompt
+            && (self.held_state == BufferedState::ForSignIn
+                || self
+                    .submissions
+                    .values()
+                    .any(|submission| submission.hold == Some(Hold::ForSignIn)))
+        {
+            self.unanswered_sign_in_turn = true;
         }
         self.finish_without_result(
             &id,
@@ -1374,6 +1400,7 @@ impl Claude {
         self.attention_generation = self.attention_generation.wrapping_add(1);
         self.turn_start.reset();
         self.turn_prompt_received = false;
+        self.turn_prompt_queued = false;
         self.turn_is_user_prompt = false;
         self.autonomous_turn = false;
         self.idle_result = None;
@@ -1546,7 +1573,13 @@ impl Claude {
             return;
         }
         if frame["status"].is_string() && self.matches_turn_command(frame) {
-            self.turn_prompt_received |= self.is_turn_prompt(frame["command_uuid"].as_str());
+            if let Some(id) = frame["command_uuid"]
+                .as_str()
+                .filter(|id| self.is_turn_prompt(Some(id)))
+            {
+                self.turn_prompt_received = true;
+                self.confirm_staged_prompt(id);
+            }
             self.idle_result = None;
         }
         match frame["status"].as_str() {

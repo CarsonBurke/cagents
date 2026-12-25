@@ -207,7 +207,7 @@ impl Adapter for Claude {
         let admitted = |message: &chat::QueuedMessage| {
             self.submissions
                 .get(&message.id)
-                .filter(|submission| submission.admitted)
+                .filter(|submission| submission.admitted && submission.deferred.is_some())
                 .map(|submission| &submission.input)
         };
         let staged = self.staged_queue.as_ref().map(|(_, held)| &held.input);

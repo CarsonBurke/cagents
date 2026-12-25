@@ -483,7 +483,10 @@ impl Actor {
             if self.output.len() > READ_LIMIT {
                 return Err("Provider stdout frame exceeds 128 MiB".into());
             }
-            if !frames_ready && stdin_closed.is_none() && self.adapter.queued_turn_pending() {
+            if !frames_ready
+                && (stdin_closed.is_none() || self.stop.load(Ordering::Acquire))
+                && self.adapter.queued_turn_pending()
+            {
                 self.stage_queued_turn()?;
             }
             // A complete reply already in the buffer can still settle its
@@ -1866,7 +1869,7 @@ impl Actor {
                         let _ = reply.send(result.clone().map_err(Rejection::Unacknowledged));
                     }
                     result?;
-                    if self.adapter.queued_turn_pending() {
+                    if self.output.is_empty() && self.adapter.queued_turn_pending() {
                         self.stage_queued_turn()?;
                     }
                     if started {

@@ -563,12 +563,15 @@ impl Claude {
         let message = &frame["message"];
         let id = message["id"].as_str().unwrap_or(carrier);
         if let VisibleContent::Deliveries(delivered) = content {
-            if !history && child.is_none() && fresh_live_carrier {
+            if !history && child.is_none() && fresh_live_carrier && frame["isReplay"] != true {
                 if self.queued_turn_reserved {
                     self.start_turn(step);
                     self.status(true, WORKING, step);
                     self.autonomous_turn = true;
-                } else if self.turn_prompt.is_some() && !self.turn_prompt_received {
+                } else if self.async_input
+                    && self.turn_prompt.is_some()
+                    && !self.turn_prompt_received
+                {
                     self.autonomous_turn = true;
                 }
             }

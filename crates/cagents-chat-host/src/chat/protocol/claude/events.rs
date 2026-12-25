@@ -436,6 +436,7 @@ impl Claude {
                 turn_visible_content,
                 queued_turn_reserved,
                 staged_queue,
+                turn_prompt_queued,
                 turn_is_user_prompt,
                 unanswered_sign_in_turn,
                 autonomous_turn,
@@ -1130,6 +1131,7 @@ impl Claude {
                     {
                         if self.is_turn_prompt(Some(id)) {
                             self.turn_prompt_received = true;
+                            self.confirm_staged_prompt(id);
                             self.autonomous_turn = false;
                         }
                         if !self.submissions.contains_key(id) {
@@ -1317,10 +1319,7 @@ impl Claude {
                     .as_str()
                     .filter(|id| !id.is_empty())
                     .is_none();
-                let turn_prompt_queued = self
-                    .turn_prompt
-                    .as_deref()
-                    .is_some_and(|prompt| self.queued.iter().any(|queued| queued.id == prompt));
+                let turn_prompt_queued = self.turn_prompt_queued;
                 let autonomous_before_prompt = untagged_result
                     && self.autonomous_turn
                     && self.turn_prompt.is_some()
@@ -1488,14 +1487,20 @@ impl Claude {
                     }
                 }
                 let turn_error_items = std::mem::take(&mut self.turn_error_items);
-                if native_stop
-                    && !self.held.is_empty()
-                    && matches!(
-                        self.held_state,
-                        BufferedState::NextTurn | BufferedState::ForSignIn
-                    )
-                {
-                    self.held_state = BufferedState::ForReader;
+                if native_stop {
+                    for submission in self.submissions.values_mut() {
+                        if submission.hold == Some(Hold::ForSignIn) {
+                            submission.hold = Some(Hold::ForReader);
+                        }
+                    }
+                    if !self.held.is_empty()
+                        && matches!(
+                            self.held_state,
+                            BufferedState::NextTurn | BufferedState::ForSignIn
+                        )
+                    {
+                        self.held_state = BufferedState::ForReader;
+                    }
                 }
                 if autonomous_before_prompt {
                     let preserved_prompt = self.turn_prompt.take();
@@ -1503,6 +1508,7 @@ impl Claude {
                     self.advance_attention_generation();
                     self.turn_prompt = preserved_prompt;
                     self.turn_prompt_received = turn_prompt_queued;
+                    self.turn_prompt_queued = turn_prompt_queued;
                     self.turn_is_user_prompt = preserved_user_prompt;
                     self.activity.end_turn();
                     if let Some(id) = self.turn_prompt.clone() {
@@ -1688,6 +1694,13 @@ impl Claude {
                     if !child && self.turn_prompt.as_deref() == Some(id) {
                         if matches!(state, "queued" | "started" | "completed") {
                             self.turn_prompt_received = true;
+                            self.confirm_staged_prompt(id);
+                        }
+                        if state == "queued" {
+                            self.turn_prompt_queued = true;
+                        }
+                        if matches!(state, "started" | "completed") || dropped {
+                            self.turn_prompt_queued = false;
                         }
                         if matches!(state, "started" | "completed") {
                             self.autonomous_turn = false;
@@ -1719,7 +1732,9 @@ impl Claude {
                     if state == "queued" {
                         if let Some(message) = self.submissions.get_mut(id) {
                             message.admitted = true;
-                            if !message.courier && !self.queued.iter().any(|queued| queued.id == id)
+                            if !message.courier
+                                && message.deferred.is_some()
+                                && !self.queued.iter().any(|queued| queued.id == id)
                             {
                                 self.queued.push(message.input.preview.clone());
                             }
@@ -1754,6 +1769,15 @@ impl Claude {
                                 && (!self.turn_start.is_confirmed() || self.hand_over.is_some())
                             {
                                 self.turn_prompt = Some(id.into());
+                                if let Some(submission) = self.submissions.get(id) {
+                                    let text = submission
+                                        .input
+                                        .full_text
+                                        .as_deref()
+                                        .unwrap_or(&submission.input.preview.text);
+                                    self.turn_is_user_prompt =
+                                        !submission.courier && !text.trim_start().starts_with('/');
+                                }
                             }
                             if self.hand_over.take().is_some() {
                                 self.set_send_now(None, &mut step);
@@ -1791,7 +1815,7 @@ impl Claude {
                                         step.events.push(Event::Capabilities(self.capabilities()))
                                     }
                                     Hold::Released => {
-                                        self.release_held(&mut step);
+                                        self.release_reader_held(&mut step);
                                         if !self.activity.is_busy() && !self.turn_start.is_started()
                                         {
                                             self.reserve_queued_turn(&mut step);

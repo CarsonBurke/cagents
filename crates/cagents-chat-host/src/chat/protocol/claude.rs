@@ -1654,6 +1654,9 @@ struct Claude {
     /// Claude reported this exact prompt, even if it has no async queue entry
     /// or confirmed model turn yet.
     turn_prompt_received: bool,
+    /// Claude reported `command_lifecycle: queued` for `turn_prompt` while
+    /// another turn was still running ahead of it.
+    turn_prompt_queued: bool,
     /// An idle report may arrive before the person presses Stop, before its
     /// acknowledgement, or before the turn's result.
     idle_result: Option<IdleResult>,
@@ -3629,8 +3632,11 @@ impl Claude {
                     return Ok(());
                 }
                 let exact_command = self.is_turn_prompt(frame["command_uuid"].as_str());
-                if state != "idle" {
-                    self.turn_prompt_received |= exact_command;
+                if state != "idle" && exact_command {
+                    self.turn_prompt_received = true;
+                    if let Some(id) = frame["command_uuid"].as_str() {
+                        self.confirm_staged_prompt(id);
+                    }
                 }
                 if state == "idle"
                     && (self.turn_start.needs_result()
