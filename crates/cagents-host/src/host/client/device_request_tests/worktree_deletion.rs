@@ -822,6 +822,30 @@ fn staged_work_outlives_a_missing_folder() {
     });
 }
 
+/// Discarding the staged changes would take these along.
+#[test]
+fn commits_moved_away_from_are_told_beside_staged_work() {
+    isolated(|fixture| {
+        git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+        let left = commit(&fixture, "left behind");
+        git(&fixture.worktree, &["checkout", "-q", "feature"]);
+        std::fs::write(fixture.worktree.join("staged"), "only here\n").unwrap();
+        git(&fixture.worktree, &["add", "staged"]);
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+        let refused = || review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        let error = refused();
+        let (keep, _) = error.split_once("To discard staged changes").unwrap();
+        assert!(keep.contains(&format!("git branch NAME {left}")), "{error}");
+
+        // What can't be told isn't passed over.
+        let log = fixture.root.join(".git/worktrees/feature/logs/HEAD");
+        std::fs::write(log, "damaged\n").unwrap();
+        let error = refused();
+        assert!(error.contains("staged changes"), "{error}");
+        assert!(error.contains("can't be kept"), "{error}");
+    });
+}
+
 #[test]
 fn changes_a_merge_set_aside_stay_and_the_way_to_the_stash_is_told() {
     isolated(|fixture| {

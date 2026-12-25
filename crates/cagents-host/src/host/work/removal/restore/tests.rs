@@ -311,7 +311,11 @@ fn a_lock_nobody_holds_is_left_to_the_person() {
         assert!(!error.contains("right now"), "{error}");
         git(&["worktree", "unlock", "../feature tree"]);
         let error = fixture.restore(&snapshot).unwrap_err();
-        assert!(error.contains("worktree remove -- "), "{error}");
+        let (disk, remove) = (
+            error.find("connect the disk first"),
+            error.find("worktree remove -- "),
+        );
+        assert!(disk.is_some() && disk < remove, "{error}");
         git(&["worktree", "remove", "../feature tree"]);
     }
     fixture.restore(&snapshot).unwrap();

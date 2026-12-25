@@ -442,7 +442,7 @@ fn ensure_free(
             None => {
                 refuse_losing_later(repository, registered.as_ref(), snapshot, cancellation)?;
                 format!(
-                    "Git still has a record of a worktree at {shown}, whose folder is gone. Run {} and try again",
+                    "Git still has a record of a worktree at {shown}, whose folder is gone. If it is on a disk that isn't connected, connect the disk first. If it is gone for good, run {} and try again",
                     remove_command(repository, path)
                 )
             }

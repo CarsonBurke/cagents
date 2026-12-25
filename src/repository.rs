@@ -18,7 +18,9 @@ pub use isolated_git::IsolatedGitChild;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use managed_worktrees::{isolated_git_test, retained_managed_fixture_directory};
-pub use missing_worktree::{MissingWorktree, RecordedWork, left_of, may_be_disconnected};
+pub use missing_worktree::{
+    MissingWorktree, RecordedWork, commits_beside, left_of, may_be_disconnected,
+};
 mod operation_store;
 mod parse;
 #[cfg(target_os = "macos")]

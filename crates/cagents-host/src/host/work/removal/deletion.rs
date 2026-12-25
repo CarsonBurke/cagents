@@ -19,8 +19,8 @@ use crate::{
         worktree_removal::{Reservation, ensure_left},
     },
     repository::{
-        CREATION_LOCK, ON_ANOTHER_DEVICE, RepositoryService, WorktreeRecord, may_be_disconnected,
-        refuse_nested_worktrees,
+        CREATION_LOCK, ON_ANOTHER_DEVICE, RepositoryService, WorktreeRecord, commits_beside,
+        may_be_disconnected, refuse_nested_worktrees,
     },
     worktree_cleanup::{
         FencedTarget, WORKTREE_CHANGED, WRITTEN_MEANWHILE, recover_now, remove_confirmed,
@@ -60,19 +60,20 @@ fn unkept_missing(
     error: &ContentError,
     cancellation: &CancellationToken,
 ) -> String {
-    let ways_out = ways_out(repository, path, common, admin, "them", cancellation);
+    let ways_out = ways_out(repository, path, common, admin, "them", "", cancellation);
     format!("{error}. {ways_out}")
 }
 
 /// How to keep or discard `what` only Git's record of the missing worktree at
 /// `path` holds. `common` is the repository's Git directory, `admin` the
-/// worktree's.
+/// worktree's. `beside` is said before how to discard it.
 fn ways_out(
     repository: &Path,
     path: &Path,
     common: &Path,
     admin: &Path,
     what: &str,
+    beside: &str,
     cancellation: &CancellationToken,
 ) -> String {
     // Made again where a disk is mounted, it would hide the one on the disk.
@@ -94,7 +95,7 @@ fn ways_out(
         });
     let remove = restore::remove_command(repository, path);
     format!(
-        "{first}{ON_ANOTHER_DEVICE}\n\n{bring_back}\n\n\
+        "{first}{ON_ANOTHER_DEVICE}\n\n{bring_back}{beside}\n\n\
          To discard {what} and anything else only that record holds, run {remove}."
     )
 }
@@ -261,6 +262,7 @@ fn refuse_losing_record(
                 common,
                 &admin,
                 &work.to_string(),
+                &commits_beside(repository, common, &admin, cancellation),
                 cancellation,
             );
             Err(format!(

@@ -1591,6 +1591,14 @@ fn recreating_a_missing_worktree_keeps_the_work_only_its_record_holds() {
         let refused = recreate().unwrap_err();
         assert!(refused.contains(work), "{refused}");
         assert!(!path.exists());
+        if name == "staged" {
+            let without = "without staged changes and anything else only that record holds";
+            assert!(refused.contains(without), "{refused}");
+            let index = root.join(".git/worktrees/staged/index");
+            std::fs::write(index, "damaged").unwrap();
+            let refused = recreate().unwrap_err();
+            assert!(refused.contains("any commits only it holds"), "{refused}");
+        }
         assert!(
             root.join(".git/worktrees")
                 .join(name)
