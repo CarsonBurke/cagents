@@ -393,13 +393,24 @@ pub(super) fn load_repository_checkout(
         // The local Git worker reads status once the watcher is registered.
         .map(|worktree| (worktree, None))
         .collect::<Vec<_>>();
-    let head_repositories = worktrees
+    let branches = worktrees
         .iter()
         .filter_map(|(record, _)| {
             let branch = record.branch.as_deref()?.strip_prefix("refs/heads/")?;
-            let key = crate::github::worktree_head_repository(&record.path, branch, cancellation)?;
-            Some((record.id, key))
+            Some((record, branch))
         })
+        .collect::<Vec<_>>();
+    let head_repositories = crate::github::worktree_head_repositories(
+        &service,
+        branches
+            .iter()
+            .map(|(record, branch)| (record.path.as_path(), *branch)),
+        cancellation,
+    );
+    let head_repositories = branches
+        .iter()
+        .zip(head_repositories)
+        .filter_map(|((record, _), key)| Some((record.id, key?)))
         .collect();
     // A repository inside a checkout can still keep its files elsewhere.
     let named = match &primary {
