@@ -229,12 +229,144 @@ struct Work {
 
 /// A scheduled run handed to its conversation, whose turn may not have
 /// started yet: a Stop meanwhile holds that turn too.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Firing {
     /// The conversation's [turn count](chat::runtime::Handle::turn_generation)
     /// before the run was handed to it.
     turn: u64,
     since: u64,
+    /// The item consumed from disk before handing this run to the provider.
+    /// Kept so a `stop()` while handover is in flight still holds the prompt
+    /// and prevents a refusal rollback from restoring it.
+    claimed: Option<Claimed>,
+    /// Whether the provider accepted the handover (`Fired::Ran`), so it can
+    /// no longer be rolled back by `Fired::Refused` even while `work.firing`
+    /// waits for its turn to start.
+    accepted: bool,
+    stopped: bool,
+}
+
+impl Firing {
+    fn matches(&self, stop: &Stop) -> bool {
+        self.claimed
+            .as_ref()
+            .is_some_and(|claimed| claimed.matches(stop))
+    }
+}
+
+/// What [`Handle::fire`] committed to `schedules.sqlite3` before asking the
+/// provider to run it, so a definitive refusal can put it back unless the
+/// reader stopped or deleted it meanwhile.
+#[derive(Debug, Clone)]
+enum Claimed {
+    Wakeup(Wakeup),
+    OneShot(ScheduledJob),
+    Recurring {
+        id: String,
+        previous_next_at: Option<u64>,
+        advanced_next_at: Option<u64>,
+        prompt: String,
+    },
+}
+
+impl Claimed {
+    fn of(before: &Schedule, after: &Schedule, item: &Item) -> Option<Self> {
+        match item {
+            Item::Wakeup(at) => before
+                .wakeup
+                .as_ref()
+                .filter(|wakeup| wakeup.at == *at)
+                .cloned()
+                .map(Self::Wakeup),
+            Item::Job(id) => {
+                let job = before.jobs.iter().find(|job| &job.id == id)?;
+                if job.recurring {
+                    let advanced_next_at = after
+                        .jobs
+                        .iter()
+                        .find(|after| &after.id == id)
+                        .and_then(|after| after.next_at);
+                    Some(Self::Recurring {
+                        id: job.id.clone(),
+                        previous_next_at: job.next_at,
+                        advanced_next_at,
+                        prompt: job.prompt.clone(),
+                    })
+                } else {
+                    Some(Self::OneShot(job.clone()))
+                }
+            }
+        }
+    }
+
+    fn wakeup(&self) -> Option<&Wakeup> {
+        match self {
+            Self::Wakeup(wakeup) => Some(wakeup),
+            Self::OneShot(_) | Self::Recurring { .. } => None,
+        }
+    }
+
+    fn matches(&self, stop: &Stop) -> bool {
+        match (self, stop) {
+            (_, Stop::All) => true,
+            (Self::Wakeup(_), Stop::Wakeup) => true,
+            (Self::OneShot(job), Stop::Job(id)) => &job.id == id,
+            (Self::Recurring { id: claimed, .. }, Stop::Job(id)) => claimed == id,
+            _ => false,
+        }
+    }
+
+    fn stopped_items(&self) -> StoppedItems {
+        match self {
+            Self::Wakeup(_) => StoppedItems {
+                wakeup: true,
+                jobs: Vec::new(),
+            },
+            Self::OneShot(job) => StoppedItems {
+                wakeup: false,
+                jobs: vec![job.prompt.clone()],
+            },
+            Self::Recurring { prompt, .. } => StoppedItems {
+                wakeup: false,
+                jobs: vec![prompt.clone()],
+            },
+        }
+    }
+
+    fn restore(self, schedule: &mut Schedule, now: u64) -> bool {
+        match self {
+            Self::Wakeup(wakeup) => {
+                if schedule.wakeup.is_some() {
+                    return false;
+                }
+                schedule.wakeup = Some(wakeup);
+                true
+            }
+            Self::OneShot(job) => {
+                if schedule.jobs.len() >= MAX_JOBS
+                    || schedule.jobs.iter().any(|existing| existing.id == job.id)
+                {
+                    return false;
+                }
+                schedule.jobs.push(job);
+                true
+            }
+            Self::Recurring {
+                id,
+                previous_next_at,
+                advanced_next_at,
+                ..
+            } => {
+                let Some(job) = schedule.jobs.iter_mut().find(|job| {
+                    job.id == id && job.next_at == advanced_next_at && job.pending(now, true)
+                }) else {
+                    return false;
+                };
+                job.next_at = previous_next_at;
+                true
+            }
+        }
+    }
 }
 
 /// A turn that a loop's wakeup started. The agent sets the next wakeup in that
@@ -627,17 +759,16 @@ impl Handle {
             let mut work = self.work();
             match fired {
                 Fired::Ran => {
-                    // What the reader stopped meanwhile stays stopped.
-                    if let Some(mut schedule) = work.schedules.get(&due.lineage).cloned() {
-                        ran(&mut schedule, &due.item, now);
-                        work.save(due.lineage, schedule);
-                    }
-                    if let Some(firing) = work.firing.get(&due.lineage).copied() {
+                    // The claim was already committed to disk before handing
+                    // the run to the provider, so a crash here cannot double it.
+                    if let Some(firing) = work.firing.get_mut(&due.lineage) {
+                        firing.accepted = true;
+                        let firing_turn = firing.turn;
                         let turn = chat.handle.turn_state();
-                        if turn.generation > firing.turn && turn.scheduled != Some(false) {
+                        if turn.generation > firing_turn && turn.scheduled != Some(false) {
                             work.firing.remove(&due.lineage);
                             if let Some(held) = work.held.get_mut(&due.lineage) {
-                                held.confirm_started(firing.turn, turn);
+                                held.confirm_started(firing_turn, turn);
                                 if held.is_empty() {
                                     work.held.remove(&due.lineage);
                                 }
@@ -649,7 +780,22 @@ impl Handle {
                 Fired::Refused { error, handed_over } => {
                     tracing::debug!(chat = %chat.id, %error, "a conversation refused a scheduled run");
                     if handed_over && let Some(firing) = work.firing.remove(&due.lineage) {
-                        if let Item::Wakeup(at) = due.item
+                        let mut restored = false;
+                        if !firing.stopped
+                            && let Some(claimed) = firing.claimed
+                        {
+                            let mut schedule = work
+                                .schedules
+                                .get(&due.lineage)
+                                .cloned()
+                                .unwrap_or_default();
+                            if claimed.restore(&mut schedule, chat::now_ms().unwrap_or(now)) {
+                                work.save(due.lineage, schedule);
+                                restored = true;
+                            }
+                        }
+                        if restored
+                            && let Item::Wakeup(at) = due.item
                             && let Some(turn) = work.loops.get_mut(&due.lineage)
                         {
                             // Still set for when it was, and handed over again.
@@ -1000,7 +1146,13 @@ impl Handle {
         let mut refreshed = false;
         let mut work = loop {
             let work = self.work();
-            if refreshed || !work.held.contains_key(&lineage) {
+            let needs_refresh = work.held.contains_key(&lineage)
+                || (matches!(request, Request::Delete { .. } | Request::StopWakeup)
+                    && work
+                        .firing
+                        .get(&lineage)
+                        .is_some_and(|firing| !firing.stopped && !firing.accepted));
+            if refreshed || !needs_refresh {
                 break work;
             }
             drop(work);
@@ -1018,7 +1170,46 @@ impl Handle {
         let mut schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
         prune(&mut schedule, now);
         let paces = matches!(request, Request::Wakeup { .. } | Request::StopWakeup);
-        let outcome = apply(&mut schedule, request, now)?;
+        let stops_claimed = match &request {
+            Request::Delete { id } => Some(Stop::Job(id.clone())),
+            Request::Wakeup { .. } | Request::StopWakeup => Some(Stop::Wakeup),
+            Request::Create { .. } | Request::List => None,
+        };
+        let in_handover = |firing: &Firing| {
+            !firing.stopped
+                && !firing.accepted
+                && (turn.generation <= firing.turn || turn.scheduled == Some(false))
+        };
+        let mut outcome = match apply(&mut schedule, request, now) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if let Some(stop @ Stop::Job(id)) = &stops_claimed
+                    && work
+                        .firing
+                        .get(&lineage)
+                        .is_some_and(|firing| in_handover(firing) && firing.matches(stop))
+                {
+                    Outcome::Deleted { id: id.clone() }
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        if let Outcome::WakeupStopped { pending } = &mut outcome
+            && !*pending
+            && work
+                .firing
+                .get(&lineage)
+                .is_some_and(|firing| in_handover(firing) && firing.matches(&Stop::Wakeup))
+        {
+            *pending = true;
+        }
+        if let Some(stop) = stops_claimed
+            && let Some(firing) = work.firing.get_mut(&lineage)
+            && firing.matches(&stop)
+        {
+            firing.stopped = true;
+        }
         if paces {
             // The agent said how its loop goes on.
             work.loops.remove(&lineage);
@@ -1038,7 +1229,15 @@ impl Handle {
         }
         let mut work = self.work();
         let schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
-        let items = StoppedItems::of(stop, &schedule);
+        let mut items = StoppedItems::of(stop, &schedule);
+        if let Some(firing) = work.firing.get_mut(&lineage)
+            && !firing.stopped
+            && let Some(claimed) = &firing.claimed
+            && claimed.matches(stop)
+        {
+            firing.stopped = true;
+            items.add(claimed.stopped_items());
+        }
         if !items.is_empty() {
             let running = handle
                 .map(chat::runtime::Handle::turn_state)
@@ -1138,22 +1337,42 @@ impl Handle {
             wakeup: matches!(due.item, Item::Wakeup(_)),
         };
         let mut handed_over = false;
+        let mut stopped_meanwhile = false;
         let submitted = agent_execution::submit_work(Some(host), chat.id, &chat.handle, || {
             {
                 let mut work = self.work();
-                let scheduled = work
+                let Some(before) = work
                     .schedules
                     .get(&due.lineage)
-                    .and_then(|schedule| due.item.prompt(schedule))
-                    == Some(due.prompt.as_str());
-                if !scheduled {
+                    .cloned()
+                    .filter(|schedule| due.item.prompt(schedule) == Some(due.prompt.as_str()))
+                else {
+                    stopped_meanwhile = true;
                     return Err(chat::runtime::Rejection::Refused(STOPPED_MEANWHILE.into()));
-                }
+                };
+                let mut after = before.clone();
+                ran(&mut after, &due.item, now);
+                let claimed = Claimed::of(&before, &after, &due.item);
+                // Commit the consumed/advanced schedule before handing the
+                // command to the provider: a crash after delivery cannot then
+                // fire the same occurrence a second time.
+                work.commit(due.lineage, after).map_err(|error| {
+                    tracing::warn!(lineage = %due.lineage, %error, "a schedule claim could not be saved before firing");
+                    chat::runtime::Rejection::Refused(error)
+                })?;
                 let turn = chat.handle.turn_generation();
                 handed_over = true;
-                work.loop_turn(due, turn);
-                if let Some(previous) = work.firing.insert(due.lineage, Firing { turn, since: now })
-                    && let Some(held) = work.held.get_mut(&due.lineage)
+                work.loop_turn(due, turn, claimed.as_ref().and_then(Claimed::wakeup));
+                if let Some(previous) = work.firing.insert(
+                    due.lineage,
+                    Firing {
+                        turn,
+                        since: now,
+                        claimed,
+                        accepted: false,
+                        stopped: false,
+                    },
+                ) && let Some(held) = work.held.get_mut(&due.lineage)
                 {
                     // A fresh handover replaces any stale prior handover hold.
                     held.release_starting(previous.turn);
@@ -1166,9 +1385,7 @@ impl Handle {
         });
         match submitted {
             Ok(()) => Fired::Ran,
-            Err(chat::runtime::Rejection::Refused(error)) if error == STOPPED_MEANWHILE => {
-                Fired::Stopped
-            }
+            Err(chat::runtime::Rejection::Refused(_)) if stopped_meanwhile => Fired::Stopped,
             Err(chat::runtime::Rejection::Refused(error)) => Fired::Refused { error, handed_over },
             Err(chat::runtime::Rejection::Unacknowledged(error)) => {
                 tracing::warn!(chat = %chat.id, %error, "a scheduled run may not have started");
@@ -1189,7 +1406,7 @@ impl Work {
 
     /// Notes that `due` is handed over after turn `after` of its conversation;
     /// see [`Self::loops`].
-    fn loop_turn(&mut self, due: &Due, after: u64) {
+    fn loop_turn(&mut self, due: &Due, after: u64, wakeup: Option<&Wakeup>) {
         let Item::Wakeup(at) = due.item else {
             // A job's turn between two of the loop's leaves what is set again.
             self.loops
@@ -1197,11 +1414,7 @@ impl Work {
             return;
         };
         let last = self.loops.remove(&due.lineage);
-        let Some(wakeup) = self
-            .schedules
-            .get(&due.lineage)
-            .and_then(|schedule| schedule.wakeup.clone())
-        else {
+        let Some(wakeup) = wakeup.cloned() else {
             return;
         };
         let failures = last
@@ -1216,6 +1429,25 @@ impl Work {
                 again: None,
             },
         );
+    }
+
+    /// Commits `schedule` to `schedules.sqlite3` before updating in-memory
+    /// state. Leaves `self.schedules` unchanged on storage failure.
+    fn commit(&mut self, lineage: Lineage, mut schedule: Schedule) -> Result<(), String> {
+        schedule.kept = !schedule.is_empty();
+        let empty = Schedule::default();
+        if self.schedules.get(&lineage).unwrap_or(&empty) == &schedule {
+            return Ok(());
+        }
+        if schedule.is_empty() {
+            self.store.remove(lineage)?;
+            self.schedules.remove(&lineage);
+        } else {
+            self.store.save(lineage, &schedule)?;
+            self.schedules.insert(lineage, schedule);
+        }
+        self.unsaved.remove(&lineage);
+        Ok(())
     }
 
     /// Keeps `schedule` as `lineage`'s and saves it if it changed. One that

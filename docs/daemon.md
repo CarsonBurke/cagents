@@ -336,12 +336,13 @@ A window that receives an explicitly incompatible daemon protocol shows a
 persistent explanation with the required and observed versions. **Restart
 daemon** opens the same ownership-verified confirmation used for an unresponsive
 daemon; it never restarts automatically. Confirmation stops only the pinned
-daemon and starts this window's matched sibling executable. Active hosted work
-can stop, as the confirmation explains. Connection loss does not erase the
-mismatch; a compatible reply clears it. An undecodable frame does not establish
-a protocol version. Public staged-install routing remains the preferred recovery
-path; direct daemon startup admission across surviving versions remains tracked
-in [#956](https://github.com/CarsonBurke/cagents/issues/956).
+daemon and starts the selected version, or this window's own when the selected
+one speaks another protocol. Active hosted work can stop, as the confirmation
+explains. Connection loss does not erase the mismatch; a compatible reply clears
+it. An undecodable frame does not establish a protocol version. Public
+staged-install routing remains the preferred recovery path; direct daemon startup
+admission across surviving versions remains tracked in
+[#956](https://github.com/CarsonBurke/cagents/issues/956).
 
 The application shows available updates above the workspace. Dismissing the
 notice moves it into the notices popover; it remains available there. Release
@@ -530,27 +531,27 @@ exited, without signalling any process that is still running. They reap when a
 child exits, read from a signalfd, rather than on a timer, so an idle actor
 does not wake.
 On Linux, a registered terminal holder keeps a shared 1 MiB ring of PTY
-output and a baseline: the emulator's screen and up to 128 KiB of its newest
+output and a baseline: the emulator's screens and up to 128 KiB of its newest
 scrollback, formatted at a point in that output, plus a bounded list of the
 emulator resizes and scrollback clears since. After each 512 KiB of output,
-once the parser has caught up and is between escape sequences on the primary
-screen, the daemon formats a new baseline, so the ring only has to hold the
-output since the last one. A planned handover makes the carried screen the
-baseline. The replacement daemon draws the baseline and replays the ring
-without repeating replies or bells, then processes the bytes the holder read
-while detached and resumes reading the same PTY. The shared history lives
-only as long as the holder. If the daemon dies after parsing a terminal query
-but before writing its reply, recovery does not resend that reply, since the
-child may already have received it.
+once the parser has caught up and is between escape sequences, the daemon
+formats a new baseline, so the ring only has to hold the output since the last
+one. It formats a copy of the emulator, because reading the screen a
+full-screen program covers means leaving that program's own. A planned handover
+makes the carried screen the baseline. The replacement daemon draws the
+baseline and replays the ring without repeating replies or bells, then
+processes the bytes the holder read while detached and resumes reading the same
+PTY. The shared history lives only as long as the holder. If the daemon dies
+after parsing a terminal query but before writing its reply, recovery does not
+resend that reply, since the child may already have received it.
 
-A baseline keeps what a planned handover carries; images drawn with an
-image protocol and palette colours a program set are not kept. While a
-program holds the alternate screen, or a long escape sequence such as an
-image is arriving, no baseline is taken; once 1 MiB of output has gone by
-since the last one, the history cannot be replayed until the next. The pane
-then marks the missing output after reattachment. The same fallback covers
-an interrupted PTY read and holders without shared history. A changed
-terminal theme takes a new baseline at once. The UI also warns once for that
+A baseline keeps what a planned handover carries; images drawn with an image
+protocol are not kept. While a long escape sequence such as an image is
+arriving, no baseline is taken, and none is kept of screens that take more than
+1 MiB to draw; once 1 MiB of output has gone by since the last one, the history
+cannot be replayed until the next. The pane then marks the missing output after
+reattachment. The same fallback covers an interrupted PTY read and holders
+without shared history. The UI also warns once for that
 pane and requests a redraw from foreground programs. The redraw temporarily toggles one pixel-size
 bit and restores the exact rows, columns, and pixel dimensions.
 
@@ -592,6 +593,25 @@ does not mean shutdown is complete while the daemon still holds its inventory
 lease.
 
 ### When the daemon stops without an upgrade
+
+On Linux, a daemon that crashes or is killed is started again at once. Once it
+serves, it starts a small supervisor process, `cagents-keeper`, and hands it
+copies of its listening socket and its lease. They outlast the daemon, so
+clients that connect meanwhile wait for the next daemon instead of being
+refused, and no other daemon can take the place. The supervisor starts the same
+program again, waiting longer each time daemons in a row end within a minute of
+their start. It gives up after three in a row that ended before they served, and
+whoever starts the next daemon then learns why it fails. Between two daemons the
+lease names the supervisor, so `SIGTERM` to the process it names and `cagents
+daemon stop-for-rebuild` then stop the supervisor instead, and none comes back.
+`cagents daemon stop` asks a daemon that serves, so it works again with the next
+one. If the supervisor ends while a daemon serves, the daemon starts another.
+
+A daemon that is meant to stop says so to its supervisor first: from the signal
+handler on `SIGTERM`, `SIGINT` and `SIGHUP`, before an update takes over, and
+when a client asks it to stop. The supervisor then lets go of the lease and the
+socket and ends. `CAGENTS_DAEMON_SUPERVISOR=off` starts a daemon without a
+supervisor, for a test that kills it and looks at what is left.
 
 A daemon that crashes or is killed first restores authenticated same-boot
 holders as described above. After a reboot, or for older sessions without a
@@ -851,25 +871,25 @@ entry and its private directory at startup and every six hours, so
 `systemd-tmpfiles` does not remove the published symlink from a server that is
 still running.
 
-Durable continuity is enabled only after the actual server confirms its exact
-thread, account directory, process identity, and a tested version. The
-allowlist is `VERIFIED_CODEX_VERSIONS` in `chat/native_holder.rs`, currently
-Codex **0.157.1**, **0.160.1**, **0.161.0**, **0.162.0**, **0.172.0**, and **0.177.1**.
-It names exact versions, so every Codex update leaves it behind until that
-version is qualified.
+Durable continuity is enabled once the actual server confirms its exact
+thread, account directory, process identity, and version. Any version will do.
+There used to be a list of tested ones, and every Codex update left it behind:
+a conversation on a newer Codex lost its turn, its running commands and its
+approvals with the daemon, though that Codex would have kept them. A daemon
+doesn't compare a holder's version with those it knows either, as a later
+release may have left that holder with a Codex newer than this build.
 
-A Codex conversation on any other version does not acquire this claim, and its
-server does not outlive the daemon. When the daemon crashes, is killed, or
-aborts itself, the holder ends the server's process tree: the turn in progress,
-its running commands and its pending approvals are lost, and the conversation
-returns by resuming from disk. With explicit local debug capture enabled, the
-daemon emits a foreground warning naming the thread and reported version when
-a conversation starts without durable continuity for this reason, once per
-conversation. Other providers
-retain their existing reconnect/resume behavior.
+A server that doesn't say its version can't be recognized later, so its holder
+ends its process tree when the daemon crashes, is killed, or aborts itself; the
+conversation then returns by resuming from disk. With explicit local debug
+capture enabled, the daemon emits a foreground warning naming such a
+conversation, once. Other providers retain their existing reconnect/resume
+behavior.
 
-To qualify a version, add it to the allowlist locally and run the
-qualification against the native Codex executable:
+Codex **0.157.1**, **0.160.1**, **0.161.0**, **0.162.0**, **0.172.0**, and
+**0.177.1** have passed the qualification below. Run it against the native
+Codex executable of a new version; a failure is something to handle in
+cagents, not a reason to leave that version out:
 
 ```sh
 CAGENTS_QUALIFY_CODEX=/path/to/native/codex cargo test --locked \
@@ -886,9 +906,8 @@ command, during a poll of a yielded command, and while an approval is pending.
 Each case passes only if the replacement daemon reattaches the same server
 process and thread, the turn finishes there, the model endpoint received each
 prompt once and no request it did not need, and the approval stayed unanswered
-until a client answered it. Keep the entry only if all three pass. A killed
-daemon is how a server meets connection loss in practice, so there is no
-separate connection-loss case.
+until a client answered it. A killed daemon is how a server meets connection
+loss in practice, so there is no separate connection-loss case.
 
 A replacement daemon must hold the installation's exclusive lease and match
 the private holder's boot, process identities, and exact issued descriptor
