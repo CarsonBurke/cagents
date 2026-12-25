@@ -90,7 +90,7 @@ fn command(cli: &str, provider: Provider, event: &str) -> String {
     // Codex runs hooks through a login shell, which can replace PATH. Use
     // the daemon's published CLI path so a carried terminal can follow an
     // update as well. Both providers accept an empty answer as a no-op.
-    let cli = crate::pull_request_signals::shell_quote(cli);
+    let cli = crate::process::shell_quote(cli);
     let provider = provider.executable();
     format!("{cli} --terminal-hook {provider} {event} 2>/dev/null || true")
 }

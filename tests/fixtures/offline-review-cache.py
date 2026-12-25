@@ -530,6 +530,7 @@ def main():
                         "body": "Please keep the locale in the cache key.",
                         "createdAt": pr["updatedAt"],
                         "url": pr["url"] + "#discussion_r57",
+                        "commentState": "SUBMITTED",
                     }],
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
                 },

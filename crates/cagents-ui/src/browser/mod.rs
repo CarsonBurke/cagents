@@ -20,6 +20,8 @@ mod subsurface;
 mod types;
 mod widget;
 
+#[cfg(test)]
+pub(crate) use cef::HostedPage;
 pub use cef::PageWindow;
 pub use content::{UnrenderableDocument, is_pdf_type};
 pub use downloads::BrowserDownloadsHandle;

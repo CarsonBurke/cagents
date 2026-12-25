@@ -450,6 +450,14 @@ fn hold_ready(app: &mut Cagents, task: Task<Message>) -> (chat_ui::Target, Messa
     held.expect("History must actually execute its public native-client task")
 }
 
+/// The page a chat whose start failed is read and retried from.
+fn unconnected_page(app: &Cagents, card: CardId) -> chat_ui::Target {
+    match app.cards.get(&card) {
+        Some(CardRuntime::Chat(runtime)) if !runtime.connected() => runtime.target,
+        _ => panic!("a failed start leaves the chat's page"),
+    }
+}
+
 fn echo(app: &mut Cagents, scope: &Scope, change: impl FnOnce(&mut Pane)) -> Task<Message> {
     let card = app
         .durable
@@ -540,6 +548,48 @@ fn history_echo_keeps_the_original_start_and_usable_ready() {
     );
 }
 
+/// Writes in the page of a chat that is still connecting.
+fn write_meanwhile(app: &mut Cagents, card: CardId) {
+    let page = unconnected_page(app, card);
+    drop(app.update(Message::ChatUi(chat_ui::Action::Composer(
+        page,
+        cosmic::iced::widget::text_editor::Action::Edit(
+            cosmic::iced::widget::text_editor::Edit::Paste(Arc::new("Written meanwhile".into())),
+        ),
+    ))));
+}
+
+/// Another window can put a different chat into the pane meanwhile.
+#[test]
+fn another_chat_in_the_pane_opens_with_what_was_written() {
+    if isolated("another_chat_in_the_pane_opens_with_what_was_written") {
+        return;
+    }
+    let _daemon = Daemon::start(false);
+    let (_root, mut app, scope, task) = begin_history();
+    let (original, _ready) = hold_ready(&mut app, task);
+    let page = unconnected_page(&app, original.card);
+    write_meanwhile(&mut app, original.card);
+    drop(echo(&mut app, &scope, |pane| {
+        let CardKind::Chat(session) = &mut pane.kind else {
+            unreachable!()
+        };
+        session.id = crate::model::TerminalId::new();
+        session.launch.session_id = Some("00000000-0000-4000-8000-000000000002".into());
+    }));
+    assert!(
+        !matches!(app.cards.get(&original.card), Some(CardRuntime::Chat(runtime)) if runtime.target == page),
+        "the page of the chat it held before is gone"
+    );
+    assert_eq!(
+        app.persistent_workspace()
+            .chat_drafts
+            .get(&original.card)
+            .map(|draft| draft.trim_end()),
+        Some("Written meanwhile")
+    );
+}
+
 #[test]
 fn changed_history_descriptor_supersedes_the_pending_start() {
     if isolated("changed_history_descriptor_supersedes_the_pending_start") {
@@ -548,6 +598,7 @@ fn changed_history_descriptor_supersedes_the_pending_start() {
     let daemon = Daemon::start(false);
     let (_root, mut app, scope, task) = begin_history();
     let (original, stale) = hold_ready(&mut app, task);
+    write_meanwhile(&mut app, original.card);
     let changed = echo(&mut app, &scope, |pane| {
         let CardKind::Chat(session) = &mut pane.kind else {
             unreachable!()
@@ -558,6 +609,13 @@ fn changed_history_descriptor_supersedes_the_pending_start() {
     });
     let (replacement, _) = hold_ready(&mut app, changed);
     assert_ne!(replacement, original);
+    assert_eq!(
+        app.persistent_workspace()
+            .chat_drafts
+            .get(&original.card)
+            .map(|draft| draft.trim_end()),
+        Some("Written meanwhile")
+    );
     assert_eq!(
         daemon.starts().len(),
         1,
@@ -590,7 +648,7 @@ fn failed_history_start_can_retry() {
         .unwrap()
         .id;
     assert!(!app.chat_start_pending(card));
-    assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
+    let page = unconnected_page(&app, card);
     let CardKind::Chat(source) = app.card_state(card).unwrap().kind.clone() else {
         unreachable!()
     };
@@ -608,9 +666,9 @@ fn failed_history_start_can_retry() {
         app.chat_retry_intent(card, &changed),
         crate::chat::Intent::Restore
     );
-    // Exercise the same Retry action the Failed card exposes. No direct
-    // removal of the failed runtime may manufacture a fresh reservation.
-    let retry = app.update(Message::RetryCard(card));
+    // Exercise the same Reconnect the page offers. No direct removal of the
+    // page may manufacture a fresh reservation.
+    let retry = app.update(Message::ChatUi(chat_ui::Action::Reconnect(page)));
     super::startup_admission::settle_observing(&mut app, retry, |_, message| Some(message));
     assert_eq!(daemon.starts().len(), 2);
     assert!(!app.chat_start_pending(card));
@@ -634,9 +692,9 @@ fn history_retry_after_lost_start_reply_attaches_without_another_start() {
         .find(|card| matches!(card.kind, CardKind::Chat(_)))
         .unwrap()
         .id;
-    assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
+    let page = unconnected_page(&app, card);
     assert_eq!(daemon.starts().len(), 1);
-    let retry = app.update(Message::RetryCard(card));
+    let retry = app.update(Message::ChatUi(chat_ui::Action::Reconnect(page)));
     super::startup_admission::settle_observing(&mut app, retry, |_, message| Some(message));
     assert_eq!(
         daemon.starts().len(),

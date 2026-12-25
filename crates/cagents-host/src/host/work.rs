@@ -305,6 +305,10 @@ struct Tracked {
     /// When a scan that re-read every worktree last finished. Most scans
     /// read only what an event moved, so a recent one is not a fresh board.
     last_full_scan: Option<Instant>,
+    /// The latest scan sequence invalidated by a fetch: a full scan whose
+    /// sequence is at most this started before the fetch and must not mark
+    /// `last_full_scan` fresh.
+    fetched_at_scan: u64,
     /// Whether the watcher has reported on this project yet.
     registered: bool,
     /// Whether the watcher covers everything this project asked it to.
@@ -316,6 +320,9 @@ struct Tracked {
     /// Uncovered only because native registration failed, so registering
     /// the same plan again may restore coverage.
     watch_recoverable: bool,
+    /// The latest scan that followed a tracked directory coming into place,
+    /// which only a registration after it is sure to watch.
+    directories_scan: u64,
     hints: Arc<scan::ForgeHints>,
     forge: Forge,
     snapshot: Option<Arc<forge::Snapshot>>,
@@ -369,10 +376,12 @@ impl Tracked {
             urgent: false,
             last_scan: None,
             last_full_scan: None,
+            fetched_at_scan: 0,
             registered: false,
             covered: false,
             unwatched: None,
             watch_recoverable: false,
+            directories_scan: 0,
             hints: Arc::default(),
             forge: Forge::Pending,
             snapshot: None,
@@ -391,6 +400,23 @@ impl Tracked {
             read_at: None,
             conversation_watched: false,
         }
+    }
+
+    /// Whether edits to `worktree`'s files go unseen though Git's bookkeeping
+    /// is watched. While a checkout can't be planned the project keeps its
+    /// last plan, and nothing watches a worktree that came or moved since.
+    fn files_unwatched(&self, worktree: &scan::Worktree) -> bool {
+        self.unwatched
+            .as_ref()
+            .is_some_and(|unwatched| unwatched.contains(&worktree.id))
+            || self.local.as_ref().is_some_and(|local| {
+                local.plan_error.is_some()
+                    && !local
+                        .plan
+                        .iter()
+                        .flat_map(|plan| &plan.worktrees)
+                        .any(|planned| planned.id == worktree.id && planned.root == worktree.path)
+            })
     }
 
     /// Whether this project polls at the watched cadence: a window watches
@@ -552,6 +578,17 @@ impl Tracked {
                             && worktree.branch.as_deref() == Some(identity.as_str())
                     });
                 }
+                // One of several pull requests from branches of one name,
+                // whose names can't have a colon.
+                if let Some((name, number)) = branch.split_once(':')
+                    && !name.is_empty()
+                {
+                    return self.snapshot.as_ref().is_none_or(|snapshot| {
+                        snapshot.pull_requests.iter().any(|listed| {
+                            listed.number.to_string() == number && listed.state.0 == "OPEN"
+                        })
+                    });
+                }
                 let pull_requests = self
                     .snapshot
                     .iter()
@@ -601,6 +638,9 @@ struct Shared {
     tickets: BTreeMap<String, store::Ticket>,
     /// Why Linear cannot be asked about tickets cards still want.
     linear_unavailable: Option<String>,
+    /// A person refreshed the board, so tickets that couldn't be read are
+    /// tried again.
+    refresh_tickets: bool,
     stale_after_days: u16,
     /// When a CLI request last read the board. Tickets are resolved only
     /// while the board is read; a watched conversation reads its project's
@@ -730,8 +770,10 @@ impl Shared {
         let last = tracked.last_scan?;
         let worktrees = tracked.local.iter().flat_map(|local| &local.worktrees);
         match &tracked.unwatched {
-            Some(unwatched) => worktrees
-                .filter(|worktree| unwatched.contains(&worktree.id) && self.worktree_live(worktree))
+            Some(_) => worktrees
+                .filter(|worktree| {
+                    tracked.files_unwatched(worktree) && self.worktree_live(worktree)
+                })
                 .map(|worktree| worktree.status_read_at.unwrap_or(last) + ACTIVE_POLL)
                 .min(),
             None => std::iter::once(Self::list_due(tracked, last))
@@ -762,10 +804,10 @@ impl Shared {
         let worktrees = tracked.local.iter().flat_map(|local| &local.worktrees);
         Some(match &tracked.unwatched {
             // Every live worktree is due within one active poll.
-            Some(unwatched) => git_watch::Change {
+            Some(_) => git_watch::Change {
                 worktrees: worktrees
                     .filter(|worktree| {
-                        unwatched.contains(&worktree.id) && self.worktree_live(worktree)
+                        tracked.files_unwatched(worktree) && self.worktree_live(worktree)
                     })
                     .map(|worktree| worktree.id)
                     .collect(),
@@ -812,7 +854,7 @@ impl Shared {
     fn read_stale(&mut self, now: Instant) -> bool {
         let mut asked = false;
         for tracked in self.projects.values_mut() {
-            let (Some(unwatched), Some(local), Some(last)) =
+            let (Some(_), Some(local), Some(last)) =
                 (&tracked.unwatched, &tracked.local, tracked.last_scan)
             else {
                 continue;
@@ -821,7 +863,7 @@ impl Shared {
                 .worktrees
                 .iter()
                 .filter(|worktree| {
-                    unwatched.contains(&worktree.id)
+                    tracked.files_unwatched(worktree)
                         && now.saturating_duration_since(worktree.status_read_at.unwrap_or(last))
                             >= SHOWN_STALE
                 })
@@ -1009,6 +1051,69 @@ struct Inner {
     cancellation: CancellationToken,
 }
 
+pub(super) const FILE_NAME: &str = "work.sqlite3";
+
+/// Opens the copy at `path` and reads what a start does.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    store.pins()?;
+    store.session_activity()?;
+    store.tickets()?;
+    Ok(())
+}
+
+/// Writes to the copy at `path` as the board does.
+pub(super) fn try_writing(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    let repositories = ["/try-out/1", "/try-out/2"].map(PathBuf::from);
+    let [first, second] = &repositories;
+    let pins = [
+        (first, "branch:1"),
+        (first, "branch:2"),
+        (second, "branch:1"),
+    ];
+    let tickets = ["try-out:1", "try-out:2"];
+    for (at, column) in [(1, Column::InReview), (2, Column::Stale)] {
+        for (repository, item) in pins {
+            store.set_pin(repository, item, Some(column))?;
+        }
+        let ticket = store::Ticket {
+            identifier: "TRY-1".into(),
+            title: format!("Try-out {at}"),
+            url: "https://linear.app".into(),
+        };
+        for reference in tickets {
+            store.save_ticket(reference, &ticket)?;
+        }
+        for repository in &repositories {
+            // Only its age ever deletes this one.
+            store.save_forge_snapshot(repository, at, "{}")?;
+        }
+        store.record_session_activity(&repositories.clone().map(|path| (path, at)), 0)?;
+        let (pinned, named, active) = (store.pins()?, store.tickets()?, store.session_activity()?);
+        if pins
+            .iter()
+            .any(|&(path, item)| pinned.get(&(path.clone(), item.to_owned())) != Some(&column))
+            || tickets
+                .iter()
+                .any(|&reference| named.get(reference) != Some(&ticket))
+            || repositories
+                .iter()
+                .any(|path| active.get(path) != Some(&at))
+        {
+            return Err("a change isn't kept".into());
+        }
+    }
+    for (repository, item) in pins {
+        store.set_pin(repository, item, None)?;
+    }
+    for reference in tickets {
+        store.forget_ticket(reference)?;
+    }
+    // Everything older than what was recorded above.
+    store.record_session_activity(&[], 3)
+}
+
 #[derive(Clone)]
 pub(in crate::host) struct Handle(Arc<Inner>);
 
@@ -1022,8 +1127,8 @@ impl Service {
         let path = crate::instance::project_dirs()
             .ok_or("the data directory is unavailable")?
             .data_dir()
-            .join("work.sqlite3");
-        Self::start_with(host, store::Store::open(&path))
+            .join(FILE_NAME);
+        Self::start_with(host, store::Store::open_or_repair(&path))
     }
 
     fn start_with(host: &SharedHost, store: Result<store::Store, String>) -> Result<Self, String> {
@@ -1118,6 +1223,11 @@ impl Handle {
     /// drives each pass itself.
     pub(super) fn idle(host: Weak<crate::host::state::HostLock>) -> Self {
         Self::load(host, None, 7)
+    }
+
+    /// The same, for no host, that keeps what it is told at `path`.
+    pub(super) fn kept_at(path: &Path) -> Self {
+        Self::load(Weak::new(), Some(store::Store::open(path).unwrap()), 7)
     }
 }
 
@@ -1294,7 +1404,7 @@ impl Handle {
     }
 
     /// Asks GitHub about merging a pull request, or merges it. Only a request
-    /// admitted as the person's reaches this.
+    /// of the person, or of an agent with Full approvals, reaches this.
     pub(super) fn merging(
         &self,
         request: crate::github::merging::Request,
@@ -1316,8 +1426,8 @@ impl Handle {
         reply
     }
 
-    /// The person merged `key` here, so what shows it says so without waiting
-    /// for its next turn to be asked about.
+    /// `key` was merged here, so what shows it says so without waiting for its
+    /// next turn to be asked about.
     fn pull_request_merged(
         &self,
         key: &crate::github::PullRequestKey,
@@ -1448,6 +1558,7 @@ impl Handle {
             in_use: Arc::default(),
             tickets: BTreeMap::new(),
             linear_unavailable: None,
+            refresh_tickets: false,
             stale_after_days,
             board_read_at: None,
             watching: false,
@@ -1526,7 +1637,26 @@ impl Handle {
             .collect()
     }
 
+    /// Has tickets that couldn't be read tried again while the board is read.
+    pub(super) fn retry_tickets(&self) {
+        self.shared().refresh_tickets = true;
+    }
+
+    #[cfg(test)]
     pub(super) fn process(&self, host: &SharedHost, request: Request) -> Result<Response, String> {
+        self.process_for(
+            host,
+            super::worktree_removal::RemovalCaller::Unknown,
+            request,
+        )
+    }
+
+    pub(super) fn process_for(
+        &self,
+        host: &SharedHost,
+        caller: super::worktree_removal::RemovalCaller,
+        request: Request,
+    ) -> Result<Response, String> {
         match request {
             Request::Board { scope, fresh } => self.board(host, &scope, fresh).map(Response::Board),
             Request::Pin {
@@ -1550,7 +1680,7 @@ impl Handle {
                 .removal_plan(host, &scope, &item, fetch)
                 .map(|plan| Response::RemovalPlan(Box::new(plan))),
             Request::Remove(removal) => self
-                .remove(host, &removal)
+                .remove_for(host, &removal, caller)
                 .map(|removed| Response::Removed(Box::new(removed))),
             Request::Snapshots { scope } => self.snapshots(host, &scope).map(Response::Snapshots),
         }
@@ -1722,6 +1852,17 @@ impl Handle {
             self.0.forge.notify();
         }
         Ok((self.assemble(host, &selected), current))
+    }
+
+    /// The board of the open project at `repository` as it stands: nothing is
+    /// waited for or read again.
+    pub(super) fn as_it_stands(
+        &self,
+        host: &SharedHost,
+        repository: &Path,
+    ) -> Result<Board, String> {
+        let selected = self.resolve(host, &Scope::Project(repository.to_owned()))?;
+        Ok(self.assemble(host, &selected))
     }
 
     /// Waits, within a bound, for what a board of `selected` needs: each
@@ -2152,6 +2293,7 @@ impl Handle {
         while let Some(job) = self.0.jobs.next() {
             let started = Instant::now();
             let result = super::service::attempt("Work board scan", || {
+                crate::worktree_cleanup::recover(&job.repository);
                 #[cfg(target_os = "linux")]
                 self.0
                     .dead_locks
@@ -2199,8 +2341,20 @@ impl Handle {
                 let changed =
                     conversations::checkout_facts_changed(tracked.local.as_deref(), &local);
                 tracked.scan_error = None;
+                // Each scan tries again, and mostly fails the same way.
+                if let Some(error) = &local.plan_error
+                    && tracked
+                        .local
+                        .as_ref()
+                        .is_none_or(|before| before.plan_error.as_ref() != Some(error))
+                {
+                    tracing::warn!(%error, project = %tracked.name, "the Work board could not plan which files to watch");
+                }
                 tracked.local = Some(Arc::new(local));
-                if job.full {
+                if job.change.directories {
+                    tracked.directories_scan = job.sequence;
+                }
+                if job.full && job.sequence > tracked.fetched_at_scan {
                     tracked.last_full_scan = tracked.last_scan;
                 }
                 changed
@@ -2246,6 +2400,10 @@ impl Handle {
         if first {
             // The forge needs a checkout to resolve the repository from.
             self.0.forge.notify();
+            // What GitHub had when a daemon last ran now has its branches.
+            if let Some(host) = self.0.host.upgrade() {
+                super::automations::merges::listing_changed(&host);
+            }
         }
         // New plans for the watcher, and changes that waited for this scan.
         self.0.scanner.notify();
@@ -2461,6 +2619,9 @@ impl Handle {
             drop(shared);
             self.tie_items(&target.repository);
             self.changed();
+            if listing_changed && let Some(host) = self.0.host.upgrade() {
+                super::automations::merges::listing_changed(&host);
+            }
             if recovered {
                 self.listing_recovered();
             }
@@ -2475,12 +2636,19 @@ impl Handle {
         // Tickets are resolved only while someone reads the board, so the
         // daemon never reaches for Linear credentials unattended.
         let wanted = {
-            let shared = self.shared();
-            shared
-                .board_being_read()
-                .then(|| (shared.wanted_tickets(), shared.tickets.clone()))
+            let mut shared = self.shared();
+            shared.board_being_read().then(|| {
+                (
+                    shared.wanted_tickets(),
+                    shared.tickets.clone(),
+                    std::mem::take(&mut shared.refresh_tickets),
+                )
+            })
         };
-        if let Some((wanted, shown)) = wanted {
+        if let Some((wanted, shown, refresh)) = wanted {
+            if refresh {
+                tickets.ask_again();
+            }
             let round = tickets::resolve(&wanted, &shown, tickets, &self.0.cancellation);
             for (reference, ticket) in &round.resolved {
                 self.store(|store| store.save_ticket(reference, ticket));
@@ -2877,6 +3045,7 @@ impl Scanner {
                     (
                         plan,
                         tracked.scans,
+                        tracked.directories_scan,
                         !tracked.covered
                             && tracked.watch_recoverable
                             && tracked.scan_error.is_none(),
@@ -2884,12 +3053,14 @@ impl Scanner {
                 ))
             })
             .collect::<BTreeMap<_, _>>();
-        // A plan read again the same asks for the same watches: the index
-        // identity it also carries only saves its next census read.
+        // A plan read again the same asks for the same watches, unless a
+        // directory it names has come into place since: the index identity it
+        // also carries only saves its next census read.
         let unchanged = plans.len() == self.configured.len()
-            && plans.iter().all(|(id, (plan, scan, retry))| {
+            && plans.iter().all(|(id, (plan, scan, directories, retry))| {
                 self.configured.get(id).is_some_and(|configured| {
                     (Arc::ptr_eq(&configured.plan, plan) || configured.plan == *plan)
+                        && *directories <= configured.scan
                         && (!retry
                             || *scan == configured.scan
                             || configured.attempted.elapsed() < ACTIVE_POLL)
@@ -2901,11 +3072,11 @@ impl Scanner {
             // retry no faster than active polling. Coverage acknowledgements
             // and idle coordinator wakes alone must not create a registration
             // loop, and a plan that is polled by design is never retried.
-            monitor.configure(plans.values().map(|(plan, _, _)| plan.clone()).collect());
+            monitor.configure(plans.values().map(|(plan, ..)| plan.clone()).collect());
             let attempted = Instant::now();
             self.configured = plans
                 .into_iter()
-                .map(|(id, (plan, scan, _))| {
+                .map(|(id, (plan, scan, ..))| {
                     (
                         id,
                         ConfiguredWatch {

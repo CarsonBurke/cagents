@@ -8,14 +8,15 @@ use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::{
+    agent_execution::Lineage,
     candidates::{
         AuthorIdentity, Candidate, CandidateId, DiffStat, Event, EventKind, FeedbackDelivery,
         FeedbackReceipt, ListFilter, ListPage, ListState, State, TimelinePage,
     },
-    model::ChannelId,
+    model::{ChannelId, TerminalId},
 };
 
-use super::git::Observation;
+use super::{Reviewer, git::Observation};
 
 const SCHEMA_VERSION: u32 = 1;
 const OPEN: &str = "json_extract(record, '$.state') = 'Open'";
@@ -73,6 +74,8 @@ impl Store {
         if version(&db)? > SCHEMA_VERSION {
             return Err(newer());
         }
+        db.execute_batch("PRAGMA journal_mode=WAL;")
+            .map_err(database)?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(database)?;
@@ -130,13 +133,19 @@ impl Store {
                  head TEXT,
                  base TEXT,
                  stat TEXT NOT NULL
+             );
+             -- The feedback an agent sent. Any other is the person's.
+             CREATE TABLE IF NOT EXISTS candidate_feedback_agents (
+                 event INTEGER PRIMARY KEY REFERENCES events(sequence),
+                 lineage TEXT NOT NULL,
+                 session TEXT NOT NULL
              );",
         )
         .map_err(database)?;
         reopen_queued(&tx)?;
         super::item_store::migrate(&tx)?;
         tx.commit().map_err(database)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+        db.execute_batch("PRAGMA foreign_keys=ON;")
             .map_err(database)?;
         Ok(Self(db, 0))
     }
@@ -545,11 +554,33 @@ impl Store {
             .map_err(database)
     }
 
+    /// The agent that sent the feedback of the event `sequence`, or `None`
+    /// where the person did.
+    pub(super) fn feedback_agent(&self, sequence: i64) -> Result<Option<Reviewer>> {
+        feedback_agent(&self.0, sequence)
+    }
+
+    /// The agents that sent feedback among `events`, by its event.
+    pub(super) fn feedback_agents(&self, events: &[Event]) -> Result<HashMap<i64, Reviewer>> {
+        let mut agents = HashMap::new();
+        for event in events {
+            if matches!(event.kind, EventKind::Feedback { .. })
+                && let Some(agent) = self.feedback_agent(event.sequence)?
+            {
+                agents.insert(event.sequence, agent);
+            }
+        }
+        Ok(agents)
+    }
+
+    /// Records feedback before it is handed over, `by` an agent or the person.
+    /// The same again finds the first.
     pub(super) fn begin_feedback(
         &mut self,
         id: CandidateId,
         feedback_id: Uuid,
         kind: EventKind,
+        by: Option<Reviewer>,
     ) -> Result<Event> {
         let tx = self.0.transaction().map_err(database)?;
         let mut candidate = candidate(&tx, id)?;
@@ -575,15 +606,35 @@ impl Store {
             if let EventKind::Feedback { delivery, .. } = &mut comparable {
                 *delivery = FeedbackDelivery::Pending;
             }
-            return if owner == id.to_string() && comparable == kind {
+            let sender = feedback_agent(&tx, existing.sequence)?;
+            return if owner == id.to_string()
+                && comparable == kind
+                && sender.map(|agent| agent.lineage) == by.map(|agent| agent.lineage)
+            {
                 Ok(existing)
             } else {
                 Err("That feedback ID already names different feedback".into())
             };
         }
-        touch_seen(&mut candidate);
+        if by.is_some() {
+            touch(&mut candidate);
+        } else {
+            touch_seen(&mut candidate);
+        }
         let sequence = event(&tx, &candidate, &kind, None, Some(feedback_id))?
             .ok_or("The feedback event was not recorded")?;
+        if let Some(agent) = by {
+            tx.execute(
+                "INSERT INTO candidate_feedback_agents(event, lineage, session)
+                 VALUES (?1, ?2, ?3)",
+                params![
+                    sequence,
+                    agent.lineage.to_string(),
+                    agent.session.to_string()
+                ],
+            )
+            .map_err(database)?;
+        }
         save(&tx, &candidate)?;
         commit_change(tx, &mut self.1)?;
         Ok(Event {
@@ -609,11 +660,13 @@ impl Store {
         };
         if *previous != delivery {
             *previous = delivery.clone();
-            // Feedback that didn't arrive is news to whoever sent it.
+            // Feedback that didn't arrive is news to whoever sent it, and an
+            // agent's is news to the person.
             if matches!(
                 delivery,
                 FeedbackDelivery::Failed(_) | FeedbackDelivery::FailedToStart { .. }
-            ) {
+            ) || feedback_agent(&tx, written.sequence)?.is_some()
+            {
                 touch(&mut candidate);
             } else {
                 touch_seen(&mut candidate);
@@ -679,6 +732,28 @@ fn write_diff_stat(
     )
     .map(|updated| updated > 0)
     .map_err(database)
+}
+
+/// The agent that sent the feedback, or `None` for the person. One whose
+/// damaged IDs can't be read stays an agent nobody knows, so that it neither
+/// hides the timeline nor reads as the person's.
+fn feedback_agent(db: &Connection, sequence: i64) -> Result<Option<Reviewer>> {
+    let id = |id: String| {
+        id.parse()
+            .unwrap_or_else(|_| TerminalId::from_uuid(Uuid::nil()))
+    };
+    let agent = db
+        .prepare_cached("SELECT lineage, session FROM candidate_feedback_agents WHERE event=?1")
+        .map_err(database)?
+        .query_row([sequence], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .optional()
+        .map_err(database)?;
+    Ok(agent.map(|(lineage, session)| Reviewer {
+        lineage: Lineage(id(lineage)),
+        session: id(session),
+    }))
 }
 
 fn read_event(row: &Row<'_>) -> rusqlite::Result<Event> {

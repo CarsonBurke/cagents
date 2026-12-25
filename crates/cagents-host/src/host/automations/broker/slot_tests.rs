@@ -103,7 +103,7 @@ impl SlotFixture {
     }
 
     fn claim(&self, automation: &crate::automations::Automation, now: u64) -> Claimed {
-        let routed = self.handle.route(&self.host, automation.id, None);
+        let routed = self.handle.route(&self.host, automation.id, None, None);
         self.handle
             .claim_manual(
                 automation.id,
@@ -312,12 +312,19 @@ fn scheduler_ends_a_wait_for_a_slot_on_the_wake_after_a_pause_or_a_cancel() {
 
     // Pausing voids the run asked for before it: the next wake ends the wait,
     // with the slot still held and the timer not yet due.
-    fixture
-        .registry
-        .lock()
-        .unwrap()
-        .set_automation_enabled(paused.id, paused.revision, None, false, now)
-        .unwrap();
+    {
+        let next = crate::automations::Occurrence {
+            due_ms: now + 86_400_000,
+            local: "tomorrow".into(),
+        };
+        let mut registry = fixture.registry.lock().unwrap();
+        let enabled = registry
+            .set_automation_enabled(paused.id, paused.revision, Some(next), true, now)
+            .unwrap();
+        registry
+            .set_automation_enabled(paused.id, enabled.revision, None, false, now)
+            .unwrap();
+    }
     tick();
     let saved = fixture.saved(&skipped);
     assert_eq!(

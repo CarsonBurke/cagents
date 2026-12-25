@@ -640,6 +640,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Checkbox<'_, Message> 
     }
 }
 
+/// A checkbox's tile alone, for a control that is pressed as one itself. It
+/// takes the accent once checked, being someone's choice.
+pub(super) fn mark<'a, Message: Clone + 'a>(checked: bool) -> Element<'a, Message> {
+    Checkbox {
+        quiet: false,
+        ..Checkbox::new(checked).read_only()
+    }
+    .into()
+}
+
 impl<'a, Message: Clone + 'a> From<Checkbox<'a, Message>> for Element<'a, Message> {
     fn from(checkbox: Checkbox<'a, Message>) -> Self {
         Self::new(checkbox)

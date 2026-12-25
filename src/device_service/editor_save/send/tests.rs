@@ -12,6 +12,7 @@ fn write(content: String) -> FileWriteRequest {
             .unwrap(),
             content_hash: None,
         },
+        unless_read_only: false,
         content,
     }
 }
@@ -86,6 +87,50 @@ fn the_same_escape_heavy_text_is_chunked_or_refused_by_capability() {
         json_string_len("a\"\n\u{1}"),
         serde_json::to_string("a\"\n\u{1}").unwrap().len()
     );
+}
+
+#[test]
+fn a_save_in_parts_asks_about_a_read_only_file_before_the_first_part() {
+    use crate::repository::editor_file::FileFingerprint;
+    for read_only in [false, true] {
+        let mut request = write("x".repeat(3 * PART_BYTES));
+        request.unless_read_only = true;
+        let mut parts = 0;
+        let outcome = send(request, true, |operation| match operation {
+            Operation::Repository(_) => {
+                assert_eq!(parts, 0);
+                Ok(Reply::Repository(
+                    serde_json::to_string(&RepositoryReply::File(FileReadReply::Part {
+                        source: "notes.txt".into(),
+                        fingerprint: FileFingerprint {
+                            device: 1,
+                            inode: 2,
+                            length: 1,
+                            modified: 3,
+                            changed: 4,
+                        },
+                        revision: None,
+                        read_only,
+                        total: 1,
+                        bytes: vec![b'x'],
+                    }))
+                    .unwrap(),
+                ))
+            }
+            Operation::RepositorySave(Request::Finish) => Ok(saved()),
+            Operation::RepositorySave(_) => {
+                parts += 1;
+                Ok(Reply::RepositorySavePending)
+            }
+            _ => panic!("expected a save"),
+        })
+        .unwrap();
+        if read_only {
+            assert_eq!((outcome, parts), (FileWriteOutcome::ReadOnly, 0));
+        } else {
+            assert_eq!((outcome, parts), (FileWriteOutcome::Saved, 4));
+        }
+    }
 }
 
 #[test]

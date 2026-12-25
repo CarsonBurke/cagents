@@ -96,8 +96,7 @@ impl FromStr for Column {
             .find(|column| column.as_str() == normalized)
             .ok_or_else(|| {
                 format!(
-                    "unknown column `{value}`; expected one of {}",
-                    Self::ALL.map(Self::as_str).join(", ")
+                    "unknown column `{value}`; expected one of active, started (or in-progress), in-review, landed, stale"
                 )
             })
     }
@@ -791,6 +790,17 @@ impl Read {
             at_unix_ms,
             reader: u64::from_le_bytes(*prefix),
             checks_at_unix_ms: at_unix_ms,
+        }
+    }
+
+    /// This read as another process made it at `at`, in Unix seconds, with
+    /// the same credentials, and shared its answer.
+    pub fn shared_at(self, at: u64) -> Self {
+        let at_unix_ms = at.saturating_mul(1000);
+        Self {
+            at_unix_ms,
+            checks_at_unix_ms: at_unix_ms,
+            ..self
         }
     }
 }

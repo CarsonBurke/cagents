@@ -84,18 +84,30 @@ fn a_terminal_handoff_defers_pruning_until_its_resolved_id_is_reserved() {
     let proof = host.lock().unwrap().proof().clone();
     for initial in [None, Some("stale")] {
         let requested = session(Provider::Claude, initial);
-        let mut claim =
-            capacity::Reservation::new_with_source(&host, &requested, Some(&proof), None, None)
-                .unwrap();
+        let mut claim = capacity::Reservation::new_with_source(
+            &host,
+            &requested,
+            Some(&proof),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         assert!(hosted_transcript_sessions(&host).is_none());
 
         // Early failures release the fence without publishing any selector.
         drop(claim.take());
         assert!(hosted_transcript_sessions(&host).is_some());
 
-        let mut claim =
-            capacity::Reservation::new_with_source(&host, &requested, Some(&proof), None, None)
-                .unwrap();
+        let mut claim = capacity::Reservation::new_with_source(
+            &host,
+            &requested,
+            Some(&proof),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         assert!(hosted_transcript_sessions(&host).is_none());
         let mut resolved = requested;
         resolved.launch.session_id = Some("resolved".into());

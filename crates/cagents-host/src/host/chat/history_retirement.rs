@@ -78,7 +78,7 @@ pub(super) fn collect(host: &SharedHost) -> Result<(), String> {
     };
     // Legacy window inventories can take time to read. They and the first
     // transcript coverage check run without holding exclusive admission.
-    let model = crate::host::model::Registry::at(&model_path)?;
+    let model = crate::host::model::ReadonlyRegistry::open(&model_path)?;
     let sequence = model.saved_session_inventory_sequence()?;
     let saved = model.saved_session_inventory()?;
     for (id, execution) in candidates {

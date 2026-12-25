@@ -3,7 +3,7 @@
 //!
 //! The card leads with the pull request's bare state glyph (no tinted box, so
 //! it keeps full contrast on dark and light surfaces), its title, and compact
-//! icon actions to open it on GitHub or copy its link. Beneath the title sit
+//! icon actions to open it or copy its link. Beneath the title sit
 //! its repository, number and last-updated time, who opened it and its
 //! branches, then whether its checks pass, whether anyone approved it, whether
 //! it merges cleanly, its diff size and file count, and where in cagents it is
@@ -16,7 +16,7 @@
 use super::*;
 use crate::sidebar::{AttentionState, SidebarAction, attention_mark};
 use crate::ui_controls::{
-    ChecksSummary, Icon, ReferenceState, check_state_look, review_label, review_look,
+    ChecksSummary, Icon, ReferenceKind, ReferenceState, check_state_look, review_label, review_look,
 };
 use crate::work::{CheckOutcome, CheckState, IssueState, Relation};
 use cosmic::theme;
@@ -146,17 +146,33 @@ fn byline_text(card: &Card) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
 }
 
-/// Compact icon actions for opening on GitHub and copying the link.
+/// Compact icon actions for opening the pull request or issue and copying the link.
 fn actions(card: &Card) -> Element<'static, Message> {
     let mut buttons: Vec<Element<'static, Message>> = Vec::with_capacity(2);
     if let Ok(url) = Url::parse(&card.address) {
+        let (label, action) = match (
+            card.kind,
+            crate::github_identity::PullRequestKey::from_url(&card.address),
+        ) {
+            (ReferenceKind::PullRequest, Ok(key)) => (
+                "Open pull request",
+                pull_request_ui::Action::Open {
+                    repository: key.repository,
+                    number: key.number,
+                    url,
+                    changes: false,
+                },
+            ),
+            _ => (
+                "Open on GitHub",
+                pull_request_ui::Action::OpenInBrowser(url),
+            ),
+        };
         buttons.push(
-            crate::ui_controls::icon_button(Icon::PopOut, "Open on GitHub")
+            crate::ui_controls::icon_button(Icon::PopOut, label)
                 .id(control_id("open"))
                 .compact()
-                .on_press(Message::PullRequestUi(
-                    pull_request_ui::Action::OpenInBrowser(url),
-                ))
+                .on_press(Message::PullRequestUi(action))
                 .into(),
         );
     }
@@ -511,8 +527,8 @@ mod tests {
     use super::*;
     use crate::model::{CardId, ChannelId, ProjectId, WorktreeId};
     use crate::sidebar::AttentionSummary;
+    use crate::ui_controls::WorktreePullRequestState;
     use crate::ui_controls::accessibility_probe::headless_renderer;
-    use crate::ui_controls::{ReferenceKind, WorktreePullRequestState};
     use crate::work::Review;
     use iced::advanced::layout::{Layout, Limits};
     use iced::advanced::mouse;
@@ -629,7 +645,7 @@ mod tests {
         assert!(texts.iter().all(|text| text != "Open"));
 
         // Compact icon actions remain reachable by accessible name.
-        assert!(texts.iter().any(|text| text == "Open on GitHub"));
+        assert!(texts.iter().any(|text| text == "Open pull request"));
         assert!(texts.iter().any(|text| text == "Copy link"));
 
         // Status rows, author/branches, diff stat with file count, and cagents
@@ -686,12 +702,15 @@ mod tests {
     fn issue_states_sharing_a_glyph_are_named_in_metadata_without_a_chip() {
         let mut card = sample_card();
         card.kind = ReferenceKind::Issue;
+        card.address = "https://github.com/acme/widgets/issues/17539".into();
         card.state = Some(ReferenceState::Issue(IssueState::NotPlanned));
         assert!(
             meta_line(&card, 1_000 + 60_000)
                 .unwrap()
                 .contains("Not planned")
         );
+        let texts = accessible_texts(&card, 1_000 + 60_000);
+        assert!(texts.iter().any(|text| text == "Open on GitHub"));
 
         card.state = Some(ReferenceState::Issue(IssueState::Duplicate));
         assert!(

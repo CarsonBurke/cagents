@@ -77,7 +77,10 @@ impl Registry {
     }
 
     fn restore_update_floor_inner(&mut self, record: &mut Record) -> Result<(), String> {
-        let transaction = self.db.transaction().map_err(|e| e.to_string())?;
+        let transaction = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let mut changed = false;
         for saved in &record.presentations {
             if saved.restored {
@@ -108,6 +111,11 @@ impl Registry {
             }
             let mut view = super::views::read(&transaction, &saved.scope)?;
             if !view.retired.contains(&id) || view.panes.iter().any(|pane| pane.id == id) {
+                continue;
+            }
+            // The person reopened the conversation meanwhile. Its old pane
+            // would stand beside the new one, and take its messages.
+            if shown_as_successor(&transaction, saved.session.id)? {
                 continue;
             }
             if super::views::store::owner(&transaction, id)?.is_some()
@@ -146,6 +154,23 @@ impl Registry {
     }
 }
 
+/// Whether an open pane shows a session that went on from `session`.
+fn shown_as_successor(db: &Connection, session: TerminalId) -> Result<bool, String> {
+    db.query_row(
+        "WITH RECURSIVE later(id) AS (
+             SELECT successor FROM session_lineage_predecessors WHERE predecessor = ?1
+             UNION
+             SELECT p.successor FROM session_lineage_predecessors p
+             JOIN later ON p.predecessor = later.id
+         )
+         SELECT EXISTS(SELECT 1 FROM panes JOIN later ON panes.resource = later.id
+                       WHERE panes.kind IN ('chat', 'terminal'))",
+        [session.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
 pub(in crate::host) fn capture_presentations(record: &mut Record) -> Result<(), String> {
     let dirs = crate::instance::project_dirs()
         .ok_or_else(|| "the data directory is unavailable".to_owned())?;
@@ -156,8 +181,10 @@ fn capture_presentations_at(path: &Path, record: &mut Record) -> Result<(), Stri
     let registry = Registry {
         db: super::schema::open_readonly(path)?,
         path: path.to_owned(),
+        validated_schema_cookie: Default::default(),
         reserved_terminal_ids: Default::default(),
         stopping: false,
+        ended_providers: Default::default(),
         provisional_channels: Default::default(),
         concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
             crate::agent_execution::concurrency::DEFAULT_TOTAL,
@@ -165,6 +192,7 @@ fn capture_presentations_at(path: &Path, record: &mut Record) -> Result<(), Stri
         mail_posted: Default::default(),
         write_turn: super::super::lock::WriteTurn::for_database(path),
         unsynced: std::sync::Arc::new(super::late_sync::Unsynced::new(path)),
+        prompt_settled_generation: 0,
     };
     let snapshot = registry
         .db
@@ -225,6 +253,72 @@ fn prune_history(recovering: Option<&HostSessionProof>) {
     }
 }
 
+fn remember_card_sessions(referenced: &mut BTreeSet<TerminalId>, kind: &crate::model::CardKind) {
+    match kind {
+        crate::model::CardKind::Chat(session) => {
+            referenced.insert(session.id);
+            if let Some(terminal) = &session.terminal {
+                referenced.insert(terminal.id);
+            }
+        }
+        crate::model::CardKind::Terminal(session) => {
+            referenced.insert(session.id);
+        }
+        _ => (),
+    }
+}
+
+pub(super) fn session_inventory_from_db(
+    db: &Connection,
+    include_saved_conversations: bool,
+) -> Result<BTreeSet<TerminalId>, String> {
+    let mut referenced = agent_sessions(db, include_saved_conversations)?;
+    for view in super::views::occupied(db)? {
+        for pane in &view.panes {
+            remember_card_sessions(&mut referenced, &pane.kind);
+        }
+    }
+    Ok(referenced)
+}
+
+pub(super) fn append_window_database_sessions(
+    referenced: &mut BTreeSet<TerminalId>,
+    include_saved_conversations: bool,
+) -> Result<(), String> {
+    let mut budget = crate::persistence::MigrationInspectionBudget::new(
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    );
+    for path in crate::instance::window_database_paths().map_err(|error| error.to_string())? {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+        for pane in
+            crate::persistence::read_labeled_migration_sessions_with_budget(&path, &mut budget)
+                .map_err(|error| error.to_string())?
+        {
+            remember_card_sessions(referenced, &pane.kind);
+        }
+        if include_saved_conversations {
+            // Closed conversations still claim durable history. The
+            // resident reader and attention collectors use open claims.
+            referenced.extend(
+                crate::persistence::read_saved_chat_ids_with_budget(&path, &mut budget)
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn saved_session_inventory_sequence(db: &Connection) -> Result<u64, String> {
+    db.query_row("SELECT sequence FROM metadata WHERE key=0", [], |row| {
+        row.get(0)
+    })
+    .map_err(|error| error.to_string())
+}
+
 impl Registry {
     pub(in crate::host) fn saved_session_inventory(&self) -> Result<BTreeSet<TerminalId>, String> {
         self.session_inventory(false)
@@ -242,58 +336,13 @@ impl Registry {
         &self,
         include_saved_conversations: bool,
     ) -> Result<BTreeSet<TerminalId>, String> {
-        let mut referenced = agent_sessions(&self.db, include_saved_conversations)?;
-        let remember =
-            |referenced: &mut BTreeSet<TerminalId>, kind: &crate::model::CardKind| match kind {
-                crate::model::CardKind::Chat(session) => {
-                    referenced.insert(session.id);
-                    if let Some(terminal) = &session.terminal {
-                        referenced.insert(terminal.id);
-                    }
-                }
-                crate::model::CardKind::Terminal(session) => {
-                    referenced.insert(session.id);
-                }
-                _ => (),
-            };
-        for view in super::views::occupied(&self.db)? {
-            for pane in &view.panes {
-                remember(&mut referenced, &pane.kind);
-            }
-        }
-        let mut budget = crate::persistence::MigrationInspectionBudget::new(
-            std::time::Instant::now() + std::time::Duration::from_secs(30),
-        );
-        for path in crate::instance::window_database_paths().map_err(|error| error.to_string())? {
-            match std::fs::symlink_metadata(&path) {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.to_string()),
-            }
-            for pane in
-                crate::persistence::read_labeled_migration_sessions_with_budget(&path, &mut budget)
-                    .map_err(|error| error.to_string())?
-            {
-                remember(&mut referenced, &pane.kind);
-            }
-            if include_saved_conversations {
-                // Closed conversations still claim durable history. The
-                // resident reader and attention collectors use open claims.
-                referenced.extend(
-                    crate::persistence::read_saved_chat_ids_with_budget(&path, &mut budget)
-                        .map_err(|error| error.to_string())?,
-                );
-            }
-        }
+        let mut referenced = session_inventory_from_db(&self.db, include_saved_conversations)?;
+        append_window_database_sessions(&mut referenced, include_saved_conversations)?;
         Ok(referenced)
     }
 
     pub(in crate::host) fn saved_session_inventory_sequence(&self) -> Result<u64, String> {
-        self.db
-            .query_row("SELECT sequence FROM metadata WHERE key=0", [], |row| {
-                row.get(0)
-            })
-            .map_err(|error| error.to_string())
+        saved_session_inventory_sequence(&self.db)
     }
 
     pub(in crate::host) fn has_closed_session_for_attention(
@@ -370,9 +419,7 @@ mod tests {
     fn fixture() -> (Registry, Record, Agent) {
         let mut db = Connection::open_in_memory().unwrap();
         let tx = db.transaction().unwrap();
-        super::super::migrate_through(&tx, 0, SCHEMA_VERSION).unwrap();
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .unwrap();
+        super::super::schema::create(&tx).unwrap();
         tx.commit().unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         super::super::execution_deltas::install(&db).unwrap();
@@ -477,8 +524,10 @@ mod tests {
             Registry {
                 db,
                 path: PathBuf::new(),
+                validated_schema_cookie: Default::default(),
                 reserved_terminal_ids: Default::default(),
                 stopping: false,
+                ended_providers: Default::default(),
                 provisional_channels: Default::default(),
                 concurrency: std::sync::Arc::new(
                     crate::agent_execution::concurrency::Setting::fixed(
@@ -490,6 +539,7 @@ mod tests {
                 unsynced: std::sync::Arc::new(super::super::late_sync::Unsynced::new(
                     &PathBuf::new(),
                 )),
+                prompt_settled_generation: 0,
             },
             Record::new(proof, vec![session], vec![]),
             agent,
@@ -1136,6 +1186,39 @@ mod tests {
             .query_row("SELECT closed FROM agents", [], |row| row.get(0))
             .unwrap();
         assert!(closed, "later actual closes must not be undone");
+    }
+
+    #[test]
+    fn a_chat_reopened_since_its_close_does_not_get_its_old_pane_back() {
+        let (mut registry, mut record, agent) = fixture();
+        registry.capture_update_floor(&mut record).unwrap();
+        close_presentation(&registry, &agent);
+        // Reopened twice, so that its pane shows no direct successor.
+        let mut reopened = record.chats[0].clone();
+        for _ in 0..2 {
+            let before = reopened.id;
+            reopened.id = TerminalId::new();
+            drop(
+                registry
+                    .succeed(reopened.id, before, None, |_| false)
+                    .unwrap(),
+            );
+        }
+        let mut view = super::super::views::read(&registry.db, &agent.placement).unwrap();
+        let mut pane = record.presentations[0].pane.clone();
+        pane.id = CardId::new();
+        pane.kind = CardKind::Chat(reopened);
+        view.panes.push(pane);
+        view.revision = super::super::views::store::next_revision(&registry.db).unwrap();
+        store_view(&registry.db, &view);
+
+        registry.restore_update_floor_inner(&mut record).unwrap();
+        assert_eq!(
+            super::super::views::read(&registry.db, &agent.placement).unwrap(),
+            view
+        );
+        assert!(registry.agent(agent.id).unwrap().closed);
+        assert!(record.presentations[0].restored, "it is not tried again");
     }
 
     #[test]
