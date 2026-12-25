@@ -1993,23 +1993,40 @@ fn one_window_veto_cancels_every_prepared_window_before_any_close() {
     }
 }
 
-/// Answers each window's `update-prepare` as listed, or hangs up on `None`,
-/// then says what an update hears and what each window was asked.
-fn update_heard(windows: &[(&str, Option<&str>)]) -> (io::Error, Vec<String>) {
+#[test]
+fn a_window_that_isnt_ready_is_asked_again_and_one_that_closes_is_left_out() {
     let runtime = tempdir().unwrap();
-    let asked = std::sync::Mutex::new(Vec::new());
+    let lock = owned_lock(
+        &runtime
+            .path()
+            .join(format!("{APPLICATION_LOCK_FILE}.update")),
+        libc::LOCK_EX | libc::LOCK_NB,
+    )
+    .unwrap();
+    let legacy = owned_lock(&runtime.path().join(APPLICATION_LOCK_FILE), libc::LOCK_SH).unwrap();
+    let mut workers = Vec::new();
+    for (slot, answers) in [
+        (PRIMARY_WINDOW, vec!["error: Close the dialog.", "ok", "ok"]),
+        ("window-2", vec!["error: Close the dialog."]),
+    ] {
+        let lease = owned_lock(&runtime.path().join(slot_lock_name(slot)), libc::LOCK_EX).unwrap();
+        let listener =
+            crate::descriptor::bind(runtime.path().join(slot_socket_name(slot))).unwrap();
+        workers.push(std::thread::spawn(move || {
+            let mut actions = Vec::new();
+            for answer in answers {
+                let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+                actions.push(read_capped_line(&stream).unwrap());
+                writeln!(&stream, "{answer}").unwrap();
+            }
+            drop(listener);
+            drop(lease);
+            actions
+        }));
+    }
     let mut guard = UiUpdateGuard {
-        lock: Some(
-            owned_lock(
-                &runtime
-                    .path()
-                    .join(format!("{APPLICATION_LOCK_FILE}.update")),
-                libc::LOCK_EX | libc::LOCK_NB,
-            )
-            .unwrap(),
-        ),
-        _legacy_fence: owned_lock(&runtime.path().join(APPLICATION_LOCK_FILE), libc::LOCK_SH)
-            .unwrap(),
+        lock: Some(lock),
+        _legacy_fence: legacy,
         runtime: runtime.path().into(),
         prepared: Vec::new(),
         closed: Vec::new(),
@@ -2017,77 +2034,25 @@ fn update_heard(windows: &[(&str, Option<&str>)]) -> (io::Error, Vec<String>) {
         fallback_executable: None,
         restore_policy: WindowRestorePolicy::Ordinary,
     };
-    let refused = std::thread::scope(|scope| {
-        for &(slot, answer) in windows {
-            let lease =
-                owned_lock(&runtime.path().join(slot_lock_name(slot)), libc::LOCK_EX).unwrap();
-            let listener =
-                crate::descriptor::bind(runtime.path().join(slot_socket_name(slot))).unwrap();
-            let asked = &asked;
-            scope.spawn(move || {
-                let _lease = lease;
-                for _ in 0..2 {
-                    let (stream, _) = crate::descriptor::accept(&listener).unwrap();
-                    let action = read_capped_line(&stream).unwrap();
-                    let answer = if action == "update-prepare" {
-                        answer
-                    } else {
-                        Some("ok")
-                    };
-                    asked.lock().unwrap().push(format!("{slot} {action}"));
-                    if let Some(answer) = answer {
-                        writeln!(&stream, "{answer}").unwrap();
-                    }
-                }
-            });
-        }
-        let refused = guard.prepare_windows(Duration::from_secs(5)).unwrap_err();
-        assert!(guard.prepared.is_empty(), "every window was released");
-        refused
-    });
-    (refused, asked.into_inner().unwrap())
-}
-
-#[test]
-fn an_update_a_window_refuses_still_hears_the_others() {
-    let (refused, asked) = update_heard(&[
-        (PRIMARY_WINDOW, Some("ok")),
-        ("window-2", Some("error: unsaved editor")),
-        ("window-3", Some("ok")),
-        ("window-4", Some("error: an open dialog")),
-    ]);
+    let mut reasons = Vec::new();
+    let slots = guard
+        .prepare_windows_waiting(Duration::from_secs(10), |reason| {
+            reasons.push(reason.to_owned());
+            Ok::<_, io::Error>(())
+        })
+        .unwrap();
+    assert_eq!(slots, [PRIMARY_WINDOW]);
+    assert_eq!(reasons, ["Close the dialog."; 2]);
+    drop(guard);
+    let asked = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect::<Vec<_>>();
     assert_eq!(
-        refused.to_string(),
-        "window window-2: unsaved editor\nwindow window-4: an open dialog"
+        asked[0],
+        ["update-prepare", "update-prepare", "update-cancel"]
     );
-    assert_eq!(
-        asked,
-        [
-            "primary update-prepare",
-            "window-2 update-prepare",
-            "primary update-cancel",
-            "window-2 update-cancel",
-            "window-3 update-prepare",
-            "window-3 update-cancel",
-            "window-4 update-prepare",
-            "window-4 update-cancel",
-        ]
-    );
-}
-
-#[test]
-fn a_window_that_hangs_up_does_not_silence_the_others() {
-    let (refused, _) = update_heard(&[
-        (PRIMARY_WINDOW, None),
-        ("window-2", Some("error: unsaved editor")),
-    ]);
-    assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
-    assert!(
-        refused
-            .to_string()
-            .ends_with("\nwindow window-2: unsaved editor"),
-        "{refused}"
-    );
+    assert_eq!(asked[1], ["update-prepare"]);
 }
 
 #[test]

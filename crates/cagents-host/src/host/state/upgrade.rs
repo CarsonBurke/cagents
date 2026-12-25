@@ -2690,19 +2690,19 @@ pub(super) fn deliberate_close_evidence(
 /// withdrawn, so anything that later loses it is a loss. So is one whose stop
 /// was still unconfirmed when the attempt returned: should it stop after
 /// all, the update reports it missing rather than risk hiding a loss.
-pub(in crate::host) struct DeliberateClose<'a> {
-    host: &'a SharedHost,
+pub(in crate::host) struct DeliberateClose {
+    host: SharedHost,
     id: TerminalId,
     recorded: bool,
 }
 
-impl<'a> DeliberateClose<'a> {
+impl DeliberateClose {
     /// Records the close, when an update handed this daemon the
     /// conversation. Failing to write that record, the caller leaves it
     /// running. Evidence that can't be read accounts for nothing either way,
     /// so it does not hold the close back.
     pub(in crate::host) fn record(
-        host: &'a SharedHost,
+        host: &SharedHost,
         id: TerminalId,
         reason: crate::upgrade::handoff::CloseReason,
     ) -> Result<Self, String> {
@@ -2717,7 +2717,11 @@ impl<'a> DeliberateClose<'a> {
             Some(store) => store.record_retired(id, host.proof(), reason)?,
             None => false,
         };
-        Ok(Self { host, id, recorded })
+        Ok(Self {
+            host: host.clone(),
+            id,
+            recorded,
+        })
     }
 
     /// Keeps the retired record in place when a remote stop attempt returned
@@ -2824,7 +2828,7 @@ pub(in crate::host) fn forget_deliberate_close_for_reopened(
     }
 }
 
-impl Drop for DeliberateClose<'_> {
+impl Drop for DeliberateClose {
     fn drop(&mut self) {
         if !self.recorded {
             return;
@@ -2841,7 +2845,7 @@ impl Drop for DeliberateClose<'_> {
         if !running {
             return;
         }
-        forget_deliberate_close(self.host, self.id);
+        forget_deliberate_close(&self.host, self.id);
     }
 }
 

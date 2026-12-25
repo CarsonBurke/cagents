@@ -736,7 +736,7 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
 
 #[test]
 fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
-    const UNSAVED: &str = "Return to terminal is not saved";
+    const UNSAVED: &str = "A chat's move to a terminal is not saved";
     let flush_failed = || Message::TerminalHandoffsCommitted {
         result: Err("session flush: refused".into()),
     };
@@ -1745,6 +1745,16 @@ fn an_update_waits_for_automation_and_command_drafts() {
         answer.contains("automation has unsaved changes"),
         "{answer}"
     );
+    // The update asks twice a second; the window says it once.
+    let answer = prepare(&mut app).expect("the update hears it again");
+    assert!(answer.starts_with("error:"), "{answer}");
+    let waiting = app
+        .notices
+        .recent()
+        .filter(|entry| entry.notice.key == Some(NoticeKey::UpdateWaiting))
+        .map(|entry| entry.repeats)
+        .collect::<Vec<_>>();
+    assert_eq!(waiting, [1]);
     assert!(app.automation_ui.discard_draft_before_close());
 
     let pane = |action| Message::Commands(command_ui::Action::Pane(action));
@@ -7740,6 +7750,58 @@ fn a_terminal_whose_connection_ended_raises_no_visibility_notice() {
         "{:?}",
         app.status.as_ref().map(|notice| &notice.message)
     );
+}
+
+/// Hiding the panes for another strip hides every terminal still shown,
+/// whether or not the strip counts it as on screen, as the switcher's preview
+/// isn't, and leaves one already hidden as it was. Showing the strip
+/// again shows only its own pane.
+#[test]
+fn hiding_for_another_strip_hides_every_terminal_still_shown() {
+    use crate::terminal_ipc::TerminalVisibility;
+
+    let (mut app, on_screen, directory) = live_agent_app("sh");
+    let mut others = Vec::new();
+    for _ in 0..2 {
+        let state = terminal_card_state();
+        let card = state.id;
+        let CardKind::Terminal(session) = &state.kind else {
+            unreachable!();
+        };
+        app.cards.insert(
+            card,
+            CardRuntime::Terminal(unconnected_surface(directory.path(), session.id)),
+        );
+        Arc::make_mut(&mut app.durable).cards.push(state);
+        others.push(card);
+    }
+    app.index_cards();
+    app.register_presence(on_screen, Exposure::Visible, Residency::Hot);
+    let [previewed, hidden] = others[..] else {
+        unreachable!();
+    };
+    let Some(CardRuntime::Terminal(surface)) = app.cards.get(&hidden) else {
+        unreachable!();
+    };
+    surface.hide().unwrap();
+    for card in [on_screen, previewed] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Visible);
+    }
+
+    app.apply_workspace_surface_visibility(false);
+    for card in [on_screen, previewed, hidden] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Hidden);
+    }
+    assert!(app.status.is_none());
+
+    app.apply_workspace_surface_visibility(true);
+    assert_eq!(
+        surface_visibility(&app, on_screen),
+        TerminalVisibility::Visible
+    );
+    for card in [previewed, hidden] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Hidden);
+    }
 }
 
 /// A visibility failure names the same pane however the runtimes happen
@@ -16147,16 +16209,47 @@ impl<'a> Keyboard<'a> {
         (messages, heard)
     }
 
-    /// Clicks `control`.
-    pub(super) fn click(&mut self, control: &widget::Id) {
-        use cosmic::iced::mouse;
+    fn center_of(&mut self, control: &widget::Id) -> iced::Point {
         let mut bounds = FocusableBounds(HashMap::new());
         self.window(|ui, renderer| ui.operate(renderer, &mut bounds));
-        let at = bounds
+        bounds
             .0
             .get(&control.to_string())
             .unwrap_or_else(|| panic!("{control} is in the window"))
-            .center();
+            .center()
+    }
+
+    /// Drags `control` right by `by`, doing `held` before letting go.
+    pub(super) fn drag(&mut self, control: &widget::Id, by: f32, held: impl FnOnce(&mut Self)) {
+        use cosmic::iced::mouse;
+        let at = self.center_of(control);
+        let to = iced::Point::new(at.x + by, at.y);
+        for (event, at) in [
+            (mouse::Event::CursorMoved { position: at }, at),
+            (mouse::Event::ButtonPressed(mouse::Button::Left), at),
+            (mouse::Event::CursorMoved { position: to }, to),
+        ] {
+            self.point(event, at);
+        }
+        held(self);
+        self.point(mouse::Event::ButtonReleased(mouse::Button::Left), to);
+    }
+
+    /// Delivers `event` with the pointer at `at`, and applies what comes of it.
+    fn point(&mut self, event: iced::mouse::Event, at: iced::Point) {
+        let (messages, _) = self.events(
+            &[iced::Event::Mouse(event)],
+            iced::mouse::Cursor::Available(at),
+        );
+        for message in messages {
+            self.update(message);
+        }
+    }
+
+    /// Clicks `control`.
+    pub(super) fn click(&mut self, control: &widget::Id) {
+        use cosmic::iced::mouse;
+        let at = self.center_of(control);
         let landing = self.app.has_landing();
         let (messages, _) = self.events(
             &[

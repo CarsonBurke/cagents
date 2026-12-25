@@ -115,15 +115,17 @@ pub const STARTUP_ERROR_MODE: &str = "--startup-error";
 pub const STARTUP_UPDATE_MODE: &str = "--startup-update";
 pub const STARTUP_WAIT_MODE: &str = "--startup-wait";
 pub const RENDER_PAGE_MODE: &str = "--internal-render-page";
+pub const RENDER_DIAGRAM_MODE: &str = "--internal-render-diagram";
 /// A device window that could not reopen explains why and tries again.
 pub const DEVICE_RECONNECT_MODE: &str = "--device-reconnect";
 #[cfg(target_os = "linux")]
-const HELPER_MODES: [&str; 6] = [
+const HELPER_MODES: [&str; 7] = [
     CONFIRM_DAEMON_STOP_MODE,
     STARTUP_ERROR_MODE,
     STARTUP_UPDATE_MODE,
     STARTUP_WAIT_MODE,
     RENDER_PAGE_MODE,
+    RENDER_DIAGRAM_MODE,
     DEVICE_RECONNECT_MODE,
 ];
 const LEASE_MARKER_FILE: &str = ".cagents-ui-lease-v1";
@@ -476,22 +478,25 @@ pub fn daemon_had_no_disk_space(error: &(dyn std::error::Error + 'static)) -> bo
     use std::os::unix::ffi::OsStrExt;
     /// What a new daemon writes takes more than this.
     const NEEDED_BYTES: u64 = 1024 * 1024;
-    let mut current = Some(error);
-    let ended = loop {
-        let Some(error) = current else { break false };
-        if matches!(
-            error.downcast_ref(),
-            Some(crate::terminal::HostedTerminalStartError::HostExited { .. })
-        ) {
-            break true;
-        }
-        current = error.source();
-    };
-    ended
+    daemon_ended_while_starting(error)
         && project_dirs()
             .and_then(|dirs| std::ffi::CString::new(dirs.data_dir().as_os_str().as_bytes()).ok())
             .and_then(|path| crate::device_stats::block_counts(&path))
             .is_some_and(|(unit, _, _, available)| available.saturating_mul(unit) < NEEDED_BYTES)
+}
+
+/// Whether `error` is a daemon that ended while it started, including one
+/// taken to have ended over an interrupted update: a full disk may be why
+/// instead, and has to be dealt with first either way.
+#[cfg(feature = "ui")]
+fn daemon_ended_while_starting(error: &(dyn std::error::Error + 'static)) -> bool {
+    use crate::terminal::HostedTerminalStartError::{HostExited, UpdateInterrupted};
+    std::iter::successors(Some(error), |&error| error.source()).any(|error| {
+        matches!(
+            error.downcast_ref(),
+            Some(HostExited { .. } | UpdateInterrupted)
+        )
+    })
 }
 
 fn caused_by<T: std::error::Error + 'static>(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -3447,6 +3452,26 @@ mod tests;
 #[cfg(all(test, feature = "ui"))]
 mod startup_update_tests {
     use super::*;
+
+    /// A daemon that ends on a full disk with an interrupted update's
+    /// checkpoint in place is named for the update, and still counts as one
+    /// the disk may have stopped.
+    #[test]
+    fn an_interrupted_update_does_not_rule_out_a_full_disk() {
+        use crate::terminal::HostedTerminalStartError;
+
+        let exited = HostedTerminalStartError::HostExited {
+            path: "daemon.sock".into(),
+            status: std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+        };
+        assert!(daemon_ended_while_starting(&exited));
+        assert!(daemon_ended_while_starting(
+            &HostedTerminalStartError::UpdateInterrupted
+        ));
+        assert!(!daemon_ended_while_starting(
+            &HostedTerminalStartError::HostStartup("not found".into())
+        ));
+    }
 
     /// Only the first window, here or on a device, opens again by itself: a
     /// second one and a device's fresh ones don't.

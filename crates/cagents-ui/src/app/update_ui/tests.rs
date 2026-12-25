@@ -499,18 +499,13 @@ fn a_failure_told_in_the_machinerys_words_is_said_plainly() {
 fn a_refusal_that_names_what_would_be_lost_is_said_in_full() {
     use crate::app::workspace_model_sync::CLOSE_TO_UPDATE;
     let refusal = |names: &str| {
-        format!("window primary: These changes would be lost: {names}. {CLOSE_TO_UPDATE}")
+        format!("A window isn't ready. These changes would be lost: {names}. {CLOSE_TO_UPDATE}")
     };
     let long = format!("deleting the channel “{}”", "Parser ".repeat(40));
-    let both = format!(
-        "{}\n{}",
-        refusal(&long),
-        refusal("naming a channel “keep the checkpoint; window-2: /tmp”")
-    );
     for raw in [
         refusal("naming a channel “Fix daemon socket”"),
+        refusal("naming a channel “keep the checkpoint; window-2: /tmp”"),
         refusal(&long),
-        both,
     ] {
         let failure = notice::present_update_failure(&failed_job(&raw));
         assert_eq!(failure.notice.message, format!("Update failed: {raw}"));
@@ -1273,6 +1268,23 @@ fn a_wait_for_background_tasks_says_nothing_is_interrupted_yet() {
     assert!(details.contains("Index — Waits for tasks"), "{details}");
     assert!(
         details.contains("Nothing is interrupted until the background tasks"),
+        "{details}"
+    );
+}
+
+/// The list and the copied details say a crashed chat already stopped, not
+/// that the update restarts it.
+#[test]
+fn a_chat_whose_provider_already_stopped_says_so_in_the_details() {
+    use crate::update::impact::{Disposition, SessionCause};
+
+    let mut chat = session("Code review", Disposition::Resumes);
+    chat.reason = SessionCause::ProviderEnded;
+    let details = preview_details(&daemon_preview(vec![chat]).preview);
+    assert!(
+        details.contains(
+            "Code review — Already stopped\nIts provider already stopped. The saved chat is kept.\n"
+        ),
         "{details}"
     );
 }
