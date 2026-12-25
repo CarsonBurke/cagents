@@ -179,7 +179,7 @@ impl Listing {
                 };
                 assert!(
                     matches!(&scope, agent_execution::directory::Scope::Containing(path) if path.is_absolute())
-                        || matches!(self, Self::AutomationSessions)
+                        || matches!(self, Self::Sessions | Self::AutomationSessions)
                             && scope == agent_execution::directory::Scope::All
                 );
                 let mut sessions = if matches!(self, Self::AccountSessions) {
@@ -1440,6 +1440,65 @@ fn session_listings_report_compact_rows_and_selected_fields() {
             "context": {"tokens": 42_000, "budget": 168_000, "used_fraction": 0.25}
         }]})
     );
+}
+
+/// Where no other computer is linked, `ls` and `ls --all` print exactly
+/// what they did before a listing could show another computer's sessions: no
+/// column, line or key is added for one.
+#[test]
+fn session_listings_without_linked_devices_name_no_device() {
+    // One listing, one project: `--all` differs only in what it asks for.
+    for extra in [&[][..], &["--all"]] {
+        // Without `--all` the daemon says it widened to every project.
+        let scope = if extra.is_empty() {
+            "(project Fixture at /fixture; not run in an open project, so listing all of them)"
+        } else {
+            "(project Fixture at /fixture)"
+        };
+        let human = output_with(Listing::Sessions, true, false, extra);
+        assert_eq!(
+            human.trim_end_matches('\n'),
+            [
+                "SESSION   PROVIDER  STATE    CONTEXT",
+                "00000000  claude    working  \"Fixture session\"; no pane",
+                scope,
+                "hint: `cagents --device local transcript SESSION` reads one; `cagents --device local send SESSION MESSAGE` messages one;",
+                "      `cagents --device local work show 123` says who holds pull request 123;",
+                "      `cagents --device local channel move SESSION --to CHANNEL` shows one with no pane in a channel",
+            ]
+            .join("\n"),
+            "{extra:?}"
+        );
+        let json = output_with(Listing::Sessions, true, true, extra);
+        assert_eq!(
+            json.trim_end_matches('\n'),
+            serde_json::json!({
+                "ok": true,
+                "command": "sessions",
+                "data": {
+                    "scope": "all",
+                    "sessions": [{
+                        "id": "00000000-0000-4000-8000-000000000001",
+                        "provider": "claude",
+                        "state": "working",
+                        "title": "Fixture session",
+                        "project": "Fixture",
+                        "directory": "/fixture",
+                        "no_pane": true,
+                        "context": {"tokens": 42_000, "budget": 168_000, "used_fraction": 0.25}
+                    }]
+                }
+            })
+            .to_string(),
+            "{extra:?}"
+        );
+        let empty = output_with(Listing::Sessions, false, false, extra);
+        assert_eq!(
+            empty.lines().next(),
+            Some("No live chats or terminals"),
+            "{empty}"
+        );
+    }
 }
 
 /// The CLI lists every session the daemon sends, a built-in automation's
