@@ -229,6 +229,40 @@ fn editing_saves_against_the_revision_read_and_reopens_unchanged() {
     assert_eq!((id, revision), (Uuid::from_u128(7), 4));
 }
 
+/// A command saved elsewhere meanwhile isn't replaced unasked, but the next
+/// save does it, with what was written still there.
+#[test]
+fn an_edit_of_a_command_changed_elsewhere_can_be_saved_again() {
+    let mut state = State::default();
+    open(&mut state, command("Review PR", 3));
+    state.update(Action::Edit);
+    type_name(&mut state, "Mine");
+    let save = state.update(Action::Save);
+    let Some(&Request::Edit { request: first, .. }) = requested(&save) else {
+        panic!("an edit saves as an edit");
+    };
+    let read = reply(
+        &mut state,
+        save,
+        Response::Refused(RunError::CommandChanged {
+            current_revision: 4,
+        }),
+    );
+    assert!(matches!(requested(&read), Some(Request::Show { .. })));
+    reply(
+        &mut state,
+        read,
+        Response::Command(Box::new(command("Theirs", 4))),
+    );
+    assert_eq!(state.error.as_deref(), Some(CHANGED_ELSEWHERE));
+    assert!(state.has_draft());
+    assert!(matches!(
+        sent(state.update(Action::Save)),
+        Request::Edit { request, revision: 4, definition, .. }
+            if request != first && definition.name == "Mine"
+    ));
+}
+
 #[test]
 fn a_late_reply_to_an_earlier_choice_is_ignored() {
     let mut state = State::default();
