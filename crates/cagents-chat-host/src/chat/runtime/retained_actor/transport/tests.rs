@@ -5091,11 +5091,18 @@ fn resident_scheduled_turn_defaults_to_none_for_older_helpers_and_round_trips() 
 
     let mut older = serde_json::to_value(&state).unwrap();
     older.as_object_mut().unwrap().remove("scheduled_turn");
+    assert!(older.get("turn_outcome").is_none());
     let decoded_older: Resident = serde_json::from_value(older).unwrap();
     assert_eq!(decoded_older.scheduled_turn, None);
+    assert_eq!(decoded_older.turn_outcome, None);
 
     state.scheduled_turn = Some(true);
+    state.turn_outcome = Some(crate::notifications::Kind::Failed);
     let encoded = serde_json::to_value(&state).unwrap();
     let decoded: Resident = serde_json::from_value(encoded).unwrap();
     assert_eq!(decoded.scheduled_turn, Some(true));
+    assert_eq!(
+        decoded.turn_outcome,
+        Some(crate::notifications::Kind::Failed)
+    );
 }

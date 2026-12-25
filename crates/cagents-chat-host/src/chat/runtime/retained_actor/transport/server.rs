@@ -388,6 +388,7 @@ impl Server {
         let generation = state.generation;
         let turn_generation = state.turn_generation;
         let scheduled_turn = state.scheduled_turn;
+        let turn_outcome = state.turn_outcome;
         let parent_turn = super::super::super::active_parent_turn(&state).is_some();
         let ended_turn = state.ended_turn;
         let exited = state.exited;
@@ -517,6 +518,7 @@ impl Server {
             schedule,
             stops_schedule,
             scheduled_turn: Some(scheduled_turn),
+            turn_outcome,
             parent_turn: Some(parent_turn),
             stops_one_turn: true,
             ended_turn,

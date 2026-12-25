@@ -247,7 +247,8 @@ struct Loop {
     after: u64,
     /// How many of the loop's turns in a row its provider cut short.
     failures: u32,
-    /// When the wakeup was set for again, once the turn was cut short.
+    /// When the wakeup was set for again, once the turn was cut short or its
+    /// conversation refused it.
     again: Option<u64>,
 }
 
@@ -638,14 +639,19 @@ impl Handle {
                 Fired::Waits | Fired::Stopped => {}
                 Fired::Refused { error, handed_over } => {
                     tracing::debug!(chat = %chat.id, %error, "a conversation refused a scheduled run");
-                    if handed_over
-                        && let Some(firing) = work.firing.remove(&due.lineage)
-                        && let Some(held) = work.held.get_mut(&due.lineage)
-                    {
-                        // A Stop meanwhile held the run's turn, which won't come.
-                        held.release_starting(firing.turn);
-                        if held.is_empty() {
-                            work.held.remove(&due.lineage);
+                    if handed_over && let Some(firing) = work.firing.remove(&due.lineage) {
+                        if let Item::Wakeup(at) = due.item
+                            && let Some(turn) = work.loops.get_mut(&due.lineage)
+                        {
+                            // Still set for when it was, and handed over again.
+                            turn.again = Some(at);
+                        }
+                        if let Some(held) = work.held.get_mut(&due.lineage) {
+                            // A Stop meanwhile held the run's turn, which won't come.
+                            held.release_starting(firing.turn);
+                            if held.is_empty() {
+                                work.held.remove(&due.lineage);
+                            }
                         }
                     }
                     work.run_refused.insert(chat.id, now + REFUSAL_BACKOFF_MS);
@@ -760,19 +766,25 @@ impl Handle {
             if state.generation <= turn.after || state.scheduled == Some(false) {
                 return firing.contains_key(lineage);
             }
-            if state.running {
-                return true;
+            // What a turn that went on met on its way is no reason to run it
+            // again: only its outcome says that it failed.
+            let failed = match state.outcome {
+                None => return true,
+                Some(outcome) => outcome == crate::notifications::Kind::Failed,
+            };
+            if !failed || next.is_some() {
+                return false;
             }
+            // Its error can follow the rest of what ended it.
+            let Some(failure) = chat.handle.failure().filter(|_| !state.running) else {
+                return true;
+            };
             turn.failures += 1;
-            let wait = next
-                .is_none()
-                .then(|| {
-                    let provider = *providers.get(&chat.id)?;
-                    Cause::of_failure(provider, &chat.handle.failure()?)?
-                        .tried_again_after(turn.failures)
-                })
-                .flatten();
-            let Some(wait) = wait else {
+            let Some(wait) = providers
+                .get(&chat.id)
+                .and_then(|provider| Cause::of_failure(*provider, &failure))
+                .and_then(|cause| cause.tried_again_after(turn.failures))
+            else {
                 return false;
             };
             let at = now.saturating_add(wait);
@@ -1169,10 +1181,13 @@ impl Work {
     /// Notes that `due` is handed over after turn `after` of its conversation;
     /// see [`Self::loops`].
     fn loop_turn(&mut self, due: &Due, after: u64) {
-        let last = self.loops.remove(&due.lineage);
         let Item::Wakeup(at) = due.item else {
+            // A job's turn between two of the loop's leaves what is set again.
+            self.loops
+                .retain(|lineage, turn| *lineage != due.lineage || turn.again.is_some());
             return;
         };
+        let last = self.loops.remove(&due.lineage);
         let Some(wakeup) = self
             .schedules
             .get(&due.lineage)
