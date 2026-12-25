@@ -1517,7 +1517,7 @@ impl Cagents {
                         // in what may be another window.
                         let message = format!("An update is waiting for this window. {reason}");
                         if !self.notices.says(NoticeKey::UpdateWaiting, &message) {
-                            self.status = Some(
+                            self.report_notice(
                                 TransientNotice::warning(Raised::Asked, message)
                                     .with_key(NoticeKey::UpdateWaiting),
                             );
