@@ -43,6 +43,7 @@ fn sessions_wide(
         again: &format!("{program} ls"),
         widened: false,
         answerers_left_out: 0,
+        none: "No live chats or terminals",
     };
     sessions_human(directory, placement, &listing, WIDE, now)
 }
@@ -203,6 +204,7 @@ fn a_large_state_lists_in_a_bounded_page() {
         again: "cagents ls",
         widened: true,
         answerers_left_out: 0,
+        none: "No live chats or terminals",
     };
     let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
     let (lines, bytes) = size(&human);
@@ -310,6 +312,7 @@ fn long_account_labels_give_way_beside_a_shells_whole_id() {
         again: "cagents ls",
         widened: true,
         answerers_left_out: 0,
+        none: "No live chats or terminals",
     };
     let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
     assert!(
@@ -400,7 +403,15 @@ fn whoami_and_a_channel_list_in_a_bounded_page() {
         caller: None,
         sessions: directory.sessions,
     };
-    let human = members_human(&members, 0, "cagents", "cagents ls --channel", bounds, now);
+    let human = members_human(
+        &members,
+        0,
+        Default::default(),
+        "cagents",
+        "cagents ls --channel",
+        bounds,
+        now,
+    );
     let (lines, bytes) = size(&human);
     assert!(
         lines <= 30 && bytes <= 3_200,
@@ -1204,6 +1215,7 @@ fn a_channel_lists_how_each_member_ended_and_when_it_last_worked() {
     let human = members_human(
         &members,
         0,
+        Default::default(),
         "cagents",
         "cagents ls --channel",
         WIDE,
@@ -1229,14 +1241,30 @@ fn a_channel_lists_how_each_member_ended_and_when_it_last_worked() {
     me.session.relation = Relation::Myself;
     members.caller = Some(me);
     assert!(
-        members_human(&members, 0, "cagents", "cagents ls --channel", WIDE, 0)
-            .contains(&format!("; your channel {channel})\n"))
+        members_human(
+            &members,
+            0,
+            Default::default(),
+            "cagents",
+            "cagents ls --channel",
+            WIDE,
+            0
+        )
+        .contains(&format!("; your channel {channel})\n"))
     );
 
     members.caller = None;
     members.sessions.clear();
     assert_eq!(
-        members_human(&members, 0, "cagents", "cagents ls --channel", WIDE, 0),
+        members_human(
+            &members,
+            0,
+            Default::default(),
+            "cagents",
+            "cagents ls --channel",
+            WIDE,
+            0
+        ),
         format!("No chats or terminals in channel {channel}")
     );
 }
@@ -1252,7 +1280,15 @@ fn a_listing_says_how_many_prompt_answering_sessions_it_left_out() {
         sessions: Vec::new(),
     };
     assert_eq!(
-        members_human(&members, 2, "cagents", "cagents ls --channel", WIDE, 0),
+        members_human(
+            &members,
+            2,
+            Default::default(),
+            "cagents",
+            "cagents ls --channel",
+            WIDE,
+            0
+        ),
         format!(
             "No chats or terminals in channel {channel}\n\
                  hint: `cagents ls --channel --all` also lists 2 permission-answering agents"
@@ -1269,6 +1305,7 @@ fn a_listing_says_how_many_prompt_answering_sessions_it_left_out() {
             again: &format!("{program} ls"),
             widened: false,
             answerers_left_out: left_out,
+            none: "No live chats or terminals",
         };
         sessions_human(&directory(scope), &BTreeMap::new(), &listing, bounds, 0)
     };
@@ -1302,6 +1339,7 @@ fn a_listing_says_how_many_prompt_answering_sessions_it_left_out() {
     let mut lines = vec![members_human(
         &members,
         12,
+        Default::default(),
         "cagents",
         &format!("cagents ls --channel {channel}"),
         narrow,
@@ -1486,6 +1524,29 @@ fn listings_end_with_the_commands_that_follow_from_them() {
     assert_eq!(
         sessions_wide(&alone, &BTreeMap::new(), "cagents", 0),
         "No live chats or terminals\nhint: `cagents ls --all` lists every project"
+    );
+}
+
+/// A filter that leaves nothing doesn't say that nothing runs.
+#[test]
+fn a_filtered_listing_with_no_rows_says_none_match() {
+    use cagents::agent_execution::topology::SessionFilter;
+    let all = SessionFilter::default();
+    let attention = SessionFilter {
+        attention: true,
+        ..all
+    };
+    assert_eq!(none_listed(all), "No live chats or terminals");
+    assert_eq!(none_listed(attention), "No live chats or terminals match");
+    let channel: ChannelId = "00000000-0000-4000-8000-0000000000c1".parse().unwrap();
+    let members = Members {
+        channel,
+        caller: None,
+        sessions: Vec::new(),
+    };
+    assert_eq!(
+        members_human(&members, 0, attention, "cagents", "cagents ls", WIDE, 0),
+        format!("No chats or terminals in channel {channel} match")
     );
 }
 
@@ -1687,16 +1748,20 @@ fn topology_and_rollup_human_format_nested_sessions_and_usage() {
         scope: Scope::All,
         sessions: vec![worker_member],
     };
-    let tree = topology_human(&cagents::agent_execution::topology::build_topology(
-        &sessions,
-    ));
+    let tree = topology_human(
+        &cagents::agent_execution::topology::build_topology(&sessions),
+        "No live chats or terminals",
+    );
     assert!(tree.contains(
         "Chats and terminals: 2 total (1 working, 1 waiting, 0 idle, 0 exited; 1 delegated)"
     ));
     assert!(tree.contains("Lead"));
     assert!(tree.contains("└─ ") && tree.contains("Worker") && tree.contains("ctx 50.0k (50%)"));
 
-    let rollup = rollup_human(&cagents::agent_execution::topology::build_rollup(&sessions));
+    let rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&sessions),
+        "No live chats or terminals",
+    );
     assert!(rollup.contains("Total: 2 chats and terminals"));
     assert!(rollup.contains("ctx 90.0k (max 50%)"));
     assert!(rollup.contains("cagents"));
@@ -1806,18 +1871,20 @@ fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks()
         sessions: vec![claude_member, codex_member],
     };
 
-    let tree = topology_human(&cagents::agent_execution::topology::build_topology(
-        &sessions,
-    ));
+    let tree = topology_human(
+        &cagents::agent_execution::topology::build_topology(&sessions),
+        "No live chats or terminals",
+    );
     assert!(
         tree.contains("1 waiting, 1 limited, 0 idle, 0 exited; 0 delegated, 1 pending"),
         "expected a limited session among the states of the tree header:\n{tree}"
     );
     assert!(tree.contains("Pending approvals (1):"));
 
-    let rollup = rollup_human(&cagents::agent_execution::topology::build_rollup_at(
-        &sessions, now,
-    ));
+    let rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup_at(&sessions, now),
+        "No live chats or terminals",
+    );
     assert!(
         rollup.contains("1 cold cache (180.0k)"),
         "expected cold cache summary in rollup:\n{rollup}"

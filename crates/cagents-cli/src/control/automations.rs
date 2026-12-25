@@ -148,7 +148,12 @@ pub(super) fn execute_with_context(
             (json!({"automations": entries}), human)
         }
         Response::Automation(automation) => {
-            let human = automation_human(&automation, unchanged.is_some(), context.hosted_agent());
+            let mut human =
+                automation_human(&automation, unchanged.is_some(), context.hosted_agent());
+            if name == "automation.show" {
+                human.push_str("\n\n");
+                human.push_str(&details_human(&automation, now_ms()));
+            }
             (json!({"automation": automation}), human)
         }
         Response::Firing(firing) => {
@@ -237,6 +242,100 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool) -> S
         )]));
     }
     human
+}
+
+/// What `automation` does: when it runs, what as and where, the revision that
+/// `run-now` asks for, and its prompt.
+fn details_human(automation: &Automation, now_ms: u64) -> String {
+    let definition = &automation.definition;
+    let agent = &definition.agent;
+    let mut runs = when_human(&definition.when);
+    if let Some(next) = &automation.next {
+        runs.push_str(&format!(
+            "; next {}",
+            super::format::relative_time(next.due_ms, now_ms)
+        ));
+    }
+    let mut with = vec![agent.provider.executable().to_owned()];
+    for (label, value) in [
+        ("model", &agent.model),
+        ("effort", &agent.reasoning_effort),
+        ("permissions", &agent.permission_mode),
+    ] {
+        if let Some(value) = value {
+            with.push(format!("{label} {}", super::format::visible(value)));
+        }
+    }
+    let prompt: String = definition
+        .prompt
+        .trim_end()
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect();
+    format!(
+        "Runs: {runs}\nAgent: {}\nFolder: {}\nExecution revision: {}\nPrompt:\n{prompt}",
+        with.join(", "),
+        super::format::visible(&agent.target.directory.to_string_lossy()),
+        automation.execution_revision,
+    )
+}
+
+/// What starts an automation's runs.
+fn when_human(when: &cagents::automations::When) -> String {
+    use cagents::automations::{PromptScope, SchedulePattern, When};
+    let place = |scope: &PromptScope| match scope {
+        PromptScope::Project => "in its project",
+        PromptScope::Everywhere => "in any project",
+    };
+    match when {
+        When::Schedule(schedule) => {
+            const DAYS: [&str; 7] = [
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+                "Sunday",
+            ];
+            let at = match &schedule.pattern {
+                SchedulePattern::Hourly { minute } => {
+                    format!("every hour at minute {minute}")
+                }
+                SchedulePattern::Daily { hour, minute } => {
+                    format!("every day at {hour:02}:{minute:02}")
+                }
+                SchedulePattern::Weekdays { hour, minute } => {
+                    format!("Monday to Friday at {hour:02}:{minute:02}")
+                }
+                SchedulePattern::Weekly {
+                    weekday,
+                    hour,
+                    minute,
+                } => {
+                    let day = usize::from(*weekday)
+                        .checked_sub(1)
+                        .and_then(|day| DAYS.get(day))
+                        .unwrap_or(&"an unknown day");
+                    format!("every week on {day} at {hour:02}:{minute:02}")
+                }
+                SchedulePattern::Cron { expression } => {
+                    format!("cron {}", super::format::visible(expression))
+                }
+            };
+            format!("{at}, {}", super::format::visible(&schedule.timezone))
+        }
+        When::PermissionPrompt { scope } => {
+            format!("when an agent {} asks for permission", place(scope))
+        }
+        When::PullRequestMerged { scope } => {
+            format!("when a worktree's pull request {} merges", place(scope))
+        }
+        When::StewardQueue { scope, at_once } => format!(
+            "when the steward queue has items {}, up to {at_once} at once",
+            place(scope)
+        ),
+    }
 }
 
 /// How to confirm the folder now at `automation`'s path from here.
@@ -1512,6 +1611,16 @@ mod tests {
             paused_because: None,
             requested_by: None,
         };
+        let details = details_human(&automation, 0);
+        assert!(
+            details.starts_with("Runs: when an agent in any project asks for permission\nAgent: "),
+            "{details}"
+        );
+        assert!(
+            details.contains("\nFolder: /repo\nExecution revision: 4\nPrompt:\n"),
+            "{details}"
+        );
+        assert!(details.ends_with(automation.definition.prompt.trim_end()));
         let confirm = "\nhint: `cagents automation edit 00000000-0000-0000-0000-000000000001 --revision 5` confirms the folder now at /repo";
         let plain = automation_human(&automation, false, false);
         for doubt in [
@@ -1540,6 +1649,52 @@ mod tests {
             format!(
                 "{plain}\nhint: `cagents automation enable 00000000-0000-0000-0000-000000000001 --revision 5 --confirm` turns it on"
             )
+        );
+    }
+
+    #[test]
+    fn a_schedule_reads_as_a_person_would_say_it() {
+        use cagents::automations::{PromptScope, Schedule, SchedulePattern, When};
+        let (hour, minute) = (9, 5);
+        for (pattern, expected) in [
+            (
+                SchedulePattern::Hourly { minute },
+                "every hour at minute 5, UTC",
+            ),
+            (
+                SchedulePattern::Daily { hour, minute },
+                "every day at 09:05, UTC",
+            ),
+            (
+                SchedulePattern::Weekdays { hour, minute },
+                "Monday to Friday at 09:05, UTC",
+            ),
+            (
+                SchedulePattern::Weekly {
+                    weekday: 7,
+                    hour,
+                    minute,
+                },
+                "every week on Sunday at 09:05, UTC",
+            ),
+            (
+                SchedulePattern::Cron {
+                    expression: "*/5 * * * *".into(),
+                },
+                "cron */5 * * * *, UTC",
+            ),
+        ] {
+            let when = When::Schedule(Schedule {
+                pattern,
+                timezone: "UTC".into(),
+            });
+            assert_eq!(when_human(&when), expected);
+        }
+        assert_eq!(
+            when_human(&When::PullRequestMerged {
+                scope: PromptScope::Project
+            }),
+            "when a worktree's pull request in its project merges"
         );
     }
 
