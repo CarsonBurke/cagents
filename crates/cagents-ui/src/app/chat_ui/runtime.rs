@@ -4762,13 +4762,30 @@ impl Runtime {
             entries_changed = true;
             // Reused rows must belong to the exact source in this context, at
             // their current key. A duplicate ID's alias may have disappeared.
+            // A new connection reads what was on screen again, and what says
+            // the same there stays until it is prepared anew.
             let current: HashSet<_> = items.iter().map(Arc::as_ptr).collect();
+            let read_again: HashMap<&str, &Arc<chat::Item>> = if context_changed {
+                items
+                    .iter()
+                    .map(|item| (row_cache_key(aliases, item), item))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
             cache.retain(|key, cached| {
                 let Some(item) = cached.item.as_ref() else {
                     return false;
                 };
                 let listed = current.contains(&Arc::as_ptr(item));
-                if context_changed && (cached.reader_context != context || !listed) {
+                let said_again = || {
+                    read_again
+                        .get(key.as_str())
+                        .is_some_and(|read| says_the_same(item, read))
+                };
+                if context_changed
+                    && (cached.reader_context != context || !(listed || said_again()))
+                {
                     return false;
                 }
                 key == row_cache_key(aliases, item) && (key == &item.id || listed)
@@ -5031,7 +5048,10 @@ impl Runtime {
                     let superseded = current
                         .filter(|cached| !cached.placeholder)
                         .and_then(|cached| cached.item.as_ref())
-                        .is_some_and(|previous| self.logical_prose.supersedes(previous, item));
+                        .is_some_and(|previous| {
+                            self.logical_prose.supersedes(previous, item)
+                                || says_the_same(previous, item)
+                        });
                     if replaced && !exact && !proven_from_cache && !superseded {
                         let replacement = CachedItem::preparing_replacement(
                             item,

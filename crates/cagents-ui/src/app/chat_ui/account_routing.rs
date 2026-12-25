@@ -196,12 +196,14 @@ impl Cagents {
 
     /// Whether `card` is a chat whose message input, or the picker search
     /// standing in for it, is in the widget tree: it has a runtime that is
-    /// neither starting, changing session nor waiting for admission.
+    /// neither starting, changing session nor waiting for admission, or whose
+    /// page takes a draft while its agent connects.
     pub(in crate::app) fn chat_input_drawn(&self, card: CardId) -> bool {
         matches!(
             self.cards.get(&card),
             Some(CardRuntime::Chat(runtime)) if !runtime.awaiting_admission()
-        ) && !self.chat_ui.phases.contains_key(&card)
+        ) && (!self.chat_ui.phases.contains_key(&card)
+            || (self.chat_opens_to_page(card) && !self.chat_composer_read_only(card)))
     }
 
     pub(super) fn chat_settings_unavailable(&self, card: CardId) -> Option<&'static str> {
