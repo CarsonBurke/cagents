@@ -2285,6 +2285,9 @@ pub(crate) struct HostState {
     /// The original stays in `chat_spawning` until the successor has taken
     /// its place, though the move leaves the control gate in between.
     pub(super) account_moves: BTreeMap<TerminalId, TerminalId>,
+    /// When the successor of each of those must have opened, by the original.
+    /// Only a switch whose client waits for the answer has one.
+    pub(super) account_move_deadlines: BTreeMap<TerminalId, Instant>,
     /// Terminal handoffs may resolve a different transcript than the request named.
     pub(super) transcript_handoffs: usize,
     /// Resident releases fence an allocation without advertising a new owner.
@@ -2484,6 +2487,7 @@ impl HostState {
         }
         self.chat_spawning.remove(&source.id);
         self.account_moves.remove(&source.id);
+        self.account_move_deadlines.remove(&source.id);
         if let Some(retirement) = self.retiring_providers.remove(&source.id) {
             retirement.finish();
             if let Some(courier) = self.services.mailbox() {
@@ -2617,6 +2621,7 @@ impl HostState {
             unnamed_chat_resumes: BTreeMap::new(),
             chat_spawning: Default::default(),
             account_moves: BTreeMap::new(),
+            account_move_deadlines: BTreeMap::new(),
             transcript_handoffs: 0,
             chat_releases: BTreeSet::new(),
             chat_close_reservations: BTreeMap::new(),
