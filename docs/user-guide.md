@@ -216,7 +216,8 @@ What the project forbids still holds where the provider has a way to be told, an
   aren't in the snapshot. Their editor stays open in its channel, but its file is
   deleted; save first to have them in the snapshot too. What a snapshot can't
   hold, such as an ignored `.env` or a nested repository, is lost; the dialog
-  names the first few and counts the rest. A linked
+  names the first few and counts the rest. It names files you discarded there
+  too, as they can't be put back afterwards. A linked
   device with an older cagents takes no snapshot, and keeps a worktree that has
   uncommitted changes or a checked-out commit on no branch. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
@@ -1347,6 +1348,13 @@ If those commits can't be read, the worktree stays. `--discard` removes it
 without them and without anything unsaved in it, so commit what you want to keep
 on a branch first.
 
+A file you discarded in the app can be put back with **Undo** until you close that
+window, and its copy is kept for 7 days. Neither works once the worktree is gone,
+and no snapshot holds the file: **Undo** puts it back only there, and the copy may go
+too. So the removal stops, names such files and says where the copies are, for you to
+copy what you need. If this can't be read, it stops as well. `--discard` also removes
+the worktree without those files.
+
 ```sh
 cagents work rm fix/login --dry-run          # the plan; removes nothing
 cagents work rm fix/login --yes              # remove when nothing would be lost
@@ -1396,6 +1404,8 @@ It never discards unsaved work. A worktree stays if:
   but you would no longer have the worktree to restore it in. A stash whose
   branch no worktree has checked out, or that names none, counts too if the
   worktree was once at the commit it was made at
+- you discarded files there in the last 7 days, which can't be put back once it is
+  gone
 - it was worked in within the last 3 hours, since an agent may still be using
   it from another directory. Such an agent shows only through its last commit
   and its uncommitted files, not through what it reads
@@ -1424,8 +1434,9 @@ A worktree goes only if all of this holds:
 - no pane, agent or automation opens in it, even one that is stopped or turned
   off, and none of your programs on that computer is in it
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
-  untracked files or ignored files outside folders that tools recreate, and
-  nothing was stashed on its branch
+  untracked files or ignored files outside folders that tools recreate, nothing
+  was stashed on its branch, and no file was discarded there in the app in the last
+  7 days
 - something in each ignored folder named `build`, `coverage`, `dist` or `target`
   shows that a tool made it, such as `CACHEDIR.TAG`, compiled files, source maps
   or a coverage report, and no file directly in it is of a kind people write,

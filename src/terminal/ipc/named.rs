@@ -6098,6 +6098,45 @@ mod tests {
     }
 
     #[test]
+    fn a_review_that_names_discards_matches_its_recording() {
+        use crate::{
+            worktree_content::{Inspection, Verdict},
+            worktree_deletion::{Content, Reply, Request, Review},
+        };
+
+        let request = Request::Review {
+            repository: "/project".into(),
+            path: "/project/.worktrees/feature".into(),
+        };
+        let content = Content::WithDiscards {
+            inspection: Inspection {
+                path: "/project/.worktrees/feature".into(),
+                branch: Some("feature".into()),
+                head: Some("1".repeat(40)),
+                verdict: Verdict::CommitsKept,
+                landed_in: None,
+                staged: 0,
+                modified: 0,
+                untracked: 0,
+                untracked_bytes: 0,
+                filtered: Vec::new(),
+                nested: Vec::new(),
+                ignored: Vec::new(),
+                ignored_total: 0,
+                token: Some("token".into()),
+            },
+            discarded: "discarded".into(),
+        };
+        let reply = Reply::Reviewed(Box::new(Review {
+            content,
+            merged_pull_request: None,
+            unpushed: Some(2),
+            sessions: Vec::new(),
+        }));
+        exchange_matches_the_recording_of(Capability::WorktreeDiscards, 330, &request, &reply);
+    }
+
+    #[test]
     fn worktree_restore_frames_match_the_recording() {
         let request = crate::work::Restore {
             project: "/project".into(),
