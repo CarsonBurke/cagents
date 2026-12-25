@@ -428,7 +428,7 @@ fn toggle<'a>(
 fn decided_there<'a>(setting: Setting<'a, Action>, device: Option<&str>) -> Setting<'a, Action> {
     match device {
         Some(device) => setting.instead(
-            design::body(format!("Set on {device}")).wrapping(iced::widget::text::Wrapping::Word),
+            design::body(format!("Chosen on {device}")).wrapping(iced::widget::text::Wrapping::Word),
         ),
         None => setting,
     }
@@ -2008,17 +2008,23 @@ fn settings_layout<'a>(
                     .into(),
             );
         }
+        let chosen_there = format!(
+            "Those that say \u{201c}Chosen on {device}\u{201d} are changed in cagents on {device}, or in its settings.toml."
+        );
         let scope = if searching || category == SettingsCategory::Accounts {
-            format!(
+            let scope = format!(
                 "Preferences are saved on this computer. Default accounts and sign-ins are on {device}."
-            )
+            );
+            if searching {
+                format!("{scope} {chosen_there}")
+            } else {
+                scope
+            }
         } else if matches!(
             category,
             SettingsCategory::Projects | SettingsCategory::Notifications
         ) {
-            format!(
-                "Settings are saved on this computer. Those that say \u{201c}Set on {device}\u{201d} are changed in cagents on {device}."
-            )
+            format!("Settings are saved on this computer. {chosen_there}")
         } else {
             "Settings are saved on this computer.".into()
         };
@@ -3557,7 +3563,7 @@ mod keyboard_table_tests {
         ];
         for field in own {
             let page = |device| laid_out_with(field.category(), 900.0, None, field.label(), device);
-            let says = |page: &Focusables| page.1.iter().any(|(text, _)| text == "Set on amd");
+            let says = |page: &Focusables| page.1.iter().any(|(text, _)| text == "Chosen on amd");
             let (here, there) = (page(None), page(Some("amd")));
             assert!(!says(&here), "{}", field.label());
             assert!(says(&there), "{}", field.label());
@@ -3576,7 +3582,7 @@ mod keyboard_table_tests {
             SettingsField::DefaultChannelPane.label(),
             Some("amd"),
         );
-        assert!(shown.1.iter().all(|(text, _)| text != "Set on amd"));
+        assert!(shown.1.iter().all(|(text, _)| text != "Chosen on amd"));
 
         let draft = SettingsDraft::from_settings(&AppSettings::default());
         let answers = [ProjectAnswer {
