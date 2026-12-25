@@ -104,13 +104,15 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
                     ..none
                 }
             }
-            WORK | STOP | PREPARE | UPDATE | WINDOW_FAILED if peer.requires_session_authority => Answer {
-                refused: Some(Refused::because(
-                    Refused::CALLER,
-                    "An agent's own programs can't ask for this; use the cagents command",
-                )),
-                ..none
-            },
+            WORK | STOP | PREPARE | UPDATE | WINDOW_FAILED if peer.requires_session_authority => {
+                Answer {
+                    refused: Some(Refused::because(
+                        Refused::CALLER,
+                        "An agent's own programs can't ask for this; use the cagents command",
+                    )),
+                    ..none
+                }
+            }
             WORK => Answer {
                 work: Some(work(host)),
                 ..none
@@ -245,11 +247,9 @@ fn status(host: &SharedHost) -> Status {
         ShutdownState::CleanupFailed { .. } => {
             Some("It could not end everything it runs, so it could not stop".to_owned())
         }
-        ShutdownState::Running | ShutdownState::Draining => {
-            startup_trouble
-                .or_else(|| host.services().supervisor().trouble())
-                .or_else(|| network::trouble(host))
-        }
+        ShutdownState::Running | ShutdownState::Draining => startup_trouble
+            .or_else(|| host.services().supervisor().trouble())
+            .or_else(|| network::trouble(host)),
     };
     let mut status = Status {
         serving: serving(host),

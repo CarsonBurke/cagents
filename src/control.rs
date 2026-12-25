@@ -424,7 +424,8 @@ impl RequestDeadline {
             Self::Request(end)
             | Self::TerminalList(end)
             | Self::TerminalAttachment(end)
-            | Self::WindowObservation(end) => Some(end),
+            | Self::WindowObservation(end)
+            | Self::DeviceProof(end) => Some(end),
             #[cfg(feature = "ui")]
             Self::DeviceRead(end) => Some(end),
         }
