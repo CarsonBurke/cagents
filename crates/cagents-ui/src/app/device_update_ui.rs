@@ -488,14 +488,16 @@ impl Cagents {
                     cancel,
                 });
                 let update = move || {
-                    Task::stream(run_update(device.clone(), follow.clone(), control.clone()).map(|event| {
-                        cosmic::Action::App(Message::DeviceUpdate(match event {
-                            Event::Line(line) => Action::Progress(line),
-                            Event::Committed => Action::Committed,
-                            Event::Cancelled(message) => Action::Cancelled(message),
-                            Event::Finished(result) => Action::Finished(result),
-                        }))
-                    }))
+                    Task::stream(
+                        run_update(device.clone(), follow.clone(), control.clone()).map(|event| {
+                            cosmic::Action::App(Message::DeviceUpdate(match event {
+                                Event::Line(line) => Action::Progress(line),
+                                Event::Committed => Action::Committed,
+                                Event::Cancelled(message) => Action::Cancelled(message),
+                                Event::Finished(result) => Action::Finished(result),
+                            }))
+                        }),
+                    )
                 };
                 let Some(computer) = computer else {
                     return update();
