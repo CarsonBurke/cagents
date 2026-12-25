@@ -831,12 +831,12 @@ impl HostState {
         if !self.native_closing.is_empty() {
             impact
                 .blockers
-                .push("Wait for native provider cleanup to finish.".into());
+                .push(crate::update::impact::SESSION_CLOSING.into());
         }
         if !self.spawning.is_empty() || !self.chat_spawning.is_empty() {
             impact
                 .blockers
-                .push("Wait for starting sessions to finish opening.".into());
+                .push(crate::update::impact::SESSION_OPENING.into());
         }
         if self
             .chat_handoffs

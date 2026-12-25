@@ -608,6 +608,16 @@ fn input_settling_limit() -> Duration {
     }
 }
 
+/// How long a confirmed update looks again while a chat or terminal closes or
+/// opens before asking the person.
+fn passing_blocker_limit() -> Duration {
+    if crate::test_binary::is_test_binary() {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(30)
+    }
+}
+
 /// Waits, cancellably and for at most [`INPUT_SETTLING_LIMIT`], while input
 /// is the only thing holding up preparation. Returns a changed observation
 /// to the caller, which still holds the original approval.
@@ -941,6 +951,9 @@ fn wait_for(
     // From the confirmation until the review returns or needs answering
     // again, the lock that holds new turns meanwhile.
     let mut draining: Option<Drain> = None;
+    // Since when a confirmed wait has only seen a chat or terminal on its way
+    // out or in.
+    let mut passing: Option<Instant> = None;
     loop {
         // Confirming starts the drain; a review that needs answering again
         // ends it, and its own lifetime starts over.
@@ -1162,6 +1175,23 @@ fn wait_for(
             Err(error) => return Err(error),
         }
         let current = observe(review.policy)?;
+        // Closing a reviewed chat blocks the update until its provider is gone.
+        // Such a look neither withdraws the answer nor lets the update go on;
+        // the next one without the blocker is compared as any other.
+        if initial_review
+            && review.approval == Approval::Granted
+            && review
+                .preview
+                .daemon
+                .as_ref()
+                .zip(current.daemon.as_ref())
+                .is_some_and(|(reviewed, seen)| reviewed.only_passing_blockers_added(seen))
+            && passing.get_or_insert_with(Instant::now).elapsed() < passing_blocker_limit()
+        {
+            thread::sleep(decision_poll());
+            continue;
+        }
+        passing = None;
         if !review.can_finish_review(&current) {
             thread::sleep(decision_poll());
         }

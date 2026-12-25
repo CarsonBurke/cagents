@@ -351,6 +351,64 @@ fn a_confirmed_wait_goes_on_when_a_reviewed_chat_or_terminal_closes() {
     }
 }
 
+/// While a reviewed chat closes, the source names only what blocks the update.
+/// Those looks are left out, for as long as closing can take.
+#[test]
+fn a_confirmed_wait_rides_out_a_reviewed_chat_that_is_closing() {
+    for closes in [true, false] {
+        let mut reviewed = working_preview();
+        let sessions = &mut reviewed.daemon.as_mut().unwrap().sessions;
+        let mut closed = sessions[0].clone();
+        closed.id = crate::model::TerminalId::new();
+        closed.identity = "exact closed chat".into();
+        closed.disposition = impact::Disposition::Continues;
+        sessions.push(closed);
+        let mut gone = reviewed.clone();
+        let sessions = &mut gone.daemon.as_mut().unwrap().sessions;
+        sessions.truncate(1);
+        sessions[0].disposition = impact::Disposition::Resumes;
+        let mut closing = gone.clone();
+        closing.daemon.as_mut().unwrap().blockers = vec![
+            impact::SESSION_CLOSING.into(),
+            impact::SESSION_OPENING.into(),
+        ];
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_owned();
+        let expected = gone.clone();
+        let worker = thread::spawn(move || {
+            let mut confirmed_looks = 0;
+            wait_within(&path, &mut job(&path), Duration::from_secs(10), |_| {
+                let confirmed = read_job(&path)
+                    .unwrap()
+                    .is_some_and(|job| job.phase == UpdatePhase::WaitingForIdle);
+                if !confirmed && confirmed_looks == 0 {
+                    return Ok(reviewed.clone());
+                }
+                confirmed_looks += 1;
+                Ok(if closes && confirmed_looks > 3 {
+                    gone.clone()
+                } else {
+                    closing.clone()
+                })
+            })
+        });
+        let review = published(directory.path(), None);
+        let nonce = review.confirmation.unwrap().nonce;
+        decide_at(directory.path(), &review.id, &nonce, Choice::Confirm).unwrap();
+        if closes {
+            assert_eq!(worker.join().unwrap().unwrap(), expected);
+            continue;
+        }
+        // One that never finishes closing is the person's to see.
+        let asked = published(directory.path(), Some(&nonce));
+        assert_eq!(asked.phase, UpdatePhase::AwaitingConfirmation);
+        let nonce = asked.confirmation.unwrap().nonce;
+        decide_at(directory.path(), &asked.id, &nonce, Choice::Cancel).unwrap();
+        assert!(worker.join().unwrap().is_err());
+    }
+}
+
 /// A turn a confirmed wait lets finish may start background tasks, which the
 /// review lists as what interrupting would stop. Waiting stops none of them,
 /// so the answer stands, whether or not the chat was working when reviewed.

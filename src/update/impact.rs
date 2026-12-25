@@ -25,6 +25,10 @@ pub enum SessionKind {
 /// the update carries. Waiting never clears them; only a service stop installs.
 pub const UNRESOLVED_CHECKPOINT: &str = "An earlier update's checkpoint is unresolved.";
 pub const PRESERVATION_UNAVAILABLE: &str = "Terminal preservation is unavailable.";
+/// A source's blockers while a chat or terminal closes or opens. They clear by
+/// themselves, and the source names no session with them.
+pub const SESSION_CLOSING: &str = "Wait for native provider cleanup to finish.";
+pub const SESSION_OPENING: &str = "Wait for starting sessions to finish opening.";
 const CLEARED_ONLY_BY_SERVICE_STOP: &[&str] = &[UNRESOLVED_CHECKPOINT, PRESERVATION_UNAVAILABLE];
 
 /// A conversation has a delivery in flight: a run its dispatcher claimed but
@@ -681,16 +685,28 @@ impl DaemonImpact {
         }
     }
 
+    /// Whether `observed` is blocked anew, and only while a chat or terminal
+    /// closes or opens.
+    pub fn only_passing_blockers_added(&self, observed: &Self) -> bool {
+        let mut added = observed
+            .blockers
+            .iter()
+            .filter(|blocker| !self.blockers.contains(blocker))
+            .peekable();
+        added.peek().is_some()
+            && added.all(|blocker| matches!(blocker.as_str(), SESSION_CLOSING | SESSION_OPENING))
+    }
+
     /// Compatibility protocols carry free-form diagnostics. Only known fixed
     /// messages have specific recovery instructions; never echo unknown text.
     pub fn review_notices(&self) -> Vec<String> {
         let mut notices = Vec::new();
         for blocker in &self.blockers {
             let notice = match blocker.as_str() {
-                "Wait for native provider cleanup to finish." => {
+                SESSION_CLOSING => {
                     "A chat is still closing. Wait for it to finish before updating."
                 }
-                "Wait for starting sessions to finish opening." => {
+                SESSION_OPENING => {
                     "Chats and terminals are still starting. Wait for them to finish opening before updating."
                 }
                 "Finish saving the pending return to terminal." => {
