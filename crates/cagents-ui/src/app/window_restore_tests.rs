@@ -380,7 +380,7 @@ fn a_window_that_kept_stopping_opens_on_home_with_every_pane_kept() {
         focused: Some(pane.id),
         checkout: None,
     });
-    app.chat_ui.drafts.insert(pane.id, "half a sentence".into());
+    chat_ui::leave_unsent_for_test(&mut app, pane.id, "half a sentence");
     drop(app.restore_worktree_scope());
     let database = directory.path().join("window.sqlite3");
     let mut restored = restart_with(app, &database, false, None, true);
