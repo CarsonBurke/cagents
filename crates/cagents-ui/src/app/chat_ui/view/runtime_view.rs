@@ -4239,6 +4239,14 @@ impl Runtime {
             crate::interaction::Watch::Leaving,
             card_control_id(target.card, "chat-composer"),
             transcript_slot_id,
+            // The key that took the control away, pressed twice, sends no
+            // draft. Here rather than in what each control does, so that
+            // none that goes is left out.
+            move || {
+                self.rest_composer_keys();
+                self.composer_keys_rest()
+                    .then(|| action(Action::ComposerRests))
+            },
         );
         let pane = widget::container(arrange(
             body,
