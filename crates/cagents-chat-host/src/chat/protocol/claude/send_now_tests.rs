@@ -358,6 +358,108 @@ fn a_reply_that_made_way_says_so_unless_the_person_pressed_stop() {
     }
 }
 
+/// Claude Code can record the stop and go idle without ever giving the turn's
+/// result. The record means the same then: making way hands the run on to the
+/// messages, which go once, and a Stop the person pressed ends it as theirs.
+#[test]
+fn a_reply_that_made_way_without_a_result_is_not_the_persons_stop() {
+    use crate::{agent_execution::ProviderEvent, model::RunId, notifications::Kind};
+
+    const SESSION: &str = "4a6def45-da52-4c57-a1bc-1932312dab8e";
+    for stop_pressed in [false, true] {
+        let saved = tempfile::tempdir().unwrap();
+        let root = saved.path().join("stop-markers");
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            send_now_advertised: true,
+            session_id: Some(SESSION.into()),
+            saved_root: Some(root.clone()),
+            ..Default::default()
+        };
+        let run = RunId::new();
+        let lifecycle =
+            |id: &str, state| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+        let sent = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Check the report".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let prompt = string(&sent.writes[0], "uuid").to_owned();
+        adapter.receive(lifecycle(&prompt, "started")).unwrap();
+        let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+        let asked = adapter.command(Command::SendQueuedNow).unwrap();
+        answer(
+            &mut adapter,
+            &asked,
+            json!({"still_queued":[first],"send_now":"stopped"}),
+        );
+        let mut events = adapter
+            .receive(
+                json!({"type":"user","uuid":"stop-record","parent_tool_use_id":null,
+                "message":{"role":"user","content":[
+                    {"type":"text","text":"[Request interrupted by user]"}]}}),
+            )
+            .unwrap()
+            .events;
+        assert_eq!(stop_words(&events), [chat::CUT_SHORT_NOTICE]);
+        if stop_pressed {
+            adapter.command(Command::Interrupt).unwrap();
+        }
+        adapter
+            .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
+            .unwrap();
+        let ended = adapter
+            .expire_outcome(adapter.outcome_deadline().unwrap())
+            .unwrap();
+        assert!(ended.writes.is_empty(), "nothing is sent again");
+        events.extend(ended.events.iter().cloned());
+        let run_ended = |step: &Step, outcome| {
+            step.events.contains(&Event::Execution {
+                run,
+                event: ProviderEvent::Finished { outcome },
+            })
+        };
+        let noted: Vec<_> = stop_markers::load(&root, SESSION)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|receipt| (receipt.id, receipt.made_way))
+            .collect();
+        if stop_pressed {
+            assert_eq!(stop_words(&events), [chat::STOPPED_NOTICE]);
+            assert!(noted.is_empty(), "{noted:?}");
+            assert!(run_ended(&ended, Kind::Cancelled));
+            assert!(adapter.ended_interrupted && adapter.hand_over.is_none());
+            continue;
+        }
+        assert_eq!(stop_words(&events), [chat::CUT_SHORT_NOTICE]);
+        assert_eq!(noted, [("stop-record".to_owned(), true)]);
+        assert!(!adapter.ended_interrupted);
+        assert!(adapter.activity.is_busy() && adapter.hand_over.is_some());
+        assert_eq!(adapter.execution, Some(run), "the run is not over");
+        assert!(states(&ended).is_empty(), "the messages still go now");
+        assert_eq!(adapter.queued.len(), 1);
+
+        let started = adapter.receive(lifecycle(&first, "started")).unwrap();
+        assert!(started.writes.is_empty(), "nothing is sent again");
+        assert_eq!(states(&started), [None]);
+        assert!(adapter.queued.is_empty());
+        let done = adapter
+            .receive(
+                json!({"type":"result","uuid":"done","command_uuid":first,"subtype":"success",
+                "is_error":false,"terminal_reason":"completed","stop_reason":"end_turn"}),
+            )
+            .unwrap();
+        assert!(run_ended(&done, Kind::Succeeded));
+        assert!(!adapter.activity.is_busy());
+    }
+}
+
 fn finished(step: &Step) -> bool {
     step.events.iter().any(|event| {
         matches!(

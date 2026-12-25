@@ -697,11 +697,17 @@ impl Claude {
         }
         let id = self.turn_prompt.clone()?;
         let native_stop = std::mem::take(&mut self.stop_marked);
-        let stopped = native_stop || self.interruption == Some(StopProgress::Accepted);
+        // The recorded stop is the person's Send now taking effect, unless
+        // they pressed Stop.
+        let made_way = native_stop && self.making_way();
+        let stopped =
+            !made_way && (native_stop || self.interruption == Some(StopProgress::Accepted));
         let mut step = Step::default();
         self.retire_turn_submission(&mut step);
+        self.settle_stop_drawn(made_way, &mut step);
         self.send_now_request = None;
-        self.set_send_now(None, &mut step);
+        let handing_over = made_way && !self.queued.is_empty();
+        self.set_send_now(handing_over.then_some(chat::SendNow::Stopped), &mut step);
         if self
             .tracked_compaction
             .as_ref()
@@ -709,13 +715,30 @@ impl Claude {
         {
             use crate::agent_execution::CompactionOutcome::{Failed, Unconfirmed};
             self.tracked_compaction = None;
-            step.compaction = Some(if stopped {
+            step.compaction = Some(if stopped || made_way {
                 Failed("Claude compaction was interrupted".into())
             } else {
                 Unconfirmed("Claude went idle without confirming compaction".into())
             });
         }
         self.end_stream("", &mut step);
+        if made_way {
+            // As after a result that says so: the messages it made way for
+            // are still Claude Code's to start, and their turn carries the
+            // run on.
+            TurnBoundary::Settled.publish(&mut step.events);
+            self.hand_over = Some(format!("claude:{id}"));
+            self.advance_attention_generation();
+            self.activity.end_turn();
+            self.turn_carriers = Default::default();
+            self.ended_interrupted = false;
+            if handing_over {
+                self.status(true, "Claude is starting the queued messages", &mut step);
+            } else {
+                self.finish_hand_over(&mut step);
+            }
+            return Some(step);
+        }
         if stopped {
             // Claude Code confirmed the Stop, or recorded it, and is at rest:
             // the turn ended as one whose result says it was stopped.
