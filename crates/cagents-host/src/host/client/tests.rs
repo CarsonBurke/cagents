@@ -1857,6 +1857,55 @@ fn close_waits_beside_other_clients_input_instead_of_ahead_of_it() {
     assert_eq!(retention_pin_generation(&host, id), Ok(None));
 }
 
+fn close_wait(budget: Duration) -> CloseWait {
+    let started = Instant::now();
+    CloseWait {
+        fence: "test",
+        started,
+        deadline: started + budget,
+    }
+}
+
+#[test]
+fn a_close_whose_terminal_ended_past_its_deadline_still_finishes() {
+    let (host, _directory, session, handle) = retention_client_host("close-slow-end");
+    let id = session.id;
+    let source = host.lock().unwrap().terminals[&id].session.clone();
+    let pin = retention_pin_generation(&host, id);
+    let mut close = reserve_terminal_close(&host, id, &handle, &source, None, pin, None).unwrap();
+    handle.shutdown().unwrap();
+    close.deadline = Instant::now();
+    finish_terminal_close(&host, close).unwrap();
+    assert!(!host.lock().unwrap().terminals.contains_key(&id));
+}
+
+#[test]
+fn a_close_fence_refuses_while_a_request_holds_the_gate() {
+    let (host, _directory, session, _handle) = retention_client_host("close-held-gate");
+    let gate = control_gate(&host);
+    let request = gate.shared();
+    let refusal = close_fence(
+        &host,
+        &gate,
+        session.id,
+        close_wait(Duration::from_millis(50)),
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(refusal.retryable);
+    drop(request);
+    // Free again, the same fence is granted.
+    assert!(
+        close_fence(
+            &host,
+            &gate,
+            session.id,
+            close_wait(Duration::from_secs(10))
+        )
+        .is_ok()
+    );
+}
+
 #[test]
 fn a_close_refused_after_removing_its_pin_can_retry() {
     let (host, _directory, session, handle) = retention_client_host("close-refused");
@@ -1873,7 +1922,7 @@ fn a_close_refused_after_removing_its_pin_can_retry() {
     handle.shutdown().unwrap();
     let gate = control_gate(&host);
     let slow_request = gate.shared();
-    let refusal = close_fence(&host, &gate, id, Instant::now()).unwrap_err();
+    let refusal = close_fence(&host, &gate, id, close_wait(Duration::ZERO)).unwrap_err();
     assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
     assert!(refusal.retryable);
     drop(slow_request);
