@@ -147,6 +147,9 @@ impl Cagents {
         if edge == scroll::Edge::End && runtime.selected_subagent.is_none() {
             runtime.deferred_hold = false;
         }
+        if runtime.selected_subagent.is_none() {
+            runtime.let_go_of_kept_place();
+        }
         runtime.find_navigation.cancel();
         runtime
             .scroll_memory

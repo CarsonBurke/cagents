@@ -168,6 +168,8 @@ impl Cagents {
         if now >= wish.until {
             return self.filed_turn_not_found();
         }
+        // They asked to go to the turn, not to stay at rows from before.
+        runtime.let_go_of_kept_place();
         // An index from the daemon holds only until earlier messages arrive,
         // so one that can't be used now is asked for again.
         if starting || !runtime.takes_a_seek() {
