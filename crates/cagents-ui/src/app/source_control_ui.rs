@@ -192,6 +192,7 @@ impl Cagents {
                 ]));
             }
             Err(error) => {
+                crate::ui_trace::forget("changes shown");
                 self.replace_source_control(SourceControlModel::failed(key, error));
                 self.cancel_branch_changes();
                 // A device that could not be read once is tried again later.
@@ -207,6 +208,7 @@ impl Cagents {
         };
         self.apply_worktree_status(&key, &snapshot.status);
         self.replace_source_control(model);
+        crate::ui_trace::arrived("changes shown");
         // A worktree's first read decides which Git view it opens on.
         if let Some(source) = self.sidebar_model.source_control.as_ref() {
             self.sidebar_state.settle_changes_tab(source);

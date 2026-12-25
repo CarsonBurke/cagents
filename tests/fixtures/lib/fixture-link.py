@@ -92,10 +92,20 @@ def claim_loss(device):
         claimed.unlink()
 
 
+def written(path):
+    """What tells one writing of a marker from the next, or None without it."""
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
 class DeviceLink:
     def __init__(self, device, host):
         self.device = device
         self.host = host
+        self.silence = device / "silence-open"
+        self.silence_before = written(self.silence)
         self.delay = (number(device / "link-delay-ms") or 0) / 1000
         self.up_rate = number(device / "link-bytes-per-second") or 0
         self.down_rate = number(device / "download-bytes-per-second") or 0
@@ -140,10 +150,14 @@ class DeviceLink:
         outbound = Direction(self.up_rate, self.delay, started)
         inbound = Direction(self.down_rate, self.delay, started)
         reading = answering = device_input_open = True
+        silenced = False
         while answering or inbound.size:
             if (self.device / "drop").exists():
                 raise LinkLost(f"Connection to {self.host} closed by remote host.")
-            frozen = (self.device / "freeze").exists()
+            # Written while this link was open, the marker ends what it
+            # carries for good, and later links are not affected.
+            silenced = silenced or written(self.silence) not in (None, self.silence_before)
+            frozen = silenced or (self.device / "freeze").exists()
             poller = select.poll()
             down = 0
             timeout = 200

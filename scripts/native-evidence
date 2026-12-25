@@ -916,7 +916,9 @@ fixture_env() {
     local stats=cpu=18,memory=42,disk=57
     [ ! -f "$fixture/device-stats" ] || stats=$(<"$fixture/device-stats")
     # And its name, which is no more anyone else's business.
-    [ ! -f "$state/neutral-host-name.so" ] || passed+=("LD_PRELOAD=$state/neutral-host-name.so")
+    # And how long the app thinks the computer slept (tests/fixtures/slept-clock.c).
+    # The first library has cagents programs drop the variable, for both.
+    [ ! -f "$state/neutral-host-name.so" ] || passed+=("LD_PRELOAD=$state/neutral-host-name.so:$state/slept-clock.so")
     # Times show in UTC, not in this machine's zone.
     env -i "${passed[@]}" TZ=UTC \
         CAGENTS_DEVELOPMENT_DEVICE_STATS="$stats" \
@@ -1061,6 +1063,11 @@ DESKTOP
     if ! cc -shared -fPIC -O1 -o "$state/neutral-host-name.so" "$tool_root/tests/fixtures/neutral-host-name.c" \
         2>"$logs/neutral-host-name.log"; then
         printf 'could not build what hides the host name; see %s\n' "$logs/neutral-host-name.log" >"$state/failed"
+        return 1
+    fi
+    if ! cc -shared -fPIC -O1 -o "$state/slept-clock.so" "$tool_root/tests/fixtures/slept-clock.c" -ldl \
+        2>"$logs/slept-clock.log"; then
+        printf 'could not build the clock a sleep is shown with; see %s\n' "$logs/slept-clock.log" >"$state/failed"
         return 1
     fi
     install_codex
