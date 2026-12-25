@@ -405,7 +405,8 @@ pub(super) fn perform(
         .and_then(|name| name.to_str())
         .ok_or_else(unsupported_install)?;
     let context = ReviewContext::capture(selected_version, window_owner_bin)?;
-    let mut verified_native_startup: Option<bool> = None;
+    // Only a check that passed is kept: without windows there is none yet.
+    let mut verified_native_startup = false;
     let (confirmed, inspection, (mut recovery, mut guard)) = confirm_and_inspect_panes(
         state,
         job,
@@ -417,6 +418,8 @@ pub(super) fn perform(
         },
         |observe, job, confirmed, drain| {
             let mut recovery = recovery::Context::default();
+            // Recorded again once the windows stand still; one that can't be
+            // recorded ends the update before it asks anything of them.
             recovery.capture(state, job)?;
             let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
             // The launch fence now holds new work, as the drain did until here.
@@ -427,22 +430,17 @@ pub(super) fn perform(
             }
             #[cfg(target_os = "linux")]
             guard.capture_window_displays()?;
-            let native_startup_verified = match verified_native_startup {
-                Some(verified) => verified,
-                None => {
-                    let verified = windows::verify_candidate(
-                        state,
-                        job,
-                        guard.has_running_windows()?,
-                        &cancellation,
-                        || before.open_ui(root),
-                        #[cfg(target_os = "linux")]
-                        guard.window_displays(),
-                    )?;
-                    verified_native_startup = Some(verified);
-                    verified
-                }
-            };
+            if !verified_native_startup {
+                verified_native_startup = windows::verify_candidate(
+                    state,
+                    job,
+                    guard.has_running_windows()?,
+                    &cancellation,
+                    || before.open_ui(root),
+                    #[cfg(target_os = "linux")]
+                    guard.window_displays(),
+                )?;
+            }
             set_phase(
                 state,
                 job,
@@ -452,8 +450,13 @@ pub(super) fn perform(
             confirmation::check_before_window_preparation(state, job, || {
                 confirmation::check_window_checkpoint(terminal, confirmed)
             })?;
-            let prepared_slots = guard.prepare_windows(Duration::from_secs(45))?;
-            if native_startup_verified {
+            let prepared_slots = prepare_windows(
+                state,
+                job,
+                |waits| guard.prepare_windows_waiting(WINDOW_WAIT, waits),
+                |state, job| recovery.capture(state, job),
+            )?;
+            if verified_native_startup {
                 windows::remember_slots(
                     state,
                     job,

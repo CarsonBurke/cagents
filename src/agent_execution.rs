@@ -33,7 +33,6 @@ use crate::{
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
 pub const MAX_RESULT_BYTES: usize = 1024 * 1024;
 pub const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
-pub const MAX_CHILDREN: usize = 64;
 pub const MAX_PARENT_DEPTH: usize = 8;
 
 /// The identity shown for a delegated agent, before or after its conversation
@@ -85,12 +84,6 @@ pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<Stri
 pub const CLOSED_UNREPORTED: &str =
     "The agent was closed before its provider reported a final result";
 
-/// How the daemon begins refusing a follow-up run for an agent that a usage
-/// limit stops until a known reset; the CLI reports it as `agent_limited`.
-pub const LIMITED_REFUSAL: &str = "This agent is stopped by a usage limit";
-/// What the refusal advises doing with the prompt instead.
-pub const LIMITED_ADVICE: &str =
-    "Send it once the limit resets, or leave it with `cagents send`, which holds it until then.";
 /// How the daemon begins reporting a follow-up whose run ended before the
 /// agent received its prompt. Its key's acceptance is spent, so the prompt
 /// goes again only as a new send.
@@ -506,7 +499,9 @@ pub fn check_start_attachments(attachments: &[chat::Attachment]) -> Result<(), S
 pub const MESSAGE_RUN_KEY: &str = "cagents-message:";
 
 /// Prefixes the idempotency key of a run an agent session gave an agent it
-/// started, followed by that session's ID: `cagents-owner:SESSION:KEY`. The
+/// started, followed by that session's ID: `cagents-owner:SESSION:KEY`. A
+/// linked computer's session has none here, so its peer lineage's ID stands
+/// there, which is also the agent's owner's. The
 /// daemon writes it when it accepts the run, where it knows who asked, so
 /// the run is delivered as that session's message rather than as the
 /// person's words. Clients cannot use it, as with [`MESSAGE_RUN_KEY`].
@@ -1187,8 +1182,8 @@ pub struct AppliedSettings {
 pub struct Interrupted {
     /// The owner's own waiting prompts, withdrawn unsent.
     pub withdrawn: Vec<RunId>,
-    /// The earliest message another session sent that still waits; it runs
-    /// next.
+    /// The earliest prompt or message left waiting, such as one another
+    /// session sent; it runs next.
     pub next: Option<RunId>,
 }
 
@@ -1252,6 +1247,19 @@ pub struct ConsoleView {
     pub requests: Vec<chat::Request>,
     pub ready: bool,
     pub run: Run,
+}
+
+impl Operation {
+    /// Whether this gives an agent that exists another prompt.
+    pub fn follows_up(&self) -> bool {
+        matches!(
+            self,
+            Self::Submit(request)
+                | Self::Prompt { request, .. }
+                | Self::ContinueInterrupted { request, .. }
+                if matches!(request.destination, Destination::Existing(_))
+        )
+    }
 }
 
 /// An open agent and its standing run: its unacknowledged interruption,

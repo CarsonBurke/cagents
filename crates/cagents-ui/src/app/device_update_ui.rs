@@ -76,6 +76,110 @@ struct Run {
     device: String,
     need: Need,
     status: RunStatus,
+    cancel: Cancel,
+}
+
+/// The update a window started, as far as cancelling it goes.
+#[derive(Default)]
+pub(super) struct Cancel {
+    control: Control,
+    stage: CancelStage,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CancelStage {
+    /// It isn't this window's to cancel, only to watch.
+    #[default]
+    Watching,
+    Offered,
+    /// Asked to, and yet to be answered.
+    Asked,
+    /// The device has taken over.
+    Withdrawn,
+    /// It was asked to as the device took over.
+    TooLate,
+}
+
+impl Cancel {
+    /// For a new update, or for one that is only watched with `follow`.
+    pub(super) fn of(follow: Option<&Unsettled>) -> Self {
+        Self {
+            control: Control::default(),
+            stage: if follow.is_some() {
+                CancelStage::Watching
+            } else {
+                CancelStage::Offered
+            },
+        }
+    }
+
+    pub(super) fn control(&self) -> Control {
+        self.control.clone()
+    }
+
+    pub(super) fn stage(&self) -> CancelStage {
+        self.stage
+    }
+
+    pub(super) fn ask(&mut self) {
+        if self.stage == CancelStage::Offered {
+            self.stage = CancelStage::Asked;
+            self.control.cancel();
+        }
+    }
+
+    /// The CLI says it can't be cancelled any more.
+    pub(super) fn withdraw(&mut self) {
+        self.stage = match self.stage {
+            CancelStage::Offered => CancelStage::Withdrawn,
+            CancelStage::Asked => CancelStage::TooLate,
+            stage => stage,
+        };
+    }
+}
+
+/// The input of the CLI that runs an update. It takes the end of it, when
+/// this window goes, as a cancellation too.
+#[derive(Clone, Default)]
+pub(super) struct Control(std::sync::Arc<std::sync::Mutex<ControlInput>>);
+
+#[derive(Default)]
+struct ControlInput {
+    asked: bool,
+    input: Option<std::process::ChildStdin>,
+}
+
+impl Control {
+    fn input(&self) -> std::sync::MutexGuard<'_, ControlInput> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Once the CLI has started, even when it was asked before.
+    fn attach(&self, input: std::process::ChildStdin) {
+        let mut control = self.input();
+        control.input = Some(input);
+        if control.asked {
+            control.send();
+        }
+    }
+
+    fn cancel(&self) {
+        let mut control = self.input();
+        control.asked = true;
+        control.send();
+    }
+}
+
+impl ControlInput {
+    fn send(&mut self) {
+        use std::io::Write;
+        // One that has exited has already said how the update ended.
+        if let Some(input) = &mut self.input {
+            let _ = input.write_all(b"cancel\n");
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -86,7 +190,35 @@ pub(super) enum RunStatus {
         error: String,
         /// What the device's own update said, such as the work it kept.
         report: Option<String>,
+        /// How the update ended isn't known, or it is another's, still under
+        /// way. Trying again then looks rather than starting one.
+        unsettled: Option<Unsettled>,
     },
+}
+
+impl RunStatus {
+    /// The update to look for, rather than start, when tried again.
+    pub(super) fn unsettled(&self) -> Option<&Unsettled> {
+        match self {
+            Self::Failed { unsettled, .. } => unsettled.as_ref(),
+            Self::Running(_) => None,
+        }
+    }
+}
+
+impl From<Failure> for RunStatus {
+    fn from(failure: Failure) -> Self {
+        let Failure {
+            error,
+            report,
+            unsettled,
+        } = failure;
+        Self::Failed {
+            error,
+            report,
+            unsettled,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +235,11 @@ pub enum Action {
     Behind(String),
     Start(String),
     Progress(String),
+    Cancel,
+    /// The update can't be cancelled any more.
+    Committed,
+    /// It was cancelled, which this says.
+    Cancelled(String),
     Finished(Result<Success, Failure>),
     Dismiss,
 }
@@ -120,6 +257,16 @@ pub struct Success {
 pub struct Failure {
     pub(super) error: String,
     pub(super) report: Option<String>,
+    pub(super) unsettled: Option<Unsettled>,
+}
+
+/// An update on the device whose end the CLI couldn't tell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unsettled {
+    /// The device couldn't be asked; otherwise it said it is still updating.
+    pub(super) lost: bool,
+    /// The update on the device's record before this one.
+    pub(super) before: Option<String>,
 }
 
 /// What the strip is about: the device, what it needs, and whether a failed
@@ -155,12 +302,14 @@ impl Cagents {
         }
         let device = crate::device::selected()?;
         // A device window's update outlives the health it started from: the
-        // daemon is briefly unreachable while it is handed over.
-        if let Some(run) = state
-            .run
-            .as_ref()
-            .filter(|run| run.device == device.name && matches!(run.status, RunStatus::Running(_)))
-        {
+        // daemon is briefly unreachable while it is handed over, and stays so
+        // when the link was lost before the update was seen to end.
+        if let Some(run) = state.run.as_ref().filter(|run| {
+            run.device == device.name
+                && (matches!(run.status, RunStatus::Running(_))
+                    || run.status.unsettled().is_some()
+                        && self.daemon_health_ui.health.unavailable())
+        }) {
             return Some(Subject {
                 device: &device.name,
                 need: run.need.clone(),
@@ -271,14 +420,25 @@ impl Cagents {
                     return Task::none();
                 }
                 let need = subject.need;
+                let follow = self
+                    .device_update_ui
+                    .run
+                    .as_ref()
+                    .filter(|run| run.device == device)
+                    .and_then(|run| run.status.unsettled().cloned());
+                let cancel = Cancel::of(follow.as_ref());
+                let control = cancel.control();
                 self.device_update_ui.run = Some(Run {
                     device: device.clone(),
                     need,
                     status: RunStatus::Running(format!("Checking {device}…")),
+                    cancel,
                 });
-                Task::stream(run_update(device).map(|event| {
+                Task::stream(run_update(device, follow, control).map(|event| {
                     cosmic::Action::App(Message::DeviceUpdate(match event {
                         Event::Line(line) => Action::Progress(line),
+                        Event::Committed => Action::Committed,
+                        Event::Cancelled(message) => Action::Cancelled(message),
                         Event::Finished(result) => Action::Finished(result),
                     }))
                 }))
@@ -290,6 +450,26 @@ impl Cagents {
                 }) = &mut self.device_update_ui.run
                 {
                     *latest = line;
+                }
+                Task::none()
+            }
+            Action::Cancel => {
+                if let Some(run) = &mut self.device_update_ui.run {
+                    run.cancel.ask();
+                }
+                Task::none()
+            }
+            Action::Committed => {
+                if let Some(run) = &mut self.device_update_ui.run {
+                    run.cancel.withdraw();
+                }
+                Task::none()
+            }
+            Action::Cancelled(message) => {
+                // What was offered still is.
+                if self.device_update_running().is_some() {
+                    self.device_update_ui.run = None;
+                    self.status = Some(TransientNotice::success(Raised::Asked, message));
                 }
                 Task::none()
             }
@@ -349,9 +529,10 @@ impl Cagents {
                         });
                         Task::batch([reread, reopen])
                     }
-                    Err(Failure { error, report }) => {
+                    Err(failure) => {
                         self.device_update_ui.run = Some(Run {
-                            status: RunStatus::Failed { error, report },
+                            status: failure.into(),
+                            cancel: Cancel::default(),
                             ..run
                         });
                         Task::none()
@@ -373,47 +554,17 @@ impl Cagents {
         }
     }
 
-    /// How `device`'s update stands, once one has started.
-    fn device_update_status(&self, device: &str) -> Option<&RunStatus> {
-        self.device_update_ui
-            .run
-            .as_ref()
-            .filter(|run| run.device == device)
-            .map(|run| &run.status)
-    }
-
-    /// What [`Self::device_update_banner`] tells a screen reader as it comes
-    /// over the status bar. An update under way changes its line too often to
-    /// be read out, and one that succeeds has a notice.
-    pub(super) fn device_update_said(&self) -> Option<String> {
-        let subject = self.device_update_subject()?;
-        let status = self.device_update_status(subject.device);
-        if matches!(status, Some(RunStatus::Running(_))) {
-            return None;
-        }
-        Some(
-            match strip_words(subject.device, &subject.need, subject.blocked, status) {
-                (heading, Some(detail)) => format!("{heading}. {detail}"),
-                (heading, None) => heading,
-            },
-        )
-    }
-
-    /// The keyboard once a banner over the status bar goes along with the
-    /// control it was on: the focused pane's, unless it is elsewhere by now.
-    pub(super) fn leave_device_banner(&mut self) -> Task<Message> {
-        if crate::interaction::pointer_pressed_last() {
-            return Task::none();
-        }
-        self.focus_pane_keyboard_on_activation()
-    }
-
     /// The strip for a device whose cagents this computer cannot use, or
     /// nothing.
     pub(super) fn device_update_banner(&self) -> Option<Element<'_, Message>> {
         let subject = self.device_update_subject()?;
         let device = subject.device;
-        let status = self.device_update_status(device);
+        let run = self
+            .device_update_ui
+            .run
+            .as_ref()
+            .filter(|run| run.device == device);
+        let status = run.map(|run| &run.status);
         let enabled = !self.modal_is_open();
         let running = matches!(status, Some(RunStatus::Running(_)));
         Some(strip(
@@ -425,21 +576,34 @@ impl Cagents {
                 .then(|| Message::DeviceUpdate(Action::Start(device.to_owned()))),
             ((subject.offer || matches!(subject.need, Need::Behind(_))) && !running)
                 .then_some(enabled.then_some(Message::DeviceUpdate(Action::Dismiss))),
+            (
+                run.map_or(CancelStage::Watching, |run| run.cancel.stage()),
+                enabled.then_some(Message::DeviceUpdate(Action::Cancel)),
+            ),
         ))
     }
 }
 
-/// What a [`strip`] says: which side is older, or how the update stands, and
-/// what comes of it or can be done.
-fn strip_words(
+/// Says which side is older, or that `device` has no cagents, and offers to
+/// send this computer's there: `start` begins it, and `dismiss`, when given,
+/// adds a close button (enabled when it holds a message). `status` follows
+/// the update once it has started, and `cancel` cancels it for as long as the
+/// stage beside it says it can be. A window's strip and the screen a device
+/// window shows when it cannot reopen both show this.
+pub(super) fn strip<'a, M: Clone + 'static>(
     device: &str,
     need: &Need,
     blocked: Option<&str>,
     status: Option<&RunStatus>,
-) -> (String, Option<String>) {
+    start: Option<M>,
+    dismiss: Option<Option<M>>,
+    (cancelling, cancel): (CancelStage, Option<M>),
+) -> Element<'a, M> {
     let ours = crate::terminal_ipc::PROTOCOL_VERSION;
     let installing = *need == Need::Install;
-    let (heading, detail) = match (status, need) {
+    let sendable = need.sendable() && blocked.is_none();
+    let running = matches!(status, Some(RunStatus::Running(_)));
+    let (heading, detail): (String, Option<String>) = match (status, need) {
         (Some(RunStatus::Running(line)), _) => (
             if installing {
                 format!("Installing cagents on {device}")
@@ -448,6 +612,28 @@ fn strip_words(
             },
             Some(line.clone()),
         ),
+        (
+            Some(RunStatus::Failed {
+                unsettled: Some(unsettled),
+                ..
+            }),
+            _,
+        ) => {
+            if unsettled.lost {
+                (
+                    format!("Lost the connection to {device}"),
+                    Some(
+                        "It isn’t known whether the update finished. It may still be updating."
+                            .to_owned(),
+                    ),
+                )
+            } else {
+                (
+                    format!("{device} is already being updated"),
+                    Some("Check again to see how that update ends.".to_owned()),
+                )
+            }
+        }
         (Some(RunStatus::Failed { error, .. }), _) => (
             if installing {
                 format!("Could not install cagents on {device}")
@@ -497,36 +683,31 @@ fn strip_words(
         (None, Some(blocked)) if need.sendable() => Some(blocked.to_owned()),
         _ => detail,
     };
-    (heading, detail)
-}
-
-/// Says which side is older, or that `device` has no cagents, and offers to
-/// send this computer's there: `start` begins it, and `dismiss`, when given,
-/// adds a close button (enabled when it holds a message). `status` follows
-/// the update once it has started. A window's strip and the screen a device
-/// window shows when it cannot reopen both show this.
-pub(super) fn strip<'a, M: Clone + 'static>(
-    device: &str,
-    need: &Need,
-    blocked: Option<&str>,
-    status: Option<&RunStatus>,
-    start: Option<M>,
-    dismiss: Option<Option<M>>,
-) -> Element<'a, M> {
-    let installing = *need == Need::Install;
-    let sendable = need.sendable() && blocked.is_none();
-    let running = matches!(status, Some(RunStatus::Running(_)));
-    let (heading, detail) = strip_words(device, need, blocked, status);
-    let mut text = vec![design::heading(heading).into()];
+    let mut text = vec![design::announced(design::heading(heading)).into()];
     if let Some(detail) = detail {
         text.push(design::caption(detail).into());
     }
     if let Some(RunStatus::Failed {
         report: Some(report),
+        unsettled: None,
         ..
     }) = status
     {
         text.push(design::caption(report.clone()).into());
+    }
+    if running {
+        match cancelling {
+            CancelStage::Withdrawn => {
+                text.push(design::caption("This can’t be cancelled now.").into());
+            }
+            CancelStage::TooLate => text.push(
+                design::caption(format!(
+                    "Too late to cancel: {device} is already installing it."
+                ))
+                .into(),
+            ),
+            CancelStage::Watching | CancelStage::Offered | CancelStage::Asked => {}
+        }
     }
     let mut row = widget::row::with_children(vec![
         widget::column::with_children(text)
@@ -547,12 +728,16 @@ pub(super) fn strip<'a, M: Clone + 'static>(
         } else {
             "Updating…"
         };
+        let unsettled = status.and_then(RunStatus::unsettled).is_some();
         let failed = matches!(status, Some(RunStatus::Failed { .. }));
         row = row.push(
             crate::ui_controls::button::primary(offered)
+                .instead("Check again", unsettled)
                 .instead("Try again", failed)
                 .instead(busy, running)
-                .name(if installing {
+                .name(if unsettled {
+                    format!("Check how the update of {device} ended")
+                } else if installing {
                     format!("Install this computer's cagents on {device}")
                 } else {
                     format!("Update {device} to this computer's cagents")
@@ -560,8 +745,20 @@ pub(super) fn strip<'a, M: Clone + 'static>(
                 .on_press_maybe(start.filter(|_| !running)),
         );
     }
-    // Nothing to dismiss while the update runs: it cannot be stopped
-    // from here.
+    if running && matches!(cancelling, CancelStage::Offered | CancelStage::Asked) {
+        let asked = cancelling == CancelStage::Asked;
+        row = row.push(
+            crate::ui_controls::button::secondary("Cancel")
+                .instead("Cancelling…", asked)
+                .name(if asked {
+                    format!("Cancelling the update of {device}")
+                } else {
+                    format!("Cancel the update of {device}")
+                })
+                .on_press_maybe(cancel.filter(|_| !asked)),
+        );
+    }
+    // Nothing to dismiss while the update runs.
     if let Some(dismiss) = dismiss {
         row = row.push(
             crate::ui_controls::icon_button(Icon::Close, "Dismiss")
@@ -627,6 +824,10 @@ async fn served_release() -> Option<String> {
 
 pub(super) enum Event {
     Line(String),
+    /// The update can't be cancelled any more.
+    Committed,
+    /// It was cancelled, which this says.
+    Cancelled(String),
     Finished(Result<Success, Failure>),
 }
 
@@ -634,61 +835,127 @@ pub(super) enum Event {
 /// kept and why it stopped, without the progress before it.
 const REPORT_LINES: usize = 12;
 
-/// Runs the CLI's update, streaming its progress lines, then its result.
-pub(super) fn run_update(device: String) -> impl iced::futures::Stream<Item = Event> {
+/// Runs the CLI's update, streaming its progress lines, then its result. With
+/// `follow` it starts none, and finds out how that one ends. `control` can
+/// cancel it.
+pub(super) fn run_update(
+    device: String,
+    follow: Option<Unsettled>,
+    control: Control,
+) -> impl iced::futures::Stream<Item = Event> {
     let (sender, receiver) = async_channel::bounded(8);
     let spawned = std::thread::Builder::new()
         .name("device-update".into())
         .spawn(move || {
-            let result = update_device(&device, |line| {
-                let _ = sender.send_blocking(Event::Line(line));
-            });
-            let _ = sender.send_blocking(Event::Finished(result));
+            let ended = update_device(&device, follow.as_ref(), &control, &sender);
+            let _ =
+                sender.send_blocking(ended.unwrap_or_else(|failure| Event::Finished(Err(failure))));
         });
     let failed = spawned.err().map(|error| {
         Event::Finished(Err(Failure {
             error: format!("Could not start the update: {error}"),
             report: None,
+            unsettled: None,
         }))
     });
     receiver.chain(cosmic::iced::futures::stream::iter(failed))
 }
 
-fn update_device(device: &str, mut progress: impl FnMut(String)) -> Result<Success, Failure> {
-    use std::io::{BufRead, Read};
+/// The CLI's arguments for updating `device`, or for finding out how the
+/// update to `follow` ends.
+fn update_arguments<'a>(device: &'a str, follow: Option<&'a Unsettled>) -> Vec<&'a str> {
+    let mut arguments = vec!["--json", "device", "update", device, "--controlled"];
+    match follow {
+        None => arguments.push("--yes"),
+        Some(Unsettled { before, .. }) => {
+            arguments.push("--follow");
+            if let Some(before) = before {
+                arguments.extend(["--before", before.as_str()]);
+            }
+        }
+    }
+    arguments
+}
+
+fn update_device(
+    device: &str,
+    follow: Option<&Unsettled>,
+    control: &Control,
+    sender: &async_channel::Sender<Event>,
+) -> Result<Event, Failure> {
+    use std::io::BufRead;
     let failure = |error: String| Failure {
         error,
         report: None,
+        unsettled: None,
     };
     let executable = crate::companion::Product::Cli
         .beside_current()
         .map_err(|error| failure(error.to_string()))?;
     let mut child = crate::descriptor_limit::companion(executable)
-        .args(["--json", "device", "update", device, "--yes"])
-        .stdin(std::process::Stdio::null())
+        .args(update_arguments(device, follow))
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|error| failure(format!("Could not start the update: {error}")))?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    // The result is one JSON document; read it beside the progress so a full
-    // pipe can never stall the update.
+    control.attach(child.stdin.take().expect("piped stdin"));
+    let stdout = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+    // Its events and its result, read beside the progress so a full pipe can
+    // never stall the update.
+    let events = sender.clone();
     let result = std::thread::spawn(move || {
-        let mut text = String::new();
-        stdout.read_to_string(&mut text).map(|_| text)
+        read_result(stdout.lines().map_while(Result::ok), || {
+            let _ = events.send_blocking(Event::Committed);
+        })
     });
     let stderr = std::io::BufReader::new(child.stderr.take().expect("piped stderr"));
-    let (report, failed) = read_progress(stderr.lines().map_while(Result::ok), &mut progress);
+    let (report, failed) = read_progress(stderr.lines().map_while(Result::ok), |line| {
+        let _ = sender.send_blocking(Event::Line(line));
+    });
     let status = child
         .wait()
         .map_err(|error| failure(format!("The update did not finish: {error}")))?;
-    let output = result.join().ok().and_then(Result::ok).unwrap_or_default();
+    let output = result.join().unwrap_or_default();
     // A failure's JSON comes on stderr, after the progress.
     let output = match failed {
         Some(failed) if !status.success() => failed,
         _ => output,
     };
-    outcome(status.success(), &output, report)
+    if status.success()
+        && let Some(message) = cancelled(&output)
+    {
+        return Ok(Event::Cancelled(message));
+    }
+    outcome(status.success(), &output, report).map(|success| Event::Finished(Ok(success)))
+}
+
+/// Splits what the update wrote to stdout into its result, which is returned,
+/// and the event before it that it can't be cancelled any more.
+fn read_result(lines: impl Iterator<Item = String>, mut committed: impl FnMut()) -> String {
+    let mut result = String::new();
+    for line in lines {
+        let event = serde_json::from_str::<serde_json::Value>(&line)
+            .ok()
+            .filter(|value| value["event"].is_string());
+        match event {
+            Some(event) if event["event"] == "cancel" && event["available"] == false => {
+                committed();
+            }
+            Some(_) => {}
+            None => result.push_str(&line),
+        }
+    }
+    result
+}
+
+/// What to say when the CLI's result is that the update was cancelled.
+fn cancelled(output: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(output).ok()?;
+    let data = &value["data"];
+    (data["state"] == "cancelled")
+        .then(|| data["message"].as_str().unwrap_or("Update cancelled."))
+        .map(str::to_owned)
 }
 
 /// Splits what the update wrote to stderr into its latest lines, each also
@@ -758,6 +1025,16 @@ fn outcome(success: bool, output: &str, report: Vec<String>) -> Result<Success, 
     Err(Failure {
         error,
         report: (!report.is_empty()).then(|| report.join("\n")),
+        unsettled: unsettled(output),
+    })
+}
+
+fn unsettled(output: &str) -> Option<Unsettled> {
+    let value: serde_json::Value = serde_json::from_str(output).ok()?;
+    let error = &value["error"];
+    (error["kind"] == "device_update_unsettled").then(|| Unsettled {
+        lost: error["details"]["lost"] == true,
+        before: error["details"]["before"].as_str().map(str::to_owned),
     })
 }
 

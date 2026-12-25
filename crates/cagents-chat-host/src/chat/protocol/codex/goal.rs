@@ -163,6 +163,11 @@ impl Goals {
         self.is("active") || self.starting
     }
 
+    /// Whether Codex is known to have no goal it would work on by itself.
+    pub(super) fn at_rest(&self) -> bool {
+        self.heard && self.asked.is_none() && !self.goes_on()
+    }
+
     /// Takes the goal Codex reports and returns the row that tells it. Usage
     /// updates change nothing a row says.
     fn observe(&mut self, next: Option<Goal>) -> Option<String> {
@@ -252,6 +257,66 @@ impl Codex {
             .any(|pending| matches!(pending, Pending::Goal(_)))
     }
 
+    /// Whether Codex has more turns of a goal to start, those of one that
+    /// waits for its model included.
+    pub(super) fn goal_goes_on(&self) -> bool {
+        self.goals.goes_on()
+            || self.pending.values().any(|pending| {
+                matches!(pending, Pending::Goal(request) if request.model_first && !request.stopped)
+            })
+    }
+
+    /// The thread settings that carry the chosen model, and nothing else.
+    fn chosen_settings(&self) -> Value {
+        let effort = self
+            .selected
+            .as_deref()
+            .and_then(|model| self.chosen_reasoning(model));
+        json!({"threadId":self.thread,"model":self.selected,"effort":effort})
+    }
+
+    /// Gives a goal's next turns the chosen model. Codex starts them itself,
+    /// with the thread's settings, so they never see the choice that waits for
+    /// the next `turn/start`. That one stays for the reader's own next turn.
+    pub(super) fn change_goal_model(&mut self, step: &mut Step) {
+        let settings = self.chosen_settings();
+        match self.call(step, "thread/settings/update", settings, Pending::GoalModel) {
+            Ok(()) => step.events.push(Event::Status {
+                busy: self.activity.is_busy(),
+                detail: "Model/reasoning selection will apply from the goal's next turn".into(),
+            }),
+            Err(message) => self.goal_keeps_model(&message, step),
+        }
+    }
+
+    /// Codex's answer to that. Its notification says what the thread now has.
+    pub(super) fn goal_model_answered(&self, frame: &Value, step: &mut Step) {
+        let Some(error) = frame.get("error") else {
+            return;
+        };
+        // A later choice has yet to be answered, and that one counts.
+        if !self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::GoalModel))
+        {
+            self.goal_keeps_model(reason(error), step);
+        }
+    }
+
+    fn goal_keeps_model(&self, reason: &str, step: &mut Step) {
+        step.events.push(self.choice_waits());
+        // A goal that is over or paused has no turns to warn of.
+        if self.goal_goes_on() {
+            step.events.push(Event::Error {
+                message: format!(
+                    "The goal's next turns keep the earlier model and effort. Your choice waits for the next turn you start. Codex didn't take it for the goal: {reason}"
+                ),
+                fatal: false,
+            });
+        }
+    }
+
     /// Runs a typed `/goal`. It needs no idle thread: like Codex's terminal,
     /// it acts on the goal beside whatever turn is under way.
     pub(super) fn goal_command(
@@ -317,10 +382,7 @@ impl Codex {
         let mut asked = self.goals.asked.clone();
         let starts = !request.model_first && request.call.starts();
         let (method, params) = if request.model_first {
-            (
-                "thread/settings/update",
-                json!({"threadId":thread,"model":self.selected,"effort":self.reasoning}),
-            )
+            ("thread/settings/update", self.chosen_settings())
         } else {
             match &request.call {
                 Call::Get => ("thread/goal/get", json!({"threadId":thread})),
@@ -573,10 +635,12 @@ impl Codex {
         if !self.unwanted_turn_runs() || self.goals.latest_turn == Began::Unknown {
             return Ok(());
         }
-        let turn = self.goals.unwanted.take();
-        if self.goals.latest_turn == Began::Itself {
-            let params = json!({"threadId":self.thread,"turnId":turn});
-            self.call(step, "turn/interrupt", params, Pending::Other)?;
+        // Closing the chat may have interrupted it already.
+        if let Some(turn) = self.goals.unwanted.take()
+            && self.goals.latest_turn == Began::Itself
+            && self.interrupted_turn.as_ref() != Some(&turn)
+        {
+            self.send_interrupt(turn, step)?;
         }
         Ok(())
     }

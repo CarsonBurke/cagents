@@ -42,6 +42,16 @@ impl TerminalHandle {
     pub fn holder_identity(&self) -> Option<&super::super::holder::Record> {
         self.inner.published.holder_identity.get()
     }
+    /// Whether the program in this terminal ran before this worker, so that
+    /// what was typed there earlier isn't known.
+    pub fn was_adopted(&self) -> bool {
+        self.inner.published.adopted.load(Ordering::Acquire)
+    }
+    /// Whether the terminal has been handed every input accepted for it. The
+    /// program in it may not have read it yet.
+    pub fn input_written(&self) -> bool {
+        self.inner.published.input_storage.is_free()
+    }
     /// Run this terminal's ordinary shutdown within `budget` instead of the
     /// product's. Set it before shutdown starts.
     #[cfg(test)]
@@ -227,6 +237,9 @@ impl TerminalHandle {
         let (begin, admitted) = crossbeam_channel::bounded(1);
         published
             .startup_unresolved
+            .store(config.adoption.is_some(), Ordering::Release);
+        published
+            .adopted
             .store(config.adoption.is_some(), Ordering::Release);
         published
             .startup_parked
@@ -1617,10 +1630,19 @@ impl TerminalHandle {
                     if let Err(detail) = family.kill(deadline) {
                         return unconfirmed_with_processes(&child, detail);
                     }
-                    match family.wait_until(deadline) {
-                        Ok(true) => {}
-                        Ok(false) => return unconfirmed_with_processes(&child, unconfirmed()),
+                    let ended = match family.wait_until(deadline) {
+                        Ok(ended) => ended,
                         Err(detail) => return unconfirmed_with_processes(&child, detail),
+                    };
+                    match family.left_running(Instant::now()) {
+                        Ok(processes) if !processes.is_empty() => {
+                            return TerminalCloseResult::Unconfirmed {
+                                reason: close_processes::left_reason(&processes),
+                                processes,
+                            };
+                        }
+                        _ if ended => {}
+                        _ => return unconfirmed_with_processes(&child, unconfirmed()),
                     }
                     drop(family);
                     if let Err(detail) =

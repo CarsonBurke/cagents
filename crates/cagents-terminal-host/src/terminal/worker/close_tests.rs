@@ -705,17 +705,23 @@ struct RegisteredShell {
     reaper: crate::daemon::child_reaper::TestService,
     holders: PathBuf,
     _lease: crate::daemon::HostLease,
-    _runtime: tempfile::TempDir,
+    _runtime: Option<tempfile::TempDir>,
 }
 
 fn registered_shell() -> RegisteredShell {
+    let runtime = tempfile::Builder::new().prefix("tr-").tempdir().unwrap();
+    let mut shell = registered_shell_in(runtime.path());
+    shell._runtime = Some(runtime);
+    shell
+}
+
+fn registered_shell_in(runtime: &Path) -> RegisteredShell {
     let proof = crate::model::HostSessionProof {
         host_session_id: crate::model::HostSessionId::new(uuid::Uuid::new_v4().to_string()),
         boot_id: crate::daemon::read_boot_id().unwrap(),
         host_incarnation: crate::model::HostIncarnation::new(uuid::Uuid::new_v4().to_string()),
     };
-    let runtime = tempfile::Builder::new().prefix("tr-").tempdir().unwrap();
-    let directory = runtime.path().join(crate::instance::runtime_subdirectory());
+    let directory = runtime.join(crate::instance::runtime_subdirectory());
     let paths = crate::daemon::RuntimePaths {
         socket: directory.join(crate::terminal::ipc::SOCKET_FILE_NAME),
         lock: directory.join("cagentsd.lock"),
@@ -728,7 +734,7 @@ fn registered_shell() -> RegisteredShell {
         &[],
         Some(&proof),
         Some(reaper.reserve().unwrap()),
-        Some(runtime.path()),
+        Some(runtime),
     );
     shell.wait_for_text("CLOSE_READY>");
     RegisteredShell {
@@ -736,7 +742,7 @@ fn registered_shell() -> RegisteredShell {
         reaper,
         holders: paths.directory.join("holders"),
         _lease: lease,
-        _runtime: runtime,
+        _runtime: None,
     }
 }
 
@@ -915,6 +921,68 @@ while time.monotonic() < deadline:
         close_processes::family_tree_outcomes_for_test(owner.holder.pid, owner.holder.start);
     assert!(decided > 0);
     assert_eq!(fell_back, 0);
+}
+
+/// A terminal with a job of its own, and one that shows a holder's name while
+/// the registry, once `spoil` is done with it, can't say whether it is one.
+#[cfg(target_os = "linux")]
+fn assert_close_leaves_and_names_a_suspected_holder(spoil: fn(&Path), mend: fn(&Path)) {
+    if super::tests::isolated_retirement_worker_case() {
+        return;
+    }
+    // The registry this process reads when it closes the terminal.
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap();
+    let fixture = registered_shell_in(Path::new(&runtime));
+    let shell = &fixture.shell;
+    let job = shutdown_background_job(shell);
+    fs::remove_file(shell.home.path().join("child.pid")).unwrap();
+    std::os::unix::fs::symlink("/bin/sleep", shell.home.path().join("cagents-holder")).unwrap();
+    let suspect = shutdown_job(
+        shell,
+        b"sh -c 'trap \"\" HUP; echo $$ > child.pid; exec ./cagents-holder 60' &\n",
+        Some("sleep"),
+    );
+    let pid = suspect.0.pid() as libc::pid_t;
+    shell.wait_for("the job to take a holder's name", || {
+        fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name == "cagents-holder\n")
+    });
+
+    spoil(&fixture.holders);
+    assert_eq!(
+        shell.terminal.close_checked(false),
+        TerminalCloseResult::Active
+    );
+    let closed = shell.terminal.close_checked(true);
+    mend(&fixture.holders);
+    let TerminalCloseResult::Unconfirmed { processes, .. } = closed else {
+        panic!("the process left was not named: {closed:?}");
+    };
+    let named: Vec<_> = processes
+        .iter()
+        .map(|process| (process.process.pid, process.name.as_str(), process.proved))
+        .collect();
+    assert_eq!(named, [(pid, "cagents-holder", false)]);
+    assert!(job.0.wait_for_exit(crate::test_timing::EVENTUALLY).unwrap());
+    assert!(!suspect.0.exited().unwrap(), "it may hold another session");
+    assert!(!job_is_stopped(pid));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn checked_close_leaves_and_names_what_an_unreadable_record_may_name() {
+    assert_close_leaves_and_names_a_suspected_holder(
+        |holders| fs::write(holders.join("unreadable.json"), "{").unwrap(),
+        |holders| fs::remove_file(holders.join("unreadable.json")).unwrap(),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn checked_close_works_while_the_registry_directory_is_unusable() {
+    assert_close_leaves_and_names_a_suspected_holder(
+        |holders| fs::set_permissions(holders, fs::Permissions::from_mode(0o755)).unwrap(),
+        |holders| fs::set_permissions(holders, fs::Permissions::from_mode(0o700)).unwrap(),
+    );
 }
 
 /// #7761's question is only for running jobs: a root that exits alone, its

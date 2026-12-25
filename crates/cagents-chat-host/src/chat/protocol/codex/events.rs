@@ -125,6 +125,10 @@ impl Codex {
                     self.goal_answered(request, &frame, &mut step)?;
                     return Ok(step);
                 }
+                Pending::GoalModel => {
+                    self.goal_model_answered(&frame, &mut step);
+                    return Ok(step);
+                }
                 Pending::GoalStop {
                     turn,
                     next_turn,
@@ -242,6 +246,19 @@ impl Codex {
                     }
                     return Ok(step);
                 }
+                if let Pending::Attach { renamed, .. } = &pending
+                    && let Some(refusal) = error["message"].as_str()
+                    && crate::project_trust::CodexFallback::applies_to(refusal)
+                    && let Some(fallback) = self.without_project.take()
+                {
+                    // Nothing started, so what the person sent still waits
+                    // for the thread.
+                    let (trust, notice) = fallback.without_project(refusal);
+                    self.trust_project(trust);
+                    self.project_notice = Some(notice);
+                    self.attach(renamed.clone(), &mut step)?;
+                    return Ok(step);
+                }
                 if matches!(pending, Pending::History { .. }) {
                     self.finish_history(&mut step)?;
                 }
@@ -285,6 +302,16 @@ impl Codex {
                     return Ok(step);
                 }
                 if matches!(pending, Pending::SideSource { .. }) {
+                    return Ok(step);
+                }
+                if let Pending::Interrupt(turn) = &pending
+                    && self.closing
+                    && self.turn() != Some(turn.as_str())
+                {
+                    // The turn ended by itself first, and closing interrupts
+                    // one that follows it. After a Stop, one that follows can
+                    // run on, so the reader is told.
+                    tracing::debug!(%error, "Codex had ended the turn to interrupt");
                     return Ok(step);
                 }
                 if matches!(pending, Pending::TurnModel { .. }) {
@@ -389,7 +416,10 @@ impl Codex {
                         detail: chat::TURN_FAILED.into(),
                     });
                 }
-                let fatal = matches!(pending, Pending::Initialize | Pending::Attach { .. });
+                let fatal = matches!(
+                    pending,
+                    Pending::Initialize | Pending::Attach { .. } | Pending::Limits
+                );
                 let message = format!(
                     "{}{}",
                     if matches!(pending, Pending::StopChild(_)) {
@@ -433,7 +463,10 @@ impl Codex {
                 .get("result")
                 .ok_or("Codex RPC response is missing result/error")?;
             match pending {
-                Pending::IdleGoal { .. } | Pending::Goal(_) | Pending::GoalStop { .. } => {
+                Pending::IdleGoal { .. }
+                | Pending::Goal(_)
+                | Pending::GoalModel
+                | Pending::GoalStop { .. } => {
                     unreachable!("goal answers handled before provider outcomes")
                 }
                 Pending::LoginRecovery {
@@ -492,22 +525,7 @@ impl Codex {
                     self.server_identity = identity;
                     step.writes
                         .push(json!({"method":"initialized","params":{}}));
-                    let pending = Pending::Attach {
-                        renamed: None,
-                        source_order: self.next_id.saturating_add(1),
-                    };
-                    let (method, mut params) = if self.thread.is_some() {
-                        (
-                            "thread/resume",
-                            json!({"threadId":self.thread,"excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}}),
-                        )
-                    } else {
-                        ("thread/start", self.start.clone())
-                    };
-                    if let Some(projects) = &self.projects {
-                        params["config"]["projects"] = projects.clone();
-                    }
-                    self.call(&mut step, method, params, pending)?;
+                    self.attach(None, &mut step)?;
                     self.call(
                         &mut step,
                         "model/list",
@@ -618,6 +636,22 @@ impl Codex {
                     }
                     if !fresh && self.terminals.joined_server {
                         self.list_terminals(&mut step)?;
+                    }
+                    if let Some(notice) = self.project_notice.take() {
+                        step.events.push(Event::Item(notice));
+                    }
+                    let looser = self.looser_than_limits(result);
+                    // The policy may be one the configuration asks for.
+                    let policy = &result["approvalPolicy"];
+                    let asks_less = self.start["approvalPolicy"] == APPROVALS[0]
+                        && policy.is_string()
+                        && policy != APPROVALS[0];
+                    if fresh && (asks_less || !looser.is_empty()) {
+                        // It was asked for them, so asking again won't help.
+                        step.events
+                            .push(Event::Item(crate::project_trust::limits_not_taken()));
+                    } else if !looser.is_empty() {
+                        self.hold_to_limits(id, looser, &mut step)?;
                     }
                     self.finish_setup(&mut step);
                 }
@@ -940,12 +974,7 @@ impl Codex {
                         {
                             self.held_stop = HeldStop::Dropped;
                         } else {
-                            self.call(
-                                &mut step,
-                                "turn/interrupt",
-                                json!({"threadId":self.thread,"turnId":id}),
-                                Pending::Other,
-                            )?;
+                            self.send_interrupt(id.to_owned(), &mut step)?;
                             self.held_stop = HeldStop::Sent;
                         }
                     }
@@ -1214,6 +1243,10 @@ impl Codex {
                             return Ok(step);
                         }
                         self.read_child_name(&id, &result["thread"], &mut step);
+                        let looser = self.looser_than_limits(result);
+                        if !self.chose_permissions && !looser.is_empty() {
+                            self.hold_to_limits(&id, looser, &mut step)?;
+                        }
                     }
                     self.resume_waiting_children(&id, &mut step)?;
                     // Overflow abandons only hydration, retaining live content.
@@ -1338,7 +1371,12 @@ impl Codex {
                         )?;
                     }
                 }
-                Pending::PermissionMode { mode } => {
+                Pending::Limits => self.finish_setup(&mut step),
+                Pending::PermissionMode {
+                    mode,
+                    beyond_limits,
+                } => {
+                    self.chose_permissions = beyond_limits;
                     // The report may have come first. With another choice
                     // still unreported, the mode shown may not be the last.
                     if self.mode_unreported.is_some()
@@ -1356,6 +1394,7 @@ impl Codex {
                 Pending::CourierSteer { .. } | Pending::Steer => {
                     self.message_taken(string(&frame, "id")?, None, &mut step)?;
                 }
+                Pending::Interrupt(_) => {}
                 Pending::TurnModel {
                     turn,
                     model,
@@ -1485,7 +1524,12 @@ impl Codex {
         let notification_frame_turn = params["turnId"]
             .as_str()
             .or_else(|| params["turn"]["id"].as_str());
+        // The error that ended this turn came before the completion that says so.
+        let completes_errored = method == "turn/completed"
+            && notification_frame_turn.is_some()
+            && self.turn_boundary.errored() == notification_frame_turn;
         if method != "turn/started"
+            && !completes_errored
             && notification_frame_turn
                 .is_some_and(|turn| self.turn_boundary.current() != Some(turn))
         {
@@ -1657,9 +1701,11 @@ impl Codex {
                     }
                 }
                 // A completed ID is current only when a start, active attach,
-                // or exact accepted request reply has established ownership.
-                let current =
-                    method == "turn/started" || self.turn_boundary.current() == Some(turn_id);
+                // or exact accepted request reply has established ownership,
+                // and nothing has begun since an error ended it.
+                let current = method == "turn/started"
+                    || completes_errored
+                    || self.turn_boundary.current() == Some(turn_id);
                 if method == "turn/completed"
                     && let Some(Pending::Turn {
                         notification_revision,
@@ -1729,6 +1775,10 @@ impl Codex {
                         .push(Event::PromptCache(chat::prompt_cache::Evidence::Request));
                 }
                 self.materialized = true;
+                // A compaction the reader asked for answers no message.
+                let compacts = self.tracked_compaction.as_ref().is_some_and(|compaction| {
+                    compaction.turn.as_deref() == Some(turn_id) && !compaction.user_input
+                });
                 if method == "turn/completed" {
                     self.complete_compaction_turn(turn_id, turn, &mut step);
                 }
@@ -1790,7 +1840,10 @@ impl Codex {
                         if self.model_turn.as_deref() == Some(turn_id) {
                             self.model_turn_settled = true;
                         }
-                        if !self.adopted_parent_turn() || self.activity.turn_is_busy() {
+                        // The error that ended the turn settled it already.
+                        if !completes_errored
+                            && (!self.adopted_parent_turn() || self.activity.turn_is_busy())
+                        {
                             TurnBoundary::Settled.publish(&mut step.events);
                         }
                     }
@@ -1871,6 +1924,11 @@ impl Codex {
                         let failure = self.child_failed(turn_id, message);
                         step.events.push(failure);
                     } else if !self.is_child {
+                        // Any later error replaces the conversation's own, so
+                        // the conversation keeps which one ended the turn.
+                        if current && turn["status"] == "failed" && !compacts {
+                            step.events.push(turn_failure(turn_id, message.clone()));
+                        }
                         step.events.push(Event::Error {
                             message,
                             fatal: false,
@@ -2276,5 +2334,67 @@ impl Codex {
                     for event in &step.events { context.preview.observe(event); }
                 }
         Ok(step)
+    }
+
+    /// Starts this conversation's thread, or resumes the one it has.
+    fn attach(&mut self, renamed: Option<Option<String>>, step: &mut Step) -> Result<(), String> {
+        let (method, mut params) = if self.thread.is_some() {
+            (
+                "thread/resume",
+                json!({"threadId":self.thread,"excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}}),
+            )
+        } else {
+            ("thread/start", self.start.clone())
+        };
+        self.settle_project(&mut params, self.thread.is_some());
+        let pending = Pending::Attach {
+            renamed,
+            source_order: self.next_id.saturating_add(1),
+        };
+        self.call(step, method, params, pending)
+    }
+
+    /// Tells the thread `params` starts or resumes what is settled about its
+    /// project, and `limited` one the strictest modes with it.
+    pub(super) fn settle_project(&self, params: &mut Value, limited: bool) {
+        let Some(trust) = &self.trust else {
+            return;
+        };
+        for (setting, value) in trust.configuration() {
+            params["config"][setting] = value;
+        }
+        if limited {
+            for (setting, mode) in &trust.resumed {
+                params[*setting] = json!(mode);
+            }
+        }
+    }
+
+    /// The limits of a project that is off that the thread does more than, by
+    /// `reply`, as Codex's settings.
+    fn looser_than_limits(&self, reply: &Value) -> serde_json::Map<String, Value> {
+        self.trust
+            .as_ref()
+            .map(|trust| beyond_limits(trust, &reply["approvalPolicy"], &reply["sandbox"]["type"]))
+            .unwrap_or_default()
+    }
+
+    /// Holds the resumed `thread` to `limits`, the conversation's own before
+    /// anything is sent to it.
+    fn hold_to_limits(
+        &mut self,
+        thread: &str,
+        limits: serde_json::Map<String, Value>,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        let own = self.thread.as_deref() == Some(thread);
+        let mut params = Value::Object(limits);
+        params["threadId"] = thread.into();
+        // A subagent that can't be held to them says so, and leaves the
+        // conversation as it is.
+        let pending = if own { Pending::Limits } else { Pending::Other };
+        self.call(step, "thread/settings/update", params, pending)?;
+        self.idle_retirement.changed_settings |= own;
+        Ok(())
     }
 }

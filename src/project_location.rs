@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{git_requirement, model::ProjectKind};
-#[cfg(any(feature = "ui", feature = "host"))]
+#[cfg(any(feature = "ui", feature = "host", not(test)))]
 use crate::{
     repository::{WorktreeRecord, stable_worktree_id, worktree_birth_time},
     workspace_model::primary_checkout,
@@ -15,7 +15,9 @@ use crate::{
 
 use cagents_repository::git_read;
 pub(crate) use cagents_repository::project_location::GIT_REPOSITORY_ENVIRONMENT;
-pub use cagents_repository::project_location::{GitDirectories, common_directory, git_directories};
+pub use cagents_repository::project_location::{
+    GitDirectories, common_directory, files_written, git_directories,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ProjectLocation {
@@ -446,7 +448,7 @@ pub fn is_primary_checkout(root: &Path, repository: &Path) -> bool {
 /// `None` for a repository inside its checkout, whose key names it, and for a
 /// bare one, which has none: neither asks Git anything. The key itself when
 /// the main checkout can't be found.
-#[cfg(any(feature = "ui", feature = "host"))]
+#[cfg(any(feature = "ui", feature = "host", not(test)))]
 pub fn resolve_primary_row(
     records: &mut [WorktreeRecord],
     selected: &Path,

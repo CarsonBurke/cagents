@@ -12,7 +12,8 @@ use crate::{
         mailbox::{Message, Outgoing, Party, To},
     },
     candidates::{
-        Activity, Author, AuthorIdentity, Candidate, FeedbackDelivery, ListRow, SessionStatus,
+        Activity, Author, AuthorIdentity, Candidate, CandidateId, FeedbackDelivery, ListRow,
+        SessionStatus,
     },
     model::{ChannelId, MessageId, TerminalId},
     new_agents::Defaults,
@@ -42,10 +43,7 @@ pub(in crate::host) fn author(
             .get(&session)?
             .handle()
             .clone();
-        let snapshot = handle.snapshot(None)?;
-        if snapshot.has_later {
-            return None;
-        }
+        let snapshot = handle.newest().ok()?;
         snapshot.items.last().map(|item| item.id.clone())
     });
     let live = super::directory::live_session(host, session);
@@ -250,15 +248,52 @@ fn session_surface(host: &SharedHost, id: TerminalId) -> Option<Surface> {
         .then_some(Surface::Terminal)
 }
 
+/// Feedback as an agent gets it.
+#[derive(Debug, Clone)]
+pub(in crate::host) struct FeedbackText {
+    pub text: String,
+    /// What cagents used to write under a line that named the candidate.
+    pub body: String,
+}
+
+impl FeedbackText {
+    /// The name of the title among the data that ends the text.
+    pub const TITLE: &'static str = "candidate";
+
+    /// Feedback that is nothing but `text`.
+    #[cfg(test)]
+    pub fn plain(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            body: text.into(),
+        }
+    }
+
+    /// Whether `delivered` under this feedback's ID is this feedback. The
+    /// title may have been edited since; the ID, which the store binds to
+    /// this candidate and feedback, already identifies the rest.
+    fn is(&self, delivered: &str) -> bool {
+        // A title is on one line of its own, so this finds the line even if
+        // the feedback or the title has the same text.
+        let title = format!("\n  \"{}\": ", Self::TITLE);
+        let untitled = |text: &str| text.rfind(&title).map(|at| text[..at].to_owned());
+        delivered == self.text
+            || untitled(delivered).is_some_and(|text| untitled(&self.text) == Some(text))
+            || crate::chat::asked::earlier_feedback(delivered)
+                .and_then(|rest| rest.split_once("\n\n"))
+                .is_some_and(|(_, body)| body == self.body)
+    }
+}
+
 pub(in crate::host) fn deliver_author(
     host: &SharedHost,
     author: &Author,
     feedback_id: Uuid,
-    text: String,
+    text: &FeedbackText,
 ) -> Result<FeedbackDelivery, String> {
     let outgoing = Outgoing {
         to: To::Session(author.session.to_string()),
-        body: text,
+        body: text.text.clone(),
         wait_ms: None,
     };
     outgoing.validate()?;
@@ -281,8 +316,7 @@ pub(in crate::host) fn deliver_author(
     };
     {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(delivery) = previous_author_feedback(&store, author, message.id, &message.body)?
-        {
+        if let Some(delivery) = previous_author_feedback(&store, author, message.id, text)? {
             return Ok(delivery);
         }
         let lineage = store
@@ -330,14 +364,15 @@ pub(in crate::host) fn previous_author_feedback(
     store: &Registry,
     author: &Author,
     id: MessageId,
-    text: &str,
+    text: &FeedbackText,
 ) -> Result<Option<FeedbackDelivery>, String> {
     let Some(posted) = store.message(id)? else {
         return Ok(None);
     };
     if posted.from.lineage.is_some()
+        || posted.from.device.is_some()
         || posted.to.lineage != Some(author.lineage)
-        || !same_feedback(&posted.body, text)
+        || !text.is(&posted.body)
     {
         return Ok(Some(FeedbackDelivery::Failed(
             "This feedback ID already belongs to another message".into(),
@@ -346,20 +381,21 @@ pub(in crate::host) fn previous_author_feedback(
     Ok(Some(FeedbackDelivery::Sent { message: id }))
 }
 
-/// Whether a retry's text is the feedback already delivered under its ID.
-/// The first paragraph names the candidate, whose title may have been
-/// edited between the attempts; the feedback ID, which the store binds to
-/// this candidate and feedback, already identifies the rest.
-fn same_feedback(delivered: &str, retried: &str) -> bool {
-    fn body(text: &str) -> Option<&str> {
-        text.split_once("\n\n").map(|(_, body)| body)
-    }
-    delivered == retried
-        || body(delivered).is_some_and(|delivered| body(retried) == Some(delivered))
+fn feedback_key(candidate: CandidateId, feedback_id: Uuid) -> String {
+    format!("cagents-candidate-feedback:{candidate}:{feedback_id}")
 }
 
-fn feedback_key(candidate: &Candidate, feedback_id: Uuid) -> String {
-    format!("cagents-candidate-feedback:{}:{feedback_id}", candidate.id)
+/// What has become by now of feedback accepted for a new agent. Its run can
+/// wait for a slot long after it was accepted, and end without ever starting.
+/// `None` where the registry has no such run.
+pub(in crate::host) fn new_feedback(
+    store: &Registry,
+    candidate: CandidateId,
+    feedback_id: Uuid,
+) -> Result<Option<FeedbackDelivery>, String> {
+    Ok(store
+        .submitted(&Origin::User, &feedback_key(candidate, feedback_id))?
+        .map(|submitted| delivery(submitted.accepted)))
 }
 
 /// The user may retry after the daemon accepted a run, even if the worktree,
@@ -368,18 +404,19 @@ pub(in crate::host) fn previous_new_feedback(
     host: &SharedHost,
     candidate: &Candidate,
     feedback_id: Uuid,
-    text: &str,
+    text: &FeedbackText,
     provider: Option<Provider>,
     account: Option<&AccountId>,
 ) -> Result<Option<FeedbackDelivery>, String> {
     let registry = registry(host)?;
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
     let origin = Origin::User;
-    let Some(request) = store.submitted_request(&origin, &feedback_key(candidate, feedback_id))?
+    let Some(request) =
+        store.submitted_request(&origin, &feedback_key(candidate.id, feedback_id))?
     else {
         return Ok(None);
     };
-    if !same_feedback(&request.prompt, text)
+    if !text.is(&request.prompt)
         || !matches!(&request.destination, Destination::New(spec)
             if spec.target.directory == candidate.worktree
                 && spec.target.repository == candidate.project
@@ -401,7 +438,7 @@ pub(in crate::host) fn deliver_new(
     candidate: &Candidate,
     channel: ChannelId,
     feedback_id: Uuid,
-    text: String,
+    text: &FeedbackText,
     provider: Option<Provider>,
     account: Option<AccountId>,
 ) -> Result<FeedbackDelivery, String> {
@@ -421,8 +458,8 @@ pub(in crate::host) fn deliver_new(
     let request = Submit {
         name: None,
         destination: Destination::New(spec.clone()),
-        prompt: text,
-        idempotency_key: feedback_key(candidate, feedback_id),
+        prompt: text.text.clone(),
+        idempotency_key: feedback_key(candidate.id, feedback_id),
     };
     match super::start_new(
         host,
@@ -438,7 +475,7 @@ pub(in crate::host) fn deliver_new(
             host,
             candidate,
             feedback_id,
-            &request.prompt,
+            text,
             provider,
             account.as_ref(),
         )?
@@ -447,24 +484,41 @@ pub(in crate::host) fn deliver_new(
 }
 
 fn delivery(accepted: Accepted) -> FeedbackDelivery {
-    match accepted.run.state {
-        State::Failed | State::Cancelled if accepted.run.provider_key.is_none() => {
-            FeedbackDelivery::FailedToStart {
-                agent: accepted.agent.id,
-                reason: accepted
-                    .run
-                    .result
-                    .diagnostic
-                    .or_else(|| {
-                        (!accepted.run.result.text.is_empty()).then_some(accepted.run.result.text)
-                    })
-                    .unwrap_or_else(|| "The feedback session failed to start".into()),
-            }
+    let Accepted { agent, run, .. } = accepted;
+    let unsent = run.provider_key.is_none()
+        && match run.state {
+            // A run fails without a start only before its prompt goes out.
+            State::Failed => true,
+            // One stopped or lost may have been given the feedback just before,
+            // if it had a chat to give it to.
+            State::Cancelled | State::Interrupted => agent.session.is_none(),
+            _ => false,
+        };
+    if unsent {
+        FeedbackDelivery::FailedToStart {
+            agent: agent.id,
+            reason: run
+                .result
+                .diagnostic
+                // Whoever shows the reason says that it didn't start.
+                .map(|said| match said.strip_prefix("Not started: ") {
+                    Some(why) => why.to_owned(),
+                    None => said,
+                })
+                .or_else(|| (!run.result.text.is_empty()).then_some(run.result.text))
+                .unwrap_or_else(|| {
+                    if agent.closed {
+                        "The agent was closed before it started".into()
+                    } else {
+                        "The feedback session failed to start".into()
+                    }
+                }),
         }
-        _ => FeedbackDelivery::Started {
-            agent: accepted.agent.id,
-            session: accepted.agent.session.as_ref().map(|session| session.id()),
-        },
+    } else {
+        FeedbackDelivery::Started {
+            agent: agent.id,
+            session: agent.session.as_ref().map(|session| session.id()),
+        }
     }
 }
 
@@ -520,20 +574,35 @@ pub(super) fn choose_provider(
 
 #[cfg(test)]
 mod tests {
-    use super::same_feedback;
+    use super::FeedbackText;
+    use crate::prompt_data::Prompt;
+
+    fn feedback(title: &str, body: &str) -> FeedbackText {
+        let mut prompt = Prompt::new(format!("Context: c.\n\n{body}"));
+        prompt.data([(FeedbackText::TITLE, title.into())]);
+        FeedbackText {
+            text: prompt.finish(),
+            body: body.into(),
+        }
+    }
 
     #[test]
     fn a_retry_is_the_same_feedback_under_a_renamed_title_but_not_with_other_text() {
-        let sent = "Feedback on candidate \"Old\" (c)\n\nAdd a test";
-        assert!(same_feedback(sent, sent));
-        assert!(same_feedback(
-            sent,
-            "Feedback on candidate \"New\" (c)\n\nAdd a test"
-        ));
-        assert!(!same_feedback(
-            sent,
-            "Feedback on candidate \"Old\" (c)\n\nAdd two tests"
-        ));
-        assert!(!same_feedback("Add a test", "Add two tests"));
+        let sent = feedback("Old", "Add a test");
+        assert!(sent.is(&sent.text));
+        assert!(feedback("New", "Add a test").is(&sent.text));
+        assert!(!feedback("Old", "Add two tests").is(&sent.text));
+        assert!(!feedback("Old", "Add a test\n\nAnd a comment").is(&sent.text));
+        assert!(!sent.is("Add a test"));
+        assert!(!sent.is(""));
+    }
+
+    #[test]
+    fn a_retry_knows_feedback_that_an_earlier_version_delivered() {
+        for candidate in ["\"Old\" (c)", "2b1f9f0e-54a5-4a34-9c0c-0c7f3a8f6d11"] {
+            let sent = format!("Feedback on candidate {candidate}\n\nAdd a test\n\nAnd a comment");
+            assert!(feedback("New", "Add a test\n\nAnd a comment").is(&sent));
+            assert!(!feedback("Old", "Add a test").is(&sent));
+        }
     }
 }

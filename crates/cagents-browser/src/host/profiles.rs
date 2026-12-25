@@ -15,10 +15,17 @@
 use cagents_browser::agent::Profile;
 use cef::*;
 
-/// A new in-memory request context for `profile`.
+use crate::host;
+
+/// A new in-memory request context for `profile`, which trusts no server the
+/// person let stand unverified.
 pub fn create(profile: &Profile) -> Option<RequestContext> {
     let settings = RequestContextSettings::default();
-    let context = request_context_create_context(Some(&settings), None);
+    let context = request_context_create_context(Some(&settings), None).filter(|context| {
+        host::excepted_names()
+            .iter()
+            .all(|name| keep_exception_out(context, name))
+    });
     if context.is_none() {
         eprintln!(
             "cagents-browser: could not create the request context for agent profile {}",
@@ -26,4 +33,25 @@ pub fn create(profile: &Profile) -> Option<RequestContext> {
         );
     }
     context
+}
+
+/// Has `context` refuse the certificates of servers called `name`, whatever
+/// the person let stand there. Chromium has an in-memory profile inherit the
+/// person's decision where it has none of its own: `SSL_CERT_DECISIONS` is
+/// `INHERIT_IN_INCOGNITO`. It takes no decision for every name at once in
+/// such a profile, and says nothing of it. One that isn't a dictionary it
+/// reads as a refusal and, unlike a dictionary it finds expired or malformed,
+/// leaves in place.
+pub fn keep_exception_out(context: &RequestContext, name: &str) -> bool {
+    let Some(mut refused) = value_create().filter(|value| value.set_bool(0) == 1) else {
+        return false;
+    };
+    // As Chromium's `StatefulSSLHostStateDelegate` files one, by name.
+    context.set_website_setting(
+        Some(&CefString::from(format!("https://{name}").as_str())),
+        None,
+        ContentSettingTypes::SSL_CERT_DECISIONS,
+        Some(&mut refused),
+    );
+    true
 }

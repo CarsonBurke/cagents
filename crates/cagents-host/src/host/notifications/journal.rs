@@ -86,7 +86,19 @@ fn placeholders(count: usize) -> String {
     sql
 }
 
+impl From<String> for OpenError {
+    fn from(error: String) -> Self {
+        Self::Retryable(error)
+    }
+}
+
 impl Journal {
+    /// As [`Self::open`] for the broker, which alone writes to it. A reader
+    /// that has the damaged file open goes on reading that one.
+    fn open_or_repair(path: &Path) -> Result<Self, OpenError> {
+        crate::host::damaged::open_or_repair(path, |db, _| rollback::count_on(db), Self::open)
+    }
+
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         crate::secure_file::prepare_private_sqlite_file(path).map_err(OpenError::retryable)?;
         // A URI preserves non-UTF8 filesystem names and quotes SQLite's URI
@@ -673,12 +685,17 @@ impl Journal {
             .optional()
             .map_err(|error| error.to_string())?;
         let Some(ordinal) = ordinal else {
-            if matches!(event.target, Target::SessionInbox(_)) {
-                // Same arrival, potentially a successor terminal. Keep
+            if matches!(
+                event.target,
+                Target::SessionInbox(_) | Target::MergedWorktree(_)
+            ) {
+                // Same arrival, potentially a successor terminal, or a merged
+                // worktree back in a state it was in before. Keep
                 // notice identity/dismissal/delivery; refresh routing
-                // metadata without publishing the backlog again.
+                // metadata and words without publishing the backlog again.
                 tx.execute(
-                    "UPDATE attention_notices SET event = ?1 WHERE session = ?2",
+                    "UPDATE attention_notices SET event = ?1 \
+                     WHERE session = ?2 AND event <> ?1",
                     params![&serialized, &session],
                 )
                 .map_err(|error| error.to_string())?;
@@ -1087,6 +1104,24 @@ impl Journal {
         tx.commit().map_err(|error| format_error(&error))
     }
 
+    /// Replaces what `notice` says with its event as it is now, and durably
+    /// withdraws the toast that said otherwise. It stays as read as it was.
+    pub fn restate(&mut self, notice: &Notice) -> Result<(), String> {
+        let event = serde_json::to_string(&notice.event).map_err(|error| error.to_string())?;
+        let id = notice.id.to_string();
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE attention_notices SET event = ?1 WHERE id = ?2",
+            params![event, id],
+        )
+        .map_err(|error| error.to_string())?;
+        if notice.delivered {
+            remember_notice_withdrawal(&tx, &notice.event.target.storage_key(), &id)
+                .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     pub fn acknowledge(&mut self, id: Uuid) -> Result<Option<String>, String> {
         let tx = self.0.transaction().map_err(|error| error.to_string())?;
         let key = acknowledge_notice(&tx, id).map_err(|error| error.to_string())?;
@@ -1220,17 +1255,27 @@ fn acknowledge_sessions(
     let mut acknowledged = Vec::new();
     for batch in keys.chunks(QUERY_BATCH) {
         let select_sql = format!(
-            "SELECT session, acknowledged FROM attention_notices WHERE session IN ({})",
+            "SELECT session, acknowledged, event FROM attention_notices WHERE session IN ({})",
             placeholders(batch.len())
         );
         let unread: Vec<String> = {
             let mut stmt = db.prepare(&select_sql)?;
             stmt.query_map(params_from_iter(batch.iter()), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .filter_map(|(session, acknowledged)| (!acknowledged).then_some(session))
+            .filter_map(|(session, acknowledged, event)| {
+                // A saved request waits to be decided, whatever turns start.
+                let settled = !acknowledged
+                    && !Event::from_journal(&event)
+                        .is_ok_and(|event| super::is_saved_request(&event));
+                settled.then_some(session)
+            })
             .collect()
         };
         if unread.is_empty() {
@@ -1369,7 +1414,7 @@ impl Reopening {
             .ok_or(OpenError::Permanent(
                 "Notification data directory is unavailable",
             ))
-            .and_then(Journal::open);
+            .and_then(Journal::open_or_repair);
         Self {
             path,
             journal,
@@ -1424,7 +1469,7 @@ impl Reopening {
         if now < self.retry_at()? {
             return None;
         }
-        match Journal::open(path) {
+        match Journal::open_or_repair(path) {
             Ok(journal) => match std::mem::replace(&mut self.journal, Ok(journal)) {
                 Err(OpenError::Retryable(error)) => Some(error),
                 _ => unreachable!("a reopen deadline requires a retryable failure"),

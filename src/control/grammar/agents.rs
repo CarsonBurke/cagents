@@ -1,11 +1,18 @@
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
 use super::standard_input;
-use super::{FIELDS_HELP, PathBuf, Subcommand, parse_positive_seconds};
+use super::{FIELDS_HELP, Handle, PathBuf, Subcommand, parse_positive_seconds};
 use crate::{
     account::reference::AccountRef,
     agent::Provider,
     model::{AgentId, ChannelId},
 };
+
+/// What the commands that act on any session's agent take.
+const ANY_HANDLE: &str = "Agent handle or ID, or a session ID. Unique ID prefixes work";
+/// Whose agents they act on.
+const ANY_AGENT: &str = "The person, and an agent with Full approvals, can name any \
+    session's agent or chat, whoever started it. It keeps its owner. An agent with limited \
+    approvals can name only agents it started.";
 
 // Parsed once per CLI invocation and dispatched at once, so boxing `Spawn` would only add indirection.
 #[allow(clippy::large_enum_variant)]
@@ -20,6 +27,7 @@ pub enum AgentCommand {
     },
     /// Start an agent on one prompt, accepted durably.
     #[command(
+        aliases = ["start", "create", "new"],
         after_help = "Without --channel or --worktree, the agent joins the caller's channel \
         or worktree, or the channel its lineage last belonged to when that is missing or \
         ambiguous. An agent for another project, or for a caller that never belonged to a \
@@ -43,9 +51,10 @@ pub enum AgentCommand {
         /// else the current directory.
         #[arg(long)]
         directory: Option<PathBuf>,
-        /// Place the agent in this channel; the default is below.
+        /// Place the agent in this channel, by its title, its ID or at least
+        /// four characters of that; the default is below.
         #[arg(long)]
-        channel: Option<ChannelId>,
+        channel: Option<Handle<ChannelId>>,
         /// Place the agent among the panes of the project's folder or of
         /// this worktree, instead of a channel; also the working
         /// directory unless --directory names another.
@@ -113,14 +122,16 @@ pub enum AgentCommand {
         #[command(flatten)]
         show: ShowArgs,
     },
-    /// Read an owned agent and its latest run.
+    /// Read an agent and its latest run.
+    #[command(after_help = ANY_AGENT)]
     Status {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         agent: String,
         #[command(flatten)]
         show: ShowArgs,
     },
     /// List this caller's open agents without their results.
+    #[command(after_help = "`cagents sessions --all` lists every session's agents and chats.")]
     List {
         #[arg(long, value_name = "FIELDS", value_delimiter = ',', help = FIELDS_HELP,
             value_parser = clap::builder::PossibleValuesParser::new(LIST_FIELDS))]
@@ -147,14 +158,16 @@ pub enum AgentCommand {
         #[command(flatten)]
         show: ShowArgs,
     },
-    /// List the questions and approvals an owned agent is waiting on.
+    /// List the questions and approvals an agent is waiting on.
+    #[command(after_help = ANY_AGENT)]
     Requests {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         agent: String,
     },
-    /// Answer one of an owned agent's requests with one of its actions.
+    /// Answer one of an agent's requests with one of its actions.
+    #[command(after_help = ANY_AGENT)]
     Answer {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         agent: String,
         /// The request ID `requests` lists.
         request: String,
@@ -166,14 +179,16 @@ pub enum AgentCommand {
         #[arg(long = "field", value_name = "FIELD=VALUE")]
         fields: Vec<String>,
     },
-    /// Interrupt an owned agent's active run.
+    /// Interrupt an agent's active run.
     #[command(
         after_help = "It also withdraws, unsent, the prompts you left waiting for the \
-        agent, and names them. Messages from others stay and run next. To stop the agent \
-        and tell it something else, use `agent send --interrupt`."
+        agent, and names them. Messages from others stay and run next, as does everything \
+        that waits for an agent you didn't start. To stop your agent and tell it something \
+        else, use `agent send --interrupt`. The person, and an agent with Full approvals, \
+        can name any session's agent or chat. It keeps its owner."
     )]
     Interrupt {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         agent: String,
         /// Also stop the provider's background subagents with the interrupt,
         /// including any waiting on their own background work.
@@ -196,8 +211,9 @@ pub enum AgentCommand {
         settings: SettingsArgs,
     },
     /// Stop and close an agent, including its background subagents.
+    #[command(after_help = ANY_AGENT)]
     Close {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         #[arg(
             required_unless_present = "interrupted",
             conflicts_with = "interrupted"
@@ -218,7 +234,12 @@ pub struct PromptArgs {
     #[arg(value_name = "PROMPT", allow_hyphen_values = true)]
     pub text: Option<String>,
     /// Read the prompt from this file, or from standard input for `-`.
-    #[arg(long, value_name = "FILE", conflicts_with = "text")]
+    #[arg(
+        long,
+        visible_alias = "file",
+        value_name = "FILE",
+        conflicts_with = "text"
+    )]
     pub prompt_file: Option<PathBuf>,
     /// Legacy named prompt; prefer the positional prompt or --prompt-file.
     #[arg(long = "prompt", hide = true, conflicts_with_all = ["text", "prompt_file"])]
