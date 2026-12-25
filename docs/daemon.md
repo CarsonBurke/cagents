@@ -618,9 +618,9 @@ unless the update is recorded as finished. A Linux computer whose hostname
 changed counts as another one. If nothing recorded the computer, because a
 version that doesn't record it had the data last or an unreadable claim was
 moved aside, restore decides from the checkpoint alone, as it does without a
-reboot. The daemon refuses to start before that only if the checkpoint carries a
-running terminal that restore may not start again: the reboot ended it, so
-restore would fail, but only after it had restarted conversations.
+reboot. The daemon refuses to start before that only if a checkpoint ready to
+restore carries a terminal that the reboot ended and restore may not start
+again, as the update could be another computer's.
 
 Cleanup reads the archives too, for the sessions they name. One that this
 version can't decode is skipped with a warning, once per daemon. While it is
@@ -729,8 +729,20 @@ the reason when reopened. Each later daemon start tries again to reattach the
 retained holder; the record is cleared once the conversation is reattached or
 explicitly closed, or at the next daemon start after its holder is gone (for
 example after a reboot), when only the log names it for manual recovery from
-provider storage. Failures that concern the checkpoint itself still stop
-startup and keep it replayable.
+provider storage. A carried terminal that ended before its new daemon adopted
+it, because the computer restarted or because its holder and its program are
+both recorded as gone, is not run again: startup goes on without it, archives
+the checkpoint as `daemon-upgrade.lost-terminal.<id>.json`, and its card
+recovers from its saved record. Conversation IDs that only that archive holds
+are saved from it, as from an abandoned update's. Failures that concern the
+checkpoint itself still stop startup and keep it replayable.
+
+A process that can't be read, as when the daemon is out of file descriptors,
+doesn't count as gone. If another user's process now has a dead holder's ID, the
+holder counts as gone, since a holder never changes user. The program it ran may
+have, as `sudo` does. So if another user's process has that program's ID and
+macOS, or Linux with `/proc` mounted `hidepid=1`, won't describe it, the
+terminal is treated as possibly running until that process exits.
 
 Within the boot that saved it, an interrupted checkpoint is never blindly
 replayed or skipped. Opening cagents then says
