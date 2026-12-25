@@ -173,19 +173,6 @@ impl SharedWatchers {
         self.inner.lock().model_watchers.insert(client_id);
     }
 
-    /// Tests whether any current workspace-model watcher matches `predicate`.
-    pub(in crate::host) fn any_model_watcher(
-        &self,
-        mut predicate: impl FnMut(ClientId) -> bool,
-    ) -> bool {
-        self.inner
-            .lock()
-            .model_watchers
-            .iter()
-            .copied()
-            .any(&mut predicate)
-    }
-
     /// Broadcasts a committed workspace-model edit to every model watcher
     /// except `origin`.
     pub(in crate::host) fn publish_model_edit(

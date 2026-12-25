@@ -64,12 +64,6 @@ pub struct RemovedWorktree {
     pub branch: Option<String>,
 }
 
-#[cfg(feature = "host")]
-pub struct PreparedRemoval {
-    request: RemovalRequest,
-    target: FencedTarget,
-}
-
 /// A worktree identified before a fenced removal takes its fences, which the
 /// removal confirms again once it holds them.
 #[cfg(feature = "host")]
@@ -151,105 +145,6 @@ impl FencedTarget {
     }
 }
 
-/// Refusal for an older client that still requests automatic removal.
-#[cfg(feature = "host")]
-fn automatic_retention_reason(path: &Path) -> String {
-    format!(
-        "Kept {}: merged worktrees are no longer deleted automatically. Choose Delete worktree and confirm to remove it.",
-        path.display()
-    )
-}
-
-#[cfg(feature = "host")]
-fn exact_merged_head(request: &RemovalRequest, pr: &crate::github::PullRequest) -> bool {
-    pr.state.0 == "MERGED"
-        && pr.number == request.pull_request.number
-        && pr.head_ref_name == request.branch
-        && pr.head_ref_oid == request.head_oid
-        && pr.belongs_to_head(&request.source_repository)
-}
-
-#[cfg(feature = "host")]
-fn checked_record(request: &RemovalRequest) -> Result<crate::repository::WorktreeRecord, String> {
-    let cancellation = crate::process::CancellationToken::new();
-    let service = crate::repository::RepositoryService::system("git");
-    crate::repository::ValidatedBranchName::parse(&request.branch)
-        .map_err(|error| error.to_string())?;
-    if matches!(request.branch.as_str(), "main" | "master") {
-        return Err("Main branches are preserved".into());
-    }
-    crate::repository::Oid::parse_object(&request.head_oid).map_err(|error| error.to_string())?;
-    for path in [&request.repository, &request.path] {
-        if !path.is_absolute() {
-            return Err("Worktree path is not absolute".into());
-        }
-        crate::secure_file::reject_symlink_components(path).map_err(|error| error.to_string())?;
-        if path.canonicalize().map_err(|error| error.to_string())? != *path {
-            return Err("Worktree path changed".into());
-        }
-    }
-    let records = service
-        .list_worktrees(&request.repository, &cancellation)
-        .map_err(|error| error.to_string())?;
-    let record = records
-        .iter()
-        .find(|record| record.path == request.path)
-        .ok_or("Worktree is no longer registered")?;
-    if records
-        .first()
-        .is_some_and(|primary| primary.path == record.path)
-        || record.bare
-        || record.detached
-        || record.lock.locked
-        || record.prunable_reason.is_some()
-    {
-        return Err("Primary, detached, locked or unavailable worktrees are preserved".into());
-    }
-    crate::repository::refuse_nested_worktrees(&record.path, &records)?;
-    if record.branch.as_deref() != Some(format!("refs/heads/{}", request.branch).as_str())
-        || record.head_oid.as_deref() != Some(request.head_oid.as_str())
-    {
-        return Err("Worktree branch or commit changed".into());
-    }
-    let common = service
-        .common_dir(&request.repository, &cancellation)
-        .map_err(|error| error.to_string())?;
-    if service
-        .common_dir(&request.path, &cancellation)
-        .map_err(|error| error.to_string())?
-        != common
-    {
-        return Err("Worktree repository changed".into());
-    }
-    let source =
-        crate::github::worktree_head_repository(&request.path, &request.branch, &cancellation)
-            .ok_or("Worktree source repository is unknown")?;
-    if !source.same_repository(&request.source_repository) {
-        return Err("Worktree source repository changed".into());
-    }
-    let status = service
-        .status_for_removal(&request.path, &cancellation)
-        .map_err(|error| error.to_string())?;
-    if status.untracked_omitted || status.dirty.is_dirty() || !status.entries.is_empty() {
-        return Err("Worktree has changes or untracked files".into());
-    }
-    let ignored = service
-        .notable_ignored_files(&request.path, &cancellation)
-        .map_err(|error| error.to_string())?;
-    if !ignored.is_empty() {
-        return Err(format!(
-            "Kept: ignored files {}",
-            ignored
-                .iter()
-                .take(5)
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    Ok(record.clone())
-}
-
 #[cfg(feature = "host")]
 fn cleanup_ref_storage_command(repository: &Path) -> crate::process::CommandSpec {
     crate::repository::RepositoryService::system("git")
@@ -326,75 +221,24 @@ fn retire(
     Ok(())
 }
 
-#[cfg(feature = "host")]
-impl PreparedRemoval {
-    /// GitHub is read afresh before taking exclusive lifecycle fences. Sidebar
-    /// branch badges and cached archived PRs never authorize removal.
-    pub fn prepare(request: RemovalRequest) -> Result<Self, String> {
-        checked_record(&request)?;
-        let cancellation = crate::process::CancellationToken::new();
-        let pr = crate::github::GitHubService::system("gh")
-            .view(&request.pull_request, &cancellation)
-            .map_err(|error| error.to_string())?;
-        if request.branch == pr.base_ref_name || !exact_merged_head(&request, &pr) {
-            return Err("The exact current worktree commit is not confirmed merged".into());
-        }
-        Ok(Self {
-            target: FencedTarget::capture(
-                &request.repository,
-                &request.path,
-                Some(request.branch.clone()),
-            )?,
-            request,
-        })
-    }
-
-    /// Caller retains the daemon's exclusive admission gate through this call.
-    /// Advisory leases cannot fence later writes by unrelated programs.
-    /// Automatic cleanup retains the checkout for explicit confirmation.
-    pub fn remove(
-        self,
-        _check_quiescence: impl FnOnce(&[crate::instance::VerifiedWindow]) -> Result<(), String>,
-    ) -> Result<crate::repository::RemovedWorktree, String> {
-        let Self {
-            request,
-            target: _target,
-        } = self;
-        Err(automatic_retention_reason(&request.path))
-    }
-}
-
-/// Which running windows a fenced removal accepts. Every window must have
-/// established directory protection, so none can show the worktree unfenced.
-#[cfg(feature = "host")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum WindowPolicy {
-    /// At least one window, as for a removal a window asked for.
-    RequireOne,
-    /// Any number, none included, as for the command line.
-    AllowNone,
-}
-
 /// Removes a worktree behind every fence that keeps its content from changing
-/// or coming back into use: the window launch fence, `admit` while windows are
-/// verified, the independent-editor census, the exclusive directory lease,
-/// and Git's own locks on HEAD and the branch. `verify` runs once the
-/// target's identity is confirmed under those locks; it may still refuse, or
-/// act on the worktree before it goes. It returns a [`survey`] from just
-/// before it read what is in there, so that a write at any time after shows.
-/// Git's locks on packed refs and config are checked after it. The folder is then taken away, and `left` is told
-/// where it is, to refuse if something still uses it. `force` removes it even
-/// with changes, which `verify` must have accounted for.
+/// or coming back into use: the window launch fence, every running window's
+/// word that what it shows is protected, `admit`, the independent-editor
+/// census, the exclusive directory lease, and Git's own locks on HEAD and the
+/// branch. `verify` runs once the target's identity is confirmed under those
+/// locks; it may still refuse, or act on the worktree before it goes. It
+/// returns a [`survey`] from just before it read what is in there, so that a
+/// write at any time after shows. Git's locks on packed refs and config are
+/// checked after it. The folder is then taken away, and `left` is told where
+/// it is, to refuse if something still uses it. `force` removes it even with
+/// changes, which `verify` must have accounted for.
 ///
-/// Automatic cleanup holds the exclusive control gate through this call,
-/// which `admit` checks for global quiescence. A removal the worktree's own
-/// reservation fences holds no control admission, so a long inspection and
-/// deletion hold off no other request.
+/// The caller holds the worktree's own reservation and no control admission,
+/// so a long inspection and deletion hold off no other request.
 #[cfg(feature = "host")]
 pub fn remove_fenced(
     target: FencedTarget,
-    windows: WindowPolicy,
-    admit: impl FnOnce(&[crate::instance::VerifiedWindow]) -> Result<(), String>,
+    admit: impl FnOnce() -> Result<(), String>,
     verify: impl FnOnce() -> Result<Survey, String>,
     left: impl FnOnce(&Path) -> Result<(), String>,
     force: bool,
@@ -402,12 +246,8 @@ pub fn remove_fenced(
     let launch = crate::instance::worktree_mutation_launch_fence().map_err(|_| {
         "An update or another worktree removal is in progress; retry shortly".to_owned()
     })?;
-    let policy = windows;
     let windows =
         crate::instance::verified_admitted_windows().map_err(|error| error.to_string())?;
-    if policy == WindowPolicy::RequireOne && windows.is_empty() {
-        return Err("No cagents window is open".into());
-    }
     if let Some(window) = windows
         .iter()
         .find(|window| !window.protects_worktrees().unwrap_or(false))
@@ -416,7 +256,7 @@ pub fn remove_fenced(
     }
     // Busy applications skip before the independent-editor process census.
     // Admission remains fenced while directory leases are then acquired.
-    admit(&windows)?;
+    admit()?;
     let _editors =
         crate::instance::verified_running_editors().map_err(|error| error.to_string())?;
     let _directory = acquire(
@@ -1356,49 +1196,6 @@ mod tests {
     }
 
     #[cfg(feature = "host")]
-    fn request() -> RemovalRequest {
-        let source =
-            crate::github_identity::GitHubRepoKey::new("github.com", None, "source", "repository")
-                .unwrap();
-        RemovalRequest {
-            repository: "/fixture/repository".into(),
-            path: "/fixture/worktree".into(),
-            branch: "feature".into(),
-            head_oid: "a".repeat(40),
-            source_repository: source.clone(),
-            pull_request: crate::github_identity::PullRequestKey {
-                repository: source,
-                number: 9,
-            },
-        }
-    }
-
-    #[cfg(feature = "host")]
-    #[test]
-    fn merged_eligibility_requires_exact_commit_branch_and_source_identity() {
-        let request = request();
-        let mut pr: crate::github::PullRequest = serde_json::from_value(serde_json::json!({
-            "number": 9, "title": "Fixture", "state": "MERGED", "headRefName": "feature",
-            "headRefOid": "a".repeat(40), "headRepository": {"name": "repository"},
-            "headRepositoryOwner": {"login": "source"}, "baseRefName": "main",
-            "updatedAt": "2026-10-09T00:00:00Z", "url": "https://github.com/source/repository/pull/9"
-        })).unwrap();
-        assert!(exact_merged_head(&request, &pr));
-        let original = pr.clone();
-        for variation in 0..5 {
-            pr = original.clone();
-            match variation {
-                0 => pr.state.0 = "CLOSED".into(),
-                1 => pr.head_ref_oid = "b".repeat(40),
-                2 => pr.head_ref_name = "reused-branch".into(),
-                3 => pr.head_repository_owner.as_mut().unwrap().login = "fork".into(),
-                _ => pr.head_repository = None,
-            }
-            assert!(!exact_merged_head(&request, &pr));
-        }
-    }
-
-    #[cfg(feature = "host")]
     #[test]
     fn fenced_removal_rechecks_checkout_after_registration_read() {
         use crate::{
@@ -1567,10 +1364,7 @@ mod tests {
                 output.stdout.is_empty(),
                 "foreign ref storage must not be read"
             );
-            let mut removal = request();
-            removal.repository = root.join("primary");
-            removal.path = root.join("worktree");
-            let command = cleanup_retire_command(&removal.repository, &removal.path);
+            let command = cleanup_retire_command(&root.join("primary"), &root.join("worktree"));
             let removed = crate::process::SystemProcessExecutor
                 .execute(&command, &cancellation)
                 .unwrap();
@@ -1656,7 +1450,7 @@ mod tests {
 
     #[cfg(feature = "host")]
     #[test]
-    fn fresh_git_eligibility_preserves_dirty_untracked_locked_changed_and_primary_worktrees() {
+    fn git_locks_keep_other_git_commands_from_changing_a_worktree() {
         let parent = Path::new("/var/tmp").canonicalize().unwrap();
         let directory = tempfile::tempdir_in(parent).unwrap();
         let repository = directory.path().join("repository");
@@ -1689,15 +1483,6 @@ mod tests {
         git(
             &repository,
             &[
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/source/repository.git",
-            ],
-        );
-        git(
-            &repository,
-            &[
                 "worktree",
                 "add",
                 "-b",
@@ -1705,92 +1490,7 @@ mod tests {
                 worktree.to_str().unwrap(),
             ],
         );
-        git(&repository, &["config", "branch.feature.remote", "origin"]);
-        let mut request = request();
-        request.repository = repository.clone();
-        request.path = worktree.clone();
-        request.head_oid = git(&worktree, &["rev-parse", "HEAD"]);
-        checked_record(&request).unwrap();
-        std::fs::write(repository.join(".git/info/exclude"), ".env\ntarget/\n").unwrap();
-        let service = crate::repository::RepositoryService::system("git");
-        let cancellation = crate::process::CancellationToken::new();
-        let before = service.list_worktrees(&repository, &cancellation).unwrap();
-        let admin = service.git_dir(&worktree, &cancellation).unwrap();
-        let head_before = std::fs::read(admin.join("HEAD")).unwrap();
-        for late_user_file in [true, false] {
-            let prepared = PreparedRemoval {
-                request: request.clone(),
-                target: FencedTarget::capture(&repository, &worktree, Some(request.branch.clone()))
-                    .unwrap(),
-            };
-            let file = if late_user_file {
-                worktree.join(".env")
-            } else {
-                std::fs::create_dir_all(worktree.join("target/nested")).unwrap();
-                worktree.join("target/nested/generated")
-            };
-            std::fs::write(&file, "late external data").unwrap();
-            let refusal = prepared
-                .remove(|_| panic!("automatic retention must not request destructive admission"))
-                .unwrap_err();
-            assert!(refusal.contains("no longer deleted automatically"));
-            assert!(refusal.contains("Delete worktree and confirm"));
-            assert_eq!(std::fs::read(&file).unwrap(), b"late external data");
-            assert_eq!(std::fs::read(admin.join("HEAD")).unwrap(), head_before);
-            assert_eq!(
-                service.list_worktrees(&repository, &cancellation).unwrap(),
-                before
-            );
-            assert_eq!(
-                git(&repository, &["rev-parse", "refs/heads/feature"]),
-                request.head_oid
-            );
-            if late_user_file {
-                assert!(
-                    matches!(PreparedRemoval::prepare(request.clone()), Err(reason) if reason.contains("ignored files .env")),
-                    "fresh ignored-data refusal must happen before the GitHub read"
-                );
-            } else {
-                checked_record(&request).unwrap();
-            }
-            std::fs::remove_file(&file).unwrap();
-        }
-        std::fs::write(worktree.join("tracked"), "changed").unwrap();
-        assert!(checked_record(&request).is_err());
-        git(&worktree, &["restore", "tracked"]);
-        std::fs::write(worktree.join("untracked"), "preserve").unwrap();
-        assert!(checked_record(&request).is_err());
-        std::fs::remove_file(worktree.join("untracked")).unwrap();
-        git(
-            &repository,
-            &["worktree", "lock", worktree.to_str().unwrap()],
-        );
-        assert!(checked_record(&request).is_err());
-        git(
-            &repository,
-            &["worktree", "unlock", worktree.to_str().unwrap()],
-        );
-        git(
-            &worktree,
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "new unmerged head",
-            ],
-        );
-        assert!(checked_record(&request).is_err());
-        request.path = repository.clone();
-        request.branch = "main".into();
-        assert!(checked_record(&request).is_err());
-        request.path = worktree.clone();
-        request.branch = "feature".into();
-        request.head_oid = git(&worktree, &["rev-parse", "HEAD"]);
-        checked_record(&request).unwrap();
+        let tip = git(&worktree, &["rev-parse", "HEAD"]);
 
         let admin = PathBuf::from(git(&worktree, &["rev-parse", "--absolute-git-dir"]));
         let common = repository.join(".git");
@@ -1805,7 +1505,7 @@ mod tests {
             .unwrap();
         assert!(!checkout.status.success(), "HEAD lock must fence checkout");
         let update = fixture_git(&repository)
-            .args(["update-ref", "refs/heads/feature", &request.head_oid])
+            .args(["update-ref", "refs/heads/feature", &tip])
             .output()
             .unwrap();
         assert!(
@@ -1832,10 +1532,7 @@ mod tests {
         assert!(!worktree.exists());
         assert!(!admin.exists());
         drop((head, branch, packed, config));
-        assert_eq!(
-            git(&repository, &["rev-parse", "refs/heads/feature"]),
-            request.head_oid
-        );
+        assert_eq!(git(&repository, &["rev-parse", "refs/heads/feature"]), tip);
         for path in [
             common.join("refs/heads/feature.lock"),
             common.join("packed-refs.lock"),
