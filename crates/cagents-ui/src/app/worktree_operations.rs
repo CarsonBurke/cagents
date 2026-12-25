@@ -226,6 +226,18 @@ impl Cagents {
             .map(|operation| operation.label.as_str())
     }
 
+    /// Whether the worktree at `path` is being made again, so that nobody is
+    /// offered to do that twice.
+    pub(super) fn recreating_worktree(&self, path: &Path) -> bool {
+        self.worktree_operations.values().any(|operation| {
+            !operation.finished
+                && operation
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| request.destination == path)
+        }) || self.recreating_device_worktree(path)
+    }
+
     pub(super) fn start_worktree_operation(
         &mut self,
         project: ProjectId,

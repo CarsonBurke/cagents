@@ -1647,14 +1647,17 @@ impl Cagents {
         iced::widget::operation::focus(widget::Id::new(WORKTREE_BRANCH_ID))
     }
 
-    /// Recreate for a device channel whose worktree is gone. Its disk and Git
-    /// are the device's, so the device checks the worktree's own branch out
-    /// again where it was, as a local window does: the branch the device last
-    /// listed the worktree on, else the one Git still records for it there.
-    pub(super) fn recreate_device_worktree(
+    /// Recreate on a device too old for the creation dialog. It checks the
+    /// branch `draft` names, else the one Git still records there, out again
+    /// where the worktree was, in one request that can't be cancelled.
+    pub(super) fn recreate_outdated_device_worktree(
         &mut self,
-        missing: channel_ui::missing_checkout::Missing,
+        project_id: ProjectId,
+        draft: &WorktreeDraft,
     ) -> Task<Message> {
+        let branch = draft.requested_branch().trim();
+        let branch = (!branch.is_empty()).then(|| branch.to_owned());
+        let path = PathBuf::from(draft.destination.trim());
         // One made a moment ago is still being read back.
         let reading_back = self
             .device_ui
@@ -1670,7 +1673,7 @@ impl Cagents {
         }
         let Some(project) = self
             .sidebar_model
-            .project(missing.project_id)
+            .project(project_id)
             .filter(|project| project.kind != ProjectKind::Folder)
         else {
             return Task::none();
@@ -1679,14 +1682,14 @@ impl Cagents {
             root: worktree_ui::project_main_checkout(project),
             operation: GitOperation::RecreateWorktree {
                 repository: project.repository.clone(),
-                path: missing.path.clone(),
-                branch: missing.branch.clone(),
+                path: path.clone(),
+                branch: branch.clone(),
             },
         };
         let recreating = Recreating {
             project_id: project.id,
-            branch: missing.branch,
-            path: missing.path,
+            branch,
+            path,
             reloading: false,
         };
         self.device_ui
