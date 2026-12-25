@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cargo_warnings
@@ -377,20 +378,30 @@ class GitHubNotificationError(RuntimeError):
     """A report already has its own retry path."""
 
 
-def github(state_path, state, *args):
-    result = subprocess.run(["gh", *args, "--repo", state["github_repository"]], text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if result.returncode:
-        # Do not retry into a shared rate limit. Ask for its actual reset once.
-        if "rate limit" in result.stderr.lower():
-            limits = run("gh", "api", "rate_limit", stdout=subprocess.PIPE)
-            resources = json.loads(limits.stdout)["resources"]
-            resets = [entry["reset"] for entry in resources.values()
-                      if entry.get("remaining") == 0]
-            state["retry_after"] = max([time.time() + 120, *resets])
+def github(state_path, state, method, path, /, **fields):
+    """GitHub's answer to a request, to the repository where PATH starts with `issues`. It goes over REST, whose quota
+    is apart from GraphQL's, which `gh issue` spends and which a busy day uses up."""
+    if path.startswith("issues"):
+        path = f"repos/{state['github_repository']}/{path}"
+    try:
+        status, _, body = github_runs.ask(path, "--method", method, *(["--input", "-"] if fields else []),
+                                          input=json.dumps(fields).encode(), limited=120)
+    except github_runs.Refused as error:
+        # Do not retry into a shared rate limit. The answer says when the one it met ends.
+        if error.retry_at:
+            state["retry_after"] = max(time.time() + 120, error.retry_at)
             save(state_path, state)
-        raise GitHubNotificationError(result.stderr.strip())
-    return result.stdout.strip()
+        raise GitHubNotificationError(f"{method} {error} {error.body[:500]}".strip()) from error
+    if not 200 <= status < 300:
+        raise GitHubNotificationError(f"{method} {path}: HTTP {status} {body[:500]}".strip())
+    return json.loads(body)
+
+
+def issue_titled(state_path, state, title):
+    """The number of the newest issue this account opened with `title`, open or closed, or None."""
+    query = quote(f'repo:{state["github_repository"]} is:issue author:@me in:title "{title}"')
+    found = github(state_path, state, "GET", f"search/issues?q={query}&sort=created&order=desc&per_page=100")
+    return next((item["number"] for item in found["items"] if item["title"] == title), None)
 
 
 def failed_lanes(result):
@@ -526,7 +537,8 @@ def checkout_commit(repository, sha, name="main-build-sentinel"):
             raise RuntimeError(f"sentinel checkout is dirty: {checkout}\n" + "\n".join(dirty))
         git(checkout, "checkout", "--detach", "--no-overwrite-ignore", sha)
     else:
-        git(repository, "worktree", "add", "--detach", str(checkout), sha)
+        # Forced, in case it was deleted without telling Git.
+        git(repository, "worktree", "add", "--force", "--detach", str(checkout), sha)
     return checkout
 
 
@@ -631,8 +643,8 @@ def bisect(repository, directory, state):
         # Persisted first, so a failed call retries the comment, not the checks.
         state["retry_after"] = time.time() + 120
         save(path, state)
-        github(path, state, "issue", "comment", str(state["issue"]), "--body",
-               f"Bisected the {len(commits)} first-parent commits after `{search['after']}`, the "
+        github(path, state, "POST", f"issues/{state['issue']}/comments",
+               body=f"Bisected the {len(commits)} first-parent commits after `{search['after']}`, the "
                "last that passed. The earliest commit at which each failing lane fails:\n\n"
                + "\n".join(lines) + repeated + "\n\nA lane that broke, was fixed and broke again in this "
                "range, or failed for a reason outside the code, can point earlier than the break "
@@ -664,8 +676,8 @@ def report(repository, directory, state):
     """Persist each successful report step; a failed API call never loses a result."""
     pending = state["pending"]
 
-    def gh(*args):
-        return github(directory / "state.json", state, *args)
+    def gh(method, path, **fields):
+        return github(directory / "state.json", state, method, path, **fields)
 
     warnings = pending.get("warnings", {})
     failed = failed_lanes(pending)
@@ -674,26 +686,23 @@ def report(repository, directory, state):
             # Agents read an open issue as a broken main, so a recovered one
             # closes, and its body no longer describes the failure. Each step
             # is kept, so a retry after a failed call repeats no comment.
-            issue = str(state["issue"])
+            issue = f"issues/{state['issue']}"
             if state.get("build_recovery") != pending["sha"]:
-                body_file = directory / "issue.md"
-                body_file.write_text(f"Main builds at `{pending['sha']}` on fw16 in every lane.\n")
-                gh("issue", "edit", issue, "--body-file", str(body_file))
-                gh("issue", "comment", issue, "--body",
-                   f"Recovered at `{pending['sha']}`: build checks passed on fw16 in every lane, "
+                body = f"Main builds at `{pending['sha']}` on fw16 in every lane.\n"
+                (directory / "issue.md").write_text(body)
+                gh("PATCH", issue, body=body)
+                gh("POST", f"{issue}/comments",
+                   body=f"Recovered at `{pending['sha']}`: build checks passed on fw16 in every lane, "
                    "without warnings from the workspace's crates.")
                 state["build_recovery"] = pending["sha"]
                 save(directory / "state.json", state)
-            gh("issue", "close", issue)
+            gh("PATCH", issue, state="closed")
         state["failing"] = False
         state.pop("build_recovery", None)
         return
     if not state.get("issue"):
-        matches = json.loads(gh("issue", "list", "--state", "all", "--author", "@me", "--search",
-                                f'"{TITLE}" in:title', "--json", "number,title"))
-        matches = [item for item in matches if item["title"] == TITLE]
-        if matches:
-            state["issue"] = matches[0]["number"]
+        if number := issue_titled(directory / "state.json", state, TITLE):
+            state["issue"] = number
             save(directory / "state.json", state)
     sha = pending["sha"]
     details = git(repository, "show", "-s", "--format=%H%n%P%n%s", sha)
@@ -721,16 +730,13 @@ def report(repository, directory, state):
         body += (f"- {lane}: exit {status}" + (f", {count} warning{'s' * (count != 1)}" if count else "")
                  + (", which says nothing about the code" if lane in unjudged(pending["lanes"]) else "") + "\n")
     body += failure_diagnostics(directory, sha, pending, failed, ISSUE_BODY_LIMIT - len(body))
-    body_file = directory / "issue.md"
-    body_file.write_text(body)
+    (directory / "issue.md").write_text(body)
     if not state.get("issue"):
-        url = gh("issue", "create", "--title", TITLE, "--body-file", str(body_file))
-        state["issue"] = int(url.rsplit("/", 1)[1])
+        state["issue"] = gh("POST", "issues", title=TITLE, body=body)["number"]
         save(directory / "state.json", state)
     else:
-        gh("issue", "edit", str(state["issue"]), "--body-file", str(body_file))
-        # Reopen is idempotent, including when the issue is already open.
-        gh("issue", "reopen", str(state["issue"]))
+        # Also when it is open already.
+        gh("PATCH", f"issues/{state['issue']}", body=body, state="open")
     state["failing"] = True
 
 
@@ -1251,8 +1257,8 @@ def failure_excerpt(text, limit=EXCERPT_CHARACTERS):
 def report_tests(directory, state, verdict, likely=""):
     """Keeps one issue on main's failing tests, as `report` does for checks.
     `likely` is what `likely_commits` says of them."""
-    def gh(*args):
-        return github(directory / "state.json", state, *args)
+    def gh(method, path, **fields):
+        return github(directory / "state.json", state, method, path, **fields)
 
     sha = verdict["sha"]
     if verdict["passed"]:
@@ -1260,25 +1266,21 @@ def report_tests(directory, state, verdict, likely=""):
             # scripts/land-pr refuses PRs into the lanes the body lists, so it
             # lists none once they pass. Each step is kept, so a retry after a
             # failed call repeats no comment.
-            issue = str(state["test_issue"])
+            issue = f"issues/{state['test_issue']}"
             if state.get("test_recovery") != sha:
-                body_file = directory / "test-issue.md"
-                body_file.write_text(f"Main's tests pass at `{sha}` in every lane.\n")
-                gh("issue", "edit", issue, "--body-file", str(body_file))
-                gh("issue", "comment", issue, "--body",
-                   f"Recovered at `{sha}`: every test lane passed.")
+                body = f"Main's tests pass at `{sha}` in every lane.\n"
+                (directory / "test-issue.md").write_text(body)
+                gh("PATCH", issue, body=body)
+                gh("POST", f"{issue}/comments", body=f"Recovered at `{sha}`: every test lane passed.")
                 state["test_recovery"] = sha
                 save(directory / "state.json", state)
-            gh("issue", "close", issue)
+            gh("PATCH", issue, state="closed")
         state["tests_failing"] = False
         state.pop("test_recovery", None)
         return
     if not state.get("test_issue"):
-        matches = json.loads(gh("issue", "list", "--state", "all", "--author", "@me", "--search",
-                                f'"{TEST_TITLE}" in:title', "--json", "number,title"))
-        matches = [item for item in matches if item["title"] == TEST_TITLE]
-        if matches:
-            state["test_issue"] = matches[0]["number"]
+        if number := issue_titled(directory / "state.json", state, TEST_TITLE):
+            state["test_issue"] = number
             save(directory / "state.json", state)
     body = (f"Main's tests fail at `{sha}` on fw16. No release can be cut from a commit "
             "whose tests have not passed.\n\n"
@@ -1305,15 +1307,12 @@ def report_tests(directory, state, verdict, likely=""):
             continue
         excerpt = failure_excerpt(output).replace("```", "'''")
         body += f"(complete log on fw16 at `{log}`):\n```text\n{excerpt}\n```\n"
-    body_file = directory / "test-issue.md"
-    body_file.write_text(body)
+    (directory / "test-issue.md").write_text(body)
     if not state.get("test_issue"):
-        url = gh("issue", "create", "--title", TEST_TITLE, "--body-file", str(body_file))
-        state["test_issue"] = int(url.rsplit("/", 1)[1])
+        state["test_issue"] = gh("POST", "issues", title=TEST_TITLE, body=body)["number"]
         save(directory / "state.json", state)
     else:
-        gh("issue", "edit", str(state["test_issue"]), "--body-file", str(body_file))
-        gh("issue", "reopen", str(state["test_issue"]))
+        gh("PATCH", f"issues/{state['test_issue']}", body=body, state="open")
     state["tests_failing"] = True
 
 
@@ -1711,21 +1710,13 @@ def report_incident(directory, github_repository, name, title, opening, recovery
             if detail is None:
                 body += f"\n\n{recovery}"
             if not incident["reported"]:
-                if not incident.get("issue"):
-                    matches = json.loads(github(path, incident, "issue", "list", "--state", "all", "--author", "@me", "--search",
-                                                f'"{title}" in:title', "--json", "number,title"))
-                    for item in matches:
-                        if item["title"] == title:
-                            incident["issue"] = item["number"]
-                            save(path, incident)
-                            break
+                if not incident.get("issue") and (number := issue_titled(path, incident, title)):
+                    incident["issue"] = number
+                    save(path, incident)
                 if incident.get("issue"):
-                    issue = str(incident["issue"])
-                    github(path, incident, "issue", "edit", issue, "--body", body)
-                    github(path, incident, "issue", "reopen", issue)
+                    github(path, incident, "PATCH", f"issues/{incident['issue']}", body=body, state="open")
                 else:
-                    url = github(path, incident, "issue", "create", "--title", title, "--body", body)
-                    incident["issue"] = int(url.rsplit("/", 1)[1])
+                    incident["issue"] = github(path, incident, "POST", "issues", title=title, body=body)["number"]
                 incident["reported"] = True
                 if found is not None:
                     incident.setdefault("seen", failing_at)
@@ -1734,18 +1725,18 @@ def report_incident(directory, github_repository, name, title, opening, recovery
                     incident["recovered"] = True
                 save(path, incident)
             if new:
-                github(path, incident, "issue", "comment", str(incident["issue"]), "--body", remark(new))
+                github(path, incident, "POST", f"issues/{incident['issue']}/comments", body=remark(new))
                 incident["seen"] |= failing_at
             if detail is None:
                 # As for a build failure, a recovered issue closes, and each
                 # step is kept so a retry repeats no comment.
-                issue = str(incident["issue"])
+                issue = f"issues/{incident['issue']}"
                 if not incident.get("recovered"):
-                    github(path, incident, "issue", "edit", issue, "--body", body)
-                    github(path, incident, "issue", "comment", issue, "--body", recovery)
+                    github(path, incident, "PATCH", issue, body=body)
+                    github(path, incident, "POST", f"{issue}/comments", body=recovery)
                     incident["recovered"] = True
                     save(path, incident)
-                github(path, incident, "issue", "close", issue)
+                github(path, incident, "PATCH", issue, state="closed")
                 del incident["error"], incident["reported"], incident["recovered"]
                 incident.pop("seen", None)
             incident.pop("retry_after", None)
@@ -2100,8 +2091,8 @@ def newest_watcher(repository):
                     pass  # Run main as last fetched; git said why.
             tip = git(repository, "rev-parse", "--verify", "origin/main^{commit}")
             if not (runner / ".git").exists():
-                git(repository, "worktree", "prune")
-                git(repository, "worktree", "add", "--quiet", "--detach", str(runner), tip)
+                # Forced, in case it was deleted without telling Git.
+                git(repository, "worktree", "add", "--quiet", "--force", "--detach", str(runner), tip)
             elif git(runner, "rev-parse", "HEAD") != tip:
                 git(runner, "checkout", "--quiet", "--force", "--detach", tip)
             # Not atomic: another run may take the lock between these and move
