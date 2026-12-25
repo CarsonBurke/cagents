@@ -1121,6 +1121,10 @@ impl Omp {
         };
         let request = text(frame, "id");
         if accepted {
+            // OMP also says so of a message the change made it cancel.
+            let sent = self.interactive_prompts.iter_mut();
+            sent.filter(|prompt| prompt.id == request)
+                .for_each(|prompt| prompt.said.clear());
             self.acknowledge_interactive_prompt(request, step);
             self.take_interactive_prompt(request);
         } else if self
