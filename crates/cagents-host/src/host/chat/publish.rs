@@ -95,8 +95,11 @@ pub(super) fn start_publishing(
     let parked_resume =
         direct_resume.is_some_and(|(_, resume, _)| resume.parked_settings.is_some());
     let parked_codex_direct = parked_resume && session.launch.provider == Provider::Codex;
-    let replacing_login =
-        direct_resume.and_then(|(owner, resume, _)| resume.login_refusal.then_some(owner));
+    let stopped_codex = direct_resume.is_some_and(|(_, resume, _)| resume.stopped_codex);
+    // A provider that failed leaves a record that still reads as an owner.
+    let replacing_stopped = direct_resume.and_then(|(owner, resume, _)| {
+        (resume.login_refusal || resume.stopped_codex).then_some(owner)
+    });
     if let Some((original, _, _)) = direct_resume {
         original.require_current(host)?;
         direct_resume_account(&original.handle)?;
@@ -124,7 +127,10 @@ pub(super) fn start_publishing(
             "This conversation was stopped for the update, and this start cannot continue it. Its saved files are kept; nothing was restarted.",
         ));
     }
-    if (login_resume || parked_resume || reconnect.is_some_and(|reopen| reopen.parked.is_some()))
+    if (login_resume
+        || parked_resume
+        || stopped_codex
+        || reconnect.is_some_and(|reopen| reopen.parked.is_some()))
         && super::super::agent_execution::mailbox::defers_for_update(host)
     {
         return Err(retryable_unavailable(
@@ -192,7 +198,7 @@ pub(super) fn start_publishing(
         &session,
         source.as_ref(),
         retrying,
-        replacing_login,
+        replacing_stopped,
     )?;
     if let Some(pane) = reconnect.and_then(|reconnect| reconnect.pane.as_ref()) {
         require_direct_resume_pane(host, pane)?;
@@ -503,7 +509,10 @@ pub(super) fn start_publishing(
     let mut resume_launch = None;
     let mut resume_environment = None;
     if let Some((original, resume, _)) = direct_resume
-        && (resume.permission_mode.is_some() || resume.login_refusal || parked_resume)
+        && (resume.permission_mode.is_some()
+            || resume.login_refusal
+            || parked_resume
+            || stopped_codex)
     {
         let mut launch = recorded_process_launch.clone();
         if let Some(mode) = &resume.permission_mode
@@ -658,7 +667,7 @@ pub(super) fn start_publishing(
         }
         _ => None,
     };
-    if (reconnect.is_some() || parked_codex_direct) && owned_socket.is_none() {
+    if (reconnect.is_some() || parked_codex_direct || stopped_codex) && owned_socket.is_none() {
         return Err(retryable_unavailable(
             "The agent's Codex listener is still serving or cannot be restarted",
         ));
@@ -860,7 +869,7 @@ pub(super) fn start_publishing(
                 ));
             }
             if record.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(record))
+                && !replacing_stopped.is_some_and(|owner| owner.replaces_completed(record))
             {
                 if record.session().launch.provider != session.launch.provider
                     || record.session().launch.recipe != session.launch.recipe
@@ -906,7 +915,7 @@ pub(super) fn start_publishing(
             launch.session_id = record.handle().session_id();
             if same_conversation(&launch, &session.launch)
                 && record.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(record))
+                && !replacing_stopped.is_some_and(|owner| owner.replaces_completed(record))
             {
                 return Err(retryable_unavailable(
                     "This exact conversation already has a daemon writer or unconfirmed backend work; attach to its existing chat",
@@ -1443,6 +1452,9 @@ pub(super) fn start_publishing(
                         if parked_codex_direct {
                             require_codex_idle_policy(&original.handle, &handle)?;
                         }
+                        if stopped_codex {
+                            stopped_codex::restore(host, &original.handle, &handle)?;
+                        }
                         if (resume.login_refusal || resume.parked_settings.is_some())
                             && let Some(mode) = &resume.permission_mode
                             && handle.permission_mode().as_ref() != Some(mode)
@@ -1603,7 +1615,7 @@ pub(super) fn start_publishing(
             &proof,
             reservation_id,
             &reservation,
-            replacing_login,
+            replacing_stopped,
         ) {
             let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
             drop(state);
@@ -1657,7 +1669,10 @@ pub(super) fn start_publishing(
         let mut learned_login_identity = false;
         let mut accepted_login_prompt = None;
         if let Some((original, requested, retry_origin)) = direct_resume {
-            if requested.login_refusal || requested.parked_settings.is_some() {
+            if requested.login_refusal
+                || requested.parked_settings.is_some()
+                || requested.stopped_codex
+            {
                 let Some(ServerResponse::ChatAttached { snapshot, .. }) = &response else {
                     unreachable!("direct login recovery requires a confirmed snapshot");
                 };

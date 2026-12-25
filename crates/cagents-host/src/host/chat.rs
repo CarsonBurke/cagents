@@ -48,6 +48,7 @@ pub(super) use upgrade::{
 };
 pub(super) mod codex_reconnect;
 mod console_relaunch;
+mod stopped_codex;
 mod stopped_login;
 pub(super) use console_relaunch::{
     checkpoint as console_checkpoint, end_unpaired as end_unpaired_console, matched_cli,
@@ -2344,7 +2345,7 @@ fn publication_refusal(
     proof: &HostSessionProof,
     reservation_id: TerminalId,
     reservation: &Session,
-    replacing_login: Option<&CloseTarget>,
+    replacing_stopped: Option<&CloseTarget>,
 ) -> Option<ProtocolError> {
     const MESSAGE: &str = "Native startup ownership changed before attachment publication";
     let transient = state.shutting_down()
@@ -2352,7 +2353,7 @@ fn publication_refusal(
         || state.proof() != proof
         || state.chats.get(&session.id).is_some_and(|current| {
             current.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(current))
+                && !replacing_stopped.is_some_and(|owner| owner.replaces_completed(current))
         });
     if transient {
         Some(retryable_unavailable(MESSAGE))

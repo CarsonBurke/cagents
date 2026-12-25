@@ -833,6 +833,8 @@ pub(super) struct ProviderPolicy {
     pub(super) antigravity_startup:
         Option<super::protocol::acp::antigravity::StartupPermissionPolicy>,
     codex_idle: Option<super::protocol::codex::IdleResumePolicy>,
+    /// Whether this process has said what waits in its own queue.
+    queue_listed: bool,
 }
 
 impl ProviderPolicy {
@@ -842,6 +844,7 @@ impl ProviderPolicy {
             delegation_restrictions: adapter.delegation_restrictions(),
             antigravity_startup: metadata.antigravity_startup_policy(),
             codex_idle: metadata.codex_idle_policy(),
+            queue_listed: false,
         }
     }
 }

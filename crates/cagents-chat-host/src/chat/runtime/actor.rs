@@ -2764,6 +2764,7 @@ impl Actor {
             };
         }
         let reset = matches!(event, Event::Reset { .. });
+        let queue_listed = matches!(event, Event::QueueChanged(_));
         let child_changed = matches!(
             &event,
             Event::Subagent { .. }
@@ -2846,6 +2847,13 @@ impl Actor {
         let error_changed = self.account_projection(&mut state);
         drop(state);
         drop(diagnostic_store);
+        if queue_listed {
+            // After the listing itself, so whoever sees this can read it.
+            self.provider_policy
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .queue_listed = true;
+        }
         self.notify_projection(name_changed, error_changed);
     }
 

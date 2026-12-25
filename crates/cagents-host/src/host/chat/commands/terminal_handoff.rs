@@ -306,6 +306,7 @@ pub(super) fn return_terminal(
                     permission_mode: Some(mode.clone()),
                     login_refusal: false,
                     parked_settings: None,
+                    stopped_codex: false,
                     pane: None,
                 });
             let can_resume = resume.is_some();

@@ -1047,6 +1047,29 @@ class CodexToolRowsFixture(unittest.TestCase):
         self.assertEqual(scenario.latest["status"], "inProgress")
         self.assertEqual(scenario.child_latest["status"], "inProgress")
 
+    def test_a_later_server_keeps_the_queue_but_not_the_permissions(self):
+        with tempfile.TemporaryDirectory(prefix="codex-queue-", dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            Path(home, "fixture-queue.json").write_text("[]")
+
+            def ask(scenario, method, **params):
+                return self.publish(scenario, scenario.request({"id": 1, "method": f"thread/{method}", "params": {
+                    "threadId": scenario.thread, **params}}, home))
+            first, later = PEER["Scenario"](), PEER["Scenario"]()
+            settings = {"approvalPolicy": "never", "sandboxPolicy": {"type": "dangerFullAccess"}}
+            replied, updated = ask(first, "settings/update", **settings)
+            self.assertEqual(replied, {"id": 1, "result": {}})
+            self.assertEqual(updated["method"], "thread/settings/updated")
+            self.assertEqual(updated["params"]["threadSettings"], {
+                **settings, "model": "fixture-mini", "effort": None, "serviceTier": None})
+            words = [{"type": "text", "text": "Then run the tests"}]
+            ask(first, "queue/add", clientUserMessageId="message", input=words)
+            Path(home, "fixture-queue-delay").write_text("0")
+            [listed] = ask(later, "queue/list", limit=64)
+            [waiting] = listed["result"]["data"]
+            self.assertEqual(waiting["input"], words)
+            self.assertEqual(ask(later, "resume")[0]["result"]["approvalPolicy"], "on-request")
+
     @contextmanager
     def goals(self):
         with tempfile.TemporaryDirectory(prefix="codex-goals-", dir="/var/tmp") as home:

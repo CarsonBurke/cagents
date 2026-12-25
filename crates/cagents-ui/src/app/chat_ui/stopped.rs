@@ -888,7 +888,9 @@ impl Runtime {
 mod tests {
     use super::*;
     use crate::agent::Provider;
-    use crate::app::chat_ui::tests::{chat_runtime, chat_runtime_mut, live_chat_for_provider};
+    use crate::app::chat_ui::tests::{
+        chat_runtime, chat_runtime_attempt, chat_runtime_mut, live_chat_for_provider,
+    };
     use crate::chat::Snapshot;
 
     fn attach_owned_codex_listener(runtime: &mut Runtime, root: &std::path::Path) {
@@ -941,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn exited_live_codex_listener_without_read_only_reason_still_offers_reconnect() {
+    fn an_exited_codex_listener_offers_reconnect_until_its_end_is_confirmed() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = live_chat_for_provider(&mut app, Provider::Codex, Some("codex-live"));
@@ -954,6 +956,10 @@ mod tests {
                 session_id: runtime.session.launch.session_id.clone(),
                 exited: true,
                 read_only_reason: None,
+                // Its daemon has yet to see the process gone.
+                native_continuity: chat::NativeContinuity::Durable {
+                    provider_version: "0.100.0".into(),
+                },
                 ..Default::default()
             };
             runtime.connection = Connection::Live(Arc::new(ClientHandle::fixture(
@@ -987,6 +993,70 @@ mod tests {
                 "Codex stopped. The chat and your draft are kept."
             );
             assert_eq!(stopped.primary, Some(("Reconnect", Press::Reconnect, true)));
+        }
+    }
+
+    /// Attaching again to a Codex that quit only brings back the same stopped
+    /// chat, so the press has the daemon start it on the conversation.
+    #[test]
+    fn a_codex_that_quit_starts_again_in_its_pane_with_one_press() {
+        for error in [
+            Some(format!("{}signal: 9", chat::failure::PROVIDER_EXITED)),
+            None,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat_for_provider(
+                &mut app,
+                Provider::Codex,
+                Some("72200000-3333-4333-8333-333333333333"),
+            );
+            let runtime = chat_runtime_mut(&mut app, card);
+            attach_owned_codex_listener(runtime, dir.path());
+            let snapshot = Snapshot {
+                session_id: runtime.session.launch.session_id.clone(),
+                exited: true,
+                error: error.clone(),
+                ..Default::default()
+            };
+            runtime.connection = Connection::Live(Arc::new(ClientHandle::fixture(
+                runtime.session.clone(),
+                snapshot.clone(),
+            )));
+            runtime.snapshot = Arc::new(snapshot);
+            runtime.replace_draft(text_editor::Content::with_text("keep this draft"));
+            runtime
+                .attachments
+                .push(Attachment::file("/fixture/unsent-image.png"));
+            let attachments = runtime.attachments.clone();
+            let (source, target) = (runtime.session.clone(), runtime.target);
+
+            let stopped = runtime.stopped(false, false);
+            assert_eq!(
+                stopped.guidance,
+                if error.is_some() {
+                    "Codex stopped. The chat and your draft are kept."
+                } else {
+                    "Codex stopped. Send a message to continue."
+                }
+            );
+            assert_eq!(
+                stopped.primary,
+                Some(("Resume chat", Press::Reconnect, true))
+            );
+
+            app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+            drop(app.handle_chat_ui(Action::Reconnect(target)));
+            let attempt = app.chat_ui.attempt(card).expect("the press starts it");
+            assert_eq!(attempt.intent, chat::Intent::Resume);
+            assert_eq!(attempt.session, source);
+            // A second press while it starts begins nothing.
+            let starting = attempt.target;
+            drop(app.handle_chat_ui(Action::Reconnect(target)));
+            assert_eq!(chat_runtime_attempt(&app, card), starting);
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text(), "keep this draft");
+            assert_eq!(runtime.attachments, attachments);
         }
     }
 }

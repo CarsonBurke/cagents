@@ -238,6 +238,7 @@ impl MovingChat {
                         permission_mode: None,
                         login_refusal: false,
                         parked_settings: None,
+                        stopped_codex: false,
                         pane: None,
                     },
                 );
@@ -282,6 +283,8 @@ pub(in crate::host) struct DirectResume {
     pub(super) permission_mode: Option<String>,
     pub(super) login_refusal: bool,
     pub(super) parked_settings: Option<ParkedSettings>,
+    /// A Codex whose own server ended by itself; see [`stopped_codex`].
+    pub(super) stopped_codex: bool,
     pub(super) pane: Option<crate::terminal_ipc::PaneResumeOrigin>,
 }
 
@@ -679,6 +682,7 @@ pub(in crate::host) fn resume_direct(
             .cloned()
             .or_else(|| stopped_login::candidate(&state, &source))
             .or_else(|| parked_direct_resume(&state, &source))
+            .or_else(|| stopped_codex::candidate(&state, &source))
             .ok_or_else(changed)?;
         let current = record.current_session();
         let mut expected = source.clone();
@@ -692,7 +696,7 @@ pub(in crate::host) fn resume_direct(
             expected.launch.session_id = confirmed.clone();
         }
         let matching_identity = confirmed == expected.launch.session_id
-            || (resume.login_refusal
+            || ((resume.login_refusal || resume.stopped_codex)
                 && matches!(execution, ResumeExecution::Stopped(_))
                 && confirmed.is_none());
         if expected != current
@@ -883,6 +887,7 @@ pub(super) fn parked_direct_resume(state: &HostState, source: &Session) -> Optio
         permission_mode,
         login_refusal: false,
         parked_settings: Some(ParkedSettings { model, reasoning }),
+        stopped_codex: false,
         pane: None,
     })
 }

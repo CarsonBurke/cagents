@@ -1237,6 +1237,20 @@ pub struct IdleResumePolicy {
     service_tier: Value,
 }
 
+impl IdleResumePolicy {
+    /// The permission mode the thread was opened in, if cagents has a name
+    /// for it.
+    pub fn mode(&self) -> Option<String> {
+        permission_mode(&self.approval, &self.sandbox)
+    }
+
+    /// Whether both allow the same, down to what a mode's name leaves out,
+    /// such as network access and writable folders.
+    pub fn same_permissions(&self, other: &Self) -> bool {
+        self.approval == other.approval && self.sandbox == other.sandbox
+    }
+}
+
 impl IdleRetirement {
     fn policy_confirmed(&self) -> bool {
         !self.launch_approval.is_null() && self.launch_sandbox.is_object()

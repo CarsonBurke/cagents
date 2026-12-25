@@ -636,7 +636,18 @@ impl Runtime {
                     && self.snapshot.exited
                     && (self.snapshot.provider_parked
                         || self.stopped_at_sign_in()
+                        || self.codex_quit()
                         || self.session.native_continuity.is_retained_actor())))
+    }
+    /// Whether the Codex that cagents ran for this chat is known to have
+    /// quit, by itself or killed. Until its daemon confirms the end it may
+    /// still be running, and then the chat only reconnects to it.
+    fn codex_quit(&self) -> bool {
+        self.session.owns_codex_listener()
+            && self.session.launch.session_id.is_some()
+            && self.session.terminal.is_none()
+            && self.snapshot.read_only_reason.is_none()
+            && !self.snapshot.native_continuity.retains_provider()
     }
     /// Whether an ACP agent ended because its sign-in was refused. Its daemon
     /// starts it again on the same conversation, or on an empty one where it

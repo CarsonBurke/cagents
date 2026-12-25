@@ -76,6 +76,12 @@ agent mid-task, such as a test run still going.
 CODEX_HOME/fixture-permissions.json may hold the "approvalPolicy" and
 "sandbox" a started or resumed thread reports, such as on-request with
 {"type": "dangerFullAccess"}, instead of on-request in a read-only sandbox.
+A thread/settings/update of both reports them as the thread's settings, for
+that server only: the next one to resume the thread starts from the file again.
+With CODEX_HOME/fixture-queue.json present, a list, thread/queue/add keeps
+messages there and thread/queue/list reads them, also from a later server, as
+Codex keeps its queue; nothing takes them. CODEX_HOME/fixture-queue-delay may
+hold seconds, up to 30, to slow only the listing's answer.
 Optional "tokenUsage" publishes the turn's prompt and context counts in the
 app-server's thread/tokenUsage/updated notification.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
@@ -728,7 +734,9 @@ class Scenario:
     def play(self, responses, publish, request_lock, generations):
         """Publish only current frames; stop a cancelled delayed turn promptly."""
         for response in responses:
-            if "_sleep" in response:
+            if "_hold" in response:
+                time.sleep(response["_hold"])
+            elif "_sleep" in response:
                 if not self._pause(response["_sleep"], generations):
                     return
             elif "_begin" in response:
@@ -1085,6 +1093,30 @@ class Scenario:
         elif method == "thread/settings/update" and params.keys() == {"threadId", "model", "effort"}:
             self.model, self.reasoning = params["model"], params["effort"]
             result = {}
+        elif method == "thread/settings/update" and params.keys() == {"threadId", "approvalPolicy", "sandboxPolicy"}:
+            result = {}
+            after = [{"method": "thread/settings/updated", "params": {
+                "threadId": params["threadId"], "threadSettings": {
+                    "approvalPolicy": params["approvalPolicy"], "sandboxPolicy": params["sandboxPolicy"],
+                    "model": self.model, "effort": self.reasoning, "serviceTier": None}}}]
+        elif method in ("thread/queue/add", "thread/queue/list") \
+                and (Path(codex_home) / "fixture-queue.json").is_file():
+            path = Path(codex_home) / "fixture-queue.json"
+            queue = json.loads(path.read_text())
+            if method == "thread/queue/add":
+                queue.append({"id": str(uuid.uuid4()), "input": params["input"],
+                              "clientUserMessageId": params["clientUserMessageId"]})
+                with atomic_fixture_write("CODEX_HOME", path) as output:
+                    json.dump(queue, output)
+                result = {}
+            else:
+                result = {"data": queue, "nextCursor": None}
+                held = Path(codex_home) / "fixture-queue-delay"
+                if held.is_file():
+                    delay = float(held.read_text())
+                    if not 0 <= delay <= 30:
+                        raise ValueError("fixture-queue-delay must hold seconds between 0 and 30")
+                    return [{"_hold": delay}, {"id": identifier, "result": result}]
         elif method == "thread/goal/get" and idle_goal.is_file():
             if params.get("threadId") != self.thread:
                 return [{"id": identifier, "error": {"code": -32602, "message": "Unknown fixture thread"}}]
@@ -1481,7 +1513,7 @@ def serve(connection, codex_home, scenario, request_lock, notifications=None):
             # A turn's later frames follow its pause on their own thread, so the
             # client's requests in the meantime are still answered.
             def start(responses, generations):
-                if any("_sleep" in response for response in responses):
+                if any("_sleep" in response or "_hold" in response for response in responses):
                     threading.Thread(target=play, args=(responses, generations), daemon=True).start()
                 else:
                     play(responses, generations)

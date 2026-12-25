@@ -1094,6 +1094,11 @@ impl Handle {
             Owner::Remote(remote) => remote.state().completed,
         }
     }
+    /// Whether the provider ended without this daemon asking it to.
+    pub fn ended_by_itself(&self) -> bool {
+        matches!(&self.0, Owner::Local(local) if local.is_completed()
+            && !local.0.stop.load(std::sync::atomic::Ordering::Acquire))
+    }
     /// Whether this worker stopped acknowledging commands. Cleanup can still
     /// be outstanding after the local worker has stopped consuming them.
     pub fn worker_stopped(&self) -> bool {
@@ -1325,6 +1330,17 @@ impl Handle {
         };
         let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
         Some((state.selected_model.clone(), state.reasoning.clone()))
+    }
+
+    /// Whether the running provider has said what waits in its own queue.
+    /// Until then the snapshot's queue says nothing about it.
+    pub fn queue_listed(&self) -> bool {
+        matches!(&self.0, Owner::Local(local) if local
+            .0
+            .provider_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .queue_listed)
     }
 
     pub fn codex_idle_policy(&self) -> Option<super::super::protocol::codex::IdleResumePolicy> {
