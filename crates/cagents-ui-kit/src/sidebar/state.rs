@@ -212,8 +212,8 @@ impl SidebarState {
 
     /// Grows the hold with the Working rows that arrived since it was
     /// taken, in the order they arrived, so each keeps its slot as later
-    /// ones come and go. The application runs this at the tail of every
-    /// update.
+    /// ones come and go. The application runs this whenever it rebinds,
+    /// and when another computer's rows change.
     pub fn follow_list(&mut self, model: &SidebarModel, compact: bool) {
         if !self.nav.list_hold.is_held() {
             return;
@@ -244,6 +244,15 @@ impl SidebarState {
             hold.rail.extend(rail);
             hold.elsewhere.extend(elsewhere);
         }
+    }
+
+    /// Whether the pointer holds the row of another computer's `channel`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn holds_elsewhere(&self, channel: ChannelId) -> bool {
+        self.nav
+            .list_hold
+            .get()
+            .is_some_and(|hold| hold.elsewhere.contains(&channel))
     }
 
     /// Whether the pointer holds the list still.

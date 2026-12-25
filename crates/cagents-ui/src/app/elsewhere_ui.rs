@@ -177,6 +177,7 @@ impl Cagents {
         }
         if **listed != elsewhere {
             sidebar::SharedRevisioned::set(&mut self.sidebar_model.elsewhere, elsewhere);
+            self.follow_sidebar_list();
         }
     }
 
@@ -212,6 +213,13 @@ impl Cagents {
                     .filter_map(|(index, project)| Some((index, shown.apply(project)?))),
             );
         }
+        self.show_elsewhere(changed);
+    }
+
+    /// Puts each project on the row at its index. A request that arrives while
+    /// the pointer is over the list joins the rows it holds at once: news of
+    /// another computer is a background update, which may not rebind.
+    fn show_elsewhere(&mut self, changed: Vec<(usize, ElsewhereProject)>) {
         if changed.is_empty() {
             return;
         }
@@ -219,6 +227,7 @@ impl Cagents {
         for (index, project) in changed {
             elsewhere[index] = Arc::new(project);
         }
+        self.follow_sidebar_list();
     }
 
     fn shown_elsewhere(&self, endpoint: DeviceEndpoint) -> Shown {

@@ -522,6 +522,7 @@ impl Cagents {
         else {
             return focus;
         };
+        self.stop_awaiting_channel();
         let shown = self.show_channel(channel, DurableChange::Navigation);
         if self.durable.active_channel != Some(channel) {
             return shown;

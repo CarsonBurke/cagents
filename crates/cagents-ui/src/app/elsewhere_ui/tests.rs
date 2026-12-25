@@ -157,3 +157,45 @@ fn a_window_for_one_computer_lists_no_other() {
         revision
     );
 }
+
+/// News of another computer rebinds nothing, and still holds the row of a
+/// request that arrives while the pointer is over the list.
+#[test]
+fn a_request_that_arrives_under_the_pointer_keeps_its_row() {
+    let channel = ChannelId::new();
+    let model = registry(channel);
+    let doing = |state| Shown {
+        channels: BTreeMap::from([(
+            channel,
+            ChannelActivity {
+                open: true,
+                attention: AttentionSummary::card(Some(state), false, None),
+            },
+        )]),
+        away: None,
+    };
+    let mut app = app();
+    let quiet = projects("studio", &model, &Shown::default());
+    sidebar::SharedRevisioned::set(
+        &mut app.sidebar_model.elsewhere,
+        quiet.into_iter().map(Arc::new).collect(),
+    );
+    app.sidebar_state
+        .apply(&SidebarAction::SetFilter(sidebar::SidebarFilter::Attention));
+    app.sidebar_state
+        .hover_list(&app.sidebar_model, false, true);
+    assert!(!app.sidebar_state.holds_elsewhere(channel));
+
+    let asks = doing(ActivityState::Question);
+    let asking = asks.apply(&app.sidebar_model.elsewhere[0]).unwrap();
+    app.show_elsewhere(vec![(0, asking)]);
+    assert!(app.sidebar_state.holds_elsewhere(channel));
+
+    // Answered elsewhere, the row stays under the pointer until it leaves.
+    let done = Shown::default().apply(&app.sidebar_model.elsewhere[0]);
+    app.show_elsewhere(vec![(0, done.unwrap())]);
+    assert!(app.sidebar_state.holds_elsewhere(channel));
+    app.sidebar_state
+        .hover_list(&app.sidebar_model, false, false);
+    assert!(!app.sidebar_state.holds_elsewhere(channel));
+}
