@@ -111,7 +111,7 @@ impl StartupTrouble {
                 "cagents needs some disk space to open",
                 cagents::terminal_ipc::DISK_FULL.to_owned(),
                 vec![
-                    "Your projects, chats and drafts are kept, and open again once there is space.",
+                    "Everything saved so far is kept, and opens again once there is space.",
                 ],
             ),
             Self::UpdateInterrupted => (
@@ -253,6 +253,13 @@ pub(crate) fn main_with_before_start(
     let main_thread = std::thread::current().id();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
+        // Text that made the shaper panic is drawn another way: no crash, and
+        // nothing the launcher waiting for this window should hear of.
+        if cosmic::iced::advanced::graphics::text::cosmic_text::is_containing_panics() {
+            let _recovered = cagents::instance::recovered_panic_scope();
+            previous_hook(panic);
+            return;
+        }
         // The launcher is blocked reading the startup handshake; a main-thread
         // panic has to release it before this process dies. The crash record
         // itself is written by the hook installed above, which runs next.
@@ -806,6 +813,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         #[cfg(target_os = "linux")]
         if !first_frame_probe {
             *gpu_wake.borrow_mut() = cagents_ui::gpu_wake::start();
+            cagents_ui::window_scope::start();
         }
         // The installed fonts can be read during the daemon check and the
         // workspace read. The application waits for this before it shapes any

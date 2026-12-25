@@ -124,6 +124,14 @@ fn inline(value: &str) -> String {
         .collect()
 }
 
+/// Whether the source recorded the conversation Resume would continue.
+pub(super) fn can_be_resumed(chat: &crate::chat::Session) -> bool {
+    chat.launch
+        .session_id
+        .as_ref()
+        .is_some_and(|id| !id.is_empty())
+}
+
 pub(super) fn chat_item_with_state(
     chat: &crate::chat::Session,
     impact: &impact::SessionImpact,
@@ -131,11 +139,7 @@ pub(super) fn chat_item_with_state(
     state: &str,
     commands: &[String],
 ) -> StopItem {
-    let recorded = chat
-        .launch
-        .session_id
-        .as_ref()
-        .is_some_and(|id| !id.is_empty());
+    let recorded = can_be_resumed(chat);
     StopItem {
         id: impact.id,
         kind: impact::SessionKind::NativeChat,
@@ -594,12 +598,16 @@ mod tests {
     #[test]
     fn chat_confirmation_distinguishes_recorded_conversations() {
         let (source, impact) = chat(true);
+        assert!(can_be_resumed(&source));
         let recorded =
             chat_item_with_state(&source, &impact, "Review Details: alpha", "working", &[]);
         assert_eq!(recorded.label, "Review Details: alpha");
         assert_eq!(recorded.running, "Claude chat, working");
         assert_eq!(recorded.recovery, "press Resume in the pane");
-        let (source, impact) = chat(false);
+        let (mut source, impact) = chat(false);
+        assert!(!can_be_resumed(&source));
+        source.launch.session_id = Some(String::new());
+        assert!(!can_be_resumed(&source));
         let unrecorded = chat_item_with_state(&source, &impact, "New chat in beta", "working", &[]);
         assert_eq!(
             unrecorded.running,

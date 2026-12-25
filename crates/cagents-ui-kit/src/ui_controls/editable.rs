@@ -520,6 +520,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
                 return;
             }
         }
+        if crate::input_trace::resizes_beside(event, layout.bounds(), cursor) {
+            return;
+        }
         self.inner.update(
             &mut tree.children[0],
             event,
@@ -882,6 +885,45 @@ mod tests {
         assert_eq!(value, NAME);
     }
 
+    #[test]
+    fn a_press_on_a_divider_leaves_a_field_its_keyboard_caret_and_selection() {
+        use crate::input_trace::{mark_on_resize_handle, unmark_on_resize_handle};
+
+        let blurred = "blurred";
+        let mut field = TextInput::new("Find", "find")
+            .on_input(|value| value)
+            .on_unfocus(blurred.to_owned());
+        let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+        let mut primary = PrimarySelection(String::new());
+        for (x, event) in [
+            (1.0, pressed(mouse::Button::Left)),
+            (390.0, moved(390.0)),
+            (390.0, released()),
+        ] {
+            point(&mut field, &mut tree, &mut primary, x, event);
+        }
+        let selection = |tree: &Tree| {
+            let state = tree.children[0]
+                .state
+                .downcast_ref::<widget::text_input::State>();
+            (state.is_focused(), format!("{:?}", state.cursor()))
+        };
+        let before = selection(&tree);
+        assert!(before.0);
+        let press = || pressed(mouse::Button::Left);
+
+        mark_on_resize_handle();
+        assert!(point(&mut field, &mut tree, &mut primary, 450.0, press()).is_empty());
+        assert_eq!(selection(&tree), before);
+
+        unmark_on_resize_handle();
+        assert_eq!(
+            point(&mut field, &mut tree, &mut primary, 450.0, press()),
+            [blurred]
+        );
+        assert!(!selection(&tree).0);
+    }
+
     /// The desktop's clipboard, holding what was copied to it.
     #[derive(Default)]
     struct Copied(Vec<String>);
@@ -1108,12 +1150,27 @@ mod tests {
         );
         assert_eq!(content.text().trim_end(), "one lineone line");
 
+        // What a drag selected is shared by a middle click that comes before
+        // the next frame.
+        together(&mut content, vec![(390.0, pressed(mouse::Button::Left))]);
+        together(&mut content, vec![(1.0, moved(1.0))]);
+        together(&mut content, vec![(1.0, released())]);
+        let middle = vec![(390.0, pressed(mouse::Button::Middle))];
+        assert_eq!(together(&mut content, middle).1, "one lineone line");
+        let (actions, _) = together(&mut content, vec![(390.0, redraw())]);
+        assert!(
+            matches!(&actions[..], [Action::Edit(Edit::Paste(text))]
+                if text.trim_end() == "one lineone line"),
+            "{actions:?}"
+        );
+
         // A double click where there is no text to select publishes nothing.
         let mut empty = text_editor::Content::with_text("");
         for _ in 0..2 {
             let click = vec![(1.0, pressed(mouse::Button::Left)), (1.0, released())];
             together(&mut empty, click);
-            assert_eq!(together(&mut empty, vec![(1.0, redraw())]).1, "one line");
+            let (_, shared) = together(&mut empty, vec![(1.0, redraw())]);
+            assert_eq!(shared, "one lineone line");
         }
     }
 

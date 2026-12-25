@@ -473,6 +473,29 @@ notes it, and is repaired when it is next opened. A failure that may pass, such
 as a full disk, leaves everything as it was. So does a start that may only open
 a window saved already (`ExistingOnly`), as while an update is undone.
 
+### A damaged daemon registry is replaced
+
+The daemon does the same with `workspace-model.sqlite3`. It looks when the
+registry can't be opened, and at the start after a check found damage; that
+check reads the whole file once, a minute after each start. A start that belongs
+to an update or its way back leaves the file as it is.
+
+What only an index lacks costs nothing. When rows are lost, the registry gets a
+new identity, so each window offers what it has open instead of closing what
+the registry no longer names. Rows that refer to a lost one go, except that a
+channel's lost project comes back under its folder's name. Nothing may run
+twice:
+
+- if rows about agents, runs or messages are lost, every unfinished run ends as
+  interrupted. If they are runs, messages that waited for an agent aren't sent
+  any more, since it may have them;
+- if rows about automations are lost, they are also turned off, since what
+  they already did can't be told.
+
+The daemon leaves `workspace-model.sqlite3.repaired` with what was lost and
+where the damaged file is kept. The first window on this computer to join takes
+it and tells the person.
+
 ## Conversation history retention
 
 Claude and Codex own their transcript and rollout files. Cagents resolves them
@@ -688,9 +711,8 @@ needed for an update, rollback, startup retry, or reconnect.
 
 Migration runs once in the daemon on the first start of the version that ships
 stage 5, when the update flow has closed every window (the existing full
-upgrade path requires this), and inside one transaction. A backup copy of
-every input store is written with `VACUUM INTO` under
-`backups/persistence-<timestamp>/` first.
+upgrade path requires this), and inside one transaction. No backup copy is made
+of the input stores; they are left as they were.
 
 Inputs: the daemon's views and tombstones, `channels`, `projects`,
 `closed_projects`, and the window stores of this device returned by
