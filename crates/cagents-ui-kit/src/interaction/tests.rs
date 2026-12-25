@@ -2812,7 +2812,8 @@ fn filter_entry_keeps_editing_keys_and_down_enters_the_first_result() {
 }
 
 /// A letter typed while a picker's row has focus goes on searching, and
-/// a chord, a control key or Space (which presses the row) does not.
+/// a chord, a control key or Space (which presses the row) does not. Option
+/// types on macOS, so a letter with it goes on searching there.
 #[test]
 fn typing_on_a_focused_result_row_goes_to_the_search() {
     use cosmic::iced::{advanced::clipboard, keyboard};
@@ -2874,6 +2875,7 @@ fn typing_on_a_focused_result_row_goes_to_the_search() {
         ("w", keyboard::Modifiers::empty()),
         ("O", keyboard::Modifiers::SHIFT),
         ("a", keyboard::Modifiers::CTRL),
+        ("s", keyboard::Modifiers::LOGO),
         ("x", keyboard::Modifiers::ALT),
         (" ", keyboard::Modifiers::empty()),
         ("\u{8}", keyboard::Modifiers::empty()),
@@ -2885,7 +2887,12 @@ fn typing_on_a_focused_result_row_goes_to_the_search() {
         .iter()
         .filter(|message| message.starts_with("typed"))
         .collect();
-    assert_eq!(typed, ["typed w", "typed O"]);
+    let expected: &[&str] = if cfg!(target_os = "macos") {
+        &["typed w", "typed O", "typed x"]
+    } else {
+        &["typed w", "typed O"]
+    };
+    assert_eq!(typed, expected);
 }
 
 #[test]
