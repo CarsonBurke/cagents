@@ -188,7 +188,7 @@ impl RepositoryRuntime {
             .saturating_sub(diff_layout::FOLD_CONTEXT + 1);
         let rows = layout.rows(self.diff_mode);
         let offset = self.reachable_diff_offset(rows, rows.offset(above));
-        self.viewports.diff = [None; 2];
+        self.viewports.clear_diff();
         self.apply_diff_viewport(DiffViewportAnchor {
             offset,
             row: None,
@@ -216,9 +216,12 @@ impl RepositoryRuntime {
         if self.diff_basis != *shown || !opened || !basis.is_immutable() || self.is_saving() {
             return None;
         }
-        self.hand_over_rows(&basis);
+        let follows = self.hand_over_rows(&basis);
         self.diffs.retain(|(candidate, _)| candidate != shown);
         self.diff_basis = basis.clone();
+        if !follows {
+            self.reset_diff_viewports();
+        }
         self.committed_selection = Some((basis, old_path));
         Some(self.ensure_current_diff(card))
     }
@@ -466,13 +469,17 @@ impl RepositoryRuntime {
             && self.source_surface == SourceSurface::Diff
             && self.basis_resolution.is_none()
             && self.diff_basis.is_immutable()
-            && self.diff_basis != basis;
+            && self.diff_basis != basis
+            && follows_same_subject(&self.diff_basis, &basis);
         let retained = self
             .retained_viewports
             .iter()
             .position(|(candidate, _)| *candidate == path)
             .and_then(|index| self.retained_viewports.remove(index))
-            .map(|(_, anchors)| anchors);
+            .map(|(_, mut anchors)| {
+                anchors.retain_diff_for_basis(&basis);
+                anchors
+            });
         self.retain_viewports();
         let follows = follows && self.hand_over_rows(&basis);
         self.retain_current_file_history();
@@ -549,7 +556,7 @@ impl RepositoryRuntime {
         });
         // These name rows of the comparison that is going.
         self.pending_diff_anchor = None;
-        self.viewports.diff = [None; 2];
+        self.viewports.clear_diff();
         true
     }
 
@@ -623,7 +630,7 @@ impl RepositoryRuntime {
         basis: DiffBasis,
         followed: Option<Followed>,
     ) -> Task<RepositoryAction> {
-        let task = self.open_file_entry(card, file);
+        let task = self.open_file_entry_with_basis(card, file, Some(basis.clone()));
         self.set_source_surface(SourceSurface::Diff);
         self.diff_basis = basis;
         self.followed = followed;
@@ -640,10 +647,26 @@ impl RepositoryRuntime {
         card: CardId,
         file: RepositoryFile,
     ) -> Task<RepositoryAction> {
+        self.open_file_entry_with_basis(card, file, None)
+    }
+
+    fn open_file_entry_with_basis(
+        &mut self,
+        card: CardId,
+        file: RepositoryFile,
+        basis: Option<DiffBasis>,
+    ) -> Task<RepositoryAction> {
         if let Err(error) = self.protect_editor_worktree(&self.descriptor.worktree.clone()) {
             self.fail_file_open(card, file.path, &error);
             return Task::none();
         }
+        let diff_basis = basis.unwrap_or_else(|| {
+            if file.unstaged {
+                DiffBasis::IndexToWorktree
+            } else {
+                DiffBasis::HeadToIndex
+            }
+        });
         let path = file.path.clone();
         let reopening = self.selected.as_ref().is_some_and(|file| file.path == path);
         if !reopening || self.committed_selection.is_some() {
@@ -695,6 +718,7 @@ impl RepositoryRuntime {
             self.file_histories.touch(&path);
             self.retain_current_file_history();
         }
+        self.viewports.retain_diff_for_basis(&diff_basis);
         self.preview_scroll_seen.set(None);
         self.preview_user_scrolled.set(false);
         self.pending_preview_scroll = None;
@@ -759,14 +783,10 @@ impl RepositoryRuntime {
         self.diffs.clear();
         self.expect_git_comparison();
         self.basis_resolution = None;
+        self.diff_basis = diff_basis;
         self.apply_diff_viewport(
             self.viewports.diff[self.diff_mode_index()].unwrap_or(DiffViewportAnchor::FIRST_CHANGE),
         );
-        self.diff_basis = if file.unstaged {
-            DiffBasis::IndexToWorktree
-        } else {
-            DiffBasis::HeadToIndex
-        };
         self.source_surface = SourceSurface::Editor;
         // A Reload keeps the reader in the mode they read the file in.
         if !retain_buffer {
@@ -930,7 +950,16 @@ impl RepositoryRuntime {
             || self.diff_model().is_none_or(|model| {
                 model.ignored_whitespace.is_some() == self.diff_ignore_whitespace
             });
-        self.viewports.diff[index] = lasts.then_some(anchor);
+        self.viewports.retain_diff_for_basis(&self.diff_basis);
+        if lasts {
+            self.viewports.diff_basis = Some(self.diff_basis.clone());
+            self.viewports.diff[index] = Some(anchor);
+        } else {
+            self.viewports.diff[index] = None;
+            if self.viewports.diff.iter().all(Option::is_none) {
+                self.viewports.diff_basis = None;
+            }
+        }
     }
 
     pub(super) fn apply_diff_viewport(&mut self, anchor: DiffViewportAnchor) {
@@ -1027,7 +1056,7 @@ impl RepositoryRuntime {
 
     pub(super) fn reset_diff_viewports(&mut self) {
         self.pending_diff_source = None;
-        self.viewports.diff = [None; 2];
+        self.viewports.clear_diff();
         self.apply_diff_viewport(DiffViewportAnchor::FIRST_CHANGE);
     }
 
@@ -1185,7 +1214,7 @@ impl RepositoryRuntime {
         };
         // The other layout's saved place predates this line; switching
         // layouts now keeps the line on screen.
-        self.viewports.diff = [None; 2];
+        self.viewports.clear_diff();
         self.apply_diff_viewport(DiffViewportAnchor {
             row: Some(diff_layout::Anchor::Row { row, fraction }),
             horizontal: source.horizontal,
@@ -1331,7 +1360,8 @@ impl RepositoryRuntime {
         if self.retained_viewports.len() == MAX_RETAINED_FILE_VIEWPORTS {
             self.retained_viewports.pop_front();
         }
-        self.retained_viewports.push_back((path, self.viewports));
+        self.retained_viewports
+            .push_back((path, self.viewports.clone()));
     }
 
     /// Run after the new surface has been mounted. Restoring virtual diff
@@ -1782,5 +1812,29 @@ fn moved_line(from: &str, to: &str, line: u32) -> u32 {
         u32::try_from(new + above + 1 - old).unwrap_or(line)
     } else {
         line
+    }
+}
+
+/// Whether `next` is a new version of the same subject currently on screen
+/// (e.g. a push to the same pull request, toggling changes-since-viewed on it,
+/// a moved branch head on the same base ref, or the same commit against another
+/// parent), rather than an unrelated comparison that happens to touch the same
+/// path.
+fn follows_same_subject(current: &DiffBasis, next: &DiffBasis) -> bool {
+    match (current, next) {
+        (
+            DiffBasis::PullRequest { number: a, .. }
+            | DiffBasis::PullRequestSince { number: a, .. },
+            DiffBasis::PullRequest { number: b, .. }
+            | DiffBasis::PullRequestSince { number: b, .. },
+        ) => a == b,
+        (
+            DiffBasis::MergeBaseToHead { base_ref: a, .. },
+            DiffBasis::MergeBaseToHead { base_ref: b, .. },
+        ) => a == b,
+        (DiffBasis::CommitToParent { oid: a, .. }, DiffBasis::CommitToParent { oid: b, .. }) => {
+            a == b
+        }
+        _ => false,
     }
 }

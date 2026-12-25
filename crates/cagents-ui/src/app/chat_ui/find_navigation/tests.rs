@@ -2218,6 +2218,8 @@ fn find_goes_through_each_match_of_a_message_and_on_to_the_next() {
         assert_eq!(&come_to(&mut app, target), wanted);
         let runtime = app.chat_runtime_mut(target).unwrap();
         assert_eq!(runtime.find_count(), count);
+        let said = runtime.find_said().unwrap();
+        assert!(said.starts_with(count), "{said}");
         let hit = runtime.find_navigation.pending.as_ref().unwrap();
         let hit = hit.hit.clone().unwrap();
         let found = [2..8, 15..21];

@@ -248,7 +248,7 @@ impl Runtime {
                         design::scrollbar(),
                     ))
                     .height(Length::Shrink),
-                design::component_base,
+                design::floating_fill,
             ))
             .max_height(design::MODEL_POPUP_CEILING)
             .into(),
