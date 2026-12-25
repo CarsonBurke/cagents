@@ -348,6 +348,8 @@ struct SplitterState {
     /// [`HIGHLIGHT_DWELL`]: only then does the rule light up and the resize
     /// cursor appear. A press resizes at once either way.
     hover_shown: bool,
+    /// Whether this handle last reported the pointer to be over it.
+    marked: bool,
     is_focused: bool,
     keyboard_gesture: bool,
     last_click: Option<std::time::Instant>,
@@ -454,6 +456,7 @@ impl<'view, Message: 'view> Widget<Message, Theme, Renderer> for Splitter<'view,
         let hovered = !self.modal_open && cursor.is_over(bounds);
         match event {
             Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => {
+                state.marked = hovered;
                 if hovered {
                     crate::input_trace::mark_on_resize_handle();
                     if state.hovered_since.is_none() {
@@ -471,10 +474,14 @@ impl<'view, Message: 'view> Widget<Message, Theme, Renderer> for Splitter<'view,
             // what it will show: a splitter that moved under a still pointer
             // is then repainted when the pointer leaves it.
             Event::Window(window::Event::RedrawRequested(now)) => {
+                if hovered {
+                    crate::input_trace::mark_on_resize_handle();
+                } else if state.marked {
+                    crate::input_trace::unmark_on_resize_handle();
+                }
+                state.marked = hovered;
                 if !hovered {
-                    if state.hovered_since.take().is_some() {
-                        crate::input_trace::unmark_on_resize_handle();
-                    }
+                    state.hovered_since = None;
                     state.hover_shown = false;
                 } else if let Some(since) = state.hovered_since {
                     let due = since + HIGHLIGHT_DWELL;

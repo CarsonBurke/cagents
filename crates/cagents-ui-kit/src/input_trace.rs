@@ -39,8 +39,9 @@ thread_local! {
     static RESIZE_PRESS: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Called by a resize handle that the latest pointer motion is over, so hover
-/// activation leaves the panes beside it alone while the pointer rests on it.
+/// Called by a resize handle that the latest pointer motion is over, or that a
+/// frame finds under the pointer, so hover activation leaves the panes beside
+/// it alone while the pointer rests on it.
 pub fn mark_on_resize_handle() {
     ON_RESIZE_HANDLE.with(|cell| {
         let (previous, _) = cell.get();
@@ -60,6 +61,18 @@ pub fn unmark_on_resize_handle() {
 /// lets go of it on any press elsewhere.
 pub fn mark_press_on_resize_handle() {
     RESIZE_PRESS.set(true);
+}
+
+/// Whether `event` is a press on a resize handle beside the field at `bounds`.
+/// The field ignores it: a press elsewhere takes the keyboard from it, and
+/// giving that back would lose its caret and selection.
+#[must_use]
+pub fn resizes_beside(event: &Event, bounds: Rectangle, cursor: mouse::Cursor) -> bool {
+    matches!(
+        event,
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+    ) && on_resize_handle()
+        && !cursor.is_over(bounds)
 }
 
 /// Whether the latest pointer motion was over a resize handle. Complete once
