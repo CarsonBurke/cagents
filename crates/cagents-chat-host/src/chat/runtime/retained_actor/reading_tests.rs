@@ -52,9 +52,12 @@ fn every_released_helper_is_read_whole() {
             assert!(!snapshot.items.is_empty());
         }
         let resident: Resident = whole(version, &waiting["state"]);
-        assert!(resident.waiting);
-        assert_eq!(resident.requests[0].kind, RequestKind::Plan);
-        assert_eq!(resident.requests[0].actions.len(), 3);
+        let [asked] = resident.requests.as_slice() else {
+            panic!("the plan of {version} waits for its approval")
+        };
+        assert_eq!(asked.kind, RequestKind::Plan);
+        assert_eq!(asked.actions.len(), 3);
+        assert_eq!(resident.request_readings[&asked.id].answers.len(), 2);
         let outcomes: Vec<OutboxEntry> = whole(version, &finished["outbox_unacked"]);
         assert!(outcomes.iter().any(|entry| matches!(
             entry.update,
@@ -138,35 +141,79 @@ fn an_unknown_message_costs_the_follower_only_that_one() {
 }
 
 #[test]
-fn a_request_is_shown_whole_or_not_at_all() {
-    let known = waiting_snapshot()["requests"][0].clone();
-    let requests = |request: Value| {
-        let mut told = waiting_snapshot();
-        told["requests"] = json!([request, known]);
-        super::read::<Snapshot>(told).unwrap().requests
+fn a_request_read_in_part_says_so_and_waits_for_a_person() {
+    let asks = "```sh\ncargo test\n```";
+    let known = json!({
+        "kind": "Approval",
+        "id": "toolu_1",
+        "title": "Claude: Bash",
+        "description": asks,
+        "fields": [],
+        "actions": [
+            {"id": "allow", "label": "Allow", "description": ""},
+            {"id": "deny", "label": "Deny", "description": ""},
+        ],
+    });
+    let reading = json!({
+        "line": {"tool": "Bash", "target": {"Command": "cargo test"}, "whole": true},
+        "answers": {"allow": "Allow", "deny": "Refuse"},
+    });
+    let read = |request: &Value| {
+        let mut told = answers(RELEASED[0].1, "asks")["state"].clone();
+        told["requests"] = json!([request]);
+        told["request_readings"] = json!({"toolu_1": reading});
+        super::read::<Resident>(told).unwrap()
     };
-    // Its description says what the subject does.
-    let mut subject = known.clone();
-    subject["subject"] = json!({"Teleport": {"to": "elsewhere"}});
-    let shown = requests(subject);
-    assert_eq!(shown.len(), 2);
-    assert_eq!(shown[0], shown[1]);
-    for (part, value) in [
-        ("kind", json!("Bargain")),
+    let asked: Request = serde_json::from_value(known.clone()).unwrap();
+    let whole = read(&known);
+    assert_eq!(whole.requests, [asked.clone()]);
+    let quick = |read: &Resident| {
+        read.requests[0]
+            .summary(None, read.request_readings.get("toolu_1"))
+            .unwrap()
+            .quick
+            .len()
+    };
+    assert_eq!(
+        quick(&whole),
+        2,
+        "a request read whole is answered in one tap"
+    );
+
+    for (name, value, answers) in [
+        ("subject", json!({"Teleport": {"to": "elsewhere"}}), 2),
+        ("kind", json!("Bargain"), 2),
         (
             "actions",
-            json!([{"id": "approve", "label": {"en": "Approve"}}]),
+            json!([{"id": "allow", "label": {"en": "Allow"}}]),
+            0,
         ),
-        ("fields", json!([{"id": "consent"}])),
+        ("fields", json!([{"id": "consent"}]), 0),
     ] {
         let mut request = known.clone();
-        request[part] = value;
-        assert_eq!(
-            requests(request).len(),
-            1,
-            "{part} is part of what is asked"
+        request[name] = value;
+        let read = read(&request);
+        let [shown] = read.requests.as_slice() else {
+            panic!("a request whose {name} is unknown is still shown")
+        };
+        assert_eq!(shown.actions.len(), answers, "{name}");
+        assert!(
+            !shown.shows_whole() && shown.only_a_person_answers(),
+            "{name}"
         );
+        assert!(shown.main_answer().is_none(), "{name}");
+        assert_eq!(quick(&read), 0, "{name}");
+        assert_eq!(shown.subject.as_ref().unwrap().literal, asks);
+        // The helper compares it with what it asked.
+        let mut answered = shown.clone();
+        answered.forget_unread_subject();
+        if answers != 0 {
+            assert!(asked.reads_as(&answered), "{name}");
+        }
     }
+    let mut nameless = known.clone();
+    nameless["id"] = json!(7);
+    assert!(read(&nameless).requests.is_empty());
 }
 
 #[test]
@@ -230,13 +277,18 @@ fn an_outcome_that_cannot_be_read_takes_its_turn() {
     let mut next = outcomes[0].clone();
     next["sequence"] = json!(last + 2);
     outcomes.push(next);
+    // The only word of how a run ended, in a state this version lacks.
+    let mut ended = outcomes[known.len() - 1].clone();
+    ended["sequence"] = json!(last + 3);
+    ended["update"]["Execution"]["update"]["Finished"]["state"] = json!("Handed over");
+    outcomes.push(ended);
     let read: Vec<OutboxEntry> = super::read(told.clone()).unwrap();
     assert_eq!(
         read.iter().map(|entry| entry.sequence).collect::<Vec<_>>(),
         known
             .iter()
             .map(|entry| entry.sequence)
-            .chain([last + 1, last + 2])
+            .chain([last + 1, last + 2, last + 3])
             .collect::<Vec<_>>()
     );
     assert!(matches!(
@@ -248,6 +300,19 @@ fn an_outcome_that_cannot_be_read_takes_its_turn() {
             },
             ..
         } if !result.text.is_empty() && result.usage == Usage::default()
+    ));
+    let Update::Execution { run, .. } = &known.last().unwrap().update else {
+        panic!("the released helper's last outcome is its run's end")
+    };
+    assert!(matches!(
+        &read.last().unwrap().update,
+        Update::Execution {
+            run: ended,
+            update: crate::agent_execution::Update::Finished {
+                state: crate::agent_execution::State::Interrupted,
+                result,
+            },
+        } if ended == run && !result.text.is_empty() && result.diagnostic.is_some()
     ));
     assert_eq!(read[known.len()].update, Update::Presentation);
     assert_eq!(read[known.len() + 1].update, known[0].update);

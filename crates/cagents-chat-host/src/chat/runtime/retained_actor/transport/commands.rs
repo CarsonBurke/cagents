@@ -212,11 +212,13 @@ impl RemoteActor {
         {
             // Outlasts an earlier input that is still being settled.
             let wait = u64::try_from(2 * ACKNOWLEDGEMENT_WAIT.as_millis()).unwrap_or(u64::MAX);
+            let mut expected = chat::Request {
+                id: raw,
+                ..request.clone()
+            };
+            expected.forget_unread_subject();
             return Ok(InputPayload::Pending(Box::new(chat::PendingAnswer {
-                expected: chat::Request {
-                    id: raw,
-                    ..request.clone()
-                },
+                expected,
                 answer: command,
                 expires_at_ms: chat::now_ms().unwrap_or_default().saturating_add(wait),
             })));
@@ -242,6 +244,7 @@ impl RemoteActor {
             request_id.clone_from(&known);
         }
         expected.id = known;
+        expected.forget_unread_subject();
         Ok(())
     }
     /// Reserve this answer's place without waiting for an unconfirmed input.
@@ -937,6 +940,17 @@ impl RemoteActor {
     ) -> Result<Vec<String>, String> {
         self.call("taken", json!([names]))
     }
+    /// `input` under `names`, for a helper that takes nothing twice under
+    /// one name.
+    pub(super) fn once(&self, names: Vec<String>, input: InputPayload) -> InputPayload {
+        if names.is_empty() || !self.state().takes_once {
+            return input;
+        }
+        InputPayload::Once {
+            names,
+            input: Box::new(input),
+        }
+    }
     /// Has the helper admit the courier's prompt, waiting for that at most
     /// `wait`: the call to the helper can take up to [`TIMEOUT`], and the
     /// courier must not hold its caller that long. A prompt still being
@@ -959,14 +973,7 @@ impl RemoteActor {
             },
             None => InputPayload::IdlePrompt { text, steer },
         };
-        let payload = if names.is_empty() || !self.state().takes_once {
-            payload
-        } else {
-            InputPayload::Once {
-                names,
-                input: Box::new(payload),
-            }
-        };
+        let payload = self.once(names, payload);
         // Its place in the helper's order is taken here, so no later input
         // overtakes it, and what refuses it at once is answered at once.
         let reserved = self

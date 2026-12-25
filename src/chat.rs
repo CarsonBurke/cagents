@@ -831,6 +831,30 @@ impl NativeContinuity {
 }
 
 impl Session {
+    /// Whether both name one conversation of one provider process, on one
+    /// account.
+    ///
+    /// A helper and a daemon of another version may each know something of a
+    /// chat that the other doesn't, and leaves out when it repeats a
+    /// descriptor or saves it. So a field added to one of these types later is
+    /// not compared here, unless the chat would be another without it; then an
+    /// absent one must match.
+    pub fn names_same_chat(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.proof == other.proof
+            && self.launch.provider == other.launch.provider
+            && self.launch.session_id == other.launch.session_id
+            && self.launch.recipe.starts_the_same(&other.launch.recipe)
+            && self.owned_codex_listener == other.owned_codex_listener
+            && self.native_continuity == other.native_continuity
+    }
+
+    /// Whether this names the chat that one of `known` names; see
+    /// [`Self::names_same_chat`].
+    pub fn names_one_of<'a>(&self, known: impl IntoIterator<Item = &'a Self>) -> bool {
+        known.into_iter().any(|known| known.names_same_chat(self))
+    }
+
     /// A holder or listener outside the daemon's actors can answer a close of
     /// this session. Anything else has only a lost actor, which proves nothing.
     pub fn closes_without_hosted_actor(&self) -> bool {
@@ -3295,6 +3319,11 @@ pub const TURN_OUTCOME_UNKNOWN: &str = "Turn outcome unknown";
 /// with a failure, whichever provider ran it. Clients read it from a
 /// snapshot's `detail`, as they read [`TURN_INTERRUPTED`].
 pub const TURN_FAILED: &str = "Turn failed";
+
+/// The status detail of a Codex conversation that came to rest on an error,
+/// in the words the daemon's Codex adapter gives it. Codex says how the turn
+/// ended right after, as [`TURN_FAILED`] does.
+pub const CODEX_SYSTEM_ERROR: &str = "Codex reported a system error";
 
 /// Evidence kept when a turn settled without a confirmed provider outcome.
 #[cfg(feature = "host")]

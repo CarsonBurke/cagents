@@ -398,6 +398,7 @@ impl Record {
             && self.boot == other.boot
             && self.terminal == other.terminal
             && self.holder == other.holder
+            && self.root == other.root
     }
 
     pub fn is_outdated(&self) -> bool {

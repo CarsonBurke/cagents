@@ -568,3 +568,53 @@ fn a_failed_commands_message_is_what_a_failed_open_reports() {
     );
     assert_eq!(error_message("not json"), None);
 }
+
+/// The offer to update a device comes over the status bar with the keyboard
+/// elsewhere, so its heading is said, and so is that the update failed. The
+/// line beneath isn't: it changes with each step of the update.
+#[test]
+fn the_heading_of_the_strip_is_said_and_progress_is_not() {
+    let mut app = app();
+    let said = |app: &Cagents| -> Vec<String> {
+        let mut strip = app.device_update_banner().expect("the strip is shown");
+        super::super::tests::accessible_nodes(
+            &mut strip,
+            &super::super::tests::headless_renderer(),
+            iced::Size::new(900.0, 400.0),
+        )
+        .iter()
+        .map(|node| node.node())
+        .filter(|node| node.live().is_some())
+        .filter_map(|node| node.label().map(str::to_owned))
+        .collect()
+    };
+    offer(&mut app, "rr", Need::Install);
+    assert_eq!(said(&app), ["rr doesn't have cagents yet"]);
+    running(&mut app, "rr", Need::Install);
+    drop(app.update_device_update(Action::Progress("Copying…".into())));
+    assert_eq!(said(&app), ["Installing cagents on rr"]);
+    drop(app.update_device_update(Action::Finished(Err(Failure {
+        error: "ssh: no route".into(),
+        report: None,
+        unsettled: None,
+    }))));
+    assert_eq!(said(&app), ["Could not install cagents on rr"]);
+}
+
+/// Dismissing the offer takes its button away, and the keyboard goes back to
+/// the pane.
+#[test]
+fn dismissing_an_offer_returns_the_keyboard_to_the_pane() {
+    use super::super::tests::Keyboard;
+    let mut app = app();
+    drop(app.update(Message::AccountUi(account_ui::Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    offer(&mut app, "rr", Need::Install);
+    let pane = app.workspace.focused().expect("the pane is open");
+    let pane = app.card_keyboard_focus(pane);
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.focus(&widget::Id::new("device-update.dismiss"));
+    keyboard.press(keyboard::key::Named::Enter);
+    assert!(keyboard.app.device_update_ui.offer.is_none());
+    assert_eq!(keyboard.focused(), Some(pane));
+}

@@ -7,6 +7,8 @@ pub enum Destination {
     Window(String, TerminalId),
 }
 
+const MORE_THAN_ONE_AGENT: &str = "More than one agent matches this link.";
+
 /// How long the background service has to say which sessions it runs.
 const RUNNING_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -202,7 +204,9 @@ fn unique_destination(
 impl Cagents {
     /// Brings forward the tab of the open agent whose ID starts with
     /// `prefix`, wherever its channel is. An agent whose session has not
-    /// started yet has no tab to show, so its channel opens instead.
+    /// started yet has no tab to show, so its channel opens instead. With
+    /// none open, one closed since is reopened from the pane this window
+    /// closed, as long as no other agent or pane goes by `prefix`.
     pub(in crate::app) fn open_agent_tab(&mut self, prefix: &str) -> Task<Message> {
         let mut agents = self
             .workspace_model
@@ -210,13 +214,33 @@ impl Cagents {
             .iter()
             .filter(|agent| !agent.closed && agent.id.to_string().starts_with(prefix));
         let (agent, None) = (agents.next(), agents.next()) else {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "More than one open agent matches this link.",
-            ));
+            self.status = Some(TransientNotice::warning(Raised::Asked, MORE_THAN_ONE_AGENT));
             return Task::none();
         };
         let Some(agent) = agent else {
+            let known: std::collections::HashSet<CardId> = self
+                .workspace_model
+                .agents
+                .iter()
+                .map(|agent| CardId::from_uuid(agent.id.as_uuid()))
+                .chain(self.durable.cards.iter().map(|card| card.id))
+                .chain(self.recently_closed.iter().map(|(card, _)| card.id))
+                .filter(|card| card.to_string().starts_with(prefix))
+                .collect();
+            if known.len() > 1 {
+                self.status = Some(TransientNotice::warning(Raised::Asked, MORE_THAN_ONE_AGENT));
+                return Task::none();
+            }
+            let closed = known.into_iter().next();
+            if let Some(closed) = closed.and_then(|card| self.closed_pane(card)).cloned() {
+                if let Some(why) = self.session_link_held() {
+                    self.status = Some(TransientNotice::warning(Raised::Asked, why));
+                    return Task::none();
+                }
+                return self
+                    .reopen_closed_chat(&closed, "")
+                    .unwrap_or_else(Task::none);
+            }
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 "This agent is closed or not open on this device.",

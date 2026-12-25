@@ -275,26 +275,6 @@ pub(super) fn validate_record(record: &Record) -> Result<(), String> {
     }
     Ok(())
 }
-/// Whether both name one conversation of one provider process, on one account.
-///
-/// A helper and a daemon of another version may each know something of a chat
-/// that the other doesn't, and leaves out when it repeats a descriptor. So a
-/// field added to one of these types later is not compared here, unless the
-/// chat would be another without it; then an absent one must match.
-pub(super) fn names_same_chat(a: &chat::Session, b: &chat::Session) -> bool {
-    let (one, other) = (&a.launch.recipe, &b.launch.recipe);
-    a.id == b.id
-        && a.proof == b.proof
-        && a.launch.provider == b.launch.provider
-        && a.launch.session_id == b.launch.session_id
-        && one.program == other.program
-        && one.arguments == other.arguments
-        && one.working_directory == other.working_directory
-        && one.environment == other.environment
-        && one.unset_environment == other.unset_environment
-        && a.owned_codex_listener == b.owned_codex_listener
-        && a.native_continuity == b.native_continuity
-}
 /// One request to the exact helper behind `socket`, within one absolute
 /// deadline. A transport failure names the request it interrupted; the
 /// helper's own result is returned unchanged in the decoded frame, so callers

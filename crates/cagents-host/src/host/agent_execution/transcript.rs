@@ -1011,10 +1011,8 @@ impl Source {
     /// Reads a Claude conversation from its end, indexing more of it only
     /// when `read` needs what came before. The last read has all of it.
     fn read_claude<T>(&self, read: impl Fn(&mut Claude) -> Result<T, String>) -> Result<T, String> {
-        const ENDINGS: [u64; 2] = [8 * 1024 * 1024, 64 * 1024 * 1024];
         let length = std::fs::metadata(self.path()?).map_or(0, |metadata| metadata.len());
-        // One that is most of the file saves too little to be tried first.
-        for bytes in ENDINGS.into_iter().filter(|bytes| *bytes < length / 2) {
+        for bytes in chat::protocol::claude_history_endings(length) {
             let ending = chat::protocol::create_claude_history_ending(&self.launch, bytes)
                 .and_then(Claude::new)
                 .and_then(|mut history| read(&mut history));

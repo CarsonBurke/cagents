@@ -536,11 +536,7 @@ impl Server {
 
     /// Whether `source` names this chat as this helper did at any time.
     fn issued(&self, source: &chat::Session) -> bool {
-        names_same_chat(&self.source, source)
-            || self
-                .published_sources()
-                .iter()
-                .any(|issued| names_same_chat(issued, source))
+        self.source.names_same_chat(source) || source.names_one_of(&self.published_sources())
     }
     pub(super) fn published_sources(&self) -> Vec<chat::Session> {
         let confirmed = self.actor.confirmed_session_id();
@@ -574,7 +570,9 @@ impl Server {
                     .lineage
                     .iter()
                     .chain(std::iter::once(&self.source))
-                    .any(|issued| &published_source(issued, Some(session), &continuity) == source)
+                    .any(|issued| {
+                        published_source(issued, Some(session), &continuity).names_same_chat(source)
+                    })
         })
     }
     /// Journal commit precedes every public identity-bearing response. The
@@ -819,7 +817,8 @@ impl Server {
                     return Err("Retained source recognition requires one exact source pair".into());
                 }
                 // The journal and authenticated update_source path record exact
-                // issued aliases. No descriptor normalization grants authority.
+                // issued aliases. A descriptor another version repeats with less
+                // is recognized; one that names another chat never is.
                 // An unacknowledged outcome also issues the projections of the
                 // conversation it followed, which the daemon publishes before
                 // committing it, even after a reset replaced that conversation.
@@ -831,11 +830,10 @@ impl Server {
                     let followed = journal.followed_sessions()?;
                     let mut issued = Vec::new();
                     for source in &sources {
-                        if std::iter::once(&self.source)
+                        let known = std::iter::once(&self.source)
                             .chain(&self.lineage)
-                            .chain(journal.published_sources())
-                            .any(|issued| names_same_chat(issued, source))
-                        {
+                            .chain(journal.published_sources());
+                        if source.names_one_of(known) {
                             continue;
                         }
                         if !self.follows(source, &followed) {
@@ -1320,7 +1318,7 @@ impl Server {
                     .or_else(|| {
                         permitted
                             .iter()
-                            .rposition(|issued| names_same_chat(issued, &source))
+                            .rposition(|issued| issued.names_same_chat(&source))
                     });
                 let Some(source) = named.map(|index| permitted.swap_remove(index)) else {
                     return Err(

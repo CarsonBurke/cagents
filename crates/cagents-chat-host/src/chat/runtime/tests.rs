@@ -4803,6 +4803,128 @@ fn a_window_fills_itself_from_short_provider_pages_once_it_is_read() {
     assert_eq!(asked.load(Ordering::SeqCst), pages + 7);
     handle.close().unwrap();
 }
+/// Home and Find go through a whole long conversation, a page of which is a
+/// hundred records. Its pages follow one another without the window being read
+/// between them, and other commands are answered meanwhile.
+#[test]
+fn pages_follow_one_another_for_find_and_for_a_reader_going_back() {
+    const PAGE: usize = 10;
+    const TOTAL: usize = 2000;
+    struct Pages {
+        next: usize,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Pages {
+        fn page(&mut self) -> Event {
+            let end = self.next;
+            self.next -= PAGE;
+            Event::History {
+                items: (self.next..end)
+                    .map(|index| text(&format!("row-{index:04}"), "row"))
+                    .collect(),
+                has_earlier: self.next > 0,
+                unfetched: None,
+            }
+        }
+    }
+    impl Adapter for Pages {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true), self.page()],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            if command != Command::LoadEarlier {
+                return Err("unexpected fixture command".into());
+            }
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Ok(Step {
+                events: vec![self.page()],
+                ..Step::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    for finds in [false, true] {
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport: TransportSpec::JsonLines,
+            program: "/bin/cat".into(),
+            arguments: Vec::new(),
+            working_directory: std::env::temp_dir(),
+            environment: BTreeMap::new(),
+            followed: false,
+        };
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut adapter: Box<dyn Adapter> = Box::new(Pages {
+            next: TOTAL,
+            asked: Arc::clone(&asked),
+        });
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        handle.set_visible(true);
+        until(&handle, |snapshot| {
+            snapshot.items.len() == super::store::WINDOW_ITEMS
+        });
+        let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+        // From here on nothing reads the window except to go back.
+        if finds {
+            let mut request = crate::chat::find::Request {
+                chat: crate::model::TerminalId::new(),
+                query: "nowhere".into(),
+                from: crate::chat::find::Start::Newest,
+                directory: String::new(),
+                home: None,
+                retry: false,
+                known: None,
+                words: false,
+                message: None,
+            };
+            loop {
+                let found = handle.find(&request).unwrap();
+                if !found.done {
+                    // It ran out of time, and says nothing of earlier pages.
+                    request.from = crate::chat::find::Start::Before(found.next);
+                } else if found.earlier == crate::chat::find::Earlier::None {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the search never reached the start"
+                );
+                handle.check_update_readiness().unwrap();
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(asked.load(Ordering::SeqCst), TOTAL / PAGE - 1);
+        } else {
+            let filled = asked.load(Ordering::SeqCst);
+            for _ in 0..3 {
+                handle.command(Command::Seek { index: 0 }).unwrap();
+                // The pages being read on do not get in before the window
+                // that answers it, or the reader is never shown the start.
+                handle.check_update_readiness().unwrap();
+                assert_eq!(handle.snapshot(None).unwrap().history.before, 0);
+                handle.command(Command::LoadEarlier).unwrap();
+            }
+            while asked.load(Ordering::SeqCst) < filled + 10 {
+                assert!(
+                    Instant::now() < deadline,
+                    "each page waited to be asked for"
+                );
+                handle.check_update_readiness().unwrap();
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        handle.close().unwrap();
+    }
+}
 /// A provider that answers history later, as Codex does, refuses a second
 /// request while one is loading. A reader who pages back while a page asked
 /// for to fill the window is on its way is answered by that page, rather than
@@ -4983,6 +5105,79 @@ fn a_failed_fill_is_not_shown_or_retried_but_the_readers_request_is() {
     handle.command(Command::Compact).unwrap();
     let window = until(&handle, |snapshot| snapshot.error.is_some());
     assert_eq!(window.error.as_deref(), Some("history refused"));
+    handle.close().unwrap();
+}
+
+/// A page that takes far more reading than it holds is only read for someone
+/// who pages back to it.
+#[test]
+fn a_window_never_fills_itself_with_a_page_its_adapter_puts_off() {
+    struct Long(Arc<std::sync::atomic::AtomicUsize>);
+    impl Adapter for Long {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::Ready(true),
+                    Event::History {
+                        items: vec![text("newest", "newest")],
+                        has_earlier: true,
+                        unfetched: None,
+                    },
+                ],
+                ..Step::default()
+            })
+        }
+        fn fill_earlier(&mut self) -> Result<Option<Step>, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            if !matches!(command, Command::LoadEarlier) {
+                return Err("unexpected fixture command".into());
+            }
+            Ok(Step {
+                events: vec![Event::History {
+                    items: vec![text("oldest", "oldest")],
+                    has_earlier: false,
+                    unfetched: None,
+                }],
+                ..Step::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Err("unexpected fixture frame".into())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::History,
+        program: "unused-history-reader".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+        followed: false,
+    };
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut adapter: Box<dyn Adapter> = Box::new(Long(Arc::clone(&asked)));
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    handle.set_visible(true);
+    until(&handle, |_| asked.load(Ordering::SeqCst) == 1);
+    // Each acknowledged command follows a whole pass of the actor, and
+    // reading the window between them would start another fill.
+    for _ in 0..2 {
+        handle.check_update_readiness().unwrap();
+        let window = handle.snapshot(None).unwrap();
+        assert!(window.has_earlier && window.error.is_none());
+        assert_eq!(window.items.len(), 1);
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    handle.command(Command::LoadEarlier).unwrap();
+    until(&handle, |snapshot| snapshot.items.len() == 2);
     handle.close().unwrap();
 }
 
