@@ -147,7 +147,7 @@ impl PaneState {
 /// The panes whose inspectors the user opened or closed, or which started
 /// closed beside another on the same worktree, as a window view saves them.
 /// Every other pane follows the default.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Choices {
     pub(super) opened: Vec<CardId>,

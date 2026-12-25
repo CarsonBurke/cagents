@@ -17,12 +17,14 @@ use std::{rc::Rc, sync::Weak};
 
 mod looks;
 mod typed;
+mod window;
 
 /// Every facet this version keeps up to date. A facet that isn't listed is
 /// marked as missed when this version opens the window.
 const FACETS: &[&str] = &[
     typed::UNSENT,
     typed::UNSENT_ASIDE,
+    window::VIEW,
     looks::PLACES,
     looks::LOOK,
 ];
@@ -65,6 +67,11 @@ pub(super) struct State {
     marked: Weak<WorkspaceState>,
     typed: typed::Typed,
     looks: looks::Looks,
+    /// What [`Cagents::window_view_stamp`] was when the window's view was last
+    /// handed over.
+    view: Option<u64>,
+    #[cfg(test)]
+    last_view: Option<serde_json::Value>,
 }
 
 impl State {
@@ -158,6 +165,7 @@ impl Cagents {
         };
         store.hold();
         self.carry_typed();
+        self.carry_view();
         self.carry_looks();
         store.release();
     }
