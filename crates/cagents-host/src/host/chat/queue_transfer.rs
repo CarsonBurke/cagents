@@ -231,6 +231,7 @@ struct ArchiveState {
     directory: Option<Root>,
     entries: Vec<ArchivedTransfer>,
     returned: BTreeSet<Uuid>,
+    held_for_move: BTreeSet<Uuid>,
     bytes: usize,
 }
 
@@ -249,17 +250,20 @@ impl Receipt {
     fn names(&self, source: &Session) -> bool {
         [&self.original, &self.current]
             .into_iter()
-            .any(|saved| saved == source || same_codex_chat(saved, source))
+            .any(|saved| saved == source || same_chat(saved, source))
     }
 }
 
-/// Only a crashed Codex chat leaves a receipt, and it is described otherwise
-/// once it runs again, or under another daemon. Under another account, or once
-/// closed and reopened, it has a new ID too. Its conversation stays.
-fn same_codex_chat(saved: &Session, source: &Session) -> bool {
+/// A crashed Codex chat or a Claude chat whose limit-held queue was carried
+/// leaves a receipt, and it is described otherwise once it runs again, or under
+/// another daemon. Under another account, or once closed and reopened, it has
+/// a new ID too. Its conversation stays.
+fn same_chat(saved: &Session, source: &Session) -> bool {
     let boot = |session: &Session| session.proof.as_ref().map(|proof| proof.boot_id.clone());
-    saved.launch.provider == crate::agent::Provider::Codex
-        && source.launch.provider == saved.launch.provider
+    matches!(
+        saved.launch.provider,
+        crate::agent::Provider::Codex | crate::agent::Provider::Claude
+    ) && source.launch.provider == saved.launch.provider
         && saved.launch.session_id.is_some()
         && saved.launch.session_id == source.launch.session_id
         && saved.terminal.is_none()
@@ -946,6 +950,17 @@ impl Archive {
             staged.persist_noclobber(&path)
         }
         .map_err(|failure| failure.error)?;
+        let directory = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .directory
+            .as_ref()
+            .map(Root::try_clone)
+            .transpose()?;
+        if let Some(directory) = directory {
+            fs_safety::sync_directory(&directory)?;
+        }
         let entry = ArchivedTransfer {
             receipt,
             path,
@@ -978,6 +993,11 @@ impl Archive {
                     .entries
                     .iter()
                     .position(|entry| state.returned.contains(&entry.receipt.execution))
+                    .or_else(|| {
+                        state.entries.iter().position(|entry| {
+                            !state.held_for_move.contains(&entry.receipt.execution)
+                        })
+                    })
                     .unwrap_or(0)
             };
             let (execution, returned) = self.remove_entry(index)?;
@@ -1027,6 +1047,158 @@ impl Archive {
             .remove(&execution);
     }
 
+    pub(super) fn hold_for_move(&self, execution: Uuid) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .held_for_move
+            .insert(execution);
+    }
+
+    pub(super) fn release_from_move(&self, execution: Uuid) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .held_for_move
+            .remove(&execution);
+    }
+
+    pub(super) fn is_held_for_move(&self, execution: Uuid) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .held_for_move
+            .contains(&execution)
+    }
+
+    pub(super) fn has_receipt_for(&self, source: &Session) -> bool {
+        if !self.is_loaded() {
+            let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(error) = self.load() {
+                tracing::warn!(%error, "could not inspect archived queued input");
+                return false;
+            }
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.iter().any(|entry| {
+            entry.receipt.names(source) && !state.returned.contains(&entry.receipt.execution)
+        })
+    }
+
+    /// Atomically replaces the durable receipt for `execution` with the
+    /// remaining unsent `queue`, syncing both the file and directory before
+    /// updating in-memory state.
+    pub(super) fn replace_held(
+        &self,
+        original: Session,
+        current: Session,
+        execution: Uuid,
+        queue: &ExitedQueue,
+    ) -> Result<(), ProtocolError> {
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let storage = self.writable()?;
+        let bytes = encode(queue)?;
+        let queue_identity =
+            exited_queue_fingerprint(queue.messages.iter().map(|message| message.id.as_str()));
+        let receipt = Receipt {
+            original,
+            current,
+            execution,
+            queue_identity,
+            size: bytes.len(),
+        };
+        let (staged, offset) = match storage.stage(&receipt, &bytes) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.recover_directory(storage, false)
+                    .map_err(unavailable)?;
+                storage.stage(&receipt, &bytes)
+            }
+            result => result,
+        }
+        .map_err(unavailable)?;
+        if offset as usize + receipt.size + CHECKSUM_BYTES > MAX_PENDING_BYTES {
+            return Err(unavailable(invalid_receipt(
+                "completed queue receipt exceeds the archive limit",
+            )));
+        }
+        let path = storage.directory.join(format!("{execution}.receipt"));
+        let file = staged
+            .persist(&path)
+            .map_err(|failure| unavailable(failure.error))?;
+        let directory = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .directory
+            .as_ref()
+            .expect("archive was loaded")
+            .try_clone()
+            .map_err(unavailable)?;
+        fs_safety::sync_directory(&directory).map_err(unavailable)?;
+        let entry = ArchivedTransfer {
+            receipt,
+            path,
+            file,
+            offset,
+        };
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.returned.remove(&execution);
+            if let Some(index) = state
+                .entries
+                .iter()
+                .position(|existing| existing.receipt.execution == execution)
+            {
+                let earlier = state.entries.remove(index);
+                state.bytes -= earlier.disk_bytes();
+            }
+            state.bytes += entry.disk_bytes();
+            state.entries.push(entry);
+        }
+        if let Err(error) = self.trim(MAX_PENDING_BYTES) {
+            tracing::warn!(%error, "could not trim completed queue receipts after replacement");
+        }
+        Ok(())
+    }
+
+    /// Removes the durable receipt for `execution`, syncs the archive
+    /// directory, clears `held_for_move`, and marks `execution` returned.
+    pub(super) fn clear_held(&self, execution: Uuid) -> Result<(), ProtocolError> {
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let storage = self.writable()?;
+        let matched = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .entries
+                .iter()
+                .position(|entry| entry.receipt.execution == execution)
+        };
+        if let Some(index) = matched {
+            self.remove_entry(index).map_err(|failure| {
+                retryable_unavailable(format!("Could not release carried queued input: {failure}"))
+            })?;
+        } else {
+            let path = storage.directory.join(format!("{execution}.receipt"));
+            unlink(&path).map_err(|failure| {
+                retryable_unavailable(format!("Could not release carried queued input: {failure}"))
+            })?;
+        }
+        let directory = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .directory
+            .as_ref()
+            .expect("archive was loaded")
+            .try_clone()
+            .map_err(unavailable)?;
+        fs_safety::sync_directory(&directory).map_err(unavailable)?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.held_for_move.remove(&execution);
+        state.returned.insert(execution);
+        Ok(())
+    }
+
     /// Lets go of the receipt for the queue `queue_identity` that `source`
     /// names, or that `execution` wrote, where the queue returned is known to
     /// be its own: the conversation's description can change in between, as
@@ -1047,11 +1219,16 @@ impl Archive {
             })
         };
         if let Some(index) = matched {
-            self.remove_entry(index).map_err(|failure| {
+            let (removed, _) = self.remove_entry(index).map_err(|failure| {
                 retryable_unavailable(format!(
                     "Could not release retained queued input: {failure}"
                 ))
             })?;
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .returned
+                .insert(removed);
         }
         Ok(())
     }
@@ -1080,6 +1257,7 @@ impl Archive {
             let Some(entry) = named.find(|entry| {
                 execution.is_none_or(|execution| execution == entry.receipt.execution)
                     && !state.returned.contains(&entry.receipt.execution)
+                    && !state.held_for_move.contains(&entry.receipt.execution)
             }) else {
                 return Ok(ReceiptLookup::MissingExecution);
             };
@@ -1103,17 +1281,46 @@ impl Archive {
                 tracing::warn!(%error, "could not look for an earlier provider's queued input");
             }
         }
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
             .entries
             .iter()
             .rev()
             .map(|entry| &entry.receipt)
             .find(|receipt| {
-                receipt.execution != resident && receipt.names(requested) && receipt.names(attached)
+                receipt.execution != resident
+                    && !state.returned.contains(&receipt.execution)
+                    && !state.held_for_move.contains(&receipt.execution)
+                    && receipt.names(requested)
+                    && receipt.names(attached)
             })
             .map(|receipt| receipt.execution)
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn read_for_test(
+        &self,
+        source: &Session,
+        execution: Option<Uuid>,
+    ) -> Result<Option<ExitedQueue>, ProtocolError> {
+        match self.read(source, execution)? {
+            ReceiptLookup::Found(bytes) => {
+                let queue = postcard::from_bytes(&bytes)
+                    .map_err(|_| error("Could not decode archived exited queue"))?;
+                Ok(Some(queue))
+            }
+            ReceiptLookup::MissingSource | ReceiptLookup::MissingExecution => Ok(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn prior_execution_for_test(
+        &self,
+        requested: &Session,
+        attached: &Session,
+        resident: Uuid,
+    ) -> Option<Uuid> {
+        self.prior_execution(requested, attached, resident)
     }
 }
 

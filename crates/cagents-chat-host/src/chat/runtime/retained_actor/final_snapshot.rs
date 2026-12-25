@@ -424,15 +424,28 @@ pub(super) fn read_exited_recovery_queue(
     ))
 }
 
-/// Replaces or clears the recovery queue recorded in an already-published
-/// final receipt on disk so retired-queue attestation matches the exact unsent
-/// messages after an account-limit move takes custody (or restores a remainder
-/// after a full or partial failure).
-pub(super) fn replace_recovery_queue(
+/// Strictly reads the recovery queue published for a retired actor without
+/// mutating any files. Any missing, corrupted, or digest-mismatched
+/// `.final-queue` payload returns `Err` rather than `Ok(None)`.
+pub(super) fn read_exited_recovery_queue_strict(
     identity: &ActorIdentity,
     proof: &HostSessionProof,
     source: &chat::Session,
-    messages: Option<&[chat::QueuedMessage]>,
+) -> Result<Option<Vec<chat::QueuedMessage>>, String> {
+    let receipt = read_receipt(&identity.record)?;
+    validate_publication(&receipt, identity, proof, source)?;
+    if let Some(digest) = receipt.queue_digest {
+        return read_recovery_queue(&identity.record, digest).map(Some);
+    }
+    Ok(receipt.final_queue())
+}
+
+/// Clears the recovery queue recorded in an already-published final receipt
+/// on disk after custody has durably moved off the retired actor.
+pub(super) fn clear_recovery_queue(
+    identity: &ActorIdentity,
+    proof: &HostSessionProof,
+    source: &chat::Session,
 ) -> Result<(), String> {
     let record = &identity.record;
     let final_receipt = path(record)?;
@@ -442,22 +455,16 @@ pub(super) fn replace_recovery_queue(
     };
     let mut receipt = read_publication(file)?;
     validate_publication(&receipt, identity, proof, source)?;
-    match messages {
-        Some(messages) if !messages.is_empty() => {
-            let digest = save_recovery_queue(record, messages)?;
-            receipt.queue_digest = Some(digest);
-            receipt.queue_confirmed = false;
-            receipt.snapshot.queued_messages.clear();
-        }
-        _ => {
-            receipt.queue_digest = None;
-            receipt.queue_confirmed = false;
-            receipt.snapshot.queued_messages.clear();
-            let _ = std::fs::remove_file(recovery_path(record)?);
-        }
-    }
+    receipt.queue_digest = None;
+    receipt.queue_confirmed = false;
+    receipt.snapshot.queued_messages.clear();
     let bytes = receipt.published()?;
     storage::save(&receipt_path, &bytes)?;
+    match std::fs::remove_file(recovery_path(record)?) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
     Ok(())
 }
 
@@ -2093,6 +2100,99 @@ os.waitpid(pid,0)
             std::fs::read_dir(directory.path()).unwrap().count(),
             1,
             "atomic publication leaves no startup temporary file"
+        );
+    }
+
+    #[test]
+    fn read_exited_recovery_queue_strict_rejects_missing_or_corrupt_payload_and_clear_removes_it() {
+        const EXACT: &str = "chat::runtime::retained_actor::final_snapshot::tests::read_exited_recovery_queue_strict_rejects_missing_or_corrupt_payload_and_clear_removes_it";
+        const ROOT: &str = "CAGENTS_STRICT_FINAL_QUEUE_FIXTURE";
+        if std::env::var_os(ROOT).is_none() {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", EXACT, "--nocapture"])
+                .env_clear()
+                .env(ROOT, directory.path())
+                .env("HOME", directory.path())
+                .env("XDG_RUNTIME_DIR", directory.path())
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated strict final-queue test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let actor = RemoteActor::fixture();
+        let mut identity = actor.identity();
+        identity.record.holder = reaped_process();
+        identity.record.root = reaped_process();
+        let proof = actor.proof();
+        let mut source = super::super::transport::fixture_source();
+        source.id = identity.record.terminal;
+        source.proof = Some(proof.clone());
+        source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        source.native_continuity =
+            chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL };
+        std::fs::create_dir_all(registry::directory(Kind::Native).unwrap()).unwrap();
+
+        let messages = vec![chat::QueuedMessage {
+            id: "msg-1".into(),
+            text: "held prompt".into(),
+            editable: true,
+            delivery: Default::default(),
+            attachments: Vec::new(),
+        }];
+        let digest = save_recovery_queue(&identity.record, &messages).unwrap();
+        save(
+            true,
+            &identity,
+            &proof,
+            &source,
+            &[],
+            None,
+            Err("fixture unknown account"),
+            source.launch.session_id.as_deref(),
+            &Snapshot {
+                exited: true,
+                ..Default::default()
+            },
+            None,
+            Some(digest),
+            false,
+            None,
+            None,
+            #[cfg(target_os = "macos")]
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_exited_recovery_queue_strict(&identity, &proof, &source).unwrap(),
+            Some(messages.clone())
+        );
+
+        // Corrupt `.final-queue` (digest mismatch / corrupt postcard) MUST return Err.
+        let queue_file = recovery_path(&identity.record).unwrap();
+        std::fs::write(&queue_file, b"corrupt-bytes").unwrap();
+        assert!(read_exited_recovery_queue_strict(&identity, &proof, &source).is_err());
+
+        // Missing `.final-queue` when receipt names a digest MUST return Err.
+        std::fs::remove_file(&queue_file).unwrap();
+        assert!(read_exited_recovery_queue_strict(&identity, &proof, &source).is_err());
+
+        // Restore valid payload, then verify clear_recovery_queue clears both `.final` and `.final-queue`.
+        let restored = save_recovery_queue(&identity.record, &messages).unwrap();
+        assert_eq!(restored, digest);
+        assert!(queue_file.is_file());
+        clear_recovery_queue(&identity, &proof, &source).unwrap();
+        assert!(!queue_file.exists());
+        assert_eq!(
+            read_exited_recovery_queue_strict(&identity, &proof, &source).unwrap(),
+            Some(Vec::new())
         );
     }
 }

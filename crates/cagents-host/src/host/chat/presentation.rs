@@ -562,7 +562,7 @@ impl SharedChatPresentation {
         {
             return None;
         }
-        let check_prior = guard.handle.actor_identity().is_none();
+        let check_prior = true;
         let announce_current = guard.completed_queue_owner(requested, Some(resident))
             && guard.completed_queue_owner(attached, Some(resident));
         Some((check_prior, announce_current))

@@ -2512,21 +2512,20 @@ impl LocalHandle {
             .clone()
     }
 
-    pub(super) fn take_exited_recovery_queue(&self) -> Option<Vec<super::super::QueuedMessage>> {
-        self.0
-            .exited_recovery_queue
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-            .map(|queue| queue.to_vec())
-    }
-
-    pub(super) fn restore_exited_recovery_queue(&self, messages: Vec<super::super::QueuedMessage>) {
-        *self
-            .0
-            .exited_recovery_queue
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::from(messages));
+    pub(super) fn read_carried_limit_queue(
+        &self,
+    ) -> Result<Vec<super::super::QueuedMessage>, String> {
+        let messages = self
+            .exited_recovery_queue()
+            .ok_or_else(|| "The closed provider did not preserve its held queue".to_owned())?
+            .to_vec();
+        if messages.is_empty() {
+            return Err("The closed provider preserved an empty held queue".into());
+        }
+        if !messages.iter().all(|message| message.editable) {
+            return Err("The closed provider preserved only a shortened queue preview".into());
+        }
+        Ok(messages)
     }
 
     pub(super) fn stopped_mode_settled(&self) -> bool {

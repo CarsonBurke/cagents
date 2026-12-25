@@ -459,6 +459,16 @@ while IFS= read -r frame; do
         # Refuses the turn as Claude does when the login has run out.
         *SIGNED_OUT*)
           case "$frame" in
+            *SIGNED_OUT_ONCE_RELEASED*)
+              printf '{"type":"assistant","uuid":"before-sign-out-%s","message":{"id":"before-sign-out-%s","role":"assistant","content":[{"type":"text","text":"WORK_BEFORE_SIGN_OUT"}],"usage":{"input_tokens":5,"output_tokens":2}}}\n' "$n" "$n"
+              : > "$HOME/../turn-open"
+              attempts=0
+              while [ ! -e "$HOME/../limit-release" ]; do
+                attempts=$((attempts + 1))
+                [ "$attempts" -lt 1000 ] || exit 1
+                sleep 0.01
+              done
+              ;;
             # A subagent stays listed as working until it is stopped.
             *SIGNED_OUT_BEHIND_SUBAGENT*)
               printf '{"type":"assistant","uuid":"launch-child","message":{"id":"launch-child","role":"assistant","content":[{"type":"tool_use","id":"signed-out-child","name":"Agent","input":{"run_in_background":true}}]}}\n'

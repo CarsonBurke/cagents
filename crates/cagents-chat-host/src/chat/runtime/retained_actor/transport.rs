@@ -855,9 +855,6 @@ struct Remote {
     /// When the reader is next asked to read the conversation again, after a
     /// read failed while the helper was alive.
     reread_at: Mutex<Option<Instant>>,
-    /// Overrides the helper's exit recovery queue after the daemon takes
-    /// custody for an account-limit move (or restores it if the move fails).
-    exited_queue_override: Mutex<Option<Option<Vec<chat::QueuedMessage>>>>,
 }
 /// What this attachment's follower has read of the conversation's record.
 #[derive(Default)]
@@ -1264,7 +1261,6 @@ impl RemoteActor {
             worker: Mutex::new(None),
             startup: Mutex::new(None),
             reread_at: Mutex::new(None),
-            exited_queue_override: Mutex::new(None),
             receipt_presentation: Mutex::default(),
             receipt_own_window: Mutex::default(),
             presented_generation: Default::default(),
@@ -1638,15 +1634,6 @@ impl RemoteActor {
             && !self.0.preserved.load(Ordering::Acquire)
     }
     pub fn exited_recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
-        if let Some(overridden) = self
-            .0
-            .exited_queue_override
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-        {
-            return overridden;
-        }
         if !self.state().completed {
             return None;
         }
@@ -1667,46 +1654,36 @@ impl RemoteActor {
         }
     }
 
-    pub fn take_exited_recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
-        let queue = self.exited_recovery_queue();
-        *self
-            .0
-            .exited_queue_override
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(None);
-        if let Err(error) = final_snapshot::replace_recovery_queue(
-            &self.0.identity,
-            &self.0.proof,
-            &self.0.source,
-            None,
-        ) {
-            tracing::warn!(
-                %error,
-                session = %self.0.source.id,
-                "could not clear retired recovery queue receipt after taking carried queue"
-            );
+    /// Strictly reads the retired actor's recovery queue without mutating or
+    /// deleting any files. Rejects incomplete, empty, missing, or corrupt
+    /// payloads with `Err`.
+    pub fn read_exited_recovery_queue_strict(&self) -> Result<Vec<chat::QueuedMessage>, String> {
+        if !self.state().completed {
+            return Err("The retained provider has not finished closing".into());
         }
-        queue
+        let messages = match self.call::<Option<[u8; 32]>>("exit_recovery_queue", Value::Null) {
+            Ok(Some(digest)) => {
+                final_snapshot::read_recovery_queue(&self.0.identity.record, digest)?
+            }
+            Ok(None) => return Err("The retired provider reported no recovery queue".into()),
+            Err(_) => final_snapshot::read_exited_recovery_queue_strict(
+                &self.0.identity,
+                &self.0.proof,
+                &self.0.source,
+            )?
+            .ok_or_else(|| "The retired provider published no recovery queue".to_owned())?,
+        };
+        if messages.is_empty() {
+            return Err("The retired provider published an empty recovery queue".into());
+        }
+        if !messages.iter().all(|message| message.editable) {
+            return Err("The retired provider published only a shortened queue preview".into());
+        }
+        Ok(messages)
     }
 
-    pub fn restore_exited_recovery_queue(&self, messages: Vec<chat::QueuedMessage>) {
-        *self
-            .0
-            .exited_queue_override
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(Some(messages.clone()));
-        if let Err(error) = final_snapshot::replace_recovery_queue(
-            &self.0.identity,
-            &self.0.proof,
-            &self.0.source,
-            Some(&messages),
-        ) {
-            tracing::warn!(
-                %error,
-                session = %self.0.source.id,
-                "could not update retired recovery queue receipt after failed account move"
-            );
-        }
+    pub fn clear_retired_recovery_queue(&self) -> Result<(), String> {
+        final_snapshot::clear_recovery_queue(&self.0.identity, &self.0.proof, &self.0.source)
     }
 
     pub fn state(&self) -> Arc<Resident> {
@@ -2327,7 +2304,6 @@ impl RemoteActor {
             worker: Mutex::new(None),
             startup: Mutex::new(startup),
             reread_at: Mutex::new(None),
-            exited_queue_override: Mutex::new(None),
             receipt_presentation: Mutex::default(),
             receipt_own_window: Mutex::default(),
             presented_generation: Default::default(),

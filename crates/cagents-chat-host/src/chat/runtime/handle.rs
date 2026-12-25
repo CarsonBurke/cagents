@@ -1414,21 +1414,20 @@ impl Handle {
             Owner::Remote(remote) => remote.exited_recovery_queue(),
         }
     }
-    /// Takes and clears the provider-owned recovery queue observed at exit so
-    /// a caller carrying it onto a successor does not also leave it offered
-    /// for draft recovery.
-    pub fn take_exited_recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
+    /// Strictly reads the recovery queue observed at verified exit without
+    /// deleting or mutating any files or in-memory state.
+    pub fn read_carried_limit_queue(&self) -> Result<Vec<chat::QueuedMessage>, String> {
         match &self.0 {
-            Owner::Local(local) => local.take_exited_recovery_queue(),
-            Owner::Remote(remote) => remote.take_exited_recovery_queue(),
+            Owner::Local(local) => local.read_carried_limit_queue(),
+            Owner::Remote(remote) => remote.read_exited_recovery_queue_strict(),
         }
     }
-    /// Restores a previously taken recovery queue if carrying it onto a
-    /// successor failed.
-    pub fn restore_exited_recovery_queue(&self, messages: Vec<chat::QueuedMessage>) {
+    /// Clears the retired retained actor's `.final-queue` receipt once custody
+    /// has durably moved off the retired actor. A no-op for local actors.
+    pub fn clear_retired_recovery_queue(&self) -> Result<(), String> {
         match &self.0 {
-            Owner::Local(local) => local.restore_exited_recovery_queue(messages),
-            Owner::Remote(remote) => remote.restore_exited_recovery_queue(messages),
+            Owner::Local(_) => Ok(()),
+            Owner::Remote(remote) => remote.clear_retired_recovery_queue(),
         }
     }
     pub fn failure(&self) -> Option<String> {

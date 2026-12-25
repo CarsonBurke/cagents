@@ -498,10 +498,11 @@ fn a_reply_that_made_way_without_a_result_is_not_the_persons_stop() {
         let prompt = string(&sent.writes[0], "uuid").to_owned();
         adapter.receive(lifecycle(&prompt, "started")).unwrap();
         let first = queue(&mut adapter, "first", PromptMode::Queue, true);
-        let asked = adapter.command(Command::SendQueuedNow).unwrap();
+        let _asked = adapter.command(Command::SendQueuedNow).unwrap();
+        let admitted = adapter.receive(lifecycle(&first, "queued")).unwrap();
         answer(
             &mut adapter,
-            &asked,
+            &admitted,
             json!({"still_queued":[first],"send_now":"stopped"}),
         );
         let mut events = adapter
