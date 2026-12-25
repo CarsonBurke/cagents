@@ -106,8 +106,8 @@ usage() {
 Usage: install.sh [OPTIONS]
 
 Install the cagents Linux x86_64 release for the current user.
-When the running background service is incompatible, install the files and leave
-replacing it to the application unless --restart-daemon is given.
+An older cagents that is running is updated: its windows close and open again, and
+your chats and terminals go on.
 
 Options:
   --version VERSION  Install a release version (default: latest v* release)
@@ -1361,6 +1361,38 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 umask 077
+
+# An update's worker holds the launch fence while this script prepares the new
+# version, and cagents takes no message and starts no agent as long as it is
+# held. Checking and unpacking the archive changes nothing that is in use, so
+# the fence is free until the new version is put in place. The descriptor is
+# the worker's own open file: this lets go and takes hold for the worker too.
+# What an earlier update left of this version is only touched with it held.
+LAUNCH_FENCE_FREE=0
+free_launch_fence() {
+    [ -n "$PREPARE_CANDIDATE" ] && [ ! -e "$PREFIX/versions/$VERSION" ] \
+        && [ ! -L "$PREFIX/versions/$VERSION" ] || return 0
+    # Without a flock that can take it back in time, it stays held.
+    if flock -x -w 1 "$CAGENTS_UI_UPDATE_GUARD_FD" 2>/dev/null \
+        && flock -u "$CAGENTS_UI_UPDATE_GUARD_FD" 2>/dev/null; then
+        LAUNCH_FENCE_FREE=1
+    fi
+}
+hold_launch_fence() {
+    if [ "$LAUNCH_FENCE_FREE" -eq 1 ]; then
+        flock -x -w 60 "$CAGENTS_UI_UPDATE_GUARD_FD" \
+            || fail 'cagents is starting or being installed elsewhere; try again in a moment'
+        LAUNCH_FENCE_FREE=0
+    fi
+    set -- verify-install-guard
+    if [ "$STAGE_ONLY" -eq 1 ] || [ -n "$PREPARE_CANDIDATE" ]; then
+        set -- "$@" --stage-only
+    fi
+    installer_tool "$COORDINATOR" "$@" >/dev/null \
+        || fail 'inherited application update fence is invalid; installation was not changed'
+}
+free_launch_fence
+
 ARCHIVE_PATH=$DOWNLOAD_DIR/$ARCHIVE_NAME
 CHECKSUMS_PATH=$DOWNLOAD_DIR/SHA256SUMS
 
@@ -1867,13 +1899,33 @@ settle_interrupted_update() {
     [ "$IGNORE_RUNNING_AGENTS" -eq 0 ] || set -- "$@" --ignore-running-agents
     INTERRUPTED_UPDATE=$(installer_tool "$CANDIDATE_COORDINATOR" "$@") || exit 1
 }
+# Numbers only. The checks of an ordinary installation know the other versions.
+newer_release() {
+    LC_ALL=C awk -v new="$1" -v old="$2" '
+        BEGIN {
+            release = "^[0-9]+[.][0-9]+[.][0-9]+$"
+            if (new !~ release || old !~ release) exit 1
+            split(new, n, "[.]")
+            split(old, o, "[.]")
+            for (i = 1; i <= 3; i++) if (n[i] + 0 != o[i] + 0) exit !(n[i] + 0 > o[i] + 0)
+            exit 1
+        }
+    '
+}
+# Whether an older cagents is running that this release can update by itself.
+updates_running_version() {
+    [ "$STAGE_ONLY" -eq 0 ] && [ "$RESTART_DAEMON" -eq 0 ] \
+        && [ -x "$PREFIX/current/bin/cagents" ] \
+        && installer_tool "$CANDIDATE_COORDINATOR" update --help >/dev/null 2>&1 \
+        && supports_stage_guard "$CANDIDATE_COORDINATOR" || return 1
+    installed_release=$(installer_tool "$PREFIX/current/bin/cagents" --version 2>/dev/null) || return 1
+    newer_release "$VERSION" "${installed_release#cagents }" || return 1
+    read_daemon_status "$PREFIX/current/bin/cagents"
+    [ "$DAEMON_STATUS" = running ]
+}
 if [ -n "${CAGENTS_UI_UPDATE_GUARD_FD:-}" ]; then
-    set -- verify-install-guard
-    if [ "$STAGE_ONLY" -eq 1 ] || [ -n "$PREPARE_CANDIDATE" ]; then
-        set -- "$@" --stage-only
-    fi
-    installer_tool "$COORDINATOR" "$@" >/dev/null \
-        || fail 'inherited application update fence is invalid; installation was not changed'
+    # Where it is free, unpacking comes first.
+    [ "$LAUNCH_FENCE_FREE" -eq 1 ] || hold_launch_fence
     # AppRun compared the installed version before raising its window. Check
     # the exact selection again under the install guard before staging files.
     if [ -n "$APPIMAGE_CURRENT" ]; then
@@ -1902,6 +1954,25 @@ else
         INSTALLER_ACTUAL=$(file_sha256 "$INSTALLER_SOURCE")
         [ "$INSTALLER_ACTUAL" = "$INSTALLER_HASH" ] || fail 'installer SHA-256 verification failed'
     fi
+    # The installed coordinator can be older than the release it installs, so
+    # this release looks for an interrupted update before that one starts.
+    # An application's updater holds the fence and never gets here.
+    INTERRUPTED_UPDATE=
+    if [ "$STAGE_ONLY" -eq 0 ]; then
+        settle_interrupted_update
+    fi
+    # What runs is updated by the new version's own command, which closes the
+    # windows and replaces the background service at one go. Until then the
+    # installed version stays the one in use, and this only puts the new one
+    # beside it.
+    UPDATE_RUNNING=0
+    if updates_running_version; then
+        UPDATE_RUNNING=1
+        STAGE_ONLY=1
+        STAGE_FOR_UPGRADE=1
+        COORDINATOR=$CANDIDATE_COORDINATOR
+        printf 'Installing cagents %s\n' "$VERSION"
+    fi
     set -- --version "$VERSION" --prefix "$PREFIX"
     if [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
         set -- "$@" --stage-for-upgrade
@@ -1916,13 +1987,6 @@ else
         1) set -- "$@" --relaunch-agents ;;
         0) set -- "$@" --no-relaunch-agents ;;
     esac
-    # The installed coordinator can be older than the release it installs, so
-    # this release looks for an interrupted update before that one starts.
-    # An application's updater holds the fence and never gets here.
-    INTERRUPTED_UPDATE=
-    if [ "$STAGE_ONLY" -eq 0 ]; then
-        settle_interrupted_update
-    fi
     # Keep the downloaded assets until the coordinator finishes cancellation
     # and window relaunch. A signal interrupts wait, so retry it after forwarding.
     COORDINATOR_PID=
@@ -1941,6 +2005,8 @@ else
         unset CAGENTS_DAEMON_LEASE_FD
         installer_drop_recovery
         export CAGENTS_ARCHIVE=$ARCHIVE_PATH CAGENTS_CHECKSUMS=$CHECKSUMS_PATH
+        # How a stage is applied is no news to somebody whose update goes on.
+        [ "$UPDATE_RUNNING" -eq 0 ] || exec >/dev/null
         exec "$COORDINATOR" coordinate-install "$@"
     ) &
     COORDINATOR_PID=$!
@@ -1954,6 +2020,9 @@ else
     done
     COORDINATOR_PID=
     trap 'exit 1' HUP INT TERM
+    if [ "$COORDINATOR_STATUS" -eq 0 ] && [ "$UPDATE_RUNNING" -eq 1 ]; then
+        installer_tool "$PREFIX/versions/$VERSION/bin/cagents" update || COORDINATOR_STATUS=$?
+    fi
     if [ "$COORDINATOR_STATUS" -ne 0 ] && [ "$INTERRUPTED_UPDATE" = set-aside ]; then
         printf '%s: %s\n' "$PROGRAM" 'the update that was interrupted before stays set aside; your chats are kept' >&2
     fi
@@ -2439,7 +2508,10 @@ reclaim_stale_candidate() {
     PREPARED_FAST_VERIFIED=0
     return 0
 }
-if [ -n "$PREPARED_CANDIDATE" ] || [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$PREFIX/versions/$VERSION" ]; then
+# A version that appears while the launch fence is free is somebody else's. The
+# check before this one is put in place finds it.
+if [ "$LAUNCH_FENCE_FREE" -eq 0 ] \
+    && { [ -n "$PREPARED_CANDIDATE" ] || [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$PREFIX/versions/$VERSION" ]; }; then
     prepared_root=$PREFIX/versions/$VERSION
     [ -d "$prepared_root" ] && [ ! -L "$prepared_root" ] \
         || fail 'the explicitly prepared candidate is missing or unsafe'
@@ -2876,6 +2948,15 @@ else
         [ "$STAGE_ONLY" -eq 0 ] || sync -f "$INSTALL_STAGE" \
             || fail 'could not durably prepare the staged update'
         NEW_VERSION_RETAINED=1
+    fi
+    if [ "$LAUNCH_FENCE_FREE" -eq 1 ]; then
+        # Most of what has to reach the disk gets there before the fence is held.
+        sync -f "$INSTALL_STAGE" || fail 'could not durably prepare the new version; nothing was changed'
+        hold_launch_fence
+        # Cleanup removes what NEW_VERSION_DIR names, so it can't name this yet.
+        if [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$PREFIX/versions/$VERSION" ]; then
+            fail "cagents $VERSION was installed in the meantime; open cagents to use it"
+        fi
     fi
     NEW_VERSION_DIR=$PREFIX/versions/$VERSION
     mv -T "$INSTALL_STAGE/$TOP_LEVEL" "$NEW_VERSION_DIR"
