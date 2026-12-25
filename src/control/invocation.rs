@@ -150,7 +150,9 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
                 summary: String::new(),
                 waits: wait.wait,
             }),
-            AgentCommand::Status { agent, .. } => Kind::Act(Act::Status { agent }),
+            AgentCommand::Status { agents, .. } => Kind::Act(Act::Status {
+                agent: agents.join(", "),
+            }),
             AgentCommand::List { .. } => Kind::Act(Act::Agents),
             AgentCommand::Wait { handles, .. } => Kind::Act(Act::Wait { agents: handles }),
             AgentCommand::Requests { agent, .. } => Kind::Act(Act::Requests { agent }),
@@ -549,6 +551,12 @@ mod tests {
             parse("cagents agent wait a b --any", None),
             Some(Kind::Act(Act::Wait {
                 agents: vec!["a".into(), "b".into()]
+            }))
+        );
+        assert_eq!(
+            parse("cagents agent status a b", None),
+            Some(Kind::Act(Act::Status {
+                agent: "a, b".into()
             }))
         );
         assert_eq!(
