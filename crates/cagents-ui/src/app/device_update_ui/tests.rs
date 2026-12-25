@@ -199,6 +199,82 @@ fn a_wait_names_what_it_waits_for_and_no_key_a_window_lacks() {
 }
 
 #[test]
+fn a_wait_for_chats_keeps_their_names_in_view() {
+    let mut shown = Vec::new();
+    let stderr = [
+        "The update installs once these chats finish their current turn:",
+        "  api",
+        "  web",
+        "New messages to them wait and are sent after the update. Ctrl-C cancels the update; nothing has been interrupted.",
+        "api finished.",
+    ];
+    read_progress(stderr.into_iter().map(str::to_owned), |line| {
+        shown.push(line);
+    });
+    assert_eq!(
+        shown[3..],
+        [
+            "The update installs once these chats finish their current turn: api, web. New messages to them wait and are sent after the update.",
+            "api finished.",
+        ]
+    );
+    // Terminals it waits for as well are named after them.
+    shown.clear();
+    let stderr = [
+        "The update installs once these chats finish their current turn:",
+        "  api",
+        "New messages to them wait and are sent after the update.",
+        "It also waits until input sent to this terminal reaches its program:",
+        "  build",
+    ];
+    read_progress(stderr.into_iter().map(str::to_owned), |line| {
+        shown.push(line);
+    });
+    assert_eq!(
+        shown.last().unwrap(),
+        "The update installs once these chats finish their current turn: api. New messages to them wait and are sent after the update. It also waits until input sent to this terminal reaches its program: build"
+    );
+}
+
+/// The device holds the wait, so a window that asked for one says how it ends
+/// rather than that it is being installed.
+#[test]
+fn an_update_when_idle_is_the_devices_to_wait_for() {
+    assert_eq!(
+        update_arguments("rr", None, true),
+        [
+            "--json",
+            "device",
+            "update",
+            "rr",
+            "--controlled",
+            "--yes",
+            "--wait-for-idle"
+        ]
+    );
+    let unsettled = Unsettled {
+        lost: true,
+        before: None,
+    };
+    assert!(!update_arguments("rr", Some(&unsettled), true).contains(&"--wait-for-idle"));
+
+    for asked in [false, true] {
+        let mut cancel = Cancel::of(None).when_idle(true);
+        if asked {
+            cancel.ask();
+        }
+        cancel.withdraw();
+        assert_eq!(cancel.stage(), CancelStage::Waiting);
+    }
+
+    // A first install has no chats to wait for.
+    let mut app = app();
+    offer(&mut app, "fresh", Need::Install);
+    let _ = app.update_device_update(Action::StartWhenIdle("fresh".into()));
+    assert!(app.device_update_ui.run.is_none());
+}
+
+#[test]
 fn a_failed_update_keeps_the_devices_explanation_without_its_progress() {
     let error = "rr has work that would stop: a native turn in api.";
     // The CLI writes its progress and then the failure's JSON to stderr.
@@ -426,7 +502,7 @@ fn an_update_whose_end_is_unknown_is_looked_for_rather_than_sent_again() {
     };
     assert_eq!(failure.unsettled.as_ref(), Some(&lost));
     assert_eq!(
-        update_arguments("rr", Some(&lost)),
+        update_arguments("rr", Some(&lost), false),
         [
             "--json",
             "device",
@@ -444,7 +520,7 @@ fn an_update_whose_end_is_unknown_is_looked_for_rather_than_sent_again() {
         .unsettled
         .unwrap();
     assert_eq!(
-        update_arguments("rr", Some(&another)),
+        update_arguments("rr", Some(&another), false),
         [
             "--json",
             "device",
@@ -455,7 +531,7 @@ fn an_update_whose_end_is_unknown_is_looked_for_rather_than_sent_again() {
         ]
     );
     assert_eq!(
-        update_arguments("rr", None),
+        update_arguments("rr", None, false),
         ["--json", "device", "update", "rr", "--controlled", "--yes"]
     );
     // An ordinary failure is one, and sends again.

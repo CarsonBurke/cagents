@@ -349,6 +349,14 @@ stays beside the old one, so the next update needn't send it. Closing the
 window cancels too. Once the device takes over, or a first install starts to
 unpack, the update can't be cancelled.
 
+Above the workspace the window offers **Update now** and **Update when idle**.
+The second is `--wait-for-idle`: the device installs the update once its chats
+finish their turns, and holds new messages to them until then. The device does
+the waiting, so closing the window or losing the connection doesn't end it. A
+chat still working after 2 hours ends the update with nothing interrupted and
+nothing installed. A Mac whose cagents is older than 0.2.7 can't be asked to
+wait.
+
 From the handover on, the device installs the update by itself. If the
 connection is lost then, cagents looks for the device for up to two minutes and
 says how the update ended. When it can't be reached, or is already being updated,

@@ -391,7 +391,7 @@ impl cosmic::Application for Reconnect {
                 self.notice = None;
                 self.cancel = Cancel::of(follow.as_ref());
                 let control = self.cancel.control();
-                Task::stream(run_update(device, follow, control).map(|event| {
+                Task::stream(run_update(device, follow, false, control).map(|event| {
                     cosmic::Action::App(match event {
                         Event::Committed => ReconnectMessage::UpdateCommitted,
                         Event::Cancelled(message) => ReconnectMessage::UpdateCancelled(message),
@@ -575,7 +575,10 @@ impl cosmic::Application for Reconnect {
                     need,
                     blocked.as_deref(),
                     status.as_ref(),
-                    (!self.opening_here).then_some(ReconnectMessage::StartUpdate),
+                    (
+                        (!self.opening_here).then_some(ReconnectMessage::StartUpdate),
+                        None,
+                    ),
                     None,
                     (self.cancel.stage(), Some(ReconnectMessage::CancelUpdate)),
                 ));
