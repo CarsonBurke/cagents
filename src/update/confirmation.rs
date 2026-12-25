@@ -4,6 +4,18 @@ const CONFIRMATION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 /// How long a review waits for its first answer. Nothing is held meanwhile,
 /// and the person may have left the computer while the release downloaded.
 const REVIEW_LIFETIME: Duration = Duration::from_secs(20 * 60 * 60);
+/// How long a review started from a window stays open. One in a terminal has
+/// somebody at its prompt and holds up every other update if its connection is
+/// lost, and one asked again after a confirmation holds back what was sent
+/// since: both end with the ordinary [`CONFIRMATION_LIFETIME`].
+fn review_lifetime(terminal: bool, asked_again: bool) -> Duration {
+    if terminal || asked_again {
+        CONFIRMATION_LIFETIME
+    } else {
+        REVIEW_LIFETIME
+    }
+}
+
 /// A review this old is likely unattended, so it looks at the chats less often.
 const REVIEW_ATTENDED: Duration = Duration::from_secs(5 * 60);
 /// How long an update confirmed to wait for turns to finish holds new turns
@@ -564,13 +576,14 @@ pub(super) fn wait_draining_with_notice(
     review_notice: Option<String>,
     observe: impl FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>,
 ) -> Result<(impact::Preview, Drain), UpdateError> {
+    let lifetime = review_lifetime(terminal, review_notice.is_some());
     wait_for(
         state,
         job,
         terminal,
         Opening::Review(DEFAULT_POLICY),
         review_notice,
-        REVIEW_LIFETIME,
+        lifetime,
         DRAIN_LIMIT,
         start_drain,
         observe,
@@ -956,7 +969,8 @@ fn wait_for(
                 draining = None;
                 park_idle_approved = None;
                 clear_park_idle_approval(state, &job.id);
-                expiry = Lifetime::from_now(lifetime);
+                // The windows still hold back what was sent since the answer.
+                expiry = Lifetime::from_now(lifetime.min(CONFIRMATION_LIFETIME));
             }
             _ => {}
         }

@@ -1091,6 +1091,41 @@ fn a_review_that_gains_input_before_the_user_answers_does_not_approve_a_turn() {
     assert_ne!(review.nonce, nonce);
 }
 
+/// Only a first review in a window stays for the day. Once it was confirmed,
+/// the windows hold back what is sent, so a review asked again must not.
+#[test]
+fn a_review_asked_again_after_its_answer_does_not_stay_for_hours() {
+    assert_eq!(review_lifetime(false, false), REVIEW_LIFETIME);
+    assert_eq!(review_lifetime(true, false), CONFIRMATION_LIFETIME);
+    assert_eq!(review_lifetime(false, true), CONFIRMATION_LIFETIME);
+
+    let directory = tempfile::tempdir().unwrap();
+    let changed = Arc::new(AtomicBool::new(false));
+    let worker_changed = changed.clone();
+    let path = directory.path().to_owned();
+    let worker = thread::spawn(move || {
+        let mut job = job(&path);
+        wait_within(&path, &mut job, REVIEW_LIFETIME, |_| {
+            Ok(preview(worker_changed.load(Ordering::Acquire)))
+        })
+    });
+    let ends_in = |job: &UpdateJob| {
+        let expires = job.confirmation.as_ref().unwrap().expires_at_unix_ms;
+        Duration::from_millis(expires.saturating_sub(now_ms()))
+    };
+    let first = published(directory.path(), None);
+    let first_nonce = &first.confirmation.as_ref().unwrap().nonce;
+    assert!(ends_in(&first) > CONFIRMATION_LIFETIME);
+    changed.store(true, Ordering::Release);
+    publish_decision(directory.path(), &first.id, first_nonce, Choice::Confirm).unwrap();
+    let second = published(directory.path(), Some(first_nonce));
+    let nonce = &second.confirmation.as_ref().unwrap().nonce;
+    let asked_again = ends_in(&second);
+    publish_decision(directory.path(), &second.id, nonce, Choice::Confirm).unwrap();
+    worker.join().unwrap().unwrap();
+    assert!(asked_again <= CONFIRMATION_LIFETIME, "{asked_again:?}");
+}
+
 #[test]
 fn changed_candidate_requires_a_new_decision_even_after_confirmation() {
     let directory = tempfile::tempdir().unwrap();
