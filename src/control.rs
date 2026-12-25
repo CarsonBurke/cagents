@@ -46,8 +46,12 @@ pub(crate) mod invocation;
 mod launch;
 mod named_client;
 mod takeover;
+#[cfg(feature = "ui")]
+pub(crate) use takeover::daemon_is_coming;
 pub use takeover::{Pauses, Redial, TAKEOVER, daemon_returns, takeover_time};
 pub mod transcript_output;
+mod typing;
+pub use typing::TypedOnce;
 
 #[cfg(test)]
 use handshake::HandshakePolicy;
@@ -55,6 +59,8 @@ use handshake::HandshakePolicy;
 pub use launch::tell_desktop;
 #[cfg(all(feature = "ui", target_os = "linux"))]
 pub(crate) use launch::ui_recovery_deadline;
+#[cfg(feature = "ui")]
+pub(crate) use launch::window_program;
 pub use launch::{
     MAX_UI_LAUNCH_HANDSHAKE_BYTES, spawn_ui_process, staged_editor_executable, staged_ui_executable,
 };
@@ -2781,27 +2787,6 @@ impl ControlClient {
     pub fn write(&mut self, terminal_id: TerminalId, bytes: Vec<u8>) -> Result<(), ControlError> {
         self.attach_and_synchronize(terminal_id)?;
         let action = self.expect_accepted(ClientRequest::Input { terminal_id, bytes }, terminal_id);
-        self.finish_attachment(terminal_id, action)
-    }
-
-    /// Like [`Self::write`], but waits without the short read timeout when a
-    /// sandboxed session asks the person to approve typing into the terminal.
-    pub fn write_awaiting_approval(
-        &mut self,
-        terminal_id: TerminalId,
-        bytes: Vec<u8>,
-    ) -> Result<(), ControlError> {
-        self.attach_and_synchronize(terminal_id)?;
-        let action = self
-            .request_until(
-                ClientRequest::Input { terminal_id, bytes },
-                Some(terminal_id),
-                RequestDeadline::AwaitApproval,
-            )
-            .and_then(|response| match response {
-                ServerResponse::Accepted => Ok(()),
-                response => Err(unexpected_response("request acceptance", &response)),
-            });
         self.finish_attachment(terminal_id, action)
     }
 

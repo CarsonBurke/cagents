@@ -34,7 +34,8 @@ const END_CODEX_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy)]
 struct RequestBudget {
     max_write_time: Option<Duration>,
-    reply: Instant,
+    /// None is for as long as a person takes to approve it.
+    reply: Option<Instant>,
 }
 
 impl ControlClient {
@@ -133,6 +134,19 @@ impl ControlClient {
         timeout: Duration,
     ) -> Result<Option<crate::work::ClearingPlan>, ControlError> {
         self.request_named_until(request, Instant::now() + timeout)
+    }
+
+    /// Fetches the remotes of the project `scope` names so work that landed
+    /// upstream counts as landed. `Ok(None)` from a daemon that predates it.
+    pub fn work_fetch(
+        &mut self,
+        scope: crate::work::Scope,
+        timeout: Duration,
+    ) -> Result<Option<()>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::WorkFetch { scope },
+            Instant::now() + timeout,
+        )
     }
 
     /// Makes a removed worktree again. `Ok(None)` from a daemon that predates
@@ -846,7 +860,7 @@ impl ControlClient {
             sign_here,
             Some(RequestBudget {
                 max_write_time: Some(super::io_timeout()),
-                reply: now + super::TERMINAL_SPAWN_REPLY_TIMEOUT,
+                reply: Some(now + super::TERMINAL_SPAWN_REPLY_TIMEOUT),
             }),
         );
         self.restore_request_timeouts(reply)?
@@ -883,7 +897,24 @@ impl ControlClient {
             sign_here,
             Some(RequestBudget {
                 max_write_time: None,
-                reply: deadline,
+                reply: Some(deadline),
+            }),
+        );
+        self.restore_request_timeouts(result)
+    }
+
+    /// [`Self::request_named`], waiting without the short read timeout while a
+    /// sandboxed session asks the person to approve it.
+    pub(super) fn request_named_awaiting_approval<R: Operation>(
+        &mut self,
+        request: R,
+    ) -> Result<Option<R::Reply>, ControlError> {
+        let result = self.request_named_at(
+            request,
+            sign_here,
+            Some(RequestBudget {
+                max_write_time: Some(super::io_timeout()),
+                reply: None,
             }),
         );
         self.restore_request_timeouts(result)
@@ -914,7 +945,7 @@ impl ControlClient {
         if self.device_peer.is_some() {
             return self.request_named_on_connection(&request, sign, budget);
         }
-        let end = budget.map(|budget| budget.reply);
+        let end = budget.and_then(|budget| budget.reply);
         self.ask_as(request.asked(), end, |client| {
             client.request_named_on_connection(&request, sign, budget)
         })
@@ -930,7 +961,7 @@ impl ControlClient {
         if !self.supports(capability) {
             return Ok(None);
         }
-        let deadline = budget.as_ref().map(|budget| budget.reply);
+        let deadline = budget.and_then(|budget| budget.reply);
         self.renew_device_peer(sign, deadline)?;
         let request_id = self.take_request_id();
         let request = NamedEnvelope::new(
@@ -940,13 +971,19 @@ impl ControlClient {
             capability,
             request,
         )?;
+        if budget.is_some_and(|budget| budget.reply.is_none()) {
+            self.stream
+                .set_read_timeout(None)
+                .map_err(ControlError::Configure)?;
+        }
         let timeout = deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .or_else(|| self.stream.read_timeout().ok().flatten());
-        if let Some(budget) = budget {
-            let write_deadline = budget.max_write_time.map_or(budget.reply, |timeout| {
-                budget.reply.min(Instant::now() + timeout)
-            });
+        let write_deadline = budget.and_then(|budget| {
+            let written = budget.max_write_time.map(|time| Instant::now() + time);
+            written.into_iter().chain(budget.reply).min()
+        });
+        if let Some(write_deadline) = write_deadline {
             write_frame(
                 &mut DeadlineWriter::new(&mut self.stream, write_deadline),
                 &request.wire(),

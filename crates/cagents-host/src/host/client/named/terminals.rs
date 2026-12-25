@@ -3,8 +3,10 @@
 use super::*;
 use crate::terminal::{
     InputNumber,
-    typing::{TypedInput, Typing, TypingReply},
+    typing::{TypedInput, TypingReply},
 };
+pub(super) use crate::terminal_ipc::named::EndCodexForChat;
+use crate::terminal_ipc::named::EndCodexForChatReply;
 
 pub(super) fn recover(
     host: &SharedHost,
@@ -83,11 +85,14 @@ pub(super) fn end_codex_for_chat(
             terminal_id: terminal,
         },
     )?;
+    // A daemon that is still taking over closes terminals too, but would refuse
+    // the chat that Codex ends for.
+    crate::host::recovery_admission::admit_target(host, terminal)?;
     let resume_hint = crate::host::chat::end_codex(host, terminal, end_turn)?;
     reply::<EndCodexForChat>(
         frame,
         proof,
-        crate::terminal_ipc::named::EndCodexForChatReply { resume_hint },
+        EndCodexForChatReply { resume_hint },
         Vec::new(),
     )
 }

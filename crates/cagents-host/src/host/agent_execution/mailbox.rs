@@ -54,9 +54,10 @@ use crate::{
     host::{
         chat::Availability,
         model::{ClaimOutcome, ConversationClaim, DeliveredFrames, MessageHandoff},
-        torture_fault,
+        parting, torture_fault,
         unfinished::Who,
     },
+    instance::UpdateFenceRelease,
     model::{MIN_ID_PREFIX, MessageId, RunId, TerminalId, id_prefix},
 };
 use std::{
@@ -313,7 +314,13 @@ pub(in crate::host) fn defers_for_update(host: &SharedHost) -> bool {
     // A daemon can serve requests after recovery without a background courier.
     // Synchronous admission still has to honor the launch fence and drain.
     courier.as_ref().map_or_else(
-        crate::instance::update_holds_new_work,
+        || {
+            if parting::holds_launch_fence() {
+                crate::instance::update_drains()
+            } else {
+                crate::instance::update_holds_new_work()
+            }
+        },
         Handle::defers_for_update,
     )
 }
@@ -322,6 +329,9 @@ pub(in crate::host) fn defers_for_update(host: &SharedHost) -> bool {
 /// installing, when the daemon accepts no new work at all. Until then, work
 /// it holds is accepted and waits for the update.
 pub(in crate::host) fn refuses_for_update(host: &SharedHost) -> bool {
+    if parting::holds_launch_fence() {
+        return false;
+    }
     let courier = host.services().mailbox();
     match courier
         .as_ref()
@@ -1920,7 +1930,12 @@ impl Handle {
         if state.update == UpdateWait::Held {
             return true;
         }
-        let release = match crate::instance::UpdateFenceRelease::observe(runtime) {
+        let observed = if parting::holds_launch_fence() {
+            UpdateFenceRelease::observe_drain(runtime)
+        } else {
+            UpdateFenceRelease::observe(runtime)
+        };
+        let release = match observed {
             // Only the courier consumes Retry. It may already have skipped
             // a delivery in this pass, even though this request can proceed.
             Ok(None) => return false,

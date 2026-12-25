@@ -702,144 +702,46 @@ impl Cagents {
             .filter(|card| card.existence.is_open() && !defaults.contains(&card.id))
             .map(|card| card.id)
             .collect::<std::collections::HashSet<_>>();
-        let mut chat_drafts: HashMap<CardId, String> = self
-            .chat_ui
-            .drafts
+        let unsent_text = self.unsent_text();
+        let panes: HashMap<_, _> = open_cards
             .iter()
-            .filter(|(card, draft)| open_cards.contains(card) && !draft.is_empty())
-            .map(|(card, draft)| (*card, draft.clone()))
+            .map(|card| (*card, self.unsent_in_pane(*card)))
             .collect();
-        // Pending admission has no draft snapshot yet. Its saved choice stays
-        // authoritative until open_chat_draft restores it, including if a save
-        // happens while the shared scope is still loading.
-        let mut chat_draft_models = self
-            .chat_ui
-            .draft_models
-            .iter()
-            .filter(|(card, model)| {
-                open_cards.contains(card)
-                    && self.card_state(**card).is_some_and(|state| {
-                        matches!(&state.kind, CardKind::Chat(session) if model.applies_to(session))
-                    })
-            })
-            .map(|(card, model)| (*card, model.clone()))
-            .collect::<HashMap<_, _>>();
-        let mut chat_draft_attachments = self
-            .chat_ui
-            .draft_attachments
-            .iter()
-            .filter(|(card, attachments)| open_cards.contains(card) && !attachments.is_empty())
-            .map(|(card, attachments)| (*card, attachments.clone()))
-            .collect::<HashMap<_, _>>();
-        let mut chat_draft_deliveries = self
-            .chat_ui
-            .draft_deliveries
-            .iter()
-            .filter(|(card, _)| open_cards.contains(card))
-            .map(|(card, delivery)| (*card, delivery.clone()))
-            .collect::<HashMap<_, _>>();
-        let mut chat_drafts_sending = self
-            .chat_ui
-            .sending_on_close
-            .iter()
-            .filter(|(card, _)| open_cards.contains(card))
-            .map(|(card, after)| (*card, after.clone()))
-            .collect::<HashMap<_, _>>();
-        // What an earlier window saved and no chat has taken yet stays saved.
-        let mut chat_update_held = self
-            .chat_ui
-            .held_for_update
-            .iter()
-            .filter(|(card, _)| open_cards.contains(card))
-            .map(|(card, held)| (*card, held.clone()))
-            .collect::<HashMap<_, _>>();
-        let mut chat_unconfirmed = self
-            .chat_ui
-            .unconfirmed
-            .iter()
-            .filter(|(card, _)| open_cards.contains(card))
-            .map(|(card, messages)| (*card, messages.clone()))
-            .collect::<HashMap<_, _>>();
-        let open_chat_runtimes = self
-            .cards
-            .iter()
-            .filter_map(|(card, runtime)| match runtime {
-                CardRuntime::Chat(runtime) => Some((card, runtime)),
-                _ => None,
-            });
-        for (card, runtime) in self.chat_ui.parked.iter().chain(open_chat_runtimes) {
-            if !open_cards.contains(card) {
-                continue;
+        self.carry_snapshot(&unsent_text, &panes);
+        let mut chat_drafts = HashMap::new();
+        let mut chat_draft_models = HashMap::new();
+        let mut chat_draft_attachments = HashMap::new();
+        let mut chat_draft_deliveries = HashMap::new();
+        let mut chat_drafts_sending = HashMap::new();
+        let mut chat_update_held = HashMap::new();
+        let mut chat_unconfirmed = HashMap::new();
+        let mut chat_waiting_messages = HashMap::new();
+        for (card, unsent) in panes {
+            if !unsent.text.is_empty() {
+                chat_drafts.insert(card, unsent.text);
             }
-            if let Some(model) = runtime.draft_model() {
-                chat_draft_models.insert(*card, model);
-            } else if !runtime.session.is_unstarted() {
-                chat_draft_models.remove(card);
+            if let Some(model) = unsent.model {
+                chat_draft_models.insert(card, model);
             }
-            // Prompts waiting for the conversation's next turn are saved to
-            // wait there again once it reopens, not folded into its draft.
-            let holds = self.update_holds_turns(runtime.session.id);
-            let held = runtime.update_held_prompts(holds);
-            if !held.is_empty() {
-                chat_update_held.entry(*card).or_default().extend(held);
+            if !unsent.attachments.is_empty() {
+                chat_draft_attachments.insert(card, unsent.attachments);
             }
-            let unconfirmed = runtime
-                .commands
-                .unconfirmed_to_save(commands::Leaving::Window);
-            if !unconfirmed.is_empty() {
-                chat_unconfirmed.insert(*card, unconfirmed);
+            if let Some(delivery) = unsent.delivery {
+                chat_draft_deliveries.insert(card, delivery);
             }
-            let (draft, attachments) = runtime.persistent_draft_without_update_held(holds);
-            if let Some(delivery) = runtime.pending_draft_delivery(&draft, &attachments) {
-                chat_draft_deliveries.insert(*card, delivery.clone());
-            } else {
-                chat_draft_deliveries.remove(card);
+            if let Some(after) = unsent.sending {
+                chat_drafts_sending.insert(card, after);
             }
-            match runtime.draft_in_doubt() {
-                Some(after) if !draft.is_empty() || !attachments.is_empty() => {
-                    chat_drafts_sending.insert(*card, after);
-                }
-                _ => {
-                    chat_drafts_sending.remove(card);
-                }
+            if !unsent.update_held.is_empty() {
+                chat_update_held.insert(card, unsent.update_held);
             }
-            if attachments.is_empty() {
-                chat_draft_attachments.remove(card);
-            } else {
-                chat_draft_attachments.insert(*card, attachments);
+            if !unsent.unconfirmed.is_empty() {
+                chat_unconfirmed.insert(card, unsent.unconfirmed);
             }
-            if draft.is_empty() {
-                chat_drafts.remove(card);
-            } else {
-                chat_drafts.insert(*card, draft);
+            if !unsent.waiting.is_empty() {
+                chat_waiting_messages.insert(card, unsent.waiting);
             }
         }
-        // A message to resume stopped work, held until the conversation
-        // attaches, is kept like a held follow-up: ahead of the draft, and
-        // never sent automatically once restored.
-        for (card, held) in &self.chat_ui.held_for_start {
-            if open_cards.contains(card) {
-                chat_draft_deliveries.remove(card);
-                let draft = chat_drafts.entry(*card).or_default();
-                *draft = if draft.is_empty() {
-                    held.text.clone()
-                } else {
-                    format!("{}\n{draft}", held.text)
-                };
-            }
-        }
-        let chat_waiting_messages = self
-            .durable
-            .cards
-            .iter()
-            .filter(|state| {
-                open_cards.contains(&state.id) && matches!(state.kind, CardKind::Chat(_))
-            })
-            .filter_map(|state| {
-                let waiting = self.chat_waiting_to_save(state.id);
-                (!waiting.is_empty()).then_some((state.id, waiting))
-            })
-            .collect::<HashMap<_, _>>();
         let editors = self
             .durable
             .cards
@@ -873,8 +775,6 @@ impl Cagents {
         // Durable holds what was last saved of these too, as it does unread
         // state: a draft written once would otherwise differ from durable at
         // every later save, each of which then copied the whole workspace.
-        let unsent_text = self.unsent_text();
-        self.carried.carry_snapshot(&unsent_text, &self.durable);
         if unsent_text != self.durable.unsent_text {
             Arc::make_mut(&mut self.durable).unsent_text = unsent_text;
         }
@@ -912,6 +812,7 @@ impl Cagents {
                 }
             }
         }
+        self.carry_editor_places();
         self.carried.mark(&mut self.durable);
         let mut admission_sources = self
             .chat_ui
@@ -1575,7 +1476,11 @@ impl Cagents {
             } else {
                 chat::Intent::Start
             };
-        self.open_chat(card, session, intent)
+        let opening = self.open_chat(card, session, intent);
+        if intent == chat::Intent::Start {
+            self.show_page_while_starting(card);
+        }
+        opening
     }
 
     /// Whether this window knows, without a connection to it, that `session`
@@ -2921,7 +2826,8 @@ impl Cagents {
                 // A paste or attachment still arriving only disables Fresh in
                 // place (see `stopped`); withdrawing the offer would swap the
                 // primary button for Close under the pointer.
-                runtime.offers_fresh_conversation()
+                (runtime.offers_fresh_conversation()
+                    || (runtime.disconnected && self.chat_ui.fresh_offers.contains(&card)))
                     && self.card_state(card).is_some_and(|state| matches!(&state.kind, CardKind::Chat(current) if current == &runtime.session || current == &runtime.return_session()))
             }
             _ => {
@@ -3112,7 +3018,7 @@ impl Cagents {
         // An opening pane may not be in the writable workspace yet.
         if (self.chat_closed_elsewhere(target.card)
             || self.chat_awaiting_admission(target.card)
-            || self.chat_start_pending(target.card))
+            || self.chat_start_refuses_sending(target.card))
             && self.refuse_send(target)
         {
             return true;
@@ -3488,6 +3394,16 @@ impl Cagents {
     }
     /// Why the window can't go for a chat whose pane isn't live to say so.
     pub(in crate::app) fn parked_chat_restart_blocker(&self) -> Option<&'static str> {
+        self.parked_chat_blocker(|_| false)
+    }
+    /// Why an update must wait for one; see [`Self::pane_update_blocker`].
+    pub(in crate::app) fn parked_chat_update_blocker(&self) -> Option<&'static str> {
+        self.parked_chat_blocker(|owed| self.carried.keeps(owed))
+    }
+    fn parked_chat_blocker(
+        &self,
+        carries: impl Fn(&attachment_inserts::Owed<'_>) -> bool,
+    ) -> Option<&'static str> {
         self.chat_ui
             .parked
             .iter()
@@ -3507,15 +3423,16 @@ impl Cagents {
                         }
                     })
                 } else {
-                    runtime.restart_blocker()
+                    runtime.update_blocker(&carries)
                 }
             })
             .or_else(|| {
                 // An open chat between runtimes holds them for its next one.
                 self.chat_ui
                     .unsent_attachments
-                    .keys()
-                    .any(|card| {
+                    .iter()
+                    .filter(|(_, unsent)| !carries(&unsent.owed()))
+                    .any(|(card, _)| {
                         !self.returned_close_is_hidden(*card)
                             && self.card_state(*card).is_some_and(|state| {
                                 state.existence.is_open() && matches!(state.kind, CardKind::Chat(_))
@@ -3584,6 +3501,9 @@ impl Cagents {
                 false
             }
             _ if self.chat_out_of_reach(card) => false,
+            // Its page is only the saved conversation: the agent connecting
+            // behind it may be at work.
+            Some(CardRuntime::Chat(_)) if self.chat_opens_to_page(card) => false,
             // Closing gives up the start under way, and with it the agent it
             // goes back to. A start that only waits to be admitted leaves the
             // agent as it is; see `chat_abandon_start`.

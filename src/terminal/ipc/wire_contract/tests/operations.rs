@@ -89,6 +89,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         UpdateStatus,
         UsageReport,
         WatchFiles,
+        WorkFetch,
         WorkHolders,
         WorkSentBack,
         WorkShow,

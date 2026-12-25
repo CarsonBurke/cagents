@@ -37,9 +37,10 @@ struct Publication {
     serving: HostSessionProof,
     target: PathBuf,
     /// Binds stopped panes to the program that serves them. Without any there
-    /// is nothing to bind, and a start does not read its whole program for it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    target_hash: Option<String>,
+    /// is nothing to bind, a start does not read its whole program for it, and
+    /// this is empty. Versions up to 0.2.19 can't read a file without it.
+    #[serde(default)]
+    target_hash: String,
     partitions: Vec<Partition>,
 }
 
@@ -321,7 +322,7 @@ impl ReadyView {
             || publication.serving != *serving
             || publication.target != target
             || (!publication.partitions.is_empty()
-                && publication.target_hash != Some(executable_hash(target)?))
+                && publication.target_hash != executable_hash(target)?)
         {
             return Err(
                 "Stopped-pane publication does not belong to the exact serving background service"
@@ -487,7 +488,7 @@ pub fn publish(
         }
     }
     let target_hash = if partitions.is_empty() {
-        None
+        String::new()
     } else {
         #[cfg(all(
             any(test, feature = "test-support"),
@@ -502,7 +503,7 @@ pub fn publish(
             target_os = "linux"
         ))]
         crate::fixture_startup::observe("Ready proof: executable hashed", None);
-        Some(hash)
+        hash
     };
     let publication = Publication {
         version: 1,
@@ -515,6 +516,10 @@ pub fn publish(
     if bytes.len() as u64 > LIMIT {
         return Err("Ready stopped-pane publication exceeds its size limit".into());
     }
+    // Readers in this boot need no flush, and a power cut ends every session a
+    // record without stopped panes could speak of. Flushing the folder can wait
+    // seconds for a whole file system, with every client waiting too.
+    let outlives_boot = !publication.partitions.is_empty();
     let path = store.path.with_file_name(FILE);
     let temporary = path.with_file_name(format!(".ready-outcome-{}", uuid::Uuid::new_v4()));
     #[cfg(all(
@@ -531,10 +536,14 @@ pub fn publish(
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&temporary)
             .map_err(|e| e.to_string())?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        if outlives_boot {
+            file.sync_all().map_err(|e| e.to_string())?;
+        }
         fs::rename(&temporary, &path).map_err(|e| e.to_string())?;
+        if !outlives_boot {
+            return Ok(());
+        }
         File::open(path.parent().ok_or("Ready publication has no directory")?)
             .and_then(|directory| directory.sync_all())
             .map_err(|e| e.to_string())
@@ -665,7 +674,7 @@ mod tests {
             version: 1,
             serving: proof("successor"),
             target: target.clone(),
-            target_hash: Some(executable_hash(&target).unwrap()),
+            target_hash: executable_hash(&target).unwrap(),
             partitions: vec![Partition {
                 source: proof("source"),
                 checkpoint_hash,
@@ -710,27 +719,32 @@ mod tests {
             )
             .is_err()
         );
-        // Rewriting an otherwise identical source capture into a proposed or
-        // explicit record cannot qualify a normal Ready paused publication.
         // Stopped panes are bound to the program that serves them. Without any
-        // the file names no program hash, and an earlier version's still reads.
+        // the program's hash is empty, and a file from a version that named it
+        // or left it out still reads.
         let mut unbound: Publication = serde_json::from_slice(&published).unwrap();
-        unbound.target_hash = None;
+        unbound.target_hash.clear();
         write_private(&path, &serde_json::to_vec(&unbound).unwrap());
         assert!(
             ReadyView::load_at(&checkpoint, &proof("successor"), &target, &[], &[], &ledger)
                 .is_err()
         );
         unbound.partitions.clear();
-        for hash in [None, Some("f".repeat(64))] {
-            unbound.target_hash = hash;
-            write_private(&path, &serde_json::to_vec(&unbound).unwrap());
+        for hash in [Some(String::new()), Some("f".repeat(64)), None] {
+            let mut file = serde_json::to_value(&unbound).unwrap();
+            match hash {
+                Some(hash) => file["target_hash"] = hash.into(),
+                None => drop(file.as_object_mut().unwrap().remove("target_hash")),
+            }
+            write_private(&path, &serde_json::to_vec(&file).unwrap());
             assert!(
                 ReadyView::load_at(&checkpoint, &proof("successor"), &target, &[], &[], &ledger)
                     .unwrap()
                     .is_some_and(|view| !view.paused_chat(&original))
             );
         }
+        // Rewriting an otherwise identical source capture into a proposed or
+        // explicit record cannot qualify a normal Ready paused publication.
         for producer in [
             None,
             Some(CaptureProducer::Proposed {
@@ -841,7 +855,7 @@ mod tests {
             version: 1,
             serving: proof("successor"),
             target: target.clone(),
-            target_hash: Some(executable_hash(&target).unwrap()),
+            target_hash: executable_hash(&target).unwrap(),
             partitions: vec![partition],
         })
         .unwrap();

@@ -552,10 +552,14 @@ pub const OWNERSHIP_CHANGING: &str =
 
 impl StartFailure {
     /// Whether the daemon refused this only for the moment, because it is
-    /// still bringing the chat up ([`OWNERSHIP_CHANGING`]). An attach-only
-    /// attempt adds its own words after the daemon's.
+    /// still bringing the chat up ([`OWNERSHIP_CHANGING`]) or taking it over
+    /// from the daemon before it. An attach-only attempt adds its own words
+    /// after the daemon's.
     pub fn is_ownership_changing(&self) -> bool {
-        self.recovery == Recovery::Retry && self.message.starts_with(OWNERSHIP_CHANGING)
+        self.recovery == Recovery::Retry
+            && [OWNERSHIP_CHANGING, crate::terminal_ipc::DAEMON_TAKING_OVER]
+                .iter()
+                .any(|refusal| self.message.starts_with(refusal))
     }
 
     pub fn retry(message: impl Into<String>) -> Self {

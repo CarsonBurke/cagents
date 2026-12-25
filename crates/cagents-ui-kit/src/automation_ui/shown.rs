@@ -31,6 +31,13 @@ impl Shown {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
+
+    /// This page without what is searched for in the list, which filters the
+    /// same page rather than opening another.
+    pub fn without_search(mut self) -> Self {
+        self.search.clear();
+        self
+    }
 }
 
 /// What the pane is yet to show of what it showed in the window's last

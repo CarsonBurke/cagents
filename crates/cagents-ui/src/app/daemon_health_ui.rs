@@ -584,6 +584,7 @@ fn outage_alike(health: &daemon_health::State) -> Vec<daemon_health::State> {
         ],
         // A stop ends, or gets stuck and says what to do about it.
         daemon_health::State::Responsive
+        | daemon_health::State::Away { .. }
         | daemon_health::State::Incompatible { .. }
         | daemon_health::State::Stopping { .. } => Vec::new(),
     }
@@ -625,7 +626,9 @@ fn health_detail_in(
 ) -> Option<String> {
     let moment = |since| local_moment(since, now, zone);
     Some(match (health, device) {
-        (daemon_health::State::Responsive, _) => return None,
+        // One that has just gone is as a rule back before anyone would have
+        // read that it was.
+        (daemon_health::State::Responsive | daemon_health::State::Away { .. }, _) => return None,
         // A device window is about the device: whether its daemon or the
         // link to it went, the reader waits for the device, and every pane
         // rejoins by itself once it answers.
@@ -882,6 +885,22 @@ mod tests {
             detail,
             "The background service has been unreachable since Tue Nov 17, 13:15. Reconnecting…"
         );
+    }
+
+    /// A service that is replaced is back within a moment, so the window says
+    /// that it is gone only once nothing takes its place.
+    #[test]
+    fn a_service_that_has_just_gone_is_not_called_out_of_reach() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let since = std::time::SystemTime::UNIX_EPOCH;
+        drop(app.update(Message::DaemonHealth(daemon_health::State::Away { since })));
+        assert!(app.own_daemon_health_banner().is_none());
+        drop(
+            app.update(Message::DaemonHealth(daemon_health::State::Unreachable {
+                since,
+            })),
+        );
+        assert!(app.own_daemon_health_banner().is_some());
     }
 
     /// A stop reads as one, and one that is stuck says what to do next where

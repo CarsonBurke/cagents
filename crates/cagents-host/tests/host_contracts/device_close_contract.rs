@@ -11,6 +11,7 @@ use cagents::{
     daemon::holder_registry::{Kind, Process, Record},
     device_service::{Operation, Reply},
     model::{LaunchRecipe, TerminalContinuity, TerminalExit, TerminalId, TerminalSession},
+    terminal_ipc::StartupState,
     upgrade::UnreadableProcess,
     workspace_model::{removal::TerminalCleanupAuthority, views::TerminalRemovalBasis},
 };
@@ -88,7 +89,11 @@ impl PrivateDaemon {
         };
         let deadline = Instant::now() + DEADLINE;
         loop {
-            if ControlClient::connect(&daemon.socket).is_ok() {
+            // It answers before it knows which sessions are there.
+            if ControlClient::connect(&daemon.socket)
+                .and_then(|mut client| client.startup_state())
+                .is_ok_and(|state| state == StartupState::Ready)
+            {
                 return daemon;
             }
             assert!(

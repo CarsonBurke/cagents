@@ -605,6 +605,22 @@ fn open_parent(destination: &Path) -> io::Result<fs_safety::Root> {
     Ok(parent)
 }
 
+fn create_stage(parent: &fs_safety::Root) -> io::Result<(Temporary, fs::File)> {
+    let name = sweep::stage_name()?;
+    let raw = std::ffi::CString::new(name.as_bytes()).expect("stage name contains no NUL bytes");
+    let file = fs::File::from(crate::descriptor::openat(
+        parent.descriptor(),
+        &raw,
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0o600,
+    )?);
+    let temporary = Temporary {
+        path: parent.path().join(name),
+        identity: identity(&file.metadata()?),
+    };
+    Ok((temporary, file))
+}
+
 fn prepare_copy(
     destination: &Path,
     clean: bool,
@@ -621,18 +637,7 @@ fn prepare_copy(
     if clean {
         let _ = sweep::copies_in(&parent, 0);
     }
-    let name = sweep::stage_name()?;
-    let raw = std::ffi::CString::new(name.as_bytes()).expect("stage name contains no NUL bytes");
-    let file = fs::File::from(crate::descriptor::openat(
-        parent.descriptor(),
-        &raw,
-        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        0o600,
-    )?);
-    let temporary = Temporary {
-        path: parent.path().join(name),
-        identity: identity(&file.metadata()?),
-    };
+    let (temporary, file) = create_stage(&parent)?;
     Ok((temporary, parent, file))
 }
 

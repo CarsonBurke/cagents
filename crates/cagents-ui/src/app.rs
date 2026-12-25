@@ -113,6 +113,7 @@ mod routing;
 mod settings_persistence;
 mod source_control_binding;
 mod streams;
+mod succession;
 mod terminal_launch;
 mod window_frame;
 mod window_lifecycle;
@@ -135,6 +136,7 @@ use projection_state::*;
 use repository_load::*;
 use routing::*;
 use streams::*;
+pub use succession::window_of;
 use terminal_launch::*;
 pub(super) use terminal_launch::{Relaunch, fresh_terminal_session, terminal_relaunch_plan};
 pub use terminal_launch::{RestoredAgentAttachment, StartedTerminal, TerminalStartIntent};
@@ -523,6 +525,7 @@ pub struct Cagents {
     settings: AppSettings,
     settings_persistence: settings_persistence::State,
     window_exit: window_lifecycle::ExitState,
+    succession: succession::State,
     /// Tracks whether a desktop shell theme change has landed that open
     /// document pages were not rendered for yet.
     document_tone: crate::theme::DocumentToneSync,
@@ -1051,10 +1054,13 @@ impl Cagents {
                 bootstrap: Self::fixture_bootstrap(),
                 window_view: None,
                 pull_request_memory: Default::default(),
+                succession: None,
                 carried: Default::default(),
             });
         }
-        let strict = first_frame_probe || instance::ui_launch_handshake_requested();
+        // Where its files stay as they are, a window that can't use them
+        // doesn't open.
+        let strict = !repair || instance::ui_launch_handshake_requested();
         let mut bootstrap = Self::bootstrap(strict, repair)?;
         let saved = bootstrap.session.as_ref().map_or(Ok(None), |session| {
             session
@@ -1080,7 +1086,13 @@ impl Cagents {
             let workspace = &mut bootstrap.workspace;
             carried = carried_state::State::open(&session.operation_store(), workspace.id);
             carried.put_back_typed(workspace);
-            carried.put_back_editor_places(workspace);
+            let unrestored = bootstrap
+                .restore_warnings
+                .iter()
+                .map(|warning| warning.card)
+                .collect();
+            carried.put_back_editor_places(workspace, &unrestored);
+            carried.put_back_chats(workspace, &unrestored);
             // The same view as the saved one or a newer one: it is written as
             // it changes.
             carried_view = carried.take_view(workspace);
@@ -1119,6 +1131,7 @@ impl Cagents {
             bootstrap,
             window_view,
             pull_request_memory,
+            succession: None,
             carried,
         })
     }
@@ -1767,6 +1780,7 @@ impl Application for Cagents {
             session_recovery: session_recovery::State::default(),
             settings_persistence: settings_persistence::State::new(&settings),
             window_exit: window_lifecycle::ExitState::default(),
+            succession: succession::State::new(startup.succession),
             document_tone: crate::theme::DocumentToneSync::default(),
             settings,
             #[cfg(target_os = "linux")]
@@ -1985,6 +1999,8 @@ impl Application for Cagents {
         app.sidebar_state
             .restore_unread_updates(app.durable.agent_updates.clone());
         app.restore_unsent_text(app.durable.unsent_text.clone());
+        app.restore_carets();
+        app.restore_owed_to_devices();
         app.sidebar_model
             .apply_project_order(&app.durable.project_order);
         app.sidebar_state
@@ -2162,6 +2178,7 @@ impl Application for Cagents {
             ),
             part!("document tone", self.document_tone_subscription()),
             part!("update", self.update_subscription()),
+            part!("succession", self.succession.subscription()),
             part!("window moves", self.window_moves_subscription()),
             #[cfg(target_os = "linux")]
             part!("chrome popup", self.chrome_popup_subscription()),
@@ -2639,6 +2656,10 @@ impl Application for Cagents {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let main = self.core.main_window_id();
+        let Some(message) = self.succession.admits(message, main) else {
+            return Task::none();
+        };
         let _trace = crate::ui_trace::update(&message);
         let key_arrived = matches!(message, Message::KeyEvent { .. });
         // Against the interest the filter read: what the last update
@@ -2693,6 +2714,9 @@ impl Application for Cagents {
         );
         let shares_projection =
             self.dispatching == 0 && self.shared_projection.shares_after(&message);
+        let places_page = (self.dispatching == 0 && !moves_only_camera)
+            .then(|| self.places_page_if_owed())
+            .flatten();
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
@@ -2715,6 +2739,13 @@ impl Application for Cagents {
             }
             None => task,
         };
+        if let Some(before) = places_page
+            && self
+                .places_page_if_owed()
+                .is_some_and(|after| after != before)
+        {
+            self.carried.give_up_places();
+        }
         // Once every handler has placed its panes, as for the slots. A frame
         // or a scroll moves no pane to another device.
         let task = match (self.dispatching == 0 && !moves_only_camera)
@@ -2722,6 +2753,14 @@ impl Application for Cagents {
             .flatten()
         {
             Some(refresh) => Task::batch([task, refresh]),
+            None => task,
+        };
+        // Any handler can end what a started chat waits for.
+        let task = match (self.dispatching == 0)
+            .then(|| self.offer_held_starts())
+            .flatten()
+        {
+            Some(starts) => Task::batch([task, starts]),
             None => task,
         };
         // A scroll too brings a dialog into view, or takes it out.

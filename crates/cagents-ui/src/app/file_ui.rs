@@ -926,9 +926,13 @@ impl Cagents {
             self.shared_views.pending_reveals.remove(&card);
             let jump = match (self.cards.get_mut(&card), fragment) {
                 (Some(CardRuntime::Repository(runtime)), Some(fragment)) => {
-                    repository_task(runtime.preview_fragment(card, &fragment))
+                    Some(repository_task(runtime.preview_fragment(card, &fragment)))
                 }
-                _ => Task::none(),
+                _ => None,
+            };
+            let jump = match jump {
+                Some(task) => Task::batch([task, self.note_editor_place(card)]),
+                None => Task::none(),
             };
             let update = self
                 .workspace

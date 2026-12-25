@@ -185,6 +185,8 @@ pub enum Action {
     /// The reader of an unconnected chat's saved conversation opened, or
     /// could not.
     SavedViewOpened(Target, Ready),
+    /// A page has waited for this start for long enough to say so.
+    PageWaited(Target),
     /// What the opening of a pane's conversation names its channel, read
     /// once because the chat's loaded window starts after it.
     OpeningName(
@@ -941,6 +943,7 @@ impl Action {
             Self::Wake(_, Wake::AccountUsage) => None,
             Self::Wake(target, _)
             | Self::SavedViewOpened(target, _)
+            | Self::PageWaited(target)
             | Self::FlowRequest(target, ..)
             | Self::FlowReady(target, ..)
             | Self::LogicalProseRead(target, ..)
@@ -1061,6 +1064,7 @@ impl Action {
             Self::CodexEnded(..) => "CodexEnded",
             Self::Ready(..) => "Ready",
             Self::SavedViewOpened(..) => "SavedViewOpened",
+            Self::PageWaited(..) => "PageWaited",
             Self::ReopeningReady(..) => "ReopeningReady",
             Self::ReadyAfterExitedQueue(..) => "ReadyAfterExitedQueue",
             Self::AccountCommitted(..) => "AccountCommitted",
@@ -1647,6 +1651,7 @@ impl Action {
             | Self::ReturnedLocally(..)
             | Self::Wake(..)
             | Self::SavedViewOpened(..)
+            | Self::PageWaited(..)
             | Self::OpeningName(..)
             | Self::RetryOpeningName(..)
             | Self::MuseTitles(..)
@@ -1906,6 +1911,63 @@ impl Action {
             Self::Answer(submission) => Some(submission.target),
             _ => None,
         }
+    }
+
+    /// Whether this only moves the reader through the conversation, for which
+    /// its saved page does.
+    pub(super) fn reads_page(&self) -> bool {
+        match self {
+            Self::Scrolled(..) | Self::RetryEarlierHistory(_) => true,
+            Self::Command(_, command) => saved_view::reads_history(command),
+            _ => false,
+        }
+    }
+
+    /// Whether this only changes what is written in the composer, which waits
+    /// for nothing of the agent's.
+    pub(super) fn writes_draft(&self) -> bool {
+        match self {
+            Self::Composer(_, action) => action.is_edit(),
+            Self::ComposerUndo(..)
+            | Self::Complete(..)
+            | Self::Attach(_)
+            | Self::Paste(_)
+            | Self::Dropped(..)
+            | Self::RemoveAttachment(..)
+            | Self::Quote(..)
+            | Self::QuoteWords(..)
+            | Self::RemoveQuote(..) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether this only changes what this window itself holds in its queue,
+    /// which waits for nothing of the agent's either.
+    pub(super) fn changes_held_queue(&self) -> bool {
+        matches!(
+            self,
+            Self::TakeBackQueued(_, None | Some(QueueEntry::Local(_)))
+                | Self::TakeBackAllQueued(_)
+                | Self::RemoveQueued(_, QueueEntry::Local(_))
+                | Self::ToggleQueue(_)
+        )
+    }
+
+    /// Whether this only writes in the pane, or moves through it. Nothing of
+    /// it goes to the agent, and nothing it reads comes back later, as what is
+    /// on the clipboard does, for a pane that has moved on by then.
+    pub(super) fn only_writes(&self) -> bool {
+        matches!(
+            self,
+            Self::Composer(..)
+                | Self::ComposerUndo(..)
+                | Self::Complete(..)
+                | Self::Field(..)
+                | Self::Choice(..)
+                | Self::DenialNote(..)
+                | Self::CloseDenialNote(..)
+                | Self::Scrolled(..)
+        )
     }
 
     /// The chat whose draft the person changes with this, or whose request

@@ -200,7 +200,7 @@ impl MockHost {
     }
     /// Says that the daemon leaves, and returns as [`Self::drop_connection`].
     pub(super) fn leave(&mut self) {
-        let leaving = Leaving::envelope(self.proof.clone()).unwrap();
+        let leaving = Leaving::envelope(PROTOCOL_VERSION, self.proof.clone()).unwrap();
         write_frame(&mut self.stream, &leaving.wire()).unwrap();
         self.drop_connection();
     }
@@ -755,6 +755,35 @@ fn a_command_typed_anew_before_the_connection_is_back_is_told_as_lost() {
     settle(&mut mock, 1);
     assert!(mock.handle.take_typing_lost(), "the new command went too");
     mock.stop();
+}
+
+/// A daemon that is replaced is back within a moment, and says then what the
+/// agent does. Until it does, or the terminal is given up, what the agent did
+/// last stands, rather than its row reading as if no agent were there.
+#[test]
+fn what_an_agent_did_last_stands_across_a_dropped_connection() {
+    use cagents::agent::{Activity, ActivityState, Provider};
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    let working = Some(Activity::new(Provider::Claude, ActivityState::Working));
+    mock.event(
+        1,
+        WireTerminalEvent::AgentActivityChanged { activity: working },
+    );
+    assert_eq!(
+        mock.handle
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap(),
+        TerminalEvent::AgentActivityChanged(working)
+    );
+    mock.drop_connection();
+    assert_eq!(mock.handle.agent_activity(), working);
+    mock.resume();
+    assert_eq!(mock.handle.agent_activity(), working);
+    assert!(mock.handle.events().try_iter().next().is_none());
+    mock.stop();
+    assert_eq!(mock.handle.agent_activity(), None);
 }
 
 /// The daemon forgets a view with its connection. The view is still there,

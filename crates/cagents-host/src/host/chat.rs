@@ -135,7 +135,7 @@ pub(super) use native_cleanup::{NativeClose, close_retained as close_retained_na
 pub(in crate::host) use native_recovery::reconcile_reopened_authority;
 pub(super) use native_recovery::restore_orphaned_native;
 pub(super) use native_recovery::restore_orphaned_native_preserving;
-pub(super) use native_recovery::{AdoptionFailures, reconnect_held_agent};
+pub(super) use native_recovery::{AdoptionFailures, reattach_left, reconnect_held_agent};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
@@ -1594,6 +1594,58 @@ pub(super) fn start_for_paired_resume(
     start(host, client, session, None, false, None, Default::default())
 }
 
+/// Start a provider replacing a completed local chat record that still owns
+/// its exit failure under `session.id`, preserving subscribers and leaving the
+/// failed record intact if restart fails.
+pub(super) fn start_replacing_completed(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+) -> Result<ServerResponse, ProtocolError> {
+    let session = normalize_start_session(host, session)?;
+    let id = session.id;
+    let replacing = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&id)
+            .filter(|record| {
+                record.handle().is_completed()
+                    && record.handle().actor_identity().is_none()
+                    && !record.handle().is_read_only_history()
+                    && !record.returning_terminal()
+                    && session.proof.as_ref() == Some(state.proof())
+                    && record.session().launch.provider == session.launch.provider
+                    && record.session().launch.recipe == session.launch.recipe
+                    && record.handle().session_id() == session.launch.session_id
+            })
+            .map(CloseTarget::from_record)
+    };
+    let start = start_publishing(
+        host,
+        client,
+        session,
+        None,
+        false,
+        None,
+        Default::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        replacing.as_ref(),
+    )?;
+    let (response, published) = start.into_response(host)?;
+    finish_start(host, id, &response);
+    // An agent follows only a start that no longer holds its reservation.
+    drop(published);
+    if let Some(started) = host.chat_presentation().session(id) {
+        super::agent_execution::follow_restart(host, &started);
+    }
+    Ok(response)
+}
+
 /// The exact worker the boot pass launched. A named retained resume still
 /// has to authenticate its conversation before the saved pane can follow it.
 pub(super) enum BootProvider {
@@ -1622,6 +1674,7 @@ pub(super) fn start_for_boot_resume(
         false,
         None,
         Default::default(),
+        None,
         None,
         None,
         None,
@@ -2379,7 +2432,7 @@ fn publication_refusal(
     proof: &HostSessionProof,
     reservation_id: TerminalId,
     reservation: &Session,
-    replacing_login: Option<&CloseTarget>,
+    replacing_completed: Option<&CloseTarget>,
 ) -> Option<ProtocolError> {
     const MESSAGE: &str = "Native startup ownership changed before attachment publication";
     let transient = state.shutting_down()
@@ -2387,7 +2440,7 @@ fn publication_refusal(
         || state.proof() != proof
         || state.chats.get(&session.id).is_some_and(|current| {
             current.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(current))
+                && !replacing_completed.is_some_and(|owner| owner.replaces_completed(current))
         });
     if transient {
         Some(retryable_unavailable(MESSAGE))

@@ -24,11 +24,11 @@ use thiserror::Error;
 
 use crate::{
     model::{
-        BootId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState, Cards,
-        ChannelId, Existence, HostSessionProof, KeptChatDraft, OperationId, ProjectChannel,
-        ProjectId, ProjectState, SavedQueue, TerminalContinuity, TerminalId, TerminalSession,
-        Tombstone, TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState,
-        WorktreeId, WorktreeState, normalize_project_channels,
+        BootId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState, ChannelId,
+        Existence, HostSessionProof, KeptChatDraft, OperationId, ProjectChannel, ProjectId,
+        ProjectState, SavedQueue, TerminalContinuity, TerminalId, TerminalSession, Tombstone,
+        TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState, WorktreeId,
+        WorktreeState, normalize_project_channels,
     },
     secure_file::{
         migrate_existing_private_file, prepare_private_directory, validate_and_privatize_open_file,
@@ -1057,6 +1057,10 @@ pub struct StateStore {
     /// Whether the saved window view is one this build can't read and has
     /// not kept a copy of; see [`Self::keep_unread_window_view`].
     unread_window_view: AtomicBool,
+    /// Device and inode of the `-wal` file whose parent directory entry has
+    /// already been synced, kept outside `inner` so `sync_log` never contends
+    /// with readers or writers on the happy path.
+    synced_wal_inode: Mutex<Option<(u64, u64)>>,
 }
 
 impl StateStore {
@@ -1244,6 +1248,7 @@ impl StateStore {
             boot_id,
             recovery,
             unread_window_view: AtomicBool::new(false),
+            synced_wal_inode: Mutex::new(None),
         })
     }
 
@@ -2775,78 +2780,11 @@ impl StateStore {
             pending_chat_admissions: manifest.pending_chat_admissions,
             pending_terminal_creations: manifest.pending_terminal_creations,
         };
-        let open_chats = open_chat_sessions(&state.cards);
-        let shown_or_unrestored =
-            |id: &CardId| open_chats.contains_key(id) || unrestored.contains_key(id);
-        state.chat_draft_deliveries.retain(|id, delivery| {
-            open_chats.get(id).map_or_else(
-                || unrestored.contains_key(id),
-                |session| delivery.matches_session(session),
-            ) && state
-                .chat_drafts
-                .get(id)
-                .is_some_and(|text| delivery.matches_draft(text))
-                && state
-                    .chat_draft_attachments
-                    .get(id)
-                    .is_none_or(Vec::is_empty)
-        });
-        state.chat_drafts_sending.retain(|id, _| {
-            shown_or_unrestored(id)
-                && (state.chat_drafts.contains_key(id)
-                    || state.chat_draft_attachments.contains_key(id))
-        });
-
+        let open_chats = state.cards.open_chats();
         state
             .pending_chat_admissions
             .retain(|id, source| open_chats.get(id).is_some_and(|open| **open == *source));
-        state
-            .chat_update_held
-            .retain(|id, held| shown_or_unrestored(id) && !held.is_empty());
-        state
-            .chat_unconfirmed
-            .retain(|id, messages| shown_or_unrestored(id) && !messages.is_empty());
-        state.chat_waiting_messages.retain(|id, queue| {
-            let source = open_chats.get(id);
-            if source.is_none() && !unrestored.contains_key(id) {
-                return false;
-            }
-            queue.restored = queue
-                .restored
-                .take()
-                .filter(|receipt| source.is_none_or(|source| receipt.source == source.id));
-            !queue.is_empty()
-        });
-        // A choice applies only to the draft it was made in. A replacement
-        // committed before the snapshot that would have dropped the choice
-        // does not inherit it.
-        state.chat_draft_models.retain(|id, model| {
-            open_chats.get(id).map_or_else(
-                || unrestored.contains_key(id),
-                |session| model.applies_to(session),
-            )
-        });
-        for (origin, draft) in &mut state.kept_chat_drafts {
-            if draft
-                .confirmed_waiting
-                .as_ref()
-                .and_then(|proof| proof.receipt_key())
-                .is_some_and(|receipt| {
-                    state
-                        .returned_chat_queues
-                        .get(origin)
-                        .is_some_and(|queues| queues.contains_key(&receipt))
-                })
-            {
-                draft.confirmed_waiting = None;
-                draft.waiting.clear();
-            }
-        }
-        // A closed chat's draft waits for that chat to reopen as another card.
-        state
-            .kept_chat_drafts
-            .retain(|id, draft| !open_chats.contains_key(id) || draft.keeps_queue_at_origin());
-        crate::model::KeptChatDraft::retain_recent(&mut state.kept_chat_drafts, now_unix_ms());
+        state.settle_unsent(|card| unrestored.contains_key(card), now_unix_ms());
         if !warnings.is_empty() {
             retarget_dropped_cards(&mut state);
         }
@@ -3020,6 +2958,8 @@ impl StateStore {
             ],
         )?;
         transaction.commit()?;
+        drop(inner);
+        self.sync_log()?;
         Ok(())
     }
 
@@ -3053,6 +2993,8 @@ impl StateStore {
                 "operation {id} is missing or already resolved"
             ));
         }
+        drop(inner);
+        self.sync_log()?;
         Ok(())
     }
 
@@ -3073,6 +3015,8 @@ impl StateStore {
                 "operation {id} is not an applied worktree creation"
             ));
         }
+        drop(inner);
+        self.sync_log()?;
         Ok(())
     }
 
@@ -3103,6 +3047,8 @@ impl StateStore {
         if changed != 1 {
             return Err(invalid_state!("stale or resolved operation {id}"));
         }
+        drop(inner);
+        self.sync_log()?;
         Ok(())
     }
 
@@ -3186,10 +3132,15 @@ impl StateStore {
         mark_clean_shutdown(&mut inner.connection)?;
         // Fold the WAL back into the database and reset it to zero length.
         // Without this the sidecar keeps its high-water mark forever — a 400 KB
-        // database was shipping a 4 MB WAL — and a checkpoint failure is not
-        // worth failing a clean shutdown over, so it only warns.
-        checkpoint_wal(&inner.connection);
+        // database was shipping a 4 MB WAL — and when another reader blocks
+        // the checkpoint, the uncheckpointed WAL frames (including the clean
+        // shutdown marker) still have to be synced so they survive power loss.
+        let checkpointed = checkpoint_wal(&inner.connection);
         inner.closed = true;
+        drop(inner);
+        if !checkpointed {
+            self.sync_log()?;
+        }
         Ok(())
     }
 
@@ -3200,15 +3151,24 @@ impl StateStore {
     /// keeps only the caller waiting. A checkpoint that restarts the log
     /// meanwhile has synced it, then the database, before it does.
     pub fn sync_log(&self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
         let log = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(sqlite_sidecar_path(&self.path, "-wal"))
         {
             // Folded into the database, which is synced as that is done.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Ok(mut synced) = self.synced_wal_inode.lock() {
+                    *synced = None;
+                }
+                return Ok(());
+            }
             log => log?,
         };
+        let metadata = log.metadata()?;
+        let wal_id = (metadata.dev(), metadata.ino());
         log.sync_data().map_err(|error| {
             // The kernel reports a failed write once and may take the lost
             // pages for written, so syncing again would prove nothing. Folding
@@ -3216,10 +3176,26 @@ impl StateStore {
             if let Ok(inner) = self.lock_inner()
                 && !inner.closed
             {
-                checkpoint_wal(&inner.connection);
+                let _ = checkpoint_wal(&inner.connection);
             }
             StoreError::Io(error)
-        })
+        })?;
+        let needs_parent_sync = {
+            let synced = self
+                .synced_wal_inode
+                .lock()
+                .map_err(|_| StoreError::MutexPoisoned)?;
+            *synced != Some(wal_id)
+        };
+        if needs_parent_sync {
+            sync_parent_directory(&self.path)?;
+            let mut synced = self
+                .synced_wal_inode
+                .lock()
+                .map_err(|_| StoreError::MutexPoisoned)?;
+            *synced = Some(wal_id);
+        }
+        Ok(())
     }
 
     /// Truncates the WAL once it has grown past
@@ -3239,7 +3215,7 @@ impl StateStore {
         }
         let inner = self.lock_inner()?;
         ensure_open(&inner)?;
-        checkpoint_wal(&inner.connection);
+        let _ = checkpoint_wal(&inner.connection);
         Ok(true)
     }
 
@@ -3361,7 +3337,7 @@ impl Drop for StateStore {
             return;
         };
         if !inner.closed {
-            checkpoint_wal(&inner.connection);
+            let _ = checkpoint_wal(&inner.connection);
         }
     }
 }
@@ -3377,14 +3353,12 @@ impl Drop for StateStore {
 const WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Folds the WAL back into the database and resets it to zero length,
-/// reporting rather than propagating failure.
+/// returning whether every WAL frame was checkpointed without contention.
 ///
-/// Checkpointing is pure housekeeping: every commit is already in the WAL,
-/// where the next open finds it, so a checkpoint that loses a race with
-/// another connection's reader must not turn into a save or shutdown error.
-/// `PRAGMA wal_checkpoint` reports that race in its `busy` column instead of
-/// failing, which is why the row is read.
-fn checkpoint_wal(connection: &Connection) {
+/// Checkpointing is housekeeping when a caller has already synced the WAL, or
+/// will sync it on a `false` return: `PRAGMA wal_checkpoint` reports a reader
+/// race in its `busy` column instead of failing, which is why the row is read.
+fn checkpoint_wal(connection: &Connection) -> bool {
     let outcome = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
         Ok((
             row.get::<_, i64>(0)?,
@@ -3393,8 +3367,9 @@ fn checkpoint_wal(connection: &Connection) {
         ))
     });
     match outcome {
-        Ok((0, frames, checkpointed)) => {
+        Ok((0, frames, checkpointed)) if frames >= 0 && checkpointed >= frames => {
             tracing::debug!(frames, checkpointed, "checkpointed the session WAL");
+            true
         }
         Ok((_, frames, checkpointed)) => {
             tracing::warn!(
@@ -3402,9 +3377,11 @@ fn checkpoint_wal(connection: &Connection) {
                 checkpointed,
                 "session WAL checkpoint was blocked by another reader; the WAL was left in place"
             );
+            false
         }
         Err(error) => {
             tracing::warn!(%error, "session WAL checkpoint failed");
+            false
         }
     }
 }
@@ -3471,6 +3448,18 @@ fn enforce_sqlite_sidecars(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn sync_parent_directory(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent)?
+        .sync_all()
+}
+
 fn prepare_private_database(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
@@ -3486,6 +3475,7 @@ fn prepare_private_database(path: &Path) -> io::Result<()> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         validate_and_privatize_open_file(path, &file)?;
+        sync_parent_directory(path)?;
     }
     Ok(())
 }

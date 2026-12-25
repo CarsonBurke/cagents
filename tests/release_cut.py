@@ -316,9 +316,10 @@ echo "ssh-keygen $*" >> "$FIXTURE/calls.log"
 touch "${@: -1}.sig"
 """
 
-# Logs its command, commit, protocol and archive.
+# Logs its command, commit, protocol and archive, once it finds the commit.
 FILE_LISTS = r"""#!/bin/bash
-command=$1 commit=$3 protocol=$5 files=$7 archive=${8##*/}
+command=$1 repository=$3 commit=$5 protocol=$7 files=$9 archive=${10##*/}
+git -C "$repository" cat-file -e "$commit" || exit 1
 echo "release-files $command $commit $protocol $archive" >> "$FIXTURE/calls.log"
 if [[ $command == make ]]; then
     for kind in files.json pieces; do echo "$kind" > "$files/${archive%.tar.gz}.$kind"; done
@@ -1403,7 +1404,8 @@ exec /usr/bin/git "$@"
         self.tool(self.repo / "scripts/package-macos", PACKAGE_MACOS)
         macos = self.commit("feat(release): build the macOS release")
         self.git("push", "-q", "origin", "main")
-        self.git("update-ref", "refs/tags/remote-only", macos, cwd=self.origin)
+        for tag in ("remote-only", "update-status"):
+            self.git("update-ref", f"refs/tags/{tag}", macos, cwd=self.origin)
         self.bundle(macos)
         bundle = self.root / "bundles/0.2.4"
         bundle.mkdir(parents=True)

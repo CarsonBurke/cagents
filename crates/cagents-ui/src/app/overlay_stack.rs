@@ -568,10 +568,10 @@ impl Cagents {
         let dialog = self.open_dialog_view()?;
         // Nothing beneath a dialog is read, so what can't wait for it to
         // close is said beside it.
-        Some(crate::interaction::layer(
+        Some(self.carried.watching_places(crate::interaction::layer(
             dialog,
             crate::interaction::said(widget::Id::new("dialog.phone.said"), self.phone_asks()),
-        ))
+        )))
     }
 
     fn open_dialog_view(&self) -> Option<Element<'_, Message>> {
@@ -687,7 +687,7 @@ impl Cagents {
                     dialog_ui::overlay(
                         sidebar::git_confirmation_dialog(
                             pending,
-                            self.sidebar_model.source_control.as_ref(),
+                            self.source_control_model(pending.key()),
                             pending.question().surface_id(),
                         )
                         .map(Message::Sidebar),
@@ -1837,5 +1837,108 @@ mod tests {
                 "a question asked: {asked}"
             );
         }
+    }
+
+    #[test]
+    fn git_confirmation_dialog_uses_secondary_worktree_branch_name() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = ProjectId::new();
+        let key_a = ActiveWorktreeKey {
+            project_id: project,
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/dir-a"),
+        };
+        let key_b = ActiveWorktreeKey {
+            project_id: project,
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/dir-b"),
+        };
+        let branch_snapshot = |branch: &str| crate::repository::RepositorySnapshot {
+            status: crate::repository::StatusSnapshot {
+                head: crate::repository::HeadState::Branch {
+                    name: branch.into(),
+                    oid: "ab".repeat(20),
+                },
+                ..Default::default()
+            },
+            files: crate::repository::WorkingFiles::default(),
+            remotes: Vec::new(),
+            local_refs: vec![crate::repository::LocalRefRecord {
+                name: crate::repository::ValidatedRefName::parse(format!("refs/heads/{branch}"))
+                    .unwrap(),
+                oid: crate::repository::Oid::parse_object("ab".repeat(20)).unwrap(),
+                upstream: None,
+                head: true,
+            }],
+            remote_refs: Vec::new(),
+            remote_heads: Vec::new(),
+            operation: None,
+            upstream_replaced: 0,
+            upstream_others: None,
+            created_base: None,
+        };
+        let snap_a = branch_snapshot("main");
+        let snap_b = branch_snapshot("feature-conflict");
+
+        app.sidebar_model = SidebarModel::ready(
+            sidebar::SidebarMode::Expanded,
+            vec![sidebar::SidebarProject::new(
+                project,
+                crate::repository::RepositoryId::new(),
+                "repo".into(),
+                PathBuf::from("/repo/.git"),
+                vec![
+                    sidebar::test_support::panel_worktree(&key_a, "main"),
+                    sidebar::test_support::panel_worktree(&key_b, "feature-conflict"),
+                ],
+                Vec::new(),
+            )],
+        );
+        let mut state = SidebarState::default();
+        assert!(state.sync_active_worktree(
+            &app.sidebar_model,
+            &sidebar::SidebarFocus::Repository {
+                worktree: key_a.canonical_path.clone(),
+            },
+        ));
+        app.sidebar_state = state;
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key_a.clone(), &snap_a));
+        app.inspector_sources.entries.insert(
+            key_b.clone(),
+            source_control_ui::SecondarySource {
+                model: SourceControlModel::ready(key_b.clone(), &snap_b),
+                generation: 1,
+                cancel: None,
+                dirty: false,
+            },
+        );
+        app.sidebar_state
+            .set_secondary_worktrees(HashSet::from([key_b.clone()]));
+
+        let path = RepoPath::parse("src/conflict.rs").unwrap();
+        app.sidebar_state
+            .apply(&SidebarAction::RequestStageConflictMarkers {
+                key: key_b,
+                selection: vec![crate::repository::PathSelection::new(path.clone())],
+                paths: vec![path],
+            });
+        let mut dialog = app
+            .render_modal_layer(ModalLayer::SidebarGitConfirmation)
+            .expect("secondary worktree conflict confirmation dialog renders");
+        let nodes = crate::app::tests::accessible_nodes(
+            &mut dialog,
+            &crate::app::tests::headless_renderer(),
+            iced::Size::new(900.0, 600.0),
+        );
+        let labels: Vec<String> = nodes
+            .iter()
+            .filter_map(|node| node.node().label().map(str::to_owned))
+            .collect();
+        assert!(
+            labels.iter().any(|label| {
+                label.contains("in feature-conflict still contains conflict markers")
+            }),
+            "confirmation dialog must name the secondary worktree's branch; saw {labels:?}"
+        );
     }
 }
