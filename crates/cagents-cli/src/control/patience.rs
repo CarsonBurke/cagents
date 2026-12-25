@@ -10,6 +10,13 @@ use cagents::control::REMOTE_HANDSHAKE_TIMEOUT;
 /// within about a minute, or longer where its chats are slow to close. After
 /// this nobody is likely to be bringing it back.
 const ABSENCE: Duration = Duration::from_secs(5 * 60);
+/// How long a change that may be asked again looks for the daemon that takes
+/// over. An update replaces it within about a minute, and the shells agents
+/// run commands in often end them after two.
+#[cfg(not(test))]
+const CHANGE: Duration = Duration::from_secs(90);
+#[cfg(test)]
+const CHANGE: Duration = Duration::from_secs(1);
 /// The pause before each attempt to reach the daemon that takes over.
 const RETRY: Duration = Duration::from_millis(500);
 
@@ -45,6 +52,15 @@ pub(super) fn patiently<T>(
         },
         question,
     )
+}
+
+/// [`patiently`] for a change the daemon makes once however often it is asked,
+/// as one with a key or an ID of its own.
+pub(super) fn repeating<T>(
+    client: &mut ControlClient,
+    change: impl FnMut(&mut ControlClient) -> Result<T, ControlError>,
+) -> Result<T, ControlError> {
+    patiently(client, Some(Instant::now() + CHANGE), change)
 }
 
 #[derive(Clone, Copy)]

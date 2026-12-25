@@ -40,6 +40,14 @@ impl Transport for Connection<'_> {
             })
             .map_err(request_error);
         }
+        // A session's command starts no daemon, so what a key keeps from
+        // happening twice is asked again of the one that takes over.
+        if self.context.scoped() && deadline.is_none() && has_key(&request) {
+            return super::patience::repeating(client, |client| {
+                client.command_before(authority.clone(), request.clone(), None)
+            })
+            .map_err(request_error);
+        }
         client
             .command_before(authority, request, deadline)
             .map_err(request_error)
@@ -52,6 +60,13 @@ impl Transport for Connection<'_> {
         let authority = self.context.authority.clone();
         super::agents::read_wait_mail(self.client()?, &authority, deadline).map_err(request_error)
     }
+}
+
+fn has_key(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Create { .. } | Request::Edit { .. } | Request::Run(_)
+    )
 }
 
 fn request_error(error: ControlError) -> AppError {

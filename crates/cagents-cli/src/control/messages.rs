@@ -25,11 +25,6 @@ fn read(message: MessageArgs) -> Result<String, AppError> {
     )
 }
 
-/// How long a send looks for the daemon that takes over from the one it was
-/// asking. An update replaces it within about a minute, and the shells agents
-/// run commands in often end them after two.
-const SEND_PATIENCE: Duration = Duration::from_secs(90);
-
 fn answer_lost(error: &ControlError) -> bool {
     error.is_connection_closed() || is_timeout_error(error)
 }
@@ -585,15 +580,11 @@ impl Mailbox {
         let authority = &self.authority;
         // Whether a daemon was asked and may have left the message unheard.
         let mut lost = false;
-        let sent = super::patience::patiently(
-            &mut self.client,
-            Some(Instant::now() + SEND_PATIENCE),
-            |client| {
-                let sent = client.send_once(authority.clone(), id, outgoing.clone());
-                lost |= sent.as_ref().is_err_and(answer_lost);
-                sent
-            },
-        );
+        let sent = super::patience::repeating(&mut self.client, |client| {
+            let sent = client.send_once(authority.clone(), id, outgoing.clone());
+            lost |= sent.as_ref().is_err_and(answer_lost);
+            sent
+        });
         match sent {
             // An older daemon took over: it can't tell whether the message is
             // there, and would leave a second one.
