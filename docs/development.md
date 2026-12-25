@@ -118,6 +118,19 @@ tests' own build reports for what it compiles; `check:host` covers the daemon's
 whole build. Both the task and the sentinel judge a warning with
 `scripts/cargo_warnings.py`.
 
+A `test:*` lane task says how many tests ran, right after them and
+before the closing Clippy step:
+
+```
+cargo-lane: 27 tests ran: 27 passed, 0 failed (0 ignored, 4210 filtered out)
+```
+
+It exits 1 when a test name matches nothing, or a `--test` target has no tests in
+that lane, though Cargo calls both a pass, and says which name it was:
+`cargo-lane: FAILED, no test ran: wrong:: matches none; …`. `test:lib` refuses
+such a name before it runs anything. Quote the count when you report a test run;
+a pipe such as `| tail` hides the exit status.
+
 The development runner (`mise run dev`) and `scripts/native-evidence build`,
 on the build host or in your checkout with `--remote`, run their three
 builds through `scripts/cargo-lane --allow-warnings`: the same rule for
