@@ -63,7 +63,11 @@ pub fn path_label<'a>(
 
 /// The card's heading: its icon, the path and the counts.
 const HEAD_HEIGHT: f32 = 28.0;
-/// The room above and below the hairline between two hunks' lines.
+/// The card's footer: how many lines were left out, or why the patch was not
+/// shown.
+const FOOTER_HEIGHT: f32 = LINE_HEIGHT + 2.0 * space::XXS;
+/// The room above and below the hairline between two hunks' lines, and above
+/// the hairline that sets the footer apart from the lines shown before it.
 const DIVIDER_GAP: f32 = space::XS;
 /// The largest patch read for its card while the card is drawn. Reading one
 /// counts every line it changes, which for a patch this size takes a few
@@ -566,12 +570,24 @@ pub struct File {
     pub patch_too_large: bool,
 }
 
-/// About how tall a card drawing `lines` lines under its heading, with
-/// `dividers` between hunks, is before it is first drawn.
-pub fn estimate(lines: usize, dividers: usize) -> f32 {
+/// About how tall a card drawing `lines` code lines under its heading, with
+/// `dividers` between hunks and an optional `footer` caption, is before it is
+/// first drawn.
+pub fn estimate(lines: usize, dividers: usize, footer: bool) -> f32 {
+    let footer_height = if footer {
+        FOOTER_HEIGHT
+            + if lines > 0 {
+                DIVIDER_GAP + design::BORDER_WIDTH
+            } else {
+                0.0
+            }
+    } else {
+        0.0
+    };
     HEAD_HEIGHT
         + lines as f32 * LINE_HEIGHT
         + dividers as f32 * (2.0 * DIVIDER_GAP + design::BORDER_WIDTH)
+        + footer_height
         + 2.0 * design::BORDER_WIDTH
 }
 
@@ -710,6 +726,9 @@ impl File {
             None
         };
         if let Some(caption) = footer {
+            if !self.lines.is_empty() {
+                rows.push(footer_divider());
+            }
             rows.push(
                 widget::container(
                     ui_controls::FadeText::caption(caption)
@@ -718,7 +737,13 @@ impl File {
                         )))
                         .width(Length::Fill),
                 )
-                .padding(iced::Padding::ZERO.left(MARKER_WIDTH + space::XS))
+                .padding(
+                    iced::Padding::ZERO
+                        .left(MARKER_WIDTH + space::XS)
+                        .right(space::S),
+                )
+                .height(FOOTER_HEIGHT)
+                .align_y(Alignment::Center)
                 .width(Length::Fill)
                 .into(),
             );
@@ -760,27 +785,40 @@ fn card<M: Clone + 'static>(
     }
 }
 
+/// A full-width hairline rule in the card's border tone.
+fn hairline<M: 'static>() -> Element<'static, M> {
+    widget::container(
+        widget::Space::new()
+            .width(Length::Fill)
+            .height(design::BORDER_WIDTH),
+    )
+    .width(Length::Fill)
+    .class(cosmic::theme::Container::custom(|theme| {
+        widget::container::Style {
+            background: Some(iced::Background::Color(design::hairline(theme))),
+            ..Default::default()
+        }
+    }))
+    .into()
+}
+
 /// What sets apart lines from different hunks or edits: a strip of the
 /// card's own surface across its tinted lines, with a hairline through it,
 /// since they lie elsewhere in the file.
 fn divider<M: 'static>() -> Element<'static, M> {
-    widget::container(
-        widget::container(
-            widget::Space::new()
-                .width(Length::Fill)
-                .height(design::BORDER_WIDTH),
-        )
+    widget::container(hairline())
+        .padding([DIVIDER_GAP, 0.0])
         .width(Length::Fill)
-        .class(cosmic::theme::Container::custom(|theme| {
-            widget::container::Style {
-                background: Some(iced::Background::Color(design::hairline(theme))),
-                ..Default::default()
-            }
-        })),
-    )
-    .padding([DIVIDER_GAP, 0.0])
-    .width(Length::Fill)
-    .into()
+        .into()
+}
+
+/// What sets the footer caption apart from the preview lines above it: room on
+/// the card's own surface below the last line, closed by a hairline rule.
+fn footer_divider<M: 'static>() -> Element<'static, M> {
+    widget::container(hairline())
+        .padding(iced::Padding::ZERO.top(DIVIDER_GAP))
+        .width(Length::Fill)
+        .into()
 }
 
 /// A changed line as `kind` draws it: its marker in the tone of what
@@ -1120,11 +1158,11 @@ mod tests {
                 .height
         };
         assert!(!Change::Deleted.shows_lines() && !Change::Discarded.shows_lines());
-        assert_eq!(height(Change::Deleted, 3449), estimate(0, 0));
-        assert_eq!(height(Change::Discarded, 3449), estimate(0, 0));
+        assert_eq!(height(Change::Deleted, 3449), estimate(0, 0, false));
+        assert_eq!(height(Change::Discarded, 3449), estimate(0, 0, false));
         assert_eq!(
             height(Change::Edited, 3449),
-            estimate(PREVIEW_LINES + 1, 0),
+            estimate(PREVIEW_LINES, 0, true),
             "an edit shows its first lines and counts the rest"
         );
     }
@@ -1181,24 +1219,112 @@ mod tests {
             patch_too_large: true,
         };
         assert!(edited.name().contains("Patch too large to show"));
-        assert_eq!(measure(&edited, 600.0), estimate(1, 0));
+        assert_eq!(measure(&edited, 600.0), estimate(0, 0, true));
         // Narrow viewports must stay single-line so virtualized scroll height
         // matches `estimate` without wrapping or clipping.
-        assert_eq!(measure(&edited, 180.0), estimate(1, 0));
+        assert_eq!(measure(&edited, 180.0), estimate(0, 0, true));
 
         let mixed = File {
             hidden: 12,
             ..edited.clone()
         };
-        assert_eq!(measure(&mixed, 180.0), estimate(1, 0));
+        assert_eq!(measure(&mixed, 180.0), estimate(0, 0, true));
 
         let deleted = File {
             change: Change::Deleted,
             ..edited.clone()
         };
         assert!(deleted.name().contains("Patch too large to show"));
-        assert_eq!(measure(&deleted, 600.0), estimate(0, 0));
-        assert_eq!(measure(&deleted, 180.0), estimate(0, 0));
+        assert_eq!(measure(&deleted, 600.0), estimate(0, 0, false));
+        assert_eq!(measure(&deleted, 180.0), estimate(0, 0, false));
+    }
+
+    #[test]
+    fn preview_card_with_footer_measures_to_its_exact_estimate() {
+        use cosmic::iced::advanced::{layout, widget::Tree};
+        let renderer = crate::tests::headless_renderer();
+        let measure = |file: &File, width: f32| {
+            let mut card = file.view::<()>(None, widget::Id::unique());
+            let mut tree = Tree::new(card.as_widget());
+            card.as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 4000.0)),
+                )
+                .size()
+                .height
+        };
+        let preview = Preview::read(&format!(
+            "@@ -0,0 +1,21 @@\n{}",
+            "+use example::auth::Refresher;\n".repeat(21)
+        ));
+        let lines: Vec<CardLine> = preview
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| CardLine::new(line.clone(), None, index))
+            .collect();
+        assert_eq!(lines.len(), PREVIEW_LINES);
+
+        let with_footer = File {
+            path: "tests/refresh_race.rs".into(),
+            full_path: None,
+            change: Change::Added,
+            counts: preview.counts,
+            lines,
+            hidden: preview.hidden(),
+            pending: false,
+            patch_too_large: false,
+        };
+        let without_footer = File {
+            hidden: 0,
+            ..with_footer.clone()
+        };
+        assert_eq!(
+            measure(&with_footer, 600.0),
+            estimate(PREVIEW_LINES, 0, true)
+        );
+        assert_eq!(
+            measure(&with_footer, 180.0),
+            estimate(PREVIEW_LINES, 0, true)
+        );
+        assert_eq!(
+            measure(&without_footer, 600.0),
+            estimate(PREVIEW_LINES, 0, false)
+        );
+        assert_eq!(
+            measure(&with_footer, 600.0) - measure(&without_footer, 600.0),
+            FOOTER_HEIGHT + DIVIDER_GAP + design::BORDER_WIDTH,
+            "a footer under code preview lines adds both the footer row and its hairline separator"
+        );
+
+        let multi_hunk_preview = Preview::read(
+            "@@ -1,2 +1,2 @@\n-let a = 1;\n+let a = 2;\n@@ -20,4 +20,4 @@\n-let b = 1;\n+let b = 2;\n-let c = 1;\n+let c = 2;\n",
+        );
+        let multi_hunk = File {
+            path: "src/auth.rs".into(),
+            full_path: None,
+            change: Change::Edited,
+            counts: multi_hunk_preview.counts,
+            lines: multi_hunk_preview
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(index, line)| CardLine::new(line.clone(), None, index))
+                .collect(),
+            hidden: multi_hunk_preview.hidden(),
+            pending: false,
+            patch_too_large: true,
+        };
+        assert_eq!(
+            measure(&multi_hunk, 600.0),
+            estimate(PREVIEW_LINES, 1, true)
+        );
+        assert_eq!(
+            measure(&multi_hunk, 180.0),
+            estimate(PREVIEW_LINES, 1, true)
+        );
     }
 
     #[test]
