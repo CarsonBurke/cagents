@@ -3720,7 +3720,7 @@ pub(crate) struct GraphQlRead {
 
 /// The data of a GraphQL envelope whose errors all say a nested object is
 /// missing: each is `NOT_FOUND` at a path whose parent object was found. A
-/// missing top-level object, such as a renamed or inaccessible repository,
+/// missing top-level object, such as a deleted or inaccessible repository,
 /// stays a failure unless `repository_may_be_missing` and it is the
 /// `repository`.
 fn not_found_data(output: &[u8], repository_may_be_missing: bool) -> Option<serde_json::Value> {

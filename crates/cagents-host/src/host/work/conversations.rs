@@ -549,7 +549,7 @@ pub(super) struct Described {
     pub(super) finished_at_unix_ms: Option<u64>,
     /// Why GitHub could not be asked just now. Without a reason, having no
     /// `pull_request` means that GitHub shows none, which it also says of a
-    /// repository that was renamed or that this account can't see.
+    /// repository that was deleted or that this account can't see.
     pub(super) error: Option<String>,
 }
 

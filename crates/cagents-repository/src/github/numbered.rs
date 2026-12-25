@@ -340,6 +340,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let Some(found) = data.get_mut("repository").filter(|found| !found.is_null()) else {
             return Ok(numbers.iter().map(|_| Numbered::Missing).collect());
         };
+        // GitHub also answers under a renamed repository's old name, with
+        // addresses under its new one.
+        let current = found
+            .get("nameWithOwner")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|name| name.split_once('/'))
+            .and_then(|(owner, name)| {
+                GitHubRepoKey::new(repository.host.as_str(), repository.port, owner, name).ok()
+            })
+            .unwrap_or_else(|| repository.clone());
         Ok(names
             .iter()
             .zip(numbers)
@@ -360,7 +370,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                         {
                             tracing::debug!(target: "cagents::github::numbered", %error, number, "further checks could not be read");
                         }
-                        decode_numbered(node, repository, number, checks)
+                        decode_numbered(node, &current, number, checks)
                     }
                     None => Numbered::Unanswered,
                 }
@@ -423,7 +433,7 @@ fn numbered_query(numbers: usize, checks: bool) -> String {
         ));
     }
     format!(
-        "query CagentsNumbered($owner:String!,$name:String!{parameters}){{rateLimit{{cost}} repository(owner:$owner,name:$name){{{objects}}}}}"
+        "query CagentsNumbered($owner:String!,$name:String!{parameters}){{rateLimit{{cost}} repository(owner:$owner,name:$name){{nameWithOwner{objects}}}}}"
     )
 }
 
@@ -597,6 +607,52 @@ mod tests {
             }
         }
         assert_eq!(queries[2].matches(":issueOrPullRequest(").count(), 20);
+    }
+
+    /// A link written before a repository was renamed still names its pull
+    /// request, whose address GitHub gives under the new name.
+    #[test]
+    fn a_number_under_a_renamed_repositorys_old_name_is_read() {
+        struct Renamed;
+        impl ProcessExecutor for Renamed {
+            fn execute(
+                &self,
+                _: &CommandSpec,
+                _: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                let at = |number, repository: &str| {
+                    let mut pull = pull_request(number, "OPEN");
+                    pull["url"] = format!("https://github.com/{repository}/pull/{number}").into();
+                    pull
+                };
+                let body = serde_json::json!({"data": {"repository": {
+                    "nameWithOwner": "new-owner/new-repo",
+                    "p0": at(1, "new-owner/new-repo"),
+                    "p1": at(2, "someone/else"),
+                }}});
+                Ok(ProcessOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    signal: None,
+                    stdout: body.to_string().into_bytes(),
+                    stderr: vec![],
+                })
+            }
+        }
+        let service = GitHubService::new("gh", Arc::new(Renamed));
+        for checks in [false, true] {
+            let (answers, failure) = service.read_numbered(
+                &repository(),
+                &[1, 2],
+                checks,
+                TIMEOUT,
+                &CancellationToken::new(),
+            );
+            assert!(failure.is_none(), "{failure:?}");
+            assert_eq!(number(&answers[0]), Some(1), "{:?}", answers[0]);
+            // Another repository's answer is still no answer.
+            assert_eq!(answers[1], Numbered::Unanswered);
+        }
     }
 
     #[test]
