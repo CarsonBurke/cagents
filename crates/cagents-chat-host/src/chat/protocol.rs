@@ -83,6 +83,14 @@ pub fn prune_saved_transcripts<G>(
     transcripts.and_then(|status| outcomes.map(|()| status))
 }
 
+/// Has this test binary keep what it saves beside a conversation where the
+/// product does, and so where a helper it starts does. For a test that runs
+/// alone in its process, with a data directory of its own.
+#[cfg(any(test, feature = "test-support"))]
+pub fn save_facts_in_this_test() {
+    saved::IN_THIS_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The stops updates made, which their providers record as they would the
 /// person's own.
 fn turns_stopped_by_updates() -> HashSet<String> {
