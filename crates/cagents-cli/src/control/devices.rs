@@ -256,12 +256,14 @@ fn update(name: &str, run: Run) -> Result<CommandOutput, AppError> {
             Step::Sending { read, total } => {
                 let percent = read.saturating_mul(100) / total.max(1);
                 if terminal {
-                    eprint!("\rSending cagents {version} to {name}: {percent}%");
-                    if percent >= 100 {
-                        eprintln!();
-                    }
+                    let end = if percent >= 100 { "\n" } else { "" };
+                    say(format_args!(
+                        "\rSending cagents {version} to {name}: {percent}%{end}"
+                    ));
                 } else if reported_tenth.replace(percent / 10) != Some(percent / 10) {
-                    eprintln!("Sending cagents {version} to {name}: {percent}%");
+                    say(format_args!(
+                        "Sending cagents {version} to {name}: {percent}%\n"
+                    ));
                 }
                 return;
             }
@@ -279,7 +281,7 @@ fn update(name: &str, run: Run) -> Result<CommandOutput, AppError> {
                 text.to_owned()
             }
         };
-        eprintln!("{line}");
+        say(format_args!("{line}\n"));
     };
     let outcome = match run {
         Run::Update(options) => provision::update(&device, options, &mut progress),
@@ -332,6 +334,16 @@ fn update(name: &str, run: Run) -> Result<CommandOutput, AppError> {
         }),
         human,
     })
+}
+
+/// Writes progress, which an update outlives: whoever read it may have gone,
+/// and the device must still be left in order.
+fn say(progress: std::fmt::Arguments) {
+    write_or_drop(io::stderr().lock(), progress);
+}
+
+fn write_or_drop(mut to: impl io::Write, text: std::fmt::Arguments) {
+    let _ = to.write_fmt(text).and_then(|()| to.flush());
 }
 
 /// An update whose end isn't known is a kind of its own, with what a later
@@ -548,6 +560,16 @@ mod tests {
         let fresh = link_peer(&links, "devx");
         assert!(links.iter().all(|link| link.peer != fresh));
         assert_ne!(fresh, link_peer(&links, "devx"));
+    }
+
+    #[test]
+    fn progress_nobody_reads_is_dropped() {
+        let (reader, writer) = io::pipe().unwrap();
+        write_or_drop(&writer, format_args!("Sending: 20%\n"));
+        drop(reader);
+        for percent in [30, 100] {
+            write_or_drop(&writer, format_args!("Sending: {percent}%\n"));
+        }
     }
 
     #[test]
