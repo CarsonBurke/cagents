@@ -1990,6 +1990,7 @@ impl Application for Cagents {
             .restore_unread_updates(app.durable.agent_updates.clone());
         app.restore_unsent_text(app.durable.unsent_text.clone());
         app.restore_carets();
+        app.restore_owed_to_devices();
         app.sidebar_model
             .apply_project_order(&app.durable.project_order);
         app.sidebar_state
