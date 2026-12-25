@@ -1902,10 +1902,10 @@ impl Cagents {
                 .iter()
                 .find(|card| card.existence.is_open() && card_session(card) == Some(session))
         };
-        if let (Some(activation), Some(card)) = (&managed, existing) {
-            if !activation.runs_in(card) {
-                return Task::none();
-            }
+        if let (Some(activation), Some(card)) = (&managed, existing)
+            && !activation.runs_in(card)
+        {
+            return Task::none();
         }
         let existing = existing.map(|card| card.id);
         if let Some(activation) = &managed
