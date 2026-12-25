@@ -89,6 +89,8 @@ pub(super) struct State {
     moved: Arc<AtomicBool>,
     /// See [`State::moves`].
     moves: Arc<AtomicU64>,
+    /// How many of those were only that the chat went out of sight.
+    leaves: u64,
     /// See [`State::trip`].
     trips: Arc<AtomicU64>,
     /// How large the transcript was when last drawn with Find open, and how
@@ -205,6 +207,15 @@ impl State {
     /// Counts one more of [`Self::moves`].
     pub(super) fn reader_moved(&self) {
         self.moves.fetch_add(1, Ordering::AcqRel);
+    }
+    /// The chat goes out of the reader's sight.
+    pub(super) fn reader_left(&mut self) {
+        self.reader_moved();
+        self.leaves += 1;
+    }
+    /// How many of [`Self::moves`] they made with the chat before them.
+    pub(super) fn moves_in_sight(&self) -> u64 {
+        self.moves() - self.leaves
     }
     /// Nothing is looked for any more. A reader who was going to no match goes
     /// on to wherever else they are going.
