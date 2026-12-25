@@ -1690,6 +1690,20 @@ impl Editor {
         if let Some(task) = self.block_close_if_carrying_edits(None) {
             return task;
         }
+        // A save that began since the close was asked for counts as a file
+        // change below. It only has to land, and settling it comes back here.
+        let saving: Vec<CardId> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.runtime.is_saving())
+            .map(|tab| tab.id)
+            .collect();
+        for id in saving {
+            if let Some(save) = self.close_after_save(id) {
+                self.decline_pending_launches();
+                return save;
+            }
+        }
         if self.note_operation_recovery_close_blocked() {
             self.push_notice(
                 "A file change hasn’t finished, so this window stays open. What it needs is at the top of the window.".into(),
@@ -2316,6 +2330,37 @@ impl Editor {
             .map_err(|error| error.to_string())
             .and_then(|result| result.map_err(|error| error.to_string()));
             Message::Mutation(id, result)
+        })
+    }
+
+    pub(super) fn resolve_conflict(
+        &mut self,
+        id: CardId,
+        shown: &cagents::repository::ShownConflict,
+        keep: cagents::repository::ConflictSide,
+    ) -> Task<Message> {
+        let Some(request) = self
+            .tab(id)
+            .and_then(|tab| tab.runtime.conflict_resolution(shown, keep))
+        else {
+            return Task::none();
+        };
+        if self
+            .begin_mutation(id, MutationKind::ResolveConflict)
+            .is_none()
+        {
+            return Task::none();
+        }
+        cosmic::task::future(async move {
+            let paths = vec![request.path.clone()];
+            let result = tokio::task::spawn_blocking(move || {
+                Index::new(&changing_git())
+                    .resolve_conflict(&request, &CancellationToken::default())
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| error.to_string()));
+            Message::Discarded(id, paths, result)
         })
     }
 

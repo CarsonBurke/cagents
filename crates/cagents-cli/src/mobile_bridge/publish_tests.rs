@@ -170,6 +170,7 @@ impl Repository for Desk {
             RepositoryRequest::GitHub { .. } => Ok(RepositoryReply::GitHub(GitHubRead {
                 availability: self.github.clone(),
                 head_repositories: Vec::new(),
+                remotes: None,
             })),
             RepositoryRequest::CommitFiles {
                 worktree,
@@ -288,6 +289,7 @@ impl Change for Desk {
                 failure.stderr = said.into();
                 RepositoryReply::PullRequestCreated(Ok(PullRequestCreationOutcome::NotCreated {
                     failure,
+                    existing: None,
                 }))
             }
             RepositoryRequest::CreatePullRequest { request, .. } => {

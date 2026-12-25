@@ -24,6 +24,8 @@ use super::*;
 use iced::advanced::image::Id;
 use std::time::Instant;
 
+mod sight;
+
 /// Decoded previews a conversation keeps. The least recently seen beyond
 /// these give their pixels back and are decoded again if they are reached.
 const READY: usize = 24;
@@ -145,6 +147,8 @@ struct Entry {
     /// A check of a shown preview or failure is in flight.
     checking: bool,
     used: u64,
+    /// The last redraw that found it in sight, as [`Store::frame`] counts them.
+    seen: u64,
     /// Changes when the image must be asked for again wherever it is drawn,
     /// so a mark already near the viewport asks once more.
     sight: u64,
@@ -171,6 +175,13 @@ struct Store {
     /// Changes whenever what any image draws changes.
     version: u64,
     tick: u64,
+    /// How often the transcript was redrawn.
+    frame: u64,
+    /// The pictures waiting for memory.
+    short: Vec<sight::Short>,
+    /// A picture somewhere, in a viewer or in any pane, lacks memory that one
+    /// here could give it once out of sight.
+    wanted: bool,
     /// The conversation was hidden when last synced.
     hidden: bool,
     /// Device images waiting to be asked about together.
@@ -194,6 +205,7 @@ impl Store {
                 attempt: 0,
                 checking: false,
                 used: 0,
+                seen: 0,
                 sight: 0,
                 stale: false,
                 unstamped: false,
@@ -255,7 +267,7 @@ fn unanswered(entry: &mut Entry) {
 /// What an image needs once a worker's answer is recorded.
 enum Next {
     Nothing,
-    /// To load again once memory another preview holds is given back.
+    /// To load once memory other pictures hold is given back.
     Wait(Pressure),
     /// To be looked at again after [`RETRY`], should it still be in view.
     Recheck,
@@ -336,6 +348,7 @@ impl Figures {
             store.origin = Some(origin);
             if forget {
                 store.probes.clear();
+                store.short.clear();
                 for entry in store.entries.values_mut() {
                     entry.state = State::Unseen { size: None };
                     unanswered(entry);
@@ -346,6 +359,7 @@ impl Figures {
         let hidden = std::mem::replace(&mut store.hidden, !visible);
         if !visible {
             store.probes.clear();
+            store.short.clear();
             // Pixels are given back, and a load in flight or waiting for
             // memory is dropped: each is asked for again once it is seen,
             // as is an image that could not be shown, whose look again
@@ -463,9 +477,14 @@ impl Figures {
     fn begin(&self, id: u64, child: bool, remote: bool) -> Option<Request> {
         let mut store = self.store();
         store.tick += 1;
-        let tick = store.tick;
+        let (tick, frame) = (store.tick, store.frame);
         let entry = store.entries.get_mut(&id)?;
         if entry.key.child != child {
+            return None;
+        }
+        // The memory it waited for is free, but it has left sight since.
+        if matches!(entry.state, State::Waiting { .. }) && entry.seen != frame {
+            store.wait_ends(id);
             return None;
         }
         entry.used = tick;
@@ -522,16 +541,19 @@ impl Figures {
             State::Ready { .. } | State::Failed { .. } => return None,
         };
         entry.attempt = entry.attempt.wrapping_add(1);
-        Some(Request {
+        let request = Request {
             url: entry.key.url.clone(),
             attempt: entry.attempt,
             known,
-        })
+        };
+        store.waits_no_more(id);
+        Some(request)
     }
 
     /// Records a worker's answer, and says what the image needs next.
     fn complete(&self, id: u64, attempt: u64, outcome: Outcome) -> Next {
         let mut store = self.store();
+        let frame = store.frame;
         let Some(entry) = store.entries.get_mut(&id) else {
             return Next::Nothing;
         };
@@ -588,13 +610,18 @@ impl Figures {
             // A preview already shown stays while the newer file waits for
             // memory; it is checked again the next time it is seen.
             Outcome::Deferred(_) if checking => false,
+            Outcome::Deferred(_) if entry.seen != frame => {
+                store.wait_ends(id);
+                return Next::Nothing;
+            }
             Outcome::Deferred(pressure) => {
-                let size = match entry.state {
-                    State::Loading { size } | State::Waiting { size } => size,
-                    _ => None,
-                };
-                entry.state = State::Waiting { size };
-                store.changed();
+                if let State::Loading { size } = entry.state {
+                    entry.state = State::Waiting { size };
+                    store.changed();
+                }
+                if pressure.retained() {
+                    store.wait(id, pressure.clone());
+                }
                 return Next::Wait(pressure);
             }
         };
@@ -1103,6 +1130,8 @@ pub(in crate::app::chat_ui) fn complete(
     // A conversation hidden while its image was read keeps no pixels and
     // waits for nothing; it asks again once it is shown.
     sync(runtime);
+    // It may have joined the pictures an open viewer steps through, or left.
+    super::sync_answer_viewer(runtime);
     if !runtime.visible.load(Ordering::Relaxed) {
         return Task::none();
     }
@@ -1110,8 +1139,13 @@ pub(in crate::app::chat_ui) fn complete(
     match next {
         Next::Nothing => Task::none(),
         Next::Wait(pressure) => cosmic::task::future(async move {
-            pressure.available().await;
-            action(Action::LoadFigure(target, id))
+            action(match pressure.freed().await {
+                Ok(()) => Action::LoadFigure(target, id),
+                // Not enough yet: it asks for more, if still in sight.
+                Err(pressure) => {
+                    Action::FigureLoaded(target, id, attempt, Outcome::Deferred(pressure))
+                }
+            })
         }),
         Next::Recheck => cosmic::task::future(async move {
             tokio::time::sleep(RETRY).await;
@@ -1280,7 +1314,7 @@ impl Shared {
         let id = store.id(key);
         let entry = store.entries.get_mut(&id).expect("the image's entry");
         entry.mentioned |= new;
-        sighted(target, id, entry.sight)
+        sighted(&self.figures, target, id, entry.sight)
     }
 
     /// Shows image `url` as one of `size` pixels.
@@ -1341,18 +1375,20 @@ impl Shared {
         let open = Command::Open {
             answer: self.answer,
         };
-        let mark = || sighted(target, id, sight);
+        let mark = || sighted(&self.figures, target, id, sight);
         let line = |glyph, tip: Option<String>, note| {
             line(url, glyph, name.clone(), tip, note, target, id, kind)
         };
         match (kind, shown) {
             (Kind::Local | Kind::Committed, Shown::Ready(handle, changed)) => {
                 let image = handle.id();
-                let preview = widget::button::custom(super::preview::image(handle))
-                    .class(crate::ui_controls::control_style(false, None))
-                    .padding(0)
-                    .name(name.clone())
-                    .on_press(action(Action::Figure(target, id, open)));
+                let preview = crate::interaction::a11y_target(
+                    widget::button::custom(super::preview::image(handle))
+                        .class(crate::ui_controls::control_style(false, None))
+                        .padding(0)
+                        .name(name.clone())
+                        .on_press(action(Action::Figure(target, id, open))),
+                );
                 let preview = crate::interaction::context_menu_lazy(
                     crate::interaction::tooltip(preview, name.clone()),
                     move || {
@@ -1391,12 +1427,16 @@ impl Shared {
                 // room, including its sensor's pixel, without asking early.
                 widget::column::with_children(vec![
                     super::preview::room(width, height),
-                    iced::widget::Space::new().width(1).height(1).into(),
+                    self.figures.mark(id),
                 ])
                 .into()
             }
             (Kind::Local | Kind::Committed, Shown::Waiting(None)) => {
-                line(Icon::Image, None, Some("Waiting for image memory…"))
+                widget::column::with_children(vec![
+                    line(Icon::Image, None, Some("Waiting for image memory…")),
+                    self.figures.mark(id),
+                ])
+                .into()
             }
             // One the repository doesn't hold is a web image.
             (Kind::Committed, Shown::Failed(Reason::Unavailable | Reason::Elsewhere, _)) => {
@@ -1468,8 +1508,8 @@ enum Shown {
 /// wherever it is drawn when `sight` changes. A row is told of a redraw only
 /// where it meets the viewport, so the mark is a pixel square rather than
 /// empty.
-fn sighted(target: Target, id: u64, sight: u64) -> Element<'static, Message> {
-    iced::widget::sensor(iced::widget::Space::new().width(1).height(1))
+fn sighted(figures: &Figures, target: Target, id: u64, sight: u64) -> Element<'static, Message> {
+    iced::widget::sensor(figures.mark(id))
         .key((id, sight))
         .anticipate(ANTICIPATE)
         .on_show(move |_| action(Action::LoadFigure(target, id)))
@@ -1545,11 +1585,118 @@ fn viewer_entry(url: &str, origin: &Origin) -> Option<super::Entry> {
     }
 }
 
-/// The viewer over the pictures the message `answer` names shows, in reading
-/// order, opened at `url`, which `handle` holds. Pictures that can't be shown
-/// are left out, as is one only linked or named until it is known to be there.
-/// Without that message's own text, as for one agents sent each other, `url`
-/// opens alone.
+/// The message whose pictures a viewer steps through, so that one which joins
+/// them while it is open can be stepped to.
+#[derive(Default)]
+pub(super) struct Answer {
+    /// The previews the transcript draws the pictures from. One browsed to is
+    /// taken from there when it is, rather than read again.
+    figures: Figures,
+    /// What the transcript keeps the message under, and the message as last
+    /// seen there; none where it has no text of its own, as for one agents
+    /// sent each other.
+    key: String,
+    item: Option<Arc<chat::Item>>,
+    /// The pictures it showed then.
+    pictures: Vec<markdown::Uri>,
+}
+
+impl Answer {
+    fn saw(&mut self, key: &str, cached: &CachedItem, pictures: Vec<markdown::Uri>) {
+        if self.key != key {
+            key.clone_into(&mut self.key);
+        }
+        self.item.clone_from(&cached.item);
+        self.pictures = pictures;
+    }
+
+    /// The pixels the transcript now draws of the picture `source` reads.
+    pub(super) fn drawn(&self, source: &ViewerSource) -> Option<iced::widget::image::Handle> {
+        self.figures.drawn(source)
+    }
+
+    /// The viewer's entries for the pictures the message shows now, without
+    /// their pixels, once those are others than it last showed. None while
+    /// its text is still being prepared.
+    pub(super) fn refreshed(&mut self, runtime: &Runtime) -> Option<Vec<super::Entry>> {
+        let (key, cached) = self.message(runtime)?;
+        let origin = Origin::of(runtime);
+        let pictures = pictures(&runtime.figures.shared(origin.child), cached);
+        if pictures.is_empty() {
+            return None;
+        }
+        let entries = (pictures != self.pictures).then(|| viewer_entries(&pictures, &origin));
+        self.saw(key, cached, pictures);
+        entries
+    }
+
+    /// The message as `runtime` keeps it now. A finished message can be kept
+    /// under another ID than while it was written; it is then the one that
+    /// has the text it had, or goes on from it.
+    fn message<'a>(&self, runtime: &'a Runtime) -> Option<(&'a str, &'a CachedItem)> {
+        let was = self.item.as_ref()?;
+        let items = runtime.active_items()?;
+        // What it was kept under can outlast it, so the transcript is asked.
+        let listed = items.iter().find(|item| {
+            runtime.cache_key(item) == self.key && CachedItem::prose(&item.content).is_some()
+        });
+        let item = match listed {
+            Some(item) => item,
+            None => {
+                let text = CachedItem::prose(&was.content)?.trim_end();
+                items
+                    .iter()
+                    .filter(|item| item.role == was.role)
+                    .filter_map(|item| {
+                        let rest = CachedItem::prose(&item.content)?.strip_prefix(text)?;
+                        Some((item, rest.trim_end().is_empty()))
+                    })
+                    // The last of those with the same text, else the newest.
+                    .max_by_key(|(_, same)| *same)?
+                    .0
+            }
+        };
+        runtime
+            .presentation_cache()
+            .get_key_value(runtime.cache_key(item))
+            .map(|(key, cached)| (key.as_str(), cached))
+    }
+}
+
+/// The pictures the message `cached` prepares shows, in reading order,
+/// without those that can't be shown, or are only linked or named and not
+/// known to be there.
+fn pictures(shared: &Shared, cached: &CachedItem) -> Vec<markdown::Uri> {
+    cached
+        .markdown
+        .pictures()
+        .into_iter()
+        .filter(|(url, place)| match shared.look(url) {
+            Look::Picture(_) => true,
+            Look::Coming => *place == markdown::Place::Written,
+            Look::Absent => false,
+        })
+        .map(|(url, _)| url.clone())
+        .collect()
+}
+
+/// The viewer's entries for `pictures`, without their pixels. One shown twice
+/// is stepped through once.
+fn viewer_entries(pictures: &[markdown::Uri], origin: &Origin) -> Vec<super::Entry> {
+    let mut entries: Vec<super::Entry> = Vec::with_capacity(pictures.len());
+    for url in pictures {
+        if let Some(entry) = viewer_entry(url, origin)
+            && entries.iter().all(|known| known.path != entry.path)
+        {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+/// The viewer over the pictures the message `answer` names shows, opened at
+/// `url`, which `handle` holds. Without that message's own text, as for one
+/// agents sent each other, `url` opens alone.
 fn gallery(
     runtime: &Runtime,
     answer: u64,
@@ -1558,28 +1705,19 @@ fn gallery(
 ) -> Option<Gallery> {
     let origin = Origin::of(runtime);
     let pressed = viewer_entry(url, &origin)?;
-    let shared = runtime.figures.shared(origin.child);
-    let pictures = runtime
+    let mut message = Answer {
+        figures: runtime.figures.clone(),
+        ..Answer::default()
+    };
+    if let Some((key, cached)) = runtime
         .presentation_cache()
         .iter()
         .find(|(key, _)| answer_id(key) == answer)
-        .map(|(_, cached)| cached.markdown.pictures())
-        .unwrap_or_default();
-    let mut entries: Vec<super::Entry> = Vec::with_capacity(pictures.len());
-    for (url, place) in pictures {
-        let shown = match shared.look(url) {
-            Look::Picture(_) => true,
-            Look::Coming => place == markdown::Place::Written,
-            Look::Absent => false,
-        };
-        // One shown twice is stepped through once.
-        if shown
-            && let Some(entry) = viewer_entry(url, &origin)
-            && entries.iter().all(|known| known.path != entry.path)
-        {
-            entries.push(entry);
-        }
+    {
+        let shown = pictures(&runtime.figures.shared(origin.child), cached);
+        message.saw(key, cached, shown);
     }
+    let mut entries = viewer_entries(&message.pictures, &origin);
     let selected = entries.iter().position(|entry| entry.path == pressed.path);
     let selected = selected.unwrap_or_else(|| {
         entries = vec![pressed];
@@ -1587,7 +1725,7 @@ fn gallery(
     });
     Some(Gallery::answer(
         runtime.selected_subagent.clone(),
-        runtime.figures.clone(),
+        message,
         &origin,
         entries,
         selected,
@@ -1618,8 +1756,8 @@ impl Cagents {
                 let opened = ready.and_then(|(handle, _)| gallery(runtime, answer, &url, handle));
                 match opened {
                     Some(opened) => {
-                        runtime.show_image(opened, crate::interaction::key_pressed_control());
-                        self.focus_image_viewer(target)
+                        let opener = crate::interaction::key_pressed_control();
+                        self.open_image_viewer(target, opened, opener)
                     }
                     None => self.figure_command(target, id, Command::OpenSource),
                 }

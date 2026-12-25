@@ -55,7 +55,7 @@ fn physical_memory() -> Option<u64> {
 }
 
 /// A run that holds a slot, by its agent and state. An interrupted run holds
-/// its slot until its agent is closed, since its effects are unknown.
+/// its slot until its agent is closed, unless its process is known to be gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Holder {
     pub agent: AgentId,
@@ -108,7 +108,7 @@ const MORE: &str = " and ";
 /// other callers' runs, which it never names.
 const MORE_YOURS: &str = " more";
 const MORE_OTHERS: &str = " held by other callers";
-const ADVICE: &str = ". Nothing was started; retry once a run finishes or an agent is closed. An interrupted run keeps its slot until its agent is closed.";
+const ADVICE: &str = ". Nothing was started; retry once a run finishes or an agent is closed. An interrupted run whose process may still be running keeps its slot until its agent is closed.";
 
 impl fmt::Display for LimitReached {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

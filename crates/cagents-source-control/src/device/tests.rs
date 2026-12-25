@@ -585,6 +585,7 @@ fn a_device_reads_github_through_its_checkouts_remotes() {
                 root,
                 GitHubRepoKey::new("github.com", None, "o", "r").unwrap()
             )],
+            remotes: Some(vec!["fork".into()]),
         })
     );
 }

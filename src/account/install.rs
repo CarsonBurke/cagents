@@ -37,6 +37,19 @@ pub fn name(provider: Provider) -> &'static str {
     }
 }
 
+/// Why no agent of `provider` starts on a computer without its CLI, and what
+/// to do about it. Installing is the person's to do or to ask for, and an
+/// agent may be the one reading.
+#[cfg(feature = "host")]
+pub fn refusal(provider: Provider) -> String {
+    format!(
+        "{}, so no agent was started. A person can install it under Accounts in cagents, or with `{}`; {} says more.",
+        crate::new_agents::Unavailable::NotInstalled.reason(provider),
+        command(provider),
+        page(provider),
+    )
+}
+
 /// What `/bin/sh` runs: the command, shown first as a person would type it.
 /// [`login_script`] says why it holds no single quote.
 fn script(provider: Provider) -> String {

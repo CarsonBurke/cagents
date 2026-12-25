@@ -8,17 +8,7 @@ pub(super) fn restore(
     project: Option<PathBuf>,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    if context.hosted_agent() {
-        return Err(AppError::new(
-            "work_restore_user_only",
-            format!(
-                "Only the person can bring back a removed worktree. Ask them to run `{} work restore {}`",
-                super::super::format::program(),
-                super::super::format::shell_word(name),
-            ),
-        ));
-    }
-    let mut daemon = Daemon::connect(context, false)?;
+    let mut daemon = Daemon::connect_to_change(context)?;
     // The name says which project it is in, wherever this runs.
     let scope = match project {
         Some(project) => daemon.scope(Some(project))?,
@@ -63,7 +53,7 @@ pub(super) fn restore(
         Ok(None) => {
             return Err(AppError::new(
                 "unsupported",
-                "The running background service is older than this command. Restart cagents to update it",
+                older_service("The running background service is older than this command."),
             ));
         }
         Err(error) => return Err(unanswered(error)),
@@ -77,11 +67,12 @@ pub(super) fn restore(
 
 /// A restore's failed request. Without an answer it may still be running.
 fn unanswered(error: ControlError) -> AppError {
-    if matches!(error, ControlError::ReplyTimeout { .. }) || error.is_connection_closed() {
+    if error.may_have_been_carried_out() {
         AppError::new(
             "work_restore_unanswered",
             format!(
-                "{error}. The worktree may still come back. Look in its folder before you try again; the snapshot stays"
+                "{}. The worktree may still come back. Look in its folder before you try again; the snapshot stays",
+                error.told()
             ),
         )
     } else {

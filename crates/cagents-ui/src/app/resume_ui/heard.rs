@@ -9,7 +9,7 @@ use super::*;
 use cagents_conversation_history::{
     remote::{self, Unheard},
     search::Told,
-    wire::{Heard, Messages, Passage},
+    wire::{Heard, Messages, Passage, much_left},
 };
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
@@ -27,9 +27,6 @@ const LATEST: u32 = 16;
 const REST: u32 = 4;
 /// How soon it is asked again when it couldn't look through everything.
 const LATER: Duration = Duration::from_secs(60);
-/// Transcripts still to be read that aren't worth telling of: the chats at
-/// work always have something new.
-const FEW: usize = 10;
 
 pub type Answer = Result<Messages, Unheard>;
 
@@ -84,14 +81,19 @@ impl Listening {
         self.waiting || self.reading.is_some() || self.failures > 0
     }
 
+    /// Whether a daemon search is actively in flight or still reading
+    /// transcripts, excluding retries after a failure.
+    pub(super) fn searching(&self) -> bool {
+        self.waiting || self.reading.is_some()
+    }
+
     /// How much of what was said has been read, while much isn't.
     pub(super) fn progress(&self) -> Option<String> {
         let (read, total) = self.reading?;
-        let Some(percent) = (read * 100).checked_div(total) else {
-            return Some("still reading chats".to_owned());
-        };
-        (total.saturating_sub(read) > FEW.max(total / 100))
-            .then(|| format!("still reading chats, {percent}%"))
+        much_left(read, total).then(|| match (read * 100).checked_div(total) {
+            Some(percent) => format!("still reading chats, {percent}%"),
+            None => "still reading chats".to_owned(),
+        })
     }
 
     /// Why what was said wasn't all searched, for the reader.
@@ -99,16 +101,12 @@ impl Listening {
         if self.partly {
             return Some("Some messages couldn't be searched, so chats may be missing.".into());
         }
-        let only = "Only titles and excerpts were searched.";
         Some(match self.unheard? {
             Unheard::Failed => "Messages couldn't be searched just now. Trying again…".to_owned(),
-            Unheard::Outdated => match crate::device::selected() {
-                Some(device) => format!(
-                    "{only} Update cagents on {} to search every message.",
-                    device.name
-                ),
-                None => format!("{only} Restart cagents to search every message."),
-            },
+            Unheard::Outdated => format!(
+                "Only titles and excerpts were searched. {}",
+                crate::device_service::selected_outdated("can't search every message")
+            ),
         })
     }
 
@@ -184,7 +182,9 @@ impl Listening {
 impl State {
     /// Notes since when the first row is the one listed first.
     pub(super) fn note_top(&mut self) {
-        let top = self.row_at(0).map(|row| row.card);
+        let top = (!self.awaits_returning())
+            .then(|| self.row_at(0).map(|row| row.card))
+            .flatten();
         if self.top.map(|(card, _)| card) != top {
             self.top = top.map(|card| (card, Instant::now()));
         }
@@ -192,11 +192,11 @@ impl State {
 
     /// Before a search finds more: once the reader can have looked at the
     /// list, the row they see highlighted is their choice, the one Enter
-    /// opens, unless it only has the letters of what they typed. Until then
-    /// the best is on top.
+    /// opens, unless it only has the letters of what they typed, or they chose
+    /// another in the window's last process. Until then the best is on top.
     pub(super) fn keep_highlight(&mut self) {
         let query = Query::new(&self.query);
-        if self.selected.is_some() || query.text().is_empty() {
+        if self.selected.is_some() || self.awaits_returning() || query.text().is_empty() {
             return;
         }
         let listening = &self.listening;
@@ -208,7 +208,7 @@ impl State {
                 query.fit_told(&row.keys, listening.told(row, &query)) != Some(Fit::Loose)
             })
         {
-            self.selected = Some(self.selected_index());
+            self.selected = self.selected_index();
         }
     }
 }
@@ -268,10 +268,15 @@ impl Cagents {
         let selected = state.selection_to_keep();
         state.listening.take(&query, answer);
         let again = state.listening.again();
-        self.resume_rows_changed(selected);
-        match again.filter(|_| searching) {
+        let revealed = self.resume_rows_changed(selected);
+        let next = match again.filter(|_| searching) {
             Some(after) => self.ask_what_was_said(&query, after),
             None => Task::none(),
+        };
+        if revealed {
+            Task::batch([self.reveal_resume_selection(), next])
+        } else {
+            next
         }
     }
 }

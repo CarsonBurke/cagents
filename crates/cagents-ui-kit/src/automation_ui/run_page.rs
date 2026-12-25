@@ -61,7 +61,7 @@ impl State {
                     FiringState::Succeeded | FiringState::Failed => format!(
                         "Finished {} after {}",
                         moment(calendar, finished),
-                        took(finished.saturating_sub(started))
+                        crate::automations::took(finished.saturating_sub(started))
                     ),
                     _ => format!("Ended {}", moment(calendar, finished)),
                 });
@@ -111,14 +111,12 @@ impl State {
         {
             reasons.push(crate::design::body(skip.why()).into());
         }
-        let diagnostic = firing.note();
-        reasons.extend(diagnostic.map(&reason));
+        reasons.extend(firing.note().map(&reason));
         // What else its agent's process reported.
         reasons.extend(
             run.run
                 .as_ref()
-                .and_then(|run| run.result.diagnostic.as_deref())
-                .filter(|other| diagnostic != Some(*other))
+                .and_then(|run| firing.also_reported(&run.result))
                 .map(&reason),
         );
         if firing.release_pending {
@@ -134,7 +132,7 @@ impl State {
                 && !run.chat_detached
                 && !run.definition.when.outlives_interruption();
             let note = stuck.or(if cut_off {
-                Some("Its automation is paused, because its agent may still be at work. End its agent, then enable the automation again.")
+                Some("Its automation is paused because this run was cut off. Check what its chat got done, end that chat, then enable the automation again.")
             } else if firing.awaits_subagents() {
                 // Its own note says what keeps it open.
                 None
@@ -263,35 +261,5 @@ fn run_origin(firing: &Firing, calendar: &Calendar) -> String {
             format!("Scheduled for {}", moment(calendar, occurrence.due_ms))
         }
         trigger => event_label(trigger),
-    }
-}
-
-/// How long something took, to the unit a reader would give it in.
-fn took(milliseconds: u64) -> String {
-    let seconds = milliseconds / 1000;
-    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
-        (0, 0, 0) => "less than a second".into(),
-        (0, 0, seconds) => format!("{seconds} s"),
-        (0, minutes, _) => format!("{minutes} min"),
-        (hours, 0, _) => format!("{hours} h"),
-        (hours, minutes, _) => format!("{hours} h {minutes} min"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn how_long_a_run_took_reads_in_one_or_two_units() {
-        for (milliseconds, said) in [
-            (400, "less than a second"),
-            (41_900, "41 s"),
-            (14 * 60_000 + 59_000, "14 min"),
-            (3_600_000, "1 h"),
-            (2 * 3_600_000 + 5 * 60_000, "2 h 5 min"),
-        ] {
-            assert_eq!(took(milliseconds), said);
-        }
     }
 }

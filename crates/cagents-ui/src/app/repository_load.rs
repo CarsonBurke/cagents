@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use crate::github::{GitHubAvailability, GitHubService};
 use crate::model::{Existence, ProjectId, ProjectKind, ProjectState, WorktreeState};
-use crate::repository::{CancellationToken, RepositoryInfo, RepositoryService};
+use crate::repository::{
+    CancellationToken, RepositoryInfo, RepositoryService, StatusSnapshot, WorktreeRecord,
+};
 use crate::sidebar::{SidebarDataState, SidebarModel, SidebarProject};
 
 use super::worktree_pr_refresh::LoadedRepository;
@@ -167,6 +169,7 @@ pub(super) fn load_project(
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),
+        default_remote: None,
     })
 }
 
@@ -351,6 +354,7 @@ pub(super) fn load_repository(
     let repository = loaded.repository.as_ref().expect("a Git project");
     (loaded.github, loaded.review_binding) = load_repository_github(
         repository,
+        &loaded.worktrees,
         &GitHubService::system("gh"),
         false,
         &cancellation,
@@ -378,7 +382,12 @@ pub(super) fn load_repository_checkout(
         .discover(&directory, cancellation)
         .map_err(|error| {
             tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
-            unread_repository(&shown)
+            match error {
+                crate::repository::RepositoryError::NoWorkTree { .. } => format!(
+                    "cagents can't find this project's main folder, only {shown}, where Git keeps its data. Open the main folder as a project to bring it back."
+                ),
+                _ => unread_repository(&shown),
+            }
         })?;
     let mut records = service
         .list_worktrees(&repository.common_dir, cancellation)
@@ -399,13 +408,25 @@ pub(super) fn load_repository_checkout(
         // The local Git worker reads status once the watcher is registered.
         .map(|worktree| (worktree, None))
         .collect::<Vec<_>>();
-    let head_repositories = worktrees
+    let branches = worktrees
         .iter()
         .filter_map(|(record, _)| {
             let branch = record.branch.as_deref()?.strip_prefix("refs/heads/")?;
-            let key = crate::github::worktree_head_repository(&record.path, branch, cancellation)?;
-            Some((record.id, key))
+            Some((record, branch))
         })
+        .collect::<Vec<_>>();
+    let head_repositories = crate::github::worktree_head_repositories(
+        &service,
+        &GitHubService::system("gh"),
+        branches
+            .iter()
+            .map(|(record, branch)| (record.path.as_path(), *branch)),
+        cancellation,
+    );
+    let head_repositories = branches
+        .iter()
+        .zip(head_repositories)
+        .filter_map(|((record, _), key)| Some((record.id, key?)))
         .collect();
     // A repository inside a checkout can still keep its files elsewhere.
     let named = match &primary {
@@ -429,6 +450,10 @@ pub(super) fn load_repository_checkout(
         .iter()
         .map(|(record, _)| (record.path.clone(), record.path.canonicalize().ok()))
         .collect();
+    let default_remote = service
+        .remotes(&repository.selected_path, cancellation)
+        .ok()
+        .and_then(|remotes| crate::repository::preferred_remote(&remotes).map(str::to_owned));
     Ok(LoadedRepository {
         project: ProjectState {
             kind: Default::default(),
@@ -446,6 +471,7 @@ pub(super) fn load_repository_checkout(
         github: GitHubAvailability::Loading { confirmed: None },
         review_binding: None,
         head_repositories,
+        default_remote,
     })
 }
 
@@ -455,6 +481,7 @@ pub(super) fn load_repository_checkout(
 /// reads both.
 pub(super) fn load_repository_github(
     repository: &RepositoryInfo,
+    worktrees: &[(WorktreeRecord, Option<StatusSnapshot>)],
     github: &GitHubService<impl crate::repository::ProcessExecutor>,
     revalidate: bool,
     cancellation: &CancellationToken,
@@ -472,9 +499,14 @@ pub(super) fn load_repository_github(
         };
     let mut binding =
         review_request_ui::RepositoryBinding::from_remotes(&repository.selected_path, &remotes);
+    let checked_out = worktrees
+        .iter()
+        .filter_map(|(record, _)| record.branch.as_deref()?.strip_prefix("refs/heads/"))
+        .collect::<Vec<_>>();
     let read = github.read_repository(
         &repository.selected_path,
         &remotes,
+        &checked_out,
         revalidate,
         cancellation,
     );

@@ -26,7 +26,11 @@ use crate::{
     workspace_model::views::{Pane, Scope, View},
 };
 
-use super::super::{SCOPE_RETIREMENTS_SCHEMA, native_actor_retirement::read_error};
+use super::super::{
+    SCOPE_RETIREMENTS_SCHEMA,
+    native_actor_retirement::read_error,
+    records::{over_stored, readable},
+};
 
 /// The only descriptor format so far: `CardKind` as serde JSON. It changes
 /// only when a field changes meaning; a reader refuses a format it does not
@@ -272,6 +276,12 @@ fn row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Row> {
 }
 
 impl Row {
+    /// The pane, unless this version can't read it. Its row stays as it is.
+    fn readable(self) -> Option<Pane> {
+        let id = self.id.clone();
+        readable("panes", &id, self.pane())
+    }
+
     fn pane(self) -> Result<Pane, String> {
         if self.descriptor_format != DESCRIPTOR_FORMAT {
             return Err(format!(
@@ -455,20 +465,38 @@ fn retired_of(db: &Connection, scope: i64) -> Result<Vec<CardId>, String> {
         .collect()
 }
 
-fn panes_of(db: &Connection, scope: i64) -> Result<Vec<(i64, Pane)>, String> {
+fn rows_of(db: &Connection, scope: i64) -> Result<Vec<Row>, String> {
     let columns = row_columns(db).map_err(sql)?;
     let mut statement = db
         .prepare_cached(&format!(
             "SELECT {columns} FROM panes WHERE scope = ?1 ORDER BY position, id"
         ))
         .map_err(sql)?;
-    let rows = statement
+    statement
         .query_map([scope], |r| row(r, 0))
         .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-        .map_err(sql)?;
-    rows.into_iter()
-        .map(|row| Ok((row.position, row.pane()?)))
-        .collect()
+        .map_err(sql)
+}
+
+fn panes_of(db: &Connection, scope: i64) -> Result<Vec<(i64, Pane)>, String> {
+    Ok(rows_of(db, scope)?
+        .into_iter()
+        .filter_map(|row| Some((row.position, row.readable()?)))
+        .collect())
+}
+
+/// Refuses where a pane of `scope` can't be read. [`read`] leaves such a pane
+/// out, so whoever deletes a view, or takes it for empty, asks this first.
+pub(in crate::host::model) fn require_readable(
+    db: &Connection,
+    scope: &Scope,
+) -> Result<(), String> {
+    let Some(id) = scope_id(db, scope)? else {
+        return Ok(());
+    };
+    rows_of(db, id)?
+        .into_iter()
+        .try_for_each(|row| row.pane().map(drop))
 }
 
 /// The stored view, or an empty one at revision 0 when the scope has none.
@@ -519,6 +547,8 @@ pub(in crate::host::model) fn all(db: &Connection) -> Result<Vec<View>, String> 
     collect(db, false)
 }
 
+/// Every view as the windows show it: with its chat successions, and without
+/// the panes that can't be read, where [`all`] fails.
 pub(in crate::host::model) fn all_with_chat_successions(
     db: &Connection,
 ) -> Result<Vec<View>, String> {
@@ -574,7 +604,8 @@ pub(in crate::host::model) fn published_snapshot(db: &Connection) -> Result<Vec<
 }
 
 /// The views holding at least one pane. Nearly every scope a long-lived store
-/// knows is an emptied worktree, so a search for a pane reads only these.
+/// knows is an emptied worktree, so a search for a pane reads only these. It
+/// fails where a pane can't be read, as that one could be what is searched for.
 pub(in crate::host::model) fn occupied(db: &Connection) -> Result<Vec<View>, String> {
     collect(db, true)
 }
@@ -706,9 +737,12 @@ fn collect_for_start(
         let view = index
             .get(&scope)
             .ok_or("a saved pane names a view that does not exist")?;
-        views[*view]
-            .panes
-            .push(row.pane().map_err(SetupError::Invalid)?);
+        let pane = if with_chat_successions {
+            row.readable()
+        } else {
+            Some(row.pane().map_err(SetupError::Invalid)?)
+        };
+        views[*view].panes.extend(pane);
     }
     let mut retired = db
         .prepare_cached(&format!(
@@ -1198,7 +1232,8 @@ fn insert_columns(
              pending_terminal_start = excluded.pending_terminal_start,
              filing = excluded.filing, kind = excluded.kind, resource = excluded.resource,
              provider = excluded.provider, provider_session = excluded.provider_session,
-             descriptor_format = excluded.descriptor_format, descriptor = excluded.descriptor";
+             descriptor = excluded.descriptor
+         WHERE panes.descriptor_format = excluded.descriptor_format";
     const SAVE_BEFORE_AGENT_NAMES: &str = "INSERT INTO panes(id, scope, position, title,
              user_title, width_fraction, pending_terminal_start, filing, kind, resource,
              provider, provider_session, descriptor_format, descriptor)
@@ -1213,7 +1248,12 @@ fn insert_columns(
                 .ok_or_else(|| format!("pane filing `{}` is not valid UTF-8", path.display()))
         })
         .transpose()?;
-    let descriptor = serde_json::to_string(&pane.kind).map_err(|error| error.to_string())?;
+    let descriptor = over_stored(
+        db,
+        "SELECT descriptor FROM panes WHERE id = ?1",
+        pane.id,
+        &pane.kind,
+    )?;
     let id = pane.id.to_string();
     let width_fraction = pane.width_fraction as f64;
     let pending_terminal_start = pane.pending_terminal_start as i64;
@@ -1239,9 +1279,16 @@ fn insert_columns(
     } else {
         (SAVE_BEFORE_AGENT_NAMES, &values[..14])
     };
-    db.prepare_cached(statement)
+    let saved = db
+        .prepare_cached(statement)
         .and_then(|mut statement| statement.execute(values))
         .map_err(sql)?;
+    if saved == 0 {
+        return Err(format!(
+            "saved pane {} has a descriptor format this version cannot read, so it stays as it is",
+            pane.id
+        ));
+    }
     Ok(())
 }
 

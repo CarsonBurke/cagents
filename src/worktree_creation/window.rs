@@ -19,6 +19,7 @@ fn ask(request: &Request, cancel: &CancellationToken) -> Result<Reply, Unanswere
         | Request::Branches { .. }
         | Request::Compare { .. }
         | Request::Trust { .. }
+        | Request::Untrust { .. }
         | Request::Start { .. }
         | Request::Cancel { .. } => (Duration::from_secs(45), CANNOT_CREATE),
         // Looks for the branch on its remote.
