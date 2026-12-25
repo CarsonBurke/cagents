@@ -330,18 +330,34 @@ pub(super) fn lock_worktree_lease(
     }
 }
 
+/// Whether the Git that checks the worktree out ended by itself: it finished
+/// or, as when a hook of it fails, reported a failure. Only the last warning
+/// of an attempt that is recorded as over tells the latter, as earlier ones
+/// may come from the remote.
+fn git_is_over(journal: &WorktreeJournal) -> bool {
+    journal.checkout_completed
+        || match journal.state {
+            WorktreeOperationState::Created => true,
+            WorktreeOperationState::ReconcileRequired => journal
+                .warnings
+                .last()
+                .is_some_and(|failure| failure.kind == ProcessFailureKind::Exit),
+            _ => false,
+        }
+}
+
 /// The lease of a creation to settle, and whether nothing else holds it.
 ///
 /// What a hook leaves running in the background keeps a share of it for as
-/// long as it runs. Once Git is known to have finished the checkout, that is
-/// no reason to wait, and a share beside it will do. An owner that hasn't
-/// started Git yet holds the lease alone, and refuses either.
+/// long as it runs. Once Git is known to be over, that is no reason to wait,
+/// and a share beside it will do. An owner that hasn't started Git yet holds
+/// the lease alone, and refuses either.
 fn settlement_lease(
     journal: &WorktreeJournal,
     grace: Duration,
 ) -> io::Result<(crate::instance::OwnedLock, bool)> {
     match worktree_lease_with_grace(&journal.lease_path, false, grace) {
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock && journal.checkout_completed => {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock && git_is_over(journal) => {
             let lease = open_worktree_lease(&journal.lease_path, false)?;
             let shared = crate::instance::owned_file_lock(lease, libc::LOCK_SH | libc::LOCK_NB)?;
             Ok((shared, false))
@@ -1112,7 +1128,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
         // Closing our reference allows a fresh independent flock to prove that
         // no inherited child/escaped hook reference is still live, or that it
-        // outlived a checkout Git had finished.
+        // outlived its Git.
         drop(lease);
         self.settle_worktree_journal(&mut journal, CLEANUP_GRACE);
         if journal.state == WorktreeOperationState::Created {

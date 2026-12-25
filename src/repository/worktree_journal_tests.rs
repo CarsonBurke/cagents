@@ -2309,40 +2309,43 @@ fn cancellation_during_real_git_hook_preserves_reconciled_created_worktree() {
 #[test]
 fn what_a_hook_leaves_running_neither_holds_the_creation_nor_is_stopped() {
     use std::os::unix::fs::PermissionsExt;
-    let fixture = Fixture::new();
-    let go = fixture.directory.path().join("go");
-    let survived = fixture.directory.path().join("survived");
-    fs::create_dir_all(fixture.request.repository.join(".git/hooks")).unwrap();
-    let hook = fixture.request.repository.join(".git/hooks/post-checkout");
-    fs::write(
-        &hook,
-        format!(
-            "#!/bin/sh\n(tries=0\nwhile [ ! -e '{}' ] && [ $tries -lt 1200 ]; do\n\
+    // One that then fails has still left a complete worktree.
+    for status in [0, 1] {
+        let fixture = Fixture::new();
+        let go = fixture.directory.path().join("go");
+        let survived = fixture.directory.path().join("survived");
+        fs::create_dir_all(fixture.request.repository.join(".git/hooks")).unwrap();
+        let hook = fixture.request.repository.join(".git/hooks/post-checkout");
+        fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\n(tries=0\nwhile [ ! -e '{}' ] && [ $tries -lt 1200 ]; do\n\
              sleep 0.05\ntries=$((tries + 1))\ndone\n\
-             echo built\necho built >&2\n: > '{}') &\n",
-            go.display(),
-            survived.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+             echo built\necho built >&2\n: > '{}') &\nexit {status}\n",
+                go.display(),
+                survived.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let report = fixture.run(&CancellationToken::new());
-    assert!(!survived.exists(), "the creation waited for it");
-    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
-    assert!(
-        matches!(&report.outcome, Some(WorktreeCreationOutcome::Created { warnings, .. })
-            if warnings.is_empty()),
-        "{report:?}"
-    );
-    let listed = fixture.git(&["worktree", "list", "--porcelain"]);
-    assert!(!listed.contains("locked"), "{listed}");
+        let report = fixture.run(&CancellationToken::new());
+        assert!(!survived.exists(), "the creation waited for it");
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        assert!(
+            matches!(&report.outcome, Some(WorktreeCreationOutcome::Created { warnings, .. })
+            if warnings.len() == status),
+            "{report:?}"
+        );
+        let listed = fixture.git(&["worktree", "list", "--porcelain"]);
+        assert!(!listed.contains("locked"), "{listed}");
 
-    fs::write(&go, b"").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !survived.exists() {
-        assert!(Instant::now() < deadline, "the creation stopped it");
-        thread::sleep(Duration::from_millis(20));
+        fs::write(&go, b"").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !survived.exists() {
+            assert!(Instant::now() < deadline, "the creation stopped it");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
