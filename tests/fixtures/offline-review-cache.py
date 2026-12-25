@@ -15,9 +15,10 @@ pictures of the page before and after, from a branch of the project's own
 history, as this repository's pull requests do.
 
 Add --conversation, with --live, for a pull request much was said on: more
-than thirty comments, some with Markdown, a bot's long report, a review that
-asked for changes, one that approved without a word, and a discussion on a
-file that the pull request no longer changes.
+than thirty comments, some with Markdown, one with a picture and HTML, one
+that GitHub hides, a bot's long report, a review that asked for changes, one
+that approved without a word, and a discussion on a file that the pull request
+no longer changes.
 
 Add --device NAME, with --live, to review it in a window on the fixture
 device NAME instead: the project is devices/NAME/home/project, made if
@@ -475,6 +476,12 @@ def conversation(pr):
                 "Done, with a test for each:\n\n- the locale is part of the key\n"
                 "- an unknown locale falls back to `en`\n\n"
                 "```rust\nfn key(locale: &str, path: &str) -> String {\n    format!(\"{locale}:{path}\")\n}\n```"),
+        comment(36, "2026-11-19T09:40:00Z", "fixture-maintainer",
+                "The German page now reads as it should:\n\n"
+                "![invoices in German](https://github.com/user-attachments/assets/fixture-57)\n\n"
+                "<table><tr><td>de</td><td>31 ms</td></tr></table>"),
+        # GitHub hides it, as a maintainer asked it to.
+        {**comment(37, "2026-11-19T09:45:00Z", "octocat", "Is this merged yet?"), "isMinimized": True},
     ]
 
     def review(index, at, author, state, body):

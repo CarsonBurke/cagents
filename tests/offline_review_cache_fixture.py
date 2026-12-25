@@ -234,6 +234,7 @@ class OfflineReviewCache(unittest.TestCase):
         self.assertEqual(times, sorted(times))
         report, = (node for node in comments["nodes"] if node["author"].get("__typename") == "Bot")
         self.assertGreater(len(report["body"]), 280)
+        self.assertEqual([node["id"] for node in comments["nodes"] if node.get("isMinimized")], ["IC_said37"])
         self.assertEqual([(node["state"], bool(node["body"])) for node in read("reviews")["nodes"]],
                          [("CHANGES_REQUESTED", True), ("APPROVED", False)])
 
