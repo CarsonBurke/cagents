@@ -130,7 +130,7 @@ impl ProjectSessionScope {
     /// Protects by its own path every checkout that holds one of `directories`
     /// and belongs to another project, for a window on another computer. It
     /// can't read the file that says so.
-    pub fn protect_worktrees_of_missing<'a>(
+    pub fn protect_checkouts_of_others<'a>(
         &mut self,
         directories: impl IntoIterator<Item = &'a Path>,
     ) {
@@ -418,9 +418,30 @@ mod tests {
         assert!(!beside.contains(&apart.join("deeper")));
         assert!(beside.contains(&around.join("own")));
         assert!(
-            closing(&[other]).contains(&apart),
+            closing(std::slice::from_ref(&other)).contains(&apart),
             "no open project claims it"
         );
+
+        // On a drive that isn't mounted, say.
+        std::fs::remove_dir_all(&kept).unwrap();
+        let beside = closing(&[other.clone(), project(&kept)]);
+        assert!(!beside.contains(&apart));
+        assert!(!beside.contains(&apart.join("deeper")));
+        assert!(beside.contains(&around.join("own")));
+        assert!(closing(std::slice::from_ref(&other)).contains(&apart));
+
+        // A submodule's is named the same way. Only a project open for the
+        // submodule itself keeps it from the one around it.
+        let submodule = around.join("submodule");
+        std::fs::create_dir(&submodule).unwrap();
+        std::fs::write(
+            submodule.join(".git"),
+            "gitdir: ../.git/modules/submodule\n",
+        )
+        .unwrap();
+        let of_submodule = project(&key.join("modules/submodule"));
+        assert!(!closing(&[other.clone(), of_submodule]).contains(&submodule));
+        assert!(closing(&[other]).contains(&submodule));
     }
 
     /// Its worktrees still name the place it was in before.

@@ -93,18 +93,22 @@ pub fn recorded_repository(key: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
-/// The common Git directory `checkout` belongs to. One a linked worktree names
-/// but that is gone is given as its `.git` file spells it.
+/// The common Git directory `checkout` belongs to. One that is gone is given as
+/// the checkout's `.git` file spells it: the repository a linked worktree was
+/// made in, else the very directory named, such as one kept apart or a
+/// submodule's.
 pub fn claimed_repository(checkout: &Path) -> Option<PathBuf> {
     if let Some(found) = git_directories(checkout) {
         return Some(found.common);
     }
     let content = git_marker_text(&checkout.join(".git")).ok()?;
     let private = checkout.join(line(content.strip_prefix("gitdir: ")?));
-    let worktrees = private
+    let common = private
         .parent()
-        .filter(|parent| parent.ends_with("worktrees"))?;
-    worktrees.parent().map(Path::to_path_buf)
+        .filter(|parent| parent.ends_with("worktrees"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    Some(common.unwrap_or(private))
 }
 
 /// Looks up the common Git directory of `project`, given as one of its

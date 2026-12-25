@@ -309,7 +309,7 @@ fn project_closure(
             )
             .collect::<Vec<_>>()
     };
-    scope.protect_worktrees_of_missing(
+    scope.protect_checkouts_of_others(
         running
             .iter()
             .chain(ownership.directories.values().flatten())

@@ -3852,7 +3852,7 @@ fn shared_removal_scope_preserves_nested_folders_and_linked_git_worktrees() {
     assert!(scope(&folder).contains(&folder.join("owned")));
     let mut told = scope(&folder);
     let silent = std::fs::read(linked.join(".git")).unwrap();
-    told.protect_worktrees_of_missing([linked.join("work").as_path()]);
+    told.protect_checkouts_of_others([linked.join("work").as_path()]);
     std::fs::remove_file(linked.join(".git")).unwrap();
     assert!(
         !told.contains(&linked.join("work")),
