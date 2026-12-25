@@ -1007,6 +1007,51 @@ impl Registry {
         Ok(())
     }
 
+    /// Keep a bounded transcript on the agent's latest firing when closing
+    /// outside an explicit run settlement (such as daemon shutdown or
+    /// interrupted-exit recovery). Returns `Ok(false)` when no firing row
+    /// remains for the agent, for example after history retention pruned it.
+    pub(in crate::host) fn save_latest_automation_transcript(
+        &self,
+        agent: crate::model::AgentId,
+        transcript: &crate::upgrade::floor::StoppedSnapshot,
+    ) -> Result<bool, String> {
+        let changed = self
+            .db
+            .execute(
+                "UPDATE automation_firings
+             SET record=json_set(record, '$.workspace_transcript', json(?2))
+             WHERE id=(
+                 SELECT f.id
+                 FROM agent_runs r
+                 JOIN automation_firings f ON f.run_id=r.id
+                 WHERE r.agent=?1 AND json_extract(f.record, '$.agent')=?1
+                 ORDER BY f.rowid DESC LIMIT 1
+             )",
+                params![agent.to_string(), encode(transcript)?],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub(in crate::host) fn has_automation_firing_for_agent(
+        &self,
+        agent: crate::model::AgentId,
+    ) -> Result<bool, String> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(
+                 SELECT 1
+                 FROM agent_runs r
+                 JOIN automation_firings f ON f.run_id=r.id
+                 WHERE r.agent=?1 AND json_extract(f.record, '$.agent')=?1
+             )",
+                [agent.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn automation_transcript(
         &self,
         source: &crate::chat::Session,

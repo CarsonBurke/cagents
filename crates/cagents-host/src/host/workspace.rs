@@ -1,7 +1,7 @@
 //! Workspace SQL owns its own serialized connection. HostState is borrowed only
 //! for resident admission, subscription and publication, never for layout SQL.
 use super::{
-    model::{ChatSourceEdit, DeltaApplied, EditError, Registry, shows_resumed},
+    model::{ChatSourceEdit, CreateChannelSpec, DeltaApplied, EditError, Registry, shows_resumed},
     state::{ClientId, SharedHost, TerminalAgent},
     torture_fault,
 };
@@ -367,6 +367,7 @@ pub(super) fn checkout_channel(
                 &edit,
                 Some(&serving),
                 creator,
+                None,
                 |_, _| Ok(((), None)),
             )?;
             announce_applied_edit(host, origin, &edit, &applied);
@@ -414,11 +415,54 @@ fn edit_then_guarded<T, G>(
     guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
     then: impl FnOnce(&mut Registry, &DeltaApplied) -> Result<T, ProtocolError>,
 ) -> Result<(DeltaApplied, T), ProtocolError> {
+    edit_then_guarded_with_channel(host, origin, edit, None, resumed, guard, then)
+}
+
+fn edit_then_guarded_with_channel<T, G>(
+    host: &SharedHost,
+    origin: ClientId,
+    edit: ModelEdit,
+    create_channel: Option<CreateChannelSpec>,
+    resumed: Option<(&crate::workspace_model::views::Pane, &crate::chat::Session)>,
+    guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
+    then: impl FnOnce(&mut Registry, &DeltaApplied) -> Result<T, ProtocolError>,
+) -> Result<(DeltaApplied, T), ProtocolError> {
     let edit = edit
         .canonicalized()
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
     let edit = super::agent_execution::terminals::attribute_names(host, origin, edit);
-    commit_then_guarded(host, origin, edit, resumed, guard, then)
+    let create_channel = create_channel
+        .map(|spec| prepare_create_channel(host, origin, spec))
+        .transpose()?;
+    commit_then_guarded_with_channel(host, origin, edit, create_channel, resumed, guard, then)
+}
+
+fn prepare_create_channel(
+    host: &SharedHost,
+    origin: ClientId,
+    mut spec: CreateChannelSpec,
+) -> Result<CreateChannelSpec, ProtocolError> {
+    spec.repository = crate::workspace_model::canonical_repository(&spec.repository)
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    spec.checkout = match spec.checkout {
+        Some(checkout) => {
+            crate::workspace_model::canonical_channel_checkout(&spec.repository, &checkout)
+                .map_err(|error| {
+                    ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false)
+                })?
+        }
+        None => None,
+    };
+    let agent = !host.peers().ended(origin)
+        && !host.peers().relays(origin)
+        && super::agent_execution::terminals::acting_for(host, origin).is_some();
+    if agent
+        && spec.title_source == crate::model::ChannelTitleSource::Manual
+        && !spec.title.is_empty()
+    {
+        spec.title_source = crate::model::ChannelTitleSource::Agent;
+    }
+    Ok(spec)
 }
 
 /// As [`edit_then_guarded`] for a canonical `edit`, whose names stand as
@@ -429,6 +473,18 @@ fn commit_then_guarded<T, G>(
     host: &SharedHost,
     origin: ClientId,
     edit: ModelEdit,
+    resumed: Option<(&crate::workspace_model::views::Pane, &crate::chat::Session)>,
+    guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
+    then: impl FnOnce(&mut Registry, &DeltaApplied) -> Result<T, ProtocolError>,
+) -> Result<(DeltaApplied, T), ProtocolError> {
+    commit_then_guarded_with_channel(host, origin, edit, None, resumed, guard, then)
+}
+
+fn commit_then_guarded_with_channel<T, G>(
+    host: &SharedHost,
+    origin: ClientId,
+    edit: ModelEdit,
+    create_channel: Option<CreateChannelSpec>,
     resumed: Option<(&crate::workspace_model::views::Pane, &crate::chat::Session)>,
     guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
     then: impl FnOnce(&mut Registry, &DeltaApplied) -> Result<T, ProtocolError>,
@@ -453,7 +509,7 @@ fn commit_then_guarded<T, G>(
     let _movement = move_gate
         .as_ref()
         .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
-    let creator = matches!(&edit, ModelEdit::CreateChannel { .. })
+    let creator = (matches!(&edit, ModelEdit::CreateChannel { .. }) || create_channel.is_some())
         .then(|| super::agent_execution::terminals::acting_for(host, origin))
         .flatten();
     let writer = writer(host)?;
@@ -522,6 +578,7 @@ fn commit_then_guarded<T, G>(
             &edit,
             Some(&serving),
             None,
+            None,
             |seen, sql| {
                 if seen {
                     return Ok((None, None));
@@ -561,6 +618,7 @@ fn commit_then_guarded<T, G>(
             &edit,
             Some(&serving),
             None,
+            None,
             |seen, sql| {
                 let extra = guard(seen, sql)?;
                 if seen {
@@ -587,6 +645,7 @@ fn commit_then_guarded<T, G>(
             &edit,
             Some(&serving),
             creator,
+            create_channel.as_ref(),
             |seen, sql| {
                 guard(seen, sql).map(|guard| {
                     (
@@ -765,7 +824,7 @@ fn apply_delta_guarded<'edit, G>(
         &rusqlite::Connection,
     ) -> Result<(G, Option<ChatSourceEdit<'edit>>), EditError>,
 ) -> Result<DeltaApplied, ProtocolError> {
-    apply_delta_for_origin(0, registry, edit, serving, creator, guard)
+    apply_delta_for_origin(0, registry, edit, serving, creator, None, guard)
 }
 
 fn apply_delta_for_origin<'edit, G>(
@@ -774,6 +833,7 @@ fn apply_delta_for_origin<'edit, G>(
     edit: &ModelEdit,
     serving: Option<&HostSessionProof>,
     creator: Option<crate::agent_execution::Lineage>,
+    create_channel: Option<&CreateChannelSpec>,
     guard: impl FnOnce(
         bool,
         &rusqlite::Connection,
@@ -799,9 +859,14 @@ fn apply_delta_for_origin<'edit, G>(
                     false,
                 ));
             }
-            if let Some(reason) = registry
-                .view_change_refusal(scope, change)
-                .map_err(unavailable)?
+            // When the destination channel is created inside the same
+            // transaction, preflight refusal would reject the not-yet-created
+            // channel before the transaction begins; the same refusal check
+            // runs inside the write transaction right after channel creation.
+            if create_channel.is_none()
+                && let Some(reason) = registry
+                    .view_change_refusal(scope, change)
+                    .map_err(unavailable)?
             {
                 return Err(ProtocolError::new(
                     ProtocolErrorCode::InvalidRequest,
@@ -819,7 +884,14 @@ fn apply_delta_for_origin<'edit, G>(
         }
     }
     registry
-        .apply_chat_source_delta(edit, serving, creator, origin != 0, guard)
+        .apply_chat_source_delta_with_channel(
+            edit,
+            serving,
+            creator,
+            create_channel,
+            origin != 0,
+            guard,
+        )
         .map_err(|error| {
             match error {
                 EditError::ProjectCloseChanged
@@ -846,7 +918,9 @@ fn apply_delta_for_origin<'edit, G>(
                 EditError::Store(_) => {}
             }
             // Execution retirement may close the scope after the preflight read.
-            if let ModelEdit::ChangeView { scope, change, .. } = edit {
+            if create_channel.is_none()
+                && let ModelEdit::ChangeView { scope, change, .. } = edit
+            {
                 match registry.view_change_refusal(scope, change) {
                     Ok(Some(reason)) => {
                         return ProtocolError::new(
