@@ -251,7 +251,7 @@ fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option
             b"\"task_complete\"",
             b"\"turn_aborted\"",
         ],
-        Format::Claude => &[b"\"end_turn\"", b"\"user\""],
+        Format::Claude => &[b"\"end_turn\"", b"\"isApiErrorMessage\"", b"\"user\""],
     };
     if !markers
         .iter()
@@ -280,9 +280,14 @@ fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option
             }
         }
         Format::Claude if value["type"] == "assistant" && value["isSidechain"] != true => {
-            let kind = match value["message"]["stop_reason"].as_str()? {
-                "end_turn" => Kind::Succeeded,
-                _ => return None,
+            // Claude writes what kept it from answering, such as a reached
+            // usage limit, as a reply of its own.
+            let kind = if value["isApiErrorMessage"] == true {
+                Kind::Failed
+            } else if value["message"]["stop_reason"] == "end_turn" {
+                Kind::Succeeded
+            } else {
+                return None;
             };
             let identity = value["uuid"]
                 .as_str()
@@ -617,5 +622,24 @@ mod tests {
         let evidence = tails.read(&file, Format::Claude).unwrap().unwrap();
         assert_eq!(evidence.kind, Kind::Succeeded);
         assert_eq!(evidence.key, "claude:settled");
+    }
+
+    #[test]
+    fn an_error_claude_wrote_down_is_a_failure() {
+        let mut file = tempfile::tempfile().unwrap();
+        let mut tails = Tails::default();
+        assert!(tails.read(&file, Format::Claude).unwrap().is_none());
+        let mut error = serde_json::json!({
+            "type": "assistant", "uuid": "limit", "isSidechain": true,
+            "isApiErrorMessage": true, "error": "rate_limit",
+            "message": {"model": "<synthetic>", "stop_reason": "stop_sequence"}
+        });
+        writeln!(file, "{error}").unwrap();
+        assert!(tails.read(&file, Format::Claude).unwrap().is_none());
+        error["isSidechain"] = false.into();
+        writeln!(file, "{error}").unwrap();
+        let evidence = tails.read(&file, Format::Claude).unwrap().unwrap();
+        assert_eq!(evidence.kind, Kind::Failed);
+        assert_eq!(evidence.key, "claude:limit");
     }
 }
