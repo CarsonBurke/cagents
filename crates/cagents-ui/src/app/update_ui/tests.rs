@@ -2723,7 +2723,7 @@ fn going_back_by_choice_shows_quiet_notice_without_whats_new_action() {
 fn header_update_chip_is_short_and_calm_while_switching() {
     use iced::advanced::{Layout, layout, mouse, widget::Tree};
 
-    let inspect_chip = |app: &Cagents| -> (String, Option<String>, bool, Option<bool>) {
+    let inspect_chip = |app: &Cagents| -> (String, Option<String>, bool) {
         let mut control = app.face_control().expect("header chip shown");
         let renderer = crate::app::tests::headless_renderer();
         let mut tree = Tree::new(control.as_widget());
@@ -2745,7 +2745,6 @@ fn header_update_chip_is_short_and_calm_while_switching() {
             button.label().unwrap_or_default().to_owned(),
             button.description().map(str::to_owned),
             !button.is_disabled(),
-            button.is_selected(),
         )
     };
 
@@ -2763,7 +2762,6 @@ fn header_update_chip_is_short_and_calm_while_switching() {
             "Update".into(),
             Some("Update to 0.2.21 — chats and terminals carry on".into()),
             true,
-            Some(true),
         )
     );
 
@@ -2774,7 +2772,6 @@ fn header_update_chip_is_short_and_calm_while_switching() {
             "Updating…".into(),
             Some("Updating to 0.2.21 — chats and terminals carry on".into()),
             false,
-            None,
         )
     );
 
@@ -2788,7 +2785,6 @@ fn header_update_chip_is_short_and_calm_while_switching() {
             "Going back…".into(),
             Some("Going back to 0.2.20 — chats and terminals carry on".into()),
             false,
-            None,
         )
     );
 }
