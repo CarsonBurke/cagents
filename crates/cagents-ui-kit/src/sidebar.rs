@@ -3212,6 +3212,8 @@ pub enum MutationKind {
     RestoreStash,
     /// Deleting a stash.
     DropStash,
+    /// Adding a path to `.gitignore`.
+    AddToGitignore,
 }
 
 impl MutationKind {
@@ -3232,6 +3234,7 @@ impl MutationKind {
             Self::Stash => "Stashing…",
             Self::RestoreStash => "Restoring…",
             Self::DropStash => "Deleting…",
+            Self::AddToGitignore => "Adding to .gitignore…",
         }
     }
 }
@@ -4423,6 +4426,19 @@ pub enum FileCommand {
     /// Removes a file or a folder, to the trash where the desktop has one,
     /// once the host has asked.
     Delete,
+    /// Adds an untracked change to the checkout's `.gitignore`. Only the
+    /// Changes list offers it.
+    AddToGitignore,
+}
+
+/// What a commit's menu in History offers besides opening it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitCommand {
+    CopyId,
+    /// Copies the whole message, which the row shows only the subject of.
+    CopyMessage,
+    /// Asks for a new worktree that starts at the commit.
+    NewWorktree,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4650,6 +4666,11 @@ pub enum SidebarAction {
     OpenCommit {
         key: ActiveWorktreeKey,
         oid: Oid,
+    },
+    CommitCommand {
+        key: ActiveWorktreeKey,
+        oid: Oid,
+        command: CommitCommand,
     },
     CloseCommit {
         key: ActiveWorktreeKey,

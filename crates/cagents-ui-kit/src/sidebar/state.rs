@@ -2965,6 +2965,7 @@ impl SidebarState {
             | SidebarAction::Commit { .. }
             | SidebarAction::CommitAll { .. }
             | SidebarAction::OpenCommit { .. }
+            | SidebarAction::CommitCommand { .. }
             | SidebarAction::CloseCommit { .. }
             | SidebarAction::ShowMoreCommitFiles { .. }
             | SidebarAction::LoadMoreHistory { .. }
