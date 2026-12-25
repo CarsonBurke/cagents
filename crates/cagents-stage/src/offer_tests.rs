@@ -264,6 +264,11 @@ fn an_offer_that_was_taken_back_is_none() {
     );
     assert!(offer(&world).unwrap().is_none());
     assert!(next(&world).is_none());
+    // Who presses the button for it is told so.
+    want(&world, "0.2.21");
+    let error = offer(&world).unwrap_err();
+    assert!(matches!(error, Error::Gone { .. }), "{error}");
+    assert_eq!(world.install.state().wanted, None);
     // The version that replaces it is offered, and the other one goes.
     world.publish("0.2.22", &version("0.2.22", OK), &[]);
     say(status(3, &[]));
@@ -295,7 +300,12 @@ fn an_older_release_for_everybody_takes_back_the_newer_one() {
         first: Some("0.2.21"),
         ..world.stager(false)
     };
+    want(&world, "0.2.21");
     assert!(asked.offer(&mut |_| {}).unwrap().is_some());
+    let lock = world.install.lock().unwrap();
+    let press = |state: &mut State| assert!(state.wanted.take().is_some());
+    world.install.update_state(&lock, press).unwrap();
+    drop(lock);
     assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.21");
     assert_eq!(next(&world).unwrap(), "0.2.21");
     assert_eq!(taken_back(), None);
@@ -342,6 +352,22 @@ fn what_was_taken_back_counts_even_if_it_cannot_be_written_down() {
     // Root can write everywhere.
     // SAFETY: it only reads a number.
     assert_eq!(noted, u64::from(unsafe { libc::geteuid() } == 0));
+}
+
+#[test]
+fn a_press_during_a_look_counts_for_the_next_one() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let offered = world.stager(false).offer(&mut |event| {
+        if matches!(event, Event::Trying { .. }) {
+            world.publish("0.2.22", &version("0.2.22", OK), &[]);
+            want(&world, "0.2.22");
+        }
+    });
+    assert_eq!(offered.unwrap().unwrap().version(), "0.2.21");
+    assert_eq!(world.install.state().wanted.unwrap().version, "0.2.22");
+    assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.22");
 }
 
 #[test]
