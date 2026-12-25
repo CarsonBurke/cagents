@@ -634,7 +634,10 @@ one. If the supervisor ends while a daemon serves, the daemon starts another.
 The supervisor also puts another version in the place of a running daemon, when
 a client sends it the `update` question with that version's folder. It starts the
 new version beside the old one, which goes on serving until the new one is
-ready, then answers the requests it has in hand, lets go and ends. The new one is
+ready, then answers the requests it has in hand, lets go and ends. Before the new
+one says that it is ready, it asks for at most two seconds whether its release was
+taken back since it was offered. If so, the old one goes on, and `update_failed`
+says why; without an answer the update goes on. The new one is
 on trial for a minute: everything the old one had in hand has to go on, and every
 window that still runs has to connect again. Only then does the installation
 select it. If it ends, or something doesn't go on, the supervisor starts the old

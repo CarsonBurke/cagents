@@ -58,6 +58,9 @@ use std::{
 const SUPERVISE: &str = "--supervise";
 /// Starts a daemon that goes on where one that ended left off.
 pub const SUPERVISED: &str = "--supervised";
+/// With [`SUPERVISED`]: another version still serves, and goes on if this one
+/// had better not take its place.
+pub const BESIDE_ANOTHER: &str = "--beside-another";
 
 const DAEMON_NAME: &CStr = c"cagentsd";
 
@@ -71,6 +74,8 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 const LETTING_GO: Duration = Duration::from_secs(2);
 /// How long another version may take to be ready while this one still serves.
 const WARMING: Duration = Duration::from_secs(10);
+/// How much of that it waits to hear whether it was taken back.
+const ASKING: Duration = Duration::from_secs(2);
 /// How long a daemon may take to let go before it is killed.
 const PARTING: Duration = Duration::from_secs(5);
 /// How long another version may take from its predecessor's end to serving.
@@ -960,9 +965,10 @@ impl Service {
                 ..Word::default()
             });
         };
-        let started = place
-            .before(again)
-            .and_then(|before| Ok((before, Self::start(Some(&program), &place.arguments)?)));
+        let started = place.before(again).and_then(|before| {
+            let arguments = [&[BESIDE_ANOTHER.to_owned()], &place.arguments[..]].concat();
+            Ok((before, Self::start(Some(&program), &arguments)?))
+        });
         let (before, mut new) = match started {
             Ok(started) => started,
             Err(error) => {
@@ -1255,12 +1261,22 @@ impl Supervision {
     }
 
     /// For a daemon that was started with [`SUPERVISED`]. Waits until the one
-    /// before it has ended. Call from the single-threaded entry point.
-    pub fn from_supervisor() -> io::Result<Self> {
+    /// before it has ended. With `beside_another` that is a version which goes
+    /// on serving if this one was taken back since it was offered. Call from
+    /// the single-threaded entry point.
+    pub fn from_supervisor(beside_another: bool) -> io::Result<Self> {
         daemon::seal_inherited_descriptors()?;
         crate::process::set_name(DAEMON_NAME);
         let channel = Channel::from_stdin()?;
         warm_up();
+        if beside_another && let Some(why) = crate::host::next_version::taken_back_meanwhile(ASKING)
+        {
+            channel.say(&Word {
+                cant: Some(why.clone()),
+                ..Word::default()
+            })?;
+            return Err(io::Error::other(why));
+        }
         channel.say(&Word {
             ready: true,
             ..Word::default()

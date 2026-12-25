@@ -129,6 +129,8 @@ impl Service {
             DEFAULT_CLI_ENVIRONMENT.command(fixture.root.path(), crate::cli::cagentsd());
         command
             .env(SUPERVISOR_ENV, "on")
+            // Nobody is there, so that no test asks for the real releases.
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
             // Writes to the log what goes wrong, which nothing else shows.
             .env("CAGENTS_LOCAL_DEBUG", "1")
             .stdout(Stdio::null())
