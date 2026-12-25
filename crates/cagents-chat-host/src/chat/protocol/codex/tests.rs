@@ -2995,6 +2995,54 @@ fn fast_mode_settings_notifications_win_over_delayed_acknowledgements() {
     );
 }
 
+/// The tiers are what Codex 0.177.1 answers after `fast` and after `null`.
+#[test]
+fn a_chat_that_codex_says_is_on_priority_is_in_fast_mode() {
+    let mode = |step: &Step| {
+        step.events.iter().rev().find_map(|event| match event {
+            Event::FastMode(mode) => Some(mode.enabled()),
+            _ => None,
+        })
+    };
+    for (tier, fast) in [
+        (json!("priority"), true),
+        (json!("default"), false),
+        (Value::Null, false),
+    ] {
+        let mut adapter = adapter();
+        adapter.fast_models.insert("model".into());
+        adapter.pending.insert(
+            json!("attach").to_string(),
+            Pending::Attach {
+                renamed: None,
+                source_order: 1,
+            },
+        );
+        let opened = adapter
+            .receive(json!({"id":"attach","result":{"thread":{"id":"thread-exact","canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"model","serviceTier":tier,"initialTurnsPage":{"data":[],"nextCursor":null}}}))
+            .unwrap();
+        assert_eq!(mode(&opened), Some(fast), "{tier}");
+    }
+
+    // Codex answers first and then tells of the setting.
+    let mut adapter = adapter();
+    adapter.fast_models.insert("model".into());
+    for (enabled, sent, told) in [
+        (true, json!("fast"), "priority"),
+        (false, Value::Null, "default"),
+    ] {
+        let request = adapter.command(Command::SetFastMode { enabled }).unwrap();
+        assert_eq!(request.writes[0]["params"]["serviceTier"], sent);
+        adapter
+            .receive(json!({"id":request.writes[0]["id"],"result":{}}))
+            .unwrap();
+        let updated = adapter
+            .receive(json!({"method":"thread/settings/updated","params":{"threadId":"thread-exact","threadSettings":{"model":"model","effort":null,"serviceTier":told}}}))
+            .unwrap();
+        assert_eq!(mode(&updated), Some(enabled), "{told}");
+    }
+}
+
 #[test]
 fn fast_mode_is_advertised_only_by_selected_model_service_tiers() {
     let mut adapter = adapter();
@@ -3006,6 +3054,8 @@ fn fast_mode_is_advertised_only_by_selected_model_service_tiers() {
     for field in [
         json!({"serviceTiers":[{"id":"fast","name":"Fast","description":"Faster generation"}]}),
         json!({"additionalSpeedTiers":["fast"]}),
+        // As Codex 0.177.1 lists it.
+        json!({"additionalSpeedTiers":["fast"],"serviceTiers":[{"id":"priority","name":"Fast","description":"2x speed, increased usage"}],"defaultServiceTier":null}),
     ] {
         let mut value =
             json!({"model":"model","displayName":"Model","supportedReasoningEfforts":[]});

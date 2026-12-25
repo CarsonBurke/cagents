@@ -537,7 +537,7 @@ impl Codex {
                     self.idle_retirement.launch_tier = result["serviceTier"].clone();
                     self.selected = result["model"].as_str().map(str::to_owned);
                     self.effective_model = self.selected.clone();
-                    self.service_tier = result["serviceTier"].as_str().map(str::to_owned);
+                    self.service_tier = service_tier(&result["serviceTier"]);
                     self.service_tier_revision = self.service_tier_revision.saturating_add(1);
                     self.reasoning = result["reasoningEffort"].as_str().map(str::to_owned);
                     self.effective_reasoning = self.reasoning.clone();
@@ -651,7 +651,9 @@ impl Codex {
                         }
                         let tiers = value["serviceTiers"].as_array();
                         let fast = if let Some(tiers) = tiers {
-                            tiers.iter().any(|tier| tier["id"].as_str() == Some("fast"))
+                            tiers
+                                .iter()
+                                .any(|tier| service_tier(&tier["id"]).as_deref() == Some("fast"))
                         } else {
                             value["additionalSpeedTiers"]
                                 .as_array()
@@ -1534,7 +1536,7 @@ impl Codex {
                     self.running_reasoning = self.effective_reasoning.clone();
                 }
                 if settings.get("serviceTier").is_some() {
-                    self.service_tier = settings["serviceTier"].as_str().map(str::to_owned);
+                    self.service_tier = service_tier(&settings["serviceTier"]);
                     self.service_tier_revision = self.service_tier_revision.saturating_add(1);
                     self.fast_mode_event(&mut step);
                     step.events.push(Event::Capabilities(self.capabilities()));

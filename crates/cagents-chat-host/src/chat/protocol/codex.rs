@@ -1739,6 +1739,14 @@ fn thread_name(value: &Value) -> Option<String> {
         .filter(|name| !name.trim().is_empty())
         .map(str::to_owned)
 }
+/// The service tier Codex names. It takes `fast`, but gives it back as
+/// `priority`, and lists a model's by that ID too.
+fn service_tier(value: &Value) -> Option<String> {
+    value.as_str().map(|tier| match tier {
+        "priority" => "fast".into(),
+        tier => tier.into(),
+    })
+}
 /// The thread that spawned a subagent's thread, as its metadata names it.
 fn parent_thread(metadata: &Value) -> Option<&str> {
     metadata["parentThreadId"]
