@@ -558,9 +558,9 @@ pub struct State {
     /// there are no pull requests to list. Both keep everything until the
     /// settings are taken.
     tab: PullRequestFilter,
-    /// Whether they chose it for the project shown, and so want to see it
-    /// even with nothing in it.
-    tab_chosen: bool,
+    /// The tab they chose for the project shown, to see whatever is in it.
+    /// Looking further afield stays on a tab the settings don't keep.
+    chosen_tab: Option<PullRequestFilter>,
     /// Whether the rows were last put in order around those already listed,
     /// so that some may stand where they no longer belong.
     held: bool,
@@ -681,7 +681,7 @@ impl State {
         let tab = one_tab(filter);
         if self.tab != tab {
             self.tab = tab;
-            self.tab_chosen = false;
+            self.chosen_tab = None;
             self.filter.pull_requests = self.tab_to_show();
             self.relist();
         }
@@ -689,10 +689,10 @@ impl State {
 
     /// Shows the tab the person chose, whatever is in it.
     fn choose_tab(&mut self, filter: PullRequestFilter) {
-        self.tab = one_tab(filter);
-        self.tab_chosen = true;
-        if self.filter.pull_requests != self.tab {
-            self.filter.pull_requests = self.tab;
+        let tab = one_tab(filter);
+        self.chosen_tab = Some(tab);
+        if self.filter.pull_requests != tab {
+            self.filter.pull_requests = tab;
             self.relist();
         }
     }
@@ -700,13 +700,16 @@ impl State {
     /// The tab chosen last, or Branches where the project shown has branches
     /// and no pull request, unless the person asked to see that it has none.
     fn tab_to_show(&self) -> PullRequestFilter {
+        if let Some(chosen) = self.chosen_tab {
+            return chosen;
+        }
         let shown = || (self.rows.iter()).filter(|row| self.filter.has_project(row));
         let only_branches = self.tab == PullRequestFilter::With
             && shown().next().is_some()
             && !shown().any(|row| row.pull_request)
             && !self.reads_pull_requests()
             && !self.misses_pull_requests();
-        if only_branches && !self.tab_chosen {
+        if only_branches {
             PullRequestFilter::Without
         } else {
             self.tab
@@ -1386,29 +1389,31 @@ impl State {
             Action::Project(project) => {
                 self.menu = None;
                 self.filter.project = project;
-                self.tab_chosen = false;
+                self.chosen_tab = None;
                 self.filter.pull_requests = self.tab_to_show();
                 self.relist();
                 Vec::new()
             }
             Action::PullRequests(filter) => {
                 self.choose_tab(filter);
+                self.tab = one_tab(filter);
                 vec![Effect::SavePullRequestFilter(self.tab)]
             }
             Action::ShowElsewhere => {
                 let Some((place, _)) = self.elsewhere() else {
                     return Vec::new();
                 };
-                let was = self.tab;
-                // Looking further under the tab shown chooses no other,
-                // though it may not be the one the settings keep.
+                // Looking further under the tab shown stays on it here, and
+                // the settings keep theirs, which may be the other.
                 let same_tab = place.pull_requests == self.filter.pull_requests;
                 self.filter.project = place.project;
                 self.choose_tab(place.pull_requests);
                 self.relist();
                 // The button that had the keyboard went with what it said.
                 let mut effects = self.resume();
-                if self.tab != was && !same_tab {
+                let tab = one_tab(place.pull_requests);
+                if self.tab != tab && !same_tab {
+                    self.tab = tab;
                     effects.push(Effect::SavePullRequestFilter(self.tab));
                 }
                 effects
