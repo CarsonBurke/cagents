@@ -60,7 +60,7 @@ impl Runtime {
             request.fields.iter().filter_map(move |field| {
                 let values = self.answers.get(&(request.id.clone(), field.id.clone()))?;
                 let sent = self.doubtful_answers.contains(&request.id)
-                    || self.commands.sent_answers().any(|id| id == request.id);
+                    || self.commands.answering(&request.id);
                 (!field.secret && *values != initial(field)).then(|| UnsentAnswer {
                     chat: self.session.id,
                     request: request.id.clone(),
@@ -111,7 +111,7 @@ impl Runtime {
         // One refused after an earlier one in doubt stays in doubt.
         let sent = self.doubtful_answers.contains(request);
         for answer in &mut self.saved_answers {
-            if answer.request == request {
+            if answer.request == request && answer.sent {
                 answer.sent = sent;
             }
         }
@@ -257,7 +257,7 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::chat_ui::tests::{chat_runtime, live_chat_for_provider};
+    use crate::app::chat_ui::tests::{chat_runtime, live_chat_for_provider, settle};
 
     fn field(id: &str, choices: &[&str], secret: bool) -> chat::Field {
         chat::Field {
@@ -293,7 +293,11 @@ mod tests {
                 field("why", &[], false),
                 field("token", &[], true),
             ],
-            actions: Vec::new(),
+            actions: vec![chat::Choice {
+                id: "submit".into(),
+                label: "Submit".into(),
+                description: String::new(),
+            }],
             subject: None,
         }];
         show_chat_snapshot_for_test(app, card, snapshot);
@@ -490,5 +494,51 @@ mod tests {
             chat_composer_note_for_test(&app, card),
             Some(QUESTION_GONE_IN_DOUBT)
         );
+    }
+
+    /// The question goes while its answer is on its way, beside words for an
+    /// older one that had the same ID. The connection then goes too.
+    #[test]
+    fn an_answer_lost_with_its_connection_is_in_doubt() {
+        let (mut app, card) = begun();
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let older = UnsentAnswer {
+            chat: runtime.session.id,
+            request: "1".into(),
+            field: "why".into(),
+            asked: "another question".into(),
+            values: vec!["For the older one".into()],
+            typed: Some(0),
+            sent: false,
+        };
+        runtime.saved_answers.push(older.clone());
+        drop(app.enqueue_chat_command(
+            target,
+            Command::Answer {
+                request_id: "1".into(),
+                action: "submit".into(),
+                answers: Vec::new(),
+            },
+            Carrying::Nothing,
+            None,
+            LatestReader::Follow,
+        ));
+        assert!(chat_runtime(&app, card).commands.answering("1"));
+        let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.requests.clear();
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        let saved = &chat_runtime(&app, card).saved_answers;
+        assert_eq!(saved.iter().filter(|answer| answer.sent).count(), 2);
+
+        chat_runtime(&app, card)
+            .handle()
+            .unwrap()
+            .disconnect_for_test();
+        settle(&mut app, card, Err("Chat daemon disconnected".into()));
+        let saved = &chat_runtime(&app, card).saved_answers;
+        assert_eq!(saved.iter().filter(|answer| answer.sent).count(), 2);
+        assert!(saved.contains(&older));
     }
 }

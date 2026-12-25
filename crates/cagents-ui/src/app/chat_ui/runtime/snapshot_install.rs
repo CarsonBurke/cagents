@@ -16,6 +16,8 @@ impl Runtime {
         }
         self.release_refused_send();
         self.settle_draft_echo();
+        // The draft they join may have waited for that.
+        self.put_answers_back();
     }
 
     /// [`Self::refresh`] unless the client's publication is the one already
