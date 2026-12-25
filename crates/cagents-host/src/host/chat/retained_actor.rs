@@ -3053,33 +3053,7 @@ fn restore_actor_inner(
         // window. Preserve those authorized subscriptions, rebasing their
         // notification fence onto the actual new attachment's generation.
         let previous = state.chats.get(&id).expect("replacement was validated");
-        let (prev_subscribers, prev_epochs): (BTreeMap<_, _>, BTreeMap<_, u64>) = {
-            let prev_stream = previous.stream();
-            (
-                prev_stream.subscribers.clone(),
-                prev_stream
-                    .observations
-                    .iter()
-                    .map(|(&client, obs)| (client, obs.epoch))
-                    .collect(),
-            )
-        };
-        let mut next_stream = record.stream();
-        next_stream.subscribers.extend(prev_subscribers);
-        next_stream.observations = next_stream
-            .subscribers
-            .keys()
-            .map(|&client| {
-                (
-                    client,
-                    Observation {
-                        epoch: prev_epochs.get(&client).copied().unwrap_or(0),
-                        after_generation,
-                        notified: false,
-                    },
-                )
-            })
-            .collect();
+        record.carry_subscribers(previous, after_generation);
     }
     // A retained actor can still carry its previous attachment's visibility.
     // Publish the new level under HostState before a client can change it.

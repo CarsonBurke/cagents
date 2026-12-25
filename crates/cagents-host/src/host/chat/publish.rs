@@ -1521,6 +1521,9 @@ pub(super) fn start_publishing(
             .actor_identity()
             .map_or(execution_instance, |identity| identity.instance);
         let _ = owner_instance.set(execution_instance);
+        if let Some(previous) = host.chat_presentation().handle(id) {
+            handle.continue_from(previous.seen_generation());
+        }
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down() || require_unreserved_terminals(&state, &session).is_err() {
             let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
@@ -1770,12 +1773,16 @@ pub(super) fn start_publishing(
             let _ = record.handle().close();
             return Err(retryable_unavailable(failure));
         }
+        if let Some(previous) = state.chats.get(&id) {
+            record.carry_subscribers(previous, installed_handle.observe_next_update());
+        }
         let retired = state.chats.insert(id, record);
         if let Some(previous) = &retired {
             host.exited_queue_archive()
                 .forget_resident(previous.execution_instance());
-            // A phone that watched the paused provider is not attached to
-            // this one, and attaches again when told.
+            state.chat_presentation.announce_changed(id);
+            // A phone's watch ends with the provider it was made for, and the
+            // phone attaches again when told.
             state.mobile_chat_ended(id);
         }
         state.chat_added(id);

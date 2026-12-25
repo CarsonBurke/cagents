@@ -1477,6 +1477,15 @@ impl LocalHandle {
         self.0.observe_next.store(true, Ordering::Release);
         state.generation
     }
+    /// See [`super::Handle::continue_from`]. What was presented so far is no
+    /// base for changes: a reader of the actor before this one can hold a
+    /// generation of the same number.
+    pub(super) fn continue_from(&self, generation: u64) {
+        let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.generation = state.generation.max(generation).saturating_add(1);
+        store.presented_generation = None;
+    }
     pub(crate) fn file_query(
         &self,
         command: &Command,

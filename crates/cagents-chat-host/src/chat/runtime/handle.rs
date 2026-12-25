@@ -769,6 +769,14 @@ impl Handle {
             Owner::Remote(remote) => remote.observe_next_update(),
         }
     }
+    /// Counts generations on from `generation`, the last that the actor this
+    /// one replaces reached, so a window that followed that one takes what
+    /// this one says for newer. A helper counts its own.
+    pub fn continue_from(&self, generation: u64) {
+        if let Owner::Local(local) = &self.0 {
+            local.continue_from(generation);
+        }
+    }
     /// Answer a changed files query from the cached edit metadata. Only
     /// [`Command::queries_file_changes`] commands are queries.
     pub fn file_query(&self, command: &Command) -> Result<chat::FileChangeReply, ReadFailure> {
