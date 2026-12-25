@@ -5004,11 +5004,19 @@ fn a_restarted_window_shows_an_automation_pane_it_did_not_close() {
     use crate::workspace_model::views::{Scope, View};
 
     // A pane that went with its run is saved as left out, not as closed.
-    for (reason, shown) in [
-        ("absent from a newer workspace snapshot", true),
-        ("closed by user", false),
+    let omitted = "absent from a newer workspace snapshot";
+    let closed_by_user = "closed by user";
+    for (terminal, reason, shown) in [
+        (false, omitted, true),
+        (false, closed_by_user, false),
+        (true, omitted, true),
+        (true, closed_by_user, false),
     ] {
-        let (mut app, mut agent, pane, destination) = unloaded_chat_label_fixture();
+        let (mut app, mut agent, pane, destination) = if terminal {
+            managed_display_fixture()
+        } else {
+            unloaded_chat_label_fixture()
+        };
         agent.origin = crate::agent_execution::Origin::Automation {
             id: uuid::Uuid::new_v4(),
         };
@@ -5033,15 +5041,17 @@ fn a_restarted_window_shows_an_automation_pane_it_did_not_close() {
         assert_eq!(
             app.card_state(pane.id).unwrap().existence.is_open(),
             shown,
-            "{reason}"
+            "terminal {terminal}, {reason}"
         );
+        let cards = app.durable.cards.iter().filter(|card| card.id == pane.id);
+        assert_eq!(cards.count(), 1);
         assert_eq!(
             app.durable
                 .channels
                 .iter()
                 .any(|row| row.cards.contains(&pane.id)),
             shown,
-            "{reason}"
+            "terminal {terminal}, {reason}"
         );
     }
 }
@@ -5504,6 +5514,91 @@ fn an_earlier_run_opened_again_keeps_what_was_typed_over_restarts() {
         assert!(cards[0].existence.is_open());
         assert_eq!(saved.chat_drafts[&pane.id], "send this back");
     }
+}
+
+/// A later run that waits is shown unasked, under the conversation it has by
+/// then. Storage takes the pane back only once it is told of that change.
+#[test]
+fn a_later_run_shown_after_a_restart_keeps_what_is_typed_in_it() {
+    let (mut app, mut model, mut pane, destination) = mounted_automation_chat();
+    let directory = tempfile::tempdir().unwrap();
+    let store = crate::persistence::StateStore::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("labels-boot"),
+    )
+    .unwrap();
+    let save = |app: &mut Cagents| {
+        // The writer records these ahead of the snapshot they belong to.
+        for adoption in std::mem::take(&mut app.shared_views.chat_adoptions).into_values() {
+            store
+                .adopt_chat_identity(adoption.card, adoption.expected, &adoption.canonical)
+                .unwrap();
+        }
+        let state = app.persistent_workspace();
+        let base = store.stored_generations(state.id).unwrap();
+        let commit = store
+            .save_workspace(
+                &state,
+                crate::persistence::SnapshotBase {
+                    workspace: base.workspace,
+                    cards: &base.cards,
+                },
+            )
+            .unwrap();
+        assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+        store.load_workspace(state.id, None).unwrap().unwrap()
+    };
+    save(&mut app);
+
+    model.sequence += 1;
+    model.views[0].revision += 1;
+    model.views[0].panes.clear();
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+    let withdrawn = save(&mut app);
+
+    let mut restored = super::super::tests::context_inspector_test_app(false);
+    restored.durable = Arc::new(withdrawn);
+    restored.sidebar_model = app.sidebar_model.clone();
+    restored.workspace = Cagents::rebuild_workspace(&restored.durable);
+    restored.chat_ui = super::super::chat_ui::State::for_workspace(&restored.durable);
+    restored.shared_views = super::super::shared_views::State::for_workspace(&restored.durable);
+    drop(restored.initialize_runtimes());
+    drop(restored.apply_workspace_model_update(connected(model.clone())));
+    assert!(!restored.card_state(pane.id).unwrap().existence.is_open());
+
+    let CardKind::Chat(session) = &mut pane.kind else {
+        unreachable!("the fixture represents a chat");
+    };
+    let conversation = TerminalId::new();
+    session.id = conversation;
+    model.agents[0].session = Some(crate::agent_execution::HostedSession::Chat(session.clone()));
+    model.sequence += 1;
+    model.views[0].revision += 1;
+    model.views[0].panes.push(pane.clone());
+    drop(restored.apply_workspace_model_update(ModelUpdate::Read(model)));
+    let shown = restored.card_state(pane.id).unwrap();
+    assert!(shown.existence.is_open());
+    assert_eq!(shown.kind, pane.kind);
+
+    restored.chat_ui = super::super::chat_ui::State::with_drafts(std::collections::HashMap::from(
+        [(pane.id, "send this back".to_owned())],
+    ));
+    let saved = save(&mut restored);
+    let cards: Vec<_> = saved
+        .cards
+        .iter()
+        .filter(|card| card.id == pane.id)
+        .collect();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].existence.is_open());
+    assert!(matches!(&cards[0].kind, CardKind::Chat(saved) if saved.id == conversation));
+    let channel = saved
+        .channels
+        .iter()
+        .find(|row| row.id == destination)
+        .unwrap();
+    assert_eq!(channel.cards, [pane.id]);
+    assert_eq!(saved.chat_drafts[&pane.id], "send this back");
 }
 
 #[test]

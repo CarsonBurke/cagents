@@ -1854,11 +1854,12 @@ impl Cagents {
                 || self.shared_views.scope_settled(scope))
     }
 
-    /// Lets the pane of an automation's agent back in where this window
-    /// closed it only by leaving it out of a save, as it does when a run that
-    /// waited is over and its pane goes. A later run that waits is shown in
-    /// the same pane, which a restart would otherwise keep closed.
-    pub(in crate::app) fn admit_withdrawn_automation_panes(
+    /// Lets the terminal of an automation's agent back in where this window
+    /// closed it only by leaving it out of a save, as it does when a run is
+    /// over and its pane goes. A later run is shown in the same pane, which a
+    /// restart would otherwise keep closed. A chat left out returns without
+    /// this, and [`Self::return_detached_chat`] needs its card until then.
+    pub(in crate::app) fn admit_withdrawn_automation_terminals(
         &mut self,
         agents: &[crate::agent_execution::Agent],
         displays: &views::ManagedDisplayIndex<'_>,
@@ -1869,9 +1870,10 @@ impl Cagents {
                 agent.origin,
                 crate::agent_execution::Origin::Automation { .. }
             ) && !agent.closed
-                && self
-                    .card_state(id)
-                    .is_some_and(|card| cagents_window_store::is_snapshot_absence(&card.existence))
+                && self.card_state(id).is_some_and(|card| {
+                    cagents_window_store::is_snapshot_absence(&card.existence)
+                        && !cagents_window_store::chat_may_return(card)
+                })
                 && displays
                     .resolve(agent)
                     .is_some_and(|display| display.pane.is_some())

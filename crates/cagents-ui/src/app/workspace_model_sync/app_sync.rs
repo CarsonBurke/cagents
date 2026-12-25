@@ -2528,7 +2528,7 @@ impl Cagents {
         self.shared_views.reset_blocked_scopes();
         self.shared_views.quarantined =
             super::shared_views::quarantined_managed_panes(&model, &model.views, &display_index);
-        self.admit_withdrawn_automation_panes(&model.agents, &display_index);
+        self.admit_withdrawn_automation_terminals(&model.agents, &display_index);
         let mut new_managed_panes = Vec::new();
         let mut adopted_scopes = HashSet::new();
         let local_channels =
@@ -2733,14 +2733,15 @@ impl Cagents {
         display: crate::workspace_model::views::ManagedDisplay,
         channels: Option<&ManagedChannels>,
     ) -> Option<Task<Message>> {
-        // A pane nobody asked for waits for the task that names it.
+        // A pane nobody asked for waits for the task that names it, as does a
+        // chat a save only left out.
         if !matches!(
             agent.origin,
             crate::agent_execution::Origin::Automation { .. }
         ) && !self.chrome_ui.agent_labels.contains_key(&agent.id)
             && self
                 .card_state(CardId::from_uuid(agent.id.as_uuid()))
-                .is_none()
+                .is_none_or(cagents_window_store::chat_may_return)
         {
             return None;
         }
