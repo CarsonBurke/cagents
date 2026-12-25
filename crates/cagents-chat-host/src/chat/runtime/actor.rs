@@ -1686,6 +1686,11 @@ impl Actor {
             && !crate::process::clock::since_boot().is_ok_and(|now| now < expires_at)
         {
             decline("Idle provider retirement expired".into())
+        } else if matches!(request.mode, IdleClose::AccountSwitch(_)) && self.adapter.mode_pending()
+        {
+            // The conversation goes on in the mode it shows. The answer
+            // changes that, and the switch can be asked for from there.
+            Ok(IdleCloseOutcome::Changed)
         } else if state.generation == request.generation
             && retirement
             && self.native_holder.is_some()

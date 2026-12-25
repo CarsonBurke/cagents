@@ -7822,9 +7822,11 @@ fn permission_picker_updates_both_codex_policies() {
         step.writes[0]["params"]["sandboxPolicy"]["type"],
         "workspaceWrite"
     );
+    assert!(adapter.mode_pending());
     adapter
         .receive(json!({"id":step.writes[0]["id"], "result":{}}))
         .unwrap();
+    assert!(!adapter.mode_pending());
     // An update of other settings keeps the pair.
     let model_only = adapter
         .receive(json!({"method":"thread/settings/updated","params":{
