@@ -172,36 +172,24 @@ impl Cagents {
             // An old-scope receipt cannot retire an already retargeted retry.
             return;
         };
+        // What a terminal reports of itself (how it ended, the conversation it
+        // would resume, its transcript) is nothing a person did, so none of it
+        // is theirs to lose. Another window can have reported the same end or
+        // closed the pane, the daemon can know more already, and an agent's
+        // pane shows its chat again once its console has ended.
+        let terminal_report = matches!(change, Change::UpdateTerminalSource { before, pane, .. }
+            if before.pending_terminal_start == pane.pending_terminal_start
+                && before.scope == pane.scope
+                && matches!((&before.kind, &pane.kind),
+                    (CardKind::Terminal(a), CardKind::Terminal(b)) if a.same_terminal(b)));
         // Another window can publish the same session update first, as when two
-        // windows attached to one conversation both learn its provider session,
-        // or the daemon advances a live terminal's own self-reported metadata
-        // (`resume_hint` / `transcript_path`) ahead of a window echo.
+        // windows attached to one conversation both learn its provider session.
         // Only a session update qualifies: a refused name or width edit can be lost.
         let session_already_applied = matches!(change, Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. } if {
             let same_source = |a: &Pane, b: &Pane| {
                 views::same_source_kind(&a.kind, &b.kind)
                     && a.pending_terminal_start == b.pending_terminal_start
                     && a.scope == b.scope
-            };
-            let superseded_terminal_report = |current: &Pane| {
-                matches!(change, Change::UpdateTerminalSource { .. })
-                    && before.pending_terminal_start == pane.pending_terminal_start
-                    && before.scope == pane.scope
-                    && views::same_removal_source(before, current)
-                    && matches!(
-                        (&before.kind, &pane.kind, &current.kind),
-                        (
-                            CardKind::Terminal(before_terminal),
-                            CardKind::Terminal(pane_terminal),
-                            CardKind::Terminal(current_terminal),
-                        ) if before_terminal.same_terminal(pane_terminal)
-                            && before_terminal.continuity == pane_terminal.continuity
-                            && (before_terminal.resume_hint == pane_terminal.resume_hint
-                                || current_terminal.resume_hint != before_terminal.resume_hint)
-                            && (before_terminal.transcript_path == pane_terminal.transcript_path
-                                || current_terminal.transcript_path
-                                    != before_terminal.transcript_path)
-                    )
             };
             let mut owners = self
                 .workspace_model
@@ -210,9 +198,7 @@ impl Cagents {
                 .flat_map(|view| &view.panes)
                 .filter(|current| current.id == pane.id);
             !same_source(before, pane)
-                && owners
-                    .next()
-                    .is_some_and(|current| same_source(current, pane) || superseded_terminal_report(current))
+                && owners.next().is_some_and(|current| same_source(current, pane))
                 && owners.next().is_none()
         });
         let mut retry = None;
@@ -279,7 +265,7 @@ impl Cagents {
         // Nothing was lost once any name or width it changed is on its way again
         // or already there, so there is nothing to tell anyone about. A field it
         // did not change may have moved on since, as a suggested title does.
-        let already_applied = session_already_applied
+        let nothing_lost = (session_already_applied || terminal_report)
             && (retry.is_some()
                 || matches!(change, Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. }
                     if self
@@ -287,14 +273,14 @@ impl Cagents {
                         .views
                         .iter()
                         .flat_map(|view| &view.panes)
-                        .any(|current| current.id == pane.id
-                            && (before.title == pane.title || current.title == pane.title)
+                        .filter(|current| current.id == pane.id)
+                        .all(|current| (before.title == pane.title || current.title == pane.title)
                             && (before.user_title == pane.user_title
                                 || current.user_title == pane.user_title)
                             && (before.width_fraction == pane.width_fraction
                                 || current.width_fraction == pane.width_fraction))));
-        if already_applied {
-            tracing::debug!(?scope, %operation, %error, "pane session update lost to an identical one");
+        if nothing_lost {
+            tracing::debug!(?scope, %operation, %error, "refused pane session update lost nothing");
         } else {
             tracing::warn!(?scope, %operation, %error, "refused source-sensitive pane intent; host applied no fields");
         }
@@ -326,7 +312,7 @@ impl Cagents {
                     .workspace
                     .pending_close()
                     .is_none_or(|close| close.unmounting != pane.id));
-        if !already_applied && shown {
+        if !nothing_lost && shown {
             self.notices.record(TransientNotice::warning(
                 Raised::Background,
                 if retried_layout {
