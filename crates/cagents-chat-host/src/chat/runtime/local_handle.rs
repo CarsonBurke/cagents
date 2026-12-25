@@ -1928,16 +1928,23 @@ impl LocalHandle {
         }
         retained.take();
         detached.take();
-        let generation = {
-            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.native_continuity = super::super::NativeContinuity::ReconnectOnly;
-            state.generation += 1;
-            state.generation
-        };
+        // The completed chat must already read as one no server is kept for.
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .native_continuity = super::super::NativeContinuity::ReconnectOnly;
         // A provider that outlived its worker might have consumed its queue.
         // Do not recover the actor's last unconfirmed copy of that input.
         self.0.completed.store(true, Ordering::Release);
         self.0.native_exit_pending.store(false, Ordering::Release);
+        // As after the worker's own exit: whoever read the chat before those
+        // flags reads it once more.
+        let generation = {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.generation += 1;
+            state.generation
+        };
         drop(detached);
         drop(retained);
         drop(worker);
