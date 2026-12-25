@@ -225,6 +225,28 @@ fn a_device_projects_owner_picture_follows_the_devices_github_read() {
         assert!(shown(&app));
         read(&mut app, Err("The device stopped answering".into()));
         assert!(shown(&app));
+
+        // Its folder lost its repository.
+        let folder = app
+            .sidebar_model
+            .project(project)
+            .unwrap()
+            .repository
+            .clone();
+        let plain = crate::device_service::Navigation {
+            repository: folder.clone(),
+            worktrees: vec![crate::device_service::NavigationWorktree {
+                path: folder,
+                ..Default::default()
+            }],
+        };
+        app.repository_load.generations.insert(project, 1);
+        drop(app.device_project_loaded(project, 1, Ok(plain)));
+        assert!(!shown(&app));
+        // An answer from before that doesn't bring it back.
+        drop(app.device_github_read(project, ready()));
+        assert!(!shown(&app));
+        assert!(!app.sidebar_model.project(project).unwrap().github_ready);
     });
 }
 

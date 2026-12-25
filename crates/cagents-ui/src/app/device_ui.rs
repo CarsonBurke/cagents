@@ -1308,6 +1308,11 @@ impl Cagents {
         // The branch each worktree is on, for its channel's Recreate once it
         // is removed: the device's Git records, not this computer's, say.
         self.remember_worktree_branches(project_id);
+        let left_github = if becomes_folder {
+            self.leave_device_github(project_id)
+        } else {
+            Task::none()
+        };
         let github = self.device_checkouts_listed(project_id, records, asked);
         if unread {
             self.device_ui.statuses.wake(project_id);
@@ -1332,6 +1337,7 @@ impl Cagents {
         Task::batch([
             reconciled,
             creations,
+            left_github,
             github,
             statuses,
             pull_requests,
