@@ -51,7 +51,7 @@ pub use list_navigation::{
 };
 mod reveal_focus;
 pub(crate) use reveal_focus::revealing_focused;
-pub use reveal_focus::{focus_group, holds_place, reveal_focus, reveal_focused};
+pub use reveal_focus::{focus_group, focus_if_free, holds_place, reveal_focus, reveal_focused};
 mod row_focus;
 pub use row_focus::retain_row_focus;
 pub(crate) use row_focus::{Passing, RowKind, RowMark, focus_row, passing_control};

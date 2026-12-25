@@ -2455,6 +2455,17 @@ impl DiffModel {
         row(&lines, line)
     }
 
+    /// The logical row that shows old-side source `line`, or the first one
+    /// after it, and the last row past the end. `None` without rows.
+    pub fn row_at_old_line(&self, mode: DiffMode, line: u32) -> Option<usize> {
+        let shows = |old: Option<u32>| old.is_some_and(|old| old >= line);
+        match mode {
+            DiffMode::Inline => self.inline_rows.iter().position(|row| shows(row.old_line)),
+            DiffMode::Split => self.split_rows.iter().position(|row| shows(row.old_line)),
+        }
+        .or_else(|| self.row_count(mode).checked_sub(1))
+    }
+
     /// The syntax theme this model's spans were coloured with, so a cached
     /// model can be rebuilt when the user changes the setting.
     #[must_use]
