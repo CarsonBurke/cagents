@@ -126,15 +126,9 @@ fn release_notes_button<'a>(url: &str) -> Element<'a, Action> {
         .into()
 }
 
-/// A font chosen from the fixed-pitch families installed here. `unset` is
-/// what an empty value means. The chosen font stays in the list when it is
-/// not installed.
-fn monospace_font_setting<'a>(
-    family: &str,
-    unset: &'static str,
-    field: SettingsField,
-    invalid: &'a HashMap<SettingsField, String>,
-) -> Setting<'a, Action> {
+const MISSING_FONT_WARNING: &str = "Not installed; using system monospace";
+
+fn installed_monospace_fonts() -> &'static [String] {
     static FAMILIES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
         let fonts = cosmic::iced::advanced::graphics::text::font_system()
             .read()
@@ -153,32 +147,67 @@ fn monospace_font_setting<'a>(
         names.dedup();
         names
     });
-    let mut values = vec![String::new()];
-    values.extend(FAMILIES.iter().cloned());
-    if !values.iter().any(|value| value == family) {
-        values.push(family.to_owned());
+    FAMILIES.as_slice()
+}
+
+fn is_installed_monospace(family: &str, installed: &[String]) -> bool {
+    let family = family.trim();
+    family.is_empty()
+        || installed
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(family))
+}
+
+/// An editable font combobox backed by the fixed-pitch families installed here.
+/// `unset` is what an empty value means. Any non-empty family not present in
+/// the installed list still saves, with an inline fallback warning.
+fn monospace_font_setting<'a>(
+    family: &'a str,
+    unset: &'static str,
+    field: SettingsField,
+    invalid: &'a HashMap<SettingsField, String>,
+) -> Setting<'a, Action> {
+    monospace_font_setting_with_families(family, unset, field, invalid, installed_monospace_fonts())
+}
+
+fn monospace_font_setting_with_families<'a>(
+    family: &'a str,
+    unset: &'static str,
+    field: SettingsField,
+    invalid: &'a HashMap<SettingsField, String>,
+    installed: &[String],
+) -> Setting<'a, Action> {
+    let mut options = Vec::with_capacity(installed.len() + 1);
+    options.push(settings_widgets::ComboboxOption::new(unset, ""));
+    options.extend(
+        installed
+            .iter()
+            .map(|name| settings_widgets::ComboboxOption::new(name.clone(), name.clone())),
+    );
+    let error = invalid.get(&field).map(String::as_str);
+    let warning = (!is_installed_monospace(family, installed)).then_some(MISSING_FONT_WARNING);
+    let mut control = settings_widgets::combobox(
+        field.label(),
+        unset,
+        family,
+        options,
+        move |value| Action::SettingsDraftChanged { field, value },
+        move |value| Action::SettingsChanged { field, value },
+    )
+    .width(Length::Fixed(TEXT_INPUT_WIDTH));
+    if let Some(error) = error {
+        control = control.error(error);
     }
-    let selected = values.iter().position(|value| value == family);
-    let labels = values
-        .iter()
-        .map(|value| {
-            if value.is_empty() {
-                unset.to_owned()
-            } else {
-                value.clone()
-            }
-        })
-        .collect();
-    let detail =
-        "Fixed-width fonts on this computer. For any other, type its name in settings.toml.";
-    settings_widgets::choice(field.label(), detail, labels, selected, move |index| {
-        Action::SettingsChanged {
-            field,
-            value: values[index].clone(),
-        }
-    })
-    .error(invalid.get(&field).map(String::as_str))
-    .keywords("font family monospace fixed-pitch installed monospace fonts nerd font")
+    let detail = "Pick an installed fixed-width font, or type any family name.";
+    let mut setting = setting_field(field.label(), detail, control.into())
+        .error(error)
+        .warning(warning)
+        .keywords("font family monospace fixed-pitch installed monospace fonts nerd font")
+        .keywords(unset);
+    if !installed.is_empty() {
+        setting = setting.keywords(installed.join(" "));
+    }
+    setting
 }
 
 /// Whether a family that does not declare itself fixed-pitch is named as one.
@@ -250,11 +279,60 @@ struct Steps {
     default: f32,
 }
 
+#[derive(Clone, Copy)]
+struct StepBounds {
+    min: f32,
+    max: f32,
+    step: f32,
+}
+
 /// `value` as the settings file spells it: at most three decimals, and a
 /// whole number without any.
 fn step_value(value: f32) -> String {
     let value = format!("{value:.3}");
     value.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn stepper_control<'a>(
+    label: &'static str,
+    field: SettingsField,
+    current: f32,
+    bounds: StepBounds,
+    reset: Option<(String, Action)>,
+    show: impl Fn(f32) -> String,
+) -> Element<'a, Action> {
+    let StepBounds { min, max, step } = bounds;
+    let change = |next: f32| Action::SettingsChanged {
+        field,
+        value: step_value(next.clamp(min, max)),
+    };
+    // Resetting shows only once there is something to reset, in room kept
+    // for it, so the other buttons never move.
+    let reset: Element<'a, Action> = match reset {
+        Some((tip, action)) => ui_controls::icon_button(Icon::Undo, tip)
+            .on_press(action)
+            .into(),
+        None => iced::widget::Space::new()
+            .width(design::PRIMARY_CONTROL_SIZE)
+            .into(),
+    };
+    widget::row::with_children(vec![
+        reset,
+        ui_controls::icon_button(Icon::Minus, format!("Decrease {label}"))
+            .on_press_maybe((current > min).then(|| change(current - step)))
+            .into(),
+        widget::container(design::body(show(current)))
+            .center_x(72)
+            .center_y(design::PRIMARY_CONTROL_SIZE)
+            .into(),
+        ui_controls::icon_button(Icon::Plus, format!("Increase {label}"))
+            .on_press_maybe((current < max).then(|| change(current + step)))
+            .into(),
+    ])
+    .spacing(space::XS)
+    .align_y(Alignment::Center)
+    .width(Length::Shrink)
+    .into()
 }
 
 /// A number changed a step at a time, shown as `show` words it. A saved value
@@ -274,39 +352,78 @@ fn setting_stepper<'a>(
         default,
     } = steps;
     let current = value.parse::<f32>().unwrap_or(default);
-    let change = |next: f32| Action::SettingsChanged {
+    let reset = (current != default).then(|| {
+        (
+            format!("Reset {label}"),
+            Action::SettingsChanged {
+                field,
+                value: step_value(default.clamp(min, max)),
+            },
+        )
+    });
+    let control = stepper_control(
+        label,
         field,
-        value: step_value(next.clamp(min, max)),
-    };
-    // Resetting shows only once there is something to reset, in room kept
-    // for it, so the other buttons never move.
-    let reset: Element<'a, Action> = if current == default {
-        iced::widget::Space::new()
-            .width(design::PRIMARY_CONTROL_SIZE)
-            .into()
-    } else {
-        ui_controls::icon_button(Icon::Undo, format!("Reset {label}"))
-            .on_press(change(default))
-            .into()
-    };
-    let control = widget::row::with_children(vec![
+        current,
+        StepBounds { min, max, step },
         reset,
-        ui_controls::icon_button(Icon::Minus, format!("Decrease {label}"))
-            .on_press_maybe((current > min).then(|| change(current - step)))
-            .into(),
-        widget::container(design::body(show(current)))
-            .center_x(72)
-            .center_y(design::PRIMARY_CONTROL_SIZE)
-            .into(),
-        ui_controls::icon_button(Icon::Plus, format!("Increase {label}"))
-            .on_press_maybe((current < max).then(|| change(current + step)))
-            .into(),
-    ])
-    .spacing(space::XS)
-    .align_y(Alignment::Center)
-    .width(Length::Shrink)
-    .into();
+        show,
+    );
     setting_field(label, detail, control)
+}
+
+/// Editor font size stepper: steps from the terminal's font size while unset,
+/// and resets back to following the terminal with an empty value.
+fn editor_font_size_setting<'a>(
+    draft: &SettingsDraft,
+    invalid: &'a HashMap<SettingsField, String>,
+) -> Setting<'a, Action> {
+    let field = SettingsField::EditorFontSize;
+    let label = field.label();
+    let terminal_size = draft
+        .terminal_font_size
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|size| (8.0..=40.0).contains(size))
+        .unwrap_or(14.0);
+    let has_explicit = !draft.editor_font_size.trim().is_empty();
+    let current = draft
+        .editor_font_size
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|size| size.is_finite())
+        .unwrap_or(terminal_size);
+    let detail = if has_explicit {
+        ""
+    } else {
+        "Same as the terminal."
+    };
+    let reset = has_explicit.then(|| {
+        (
+            format!("Reset {label} to same as the terminal"),
+            Action::SettingsChanged {
+                field,
+                value: String::new(),
+            },
+        )
+    });
+    let control = stepper_control(
+        label,
+        field,
+        current,
+        StepBounds {
+            min: 8.0,
+            max: 40.0,
+            step: 1.0,
+        },
+        reset,
+        pixels,
+    );
+    setting_field(label, detail, control)
+        .error(invalid.get(&field).map(String::as_str))
+        .keywords("editor font size editor_font_size zoom same as the terminal")
 }
 
 fn percent(value: f32) -> String {
@@ -1293,14 +1410,7 @@ vec![settings_group("", "", fields),            settings_group(
                         invalid,
                     )
                     .keywords("editor_font_family"),
-                    setting_amount(
-                        "From 8 to 40. Empty follows the terminal.",
-                        &draft.editor_font_size,
-                        "px",
-                        SettingsField::EditorFontSize,
-                        invalid,
-                    )
-                    .keywords("editor font size editor_font_size zoom same as the terminal"),
+                    editor_font_size_setting(draft, invalid),
                 ],
             ),
             settings_group("Files and changes", "", {
@@ -4349,7 +4459,7 @@ mod keyboard_table_tests {
                 SettingsCategory::Terminal,
                 vec!["Fira Code", "15.5 px", "140%", "5 px", "110%"],
             ),
-            (SettingsCategory::Editor, vec!["Iosevka", "13.5"]),
+            (SettingsCategory::Editor, vec!["Iosevka", "13.5 px"]),
             (SettingsCategory::Inspector, vec!["405 px"]),
         ] {
             let mut element = settings_layout(category, &draft, "", &context, 900.0);
@@ -4923,5 +5033,343 @@ mod keyboard_table_tests {
 
         let page = read(SettingsCategory::General, "", &none, 420.0);
         assert!(menu(&page, "Settings page"));
+    }
+
+    /// Clicks the center of the a11y node labeled `label` in `element` and
+    /// returns the messages emitted.
+    fn click_labeled(element: &mut Element<'_, Action>, label: &str) -> Vec<Action> {
+        use iced::{
+            Event, Point, Rectangle, Size,
+            advanced::{Layout, Shell, clipboard::Null, layout, mouse, widget::Tree},
+        };
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(900.0, 2000.0));
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let rect = nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .find_map(|entry| {
+                let entry = entry.node();
+                if entry.label() == Some(label) {
+                    entry.bounds()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| panic!("no accessible node labeled {label:?}"));
+        let center = Point::new(
+            ((rect.x0 + rect.x1) / 2.0) as f32,
+            ((rect.y0 + rect.y1) / 2.0) as f32,
+        );
+        let mut messages = Vec::new();
+        for event in [
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(center),
+                &renderer,
+                &mut Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+        }
+        messages
+    }
+
+    #[test]
+    fn editor_font_size_stepper_steps_from_terminal_respects_bounds_and_resets() {
+        let mut settings = AppSettings {
+            terminal_font_size: 16.0,
+            editor_font_size: None,
+            ..AppSettings::default()
+        };
+        let invalid = HashMap::new();
+        let make_row = |settings: &AppSettings| {
+            let draft = SettingsDraft::from_settings(settings);
+            settings_group("Text", "", vec![editor_font_size_setting(&draft, &invalid)])
+                .view("Editor", "")
+                .unwrap()
+        };
+
+        // Unset: shows terminal size + "Same as the terminal.", no reset button.
+        let controls = announced_in(make_row(&settings));
+        assert!(controls.iter().any(|c| c.name == "16 px"), "{controls:#?}");
+        assert!(
+            controls.iter().any(|c| c.name == "Same as the terminal."),
+            "{controls:#?}"
+        );
+        assert!(
+            !controls.iter().any(|c| c.name.contains("Reset Font size")),
+            "no reset button while already following terminal: {controls:#?}"
+        );
+        assert!(find(&controls, "Decrease Font size").enabled);
+        assert!(find(&controls, "Increase Font size").enabled);
+
+        let down = click_labeled(&mut make_row(&settings), "Decrease Font size");
+        assert!(
+            matches!(
+                down.as_slice(),
+                [Action::SettingsChanged {
+                    field: SettingsField::EditorFontSize,
+                    value,
+                }] if value == "15"
+            ),
+            "{down:?}"
+        );
+        let up = click_labeled(&mut make_row(&settings), "Increase Font size");
+        assert!(
+            matches!(
+                up.as_slice(),
+                [Action::SettingsChanged {
+                    field: SettingsField::EditorFontSize,
+                    value,
+                }] if value == "17"
+            ),
+            "{up:?}"
+        );
+
+        // Lower bound (8 px): Decrease disabled, Increase steps to 9, Reset clears to "".
+        settings.editor_font_size = Some(8.0);
+        let at_min = announced_in(make_row(&settings));
+        assert!(at_min.iter().any(|c| c.name == "8 px"), "{at_min:#?}");
+        assert!(!at_min.iter().any(|c| c.name == "Same as the terminal."));
+        assert!(!find(&at_min, "Decrease Font size").enabled);
+        assert!(find(&at_min, "Increase Font size").enabled);
+        let reset_label = "Reset Font size to same as the terminal";
+        assert!(find(&at_min, reset_label).enabled);
+        let reset = click_labeled(&mut make_row(&settings), reset_label);
+        assert!(
+            matches!(
+                reset.as_slice(),
+                [Action::SettingsChanged {
+                    field: SettingsField::EditorFontSize,
+                    value,
+                }] if value.is_empty()
+            ),
+            "{reset:?}"
+        );
+
+        // Upper bound (40 px): Increase disabled, Decrease steps to 39.
+        settings.editor_font_size = Some(40.0);
+        let at_max = announced_in(make_row(&settings));
+        assert!(at_max.iter().any(|c| c.name == "40 px"), "{at_max:#?}");
+        assert!(find(&at_max, "Decrease Font size").enabled);
+        assert!(!find(&at_max, "Increase Font size").enabled);
+        let down = click_labeled(&mut make_row(&settings), "Decrease Font size");
+        assert!(
+            matches!(
+                down.as_slice(),
+                [Action::SettingsChanged {
+                    field: SettingsField::EditorFontSize,
+                    value,
+                }] if value == "39"
+            ),
+            "{down:?}"
+        );
+    }
+
+    #[test]
+    fn non_installed_font_family_saves_and_warns_until_installed_font_is_picked() {
+        use super::super::form::{SettingsDecision, settings_update};
+        use iced::{
+            Event, Point, Rectangle, Size, Vector,
+            advanced::{Layout, Shell, clipboard::Null, layout, mouse, widget::Tree},
+        };
+
+        let installed = vec![
+            "DejaVu Sans Mono".to_owned(),
+            "Fira Code".to_owned(),
+            "JetBrains Mono".to_owned(),
+        ];
+        let missing = "Nonexistent Test Mono 9999";
+        let invalid = HashMap::new();
+
+        for (field, unset, category) in [
+            (
+                SettingsField::TerminalFontFamily,
+                "System monospace",
+                SettingsCategory::Terminal,
+            ),
+            (
+                SettingsField::EditorFontFamily,
+                SAME_AS_TERMINAL,
+                SettingsCategory::Editor,
+            ),
+        ] {
+            // 1. Typing and saving a non-installed font family succeeds (persists).
+            let SettingsDecision::Persist(updated) =
+                settings_update(&AppSettings::default(), field, missing)
+            else {
+                panic!("{field:?} must persist a non-installed font family");
+            };
+            let draft = SettingsDraft::from_settings(&updated);
+            let value = match field {
+                SettingsField::TerminalFontFamily => draft.terminal_font_family.as_str(),
+                SettingsField::EditorFontFamily => draft.editor_font_family.as_str(),
+                _ => unreachable!(),
+            };
+            assert_eq!(value, missing);
+
+            // 2. Rendering the setting shows the inline fallback warning and no
+            //    outdated settings.toml instruction.
+            let mut row = settings_group(
+                "Text",
+                "",
+                vec![monospace_font_setting_with_families(
+                    value, unset, field, &invalid, &installed,
+                )],
+            )
+            .view(category.label(), "")
+            .unwrap();
+            let controls = announced_in(
+                settings_group(
+                    "Text",
+                    "",
+                    vec![monospace_font_setting_with_families(
+                        value, unset, field, &invalid, &installed,
+                    )],
+                )
+                .view(category.label(), "")
+                .unwrap(),
+            );
+            assert!(
+                controls.iter().any(|c| c.name == MISSING_FONT_WARNING),
+                "{field:?} should show missing-font warning: {controls:#?}"
+            );
+            assert!(
+                !controls.iter().any(|c| c.name.contains("settings.toml")),
+                "{field:?} should no longer direct users to settings.toml: {controls:#?}"
+            );
+
+            // Also verify the full settings page renders the warning end-to-end.
+            let page_controls =
+                announced_from(&updated, category, "", DictationSettings::default());
+            assert!(
+                page_controls.iter().any(|c| c.name == MISSING_FONT_WARNING),
+                "{category:?} page should render missing-font warning: {page_controls:#?}"
+            );
+
+            // 3. Open the combobox dropdown via its toggle and pick an installed
+            //    font ("Fira Code"), then verify saving it clears the warning.
+            let renderer = ui_controls::accessibility_probe::headless_renderer();
+            let viewport = Rectangle::new(Point::ORIGIN, Size::new(900.0, 2000.0));
+            let mut tree = Tree::new(row.as_widget());
+            let node = row.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            let nodes =
+                row.as_widget()
+                    .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+            let toggle_rect = nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .find_map(|entry| {
+                    let entry = entry.node();
+                    if entry.label() == Some("Choose Font") {
+                        entry.bounds()
+                    } else {
+                        None
+                    }
+                })
+                .expect("combobox toggle button");
+            let toggle_center = Point::new(
+                ((toggle_rect.x0 + toggle_rect.x1) / 2.0) as f32,
+                ((toggle_rect.y0 + toggle_rect.y1) / 2.0) as f32,
+            );
+            let mut messages = Vec::new();
+            row.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Layout::new(&node),
+                mouse::Cursor::Available(toggle_center),
+                &renderer,
+                &mut Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            {
+                let mut overlay = row
+                    .as_widget_mut()
+                    .overlay(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        &viewport,
+                        Vector::ZERO,
+                    )
+                    .expect("combobox menu opens on chevron click");
+                let menu_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+                // Option 0 is unset, 1 is DejaVu Sans Mono, 2 is Fira Code.
+                let row2_center = Point::new(
+                    menu_node.bounds().center_x(),
+                    menu_node.bounds().y
+                        + design::POPOVER_INSET
+                        + 2.0 * (design::DENSE_ROW_HEIGHT + design::POPOVER_ROW_GAP)
+                        + design::DENSE_ROW_HEIGHT / 2.0,
+                );
+                overlay.as_overlay_mut().update(
+                    &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Layout::new(&menu_node),
+                    mouse::Cursor::Available(row2_center),
+                    &renderer,
+                    &mut Null,
+                    &mut Shell::new(&mut messages),
+                );
+            }
+            let picked = match messages.as_slice() {
+                [Action::SettingsChanged { field: f, value }] if *f == field => value.clone(),
+                other => panic!("expected SettingsChanged for {field:?}, got {other:?}"),
+            };
+            assert_eq!(picked, "Fira Code");
+
+            let SettingsDecision::Persist(repaired) = settings_update(&updated, field, &picked)
+            else {
+                panic!("picking an installed font must persist");
+            };
+            let repaired_draft = SettingsDraft::from_settings(&repaired);
+            let repaired_value = match field {
+                SettingsField::TerminalFontFamily => repaired_draft.terminal_font_family.as_str(),
+                SettingsField::EditorFontFamily => repaired_draft.editor_font_family.as_str(),
+                _ => unreachable!(),
+            };
+            for clear_value in [repaired_value, "fira code", ""] {
+                let cleared = announced_in(
+                    settings_group(
+                        "Text",
+                        "",
+                        vec![monospace_font_setting_with_families(
+                            clear_value,
+                            unset,
+                            field,
+                            &invalid,
+                            &installed,
+                        )],
+                    )
+                    .view(category.label(), "")
+                    .unwrap(),
+                );
+                assert!(
+                    !cleared.iter().any(|c| c.name == MISSING_FONT_WARNING),
+                    "{field:?} with {clear_value:?} should clear warning: {cleared:#?}"
+                );
+            }
+        }
     }
 }
