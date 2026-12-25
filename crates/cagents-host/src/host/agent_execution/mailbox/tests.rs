@@ -1347,6 +1347,7 @@ fn every_waiting_message_reaches_the_conversation_in_one_prompt_in_order() {
 
 #[test]
 fn candidate_feedback_follows_the_resumed_author_as_user_text_once() {
+    use super::super::candidates::FeedbackText;
     use crate::candidates::{Author, FeedbackDelivery};
     let mut fixture = Delivering::new(&[]);
     let author = Author {
@@ -1374,7 +1375,8 @@ fn candidate_feedback_follows_the_resumed_author_as_user_text_once() {
     );
     let id = uuid::Uuid::new_v4();
     let text = "Please simplify this.\n\nCandidate d5823; src/lib.rs:4";
-    let send = || super::super::candidates::deliver_author(&fixture.host, &author, id, text.into());
+    let feedback = FeedbackText::plain(text);
+    let send = || super::super::candidates::deliver_author(&fixture.host, &author, id, &feedback);
     let message = MessageId::from_uuid(id);
     assert_eq!(send().unwrap(), FeedbackDelivery::Sent { message });
     // The author's conversation resumes in a new session, as a daemon
@@ -1413,7 +1415,7 @@ fn candidate_feedback_follows_the_resumed_author_as_user_text_once() {
         &fixture.host,
         &author,
         uuid::Uuid::new_v4(),
-        "Another comment".into(),
+        &FeedbackText::plain("Another comment"),
     );
     assert!(new_feedback.unwrap_err().contains("session has stopped"));
     fixture.host.lock().unwrap().chats.insert(successor, record);

@@ -78,7 +78,7 @@ impl Starts {
             &candidate,
             channel,
             uuid::Uuid::new_v4(),
-            "Please simplify this.".into(),
+            &candidates::FeedbackText::plain("Please simplify this."),
             None,
             None,
         )

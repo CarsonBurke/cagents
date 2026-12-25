@@ -10,7 +10,6 @@ mod store;
 use crate::digest::sha256_hex;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fmt::Write,
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -26,15 +25,22 @@ use crate::{
     agent_execution::{Authority, Lineage, Origin},
     candidates::{
         Candidate, CandidateId, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
-        FeedbackReceipt, ListFilter, ListRow, ListRowsPage, MAX_LIMIT, MAX_TEXT_BYTES, Request,
-        Response, Revision, SessionStatus, State,
+        FeedbackReceipt, InlineComment, ListFilter, ListRow, ListRowsPage, MAX_LIMIT,
+        MAX_TEXT_BYTES, Request, Response, Revision, SessionStatus, State,
     },
     model::{ChannelId, ChannelTitleSource, MessageId, ProjectKind, TerminalId},
+    prompt_data::Prompt,
     terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerMessage},
     workspace_model::ModelEdit,
 };
 
-use super::{agent_execution, client, model::Registry, state::SharedHost, workspace};
+use super::{
+    agent_execution::{self, candidates::FeedbackText},
+    client,
+    model::Registry,
+    state::SharedHost,
+    workspace,
+};
 
 #[derive(Clone)]
 pub(super) struct Handle(Arc<Inner>);
@@ -279,9 +285,7 @@ impl Handle {
                     return Ok(());
                 };
                 let candidate = self.store().candidate(id)?;
-                // The event was validated before it was stored. Its title may
-                // have changed since then, and does not identify the feedback.
-                let text = feedback_text_with_title(id, "", feedback)?;
+                let text = feedback_text(&candidate, feedback)?;
                 let delivery = match destination {
                     FeedbackDestination::Author => {
                         if let Some(author) = &candidate.author {
@@ -912,10 +916,10 @@ impl Handle {
                 .as_ref()
                 .ok_or_else(|| "The candidate has no authoring session".to_owned())
                 .and_then(|author| {
-                    agent_execution::candidates::deliver_author(host, author, feedback_id, text)
+                    agent_execution::candidates::deliver_author(host, author, feedback_id, &text)
                 }),
             FeedbackDestination::NewSession { provider, account } => {
-                self.deliver_new(host, &candidate, feedback_id, text, provider, account)
+                self.deliver_new(host, &candidate, feedback_id, &text, provider, account)
             }
         };
         let delivery = result.unwrap_or_else(FeedbackDelivery::Failed);
@@ -937,7 +941,7 @@ impl Handle {
         host: &SharedHost,
         candidate: &Candidate,
         feedback_id: Uuid,
-        text: String,
+        text: &FeedbackText,
         provider: Option<crate::agent::Provider>,
         account: Option<crate::account::AccountId>,
     ) -> Result<FeedbackDelivery, String> {
@@ -945,7 +949,7 @@ impl Handle {
             host,
             candidate,
             feedback_id,
-            &text,
+            text,
             provider,
             account.as_ref(),
         )? {
@@ -1290,28 +1294,27 @@ fn validate_pr(pr: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The message feedback is delivered as. Its first line names the
-/// candidate by title as well as ID, as a new session's provider may title
-/// the conversation from it.
-fn feedback_text(candidate: &Candidate, feedback: &Feedback) -> Result<String, String> {
-    feedback_text_with_title(candidate.id, &candidate.title, feedback)
-}
-
-fn feedback_text_with_title(
-    id: CandidateId,
-    title: &str,
-    feedback: &Feedback,
-) -> Result<String, String> {
-    let mut text = format!("Feedback on candidate \"{title}\" ({id})\n\n");
+/// The message feedback is delivered as: what the person wrote, and then what
+/// it is about as data, since agents chose the title and the files' names.
+fn feedback_text(candidate: &Candidate, feedback: &Feedback) -> Result<FeedbackText, String> {
+    let id = candidate.id;
+    let mut words = format!("Feedback on candidate {id}");
+    let mut body = String::new();
+    let mut places = Vec::new();
     match feedback {
         Feedback::Comment(comment) => {
             validate_text(comment, true)?;
-            text.push_str(comment);
+            body.push_str(comment);
+            words.push_str("\n\n");
+            words.push_str(comment);
         }
         Feedback::Review(comments) => {
             if comments.is_empty() || comments.len() > 100 {
                 return Err("A review must contain 1–100 inline comments".into());
             }
+            words.push_str(
+                ". The JSON after the comments says which line of which file each is about.",
+            );
             for (index, comment) in comments.iter().enumerate() {
                 let file = repository_file(&comment.file)
                     .filter(|_| {
@@ -1320,29 +1323,44 @@ fn feedback_text_with_title(
                     })
                     .ok_or("Use a repository-relative file, positive line and full Git commit ID for each anchor")?;
                 validate_text(&comment.text, true)?;
+                let InlineComment {
+                    line, commit, text, ..
+                } = comment;
                 if index > 0 {
-                    text.push_str("\n\n");
+                    body.push_str("\n\n");
                 }
-                write!(
-                    text,
-                    "{}:{} ({})\n{}",
-                    file, comment.line, comment.commit, comment.text
-                )
-                .expect("writing to a string cannot fail");
-                if text.len() > MAX_TEXT_BYTES {
-                    return Err(format!(
-                        "Feedback and its references must fit in {MAX_TEXT_BYTES} bytes"
-                    ));
+                body.push_str(&format!("{file}:{line} ({commit})\n{text}"));
+                if body.len() > MAX_TEXT_BYTES {
+                    break;
                 }
+                let number = index + 1;
+                words.push_str(&format!("\n\nComment {number}:\n{text}"));
+                places.push(serde_json::json!({
+                    "comment": number,
+                    "file": file,
+                    "line": line,
+                    "commit": commit,
+                }));
             }
         }
     }
-    if text.len() > MAX_TEXT_BYTES {
+    if body.len() > MAX_TEXT_BYTES {
         return Err(format!(
             "Feedback and its references must fit in {MAX_TEXT_BYTES} bytes"
         ));
     }
-    Ok(text)
+    let mut data = Vec::new();
+    if !places.is_empty() {
+        data.push(("comments", places.into()));
+    }
+    // Last, for `FeedbackText::is` to find.
+    data.push((FeedbackText::TITLE, candidate.title.as_str().into()));
+    let mut prompt = Prompt::new(words);
+    prompt.data(data);
+    Ok(FeedbackText {
+        text: prompt.finish(),
+        body,
+    })
 }
 
 fn project_feedback(registry: &Registry, event: &mut Event) {

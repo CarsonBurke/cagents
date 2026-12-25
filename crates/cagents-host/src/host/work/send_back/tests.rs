@@ -17,6 +17,7 @@ use crate::{
     github::GitHubRepoKey,
     host::unfinished,
     model::{CardId, CardKind, TerminalId},
+    prompt_data::split,
     repository::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput},
     work::{ItemKey, Read},
     workspace_model::{ModelEdit, views::Pane},
@@ -376,10 +377,12 @@ fn an_agent_is_told_of_a_conflict_once_and_as_cagents() {
     pass(&mut fixture, at(61) + QUIET);
     let message = fixture.message(7, Problem::Conflict).unwrap();
     assert!(message.from.is_cagents());
-    assert_eq!(
-        message.body,
-        "Pull request #7 conflicts with \"main\" at abc. Bring the branch up to date and push."
+    let (words, data) = split(&message.body);
+    assert!(
+        words.starts_with("Pull request #7 conflicts at abc with the branch it merges into."),
+        "{words}"
     );
+    assert_eq!(data, [json!({"merges_into": "main"})]);
     assert_eq!(fixture.row(7), Some(SendBack::Sent));
     // The message carries no settings, so the agent may do what it could.
     assert_eq!(fixture.agent_record(agent), before);
@@ -1001,10 +1004,12 @@ fn a_check_that_fails_on_the_base_too_is_not_sent_until_it_passes_there() {
     // What was read of the base stands for some minutes.
     fixture.watcher = watcher(&fixture.forge);
     fixture.look(70);
-    assert_eq!(
-        fixture.message(7, check("test")).unwrap().body,
-        "The check \"test\" failed on pull request #7 at abc. Find out why, fix it and push."
+    let (words, data) = split(&fixture.message(7, check("test")).unwrap().body);
+    assert!(
+        words.starts_with("A check failed on pull request #7 at abc."),
+        "{words}"
     );
+    assert_eq!(data, [json!({"check": "test"})]);
 }
 
 #[test]

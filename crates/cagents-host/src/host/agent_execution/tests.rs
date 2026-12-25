@@ -625,12 +625,13 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
         "Candidate {}\n\nsrc/lib.rs:4\nPlease simplify this.",
         candidate.id
     );
+    let feedback = candidates::FeedbackText::plain(&text);
     let FeedbackDelivery::Started { agent, .. } = candidates::deliver_new(
         &host,
         &candidate,
         channel,
         feedback_id,
-        text.clone(),
+        &feedback,
         None,
         None,
     )
@@ -649,7 +650,7 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
         Some(Account::system(Provider::Claude).id())
     );
     assert_eq!(
-        candidates::previous_new_feedback(&host, &candidate, feedback_id, &text, None, None)
+        candidates::previous_new_feedback(&host, &candidate, feedback_id, &feedback, None, None)
             .unwrap(),
         Some(FeedbackDelivery::Started {
             agent,
