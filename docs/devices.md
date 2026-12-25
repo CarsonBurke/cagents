@@ -439,7 +439,8 @@ agents and sessions, and the `send parent` messages its agents there send it,
 arrive in the session here as soon as they are sent, as messages from this
 computer's own sessions do: in a chat as its next prompt, or in a
 terminal through its hook or `cagents inbox`. A chat sees each marked
-`sent from build-host`. The session answers with `cagents reply`, as it would
+`sent from build-host`, and `cagents inbox` names the device before the
+sender's title. The session answers with `cagents reply`, as it would
 anything else, and its reply goes to the device at once. `cagents reply
 --wait` waits for the answer as it does between sessions here, and an agent on
 the device can wait for this session's answer while this computer is

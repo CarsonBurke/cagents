@@ -94,6 +94,7 @@ impl Outgoing {
 /// One end of a message: a session's lineage, the user's own CLI, or cagents
 /// itself, which only ever sends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Party {
     /// Absent for the user, at a CLI outside every cagents session.
     pub lineage: Option<Lineage>,
@@ -102,11 +103,43 @@ pub struct Party {
     pub title: Option<String>,
     /// The linked computer or device the party is on, as the receiving
     /// daemon's link names it, when that is not the receiving daemon's own.
-    /// The receiving daemon records it and writes it into the frame; it
-    /// never crosses the wire, so a device never names itself.
+    /// The receiving daemon records it and writes it into the frame. It
+    /// crosses no wire as itself, so a device never names itself; a client
+    /// reads it in the title.
     #[serde(skip)]
     pub device: Option<String>,
 }
+
+/// As derived, except that the title of a party on another computer names
+/// that computer first, whatever title it gave itself: a client would
+/// otherwise list it as a session of this one. One that is no session there
+/// is given a lineage, without which a client reads the person or cagents.
+impl Serialize for Party {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(device) = &self.device else {
+            return Self::serialize(self, serializer);
+        };
+        let named = Self {
+            lineage: self.lineage.or(Some(NO_SESSION)),
+            session: self.session,
+            title: Some(match self.title.as_deref().map(title) {
+                Some(title) if !title.is_empty() => format!("on {device}: {title}"),
+                _ => format!("on {device}"),
+            }),
+            device: None,
+        };
+        Self::serialize(&named, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Party {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::deserialize(deserializer)
+    }
+}
+
+/// What a sender on another computer that is no session there is known by.
+pub const NO_SESSION: Lineage = Lineage(TerminalId::from_uuid(uuid::Uuid::nil()));
 
 impl Party {
     pub fn user() -> Self {
@@ -677,6 +710,17 @@ fn parse(framed: &str) -> Option<Opened> {
         }
         _ => (party, None),
     };
+    // The computer a sender is on, where it is not this one, follows the
+    // party; the frame's own words come after that.
+    let device = heading
+        .split("; ")
+        .find_map(|part| part.strip_prefix("sent from "));
+    // Frames from before a device's mail always named a session could say
+    // the person or cagents sent it, which only this computer's can.
+    let party = match party {
+        "the user" | CAGENTS if device.is_some() => "session unknown",
+        party => party,
+    };
     let (from, sender) = if party == "the user" {
         ("you".to_owned(), String::new())
     } else if party == CAGENTS {
@@ -692,11 +736,6 @@ fn parse(framed: &str) -> Option<Opened> {
             Some((id, title)) => (title.trim_matches('"').to_owned(), id),
             None => (format!("agent {party}"), party),
         };
-        // The computer a sender is on, where it is not this one, follows
-        // the party; the frame's own words come after that.
-        let device = heading
-            .split("; ")
-            .find_map(|part| part.strip_prefix("sent from "));
         let sender = match device {
             Some(device) => format!("{id} on {device}"),
             None => id.to_owned(),
@@ -1638,6 +1677,35 @@ mod tests {
             let opened = parse(&frame(&sent, 0)).unwrap();
             assert_eq!(opened.from, "agent unknown");
             assert_eq!(opened.sender, "unknown on desktop");
+
+            // `cagents inbox`, of any version, reads it off the wire.
+            let listed: Message =
+                postcard::from_bytes(&postcard::to_stdvec(&sent).unwrap()).unwrap();
+            assert!(!listed.from.is_user() && !listed.from.is_cagents());
+            assert!(listed.from.label().contains("\"on desktop"));
+        }
+        let mut named = message();
+        named.from.device = Some("desktop".into());
+        let json = serde_json::to_value(&named).unwrap();
+        assert_eq!(json["from"]["title"], "on desktop: Fix login bug");
+        assert_eq!(
+            json["from"]["session"],
+            serde_json::to_value(named.from.session).unwrap()
+        );
+    }
+
+    /// Conversations keep frames from before a device's mail always named a
+    /// session.
+    #[test]
+    fn an_earlier_frame_from_another_computer_is_not_the_persons_or_cagents_own() {
+        for party in ["the user", "cagents"] {
+            let opened = parse(&format!(
+                "[cagents message from {party}; sent from desktop]\nGo on\n[Reply in a shell: cagents reply 1234abcd \"…\""
+            ))
+            .unwrap();
+            assert_eq!(opened.from, "agent unknown");
+            assert_eq!(opened.sender, "unknown on desktop");
+            assert_eq!(opened.body, "Go on");
         }
     }
 

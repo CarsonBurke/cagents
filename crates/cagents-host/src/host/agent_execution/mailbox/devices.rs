@@ -20,7 +20,7 @@ use super::{AcceptanceError, Delivery, Message, Party, Sent, State};
 use crate::{
     agent_execution::{
         Lineage,
-        mailbox::{MAX_MESSAGE_BYTES, MAX_PENDING, MAX_WAIT_MS},
+        mailbox::{MAX_MESSAGE_BYTES, MAX_PENDING, MAX_WAIT_MS, NO_SESSION},
     },
     control::{ControlClient, ControlError, Hangup},
     device_trust::{
@@ -689,10 +689,6 @@ fn carry(
     }
     Ok(())
 }
-
-/// What a sender on a device that is no session there is known by, before the
-/// link it came over is taken into account.
-const NO_SESSION: Lineage = Lineage(TerminalId::from_uuid(uuid::Uuid::nil()));
 
 /// `mail` as this computer keeps it, from a session on `device`, whose link
 /// names this computer `link`, when it is within what a message may be.

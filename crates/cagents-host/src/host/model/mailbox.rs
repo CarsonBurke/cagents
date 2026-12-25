@@ -483,7 +483,7 @@ fn has_user_message(db: &Connection, message: &Message) -> Result<bool, Acceptan
     let existing = db
         .query_row(
             "SELECT recipient_lineage IS ?2
-                 AND sender_lineage IS NULL AND body = ?3
+                 AND sender_lineage IS NULL AND sender_device IS NULL AND body = ?3
              FROM messages WHERE id = ?1",
             params![
                 message.id.to_string(),
@@ -1259,7 +1259,8 @@ impl Registry {
                 "UPDATE messages SET state = 'read', delivery_claim = NULL,
                      settled_ms = coalesce(settled_ms, ?3)
                  WHERE recipient_lineage = ?1 AND state IN ('pending', 'delivered')
-                   AND sender_lineage IS NULL AND sender_session IS NULL AND sender_title = ?2",
+                   AND sender_lineage IS NULL AND sender_session IS NULL AND sender_title = ?2
+                   AND sender_device IS NULL",
                 params![recipient, cagents, now as i64],
             )
             .map_err(|error| error.to_string())?;
@@ -1271,7 +1272,8 @@ impl Registry {
                      ON r.idempotency_key GLOB 'cagents-message:*'
                     AND r.idempotency_key = 'cagents-message:' || m.id
                  WHERE m.recipient_lineage = ?1 AND m.sender_lineage IS NULL
-                   AND m.sender_session IS NULL AND m.sender_title = ?2 AND r.state = 'accepted'",
+                   AND m.sender_session IS NULL AND m.sender_title = ?2
+                   AND m.sender_device IS NULL AND r.state = 'accepted'",
             )
             .and_then(|mut statement| {
                 statement
@@ -1636,7 +1638,13 @@ mod tests {
         let given = message(Party::cagents(), party(recipient), 2);
         let theirs = message(Party::user(), party(recipient), 3);
         let elsewhere = message(Party::cagents(), party(other), 4);
-        for message in [&waiting, &given, &theirs, &elsewhere] {
+        // As kept from a device before its mail always named a session.
+        let from_device = Party {
+            device: Some("desktop".into()),
+            ..Party::cagents()
+        };
+        let carried = message(from_device, party(recipient), 4);
+        for message in [&waiting, &given, &theirs, &elsewhere, &carried] {
             store.keep_relayed_message(message).unwrap();
         }
         assert!(store.deliver_message(given.id, recipient.0, 5).unwrap());
@@ -1645,11 +1653,17 @@ mod tests {
             .withdraw_cagents_messages(recipient, "Stopped", 6)
             .unwrap();
         assert_eq!((withdrawn.messages, withdrawn.runs), (2, 0));
-        let states = [&waiting, &given, &theirs, &elsewhere]
+        let states = [&waiting, &given, &theirs, &elsewhere, &carried]
             .map(|message| store.message(message.id).unwrap().unwrap().state);
         assert_eq!(
             states,
-            [State::Read, State::Read, State::Pending, State::Pending]
+            [
+                State::Read,
+                State::Read,
+                State::Pending,
+                State::Pending,
+                State::Pending
+            ]
         );
         let again = store
             .withdraw_cagents_messages(recipient, "Stopped", 7)
