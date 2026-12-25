@@ -1459,7 +1459,8 @@ A worktree goes only if all of this holds:
 - every commit that was ever checked out in it is on a branch, a tag or the
   default branch. A commit made on no branch keeps it, and so does one you
   amended, rebased or reset away, since only Git's logs still know those. If the
-  worktree's own log is missing or incomplete, it stays
+  worktree's own log is missing or incomplete, it stays. Git trims that log
+  after 90 days by default, so an older worktree may stay for that reason
 
 Its branch always stays, so `git worktree add` brings the worktree back. Files
 in folders that tools recreate, such as `node_modules`, `build` or `dist`, are

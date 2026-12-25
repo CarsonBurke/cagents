@@ -19,6 +19,11 @@ use crate::{
 pub(super) fn ensure_held(path: &Path, cancellation: &CancellationToken) -> Result<(), String> {
     let git = crate::project_location::git_directories(path)
         .ok_or("Git's directory for it can't be read")?;
+    // A merge that was given up can leave this, and nothing else shows it.
+    match fs::symlink_metadata(git.private.join("MERGE_AUTOSTASH")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err("it still holds changes that a merge set aside".into()),
+    }
     let log = fs::read(git.private.join("logs/HEAD")).map_err(|error| {
         format!("Git's log of what was checked out in it can't be read: {error}")
     })?;

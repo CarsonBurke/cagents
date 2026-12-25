@@ -133,6 +133,18 @@ fn a_commit_that_only_orig_head_names_keeps_the_worktree() {
 }
 
 #[test]
+fn changes_that_a_merge_set_aside_keep_the_worktree() {
+    let fixture = Fixture::new();
+    let changes = git(&fixture.worktree, &["rev-parse", "HEAD"]);
+    fs::write(
+        fixture.private.join("MERGE_AUTOSTASH"),
+        format!("{changes}\n"),
+    )
+    .unwrap();
+    fixture.stays("changes that a merge set aside");
+}
+
+#[test]
 fn an_incomplete_log_keeps_the_worktree() {
     let fixture = Fixture::new();
     let whole = fs::read_to_string(fixture.log()).unwrap();

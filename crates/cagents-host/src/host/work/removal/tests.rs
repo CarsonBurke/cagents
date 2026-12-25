@@ -371,6 +371,8 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     let idea = git(&landed, &["rev-parse", "HEAD"]);
     git(&landed, &["switch", "-q", "landed"]);
     age();
+    // A scan in between saw no branch in it.
+    fixture.refresh();
     let error = stays(2, "on no branch or tag");
     assert!(matches!(error, Stays::Lasting(_)));
     git(&fixture.repository, &["branch", "idea", &idea]);
