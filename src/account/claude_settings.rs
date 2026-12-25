@@ -2,8 +2,9 @@
 //!
 //! Claude Code prefers a key, token or cloud provider from its settings to
 //! the plan the home is signed in to, so a copied setting would charge the
-//! work of a new account to it without anyone choosing that. A new account's
-//! copy therefore leaves them out, along with the gateway they were for.
+//! work of a new account to it without anyone choosing that. An address in the
+//! settings would likewise have the new sign-in sent there. A new account's
+//! copy therefore leaves all of these out.
 //!
 //! Only the *names* of settings leave this module. A value is never stored,
 //! logged or put into an error, and the reader's own file is only read.
@@ -40,9 +41,8 @@ const DECIDING: [&str; 12] = [
     "ANTHROPIC_FEDERATION_RULE_ID",
 ];
 
-/// Where a key's requests go. Without the key, they would send the plan's
-/// sign-in to the key's gateway. Set without a key, they are the reader's own
-/// proxy for the plan, and stay.
+/// Where requests go, and what goes with them. They decide nothing about who
+/// pays by themselves, but would send the new sign-in to that address.
 const GATEWAY: [&str; 2] = ["ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"];
 
 /// The settings in `bytes`, or `None` when they aren't a JSON object. An
@@ -82,20 +82,17 @@ fn is_set(settings: &Map<String, Value>, name: &str) -> bool {
 
 /// The names a new account's copy of `settings` goes without.
 fn not_copied(settings: &Map<String, Value>) -> Vec<&'static str> {
-    let mut names: Vec<_> = credential_overrides(Provider::Claude)
+    credential_overrides(Provider::Claude)
         .iter()
         .copied()
         .chain([KEY_HELPER])
+        .chain(GATEWAY)
         .filter(|name| is_set(settings, name))
-        .collect();
-    if names.iter().any(|name| DECIDING.contains(name)) {
-        names.extend(GATEWAY.into_iter().filter(|name| is_set(settings, name)));
-    }
-    names
+        .collect()
 }
 
 /// What a new account's `settings.json` holds, given the reader's: the same
-/// bytes, unless they set a credential.
+/// bytes, unless they set any of these.
 pub(super) fn for_new_account(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
     let Some(mut settings) = parse(&bytes) else {
         // Nothing of the file goes into the message: it may hold a key.
@@ -124,11 +121,8 @@ fn read(home: &Path) -> Option<Map<String, Value>> {
 
 /// The names set in `system_home`'s settings that the new account at `home`
 /// was made without. Reads both files, so never on the interface thread.
-pub fn left_out(provider: Provider, system_home: Option<&Path>, home: &Path) -> Vec<&'static str> {
-    if provider != Provider::Claude {
-        return Vec::new();
-    }
-    let Some((system, copy)) = system_home.and_then(read).zip(read(home)) else {
+pub(super) fn left_out(system_home: &Path, home: &Path) -> Vec<&'static str> {
+    let Some((system, copy)) = read(system_home).zip(read(home)) else {
         return Vec::new();
     };
     let mut names = not_copied(&system);
@@ -141,7 +135,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::account::home::Homes;
+    use crate::account::home::{self, Homes};
 
     fn homes() -> (tempfile::TempDir, std::path::PathBuf, Homes) {
         let directory = tempfile::tempdir().unwrap();
@@ -163,7 +157,7 @@ mod tests {
             "the reader's own file is never changed"
         );
         let copy = serde_json::from_slice(&fs::read(home.join(FILE)).unwrap()).unwrap();
-        (copy, left_out(Provider::Claude, Some(&system), &home))
+        (copy, home::left_out(Provider::Claude, Some(&system), &home))
     }
 
     #[test]
@@ -210,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gateway_goes_with_its_key_and_stays_without_one() {
+    fn a_gateway_is_left_out_with_a_key_and_alone() {
         let (copy, left_out) = added(
             r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"fake","ANTHROPIC_BASE_URL":"https://gateway.invalid","ANTHROPIC_CUSTOM_HEADERS":"X-Fake: 1"}}"#,
         );
@@ -224,8 +218,8 @@ mod tests {
             ]
         );
         let (copy, left_out) = added(r#"{"env":{"ANTHROPIC_BASE_URL":"https://proxy.invalid"}}"#);
-        assert_eq!(copy["env"]["ANTHROPIC_BASE_URL"], "https://proxy.invalid");
-        assert!(left_out.is_empty());
+        assert_eq!(copy["env"], serde_json::json!({}));
+        assert_eq!(left_out, ["ANTHROPIC_BASE_URL"]);
     }
 
     #[test]

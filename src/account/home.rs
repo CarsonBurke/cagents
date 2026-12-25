@@ -16,13 +16,16 @@
 //! home ([`shared_entries`]); everything else - the login above all, but also
 //! history, caches and per-account state - stays the account's own. Claude
 //! settings and user MCP definitions are seeded as independent copies, the
-//! settings without any credential they set ([`super::claude_settings`]).
+//! settings without what would charge the account's work elsewhere
+//! ([`super::claude_settings`]).
 //!
 //! An entry is only on the list once the CLI has been seen to keep the link:
 //!
 //! - Codex writes `config.toml` through a link (verified with `codex features
 //!   enable` on codex-cli 0.155.1: the link stayed and its target changed),
-//!   so an account's configuration edits land in the reader's one file.
+//!   so an account's configuration edits land in the reader's one file. Where
+//!   that file names another model provider or address, a new account gets a
+//!   copy without it instead ([`super::codex_settings`]).
 //! - Claude Code 2.1.280 refuses to write its settings through a link (its
 //!   atomic writer opens the destination with `O_NOFOLLOW` and does not fall
 //!   back), so `settings.json` is *not* linked: a linked copy would make every
@@ -385,18 +388,16 @@ impl Homes {
         }
         if let Some(system_home) = system_home {
             let seeded = match provider {
-                Provider::Claude => seed_claude(system_home, &path),
-                Provider::Codex if codex_config == CodexConfig::Copy => {
-                    copy_configuration(&system_home.join("config.toml"), &path.join("config.toml"))
-                }
-                _ => Ok(()),
+                Provider::Claude => seed_claude(system_home, &path).map(|()| codex_config),
+                Provider::Codex => seed_codex(system_home, &path, codex_config),
+                Provider::Omp | Provider::Antigravity | Provider::Muse => Ok(codex_config),
             };
-            if let Err(error) = seeded {
-                return Err(io::Error::other(format!(
+            let codex_config = seeded.map_err(|error| {
+                io::Error::other(format!(
                     "{error}; the new home was retained at {} for recovery",
                     path.display()
-                )));
-            }
+                ))
+            })?;
             link_shared(provider, system_home, &path, codex_config);
         }
         created.revalidate()?;
@@ -524,11 +525,59 @@ fn write_configuration(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)
 }
 
-fn copy_configuration(source: &Path, destination: &Path) -> io::Result<()> {
-    if let Some(bytes) = read_configuration(source)? {
-        write_configuration(destination, &bytes)?;
+/// Gives a new Codex home its own settings where the reader asked for that, or
+/// where the shared ones would take its work off its login. Returns which of
+/// the two it has.
+fn seed_codex(system_home: &Path, home: &Path, config: CodexConfig) -> io::Result<CodexConfig> {
+    use super::codex_settings::{FILE, for_new_account, redirects};
+    let source = system_home.join(FILE);
+    let bytes = match (read_configuration(&source), config) {
+        (Ok(bytes), CodexConfig::Copy) => bytes,
+        (Ok(Some(bytes)), CodexConfig::Shared) if redirects(&bytes) => Some(bytes),
+        // Codex can't read what this can't, so nothing is charged through it.
+        (Ok(_) | Err(_), CodexConfig::Shared) => return Ok(CodexConfig::Shared),
+        (Err(error), CodexConfig::Copy) => return Err(error),
+    };
+    if let Some(bytes) = bytes {
+        write_configuration(&home.join(FILE), &for_new_account(bytes)?)?;
     }
-    Ok(())
+    Ok(CodexConfig::Copy)
+}
+
+/// The names of the settings that decide who pays or where requests go, which
+/// `system_home` has and the new account at `home` was made without. Reads
+/// their files, so never on the interface thread.
+pub fn left_out(provider: Provider, system_home: Option<&Path>, home: &Path) -> Vec<&'static str> {
+    match (provider, system_home) {
+        (Provider::Claude, Some(system)) => super::claude_settings::left_out(system, home),
+        (Provider::Codex, Some(system)) => super::codex_settings::left_out(system, home),
+        _ => Vec::new(),
+    }
+}
+
+/// What kinds of setting `names`, from [`left_out`], are, as they read in a
+/// sentence: "an API key and a gateway address".
+pub fn kinds_left_out(names: &[String]) -> String {
+    let mut kinds: Vec<&str> = Vec::new();
+    for name in names {
+        let kind = match name.as_str() {
+            "ANTHROPIC_API_KEY" | "apiKeyHelper" => "an API key",
+            "ANTHROPIC_AUTH_TOKEN" => "an access token",
+            "ANTHROPIC_BASE_URL" | "openai_base_url" | "chatgpt_base_url" => "a gateway address",
+            "ANTHROPIC_CUSTOM_HEADERS" => "request headers",
+            "model_provider" | "model_providers" => "another model provider",
+            name if name.starts_with("CLAUDE_CODE_USE_") => "a cloud provider",
+            _ => "another sign-in",
+        };
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    match kinds.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
 }
 
 fn seed_claude(system_home: &Path, home: &Path) -> io::Result<()> {
@@ -815,7 +864,10 @@ mod tests {
             if remove_copy {
                 fs::write(&source, b"fixture original").unwrap();
             }
-            copy_configuration(&source, &destination).unwrap();
+            assert_eq!(
+                seed_codex(&system, &copied, CodexConfig::Copy).unwrap(),
+                CodexConfig::Copy
+            );
             if remove_copy {
                 fs::remove_file(&destination).unwrap();
             } else {
@@ -830,6 +882,28 @@ mod tests {
             link_shared(Provider::Codex, &system, &shared, CodexConfig::Shared);
             assert_eq!(fs::read_link(shared.join("config.toml")).unwrap(), source);
         }
+    }
+
+    #[test]
+    fn what_was_left_out_is_named_by_kind_once() {
+        let kinds = |names: &[&str]| {
+            kinds_left_out(
+                &names
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(kinds(&[]), "");
+        assert_eq!(kinds(&["ANTHROPIC_API_KEY", "apiKeyHelper"]), "an API key");
+        assert_eq!(
+            kinds(&[
+                "CLAUDE_CODE_USE_VERTEX",
+                "ANTHROPIC_PROFILE",
+                "ANTHROPIC_BASE_URL"
+            ]),
+            "a cloud provider, another sign-in and a gateway address"
+        );
     }
 
     #[test]

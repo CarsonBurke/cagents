@@ -225,7 +225,7 @@ fn create(
             home.display()
         ))
     })?;
-    let left_out = super::claude_settings::left_out(provider, system.as_deref(), &home)
+    let left_out = super::home::left_out(provider, system.as_deref(), &home)
         .into_iter()
         .map(str::to_owned)
         .collect();

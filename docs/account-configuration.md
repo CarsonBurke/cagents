@@ -405,10 +405,10 @@ New Claude homes receive a one-time copy of `settings.json` and user-scoped
 definitions while allowing Claude to replace its settings file normally.
 The copy goes without any API key, `apiKeyHelper`, token or cloud provider the
 settings set, because Claude would charge the new account's work to it instead of
-to the plan you sign in to. `ANTHROPIC_BASE_URL` and `ANTHROPIC_CUSTOM_HEADERS`
-go with it, and stay when no key is set. Your own file isn't changed, and cagents
-says what was left out when the sign-in opens. To use a key in an account, add it to
-that account's `settings.json`. Settings that aren't valid JSON can't be copied,
+to the plan you sign in to. It also goes without `ANTHROPIC_BASE_URL` and
+`ANTHROPIC_CUSTOM_HEADERS`, which would send the new sign-in to that address. Your
+own file isn't changed, and cagents says what was left out when the sign-in opens.
+To use a key or a gateway in an account, add it to that account's `settings.json`. Settings that aren't valid JSON can't be copied,
 so cagents asks you to correct them first.
 Subsequent edits are independent, except that new native chats in managed Claude
 homes use the current system `permissions.defaultMode`, rather than the copied
@@ -445,6 +445,13 @@ Editing a shared file affects every account linked to it. In **Add account**, se
 sign-in flow to create an independent copy instead. This does not alter existing
 accounts. A copied file initially retains the same login settings; it can then be
 edited independently.
+
+If your `config.toml`, or a profile in it, sets `model_provider`, `openai_base_url` or
+`chatgpt_base_url`, a new account always gets its own copy. The copy goes without
+those settings and `model_providers`, so work goes to the account you sign in to,
+and without the file's comments. cagents says so when the sign-in opens. Later edits
+to your file don't reach that copy. Your file and the accounts you already have
+don't change.
 
 The shared configuration does not merge Codex's login stores. Codex 0.157.1 derives
 its keyring entry from the SHA-256 digest of the canonical `CODEX_HOME` path.

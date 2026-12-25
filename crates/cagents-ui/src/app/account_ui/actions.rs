@@ -3582,11 +3582,10 @@ impl Cagents {
                     None => create(),
                 }
                 .map_err(|error| format!("Its home could not be created and recorded: {error}"))?;
-                let left_out =
-                    account::claude_settings::left_out(provider, system.as_deref(), &home)
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>();
+                let left_out = account::home::left_out(provider, system.as_deref(), &home)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
                 Ok((left_out, (key, home, program, search_path)))
             })
             .await
@@ -3606,19 +3605,34 @@ impl Cagents {
         })
     }
 
-    /// Says which credentials the settings of the account being added were
-    /// copied without, once its sign-in is open. The reader would otherwise
-    /// expect the key to go on working there. It stays until dismissed, since
+    /// Says which settings the account being added got its copy
+    /// without, once its sign-in is open. The reader would otherwise
+    /// expect them to go on working there. It stays until dismissed, since
     /// they are looking at the sign-in when it appears.
     pub(super) fn tell_left_out(&mut self, key: uuid::Uuid, left_out: &[String]) {
-        if left_out.is_empty() || !self.account_ui.logins.iter().any(|login| login.key == key) {
+        let Some(login) = self
+            .account_ui
+            .logins
+            .iter()
+            .find(|login| login.key == key)
+            .filter(|_| !left_out.is_empty())
+        else {
             return;
-        }
+        };
+        let (copied, account) = match login.provider {
+            // Every other account of theirs reads the one file.
+            Provider::Codex => (
+                "This account has its own copy of your Codex configuration",
+                "it",
+            ),
+            _ => ("Your Claude settings were copied", "the account"),
+        };
+        let kinds = account::home::kinds_left_out(left_out);
         self.status = Some(
             TransientNotice::success(
                 Raised::Asked,
                 format!(
-                    "Your Claude settings were copied without {}, so this account uses the sign-in you choose.",
+                    "{copied} without {kinds} ({}), so {account} uses the sign-in you choose.",
                     left_out.join(", ")
                 ),
             )

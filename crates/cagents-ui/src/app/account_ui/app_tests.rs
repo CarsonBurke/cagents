@@ -10000,7 +10000,7 @@ fn an_account_added_without_a_key_from_the_settings_says_so() {
     assert_eq!(
         notice_messages(&app),
         [
-            "Your Claude settings were copied without ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, so this account uses the sign-in you choose."
+            "Your Claude settings were copied without an API key and a gateway address (ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL), so the account uses the sign-in you choose."
         ]
     );
 

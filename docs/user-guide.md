@@ -2659,7 +2659,9 @@ The refresh-token pair also bypasses browser account selection during sign-in.
 
 Claude reads the same variables, and `apiKeyHelper`, from an account's
 `settings.json`. A Claude account you add starts with a copy of your settings
-without them, so its work goes to the sign-in you choose.
+without them, and without a gateway address or its headers, so its work goes to the
+sign-in you choose. A Codex account you add leaves out another model provider or
+address in your `config.toml` the same way.
 
 For Codex, the removed variables are `OPENAI_API_KEY`, `CODEX_API_KEY`,
 `CODEX_ACCESS_TOKEN`, `OPENAI_FEDERATION_RULE_ID`, `OPENAI_IDENTITY_TOKEN_FILE`,

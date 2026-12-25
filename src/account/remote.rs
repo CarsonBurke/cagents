@@ -65,8 +65,8 @@ pub struct Created {
     pub key: uuid::Uuid,
     pub home: std::path::PathBuf,
     pub recipe: crate::model::LaunchRecipe,
-    /// The names of the credentials the home's settings were copied without;
-    /// see [`claude_settings`](super::claude_settings).
+    /// The names of the settings the home's were copied without; see
+    /// [`left_out`](super::home::left_out).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
 }
