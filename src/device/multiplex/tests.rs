@@ -2008,9 +2008,10 @@ fn a_reply_sent_just_before_the_daemon_closes_arrives_whole() {
     let mut buffer = vec![0u8; 16 * 1024];
     loop {
         thread::sleep(Duration::from_millis(5));
-        match stream.read(&mut buffer).unwrap() {
-            0 => break,
-            count => received += count,
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => received += count,
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}"),
         }
     }
     assert_eq!(received, REPLY);
@@ -2228,9 +2229,10 @@ impl Attended {
             if let Some(frame) = self.decoder.next().unwrap() {
                 return Some(frame);
             }
-            match self.window.read(&mut buffer).unwrap() {
-                0 => return None,
-                count => self.decoder.extend(&buffer[..count]),
+            match self.window.read(&mut buffer) {
+                Ok(0) => return None,
+                Ok(count) => self.decoder.extend(&buffer[..count]),
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}"),
             }
         }
     }
