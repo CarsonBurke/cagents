@@ -80,6 +80,8 @@ pub(in crate::host) struct PresentationWorker {
     /// Whether this terminal is a managed agent's console, excluded from
     /// directory listings to avoid presenting the same conversation twice.
     pub(in crate::host) is_console_agent: bool,
+    /// What agents typed in that console, which isn't the person's.
+    typing: crate::host::agent_execution::console_operator::Typing,
     /// Whether explicit closure has fenced attention alerts for this worker.
     /// Lives on the worker record so fence storage follows record lifetime.
     pub(in crate::host) notification_closed: bool,
@@ -197,10 +199,38 @@ impl SharedPresentation {
                 display_title: record.display_title.clone(),
                 is_console_agent: crate::agent_execution::console_agent(&record.session.launch)
                     .is_some(),
+                typing: crate::host::agent_execution::console_operator::Typing::starting(
+                    record.handle.was_adopted(),
+                ),
                 notification_closed: false,
                 watermark: 0,
             },
         );
+    }
+
+    /// Whether the terminal `id` is an agent's console.
+    pub(in crate::host) fn is_console(&self, id: TerminalId) -> bool {
+        self.lock()
+            .workers
+            .get(&id)
+            .is_some_and(|worker| worker.is_console_agent)
+    }
+
+    /// Runs `with` on the agent's console `id`, if it is one, and what agents
+    /// typed there.
+    pub(in crate::host) fn with_console<R>(
+        &self,
+        id: TerminalId,
+        with: impl FnOnce(
+            &TerminalHandle,
+            &mut crate::host::agent_execution::console_operator::Typing,
+        ) -> R,
+    ) -> Option<R> {
+        self.lock()
+            .workers
+            .get_mut(&id)
+            .filter(|worker| worker.is_console_agent)
+            .map(|worker| with(&worker.handle, &mut worker.typing))
     }
 
     /// Mirrors the terminal's changed resume hint. `None` says that no agent

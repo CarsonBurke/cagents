@@ -962,7 +962,7 @@ impl Cagents {
                                     pane.id, &runtime.session, canonical,
                                 ))
                             {
-                                self.stash_unsent_chat(pane.id);
+                                self.stash_for_successor(pane.id);
                                 self.carry_unsent_answers(pane.id, canonical);
                             } else if let CardKind::Terminal(terminal) = &pane.kind
                                 && (matches!(&*saved, CardKind::Chat(_))
@@ -1034,6 +1034,10 @@ impl Cagents {
                         }
                         if !keeps_chat_start {
                             current.kind = kind.into_owned();
+                        }
+                        // The daemon can say so before the terminal itself.
+                        if observed_exit.is_none() {
+                            self.terminal_end_seen(pane.id);
                         }
                     }
                     // Publishing a locally opened chat can echo its pane

@@ -11,6 +11,27 @@ use crate::terminal::ipc::{
 use crate::workspace_model::metadata::{Query, Reply};
 use crate::workspace_model::views::{Change, Scope, View};
 
+/// Gives a channel of `model` the title `edit` leaves it, by the rule the
+/// registry follows: a conversation never renames what a person named.
+pub(in crate::app) fn retitle(model: &mut WorkspaceModel, edit: &ModelEdit) {
+    let (id, title, source) = match edit {
+        ModelEdit::RetitleChannel { id, title } => {
+            (id, title, crate::model::ChannelTitleSource::Manual)
+        }
+        ModelEdit::SuggestChannelTitle { id, title, source }
+        | ModelEdit::SuggestConversationTitle {
+            id, title, source, ..
+        } => (id, title, *source),
+        _ => return,
+    };
+    if let Some(channel) = model.channels.iter_mut().find(|channel| channel.id == *id)
+        && (source.is_given() || channel.title_source.accepts_refresh(&channel.title, source))
+    {
+        channel.title.clone_from(title);
+        channel.title_source = source;
+    }
+}
+
 pub(super) fn publisher_reply(
     peer: &mut std::os::unix::net::UnixStream,
     proof: &crate::model::HostSessionProof,

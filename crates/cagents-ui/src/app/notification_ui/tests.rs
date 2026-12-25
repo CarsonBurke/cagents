@@ -1,9 +1,33 @@
 mod authority;
 mod control_connection;
+mod read_elsewhere;
 mod unfinished;
 
 use super::*;
 use crate::agent::Provider;
+
+/// A tab's name says its chat's title, which most of its notices lead with.
+#[test]
+fn a_preview_leaves_out_a_title_already_known() {
+    let preview = |text: &str| Preview {
+        notice: uuid::Uuid::nil(),
+        rank: 0,
+        text: text.into(),
+        seen: 0,
+    };
+    let titled = preview("Fix login\nResponse ready\nThe redirect works");
+    assert_eq!(
+        titled.beyond("Fix login"),
+        "Response ready\nThe redirect works"
+    );
+    assert_eq!(titled.beyond("Fix"), titled.text);
+    let long = "Fix login ".repeat(100);
+    let cut = crate::notifications::presentation::title(&long);
+    assert_eq!(
+        preview(&format!("{cut}\nRun failed")).beyond(&long),
+        "Run failed"
+    );
+}
 
 #[test]
 fn a_terminal_mid_close_refusing_presence_raises_no_notice() {
@@ -1721,7 +1745,9 @@ fn a_finished_runs_notification_opens_the_session_its_agent_ran() {
         proof: agent.console.as_ref().unwrap().continuity.live_proof(),
         terminal: None,
         owned_codex_listener: None,
-        native_continuity: crate::chat::NativeContinuity::retained_actor_for(Provider::Claude),
+        native_continuity: crate::chat::NativeContinuity::RetainedClaudeActor {
+            protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        },
     };
     agent.session = Some(HostedSession::Chat(ran.clone()));
     let original = ran.clone();
@@ -2609,6 +2635,21 @@ fn activation_selects_the_owning_channel_and_exact_pane() {
         count,
         "missing targets cannot invent replacement sessions"
     );
+}
+/// What the daemon did not take while it was away is sent as soon as the window
+/// watches it again.
+#[test]
+fn watching_the_daemon_again_delivers_what_is_pending() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let (wake, woken) = crossbeam_channel::bounded(1);
+    app.notification_ui.wake = Some(wake);
+    let proof = HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("returned"),
+        boot_id: crate::model::BootId::new("returned"),
+        host_incarnation: crate::model::HostIncarnation::new("returned"),
+    };
+    drop(app.update_notifications(Action::HostBound(proof)));
+    assert_eq!(woken.try_recv(), Ok(()));
 }
 fn lifecycle_notice_fixture() -> (Cagents, uuid::Uuid, u64, uuid::Uuid) {
     let mut app = super::super::tests::context_inspector_test_app(true);

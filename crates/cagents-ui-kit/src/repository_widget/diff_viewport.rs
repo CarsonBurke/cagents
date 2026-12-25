@@ -22,6 +22,7 @@ impl RepositoryRuntime {
         let mut rebuilt = None;
         let rests = self.rests_where_opened();
         let mut reveal = None;
+        let mut emptied = None;
         if restores_current
             && let Some(DiffState::Ready(
                 RenderedDiff::Text {
@@ -37,6 +38,13 @@ impl RepositoryRuntime {
                 layout.carry_wrapping(model, (previous, previous_layout));
             }
             self.carry_diff_selection(previous, model);
+            if model.sides_match() && !previous.sides_match() {
+                emptied = self.selected_path().map(|path| EmptiedDiff {
+                    path: path.to_path_buf(),
+                    basis: basis.clone(),
+                    model: Arc::clone(previous),
+                });
+            }
             // A pending anchor is logical and is applied below as it stands.
             if self.pending_diff_anchor.is_none() {
                 let mut anchor = self.current_diff_viewport();
@@ -84,6 +92,9 @@ impl RepositoryRuntime {
         }
         if restores_current {
             self.stale_diff = None;
+        }
+        if emptied.is_some() {
+            self.emptied = emptied;
         }
         match self
             .diffs
@@ -465,6 +476,9 @@ impl RepositoryRuntime {
         self.retain_viewports();
         let follows = follows && self.hand_over_rows(&basis);
         self.retain_current_file_history();
+        if self.selected_path() != Some(path.as_path()) {
+            self.leave_diff_text();
+        }
         // What the reader looks for in one file of a review they look for in
         // the next.
         let find = self.find_carried_to_next_diff();
@@ -638,11 +652,13 @@ impl RepositoryRuntime {
         if !reopening {
             // Coming back to the file is a fresh choice of what to compare.
             self.kept_comparison = None;
+            self.emptied = None;
         }
         // The file actions are the file's: another file's may have no More to
         // hold them, which would keep it open unseen until one does.
         if !reopening {
             self.toolbar_overflow_open = false;
+            self.leave_diff_text();
         }
         // Reading the open file again keeps the reader's place in it, the
         // way a change on disk does.
@@ -830,6 +846,7 @@ impl RepositoryRuntime {
         };
         self.diffs.clear();
         self.stale_diff = None;
+        self.leave_diff_text();
         self.basis_resolution = None;
         self.source_surface = SourceSurface::Editor;
         self.markdown_mode = MarkdownMode::Edit;

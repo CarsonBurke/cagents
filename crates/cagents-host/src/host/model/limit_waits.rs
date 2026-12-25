@@ -80,6 +80,9 @@ pub(in crate::host) struct WaitsFor {
     pub until_ms: Option<u64>,
     /// When the accounts were last known to be out.
     pub seen_ms: u64,
+    /// The accounts its saved history can't go to, whatever room they have.
+    #[serde(default)]
+    pub closed: Vec<AccountId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

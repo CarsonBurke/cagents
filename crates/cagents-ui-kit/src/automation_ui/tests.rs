@@ -144,9 +144,9 @@ fn what_was_written_in_an_automation_comes_back_with_its_form() {
     state.update(Action::DiscardDraft(asked));
     assert!(state.unsent().is_empty());
 
-    // An edit comes back to its own automation, against the revision it was
-    // written on: a later one is not replaced unasked.
-    let (mut state, _) = editing(None, None);
+    // An edit comes back to its own automation, against the revision and the
+    // definition it was written on: a later one is not replaced unasked.
+    let (mut state, existing) = editing(None, None);
     write(&mut state);
     let written = state.draft.as_ref().unwrap().values();
     let base = state.draft.as_ref().unwrap().base;
@@ -156,12 +156,40 @@ fn what_was_written_in_an_automation_comes_back_with_its_form() {
     assert!(!state.draft_dirty(), "a new one is another form");
     state.update(Action::CancelEdit);
     selected.revision += 1;
+    selected.definition.prompt.push_str(" And say so.");
     state.selected = Some(selected);
     state.update(Action::Edit);
     let draft = state.draft.as_ref().unwrap();
     assert!(draft.values() == written);
     assert_eq!(draft.base, base);
-    assert_eq!(draft.saved, None);
+    assert_eq!(draft.saved.as_deref(), Some(&existing.definition));
+}
+/// JSON can't name every path, and one it can't must not keep the rest of what
+/// is written from being saved.
+#[test]
+fn an_edit_of_an_automation_whose_path_cant_be_saved_is_kept_without_it() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let (mut state, mut existing) = editing(None, None);
+    state.update(Action::CancelEdit);
+    let directory = std::ffi::OsString::from_vec(b"/fixture/\xff".to_vec());
+    existing.definition.agent.target.directory = directory.into();
+    state.targets[0].target = existing.definition.agent.target.clone();
+    state.selected = Some(existing.clone());
+    state.update(Action::Edit);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    let draft = state.draft.as_ref().unwrap();
+    assert_eq!(draft.saved.as_deref(), Some(&existing.definition));
+
+    let left = state.unsent();
+    assert_eq!(left[0].name, "Renamed");
+    assert_eq!(left[0].target, None);
+    assert_eq!(left[0].saved, None);
+    let kept = serde_json::to_string(&left).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<crate::automations::UnsentAutomation>>(&kept).unwrap(),
+        left
+    );
 }
 /// A new automation's name is under "Show more settings", which opens so that
 /// it is seen to be back.
@@ -2017,6 +2045,29 @@ fn the_section_tabs_count_the_proposals_waiting_for_approval() {
     );
 }
 
+/// A proposal is known by its repository's Git directory, which nobody opened:
+/// its row names the project's folder, as the rest of the page does.
+#[test]
+fn a_proposal_names_its_projects_folder() {
+    let mut state = State {
+        list_status: ListStatus::Loaded,
+        ..Default::default()
+    };
+    state.set_pending_requests(
+        &[crate::automations::ProposalSummary {
+            id: Uuid::from_u128(55),
+            revision: 4,
+            repository: std::path::PathBuf::from("/fixture/project/.git"),
+            name: "Weekday recap".into(),
+        }],
+        0,
+    );
+    let outline = Outline::of(&state, 900.0, 700.0);
+    outline.text("Weekday recap");
+    outline.text("/fixture/project");
+    assert!(!outline.says(".git"));
+}
+
 #[test]
 fn refreshing_with_an_automation_open_reads_the_list_it_and_its_newest_runs() {
     use crate::automations::FiringState;
@@ -2501,11 +2552,11 @@ fn a_skipped_run_says_why_in_history_and_on_its_page() {
 }
 
 /// A run cut off leaves its automation paused, which its own page says however
-/// it was opened.
+/// it was opened, and one that finished says what keeps it.
 #[test]
-fn an_interrupted_run_that_holds_its_automation_says_it_is_paused() {
+fn a_run_that_holds_its_automation_says_why() {
     let closing = "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.";
-    let paused = "Its automation is paused, because its agent may still be at work. End its agent, then enable the automation again.";
+    let paused = "Its automation is paused because this run was cut off. Check what its chat got done, end that chat, then enable the automation again.";
     let mut detail = diagnostic_run(None, None);
     detail.firing.state = crate::automations::FiringState::Interrupted;
     detail.firing.release_pending = true;
@@ -2523,6 +2574,46 @@ fn an_interrupted_run_that_holds_its_automation_says_it_is_paused() {
     // The person's own chat now, it doesn't stop the automation.
     detail.chat_detached = true;
     assert!(!says(&detail, paused) && says(&detail, closing));
+
+    // What its subagents keep it from is said once, and only while they do.
+    let at_work = crate::automations::SUBAGENTS_AT_WORK;
+    detail.firing.state = crate::automations::FiringState::Succeeded;
+    detail.firing.diagnostic = Some(at_work.into());
+    assert!(says(&detail, at_work) && !says(&detail, closing));
+    detail.firing.release_pending = false;
+    assert!(!says(&detail, at_work) && !says(&detail, closing));
+}
+
+/// That a run was cut off and went on by itself is in its result too. Its page
+/// says it once, beside whatever else there is to say.
+#[test]
+fn a_run_that_went_on_by_itself_says_so_once() {
+    use crate::automations::{FiringState, STOPPED_WITH_IT, SUBAGENTS_AT_WORK};
+    let went_on = "It was cut off, and cagents had it go on by itself.";
+    let at_work = format!("{SUBAGENTS_AT_WORK} {went_on}");
+    let stopped = format!("{STOPPED_WITH_IT}npm test");
+    for (note, release_pending, shown) in [
+        (at_work.as_str(), true, vec![at_work.as_str()]),
+        // Let go of by a release that doesn't know the sentence.
+        (at_work.as_str(), false, vec![went_on]),
+        (stopped.as_str(), false, vec![stopped.as_str(), went_on]),
+    ] {
+        let mut detail = diagnostic_run(Some(note), Some(went_on));
+        detail.firing.state = FiringState::Succeeded;
+        detail.firing.release_pending = release_pending;
+        let state = State {
+            run: Some(detail),
+            ..Default::default()
+        };
+        let outline = Outline::of(&state, 900.0, 700.0);
+        let said: Vec<&str> = outline
+            .texts
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .filter(|text| text.contains(went_on) || text.starts_with(STOPPED_WITH_IT))
+            .collect();
+        assert_eq!(said, shown);
+    }
 }
 
 #[test]
@@ -6784,7 +6875,11 @@ fn an_automation_says_why_it_cannot_be_removed_and_how_it_goes_on_after_cleanup(
     held.blocked = Some("Its session could not be closed".into());
     assert!(held_reason(&held, None).unwrap().contains("stopped at"));
     let cleaning = held_reason(&held, Some(LifecycleCause::PrecheckInterrupted));
-    assert!(cleaning.unwrap().contains("Restarting the computer"));
+    assert!(
+        cleaning
+            .unwrap()
+            .contains("Restarting the computer it runs on")
+    );
 
     // What was said of the block is over once the daemon says so.
     held.enabled = false;
@@ -7391,8 +7486,17 @@ fn frame<'a>(
     cache: cosmic::iced::runtime::user_interface::Cache,
     renderer: &mut cosmic::Renderer,
 ) -> Ui<'a> {
+    drawn(state.view(), cache, renderer)
+}
+
+/// Draws `view`, keeping what `cache` remembers of a press under way.
+fn drawn<'a>(
+    view: Element<'a, Action>,
+    cache: cosmic::iced::runtime::user_interface::Cache,
+    renderer: &mut cosmic::Renderer,
+) -> Ui<'a> {
     use cosmic::iced::{Size, mouse, runtime::UserInterface};
-    let mut ui = UserInterface::build(state.view(), Size::new(900.0, 700.0), cache, renderer);
+    let mut ui = UserInterface::build(view, Size::new(900.0, 700.0), cache, renderer);
     ui.draw(
         renderer,
         &cosmic::theme::active(),
@@ -7404,13 +7508,28 @@ fn frame<'a>(
 
 /// Where the control labelled `label` is drawn.
 fn bounds(ui: &Ui<'_>, label: &str) -> cosmic::iced::Rectangle {
+    bounds_among(ui, label, |_| true)
+}
+
+/// Where the button labelled `label` is drawn, whatever text reads the same.
+fn button_bounds(ui: &Ui<'_>, label: &str) -> cosmic::iced::Rectangle {
+    bounds_among(ui, label, |role| {
+        role == iced_accessibility::accesskit::Role::Button
+    })
+}
+
+fn bounds_among(
+    ui: &Ui<'_>,
+    label: &str,
+    wanted: impl Fn(iced_accessibility::accesskit::Role) -> bool,
+) -> cosmic::iced::Rectangle {
     use cosmic::iced::{Point, Rectangle, Size, mouse};
     let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
     let rect = nodes
         .root()
         .iter()
         .chain(nodes.children())
-        .find(|node| node.node().label() == Some(label))
+        .find(|node| node.node().label() == Some(label) && wanted(node.node().role()))
         .unwrap_or_else(|| panic!("mounted control {label}"))
         .node()
         .bounds()
@@ -7502,6 +7621,93 @@ fn a_late_pause_does_not_reach_the_automation_that_replaced_its_own() {
         panic!("the automation shown can be paused")
     };
     assert_eq!((id, enabled), (second.id, false));
+}
+
+/// The question closes on the first of two presses, and the list comes back
+/// with another automation's row under the pointer.
+#[test]
+fn a_double_click_on_run_now_runs_once_and_selects_no_other_automation() {
+    use cosmic::iced::runtime::user_interface::Cache;
+    use cosmic::iced::{Event, Point, mouse};
+
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Cache::new();
+    let mut click = |state: &State, at: Point| {
+        let view = crate::interaction::window_input(state.view(), true);
+        let mut ui = drawn(view, std::mem::take(&mut cache), &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(at),
+            &mut renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        cache = ui.into_cache();
+        messages
+    };
+    let mut measure = crate::ui_controls::accessibility_probe::headless_renderer();
+
+    crate::interaction::outwait_double_click();
+    let owner = automation();
+    let mut rows = list_refresh_rows(20);
+    rows.insert(0, owner.summary(None));
+    let mut state = State {
+        selected: Some(owner.clone()),
+        rows: rows.into(),
+        history_status: HistoryStatus::Loaded,
+        ..State::default()
+    };
+    state.update(Action::RunNow);
+    let at = button_bounds(&frame(&state, Cache::new(), &mut measure), "Run now").center();
+
+    let mut messages = click(&state, at);
+    assert!(
+        matches!(messages.as_slice(), [Action::Confirm(_)]),
+        "{messages:?}"
+    );
+    let Some(Effect::Request {
+        request: Request::RunNow { id, .. },
+        ..
+    }) = state.update(messages.remove(0))
+    else {
+        panic!("the first press runs it")
+    };
+    assert_eq!(id, owner.id);
+    // The daemon has answered before the second press, so rows take presses.
+    state.pending = None;
+    let under = {
+        let ui = frame(&state, Cache::new(), &mut measure);
+        state
+            .rows
+            .iter()
+            .filter(|row| row.id != owner.id)
+            .find(|row| bounds(&ui, &format!("Select automation {}", row.name)).contains(at))
+            .expect("another automation's row where the button was")
+            .id
+    };
+
+    let messages = click(&state, at);
+    assert!(
+        messages.is_empty(),
+        "the second press reached the list: {messages:?}"
+    );
+    assert_eq!(
+        state.selected.as_ref().map(|shown| shown.id),
+        Some(owner.id)
+    );
+
+    // A click of its own, there, chooses the row.
+    crate::interaction::outwait_double_click();
+    let messages = click(&state, at);
+    assert!(
+        matches!(messages.as_slice(), [Action::Select(id)] if *id == under),
+        "{messages:?}"
+    );
 }
 
 #[test]
@@ -7792,6 +7998,89 @@ fn an_edit_replaces_one_made_elsewhere_only_when_saved_again() {
     ));
 }
 
+/// Opens the form of `now` with what the window had saved of the edit in it.
+fn reopen_edit(state: &mut State, now: &Automation, left: serde_json::Value) {
+    state.draft = None;
+    state.restore_unsent(serde_json::from_value(left).unwrap());
+    state.selected = Some(now.clone());
+    state.update(Action::Edit);
+    assert_eq!(state.draft.as_ref().unwrap().name, "Renamed");
+}
+
+/// An edit that came back with its window is told of another made meanwhile,
+/// and saved at once over an automation only paused or enabled since.
+#[test]
+fn an_edit_that_came_back_tells_another_edit_from_a_pause() {
+    for edited in [false, true] {
+        let (mut state, mut now) = editing(None, None);
+        state.update(Action::Field(Field::Name, "Renamed".into()));
+        now.revision += 3;
+        now.enabled = !now.enabled;
+        if edited {
+            now.definition.prompt.push_str(" And say so.");
+        }
+        let left = serde_json::to_value(state.unsent()).unwrap();
+        reopen_edit(&mut state, &now, left);
+        let again = refuse_save(&mut state, "Automation changed; reload it", Ok(now.clone()));
+        assert_eq!(state.draft.as_ref().unwrap().replaces, edited);
+        let again = if edited {
+            assert!(again.is_none(), "it is not replaced unasked");
+            state.update(Action::Save)
+        } else {
+            again
+        };
+        assert!(matches!(
+            again,
+            Some(Effect::Request { request: Request::Edit { revision, definition, .. }, .. })
+                if revision == now.revision && definition.name == "Renamed"
+        ));
+    }
+}
+
+/// What saving it replaces is still said once its window has closed and opened
+/// again.
+#[test]
+fn an_edit_that_came_back_still_says_that_it_replaces_another() {
+    let (mut state, mut now) = editing(None, None);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    now.revision += 1;
+    now.definition.prompt.push_str(" And say so.");
+    assert!(refuse_save(&mut state, "Automation changed; reload it", Ok(now.clone())).is_none());
+    now.revision += 1;
+    now.enabled = !now.enabled;
+    let left = serde_json::to_value(state.unsent()).unwrap();
+    reopen_edit(&mut state, &now, left);
+    assert!(
+        Outline::of(&state, 900.0, 2400.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text.contains("changed elsewhere"))
+    );
+}
+
+/// Without the definition it began from, as one kept by an older cagents, or
+/// with one this can't read, an edit still comes back, and asks before it
+/// replaces a later revision.
+#[test]
+fn an_edit_kept_without_what_it_began_from_asks_before_it_replaces() {
+    for unreadable in [None, Some(serde_json::json!({ "started_by": "later" }))] {
+        let (mut state, mut now) = editing(None, None);
+        state.update(Action::Field(Field::Name, "Renamed".into()));
+        now.revision += 1;
+        let mut left = serde_json::to_value(state.unsent()).unwrap();
+        let record = left[0].as_object_mut().unwrap();
+        assert!(record.remove("saved").is_some());
+        assert!(record.remove("replaces").is_some());
+        if let Some(unreadable) = unreadable {
+            record.insert("saved".into(), unreadable);
+        }
+        reopen_edit(&mut state, &now, left);
+        assert_eq!(state.draft.as_ref().unwrap().saved, None);
+        assert!(refuse_save(&mut state, "Automation changed; reload it", Ok(now)).is_none());
+        assert!(state.draft.as_ref().unwrap().replaces);
+    }
+}
+
 /// A refusal the automation's state doesn't explain is shown as it came, also
 /// when the automation can't be read.
 #[test]
@@ -7922,9 +8211,17 @@ fn a_finished_run_says_what_came_of_it() {
     let mut cut_short = finished.clone();
     cut_short.id = Uuid::new_v4();
     cut_short.diagnostic = Some(format!("{}npm test", crate::automations::STOPPED_WITH_IT));
+    let mut at_work = finished.clone();
+    at_work.id = Uuid::new_v4();
+    at_work.release_pending = true;
+    at_work.diagnostic = Some(crate::automations::SUBAGENTS_AT_WORK.into());
+    // Let go of by a release that doesn't know the sentence.
+    let mut let_go = at_work.clone();
+    let_go.id = Uuid::new_v4();
+    let_go.release_pending = false;
     let mut state = State {
         section: Section::RunHistory,
-        history: vec![finished, failed, running, cut_short].into(),
+        history: vec![finished, failed, running, cut_short, at_work, let_go].into(),
         history_status: HistoryStatus::Loaded,
         ..Default::default()
     };
@@ -7943,6 +8240,8 @@ fn a_finished_run_says_what_came_of_it() {
                 "What its agent had left running in the background stopped with it: npm test"
                     .to_owned()
             ),
+            Some(crate::automations::SUBAGENTS_AT_WORK.to_owned()),
+            Some("Labelled 4 issues and closed 1 duplicate.".to_owned()),
         ]
     );
     let named = buttons(&state, 900.0);
