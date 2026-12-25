@@ -9,7 +9,7 @@ use std::{
     ffi::OsStr,
     fs,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
     time::Duration,
 };
@@ -72,6 +72,25 @@ impl Fixture {
             .output_limits(64 * 1024, 64 * 1024)
             .arg("--json")
             .args(args.iter().copied())
+    }
+    /// `program` in the same surroundings, for a test that talks to it.
+    fn process(&self, program: &Path) -> std::process::Command {
+        let mut command = std::process::Command::new(program);
+        for (name, _) in std::env::vars_os() {
+            if name != OsStr::new("CAGENTS_AGENT_AUTHORITY") {
+                command.env_remove(name);
+            }
+        }
+        let root = self.root.path();
+        command
+            .env("HOME", root.join("home"))
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(root);
+        command
     }
     fn run(&self, command: CommandSpec) -> ProcessOutput {
         SystemProcessExecutor
@@ -1017,7 +1036,7 @@ fn a_bridge_becomes_the_installed_version_with_its_streams_open() {
                 net::{UnixListener, UnixStream},
             },
         },
-        process::{Command, Stdio},
+        process::Stdio,
         thread,
         time::Instant,
     };
@@ -1080,7 +1099,7 @@ fn a_bridge_becomes_the_installed_version_with_its_streams_open() {
         }
     });
 
-    let install = |program: &std::path::Path| {
+    let install = |program: &Path| {
         symlink(program, root.join("next")).unwrap();
         fs::rename(root.join("next"), root.join("installed")).unwrap();
     };
@@ -1096,21 +1115,9 @@ fn a_bridge_becomes_the_installed_version_with_its_streams_open() {
     let (ours, theirs) = UnixStream::pair().unwrap();
     ours.set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
-    let mut command = Command::new(root.join("installed"));
-    // As `Fixture::command`: any delegation authority stays as inherited.
-    for (name, _) in std::env::vars_os() {
-        if name != OsStr::new("CAGENTS_AGENT_AUTHORITY") {
-            command.env_remove(name);
-        }
-    }
+    let mut command = fixture.process(&root.join("installed"));
     let mut bridge = command
         .args(["--no-start", "daemon", "bridge", "--multiplex"])
-        .env("HOME", root.join("home"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("PATH", "/usr/bin:/bin")
         .stdin(OwnedFd::from(theirs.try_clone().unwrap()))
         .stdout(OwnedFd::from(theirs))
         .stderr(Stdio::null())
