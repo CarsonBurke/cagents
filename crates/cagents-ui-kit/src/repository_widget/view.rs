@@ -728,14 +728,23 @@ fn file_chrome<'a, M: Clone + 'a>(
     // here. A pane that can't show the file offers that in the file's place.
     if runtime.offers_this_computers_app() {
         secondary.push(
-            icon_button(Icon::PopOut, "Open in this computer's app")
-                .on_press_maybe(runtime.can_open_external().then(|| {
-                    RepositoryAction::OpenDeviceFileHere {
-                        card,
-                        path: runtime.descriptor.worktree.join(&selected.path),
-                    }
-                }))
-                .into(),
+            // The app gets the file as the device has it.
+            icon_button(
+                Icon::PopOut,
+                if runtime.is_dirty() {
+                    "Open the saved version in this computer's app"
+                } else {
+                    "Open in this computer's app"
+                },
+            )
+            .name("Open in this computer's app")
+            .on_press_maybe(runtime.can_open_external().then(|| {
+                RepositoryAction::OpenDeviceFileHere {
+                    card,
+                    path: runtime.descriptor.worktree.join(&selected.path),
+                }
+            }))
+            .into(),
         );
     }
     // The common commands stay visible. File, comparison, review and external

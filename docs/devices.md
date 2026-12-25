@@ -105,7 +105,8 @@ browses any folder there, in a project or not: choosing a file closes it and
 opens the file in an editor tab, and choosing an image shows it over the window.
 A linked file can't be chosen there; open the folder it points to. An entry's
 menu copies its path on the device. `Alt+Up` (`Cmd+Up` on macOS) goes to the
-folder this one is in, and typing the start of a name goes to it. **Browse folder
+folder this one is in, unless a path is being typed in **Directory**, and typing
+the start of a name goes to it. **Browse folder
 on NAME** in the menu of a file in **Files** opens its folder there with the
 keyboard on the file.
 It also runs Git status, unstaged/staged diff, stage, unstage, and commit, lists

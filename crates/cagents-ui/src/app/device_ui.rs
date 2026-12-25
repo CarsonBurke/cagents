@@ -640,7 +640,9 @@ fn listed_menu(entry: &crate::device_service::Entry) -> Vec<(&'static str, Icon,
 const TYPED_TOGETHER: Duration = Duration::from_secs(1);
 
 /// What a key that no control of the dialog took does to the listed folder.
-fn listed_key(event: &iced::keyboard::Event) -> Option<Action> {
+/// While `searching` a name by typing it, Space is the next letter of the
+/// name; otherwise it stays the key that presses the row.
+fn listed_key(event: &iced::keyboard::Event, searching: bool) -> Option<Action> {
     use iced::keyboard::{Event, Key, Modifiers, key::Named};
     let up = if cfg!(target_os = "macos") {
         Modifiers::LOGO
@@ -653,6 +655,13 @@ fn listed_key(event: &iced::keyboard::Event) -> Option<Action> {
             modifiers,
             ..
         } if *modifiers == up => Some(Action::Parent),
+        Event::KeyPressed {
+            text: Some(text),
+            modifiers,
+            ..
+        } if searching && text == " " && !crate::interaction::is_chord(*modifiers) => {
+            Some(Action::FindListed(text.to_string()))
+        }
         event => {
             crate::interaction::typed_text(event).map(|text| Action::FindListed(text.to_owned()))
         }
@@ -2030,6 +2039,7 @@ impl Cagents {
                     | Action::CommitMessage(_)
                     | Action::WorktreeName(_)
                     | Action::WorktreeBranch(_)
+                    | Action::CopyListedPath(_)
                     | Action::DeviceOpened { .. }
                     | Action::SwitchDestinationChecked { .. }
                     | Action::ConfigSaved(_)
@@ -3606,13 +3616,7 @@ impl Cagents {
                 icon(
                     Icon::ChevronUp,
                     "Parent directory",
-                    Action::Visit(
-                        state
-                            .directory
-                            .parent()
-                            .unwrap_or(&state.directory)
-                            .to_owned(),
-                    ),
+                    Action::Parent,
                     state.directory.parent().is_some(),
                 ),
                 crate::ui_controls::field::text("Directory", &state.path)
@@ -3640,9 +3644,7 @@ impl Cagents {
             .spacing(space::XS)
             .into(),
         ];
-        if state.path != state.directory.display().to_string()
-            && !state.directory.as_os_str().is_empty()
-        {
+        if state.path_differs() && !state.directory.as_os_str().is_empty() {
             rows.push(crate::interaction::tooltip(
                 widget::row::with_children(vec![
                     design::caption("Current:").into(),
@@ -3824,7 +3826,11 @@ impl Cagents {
         // Wherever the keyboard is: entering a folder takes its row away.
         let files = state.panel == Panel::Files;
         crate::interaction::unclaimed_key(dialog, move |event| {
-            listed_key(event).filter(|_| files).map(Message::Device)
+            listed_key(event, state.file_list.searching())
+                // Another folder would replace a path still being written.
+                .filter(|action| !matches!(action, Action::Parent) || !state.path_differs())
+                .filter(|_| files)
+                .map(Message::Device)
         })
     }
 
@@ -3929,7 +3935,8 @@ impl Cagents {
                 .into_iter()
                 .map(|(label, icon, action)| {
                     let icon = Some(icon.handle());
-                    if busy {
+                    // A path can be copied while the device is read.
+                    if busy && !matches!(action, ListedMenu::CopyPath(_)) {
                         widget::menu::Item::ButtonDisabled(label, icon, action)
                     } else {
                         widget::menu::Item::Button(label, icon, action)

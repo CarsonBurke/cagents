@@ -4089,6 +4089,7 @@ fn a_key_lists_the_parent_folder_and_marks_the_one_left() {
             &super::super::tests::KeyPress::named(Named::ArrowUp)
                 .modifiers(modifiers)
                 .event(),
+            false,
         )
     };
     let held = if cfg!(target_os = "macos") {
@@ -4101,6 +4102,12 @@ fn a_key_lists_the_parent_folder_and_marks_the_one_left() {
 
     let mut app = listed_files();
     drop(app.update_device(Action::Parent));
+    let marked = app.device_ui.shown_file.clone();
+    assert!(app.device_ui.busy && marked.is_some());
+    app.device_ui.directory = "/remote/project/docs".into();
+    drop(app.update_device(Action::Parent));
+    assert_eq!(app.device_ui.shown_file, marked, "one folder at a time");
+    app.device_ui.directory = "/remote/project".into();
     drop(
         app.update_device(Action::Loaded {
             generation: app.device_ui.generation,
@@ -4158,6 +4165,126 @@ fn typing_finds_a_listed_entry_by_the_start_of_its_name() {
     assert_eq!(find("a", true), named("Readme"));
     assert_eq!(find("z", true), named("Readme"), "nothing starts so");
     assert_eq!(find("n", false), named("notes.txt"));
+}
+
+/// What the open dialog in its window answers to `event` with the keyboard on
+/// `focus`.
+fn dialog_key(app: &Cagents, focus: widget::Id, event: iced::keyboard::Event) -> Vec<Message> {
+    let window = crate::interaction::window_input(app.device_dialog(), true);
+    super::super::dialog_ui::tests::key_control(window, focus, event).0
+}
+
+/// A name with a space in it can be typed: Space goes on with the name rather
+/// than opening the entry found so far, also when nothing starts so. Once the
+/// typing is over it presses the entry again.
+#[test]
+fn space_goes_on_with_a_name_being_typed_and_otherwise_presses_the_row() {
+    use super::super::dialog_ui::tests::space;
+    use iced::keyboard::{Event, Key};
+    let mut app = listed_files();
+    let entries = ["my file", "my notes.txt"].map(|name| crate::device_service::Entry {
+        name: name.into(),
+        directory: false,
+        symlink: false,
+    });
+    app.device_ui
+        .replace_file_entries("/remote/project".into(), entries.into());
+    let on = |app: &Cagents| {
+        let index = app.device_ui.file_list.focused.get().unwrap_or(0);
+        app.device_ui.entries[index].name.clone()
+    };
+    let letter = |typed: &str| {
+        let mut event = space();
+        if let Event::KeyPressed {
+            key,
+            modified_key,
+            text,
+            ..
+        } = &mut event
+        {
+            *key = Key::Character(typed.into());
+            *modified_key = key.clone();
+            *text = Some(typed.into());
+        }
+        event
+    };
+    let type_name = |app: &mut Cagents, name: &str| {
+        app.device_ui.file_list.typed = None;
+        for typed in name.split_inclusive(|_| true) {
+            // However long a frame takes here, the letters are one name.
+            if let Some((_, last)) = &mut app.device_ui.file_list.typed {
+                *last = Instant::now() + Duration::from_secs(600);
+            }
+            let mut answers = dialog_key(app, entry_id(&on(app)), letter(typed));
+            let answer = answers.pop();
+            assert!(answers.is_empty(), "{typed:?}: {answers:?}");
+            let Some(Message::Device(Action::FindListed(text))) = answer else {
+                panic!("{typed:?} of {name:?} goes on with the name: {answer:?}");
+            };
+            assert_eq!(text, typed);
+            drop(app.update_device(Action::FindListed(text)));
+        }
+        on(app)
+    };
+    assert_eq!(type_name(&mut app, "my "), "my file");
+    assert_eq!(type_name(&mut app, "my n"), "my notes.txt");
+    assert_eq!(type_name(&mut app, "mz "), "my notes.txt", "nothing does");
+    assert!(app.device_ui.open && !app.device_ui.busy);
+
+    if let Some((_, last)) = &mut app.device_ui.file_list.typed {
+        *last = Instant::now() - TYPED_TOGETHER;
+    }
+    let pressed = dialog_key(&app, entry_id("my notes.txt"), space());
+    assert!(
+        matches!(&pressed[..], [Message::Device(Action::Read(name))]
+            if name == Path::new("my notes.txt")),
+        "{pressed:?}"
+    );
+}
+
+/// The key for the folder above leaves a path being written in Directory
+/// alone. On macOS it moves the caret there, as in any field.
+#[test]
+fn the_parent_folders_key_leaves_a_path_being_written() {
+    use iced::keyboard::{Modifiers, key::Named};
+    let mut app = listed_files();
+    let macos = cfg!(target_os = "macos");
+    let up = |app: &Cagents| {
+        let event = super::super::tests::KeyPress::named(Named::ArrowUp)
+            .modifiers(if macos {
+                Modifiers::LOGO
+            } else {
+                Modifiers::ALT
+            })
+            .event();
+        dialog_key(app, widget::Id::new(DIRECTORY_ID), event)
+            .iter()
+            .any(|message| matches!(message, Message::Device(Action::Parent)))
+    };
+    assert_eq!(up(&app), !macos);
+    drop(app.update_device(Action::Path("/remote/pro".into())));
+    assert!(!up(&app));
+    assert_eq!(app.device_ui.path, "/remote/pro");
+}
+
+/// A listed path can be copied while the device is being read.
+#[test]
+fn a_listed_path_is_copied_while_the_device_is_read() {
+    use iced::futures::StreamExt as _;
+    use iced::runtime::{Action as Effect, clipboard};
+    let mut app = listed_files();
+    drop(app.update_device(Action::Visit("/remote/project/docs".into())));
+    assert!(app.device_ui.busy);
+    let task = app.update_device(Action::CopyListedPath("notes.txt".into()));
+    let copied = iced::runtime::task::into_stream(task)
+        .map(|effects| iced::futures::executor::block_on(effects.collect::<Vec<_>>()))
+        .unwrap_or_default()
+        .into_iter()
+        .any(|effect| {
+            matches!(effect, Effect::Clipboard(clipboard::Action::Write { contents, .. })
+                if contents == "/remote/project/notes.txt")
+        });
+    assert!(copied);
 }
 
 /// A copy whose progress went to the window while the dialog was closed

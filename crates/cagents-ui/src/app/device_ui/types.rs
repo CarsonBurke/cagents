@@ -451,6 +451,13 @@ pub(super) struct FileList {
 }
 
 impl FileList {
+    /// Whether a name is being typed, so that the next key is still part of it.
+    pub(super) fn searching(&self) -> bool {
+        self.typed
+            .as_ref()
+            .is_some_and(|(_, last)| last.elapsed() < TYPED_TOGETHER)
+    }
+
     pub(super) fn viewport(&self) -> f32 {
         if self.scroll.view() > 0.0 {
             self.scroll.view()

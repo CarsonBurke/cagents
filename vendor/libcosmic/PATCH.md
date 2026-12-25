@@ -285,6 +285,8 @@ the focused control to it.
 Cmd+Left and Cmd+Right moved by one character and Cmd+Backspace deleted one.
 Command and a sideways arrow now go to the ends of the text, and Command with
 Backspace or Delete deletes up to them, as iced's own `text_input` does.
+Command and an arrow up or down go to the ends too, as in any single line on
+macOS, rather than on to a shortcut of the view around the input.
 
 # A button with no content layout raises no overlay
 
