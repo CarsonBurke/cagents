@@ -3271,3 +3271,194 @@ fn a_tab_marks_a_usage_limit_only_where_nothing_else_in_sight_does() {
         "the sidebar keeps its mark"
     );
 }
+
+/// Each row in the new-tab menu keeps its own label as its accessible name,
+/// and Editor is disabled with its reason whenever no project checkout is
+/// available to browse.
+#[test]
+fn new_tab_menu_names_rows_and_disables_unavailable_editor() {
+    use crate::model::{ProjectId, WorktreeId};
+    use crate::sidebar::{SidebarProject, SidebarWorktree};
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use iced_accessibility::accesskit::Role;
+
+    fn rows(app: &Cagents) -> Vec<(Option<String>, bool, Option<String>)> {
+        let renderer = super::super::tests::headless_renderer();
+        let mut menu = app.new_tab_menu();
+        let mut tree = Tree::new(menu.as_widget());
+        let node = menu.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(design::COMMAND_POPOVER_WIDTH, 400.0)),
+        );
+        let nodes =
+            menu.as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|entry| entry.node())
+            .filter(|node| node.role() == Role::Button)
+            .map(|node| {
+                (
+                    node.label().map(str::to_owned),
+                    node.is_disabled(),
+                    node.description().map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let initial = rows(&app);
+    let names: Vec<Option<&str>> = initial
+        .iter()
+        .map(|(label, _, _)| label.as_deref())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            Some("New chat"),
+            Some("Resume chat"),
+            Some("Terminal"),
+            Some("Editor"),
+            Some("Browser"),
+        ]
+    );
+    assert!(
+        initial
+            .iter()
+            .filter(|(label, _, _)| label.as_deref() != Some("Editor"))
+            .all(|(_, disabled, _)| !disabled),
+        "only Editor is disabled without a project: {initial:?}"
+    );
+    assert_eq!(
+        initial[3],
+        (
+            Some("Editor".to_owned()),
+            true,
+            Some("Open a project to browse its files".to_owned()),
+        )
+    );
+
+    let main = PathBuf::from("/repo");
+    let feature = PathBuf::from("/repo/.worktrees/feature");
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        crate::repository::RepositoryId::new(),
+        "repo".into(),
+        main.clone(),
+        vec![
+            SidebarWorktree::from_durable(WorktreeId::new(), main, Some("main".into())),
+            SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                feature.clone(),
+                Some("feature".into()),
+            ),
+        ],
+        Vec::new(),
+    ));
+    app.active_workspace = Some(feature);
+    let with_project = rows(&app);
+    assert_eq!(with_project[3].0.as_deref(), Some("Editor"));
+    assert!(
+        !with_project[3].1,
+        "Editor is enabled once a project is open: {with_project:?}"
+    );
+
+    // With two projects and no active checkout, Editor waits again and says why.
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        crate::repository::RepositoryId::new(),
+        "other".into(),
+        PathBuf::from("/other"),
+        vec![SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            PathBuf::from("/other"),
+            Some("main".into()),
+        )],
+        Vec::new(),
+    ));
+    app.active_workspace = None;
+    let ambiguous = rows(&app);
+    assert_eq!(
+        ambiguous[3],
+        (
+            Some("Editor".to_owned()),
+            true,
+            Some("Open a channel in the project you want to browse".to_owned()),
+        )
+    );
+}
+
+/// The Terminal row's description reflects where a new shell will open:
+/// the Git worktree or checkout, the non-Git project folder, or the home or
+/// starting folder when no project is open.
+#[test]
+fn new_tab_terminal_description_matches_where_the_shell_opens() {
+    use crate::model::{ProjectId, ProjectKind, WorktreeId};
+    use crate::sidebar::{SidebarProject, SidebarWorktree};
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let without_project = app.new_tab_terminal_description();
+    assert!(
+        !without_project.contains("worktree"),
+        "without a project, Terminal must not mention a worktree: {without_project}"
+    );
+    if let Some(home) = crate::ui_controls::home_folder() {
+        if STARTING_DIRECTORY.as_path() == home {
+            assert_eq!(without_project, "Shell in your home folder");
+        } else {
+            assert_eq!(
+                without_project,
+                format!("Shell in {}", directory_label(&STARTING_DIRECTORY))
+            );
+        }
+        app.active_workspace = Some(home.to_path_buf());
+        assert_eq!(
+            app.new_tab_terminal_description(),
+            "Shell in your home folder"
+        );
+    }
+
+    // Non-Git project folder.
+    let notes = PathBuf::from("/tmp/notes");
+    app.sidebar_model.projects.push(
+        SidebarProject::new(
+            ProjectId::new(),
+            crate::repository::RepositoryId::new(),
+            "notes".into(),
+            notes.clone(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(ProjectKind::Folder),
+    );
+    app.active_workspace = Some(notes);
+    assert_eq!(app.new_tab_terminal_description(), "Shell in notes");
+
+    // Git project worktree and main checkout.
+    let main = PathBuf::from("/repo");
+    let feature = PathBuf::from("/repo/.worktrees/feature");
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        crate::repository::RepositoryId::new(),
+        "repo".into(),
+        main.clone(),
+        vec![
+            SidebarWorktree::from_durable(WorktreeId::new(), main.clone(), Some("main".into())),
+            SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                feature.clone(),
+                Some("feature".into()),
+            ),
+        ],
+        Vec::new(),
+    ));
+    app.active_workspace = Some(feature);
+    assert_eq!(app.new_tab_terminal_description(), "Shell in feature");
+    app.active_workspace = Some(main);
+    assert_eq!(app.new_tab_terminal_description(), "Shell in repo");
+}
