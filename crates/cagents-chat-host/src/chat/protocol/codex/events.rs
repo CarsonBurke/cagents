@@ -1158,6 +1158,9 @@ impl Codex {
                             .as_ref()
                             .is_some_and(|early| early.terminal_observed);
                     self.named_turn = (!seen).then(|| (id.to_owned(), std::time::Instant::now()));
+                    if !seen {
+                        self.submissions.await_start(id);
+                    }
                     // Only this answer binds the held Stop to our submitted
                     // request. A shared connection can announce another
                     // client's start before the answer names our turn. The
@@ -1890,16 +1893,20 @@ impl Codex {
                 let named = self
                     .named_turn
                     .take_if(|(named, _)| named.as_str() == turn_id)
-                    .is_some()
-                    // While another turn is current it can't take over.
-                    && self.turn_boundary.current().is_none();
+                    .is_some();
+                let awaited = self.submissions.take_awaited_start(turn_id);
+                // While another turn is current it can't take over.
+                let no_current = self.turn_boundary.current().is_none();
                 if method == "turn/started" {
                     self.live_turns.insert(turn_id.to_owned());
                     self.idle_retirement.refresh_goal();
                     let same_model_turn = self.model_turn.as_deref() == Some(turn_id);
                     // One that Codex named for a message can start only after
-                    // another it began by itself.
-                    if !named
+                    // another it began by itself; even if `named_turn` timed
+                    // out or was superseded by another prompt, `submissions`
+                    // still remembers that this turn's start is awaited once.
+                    let answered_before = (named || awaited) && no_current;
+                    if !answered_before
                         && ((self.recent_model_turns.iter().any(|id| id == turn_id)
                             && !same_model_turn)
                             || (same_model_turn
@@ -1931,7 +1938,7 @@ impl Codex {
                             .then(|| self.effective_reasoning.clone())
                             .flatten();
                         self.bind_model_turn(turn_id);
-                        if awaiting_ack || named {
+                        if awaiting_ack || answered_before {
                             self.goals.turn_prompted();
                         } else {
                             self.turn_began_by_itself(turn_id);
@@ -1943,7 +1950,7 @@ impl Codex {
                         {
                             tracing::debug!(%error, "Could not read the queue a turn may have used");
                         }
-                    } else if named {
+                    } else if answered_before {
                         self.goals.turn_prompted();
                         self.settle_turn_began(&mut step);
                     }

@@ -103,6 +103,8 @@ pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
 pub use discard_checkout::check_checkout_location;
 mod base_refresh;
+mod publishing;
+pub use publishing::{NoPushPlace, PushPlace, push_place, remote_branch, split_remote};
 mod push_preview;
 pub use push_preview::{PushPreview, RemoteBranch, submodules_unpushed};
 mod mention_files;
@@ -2624,6 +2626,18 @@ pub struct CreateWorktreeRequest {
     pub replaces_missing: bool,
 }
 
+impl CreateWorktreeRequest {
+    /// Whether it checks out a branch that exists, here or on a remote, rather
+    /// than making one. A new branch neither tracks nor starts from itself.
+    pub fn checks_out_existing(&self) -> bool {
+        self.track || matches!(&self.base, BaseRevision::LocalBranch(base) if *base == self.branch)
+    }
+}
+
+/// How the refusal of a base for an existing branch goes on after its name. A
+/// form knows the refusal by it.
+pub const BASE_OF_EXISTING_BRANCH: &str = " already exists, and Base branch is only for a new branch; clear Base branch or enter a new name";
+
 /// Whether Git registers `worktree` at `destination` while its folder is gone.
 fn missing_registration(worktree: &WorktreeRecord, destination: &Path) -> bool {
     worktree.path == destination
@@ -3042,6 +3056,25 @@ fn pathspec_arguments<'a>(
     arguments.push(OsString::from("--"));
     arguments.extend(paths.iter().map(|path| path.as_os_str().to_owned()));
     arguments
+}
+
+/// How a Git repository stores its references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefStorage {
+    Files,
+    Reftable,
+    Unsupported,
+}
+
+impl RefStorage {
+    /// Classifies the output of `git config --get extensions.refStorage`.
+    pub fn from_config_value(value: Option<&[u8]>) -> Self {
+        match value.map(trim_one_line_ending) {
+            None | Some(b"files") => Self::Files,
+            Some(b"reftable") => Self::Reftable,
+            Some(_) => Self::Unsupported,
+        }
+    }
 }
 
 /// A cooperative lock for the linked checkout's HEAD.

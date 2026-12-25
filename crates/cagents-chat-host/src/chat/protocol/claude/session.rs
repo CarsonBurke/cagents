@@ -159,7 +159,7 @@ impl Claude {
             // starts from a fresh read.
             self.permissions = None;
             step.events.push(Event::Error {
-                message: "Claude didn't confirm the permission settings change; the panel shows the settings it reports now".into(),
+                message: chat::failure::permission::change_unconfirmed(),
                 fatal: false,
             });
         }
@@ -194,7 +194,7 @@ impl Claude {
                 .extend(sent_permission_change(request));
         }
         step.events.push(Event::Error {
-            message: format!("{}: {reason}", permission_failure(request)),
+            message: permission_failure(request, reason),
             fatal: false,
         });
         if changes_permissions(request) || !self.unconfirmed_permissions.is_empty() {
@@ -241,15 +241,18 @@ impl Claude {
                 let read = self.ask_permissions(json!({"subtype":"get_settings"}))?;
                 step.writes.extend(read.writes);
             }
+            // The initialize reply proves --resume loaded this exact
+            // conversation, or --session-id took the ID of one that is gone.
+            // Publish it after restoring its settings.
+            if (self.resumed || self.begins_anew)
+                && let Some(id) = &self.session_id
+            {
+                step.events.push(Event::Session {
+                    id: id.clone(),
+                    title: None,
+                });
+            }
             if self.resumed {
-                // The initialize reply proves --resume loaded this exact
-                // conversation. Publish it after restoring its settings.
-                if let Some(id) = &self.session_id {
-                    step.events.push(Event::Session {
-                        id: id.clone(),
-                        title: None,
-                    });
-                }
                 self.observe_title(step);
             } else {
                 step.events.push(Event::OpeningHistoryComplete);

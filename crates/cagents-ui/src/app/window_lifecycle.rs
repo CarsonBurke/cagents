@@ -1055,8 +1055,7 @@ impl Cagents {
                 self.save_settings_task(false)
             }
             InspectorAction::CopyLspDiagnostic(diagnostic) => {
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(diagnostic.copy_text()).map(cosmic::Action::App)
+                chat_ui::copy_saying(diagnostic.copy_text(), "Copied diagnostic")
             }
             action @ (InspectorAction::RestartLanguageServer(_)
             | InspectorAction::ToggleLanguageServerDetails(_)
@@ -1072,12 +1071,25 @@ impl Cagents {
         })
     }
 
+    /// Whether the focused pane is writing the files of a rename or a fix.
+    pub(super) fn focused_repository_writes_files(&self) -> bool {
+        self.workspace.focused().is_some_and(|card| {
+            matches!(self.cards.get(&card),
+                Some(CardRuntime::Repository(runtime)) if runtime.refactor_running())
+        })
+    }
+
     /// Says that a command was turned away because the focused file is being
-    /// written, which takes long enough to notice only on a slow disk.
+    /// written, which takes long enough to notice only on a slow disk, or
+    /// where a rename or a fix changes many files.
     pub(super) fn report_command_awaits_save(&mut self) {
         self.status = Some(TransientNotice::warning(
             Raised::Asked,
-            "Wait for the file to finish saving, then try again.",
+            if self.focused_repository_writes_files() {
+                "Wait for the files to be changed, then try again."
+            } else {
+                "Wait for the file to finish saving, then try again."
+            },
         ));
     }
 
@@ -1966,9 +1978,11 @@ impl Cagents {
             // A read that failed says nothing against the repository known
             // before it. The request names that one, and gh answers for
             // whether it can be created there.
-            Some(GitHubAvailability::Failed { .. } | GitHubAvailability::RateLimited { .. }) => {
-                self.repository_load.read_repository(project)
-            }
+            Some(
+                GitHubAvailability::Failed { .. }
+                | GitHubAvailability::DeviceDisconnected { .. }
+                | GitHubAvailability::RateLimited { .. },
+            ) => self.repository_load.read_repository(project),
             Some(availability) => availability.repository_key(),
             None => None,
         };
@@ -2040,12 +2054,14 @@ impl Cagents {
         let covered = self.pull_request_restore_covered();
         let close_chrome = self.update_chrome(chrome_ui::Action::Close);
         self.dialogs.pull_request = Some(*dialog);
+        // The branch may have moved, here or on GitHub, since it was read.
+        let read = self.read_pull_request_branch();
         if covered {
-            return close_chrome;
+            return Task::batch([close_chrome, read]);
         }
-        close_chrome.chain(
-            iced::widget::operation::focus(pull_request_dialog_focus_id()).map(cosmic::Action::App),
-        )
+        let focus =
+            iced::widget::operation::focus(pull_request_dialog_focus_id()).map(cosmic::Action::App);
+        Task::batch([close_chrome.chain(focus), read])
     }
 }
 

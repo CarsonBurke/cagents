@@ -404,6 +404,7 @@ impl Server {
         let usage = state.usage.clone();
         let requests = state.open_requests().to_vec();
         let request_readings = state.request_readings.clone();
+        let request_declines = state.request_declines.clone();
         let active_model = state.active_model.clone();
         let active_model_revision = state.active_model_revision;
         let background = state.background();
@@ -491,6 +492,7 @@ impl Server {
             usage,
             requests,
             request_readings,
+            request_declines,
             binds_requests: true,
             raw_requests: Default::default(),
             notification_content: Vec::new(),

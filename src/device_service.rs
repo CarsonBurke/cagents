@@ -2860,6 +2860,28 @@ pub fn request_worktree_deletion(
         .map_err(WorktreeDeletionError::after_asking)
 }
 
+/// The open candidates on the computer this window shows, newest first.
+#[cfg(feature = "ui")]
+pub fn request_open_candidates() -> Result<Vec<crate::candidates::Candidate>, String> {
+    editor_client()?
+        .open_candidates()
+        .map_err(reader_message)?
+        .ok_or_else(|| "cagents' background service is too old to say".into())
+}
+
+/// [`request_open_candidates`] for a review, which changes nothing, so
+/// `cancel` ends the wait for it at any time.
+#[cfg(feature = "ui")]
+pub fn request_open_candidates_unless(
+    cancel: &crate::process::CancellationToken,
+) -> Result<Vec<crate::candidates::Candidate>, String> {
+    let (mut client, _hang_up) = connect_unless(cancel, reader_message)?;
+    client
+        .open_candidates()
+        .map_err(reader_message)?
+        .ok_or_else(|| "cagents' background service is too old to say".into())
+}
+
 /// [`request_worktree_deletion`] for a review, which changes nothing, so
 /// `cancel` ends the wait for it at any time.
 #[cfg(feature = "ui")]
@@ -2873,7 +2895,6 @@ pub fn request_worktree_deletion_unless(
         .worktree_deletion(request)
         .map_err(WorktreeDeletionError::after_asking)
 }
-
 #[cfg(feature = "ui")]
 impl WorktreeDeletionError {
     /// For a daemon that was reached and asked.
@@ -3005,6 +3026,79 @@ pub fn request_worktree_removal_on(
             }
         }
     }
+}
+
+/// Why a reader's device operation returned no reply, keeping transport and
+/// daemon-lifecycle interruptions distinct from the device's own answer.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReaderError {
+    /// The connection to the daemon or remote device dropped, timed out, or
+    /// reached a daemon that is stopping or updating before answering.
+    TransportDrop(String),
+    /// The device answered with an error, predates the request, or failed in a
+    /// way reconnecting alone won't resolve.
+    Other(String),
+}
+
+#[cfg(feature = "ui")]
+impl ReaderError {
+    pub fn from_control(error: crate::control::ControlError) -> Self {
+        if error.is_transport_loss() {
+            Self::TransportDrop(reader_message(error))
+        } else {
+            Self::Other(reader_message(error))
+        }
+    }
+}
+
+#[cfg(feature = "ui")]
+impl From<String> for ReaderError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+/// [`request_for_reader`] preserving whether a failure was a lost daemon or
+/// device connection rather than the device's answer.
+#[cfg(feature = "ui")]
+pub fn request_for_reader_typed(operation: Operation) -> Result<Reply, ReaderError> {
+    let authority = crate::agent_execution::Authority::from_environment();
+    request_for_reader_typed_with(
+        operation,
+        authority,
+        crate::control::daemon_autostart_disabled(),
+        crate::terminal::ipc::daemon_socket_path,
+        ready_client,
+    )
+}
+
+#[cfg(feature = "ui")]
+fn request_for_reader_typed_with(
+    operation: Operation,
+    authority: crate::agent_execution::Authority,
+    no_start: bool,
+    selected_socket: impl FnOnce() -> std::io::Result<PathBuf>,
+    ready_client: impl FnOnce() -> Result<crate::control::ControlClient, ReadyError>,
+) -> Result<Reply, ReaderError> {
+    let mut client = if authority.token().is_some() || no_start {
+        let socket = selected_socket()
+            .map_err(crate::control::ControlError::Connect)
+            .map_err(ReaderError::from_control)?;
+        crate::control::ControlClient::connect(&socket).map_err(ReaderError::from_control)?
+    } else {
+        ready_client().map_err(|error| match error {
+            ReadyError::Control(error) => ReaderError::from_control(error),
+            ReadyError::Transport(message) => ReaderError::TransportDrop(message),
+            ReadyError::Other(message) => ReaderError::Other(message),
+        })?
+    };
+    client
+        .authenticate(authority)
+        .map_err(ReaderError::from_control)?;
+    client
+        .device_operation(operation)
+        .map_err(ReaderError::from_control)
 }
 
 /// [`request`] for an operation whose refusal is shown to the person who
@@ -3486,6 +3580,7 @@ fn ready_error(error: crate::terminal::HostedTerminalStartError, remote: bool) -
         HostedTerminalStartError::HostIncompatible { actual } if remote => {
             ReadyError::Control(crate::control::ControlError::UnsupportedVersion { actual })
         }
+        error if error.is_transport_loss() => ReadyError::Transport(error.to_string()),
         error => ReadyError::Other(error.to_string()),
     }
 }
@@ -3494,6 +3589,7 @@ fn ready_error(error: crate::terminal::HostedTerminalStartError, remote: bool) -
 /// need to distinguish a device connection loss or say which side is older.
 enum ReadyError {
     Control(crate::control::ControlError),
+    Transport(String),
     Other(String),
 }
 
@@ -3566,7 +3662,7 @@ fn connect_described<E: From<String>>(
     } else {
         ready_client().map_err(|error| match error {
             ReadyError::Control(error) => describe(error),
-            ReadyError::Other(message) => E::from(message),
+            ReadyError::Transport(message) | ReadyError::Other(message) => E::from(message),
         })?
     };
     client.authenticate(authority).map_err(describe)?;
@@ -3610,7 +3706,7 @@ fn connect_described_with_socket<E: From<String>>(
     } else {
         let ready = ready_daemon().map_err(|error| match error {
             ReadyError::Control(error) => describe(error),
-            ReadyError::Other(message) => E::from(message),
+            ReadyError::Transport(message) | ReadyError::Other(message) => E::from(message),
         })?;
         (ready.socket, ready.client)
     };

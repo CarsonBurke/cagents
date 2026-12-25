@@ -939,11 +939,11 @@ fn a_run_whose_cut_turn_was_completed_ends_with_its_answer() {
     registry.interrupt_unproven_agent_runs(5).unwrap();
     let key = registry.uncounted_cut_turn(run).unwrap().unwrap();
     let answer = said("Done.", 0, 0);
-    let other = registry.finish_cut_turn(run, "another turn", answer.clone(), 6);
+    let other = registry.finish_cut_turn(run, "another turn", State::Succeeded, answer.clone(), 6);
     assert!(!other.unwrap());
     assert!(
         registry
-            .finish_cut_turn(run, &key, answer.clone(), 6)
+            .finish_cut_turn(run, &key, State::Succeeded, answer.clone(), 6)
             .unwrap()
     );
     let ended = registry.agent_run(run).unwrap();
@@ -951,7 +951,33 @@ fn a_run_whose_cut_turn_was_completed_ends_with_its_answer() {
     assert_eq!(ended.result.text, "Done.");
     assert_eq!(ended.result.diagnostic, None);
     assert!(stopped(&registry.db, run).unwrap().is_none());
-    assert!(!registry.finish_cut_turn(run, &key, answer, 7).unwrap());
+    assert!(
+        !registry
+            .finish_cut_turn(run, &key, State::Succeeded, answer, 7)
+            .unwrap()
+    );
+    assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+}
+
+/// Somebody stopped the turn as its daemon went, so the run ends with what it
+/// had done until then.
+#[test]
+fn a_run_whose_cut_turn_was_stopped_ends_with_what_it_did() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    registry.interrupt_unproven_agent_runs(5).unwrap();
+    let key = registry.uncounted_cut_turn(run).unwrap().unwrap();
+    let turn = said("Read the code.", 100, 10);
+    assert!(
+        registry
+            .finish_cut_turn(run, &key, State::Cancelled, turn, 6)
+            .unwrap()
+    );
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.text, "Read the code.");
+    let used = &ended.result.usage;
+    assert_eq!((used.input_tokens, used.output_tokens), (100, 10));
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
 }
 
@@ -965,7 +991,11 @@ fn a_run_that_went_on_does_not_end_with_the_turn_before() {
     assert!(claim(&mut registry, run, 6));
     start(&mut registry, run, 7);
     let answer = said("Done.", 0, 0);
-    assert!(!registry.finish_cut_turn(run, &key, answer, 8).unwrap());
+    assert!(
+        !registry
+            .finish_cut_turn(run, &key, State::Succeeded, answer, 8)
+            .unwrap()
+    );
     assert_eq!(registry.agent_run(run).unwrap().state, State::Running);
 }
 
@@ -1385,6 +1415,62 @@ fn a_power_cut_before_a_run_goes_on_puts_its_prompt_at_risk() {
     }
 }
 
+/// What is known to have been there for minutes was on disk, so a conversation
+/// that has nothing saved went some other way. How long the computer was down
+/// says nothing of that.
+#[test]
+fn only_a_young_conversation_can_be_lost_with_the_power() {
+    let long = 10 * WRITTEN_OUT_WITHIN_MS;
+    let now = crate::chat::now_ms().unwrap();
+    for (case, lost) in [
+        ("killed soon", true),
+        ("killed soon, from the history", false),
+        ("killed later", false),
+        ("power", true),
+        ("power, found later", true),
+        ("power in a later run", false),
+        ("shutdown", false),
+    ] {
+        let (mut registry, _directory, mut spawn) = fixture();
+        if case == "killed soon, from the history" {
+            let Destination::New(mut spec) = spawn.destination else {
+                unreachable!()
+            };
+            spec.account = Some(crate::account::Account::system(spec.provider).id());
+            let saved = crate::agent_execution::Saved {
+                conversation: "last-months".into(),
+                transcript: "/fixture/last-months.jsonl".into(),
+                title: None,
+            };
+            spawn.destination = Destination::Saved(spec, saved);
+        }
+        let (run, queued) = at_work(&mut registry, &spawn);
+        let agent = registry.agent_run(run).unwrap().agent;
+        let at_risk = |registry: &Registry| registry.agent_conversation_at_risk(agent, now);
+        assert!(!at_risk(&registry).unwrap(), "{case}: it still runs");
+        match case {
+            "killed soon" | "killed soon, from the history" => {
+                registry.interrupt_unproven_agent_runs(5).unwrap()
+            }
+            "killed later" => registry.interrupt_unproven_agent_runs(long).unwrap(),
+            "power" => registry.lose_power(5).unwrap(),
+            "power, found later" => registry.lose_power(long).unwrap(),
+            "power in a later run" => {
+                report(&mut registry, run, State::Succeeded, said("Done.", 1, 1), 5);
+                assert!(claim(&mut registry, queued, long));
+                let revision = registry.agent_run(queued).unwrap().revision;
+                let provider_key = "a later turn".to_owned();
+                registry
+                    .report_agent_run(queued, revision, Update::Started { provider_key }, long)
+                    .unwrap();
+                registry.lose_power(long + 1).unwrap();
+            }
+            _ => assert_eq!(registry.cut_off_agent_runs(5, |_| false).unwrap(), 1),
+        }
+        assert_eq!(at_risk(&registry).unwrap(), lost, "{case}");
+    }
+}
+
 /// Lost again before it went on, which its work can't have done.
 #[test]
 fn a_run_that_has_yet_to_go_on_did_not_take_the_computer_down() {
@@ -1608,6 +1694,96 @@ fn stop_kept(registry: &Registry, run: RunId) -> u8 {
         .unwrap()
 }
 
+/// A run already dispatched to its provider before `Started` arrives is marked
+/// asked to stop, while a follow-up still queued unsent behind it is left alone.
+#[test]
+fn ask_agent_to_stop_marks_dispatched_accepted_run_without_touching_unsent_queue() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (first, source) = agent_in_a_turn(&mut registry, &spawn);
+    report(
+        &mut registry,
+        first.run.id,
+        State::Succeeded,
+        Default::default(),
+        3,
+    );
+    let chat = chat(&registry, first.run.id);
+    let dispatched = registry
+        .submit_agent(&Origin::User, &follow_up(first.agent.id, "dispatched"), 4)
+        .unwrap()
+        .run
+        .id;
+    let queued = registry
+        .submit_agent(&Origin::User, &follow_up(first.agent.id, "queued"), 5)
+        .unwrap()
+        .run
+        .id;
+    assert!(claim(&mut registry, dispatched, 6));
+    assert_eq!(
+        registry.agent_run(dispatched).unwrap().state,
+        State::Accepted
+    );
+    assert_eq!(registry.agent_run(queued).unwrap().state, State::Accepted);
+
+    registry.ask_agent_to_stop(chat, true).unwrap();
+    assert_eq!(stop_kept(&registry, dispatched), 1);
+    assert_eq!(stop_kept(&registry, queued), 0);
+
+    // Refusing the stop clears it on the dispatched run too.
+    registry.ask_agent_to_stop(chat, false).unwrap();
+    assert_eq!(stop_kept(&registry, dispatched), 0);
+    assert_eq!(stop_kept(&registry, queued), 0);
+
+    // Returning a claimed run unsent to the queue clears stale `stop_asked`,
+    // both for unstaged and claim-fenced releases.
+    registry.ask_agent_to_stop(chat, true).unwrap();
+    assert_eq!(stop_kept(&registry, dispatched), 1);
+    assert!(registry.release_agent_dispatch(dispatched).unwrap());
+    assert_eq!(stop_kept(&registry, dispatched), 0);
+
+    let proof = match &source {
+        HostedSession::Chat(session) => session.proof.as_ref().unwrap(),
+        HostedSession::Terminal(_) => unreachable!(),
+    };
+    let accepted = Accepted {
+        agent: registry.agent(first.agent.id).unwrap(),
+        run: registry.agent_run(dispatched).unwrap(),
+        created: true,
+    };
+    let staged = registry
+        .claim_agent_dispatch_staged(&accepted, proof, 7)
+        .unwrap()
+        .unwrap();
+    registry.ask_agent_to_stop(chat, true).unwrap();
+    assert_eq!(stop_kept(&registry, dispatched), 1);
+    assert!(
+        registry
+            .release_agent_dispatch_for_claim(dispatched, Some(&staged))
+            .unwrap()
+    );
+    assert_eq!(stop_kept(&registry, dispatched), 0);
+    assert!(
+        !registry
+            .release_agent_dispatch_for_claim(dispatched, Some(&staged))
+            .unwrap()
+    );
+    assert!(claim(&mut registry, dispatched, 8));
+
+    // A stop kept before `Started` survives into the running turn and keeps it
+    // from auto-continuing if the daemon dies.
+    registry.ask_agent_to_stop(chat, true).unwrap();
+    assert_eq!(stop_kept(&registry, dispatched), 1);
+    start(&mut registry, dispatched, 9);
+    registry.interrupt_unproven_agent_runs(10).unwrap();
+    assert!(!registry.agent_run_was_cut_off(dispatched).unwrap());
+    assert_eq!(
+        registry.agent_run(dispatched).unwrap().state,
+        State::Interrupted
+    );
+    assert_eq!(registry.agent_run(queued).unwrap().state, State::Accepted);
+    assert_eq!(stop_kept(&registry, queued), 0);
+}
+
 /// An older daemon kept no stop and no permission mode, so what was under way
 /// there doesn't go on by itself. What starts afterwards does.
 #[test]
@@ -1674,6 +1850,60 @@ fn a_run_a_killed_daemon_had_at_work_goes_on_in_its_permission_mode() {
         registry.agent_chosen_mode(went_on.agent).unwrap(),
         Some("plan".into())
     );
+}
+
+/// It noted of a Codex agent that works on without that daemon that nobody was
+/// seen stopping it. Its turn is known by when it was asked for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_codex_works_on_without_its_killed_daemon_waits_for_that_turn() {
+    for noted in [true, false] {
+        let (mut registry, directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        let chat = chat(&registry, run);
+        let key = "UPDATE agent_runs SET record =
+                       json_set(record, '$.provider_key', 'codex-request:cagents-10')
+                   WHERE id = ?1";
+        registry.db.execute(key, [run.to_string()]).unwrap();
+        drop(registry);
+        let path = directory.path().join("model.sqlite3");
+        crate::host::model::schema::downgrade(&path, 65).unwrap();
+        let mut registry = Registry::at(&path).unwrap();
+        if noted {
+            for stayed in [TerminalId::new(), chat] {
+                registry
+                    .follow_codex_that_stayed(stayed, Some("plan"), 5)
+                    .unwrap();
+            }
+        }
+        registry.interrupt_unproven_agent_runs(6).unwrap();
+        let after = registry.agent_run(run).unwrap();
+        let turn = registry.uncounted_cut_turn(run).unwrap();
+        let mode = registry.agent_chosen_mode(after.agent).unwrap();
+        if noted {
+            let asked_ms = after.started_ms.unwrap();
+            assert_eq!(after.state, State::Accepted);
+            assert_eq!(turn, Some(format!("codex-asked:{asked_ms}:5")));
+            assert_eq!(mode.as_deref(), Some("plan"));
+        } else {
+            assert_eq!(after.state, State::Interrupted);
+            assert_eq!((turn, mode), (None, None));
+        }
+    }
+}
+
+/// A turn that Codex has a name for keeps it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_codex_turn_that_has_a_name_is_not_told_by_its_time() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    let chat = chat(&registry, run);
+    let before = registry.agent_run(run).unwrap();
+    registry
+        .follow_codex_that_stayed(chat, Some("plan"), 5)
+        .unwrap();
+    assert_eq!(registry.agent_run(run).unwrap(), before);
 }
 
 /// An older daemon would send a cut off run on as one a limit stopped.

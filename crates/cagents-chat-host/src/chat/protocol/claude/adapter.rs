@@ -357,14 +357,8 @@ impl Adapter for Claude {
             self.handshake()
                 .map_err(super::super::SetupError::Invalid)?
         };
-        if let Some(error) = self.history_error.take() {
-            step.events.push(Event::Item(history_notice(
-                "Earlier messages in this conversation could not be shown",
-                format!(
-                    "cagents could not read this conversation's saved transcript, so its earlier messages are not shown here. Claude Code reads the transcript itself when it resumes, so it may still have the earlier context.\n\nDetails: {error}"
-                ),
-            )));
-        }
+        step.events
+            .extend(self.history_missing.take().map(Event::Item));
         if let Some(mut history) = self.history.take() {
             history.settle_stopped();
             self.refused_agents = history.refused_launches();

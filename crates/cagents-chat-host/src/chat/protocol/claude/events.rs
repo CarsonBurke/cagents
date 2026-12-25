@@ -380,7 +380,8 @@ impl Claude {
                 session_id,
                 history,
                 history_rest,
-                history_error,
+                history_missing,
+                begins_anew,
                 restart_notice,
                 pending,
                 retired,
@@ -881,13 +882,14 @@ impl Claude {
                             let mode = string(&request, "mode").into();
                             step.events.push(Event::PermissionModeRefused(mode));
                         }
-                        let what = if request["send_now"] == true {
-                            "send now"
-                        } else {
-                            string(&request, "subtype")
+                        let error = string(response, "error");
+                        let message = match string(&request, "subtype") {
+                            _ if request["send_now"] == true => format!("Claude send now: {error}"),
+                            "set_permission_mode" => chat::failure::permission::mode_refused(error),
+                            subtype => format!("Claude {subtype}: {error}"),
                         };
                         step.events.push(Event::Error {
-                            message: format!("Claude {what}: {}", string(response, "error")),
+                            message,
                             fatal: string(&request, "subtype") == "initialize",
                         });
                     }
@@ -909,7 +911,9 @@ impl Claude {
                             {
                                 self.schedule.restore_durable(&self.cwd, session);
                             }
+                            let before = step.events.len();
                             self.restore_next_setting(&mut step)?;
+                            let ready = step.events.split_off(before);
                             self.metadata(&response["response"], &mut step);
                             self.fast_mode_metadata(&response["response"], &mut step);
                             if let Some(mode) =
@@ -917,6 +921,9 @@ impl Claude {
                             {
                                 self.permission_mode(mode, false, &mut step);
                             }
+                            // Whoever waits until the chat is ready goes by
+                            // the mode and the models it shows then.
+                            step.events.extend(ready);
                             self.status(self.activity.is_busy(), "Claude connected", &mut step);
                             self.context_usage_stale = true;
                             for key in [
@@ -1004,9 +1011,11 @@ impl Claude {
                                             let next = self.ask_permissions(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))?;
                                             step.writes.extend(next.writes);
                                         }
-                                        Some(Err(message)) => {
+                                        Some(Err(error)) => {
                                             step.events.push(Event::Error {
-                                                message,
+                                                message: chat::failure::permission::change_failed(
+                                                    error,
+                                                ),
                                                 fatal: false,
                                             });
                                             self.withdraw_unconfirmed(&mut step);

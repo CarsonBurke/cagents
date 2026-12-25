@@ -6,6 +6,7 @@ use cosmic::iced::advanced::{
     widget::{Tree, tree},
 };
 use cosmic::iced::{Length, Rectangle, Size};
+pub use iced_accessibility;
 pub struct Probe;
 impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Probe {
     fn tag(&self) -> tree::Tag {
