@@ -2912,7 +2912,9 @@ formatting and the protocol contract, before its suites start. Up to three more
 jobs start after it when the plan has more than one job's work, and no more than
 that, since everything the account runs shares its 20 hosted runners. The Daily
 script contracts workflow runs every suite once a day, for what the choice can't
-see, or by hand: `gh workflow run script-contracts-daily.yml`.
+see, or by hand: `gh workflow run script-contracts-daily.yml`. GitHub leaves out
+some of the runs it is to start each day, so the main build sentinel starts one
+of this workflow's or of macOS behavior's that is an hour late.
 
 The plan packs the suites by how long each took on a hosted runner, recorded
 in `scripts/script-contracts-durations.json`, and splits a suite longer than

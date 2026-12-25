@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -90,7 +91,11 @@ class GitHub(unittest.TestCase):
         self.runs.append({"id": 100 + number, "path": path, "run_number": number, "run_attempt": attempt, "event": "push",
                           "head_branch": "main", "head_sha": self.commits[number], "status": "completed",
                           "conclusion": conclusion, "html_url": f"https://github.example/runs/{100 + number}",
-                          "head_repository": {"full_name": REPOSITORY}} | more)
+                          "created_at": self.stamp(), "head_repository": {"full_name": REPOSITORY}} | more)
+
+    def stamp(self):
+        """Now, as GitHub writes it."""
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now))
 
     def job(self, number, name="Rust cli", log=RUST_LOG, conclusion="failure", step="Test", status=200, headers=None):
         """What run NUMBER's one job is, and its log."""
@@ -630,6 +635,48 @@ Post job cleanup."""))
         self.read(wait=github_runs.QUIET)
         self.assertIn("could not all be read", quiet())
 
+    def test_a_daily_run_that_github_leaves_out_is_started_an_hour_late(self):
+        hour = 60 * 60
+        self.commit("a nightly run", MAC, 'on:\n  schedule:\n    - cron: "41 9 * * *"\n')
+        self.git("-C", str(self.repo), "update-ref", "refs/remotes/origin/main", "HEAD")
+        runs, start = "actions/workflows/macos.yml/runs?branch=main&per_page=20", "actions/workflows/macos.yml/dispatches"
+
+        def asked(at):
+            return [path for path in self.read(wait=at - self.now)[1] if "/workflows/" in path]
+
+        # Yesterday's is long off the list of main's newest runs, though no run of a branch or by a push counts.
+        midnight = 20 * 24 * hour
+        due = midnight + 9 * hour + 41 * 60
+        self.now = due - 24 * hour + 300
+        listed = [{"path": MAC, "event": "schedule", "head_branch": "main", "head_repository": {"full_name": REPOSITORY}, "created_at": self.stamp()}]
+        self.answers = [["workflows/macos.yml/runs", 200, {}, json.dumps({"workflow_runs": listed})], [start, 204, {}, ""]]
+        self.assertEqual(asked(due - 2 * hour), [runs], "yesterday's came")
+        self.assertEqual(asked(due - hour), [], "which is remembered")
+        self.now = due + 600
+        self.run_at(1, "success", path=MAC, event="workflow_dispatch", head_branch="a/branch")
+        self.assertEqual(asked(due + hour - 300), [])
+        self.assertEqual(asked(due + hour + 1), [runs, start])
+        self.assertEqual(json.loads((self.root / "asked").read_text().splitlines()[-1])[3:-1], ["--method", "POST", "-f", "ref=main"])
+        self.assertEqual(self.said.getvalue(), "main-build-sentinel: macOS behavior started, as GitHub had not\n")
+        self.assertEqual(asked(due + 24 * hour), [], "once a day")
+
+        # GitHub's own, however late, or one started by hand is enough.
+        self.now = due + 24 * hour + 50 * 60
+        self.run_at(2, None, path=MAC, event="schedule", status="queued")
+        self.assertEqual(asked(due + 25 * hour + 1), [])
+        self.assertEqual(asked(due + 48 * hour), [])
+
+        # One that GitHub refuses is tried again an hour later, and hides nothing that was read.
+        self.answers[-1] = [start, 403, {}, "Resource not accessible"]
+        self.run_at(3, "failure")
+        self.job(3)
+        self.assertEqual(asked(due + 49 * hour + 1), [runs, start])
+        self.assertRegex(self.said.getvalue(), r"^main-build-sentinel: macOS behavior could not be started: .+ HTTP 403\n$")
+        known, _ = self.read()
+        self.assertEqual(known[RUST]["lanes"], ["cli"])
+        self.assertEqual(asked(due + 50 * hour - 300), [])
+        self.assertEqual(asked(due + 50 * hour + 1), [runs, start])
+
     def test_the_files_no_rust_run_is_for_are_the_workflows_own(self):
         listed = (ROOT / COMPILES).read_text().partition("paths-ignore:\n")[2]
         self.assertEqual(tuple(re.findall(r'^ +- "(.+)"\n', listed.partition("  # ")[0], re.MULTILINE)), github_runs.RUST_IGNORES)
@@ -1122,7 +1169,7 @@ not ok 4 - a title
                                         "workflow_run": r"(?m)^  workflow_run:\n    workflows:\n      - Rust compile\n"
                                                         r"    types:\n      - completed\n    branches:\n      - main$",
                                         # GitHub runs a schedule on the default branch alone.
-                                        "schedule": r"(?m)^  schedule:\n    - cron: ",
+                                        "schedule": rf"(?m)^  schedule:\n{github_runs.DAILY.pattern[1:-1]}$",
                                         "workflow_dispatch": r"(?m)^  workflow_dispatch:$"}[event])
 
     def test_a_step_runs_out_of_time_before_its_job_does(self):
