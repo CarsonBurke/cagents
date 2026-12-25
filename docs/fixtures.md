@@ -1260,7 +1260,8 @@ server's elicitation: the file's `"message"` and `"requestedSchema"`. The turn
 stays working until the form is answered, then says what came back. To ask
 whether an MCP tool may run, as Codex does, give an empty object schema, a
 `"serverName"`, and `"_meta"` such as
-`{"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"]}`.
+`{"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"],
+"tool_name": "deploy", "tool_params": {"berth": "north quay"}}`.
 
 The `tool-rows` peer also reads an optional `model/list` result from
 `home/.codex/fixture-models.json`. Its nonempty `data` array needs a `model`
