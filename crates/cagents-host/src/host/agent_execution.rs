@@ -1023,19 +1023,19 @@ fn accept_with_acknowledgment(
         return Err(AcceptanceError::UpdateInProgress);
     }
     let registry = registry(host)?;
-    let (previous, acknowledge_interrupted) = {
+    // A sign-in retry repeats the agent's first task, which no interrupted run
+    // comes before.
+    let goes_on = acknowledge_interrupted.is_none() && login_retry.is_none();
+    let (previous, mut acknowledge_interrupted) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let previous = match acknowledge_interrupted {
             Some(run) => store.previous_agent_continuation(&origin, &request, run)?,
             None => store.previous_agent_acceptance(&origin, &request)?,
         };
-        // A sign-in retry repeats the agent's first task, which no
-        // interrupted run comes before.
-        let acknowledge_interrupted = match acknowledge_interrupted {
-            None if previous.is_none() && login_retry.is_none() => {
-                store.unacknowledged_interruption(agent)?
-            }
-            given => given,
+        let acknowledge_interrupted = if goes_on && previous.is_none() {
+            store.unacknowledged_interruption(agent)?
+        } else {
+            acknowledge_interrupted
         };
         if previous.is_none() {
             // Refuse before handing pending messages to the provider.
@@ -1092,9 +1092,23 @@ fn accept_with_acknowledgment(
             }
         };
         match accepted {
-            Err(crate::agent_execution::AcceptanceError::Invalid(error))
-                if error == crate::host::model::EARLIER_MESSAGES && attempts < 3 =>
-            {
+            Err(crate::agent_execution::AcceptanceError::Invalid(error)) if attempts < 3 => {
+                // Another prompt may have gone on from the interrupted run
+                // meanwhile, or a run been interrupted.
+                let standing = if goes_on {
+                    registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .unacknowledged_interruption(agent)?
+                } else {
+                    acknowledge_interrupted
+                };
+                if error != crate::host::model::EARLIER_MESSAGES
+                    && standing == acknowledge_interrupted
+                {
+                    return Err(error.into());
+                }
+                acknowledge_interrupted = standing;
                 attempts += 1;
             }
             accepted => break accepted?,
@@ -5945,19 +5959,30 @@ fn operate_console(
             let stops = super::unfinished::stops(host);
             let gate = agent_gate(host, id);
             let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
-            let accepted = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .submit_agent_with_spec(
+            let accepted = {
+                let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+                // The person sees what was cut off, and goes on from it. An
+                // agent here may not be the owner whose word that takes.
+                let goes_on = operator == Operator::Person
+                    && store
+                        .previous_agent_acceptance(&agent.origin, &request)?
+                        .is_none();
+                let interrupted = if goes_on {
+                    store.unacknowledged_interruption(id)?
+                } else {
+                    None
+                };
+                store.submit_agent_with_spec(
                     &agent.origin,
                     &request,
                     Selection {
                         waits_for_slot: true,
                         ..Default::default()
                     },
-                    None,
+                    interrupted,
                     now(),
-                )?;
+                )?
+            };
             claim(Some(accepted.run.id))?;
             let who = match operator {
                 Operator::Person => Who::Person,
