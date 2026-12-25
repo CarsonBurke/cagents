@@ -962,6 +962,14 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             ),
             ("agent_runs", ", stop_asked INTEGER NOT NULL DEFAULT 0"),
             ("agent_policies", ", permission_mode TEXT"),
+            (
+                "agent_policies",
+                ", sandbox INTEGER CHECK(sandbox IN (0,1,2))",
+            ),
+            (
+                "agent_policies",
+                ", within_lead INTEGER CHECK(within_lead IN (0,1))",
+            ),
             ("automation_firings", ", previous_firing TEXT"),
             ("automation_firings", ", input TEXT"),
             ("automations", ", builtin TEXT"),
@@ -1650,7 +1658,7 @@ fn each_actual_migration_failure_rolls_back_all_prior_steps_and_header() {
     for step in [
         1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
         27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
-        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70,
+        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72,
     ] {
         let dir = fixture_dir();
         let path = dir.path().join("rollback.sqlite3");
@@ -1686,7 +1694,11 @@ fn future_delete_and_wal_refusal_preserves_database_and_wal_bytes() {
     drop(db);
     std::fs::set_permissions(&delete, std::fs::Permissions::from_mode(0o640)).unwrap();
     let before = bytes(&delete);
-    assert!(Registry::at(&delete).err().unwrap().contains("newer"));
+    let refusal = format!(
+        "workspace registry schema {} is newer than supported schema {SCHEMA_VERSION}",
+        SCHEMA_VERSION + 1
+    );
+    assert_eq!(Registry::at(&delete).err().as_ref(), Some(&refusal));
     assert_eq!(bytes(&delete), before);
     assert_eq!(
         std::fs::metadata(&delete).unwrap().permissions().mode() & 0o777,
@@ -1706,7 +1718,7 @@ fn future_delete_and_wal_refusal_preserves_database_and_wal_bytes() {
     let original = bytes(&path);
     let original_wal = bytes(&wal(&path));
     assert!(!original_wal.is_empty());
-    assert!(Registry::at(&path).err().unwrap().contains("newer"));
+    assert_eq!(Registry::at(&path).err(), Some(refusal));
     assert_eq!(bytes(&path), original);
     assert_eq!(bytes(&wal(&path)), original_wal);
 }

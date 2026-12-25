@@ -147,6 +147,14 @@ fun ConversationScreen(
             vm.readConversation(session, checkpoint)
         }
     }
+    // What ends while it is watched is read too, though the checkpoint is
+    // from before it: a fresh one is asked for, which covers it.
+    val covered = remember(session, visible, checkpoint) { view.outcomes }
+    LaunchedEffect(session, visible, checkpoint, view.outcomes, view.connection) {
+        if (visible && checkpoint != null && view.connection == ConnectionState.Connected && !covered.containsAll(view.outcomes)) {
+            vm.refreshConversationForRead(session)
+        }
+    }
 
     val state = conversation?.state ?: ConversationState()
     val title = state.title ?: view.listedName?.text ?: "Chat"
@@ -282,6 +290,8 @@ internal data class ConversationView(
     val startWorkWithheld: Boolean = false,
     /** The name of the project it is in, if any. */
     val project: String? = null,
+    /** The notices, by ID, that say how its turns ended and that nobody has read. */
+    val outcomes: Set<String> = emptySet(),
 ) {
     val computer: String get() = capabilities.computer
 
@@ -305,6 +315,7 @@ internal data class ConversationView(
                 limit = listed?.limit,
                 startWorkWithheld = remote.withholds(Feature.StartWork),
                 project = listed?.project,
+                outcomes = remote.notices.filter { it.session == session && !it.asks }.mapTo(HashSet()) { it.id },
             )
         }
     }

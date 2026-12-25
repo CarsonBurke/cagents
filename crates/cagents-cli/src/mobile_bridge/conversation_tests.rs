@@ -808,6 +808,10 @@ fn a_change_the_provider_never_confirmed_may_have_been_made() {
         read(ProtocolErrorCode::NotAdmitted, PARKED_BEFORE_INPUT),
         api::ErrorCode::NotAllowed
     );
+    assert_eq!(
+        read(ProtocolErrorCode::TerminalUnavailable, chat::PROMPT_GONE),
+        api::ErrorCode::NotFound
+    );
 }
 
 #[test]

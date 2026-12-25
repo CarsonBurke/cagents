@@ -41,10 +41,7 @@ fn source_label(source: &str) -> &str {
 
 pub(super) fn retry_draft(denial: &chat::PermissionDenial) -> Option<String> {
     let input = denial.tool_input.as_ref()?;
-    Some(format!(
-        "I authorize retrying this exact {} action with the following input:\n{}\nRetry this action; if a permission rule or safety check still blocks it, explain which one.",
-        denial.tool_name, input,
-    ))
+    Some(chat::quotation::retry(&denial.tool_name, input))
 }
 
 /// What the agent was blocked from, for the footer. A permission it asks for
@@ -705,6 +702,11 @@ mod tests {
         let draft = retry_draft(&blocked).unwrap();
         assert!(draft.contains("git push origin topic"));
         assert!(draft.starts_with("I authorize retrying this exact Bash action"));
+        assert!(
+            chat::asked::Message::new(0, &draft)
+                .quoted
+                .contains("git push")
+        );
         blocked.tool_input = None;
         assert_eq!(retry_draft(&blocked), None);
     }

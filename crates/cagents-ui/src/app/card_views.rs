@@ -260,14 +260,13 @@ impl Cagents {
         toggle: Element<'a, Message>,
     ) -> Element<'a, Message> {
         let modal_open = self.modal_is_open();
-        let sections = review.description_control(modal_open);
         let start: Element<'a, pull_request_review::Action> = if collapsed {
             let preparing = self.preparing_pr_checkouts.contains_key(&id);
-            review.header_with(sections, modal_open, preparing)
+            review.header_with(true, modal_open, preparing)
         } else {
             widget::row::with_capacity(2)
                 .push(design::heading("Description").width(Length::Fill))
-                .push_maybe(sections)
+                .push_maybe(review.description_control(modal_open))
                 .align_y(Alignment::Center)
                 .padding(Padding::ZERO.left(design::TOOLBAR_INSET))
                 .into()
@@ -487,6 +486,11 @@ impl Cagents {
                     .into_iter()
                     .chain(
                         browser_runtime
+                            .filter(|browser| browser.unverified)
+                            .map(|_| browser_view::unverified_mark()),
+                    )
+                    .chain(
+                        browser_runtime
                             .filter(|browser| browser.document.is_none())
                             .and_then(|browser| browser_view::zoom_reset(id, browser.zoom)),
                     )
@@ -536,6 +540,11 @@ impl Cagents {
             let mut toolbar = vec![toolbar.into(), crate::design::horizontal_rule()];
             if let Some(find) = browser_runtime.and_then(|browser| browser.find.as_ref()) {
                 toolbar.push(browser_view::find_bar(id, find));
+                toolbar.push(crate::design::horizontal_rule());
+            }
+            // What the page waits on comes first.
+            if browser_runtime.is_some_and(|browser| browser.cut_off && browser.dialog.is_none()) {
+                toolbar.push(browser_view::cut_off_notice(id));
                 toolbar.push(crate::design::horizontal_rule());
             }
             // Its tips open over the page, which draws over what the window
@@ -650,6 +659,7 @@ impl Cagents {
                         .then_some(("browser", id)),
                 )
                 .on_direct_input(self.browser_take_over_on_input(id))
+                .holds_input(self.browser_holds_input(id))
                 .scale_factor(effective_surface_scale(
                     self.window_geometry.scale_factor,
                     self.settings.ui_scale,
@@ -829,6 +839,8 @@ impl Cagents {
                                 } else {
                                     format!("{reason}. Open this page in your system browser instead.")
                                 })
+                            } else if matches!(message, terminal_failure::Failure::BrowserInUse) {
+                                std::borrow::Cow::Borrowed(message.message())
                             } else if cfg!(target_os = "linux") {
                                 std::borrow::Cow::Borrowed("The browser could not load. Try again or open it in your system browser.")
                             } else {
@@ -838,8 +850,8 @@ impl Cagents {
                             std::borrow::Cow::Borrowed(sentence)
                         } else if let Some(sentence) = self.terminal_rejoin_found_no_daemon(id) {
                             std::borrow::Cow::Owned(sentence)
-                        } else if let Some(blocked) = self.blocked_failure(id) {
-                            std::borrow::Cow::Borrowed(blocked.reopen.headline())
+                        } else if let Some(headline) = self.blocked_failure_headline(id) {
+                            headline
                         } else if self.chat_capacity_guidance(id).is_some()
                             || crate::chat::failure::missing_claude_transcript_details(message.message()).is_some()
                         {
@@ -880,9 +892,7 @@ impl Cagents {
                                 // The recovery guidance above says why the
                                 // pane cannot retry now.
                                 Vec::new()
-                            } else if lead == FailedPaneLead::SystemBrowser
-                                && let Some(reason) = self.browser_unavailable_reason()
-                            {
+                            } else if lead == FailedPaneLead::SystemBrowser {
                                 // The page can still be read: the system
                                 // browser is the way to it, and a check that
                                 // may succeed again can be retried.
@@ -893,7 +903,10 @@ impl Cagents {
                                         .on_press(Message::OpenBrowserInSystem(id))
                                         .into(),
                                 ];
-                                if reason.is_recoverable() {
+                                if self
+                                    .browser_unavailable_reason()
+                                    .is_none_or(crate::capability::BrowserUnavailable::is_recoverable)
+                                {
                                     controls.push(
                                         crate::ui_controls::button::secondary("Retry")
                                             .id(card_control_id(id, "browser.recheck"))
@@ -961,14 +974,15 @@ impl Cagents {
                                     crate::ui_controls::button::secondary(label)
                                 }
                             };
-                            if !waiting_for_chat_start && self
+                            if !waiting_for_chat_start && let Some(blocked) = self
                                 .blocked_failure(id)
-                                .is_some_and(|blocked| blocked.reopen.reopens())
+                                .filter(|blocked| blocked.reopen.reopens())
                             {
+                                let label = blocked.reopen.reopen_label();
                                 controls.push(
-                                    button(&controls, chat_ui::blocked_recovery::REOPEN_LABEL)
+                                    button(&controls, label)
                                         .id(card_control_id(id, "chat.reopen"))
-                                        .name(chat_ui::blocked_recovery::REOPEN_LABEL)
+                                        .name(label)
                                         // Close owns the card until it settles.
                                         .on_press_maybe((!closing).then_some(Message::ChatUi(
                                             chat_ui::Action::ReopenStopped(id),

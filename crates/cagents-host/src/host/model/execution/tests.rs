@@ -5,7 +5,7 @@ use crate::{
     account::Account,
     agent::Provider,
     agent_execution::{
-        AcceptanceError, Destination, MAX_CHILDREN, Spec, Surface, Target,
+        AcceptanceError, Destination, Spec, Surface, Target,
         concurrency::{self, Holder, LimitReached},
     },
     model::ProjectKind,
@@ -853,7 +853,7 @@ fn unstarted_automation_close_requires_exact_failed_dispatch_and_no_custody() {
     }
 }
 
-fn source() -> HostedSession {
+pub(super) fn source() -> HostedSession {
     HostedSession::Chat(crate::chat::Session {
         native_continuity: Default::default(),
         id: crate::model::TerminalId::new(),
@@ -3400,7 +3400,7 @@ fn an_agent_is_found_by_its_conversation_before_and_after_it_started() {
 /// Reopened from the provider's own history, a conversation has a session
 /// that nothing links to the agent it was started for.
 #[test]
-fn an_agent_another_started_is_found_by_its_providers_conversation() {
+fn an_open_agent_another_started_is_found_by_its_providers_conversation() {
     use crate::model::{CardId, CardKind, TerminalContinuity, TerminalSession};
 
     enum Kept {
@@ -3459,7 +3459,10 @@ fn an_agent_another_started_is_found_by_its_providers_conversation() {
             .bind_agent(accepted.agent.id, None, session)
             .unwrap();
         if matches!(kept, Kept::Pane) {
-            assert_eq!(registry.agent_started_with(&conversation).unwrap(), None);
+            assert_eq!(
+                registry.open_agent_started_with(&conversation).unwrap(),
+                None
+            );
             terminal.resume_hint = Some(format!("claude --resume {conversation}"));
             registry
                 .apply(&ModelEdit::SeedView {
@@ -3481,13 +3484,31 @@ fn an_agent_another_started_is_found_by_its_providers_conversation() {
         assert_eq!(registry.agent_of_session(TerminalId::new()).unwrap(), None);
         assert_eq!(
             registry
-                .agent_started_with(&conversation.to_uppercase())
+                .open_agent_started_with(&conversation.to_uppercase())
                 .unwrap()
                 .map(|agent| agent.id),
             found.then_some(accepted.agent.id)
         );
-        assert_eq!(registry.agent_started_with("another").unwrap(), None);
-        assert_eq!(registry.agent_started_with("").unwrap(), None);
+        assert_eq!(registry.open_agent_started_with("another").unwrap(), None);
+        assert_eq!(registry.open_agent_started_with("").unwrap(), None);
+        let had_it = |registry: &Registry| {
+            registry
+                .open_or_closed_agent_started_with(&conversation)
+                .unwrap()
+                .map(|agent| agent.id)
+        };
+        assert_eq!(had_it(&registry), found.then_some(accepted.agent.id));
+        // Once it is closed the conversation is no open agent's.
+        if matches!(kept, Kept::Chat | Kept::Command) {
+            let run = registry.agent_run(accepted.run.id).unwrap();
+            registry.cancel_agent_run_at_close(&run, 3).unwrap();
+            registry.close_agent(&origin, accepted.agent.id).unwrap();
+            assert_eq!(
+                registry.open_agent_started_with(&conversation).unwrap(),
+                None
+            );
+            assert_eq!(had_it(&registry), found.then_some(accepted.agent.id));
+        }
     }
 }
 
@@ -6038,45 +6059,21 @@ fn user_retains_100_completed_conversations_with_names_ownership_and_retries() {
     assert_eq!(registry.agents(Some(&origin)).unwrap().len(), 100);
 }
 
+/// Slots bound what runs at once. Agents whose work is done stay open for
+/// their owner to go back to, however many there are.
 #[test]
-fn child_keeps_64_open_conversation_limit_after_completion() {
+fn finished_agents_left_open_never_stop_their_starter_from_starting_another() {
     let (mut registry, _directory, mut request) = fixture();
     let origin = capacity_child_origin(&mut registry);
-    let mut last = None;
-    for index in 0..MAX_CHILDREN {
+    for index in 0..70 {
         request.idempotency_key = format!("delegated-{index}");
         let accepted = registry.submit_agent(&origin, &request, 10).unwrap();
+        assert!(accepted.created);
         finish_capacity_run(&mut registry, &accepted);
-        last = Some(accepted.agent.id);
     }
-    let retry = registry.submit_agent(&origin, &request, 40).unwrap();
-    assert!(!retry.created);
-    assert_eq!(Some(retry.agent.id), last);
-    let before = registry.model().unwrap();
-    request.idempotency_key = "delegated-over-limit".into();
-    assert!(
-        registry
-            .submit_agent(&origin, &request, 41)
-            .unwrap_err()
-            .to_string()
-            .contains("child limit")
-    );
-    assert_eq!(registry.agents(Some(&origin)).unwrap().len(), MAX_CHILDREN);
-    assert_eq!(registry.model().unwrap(), before);
-    assert!(
-        registry
-            .agents(Some(&origin))
-            .unwrap()
-            .iter()
-            .all(|agent| !agent.closed)
-    );
-    // A full delegated scope does not consume the user's open quota.
-    assert!(
-        registry
-            .submit_agent(&Origin::User, &request, 42)
-            .unwrap()
-            .created
-    );
+    let agents = registry.agents(Some(&origin)).unwrap();
+    assert_eq!(agents.len(), 70);
+    assert!(agents.iter().all(|agent| !agent.closed));
 }
 
 #[test]
@@ -7243,6 +7240,42 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     assert!(matches!(next, AcceptanceError::LimitReached(_)));
 }
 
+/// Continuing past a run that ended without proof of its outcome ends what
+/// waited behind it. A message among that goes back to wait, so its run
+/// doesn't ask for it to be sent again.
+#[test]
+fn a_message_behind_a_cut_off_run_says_it_still_arrives() {
+    use crate::agent_execution::mailbox::State as Mail;
+    let (mut registry, _directory, spawn) = fixture();
+    let head = registry.submit_agent(&Origin::User, &spawn, 1).unwrap();
+    let agent = head.agent.id;
+    // Claimed and never confirmed started, it can't go on by itself.
+    assert!(registry.claim_agent_dispatch(&head, 2).unwrap());
+    let source = source();
+    registry.bind_agent(agent, None, source.clone()).unwrap();
+    registry.register_agent_authority(&source).unwrap();
+    let (message, queued) = message_run(&mut registry, &head.agent, &source, 3);
+    assert_eq!(message_state(&registry, &message), Mail::Delivered);
+    registry.interrupt_unproven_agent_runs(4).unwrap();
+
+    registry
+        .submit_agent_with_spec(
+            &Origin::User,
+            &follow_up(agent, "continue"),
+            Selection::default(),
+            Some(head.run.id),
+            5,
+        )
+        .unwrap();
+    let run = registry.agent_run(queued.run.id).unwrap();
+    assert_eq!(run.state, State::Failed);
+    assert_eq!(
+        run.result.diagnostic.as_deref(),
+        Some(UNVERIFIED_BEHIND_MESSAGE)
+    );
+    assert_eq!(message_state(&registry, &message), Mail::Pending);
+}
+
 #[test]
 fn an_old_acknowledgment_cannot_clear_a_new_interruption() {
     let (mut registry, directory, request) = fixture();
@@ -7346,61 +7379,43 @@ fn a_configured_limit_replaces_the_default_in_every_connection() {
 }
 
 #[test]
-fn competing_transactions_preserve_child_and_user_run_boundaries() {
-    for child_limit in [true, false] {
-        let (mut registry, _directory, mut request) = fixture();
-        let origin = if child_limit {
-            capacity_child_origin(&mut registry)
-        } else {
-            Origin::User
-        };
-        let count = if child_limit {
-            MAX_CHILDREN - 1
-        } else {
-            concurrency::DEFAULT_TOTAL - 1
-        };
-        for index in 0..count {
-            request.idempotency_key = format!("before-race-{index}");
-            let accepted = registry.submit_agent(&origin, &request, 10).unwrap();
-            if child_limit {
-                finish_capacity_run(&mut registry, &accepted);
-            }
-        }
-        let before = registry.model().unwrap();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let mut workers = Vec::new();
-        for index in 0..2 {
-            let mut connection = registry.execution_connection().unwrap();
-            let mut request = request.clone();
-            request.idempotency_key = format!("race-{index}");
-            let origin = origin.clone();
-            let barrier = barrier.clone();
-            workers.push(std::thread::spawn(move || {
-                barrier.wait();
-                connection.submit_agent(&origin, &request, 40)
-            }));
-        }
-        let results = workers
-            .into_iter()
-            .map(|worker| worker.join())
-            .collect::<Vec<_>>();
-        let results = results.into_iter().map(Result::unwrap).collect::<Vec<_>>();
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-        let rejected = results
-            .iter()
-            .find_map(|result| result.as_ref().err())
-            .unwrap();
-        assert!(rejected.to_string().contains(if child_limit {
-            "child limit"
-        } else {
-            "concurrency limit"
-        }));
-        assert_eq!(registry.agents(Some(&origin)).unwrap().len(), count + 1);
-        assert_eq!(
-            registry.model().unwrap().channels.len(),
-            before.channels.len() + 1
-        );
+fn competing_transactions_take_the_last_slot_once() {
+    let (mut registry, _directory, mut request) = fixture();
+    let origin = Origin::User;
+    let count = concurrency::DEFAULT_TOTAL - 1;
+    for index in 0..count {
+        request.idempotency_key = format!("before-race-{index}");
+        registry.submit_agent(&origin, &request, 10).unwrap();
     }
+    let before = registry.model().unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut workers = Vec::new();
+    for index in 0..2 {
+        let mut connection = registry.execution_connection().unwrap();
+        let mut request = request.clone();
+        request.idempotency_key = format!("race-{index}");
+        let origin = origin.clone();
+        let barrier = barrier.clone();
+        workers.push(std::thread::spawn(move || {
+            barrier.wait();
+            connection.submit_agent(&origin, &request, 40)
+        }));
+    }
+    let results = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    let rejected = results
+        .iter()
+        .find_map(|result| result.as_ref().err())
+        .unwrap();
+    assert!(rejected.to_string().contains("concurrency limit"));
+    assert_eq!(registry.agents(Some(&origin)).unwrap().len(), count + 1);
+    assert_eq!(
+        registry.model().unwrap().channels.len(),
+        before.channels.len() + 1
+    );
 }
 
 #[test]

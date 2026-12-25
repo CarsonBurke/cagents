@@ -114,6 +114,8 @@ pub(in crate::host) enum Guardrail {
     Names,
     /// Approving the commands a project runs in each new worktree.
     WorktreeSetup,
+    /// Which projects chats trust, so that they start with what those bring.
+    ProjectTrust,
 }
 
 impl Guardrail {
@@ -178,6 +180,10 @@ impl Guardrail {
             Self::WorktreeSetup => (
                 "Only the person approves the setup commands of `.cagents/worktree.toml`",
                 "Ask the person to approve them from New worktree in cagents, or with `cagents work setup trust`.",
+            ),
+            Self::ProjectTrust => (
+                "Only the person says which projects chats trust",
+                "Ask the person to change it in Settings, under Projects.",
             ),
         };
         format!("{what}. This is a consent guardrail, not a security boundary. {instead}")

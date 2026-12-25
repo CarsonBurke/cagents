@@ -80,7 +80,28 @@ fn failed(error: impl std::fmt::Display) -> String {
     format!("Work board store: {error}")
 }
 
+/// Takes back what the rows that are left of a damaged store would do wrong
+/// without those of the tables in `lost`.
+fn settle(db: &Connection, lost: &[String]) -> rusqlite::Result<()> {
+    let lost = |tables: &[&str]| lost.iter().any(|table| tables.contains(&table.as_str()));
+    // The others refer to a conversation by a number that a new one would be
+    // given again. All of it is read from the transcripts once more.
+    if lost(&holders::NAMES) {
+        crate::host::damaged::empty(db, &holders::NAMES)?;
+    }
+    // An agent would be told again of what it already was.
+    if lost(&["sent_back", "sent_back_causes"]) {
+        crate::host::damaged::empty(db, &["handed_over"])?;
+    }
+    Ok(())
+}
+
 impl Store {
+    /// As [`Self::open`], but repairs a damaged store.
+    pub(super) fn open_or_repair(path: &Path) -> Result<Self, String> {
+        crate::host::damaged::open_or_repair(path, settle, Self::open)
+    }
+
     pub(super) fn open(path: &Path) -> Result<Self, String> {
         drop(crate::secure_file::open_private_append_file(path).map_err(failed)?);
         // A URI keeps non-UTF-8 names intact and quotes SQLite's URI syntax.
@@ -537,6 +558,64 @@ mod tests {
             store.tickets().unwrap(),
             BTreeMap::from([("uuid".to_owned(), ticket("CORE-2"))])
         );
+    }
+
+    #[test]
+    fn a_damaged_store_opens_with_what_can_be_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join(crate::host::work::FILE_NAME);
+        let repository = PathBuf::from("/repo/.git");
+        let mut store = Store::open(&file).unwrap();
+        store
+            .record_session_activity(&[(PathBuf::from("/repo/a"), 2_000)], 0)
+            .unwrap();
+        store.hand_over(crate::model::AgentId::new(), 1).unwrap();
+        store
+            .0
+            .execute(
+                "INSERT INTO conversation_files (conversation, file, read_to, before)
+                 VALUES (1, 'transcript', 1, x'00')",
+                [],
+            )
+            .unwrap();
+        store
+            .set_pin(&repository, "branch:feature", Some(Column::InReview))
+            .unwrap();
+        drop(store);
+        crate::host::damaged::tests::with_each_part_damaged(&file, |part, file| {
+            let mut store = Store::open_or_repair(file)
+                .unwrap_or_else(|error| panic!("{part} is damaged: {error}"));
+            let left = (
+                store.pins().unwrap().len(),
+                store.session_activity().unwrap().len(),
+            );
+            let expected = match part {
+                "pins" => (0, 1),
+                "session_activity" => (1, 0),
+                "sqlite_schema" => (0, 0),
+                _ => (1, 1),
+            };
+            assert_eq!(left, expected, "{part}");
+            // Agents are told of nothing twice, and no conversation is taken
+            // for another.
+            let resends = matches!(part, "handed_over" | "sent_back" | "sent_back_causes");
+            assert_eq!(
+                store.handed_over().unwrap().is_empty(),
+                resends || part == "sqlite_schema",
+                "{part}"
+            );
+            let conversations: i64 = store
+                .0
+                .query_row("SELECT count(*) FROM conversation_files", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let read_again = holders::NAMES.contains(&part) || part == "sqlite_schema";
+            assert_eq!(conversations == 0, read_again, "{part}");
+            store
+                .set_pin(&repository, "branch:other", Some(Column::Stale))
+                .unwrap();
+        });
     }
 
     #[test]

@@ -1144,8 +1144,7 @@ impl Cagents {
                     archived: ArchivedPrRefresh::default(),
                     binding: None,
                 });
-                self.refresh_ui
-                    .finished(project, availability.refresh_succeeded());
+                self.refresh_ui.finished_github(project, &availability);
                 if let GitHubAvailability::Ready { read, .. } = &availability {
                     self.refresh_ui
                         .listed_at_time(project, read.map_or_else(unix_ms, |read| read.at_unix_ms));
@@ -2132,8 +2131,8 @@ impl Cagents {
             .is_none_or(|repository| crate::github::polling::ready(&repository.authority(), false))
     }
 
-    /// Shows a pull request this window created, as its creation read it, and
-    /// reads GitHub again only for what that can't say.
+    /// Shows a pull request this window created or found there already, as
+    /// that read it, and reads GitHub again only for what that can't say.
     pub(super) fn show_created_pull_request(
         &mut self,
         project: ProjectId,

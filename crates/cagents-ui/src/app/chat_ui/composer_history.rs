@@ -13,6 +13,18 @@ pub(super) struct EditorDraft {
     plan: Option<u64>,
 }
 
+/// The lines `offer` has besides those of `placed`, which it holds around
+/// them; `None` when it doesn't hold them all.
+pub(super) fn offer_beyond(placed: &str, offer: &str) -> Option<String> {
+    let placed = placed.split('\n').collect::<Vec<_>>();
+    let offer = offer.split('\n').collect::<Vec<_>>();
+    let same = |pair: &(&&str, &&str)| pair.0 == pair.1;
+    let before = placed.iter().zip(&offer).take_while(same).count();
+    let after = placed.len() - before;
+    let end = offer.len().checked_sub(after)?;
+    (before <= end && placed[before..] == offer[end..]).then(|| offer[before..end].join("\n"))
+}
+
 impl Runtime {
     pub(super) fn remember_with_attachments(&mut self, text: String, attachments: Vec<Attachment>) {
         self.history.remember(text, attachments);
@@ -48,19 +60,26 @@ impl Runtime {
         }
     }
 
+    /// Whether the composer shows a submission that is saved apart from the
+    /// draft, edits included. Only the prompts OMP refused are: another
+    /// provider's side question is saved once editing makes it the draft.
+    fn recalling_saved_submission(&self) -> bool {
+        self.session.launch.provider == Provider::Omp && self.history.recalling_recoverable()
+    }
+
     /// Editing a recalled prompt makes it the draft, and the draft it
-    /// replaces waits in the history until that prompt is sent. A recovered
+    /// replaces waits in the history until that prompt is sent. A saved
     /// submission is separate, so its edits leave the walk and the parked
     /// draft as they are.
     pub(super) fn adopt_recalled_prompt(&mut self) {
-        if !self.history.recalling_recoverable() {
+        if !self.recalling_saved_submission() {
             self.history.adopt_recalled(|editor| editor.composer.text());
         }
     }
 
     /// Ends a walk whose parked draft is in the composer again, or is given up.
     pub(super) fn end_history_walk(&mut self) {
-        if !self.history.recalling_recoverable() {
+        if !self.recalling_saved_submission() {
             drop(self.history.take_draft());
         }
     }
@@ -144,6 +163,62 @@ impl Runtime {
         self.replace_draft(composer);
     }
 
+    /// Gives back what was sent as `text` and came to nothing: to an empty
+    /// composer at once, and otherwise by Up, so it never takes the place of
+    /// what is being written.
+    pub(super) fn give_back(&mut self, text: String) {
+        if self.has_unsent_words_or_attachments()
+            || self.history.is_browsing()
+            || self.composer_awaits_insertion()
+        {
+            self.history.remember_recoverable(text, Vec::new());
+        } else {
+            self.show_refused_prompt(text, Vec::new());
+        }
+    }
+
+    /// Withdraws what [`Self::give_back`] gave back once it needs no sending
+    /// again. One the reader has changed, or is adding to, stays.
+    pub(super) fn withdraw_given_back(&mut self, text: &str) {
+        if self.history.recalling_recoverable() && self.composer_awaits_insertion() {
+            return;
+        }
+        self.keep_recalled_submission();
+        if let Some(draft) = self.history.withdraw_recoverable(text) {
+            self.restore_history_draft(draft);
+        }
+    }
+
+    /// Whether files or spoken words are still on their way into the composer.
+    fn composer_awaits_insertion(&self) -> bool {
+        self.attachment_inserts.count() > 0
+            || self
+                .dictation
+                .as_ref()
+                .is_some_and(dictation::Pane::is_session)
+    }
+
+    /// What of the provider's suggested draft `offer` to put below the draft
+    /// `text`: all of it but what this window put there and is there still.
+    pub(super) fn offer_beyond_draft(&self, offer: &str, text: &str) -> String {
+        self.placed_offer
+            .as_deref()
+            .filter(|placed| text.contains(placed))
+            .and_then(|placed| offer_beyond(placed, offer))
+            .unwrap_or_else(|| offer.to_owned())
+    }
+
+    /// Forgets the suggested draft this window put in the composer once the
+    /// provider offers something else, also while the chat is hidden: the same
+    /// text offered again after that is another offer.
+    pub(super) fn follow_placed_offer(&mut self, snapshot: &Snapshot) {
+        let offer = (self.revealed_draft.as_deref())
+            .or(snapshot.composer.as_deref())
+            .unwrap_or_default();
+        self.placed_offer =
+            (self.placed_offer.take()).filter(|placed| offer_beyond(placed, offer).is_some());
+    }
+
     /// Replaces the unsent draft, including any draft set aside during recall.
     pub(super) fn replace_edited_draft(&mut self, composer: impl Into<quotes::Composer>) {
         self.replace_draft(composer);
@@ -151,6 +226,7 @@ impl Runtime {
     }
 
     pub(super) fn finish_history_walk_after_send(&mut self, sent: &[Attachment]) {
+        self.placed_offer = None;
         let parked = self.history.finish_send(sent);
         // An empty draft doesn't hold back one that waits.
         if let Some(draft) = parked.filter(|draft| {

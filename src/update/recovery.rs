@@ -4,7 +4,7 @@
 use super::*;
 use crate::digest::sha256_hex;
 use crate::{
-    model::{HostSessionProof, TerminalContinuity, TerminalId, TerminalSession},
+    model::{HostSessionProof, TerminalContinuity, TerminalSession},
     terminal_ipc::{StartupState, TerminalDescriptor},
 };
 use source::BusyPatience;
@@ -312,7 +312,8 @@ impl Census {
         census.validate()?;
         Ok(census)
     }
-    pub fn save(&self, path: &Path) -> Result<(), UpdateError> {
+    /// The census as its file holds it: the bytes [`Self::digest`] covers.
+    fn encoded(&self) -> Result<Vec<u8>, UpdateError> {
         self.validate()?;
         let bytes = serde_json::to_vec(self)?;
         if bytes.len() as u64 > JOB_STATE_LIMIT {
@@ -320,6 +321,10 @@ impl Census {
                 "The terminal census exceeds its private size limit; keep the service running and close some terminals before retrying",
             ));
         }
+        Ok(bytes)
+    }
+    pub fn save(&self, path: &Path) -> Result<(), UpdateError> {
+        let bytes = self.encoded()?;
         let mut file = private_create(path)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
@@ -329,6 +334,11 @@ impl Census {
         )?
         .sync_all()?;
         Ok(())
+    }
+    /// Saves this as `job`'s census, in place of one from an earlier
+    /// confirmation: only the inventory the update last read is acted on.
+    pub(super) fn save_for(&self, state: &Path, job: &str) -> Result<(), UpdateError> {
+        write_state_bytes(state, &census_name(job), &self.encoded()?)
     }
     fn receipt(&self, outcome: Outcome) -> Result<Receipt, UpdateError> {
         Ok(Receipt {
@@ -983,8 +993,23 @@ pub(crate) fn compare_with_recovery(
         lineage,
         prepared,
         paused_ready,
-        &BTreeSet::new(),
+        exit_recorded,
     )
+}
+
+/// The daemon saw this terminal's program exit with a status. An exit without
+/// one is a holder that was lost or a program a signal ended, either of which
+/// the update itself could have caused.
+fn exit_recorded(terminal: &TerminalSession) -> bool {
+    let (TerminalContinuity::Exited { last_exit }
+    | TerminalContinuity::RelaunchAvailable {
+        last_exit: Some(last_exit),
+        ..
+    }) = &terminal.continuity
+    else {
+        return false;
+    };
+    last_exit.code.is_some()
 }
 
 fn compare_with_retained_exits(
@@ -995,7 +1020,7 @@ fn compare_with_retained_exits(
     lineage: &crate::upgrade::handoff::RecoveredChats,
     prepared: Option<&crate::upgrade::recovery::verified::VerifiedView>,
     paused_ready: Option<&crate::upgrade::recovery::verified::ready::ReadyView>,
-    completed: &BTreeSet<TerminalId>,
+    completed: impl Fn(&TerminalSession) -> bool,
 ) -> Outcome {
     let mut paused_terminals = vec![];
     let mut paused_chats = vec![];
@@ -1041,13 +1066,18 @@ fn compare_with_retained_exits(
                 .upgrade_relaunches
                 .iter()
                 .any(|r| issued_terminal_matches(expected, &r.source));
-        let same_owner =
-            expected.continuity.live_proof() == current.session.continuity.live_proof();
-        let original_completed = completed.contains(&current.session.id)
+        let original_completed = completed(&current.session)
             && expected.id == current.session.id
             && expected.continuity.live_proof().is_some()
-            && matches!(&current.session.continuity, TerminalContinuity::RelaunchAvailable { recipe, .. }
-                if recipe == &expected.launch);
+            && !matches!(&current.session.continuity, TerminalContinuity::RelaunchAvailable { recipe, .. }
+                if recipe != &expected.launch);
+        // An ended terminal carries no proof; its owner is the daemon listing it.
+        let owner = if original_completed {
+            Some(proof.clone())
+        } else {
+            current.session.continuity.live_proof()
+        };
+        let same_owner = expected.continuity.live_proof() == owner;
         if !used.insert(index)
             || (expected.continuity.live_proof().is_some() && !same_owner && !issued)
             || (current.session.launch != expected.launch
@@ -1102,15 +1132,15 @@ fn compare_with_retained_exits(
     }
     for current in chats {
         if !census.chats.iter().any(|c| c.id == current.id) {
-            // Chats started after the replacement daemon came up do not
-            // invalidate recovery and never belong in terminal `unexpected`.
+            // Like a new terminal, a chat started after the replacement daemon
+            // came up does not invalidate recovery. It is not `unexpected`,
+            // which lists terminals only.
             new_chats += 1;
         }
     }
     if !proof.is_complete()
         || !missing.is_empty()
         || !changed.is_empty()
-        || !unexpected.is_empty()
         || !missing_chats.is_empty()
         || !changed_chats.is_empty()
     {
@@ -1165,7 +1195,7 @@ pub(crate) fn verify_ready_inventory(
     terminals: &[TerminalDescriptor],
     chats: &[crate::chat::Session],
     lineage: &crate::upgrade::handoff::RecoveredChats,
-    completed: &BTreeSet<TerminalId>,
+    completed: &BTreeSet<crate::model::TerminalId>,
 ) -> Result<(), String> {
     if source == serving || source.boot_id != serving.boot_id {
         return Err(
@@ -1181,10 +1211,26 @@ pub(crate) fn verify_ready_inventory(
         checkpoint_before: None,
     };
     census.validate().map_err(|error| error.to_string())?;
+    let retained_exit = |terminal: &TerminalSession| {
+        completed.contains(&terminal.id)
+            && matches!(
+                terminal.continuity,
+                TerminalContinuity::RelaunchAvailable { .. }
+            )
+    };
     match compare_with_retained_exits(
-        &census, serving, terminals, chats, lineage, None, None, completed,
+        &census,
+        serving,
+        terminals,
+        chats,
+        lineage,
+        None,
+        None,
+        retained_exit,
     ) {
-        Outcome::Usable { .. } => Ok(()),
+        // This admits a replacement for exactly the original inventory, so
+        // unlike a later check it also refuses one terminal more.
+        Outcome::Usable { terminals, .. } if terminals == census.terminals.len() => Ok(()),
         Outcome::Unverified { detail, .. } => Err(detail),
         _ => Err("The Ready replacement did not verify its original inventory".into()),
     }
@@ -2103,13 +2149,16 @@ impl Context {
 
     pub fn capture(&mut self, state: &Path, job: &UpdateJob) -> Result<(), UpdateError> {
         let census = Census::capture(job.id.clone(), BusyPatience::for_one_run())?;
-        census.save(&census_path(state, &job.id))?;
+        census.save_for(state, &job.id)?;
         self.census = Some(census);
         Ok(())
     }
 }
+fn census_name(job: &str) -> String {
+    format!("{job}.census.json")
+}
 pub(super) fn census_path(state: &Path, job: &str) -> PathBuf {
-    state.join(format!("{job}.census.json"))
+    state.join(census_name(job))
 }
 pub(super) fn outcome_path(state: &Path, job: &str) -> PathBuf {
     state.join(format!("{job}.recovery.json"))
@@ -2244,6 +2293,7 @@ mod tests {
         assert!(verify(&serving, std::slice::from_ref(&live)).is_err());
         live.upgrade_sources.push(original.session);
         assert!(verify(&serving, std::slice::from_ref(&live)).is_ok());
+        assert!(verify(&serving, &[live.clone(), terminal()]).is_err());
         let mut completed = live.clone();
         completed.session.continuity = TerminalContinuity::RelaunchAvailable {
             recipe: completed.session.launch.clone(),
@@ -2307,7 +2357,6 @@ mod tests {
             vec![],
             vec![terminal()],
             vec![original.clone(), original.clone()],
-            vec![original.clone(), terminal()],
         ] {
             assert!(matches!(
                 compare(&expected, &proof(), &actual, &[]),
@@ -2320,17 +2369,116 @@ mod tests {
             compare(&expected, &proof(), &[changed], &[]),
             Outcome::Unverified { .. }
         ));
-        let mut ended = original.clone();
-        ended.session.continuity = TerminalContinuity::Exited {
-            last_exit: crate::model::TerminalExit {
-                code: Some(1),
-                signal: None,
-                occurred_at_unix_ms: 1,
-            },
+    }
+    /// Answering a window's "Close this terminal?" can be what the update
+    /// waits for.
+    #[test]
+    fn a_session_closed_while_a_window_kept_an_update_waiting_is_not_missed() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path();
+        let mut job = UpdateJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            version: "new".into(),
+            phase: UpdatePhase::ClosingWindows,
+            message: String::new(),
+            log_path: state.join("worker.log"),
+            confirmation: None,
+            refusal: None,
+            in_flight: Vec::new(),
+            recorded_by: None,
         };
+        let (kept, closed) = (terminal(), terminal());
+        let open = std::cell::RefCell::new(vec![kept.clone(), closed]);
+        let record = |state: &Path, job: &UpdateJob| {
+            let mut now = census(&kept);
+            now.transaction = job.id.clone();
+            now.terminals = open.borrow().iter().map(|t| t.session.clone()).collect();
+            now.save_for(state, &job.id)
+        };
+        record(state, &job).unwrap();
+        let slots = prepare_windows(
+            state,
+            &mut job,
+            |waits| {
+                waits("Answer the open dialog first.")?;
+                open.borrow_mut().pop();
+                Ok(vec!["main".into()])
+            },
+            record,
+        )
+        .unwrap();
+        assert_eq!(slots, ["main"]);
+        let expected = Census::load(&census_path(state, &job.id)).unwrap();
+        let outcome = compare(&expected, &proof(), &open.borrow(), &[]);
+        assert!(matches!(outcome, Outcome::Usable { .. }), "{outcome:?}");
+    }
+    #[test]
+    fn a_terminal_that_ended_or_opened_during_an_update_leaves_it_verified() {
+        let original = terminal();
+        let expected = census(&original);
+        let last_exit = crate::model::TerminalExit {
+            code: Some(1),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        };
+        let ended = |last_exit| {
+            let mut ended = original.clone();
+            ended.session.continuity = TerminalContinuity::RelaunchAvailable {
+                recipe: original.session.launch.clone(),
+                last_exit,
+            };
+            ended
+        };
+        let recorded = ended(Some(last_exit.clone()));
+        let exited = |last_exit| {
+            let mut exited = original.clone();
+            exited.session.continuity = TerminalContinuity::Exited { last_exit };
+            exited
+        };
+        for actual in [
+            vec![original.clone(), terminal()],
+            vec![recorded.clone()],
+            vec![recorded.clone(), terminal()],
+            vec![exited(last_exit.clone())],
+        ] {
+            let outcome = compare(&expected, &proof(), &actual, &[]);
+            assert!(matches!(outcome, Outcome::Usable { .. }), "{outcome:?}");
+        }
+
+        let mut replacement = proof();
+        replacement.host_incarnation = crate::model::HostIncarnation::new("replacement");
+        let mut carried = recorded.clone();
+        carried.upgrade_sources.push(original.session.clone());
         assert!(matches!(
-            compare(&expected, &proof(), &[ended], &[]),
-            Outcome::Unverified { .. }
+            compare(&expected, &replacement, &[carried], &[]),
+            Outcome::Usable { .. }
+        ));
+        let lost_holder = crate::model::TerminalExit {
+            code: None,
+            ..last_exit
+        };
+        let signalled = crate::model::TerminalExit {
+            signal: Some("Killed".into()),
+            ..lost_holder.clone()
+        };
+        // None of these is known to have ended by itself, nor is a terminal
+        // the new daemon was never given.
+        for (serving, actual) in [
+            (replacement, recorded),
+            (proof(), ended(None)),
+            (proof(), ended(Some(lost_holder.clone()))),
+            (proof(), exited(lost_holder)),
+            (proof(), ended(Some(signalled.clone()))),
+            (proof(), exited(signalled)),
+        ] {
+            assert!(matches!(
+                compare(&expected, &serving, &[actual], &[]),
+                Outcome::Unverified { changed, .. } if changed == [original.session.id]
+            ));
+        }
+        assert!(matches!(
+            compare(&expected, &proof(), &[terminal()], &[]),
+            Outcome::Unverified { missing, .. } if missing == [original.session.id]
         ));
     }
     #[test]

@@ -600,6 +600,113 @@ fn device_navigation_resolves_a_separate_primary_checkout() {
     assert_eq!(read(&linked), (expected, "checkout".into()));
 }
 
+/// Git calls a worktree prunable whenever it can't reach its `.git` file, so
+/// the device looks for the folder itself, and drops no record either way.
+#[test]
+fn device_navigation_says_a_worktree_folder_is_gone_only_when_it_is() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::device_navigation_says_a_worktree_folder_is_gone_only_when_it_is"
+    )) else {
+        return;
+    };
+    let fixture = crate::repository::retained_managed_fixture_directory();
+    let root = fixture.path().canonicalize().unwrap();
+    let main = root.join("main");
+    std::fs::create_dir(&main).unwrap();
+    git_output(&main, &["init", "-q", "-b", "main"]);
+    git_output(&main, &["config", "user.name", "Test"]);
+    git_output(&main, &["config", "user.email", "test@example.invalid"]);
+    git_output(&main, &["commit", "--allow-empty", "-m", "initial"]);
+    let add = |path: &str| {
+        let branch = path.replace(['/', '.'], "-");
+        let folder = root.join(path);
+        git_output(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch.trim_start_matches('-'),
+                folder.to_str().unwrap(),
+            ],
+        );
+        folder
+    };
+    let rows = || {
+        let Reply::ProjectNavigation(result) = execute(Operation::ProjectNavigation {
+            repository: main.clone(),
+            kind: crate::model::ProjectKind::Git,
+        })
+        .unwrap() else {
+            panic!("expected navigation reply");
+        };
+        result.worktrees
+    };
+    let gone = |path: &std::path::Path| {
+        let rows = rows();
+        let row = rows.iter().find(|row| row.path == path);
+        row.expect("Git's record is kept").folder_gone()
+    };
+
+    // Beside others, as the project's only one, and with `.worktrees` itself.
+    let report = add("main/.worktrees/report");
+    let notes = add("main/.worktrees/notes");
+    assert!(rows().iter().all(|row| row.prunable_reason.is_none()));
+    std::fs::remove_dir_all(&report).unwrap();
+    assert!(gone(&report));
+    assert!(!gone(&notes));
+    std::fs::remove_dir_all(&notes).unwrap();
+    assert!(gone(&notes));
+    std::fs::remove_dir(main.join(".worktrees")).unwrap();
+    assert!(gone(&report) && gone(&notes));
+    let branch = rows()
+        .into_iter()
+        .find(|row| row.path == report)
+        .and_then(|row| row.branch);
+    assert_eq!(branch.as_deref(), Some("refs/heads/main--worktrees-report"));
+
+    // Beside the project, where the folder above holds the project too.
+    let sibling = add("sibling");
+    std::fs::remove_dir_all(&sibling).unwrap();
+    assert!(gone(&sibling));
+
+    // A folder that is there without its `.git` file is Git's to explain.
+    let broken = add("main/.worktrees/broken");
+    std::fs::remove_file(broken.join(".git")).unwrap();
+    assert!(!gone(&broken));
+    assert!(
+        rows()
+            .iter()
+            .any(|row| { row.path == broken && row.prunable_reason.is_some() })
+    );
+
+    // A disk that isn't mounted: its folder is empty, then missing, then back.
+    let disk = root.join("disk");
+    let away = root.join("away");
+    std::fs::create_dir(&disk).unwrap();
+    let portable = add("disk/portable");
+    std::fs::rename(&disk, &away).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    assert!(!gone(&portable));
+    std::fs::remove_dir(&disk).unwrap();
+    assert!(!gone(&portable));
+    std::fs::rename(&away, &disk).unwrap();
+    assert!(!gone(&portable));
+    std::fs::write(disk.join("other"), "still mounted").unwrap();
+    std::fs::remove_dir_all(&portable).unwrap();
+    assert!(gone(&portable));
+
+    // A locked one may be on such a disk, whatever is beside it.
+    let locked = add("main/.worktrees/locked");
+    git_output(&main, &["worktree", "lock", locked.to_str().unwrap()]);
+    std::fs::remove_dir_all(&locked).unwrap();
+    assert!(!gone(&locked));
+
+    assert!(!rows()[0].folder_gone());
+}
+
 #[test]
 fn remote_editor_never_saves_a_truncated_prefix_of_an_oversized_file() {
     let directory = tempfile::tempdir().unwrap();
@@ -3154,4 +3261,31 @@ fn repository_reads_carry_the_shared_settings() {
     crate::repository::test_fixture::git::git(directory.path(), &["init", "--bare", "bare.git"]);
     assert_eq!(settings(&bare), git_read::bare_repositories(&bare));
     assert_ne!(settings(&bare), git_read::NO_FOUND_BARE_REPOSITORY);
+}
+
+/// `daemon upgrade` works only in an installation on Linux; elsewhere the
+/// command's own service has to be started in place of the older one.
+#[test]
+fn an_older_service_is_updated_by_the_command_that_can() {
+    let terminal = "in a terminal outside cagents";
+    assert_eq!(
+        update_command(true, terminal),
+        "Run `cagents daemon upgrade` in a terminal outside cagents to update it."
+    );
+    assert_eq!(
+        update_command(false, terminal),
+        "Run `cagents daemon restart` in a terminal outside cagents to update it. It asks \
+         before it ends open chats and terminals."
+    );
+    assert_eq!(
+        older_service(Some("studio"), "It is older."),
+        "It is older. Run `cagents device update studio`."
+    );
+    // A test is a development build, for which no command is known.
+    assert_eq!(older_service(None, "It is older."), "It is older.");
+    assert_eq!(older_service_on_phone("It is older."), "It is older.");
+    assert_eq!(
+        device_outdated(None, "can't list branches"),
+        "This computer's cagents service is older than this window and can't list branches."
+    );
 }

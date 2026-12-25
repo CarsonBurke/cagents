@@ -21,6 +21,7 @@ mod checkout_watch;
 mod client;
 mod commands;
 mod control_gate;
+mod damaged;
 mod delivery;
 mod device_stats;
 mod device_trust;
@@ -1288,19 +1289,32 @@ fn open_chat_deliveries(
 #[cfg(target_os = "linux")]
 mod workspace_reopen;
 
-/// Reads all of the registry once, when the start's own work is done: a fault
-/// of the disk can lie for long where nothing reads.
-fn look_for_registry_damage() {
+/// Reads all of the service's databases once, when the start's own work is
+/// done: a fault of the disk can lie for long where nothing reads.
+fn look_for_damage() {
     let looked = std::thread::Builder::new()
-        .name("cagents-registry-check".into())
+        .name("cagents-damage-check".into())
         .spawn(|| {
             std::thread::sleep(Duration::from_secs(60));
             if let Err(error) = model::Registry::look_for_damage() {
                 tracing::warn!(%error, "the workspace registry could not be checked for damage");
             }
+            let Some(directories) = crate::instance::project_dirs() else {
+                return;
+            };
+            for store in [
+                schedules::FILE_NAME,
+                unfinished::FILE_NAME,
+                work::FILE_NAME,
+                notifications::FILE_NAME,
+            ] {
+                if let Err(error) = damaged::look(&directories.data_dir().join(store)) {
+                    tracing::warn!(%error, store, "a database could not be checked for damage");
+                }
+            }
         });
     if let Err(error) = looked {
-        tracing::warn!(%error, "the workspace registry is not checked for damage");
+        tracing::warn!(%error, "the service's databases are not checked for damage");
     }
 }
 
@@ -1546,7 +1560,7 @@ fn initialize_serving_host(
         }
     };
     collect_transcript_caches(&paths.directory);
-    look_for_registry_damage();
+    look_for_damage();
     // There can be thousands, and nothing waits for them.
     let swept = std::thread::Builder::new()
         .name("cagents-codex-temp".into())
@@ -2082,6 +2096,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .unwrap_or_else(|p| p.into_inner())
             .startup_recovery()
             .is_some();
+    if recovered_prepared {
+        // Nothing starts them later: the recovery's report says so too.
+        tracing::warn!(
+            "messages between sessions, scheduled runs, automations and the Work board are off \
+             after recovering an update; they start with the next start of this daemon"
+        );
+    }
     if !recovery_only
         && let Err(error) = account_lifecycle::repair_released_home_markers(Arc::downgrade(&host))
     {
@@ -2268,6 +2289,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let mut ordinary_cleanup_finished = false;
     let mut cleanup_retries = OwnerCleanupRetries::default();
     let mut listener_retry_at = None;
+    // An accept failure is said once until a client is accepted again.
+    let mut accept_warned = false;
     let mut sealed_deliveries = None;
     let mut lifecycle = lifecycle::Lifecycle::new();
     tracing::info!(
@@ -2538,7 +2561,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             #[cfg(all(test, target_os = "linux"))]
             fixture_user.as_ref(),
         ) {
-            Ok(()) => None,
+            Ok(()) => {
+                accept_warned = false;
+                None
+            }
             // Nothing is pending. Park until a peer connects, a client thread
             // exits, a holder exits, a signal arrives, or a scheduled deadline
             // expires. There is no periodic polling timer.
@@ -2546,6 +2572,14 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 daemon::wait_for_activity_until(&listener, deadline, holders).err()
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
+            Err(error) if crate::descriptor::transient_accept_error(&error) => {
+                if !accept_warned {
+                    tracing::warn!(%error, "could not accept a client; retrying");
+                }
+                accept_warned = true;
+                listener_retry_at = Some(Instant::now() + Duration::from_millis(100));
+                None
+            }
             Err(error) => Some(error),
         };
         if let Some(error) = fatal {
