@@ -1538,6 +1538,91 @@ fn only_another_carrier_can_leave_out_the_host() {
     }
 }
 
+/// A device that got another address stays the same device, and the name of
+/// a removed one stays with its computer.
+#[test]
+fn a_saved_device_is_changed_as_itself_and_its_name_outlives_removal() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let id: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    fs::write(
+        &path,
+        r#"{"devices":[{"name":"build","host":"10.0.0.4","kept":1},
+            {"name":"other","host":"other-host"},
+            {"name":"later","host":"elsewhere","carrier":{"kind":"link"}}]}"#,
+    )
+    .unwrap();
+    let mut config = read_configuration(&path).unwrap();
+    config.document.devices[0].device_id = Some(id);
+    persist_binding(&configuration_target(&path).unwrap(), &config).unwrap();
+
+    let first = profile("build", "10.0.0.4", "cagents");
+    let moved = profile("build", "10.0.0.9", "cagents");
+    change_at_path(&path, &first, moved.clone()).unwrap();
+    let saved = read_devices(&path).unwrap();
+    assert!(saved[0].connects_with(&moved));
+    assert_eq!(saved[0].device_id, Some(id));
+    assert!(saved[0].extra.contains_key("kept"));
+    // A page opened before another window's change must not undo it.
+    assert!(change_at_path(&path, &first, first.clone()).is_err());
+    assert!(remove_at_path(&path, &first).is_err());
+    assert_eq!(read_devices(&path).unwrap().len(), 3);
+    let later = list_from_path(&path)
+        .unwrap()
+        .into_iter()
+        .find(|device| device.name == "later")
+        .unwrap();
+    let foreign = change_at_path(&path, &later, profile("later", "host", "cagents")).unwrap_err();
+    assert_eq!(foreign.kind(), io::ErrorKind::Unsupported);
+
+    remove_at_path(&path, &profile("absent", "host", "cagents")).unwrap();
+    remove_at_path(&path, &later).unwrap();
+    remove_at_path(&path, &moved).unwrap();
+    let other = profile("other", "other-host", "cagents");
+    assert_eq!(list_from_path(&path).unwrap(), [other.clone()]);
+
+    // What a window kept under the name must not reach another computer, so
+    // the name is still that computer's when it is saved again.
+    change_at_path(&path, &other, profile("other", "third-host", "cagents")).unwrap();
+    save_to_path(&path, profile("build", "fourth-host", "cagents")).unwrap();
+    let saved = read_devices(&path).unwrap();
+    assert_eq!(saved.len(), 2);
+    let build = saved.iter().find(|saved| saved.device.name == "build");
+    assert_eq!(build.unwrap().device_id, Some(id));
+    let other = saved.iter().find(|saved| saved.device.name == "other");
+    assert_eq!(other.unwrap().device_id, None);
+}
+
+/// A process that outlives the change, as the background service does, goes
+/// to the new address the next time it connects.
+#[test]
+fn a_changed_device_is_connected_anew_and_an_unchanged_one_is_not() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    save_to_path(&path, profile("build", "10.0.0.4", "cagents")).unwrap();
+    let registry = DeviceRegistry::new();
+    let first = registry.connect_saved_from(path.clone(), "build").unwrap();
+    assert_eq!(
+        registry.connect_saved_from(path.clone(), "build").unwrap(),
+        first
+    );
+
+    change_at_path(
+        &path,
+        first.profile().unwrap(),
+        profile("build", "10.0.0.9", "cagents"),
+    )
+    .unwrap();
+    let second = registry.connect_saved_from(path.clone(), "build").unwrap();
+    assert_ne!(second, first);
+    assert_eq!(second.profile().unwrap().host, "10.0.0.9");
+    assert_eq!(registry.remote_by_name("build"), Some(second));
+    assert_eq!(
+        registry.connect_saved_from(path.clone(), "build").unwrap(),
+        second
+    );
+}
+
 #[test]
 fn older_client_editing_devices_json_preserves_saved_bindings() {
     let directory = tempfile::tempdir().unwrap();
