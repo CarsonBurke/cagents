@@ -1624,14 +1624,6 @@ fn start_publishing_inner(
                 &requested_source,
             );
         }
-        // Capture Claude Code's sandbox.enabled state before spawning the
-        // provider process and off `HostMutex<HostState>`, closing both the
-        // launch-time TOCTOU window and any HostMutex I/O stall (#7865).
-        let launched_sandbox =
-            crate::agent_execution::permission::Ceiling::conversation_launch_sandbox(
-                session.launch.provider,
-                &session.launch.recipe,
-            );
         if let Some(fence) = launch_fence {
             let registry =
                 super::super::agent_execution::registry(host).map_err(retryable_unavailable)?;
@@ -1931,11 +1923,10 @@ fn start_publishing_inner(
             .as_ref()
             .and_then(|source| state.terminals.get(&source.id))
             .map(|record| record.handle.clone());
-        let stream = super::presentation::ChatStream::shared_with_sandbox(
+        let stream = super::presentation::ChatStream::shared(
             handle.clone(),
             execution_instance,
             &session,
-            launched_sandbox,
             BTreeMap::from([(client, false)]),
             BTreeMap::from([(client, observation)]),
         );

@@ -1102,9 +1102,14 @@ pub trait Adapter: Send {
         false
     }
 
-    /// Enforced launch restrictions the provider's mode does not report
-    /// (for example Antigravity's sandbox, strict review, or permission rules).
-    fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
+    /// What restricts `process`, about to start, that the provider's mode does
+    /// not report, such as Antigravity's sandbox, strict review or permission
+    /// rules, or Claude Code's sandbox. Asked once for each process: the
+    /// settings this may read can be its agent's to edit once it runs.
+    fn delegation_restrictions(
+        &self,
+        _process: &ProcessSpec,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
         Vec::new()
     }
 

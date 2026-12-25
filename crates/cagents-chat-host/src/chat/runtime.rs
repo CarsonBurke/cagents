@@ -1076,10 +1076,11 @@ pub(super) struct ProviderPolicy {
 }
 
 impl ProviderPolicy {
-    fn of(adapter: &dyn Adapter) -> Self {
+    /// Of the process `spec` is about to start.
+    fn of(adapter: &dyn Adapter, spec: &ProcessSpec) -> Self {
         let metadata = adapter.provider_metadata();
         Self {
-            delegation_restrictions: adapter.delegation_restrictions(),
+            delegation_restrictions: adapter.delegation_restrictions(spec),
             antigravity_startup: metadata.antigravity_startup_policy(),
             codex_idle: metadata.codex_idle_policy(),
         }

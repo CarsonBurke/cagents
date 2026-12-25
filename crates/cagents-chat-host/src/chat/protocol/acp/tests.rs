@@ -10584,10 +10584,10 @@ fn an_adapter_made_from_what_was_prepared_decides_nothing_again() {
     account("always-proceed");
     let (mut made, mut helper) = create_prepared(prepared.clone()).unwrap();
     assert_eq!(made.arguments, spec.arguments);
-    assert!(!adapter.delegation_restrictions().is_empty());
+    assert!(!adapter.delegation_restrictions(&spec).is_empty());
     assert_eq!(
-        helper.delegation_restrictions(),
-        adapter.delegation_restrictions()
+        helper.delegation_restrictions(&made),
+        adapter.delegation_restrictions(&spec)
     );
     helper.place_private_files(&mut made.arguments).unwrap();
     let settings = crate::agent::antigravity::settings_path(None, home.path());

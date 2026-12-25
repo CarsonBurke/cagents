@@ -3205,6 +3205,7 @@ pub(super) fn adopt_carried_terminal(
                         execution_environment: None,
                         execution_recipe: None,
                         archived_history: None,
+                        launched_ceiling: None,
                     },
                     false,
                 ))
@@ -3418,6 +3419,7 @@ pub(super) fn checkpoint_relaunch_history(
             execution_environment: None,
             execution_recipe: None,
             archived_history: None,
+            launched_ceiling: None,
         })
 }
 

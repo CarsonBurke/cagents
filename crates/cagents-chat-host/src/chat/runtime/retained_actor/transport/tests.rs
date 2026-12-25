@@ -643,6 +643,46 @@ fn resident_fixture_with_body(body: Option<String>) -> Fixture {
 }
 /// A resident fixture's parts, for a test that moves the server into
 /// [`Server::serve`], which closes its actor on the way out.
+/// A helper that predates saying what restricts its conversation started it
+/// with settings that its agent can have edited since.
+#[test]
+fn what_an_earlier_helper_does_not_say_is_read_from_the_settings() {
+    use crate::agent::Provider;
+    let (server, root) = resident_server(None);
+    let mut resident = server.resident().unwrap();
+    let mut source = fixture_source();
+    let (account, project) = (root.path().join("account"), root.path().join("project"));
+    std::fs::create_dir(&account).unwrap();
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    let recipe = &mut source.launch.recipe;
+    recipe.working_directory = project.clone();
+    recipe.environment = [
+        ("HOME", root.path()),
+        ("CLAUDE_CONFIG_DIR", account.as_path()),
+    ]
+    .map(|(name, path)| (name.into(), path.display().to_string()))
+    .into();
+    let choose = |settings: &std::path::Path, enabled: bool| {
+        let chosen = json!({"sandbox": {"enabled": enabled}});
+        std::fs::write(settings, chosen.to_string()).unwrap();
+    };
+    choose(&account.join("settings.json"), true);
+    choose(&project.join(".claude/settings.local.json"), false);
+
+    // One that says it is believed.
+    assert!(resident.delegation_restrictions.is_some());
+    assert_eq!(untold_restrictions(&source, &resident), []);
+    resident.delegation_restrictions = None;
+    let sandbox = [Restriction::Sandbox];
+    assert_eq!(untold_restrictions(&source, &resident), sandbox);
+    choose(&account.join("settings.json"), false);
+    assert_eq!(untold_restrictions(&source, &resident), []);
+    // Nothing tells it of a provider that isn't Claude.
+    source.launch.provider = Provider::Antigravity;
+    let unread = [Restriction::UnreadableSettings];
+    assert_eq!(untold_restrictions(&source, &resident), unread);
+}
+
 pub(super) fn resident_server(body: Option<String>) -> (Server, tempfile::TempDir) {
     use crate::chat::protocol::{Adapter, Step};
     struct Idle;
