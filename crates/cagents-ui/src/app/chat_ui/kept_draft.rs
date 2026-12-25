@@ -1390,8 +1390,8 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        answer_start, chat_runtime, chat_sending_its_first_message, draft_chat_in, fixture_handle,
-        live_chat_in, submit, write,
+        KNOWN_THREAD, answer_start, attach_start, chat_runtime, chat_sending_its_first_message,
+        draft_chat_in, fixture_handle, live_chat_in, submit, write,
     };
     use super::*;
     use crate::model::BootId;
@@ -1879,6 +1879,161 @@ mod tests {
             app.durable.kept_chat_drafts[&reopened].waiting,
             vec![queued("q-1", "not yet read")]
         );
+    }
+
+    /// Ends a chat of `provider` whose agent can't be stopped, then opens it
+    /// again from the notice saying so. Returns the new card, still connecting
+    /// to the agent that runs.
+    fn reopen_onto_what_runs(app: &mut Cagents, provider: Provider, project: &Path) -> CardId {
+        let card = live_chat_in(app, provider, project, Some(KNOWN_THREAD));
+        let source = app.chat_return_session(card).unwrap();
+        drop(app.update(Message::EndCard(card)));
+        assert!(!app.chat_close_asked(card), "an idle chat ends unasked");
+        let stop = app.background_close_for_test(card).expect("it is stopping");
+        drop(app.update(Message::ChatUi(Action::Retired(
+            stop,
+            Err("The agent is still running.".into()),
+        ))));
+        drop(app.update(Message::ChatUi(Action::ReopenRefusedClose(source.id))));
+        let reopened = app.workspace.focused().unwrap();
+        assert_ne!(reopened, card);
+        assert_eq!(
+            app.chat_ui.attempt(reopened).unwrap().intent,
+            chat::Intent::Restore
+        );
+        reopened
+    }
+
+    /// Whether the agent of `card` was, or is being, told to stop.
+    fn stopping(app: &Cagents, card: CardId) -> bool {
+        app.background_close_for_test(card).is_some()
+            || app
+                .chat_ui
+                .retiring
+                .iter()
+                .any(|target| target.card == card)
+    }
+
+    /// A chat reopening onto an agent known to run still can't say yet that
+    /// the agent is idle, so End chat asks. Confirmed, it ends the agent.
+    #[test]
+    fn ending_a_chat_that_reopens_onto_a_running_agent_asks() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let reopened = reopen_onto_what_runs(&mut app, Provider::Codex, project.path());
+        let start = app.chat_ui.attempt(reopened).unwrap().target;
+        let handle = fixture_handle(&app, reopened, Some(KNOWN_THREAD));
+
+        drop(app.update(Message::EndCard(reopened)));
+        assert!(app.chat_close_asked(reopened), "the close asks no question");
+        let text = dialog_text(&app);
+        assert!(text.contains("It may still be working"), "{text}");
+        assert!(app.card_state(reopened).unwrap().existence.is_open());
+
+        drop(app.update(Message::ConfirmChatClose));
+        assert!(!app.card_state(reopened).unwrap().existence.is_open());
+        // The agent it was connecting to is given up as the connection lands.
+        answer_start(&mut app, start, Ok(handle));
+        assert!(stopping(&app, reopened));
+    }
+
+    /// A reopened chat whose agent had stopped has nothing at work to lose
+    /// while it starts, so ending it asks nothing.
+    #[test]
+    fn ending_a_chat_that_reopens_with_no_agent_running_asks_nothing() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        close(&mut app, card);
+        let reopened = begin_reopen(&mut app, card);
+        assert!(app.chat_start_pending(reopened));
+
+        close(&mut app, reopened);
+    }
+
+    /// Once connected, the reopened chat says itself whether its agent is at
+    /// work, and an idle one ends unasked.
+    #[test]
+    fn ending_a_chat_reopened_onto_an_idle_agent_asks_nothing_once_connected() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let reopened = reopen_onto_what_runs(&mut app, Provider::Codex, project.path());
+        attach_start(&mut app, reopened, Some(KNOWN_THREAD));
+
+        close(&mut app, reopened);
+    }
+
+    /// An idle agent connecting under the open question neither answers it nor
+    /// takes it away: the person still decides.
+    #[test]
+    fn the_close_question_stays_when_an_idle_agent_connects_under_it() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let reopened = reopen_onto_what_runs(&mut app, Provider::Codex, project.path());
+        drop(app.update(Message::EndCard(reopened)));
+        assert!(app.chat_close_asked(reopened), "the close asks no question");
+
+        attach_start(&mut app, reopened, Some(KNOWN_THREAD));
+        assert_eq!(app.chat_working_session(reopened), None, "it is idle");
+        assert!(app.chat_close_dialog_visible());
+        let text = dialog_text(&app);
+        assert!(!text.contains("working"), "{text}");
+        assert!(app.card_state(reopened).unwrap().existence.is_open());
+        assert!(chat_runtime(&app, reopened).connected());
+        assert!(!app.chat_ui.phases.contains_key(&reopened));
+        assert!(!stopping(&app, reopened));
+
+        drop(app.update(Message::ConfirmChatClose));
+        assert!(!app.chat_close_asked(reopened));
+        finish_close(&mut app, reopened);
+    }
+
+    /// Closing only the tab of a chat that reopens onto a running agent leaves
+    /// the agent going, and the chat connects to it out of sight.
+    #[test]
+    fn closing_the_tab_of_a_chat_that_reopens_onto_a_running_agent_hides_it() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        live_chat_in(&mut app, Provider::Claude, project.path(), Some("beside"));
+        let reopened = reopen_onto_what_runs(&mut app, Provider::Codex, project.path());
+
+        drop(app.update(Message::CloseCard(reopened)));
+        assert!(!app.chat_close_asked(reopened), "nothing stops");
+        assert!(app.is_put_away(reopened));
+        assert!(!app.workspace.shown().any(|card| card == reopened));
+        assert!(app.chat_start_pending(reopened));
+
+        attach_start(&mut app, reopened, Some(KNOWN_THREAD));
+        assert!(app.is_put_away(reopened));
+        assert!(chat_runtime(&app, reopened).connected());
+        assert!(!stopping(&app, reopened));
+    }
+
+    /// Trying again after the connection failed is the same reopening: the
+    /// agent still runs, so End chat asks.
+    #[test]
+    fn ending_a_chat_that_retries_onto_a_running_agent_asks() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        // Another provider's conversation would open to be read instead.
+        let reopened = reopen_onto_what_runs(&mut app, Provider::Muse, project.path());
+        let start = app.chat_ui.attempt(reopened).unwrap().target;
+        answer_start(
+            &mut app,
+            start,
+            Err(chat::StartFailure::retry("The connection was lost.")),
+        );
+        assert!(matches!(
+            app.cards.get(&reopened),
+            Some(CardRuntime::Failed(_))
+        ));
+        drop(app.update(Message::RetryCard(reopened)));
+        assert!(app.chat_ui.attempt(reopened).is_some());
+
+        drop(app.update(Message::EndCard(reopened)));
+        assert!(app.chat_close_asked(reopened), "the close asks no question");
+        let text = dialog_text(&app);
+        assert!(text.contains("It may still be working"), "{text}");
     }
 
     /// A message still being sent as the chat closed comes back, unless the
