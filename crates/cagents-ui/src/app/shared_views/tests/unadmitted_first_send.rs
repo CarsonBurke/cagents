@@ -844,8 +844,7 @@ fn a_line_says_that_the_disk_is_full_or_the_project_is_not_loaded() {
 
     // A saved worktree's channel is published before its view is seeded.
     let scope = window.scope.clone();
-    window.app.shared_views.pending.clear();
-    assert!(!window.app.shared_views.is_seeding(&scope));
+    assert!(window.app.shared_views.seeding.remove(&scope));
     let publication = SavedCheckoutWait::Publication {
         attempt: uuid::Uuid::new_v4(),
         retry: false,
