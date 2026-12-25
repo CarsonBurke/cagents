@@ -2,6 +2,7 @@ use super::*;
 use crate::automation_ui::{Action, Effect, TargetChoice, openable_run_agent};
 use cosmic::iced::futures::SinkExt;
 
+mod kept;
 pub(super) mod transport;
 
 #[cfg(test)]

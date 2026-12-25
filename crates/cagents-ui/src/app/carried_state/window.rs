@@ -172,14 +172,14 @@ impl Cagents {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::super::tests::alt_tab_test_app;
     use super::*;
     use crate::model::BootId;
     use crate::workspace_widget::WorkspaceViewportEvent;
 
     /// An update that changes nothing, which hands over what did before it.
-    fn settle(app: &mut Cagents) {
+    pub(in crate::app::carried_state) fn settle(app: &mut Cagents) {
         drop(app.update(Message::Viewport {
             generation: app.workspace_view_generation,
             event: WorkspaceViewportEvent::Resized(1_600.0),
@@ -194,7 +194,7 @@ mod tests {
         State::open(store, app.durable.id)
     }
 
-    fn store() -> (tempfile::TempDir, StateStore) {
+    pub(in crate::app::carried_state) fn store() -> (tempfile::TempDir, StateStore) {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("sessions.sqlite3");
         let store = StateStore::open(database, BootId::new("test")).unwrap();

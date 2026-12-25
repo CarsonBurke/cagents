@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod arrive;
 mod discard;
 mod heard;
+mod kept;
 mod unsent;
 mod view;
 
@@ -108,6 +109,12 @@ pub(super) struct State {
     results: crate::interaction::ListScroll,
     /// The row the reader chose. With no choice, highlight the best match.
     selected: Option<usize>,
+    /// What the reader chose in the window's last process, until it is
+    /// listed.
+    returning: Option<kept::Chosen>,
+    /// Whether the listing began before this window had read which accounts
+    /// there are.
+    accounts_unread: bool,
     /// The conversation listed first, and since when.
     top: Option<(CardId, std::time::Instant)>,
     /// Where the chat last picked opens, until it has.
@@ -446,9 +453,10 @@ impl Row {
 }
 
 /// How far beyond where it was opened the picker lists conversations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Reach {
     Worktree,
+    #[default]
     Project,
     Everywhere,
     /// What was never sent, wherever its chat ran. Offered only while there
@@ -470,8 +478,10 @@ impl Reach {
 }
 
 /// Where the picker was opened from: a project, and the worktree in it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(super) struct Scope {
+    #[serde(deserialize_with = "sidebar::known_or_default")]
     pub(super) reach: Reach,
     pub(super) project: String,
     /// The project's repository and worktrees, as configured and as their
@@ -480,7 +490,8 @@ pub(super) struct Scope {
     pub(super) worktree: Option<WorktreeScope>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(super) struct WorktreeScope {
     pub(super) label: String,
     pub(super) roots: Vec<PathBuf>,
@@ -1549,6 +1560,8 @@ impl Cagents {
         state.indexing = Some((0, 0));
         state.results.reset();
         state.selected = None;
+        state.returning = None;
+        state.accounts_unread = !self.account_ui.registry_ready;
         let generation = state.generation;
         state.cancel = Arc::default();
         let cancel = state.cancel.clone();
@@ -2609,6 +2622,7 @@ impl Cagents {
     fn resume_rows_changed(&mut self, selected: Option<Selection>) {
         let state = &mut self.resume_ui;
         let highlighted = state.selected_index();
+        let selected = selected.or_else(|| state.returned_choice());
         // Stable, so rows already listed keep their order among equals.
         state
             .rows
@@ -2628,6 +2642,9 @@ impl Cagents {
         state.selected = selected.and_then(|selection| {
             selection.position(state.visible.iter().map(|&index| &state.rows[index]))
         });
+        if state.selected.is_some() {
+            state.returning = None;
+        }
         if !state.query.trim().is_empty()
             && let Some(now) = state.selected
         {
@@ -2706,6 +2723,7 @@ impl Cagents {
         let state = &mut self.resume_ui;
         state.results.reset();
         state.selected = None;
+        state.returning = None;
         let (visible, counts) = resume_matches(
             &state.rows,
             &state.query,
