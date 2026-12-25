@@ -184,9 +184,10 @@ fn refusal(blocker: &Blocker) -> String {
             format!("{version} is too old to check what would be lost. Update Git, then try again.")
         }
         Blocker::RefStorage => {
-            "This repository stores its branches in Git's reftable format, which cagents can't \
-             hold still while deleting. The worktree and its branch are untouched. To delete \
-             the worktree, run git worktree remove in a terminal."
+            "This repository doesn't keep its branches in the usual files in its Git folder, for \
+             example because it uses Git's reftable format. cagents can't lock those while \
+             deleting, so nothing was deleted. To delete the worktree, run git worktree remove \
+             in a terminal."
                 .into()
         }
         Blocker::NotRegistered => "Git no longer lists this worktree.".into(),
@@ -274,16 +275,23 @@ pub struct Deleted {
 mod tests {
     use super::*;
 
-    /// The person can't tell from the worktree why it is refused.
+    /// The person can't tell from the worktree why it is refused. Other storage
+    /// than reftable is refused too, and a detached worktree has no branch, so
+    /// the words claim neither.
     #[test]
-    fn a_reftable_refusal_names_the_format_and_what_became_of_the_worktree() {
+    fn a_ref_storage_refusal_says_why_and_that_nothing_was_deleted() {
         for refusal in [
             refusal(&Blocker::RefStorage),
             Blocker::RefStorage.to_string(),
         ] {
-            for part in ["reftable format", "untouched", "git worktree remove"] {
+            for part in [
+                "for example because it uses Git's reftable format",
+                "nothing was deleted",
+                "git worktree remove",
+            ] {
                 assert!(refusal.contains(part), "{refusal}");
             }
+            assert!(!refusal.contains("and its branch"), "{refusal}");
         }
     }
 }
