@@ -3080,17 +3080,23 @@ impl Registry {
         decode(&record)
     }
 
+    /// The ID and state of [`Self::standing_agent_run`], without its record.
+    /// `None` where this version has no word for that state, as for
+    /// [`Self::latest_agent_run_state`].
     pub(crate) fn standing_agent_run_state(
         &self,
         agent: AgentId,
-    ) -> Result<(RunId, State), String> {
+    ) -> Result<Option<(RunId, State)>, String> {
         let (run, state): (String, String) =
             self.standing_agent_run_value(agent, "r.id, r.state", |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?;
+        let state = State::from_key(&state).ok_or("Stored agent run state is invalid");
+        let Some(state) = readable("agent_runs", &run, state) else {
+            return Ok(None);
+        };
         let run = run.parse().map_err(|_| "Stored agent run ID is invalid")?;
-        let state = State::from_key(&state).ok_or("Stored agent run state is invalid")?;
-        Ok((run, state))
+        Ok(Some((run, state)))
     }
 
     fn standing_agent_run_value<T>(
@@ -3851,8 +3857,8 @@ impl Registry {
                 } else {
                     end
                 };
-                let records = tx.prepare(&format!("SELECT r.record, ({UNSENT}) FROM agent_runs r WHERE r.agent = ?1 AND r.state IN ('accepted', 'running', 'waiting')"))
-                    .map_err(|e| e.to_string())?.query_map([agent.id.to_string()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))
+                let records = tx.prepare(&format!("SELECT r.record, ({UNSENT}), r.id FROM agent_runs r WHERE r.agent = ?1 AND r.state IN ('accepted', 'running', 'waiting')"))
+                    .map_err(|e| e.to_string())?.query_map([agent.id.to_string()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, String>(2)?)))
                     .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>).map_err(|e| e.to_string())?;
                 // A stop leaves unsent queued prompts for the resumed
                 // successor, unless it cut short the work they wait on: what
@@ -3860,10 +3866,15 @@ impl Registry {
                 // looked. Closing the agent withdraws them with everything else.
                 // A run a confirmed update stopped ended because of the
                 // update, so the prompts behind it still go after it.
+                // One that can't be read stays as it is, for the release that
+                // reads it, and what waits behind it goes on waiting.
                 let records = records
                     .into_iter()
-                    .map(|(record, unsent)| {
-                        let run: Run = decode(&record)?;
+                    .filter_map(|(record, unsent, id)| {
+                        let run: Run = readable("agent_runs", &id, decode(&record))?;
+                        Some((run, unsent))
+                    })
+                    .map(|(run, unsent)| {
                         let suspended = if unsent {
                             None
                         } else {
@@ -4498,7 +4509,8 @@ impl Registry {
     }
 
     /// Settles what the agent in `source` had been sent, whose process is gone
-    /// with no word of how any of it ended. Its unsent prompts stay queued.
+    /// with no word of how any of it ended. Its unsent prompts stay queued, and
+    /// a run that can't be read stays as it is.
     pub(in crate::host) fn settle_lost_agent_runs(
         &mut self,
         source: &HostedSession,
@@ -4512,19 +4524,20 @@ impl Registry {
         }) else {
             return Ok(());
         };
-        let records = self
-            .db
-            .prepare(&format!(
-                "SELECT r.record FROM agent_runs r WHERE r.agent = ?1
-                 AND r.state IN ('accepted', 'running', 'waiting') AND NOT ({UNSENT})"
-            ))
-            .map_err(|error| error.to_string())?
-            .query_map([agent.id.to_string()], |row| row.get::<_, String>(0))
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            .map_err(|error| error.to_string())?;
-        for record in records {
+        let runs: Vec<Run> = {
+            let mut query = self
+                .db
+                .prepare(&format!(
+                    "SELECT r.id, r.record FROM agent_runs r WHERE r.agent = ?1
+                     AND r.state IN ('accepted', 'running', 'waiting') AND NOT ({UNSENT})"
+                ))
+                .map_err(|error| error.to_string())?;
+            read_list("agent_runs", &mut query, [agent.id.to_string()])?
+                .collect::<Result<_, _>>()?
+        };
+        for run in runs {
             self.settle_lost_run(
-                &decode(&record)?,
+                &run,
                 false,
                 "The agent's process was lost without proof of this prompt's final outcome. Its effects may have occurred; inspect the conversation before sending more work.",
                 now_ms,

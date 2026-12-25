@@ -622,6 +622,56 @@ fn a_stopped_agent_says_which_command_was_cut_off() {
     assert!(lost(&person).is_empty());
 }
 
+/// A later release can leave a run in a state this one has no word for. Its
+/// agent keeps no other out of a list, and isn't told of as one that stopped.
+#[test]
+fn a_run_in_an_unknown_state_fails_no_list() {
+    if in_child("a_run_in_an_unknown_state_fails_no_list") {
+        return;
+    }
+    let (host, accepted, _) = run_and_stop(BootId::new("a-later-boot"), false);
+    let session = session_of(&host, accepted.agent.id);
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    let _writer = records_chats(&host, &root);
+    crate::host::unfinished::commands(&host, &session, &["Run host tests".into()]);
+    crate::host::unfinished::restored(&host);
+    let person = Authority::default();
+    let other = submit(
+        &host,
+        &person,
+        Submit {
+            name: None,
+            destination: Destination::New(accepted.agent.spec.clone()),
+            prompt: "Read the owned fixture".into(),
+            idempotency_key: "other".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, other.run.id).state, State::Succeeded);
+    let listed = || -> Vec<_> {
+        let Reply::Listed(agents) = process(&host, person.clone(), Operation::List).unwrap() else {
+            panic!("list reply")
+        };
+        agents.into_iter().map(|summary| summary.agent.id).collect()
+    };
+    let lost = || super::super::losses(&host, &person).unwrap().len();
+    assert_eq!(listed(), [other.agent.id, accepted.agent.id]);
+    assert_eq!(lost(), 1);
+    let changed = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute(
+            "UPDATE agent_runs SET state = 'later', record = json_set(record, '$.state', 'Later')
+             WHERE id = ?1",
+            [accepted.run.id.to_string()],
+        );
+    assert_eq!(changed.unwrap(), 1);
+    assert_eq!(listed(), [other.agent.id]);
+    assert_eq!(lost(), 0);
+}
+
 /// An agent no pane shows is listed in the scope it was placed in, and only
 /// while its session is the one its lineage last continued.
 #[test]
