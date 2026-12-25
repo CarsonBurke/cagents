@@ -1402,6 +1402,12 @@ unittest.main()
         self.adds_a_method(method, method, types="#[cfg(unix)]\nmod ask;\n#[cfg(windows)]\nmod open;\nstruct Chat;\n")
         self.assertEqual(self.run_land(), 0, self.output)
 
+    def test_a_file_git_takes_for_binary_is_read_too(self):
+        method = "impl Chat {\n    fn open_chat(&self) {}\n}\n"
+        self.adds_a_method(method + 'const END: &str = "\0";\n', method)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("defines the same name twice", self.output)
+
     def test_a_method_moved_to_another_file_lands(self):
         method = "impl Chat {\n    fn open_chat(&self) {}\n}\n"
         self.adds_a_method("fn unrelated() {}\n", method, types="struct Chat;\n\n" + method)

@@ -1170,7 +1170,7 @@ def defined_twice(root, tree, base):
     def files_by_name(crate, pattern):
         """The crate's files with a match of PATTERN, by the last word in the match."""
         found = collections.defaultdict(set)
-        for line in git(root, "grep", "-HoE", "--null", pattern, tree, "--", f"{crate}*.rs", check=False).stdout.splitlines():
+        for line in git(root, "grep", "-aHoE", "--null", pattern, tree, "--", f"{crate}*.rs", check=False).stdout.splitlines():
             path, _, match = line.partition("\0")
             found[re.findall(r"\w+", match)[-1]].add(path.partition(":")[2])
         return found
