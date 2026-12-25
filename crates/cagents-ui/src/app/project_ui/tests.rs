@@ -2340,6 +2340,50 @@ pub(in crate::app) fn deletable_app(
     (app, directory, project)
 }
 
+/// A chat that has yet to start would otherwise hold its worktree's deletion
+/// until its turn came, and then run in the folder being emptied.
+#[tokio::test]
+async fn deleting_a_worktree_gives_up_a_chat_that_has_yet_to_start_in_it() {
+    let _busy = super::super::chat_ui::take_every_slot_for_test();
+    let repository = PathBuf::from("/repo/.git");
+    let primary = SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None);
+    let linked = SidebarWorktree::from_durable(WorktreeId::new(), "/repo/linked".into(), None);
+    let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+    let target = app.project_target(project, Some(linked.id)).unwrap();
+    let session = crate::chat::fresh_session(
+        crate::agent::Provider::Claude,
+        TerminalId::new(),
+        "/repo/linked".into(),
+        &crate::account::Account::system(crate::agent::Provider::Claude),
+    )
+    .unwrap();
+    let mut card = crate::app::tests::terminal_card_state();
+    card.kind = CardKind::Chat(session.clone());
+    let chat = card.id;
+    Arc::make_mut(&mut app.durable).cards.push(card);
+    app.cards.insert(chat, CardRuntime::Loading);
+    let start = app.start_chat(chat, session, crate::chat::Intent::Restore, None, false);
+    assert!(app.chat_start_in_flight(chat));
+
+    let capture = app.capture_worktree_removal(&target);
+    app.project_ui.deletions.insert(
+        linked.id,
+        Deletion {
+            started_at: Instant::now(),
+            target: target.clone(),
+            consent: Answer::clean().consent(false).unwrap(),
+            failure: None,
+        },
+    );
+    drop(app.handle_project_action(Action::AwaitSessions(target, Box::new(capture))));
+    let answer = super::super::chat_ui::answer_for_test(start).await;
+    drop(app.update(answer));
+    assert!(
+        !app.chat_start_in_flight(chat),
+        "the deletion no longer waits for it"
+    );
+}
+
 #[test]
 fn shared_project_removal_wait_leaves_the_confirmation_intact() {
     let repository = PathBuf::from("/repo/.git");

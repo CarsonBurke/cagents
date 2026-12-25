@@ -4255,6 +4255,11 @@ impl Cagents {
         let initially_visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
         self.chat_ui.deferred_pane_resumes.remove(&card);
         self.chat_ui.completed_queues.remove(&card);
+        let (behind, turn) = if shared_attachment.is_some() {
+            (None, None)
+        } else {
+            self.line_up_chat(card, &session, intent).unzip()
+        };
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
             card,
@@ -4269,6 +4274,7 @@ impl Cagents {
                 resume_committed: false,
                 shared_attachment: shared_attachment.clone(),
                 reopening_admission: None,
+                behind,
             })),
         );
         let sender = self.chat_ui.sender.clone();
@@ -4276,7 +4282,22 @@ impl Cagents {
         cosmic::task::future(async move {
             let retired = Arc::new(Mutex::new(None));
             let collected = Arc::clone(&retired);
-            let result = tokio::task::spawn_blocking(move || {
+            let (slot, shown) = match turn {
+                None => (None, false),
+                Some(turn) => match turn.come().await {
+                    start_line::Come::Slot(slot) => (Some(slot), false),
+                    start_line::Come::LetThrough(because) => {
+                        (None, because == start_line::Because::Shown)
+                    }
+                    start_line::Come::GivenUp => {
+                        let failure = chat::StartFailure::retry(start_line::GIVEN_UP);
+                        let ready = Ready(Arc::new(Mutex::new(Some(Err(failure)))));
+                        return Message::ChatUi(Action::Ready(target, ready));
+                    }
+                },
+            };
+            let initially_visible = initially_visible || shown;
+            let start = tokio::task::spawn_blocking(move || {
                 // A panic in the provider handshake has to come back as a
                 // failed start. Unwinding here fails the blocking task; the
                 // UI thread then only sees a join error and can still draw.
@@ -4318,10 +4339,11 @@ impl Cagents {
                         })
                     },
                 )))
-            })
-            .await
-            .map_err(|error| chat::StartFailure::retry(error.to_string()))
-            .and_then(|result| result);
+            });
+            let result = start_line::answer(slot, start)
+                .await
+                .map_err(|error| chat::StartFailure::retry(error.to_string()))
+                .and_then(|result| result);
             let ready = Ready(Arc::new(Mutex::new(Some(result))));
             let retired = retired.lock().unwrap_or_else(|p| p.into_inner()).take();
             Message::ChatUi(match retired {
