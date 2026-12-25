@@ -32,6 +32,10 @@ pub use unread::Unread;
 const ASKS_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long pages are read on for such a reader, unless they ask again.
 const READ_AHEAD: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long pages wait once the window a reader moved to was built. A page
+/// moves every index, so a reader whose index was already behind needs the
+/// ones they are shown to hold until they have asked again.
+const SEEK_SETTLES: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Outcome of applying a transcript pagination command against the cached store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,6 +397,11 @@ pub struct Store {
     /// Until when the provider's earlier pages are read one after another,
     /// for a search or for a reader on the way back.
     read_on_until: Option<std::time::Instant>,
+    /// A reader moved the window to an item, and it has not been built since.
+    seeking: bool,
+    /// Until when the window last built for such a reader keeps its place in
+    /// the conversation ([`SEEK_SETTLES`]).
+    settles_until: Option<std::time::Instant>,
     /// When a reader last came to the oldest cached item.
     asked_provider: Option<std::time::Instant>,
     /// Whether the provider answers a request for a page later, as Codex
@@ -924,6 +933,8 @@ impl Store {
                 cached_earlier: false,
                 provider_earlier: false,
                 read_on_until: None,
+                seeking: false,
+                settles_until: None,
                 asked_provider: None,
                 answers_later: false,
                 provider_unfetched: None,
@@ -2616,6 +2627,9 @@ impl Store {
     pub fn earlier(&mut self) -> Result<PageResult, String> {
         let page = self.earlier_page()?;
         let now = std::time::Instant::now();
+        // They have seen where the window went, and go on from there.
+        self.seeking = false;
+        self.settles_until = None;
         let on_the_way = if page == PageResult::AskProvider {
             self.asked_provider
                 .replace(now)
@@ -2730,9 +2744,13 @@ impl Store {
             .read_on_until
             .max(Some(std::time::Instant::now() + time));
     }
+    /// Whether pages are read on now. They wait for a reader who has just
+    /// moved the window to be shown where it went.
     fn reading_on(&self) -> bool {
-        self.read_on_until
-            .is_some_and(|until| std::time::Instant::now() < until)
+        let now = std::time::Instant::now();
+        !self.seeking
+            && self.settles_until.is_none_or(|until| until <= now)
+            && self.read_on_until.is_some_and(|until| now < until)
     }
     /// Whether [`Store::fill`] would ask for a page now.
     pub(super) fn wants_fill(&self) -> bool {
@@ -2861,6 +2879,11 @@ impl Store {
             (WINDOW_BYTES / 4).min(WINDOW_BYTES.saturating_sub(row)),
         )?;
         self.forward = Some((before.1.unwrap_or(ordinal), 0));
+        // A page read before this window is shown would put other items at
+        // its indexes. The reader's next request reads on from there, and a
+        // search does once the window has settled.
+        self.read_on_until = None;
+        self.seeking = true;
         self.end = None;
         self.slide = None;
         self.paging = false;
@@ -3483,6 +3506,9 @@ impl Store {
         self.presented_cursors = cursors;
         previous.clear();
         self.dirty = false;
+        if std::mem::take(&mut self.seeking) {
+            self.settles_until = Some(std::time::Instant::now() + SEEK_SETTLES);
+        }
         self.paging = false;
         self.slide = None;
         self.changed = Some(Default::default());

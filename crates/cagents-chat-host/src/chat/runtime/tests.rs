@@ -4574,7 +4574,7 @@ fn pages_follow_one_another_for_find_and_for_a_reader_going_back() {
         let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
         // From here on nothing reads the window except to go back.
         if finds {
-            let request = crate::chat::find::Request {
+            let mut request = crate::chat::find::Request {
                 chat: crate::model::TerminalId::new(),
                 query: "nowhere".into(),
                 from: crate::chat::find::Start::Newest,
@@ -4585,7 +4585,14 @@ fn pages_follow_one_another_for_find_and_for_a_reader_going_back() {
                 words: false,
                 message: None,
             };
-            while handle.find(&request).unwrap().earlier != crate::chat::find::Earlier::None {
+            loop {
+                let found = handle.find(&request).unwrap();
+                if !found.done {
+                    // It ran out of time, and says nothing of earlier pages.
+                    request.from = crate::chat::find::Start::Before(found.next);
+                } else if found.earlier == crate::chat::find::Earlier::None {
+                    break;
+                }
                 assert!(
                     Instant::now() < deadline,
                     "the search never reached the start"
@@ -4596,9 +4603,12 @@ fn pages_follow_one_another_for_find_and_for_a_reader_going_back() {
             assert_eq!(asked.load(Ordering::SeqCst), TOTAL / PAGE - 1);
         } else {
             let filled = asked.load(Ordering::SeqCst);
-            for _ in 0..2 {
+            for _ in 0..3 {
                 handle.command(Command::Seek { index: 0 }).unwrap();
-                handle.snapshot(None).unwrap();
+                // The pages being read on do not get in before the window
+                // that answers it, or the reader is never shown the start.
+                handle.check_update_readiness().unwrap();
+                assert_eq!(handle.snapshot(None).unwrap().history.before, 0);
                 handle.command(Command::LoadEarlier).unwrap();
             }
             while asked.load(Ordering::SeqCst) < filled + 10 {

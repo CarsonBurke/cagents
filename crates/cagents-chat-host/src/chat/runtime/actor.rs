@@ -182,8 +182,14 @@ impl Actor {
                 return Err("History reader attempted a provider write".into());
             }
             self.retry_receipts();
-            if self.dirty && self.visible.load(Ordering::Acquire) {
+            // Pages read on follow one another faster than a window is worth
+            // drawing for.
+            if self.dirty
+                && self.visible.load(Ordering::Acquire)
+                && (!self.reads_on || self.last_present.elapsed() >= PRESENT_INTERVAL)
+            {
                 self.dirty = false;
+                self.last_present = Instant::now();
                 (self.notify)(Update::Presentation);
             }
             self.publish_resident_metadata();
@@ -1771,10 +1777,12 @@ impl Actor {
     ///
     /// While pages are read on, as many as fit in [`READ_ON_SLICE`]: what the
     /// provider says and what people do is attended to between two slices.
+    /// Only one page while a message from the provider is arriving, a piece of
+    /// which is read between slices.
     pub(super) fn fill_history(&mut self) -> Result<(), String> {
         let started = Instant::now();
         while self.fill_page()? {
-            if started.elapsed() >= READ_ON_SLICE {
+            if started.elapsed() >= READ_ON_SLICE || !self.output.is_empty() {
                 self.reads_on = true;
                 break;
             }

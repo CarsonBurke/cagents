@@ -623,6 +623,7 @@ fn quote(
 
 #[cfg(test)]
 mod tests {
+    use super::super::PageResult;
     use super::*;
     use crate::chat::{Event, Phase, Role, ToolStatus};
 
@@ -1164,6 +1165,47 @@ mod tests {
             store.read_on_until = None;
             assert!(!store.wants_fill());
         }
+    }
+
+    /// An index says where an item is until an earlier page arrives, so none
+    /// does between a reader's move and the window that answers it.
+    #[test]
+    fn a_reader_who_moves_is_shown_where_before_pages_are_read_on() {
+        let items: Vec<_> = (0..super::super::WINDOW_ITEMS * 3)
+            .map(|index| text(&format!("item-{index}"), "word"))
+            .collect();
+        let mut store = store(items, true);
+        store.window().unwrap();
+        assert_eq!(store.earlier_for_find(true, false), Earlier::Loading);
+        assert!(store.wants_fill());
+
+        store.seek(0).unwrap();
+        assert!(!store.wants_fill());
+        // The search asks again before the window is shown.
+        assert_eq!(store.earlier_for_find(true, false), Earlier::Loading);
+        assert!(!store.wants_fill());
+        let shown = store.window().unwrap();
+        assert_eq!(shown.items[0].id, "item-0");
+        assert_eq!(shown.history.before, 0);
+        store.settles_until = Some(Instant::now() + LEASE);
+        assert!(!store.wants_fill(), "the reader may have to correct it");
+        store.settles_until = Some(Instant::now());
+        assert!(store.wants_fill(), "the search goes on");
+
+        // A reader who goes on from there has seen it.
+        store.seek(0).unwrap();
+        store.window().unwrap();
+        for _ in 0..2 {
+            assert_eq!(store.earlier().unwrap(), PageResult::AskProvider);
+        }
+        store
+            .apply(Event::History {
+                items: vec![text("before", "word")],
+                has_earlier: true,
+                unfetched: None,
+            })
+            .unwrap();
+        assert!(store.wants_fill());
     }
 
     #[test]
