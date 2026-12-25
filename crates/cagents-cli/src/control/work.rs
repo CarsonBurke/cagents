@@ -707,15 +707,9 @@ fn remove(
     else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
-    let mut human = removed_human(&removed, &plan.inspection.verdict);
-    // With --yes at once, nobody has seen the plan.
-    if let Some(stashed) = judgement.as_ref().and_then(Judgement::stashed) {
-        human.push('\n');
-        human.push_str(&super::format::plain(&stashed));
-    }
     Ok(CommandOutput {
         command: "work.rm",
-        human,
+        human: removed_human(&removed, &plan.inspection.verdict, judgement.as_ref()),
         data: json!({ "plan": plan, "judgement": judgement, "removed": removed }),
     })
 }
@@ -806,7 +800,15 @@ fn plan_human(plan: &RemovalPlan, judgement: Option<&Judgement>) -> String {
     ];
     match judgement.map(Judgement::reasons) {
         Some(reasons) if reasons.is_empty() => {
-            if inspection.verdict == Verdict::Landed && inspection.branch.is_some() {
+            // One that landed on itself, as the default branch does on its
+            // remote, stays.
+            let goes = inspection.branch.as_deref().is_some_and(|branch| {
+                inspection
+                    .landed_in
+                    .as_deref()
+                    .is_none_or(|landed| !cagents::repository::is_ref_of_branch(landed, branch))
+            });
+            if inspection.verdict == Verdict::Landed && goes {
                 lines.push("Its branch may go too.".into());
             }
         }
@@ -874,7 +876,7 @@ fn plan_human(plan: &RemovalPlan, judgement: Option<&Judgement>) -> String {
 /// What a removal did to a worktree of which its plan gave this `verdict`. The
 /// snapshot is in that device's repository alone, so the command to restore it
 /// names the device.
-fn removed_human(removed: &Removed, verdict: &Verdict) -> String {
+fn removed_human(removed: &Removed, verdict: &Verdict, judgement: Option<&Judgement>) -> String {
     let mut lines = vec![format!("Removed {}", removed.path.display())];
     if let Some(snapshot) = &removed.snapshot {
         let refname = &snapshot.refname;
@@ -898,6 +900,20 @@ fn removed_human(removed: &Removed, verdict: &Verdict) -> String {
             "The branch was kept: {}",
             super::format::plain(error)
         ));
+    }
+    // With --yes at once, nobody has seen the plan.
+    let deleted = removed.deleted_branch.is_some();
+    match judgement {
+        Some(judgement) => {
+            let said = if deleted {
+                judgement.reasons()
+            } else {
+                judgement.stashed().into_iter().collect()
+            };
+            lines.extend(said.iter().map(|reason| super::format::plain(reason)));
+        }
+        None if deleted => lines.push(UNJUDGED.into()),
+        None => {}
     }
     lines.join("\n")
 }

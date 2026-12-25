@@ -185,11 +185,12 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   uncommitted changes or a checked-out commit on no branch. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
   the branch's work is also somewhere else, and ticks it when its pull request
-  has merged into the default branch. It stays unticked, with the reason beneath
+  has merged into the default branch. It stays unticked, with the reasons beneath
   it, while changes are stashed on the branch, when the work landed in another
-  branch, and while an open pull request merges into it; you can still tick it.
-  A background service older than the window can't tell, so then it stays
-  unticked too. You can press **Delete worktree** while the check runs: the
+  branch, while an open pull request merges into it, and when pull requests
+  couldn't be read; you can still tick it. A background service older than the
+  window can't tell, so then it stays unticked too. A tick of yours is dropped if
+  a new reason turns up before the branch is gone. You can press **Delete worktree** while the check runs: the
   worktree is then deleted only if there is nothing to tell you, and otherwise
   the dialog shows what it found and waits for another press. The primary
   worktree cannot be deleted, nor one locked with `git worktree lock`; a lock
@@ -1411,8 +1412,9 @@ judges what removal would lose:
 
 The plan also says when changes were stashed on the branch, when the work landed
 in a branch other than the default one, and when an open pull request merges into
-the branch. None of these stops the removal of a worktree you name;
-[`--landed`](#remove-every-landed-worktree) keeps the worktree for the first two.
+the branch or pull requests couldn't be read. None of these stops the removal of a
+worktree you name; [`--landed`](#remove-every-landed-worktree) keeps the worktree
+for the first two.
 
 Ignored files, such as `node_modules` and `.env`, are always deleted with the
 worktree; the plan lists them. A snapshot cannot keep files that a clean

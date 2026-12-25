@@ -417,6 +417,43 @@ fn one_judgement_covers_a_plan_and_a_clearing() {
     assert_eq!(git(repository, &["rev-parse", "refs/heads/landed"]), head);
 }
 
+/// Without GitHub's word a branch may still be merged into, which is said. Who
+/// asks for it to go, as somebody without `gh` has to, is obeyed.
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn unread_pull_requests_are_named_but_hold_no_branch() {
+    let Some(root) = isolated("unread_pull_requests_are_named_but_hold_no_branch") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let handle = fixture.service.handle();
+    fixture.refresh();
+    fixture.await_poll();
+    let judged = || {
+        handle
+            .judged_removal_plan(&fixture.host, &Scope::All, "landed", false)
+            .unwrap()
+    };
+    // Not on GitHub, there are none to read.
+    assert_eq!(judged().1.unread, None);
+    handle
+        .shared()
+        .projects
+        .get_mut(&fixture.repository)
+        .unwrap()
+        .forge = crate::work::Forge::Unavailable {
+        reason: "gh is not signed in".into(),
+    };
+    let (plan, judgement) = judged();
+    assert_eq!(judgement.reasons(), ["Its pull requests couldn't be read."]);
+    let token = plan.inspection.token.unwrap();
+    let removed = fixture
+        .remove("landed", &token, Keep::Nothing, true)
+        .unwrap();
+    assert_eq!(removed.branch_error, None);
+    assert_eq!(removed.deleted_branch.as_deref(), Some("landed"));
+}
+
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
 fn work_that_landed_in_a_fork_alone_stays() {

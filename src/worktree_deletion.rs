@@ -90,6 +90,8 @@ pub struct Judgement {
     pub elsewhere: Option<String>,
     /// An open pull request that merges into the worktree's branch.
     pub base_of: Option<u64>,
+    /// Why there may be such a pull request that nobody knows of.
+    pub unread: Option<String>,
     /// The ignored folders tools fill again, as this project lists them.
     /// `None` when its list can't be read, so none may be passed over.
     pub disposable: Option<Vec<String>>,
@@ -106,6 +108,7 @@ impl Judgement {
             self.stash.as_deref(),
             self.elsewhere.as_deref(),
             base_of.as_deref(),
+            self.unread.as_deref(),
         ]
         .into_iter()
         .flatten()
@@ -119,13 +122,17 @@ impl Judgement {
     }
 }
 
+/// One line, so what Git said of an error is cut short; the field has it all.
 fn sentence(reason: &str) -> String {
-    let mut characters = reason.trim_end_matches('.').chars();
+    const LIMIT: usize = 120;
+    let reason = crate::chat::unfinished::one_line(reason, LIMIT);
+    let mut characters = reason.trim_end_matches(['.', '…']).chars();
+    let end = if reason.ends_with('…') { '…' } else { '.' };
     characters.next().map_or_else(String::new, |first| {
         first
             .to_uppercase()
             .chain(characters)
-            .chain(['.'])
+            .chain([end])
             .collect()
     })
 }

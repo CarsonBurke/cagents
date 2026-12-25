@@ -90,6 +90,19 @@ pub enum Consent {
     Device(Option<Box<CheckoutIdentity>>),
 }
 
+impl Consent {
+    /// Whether the branch goes with the worktree.
+    pub(super) fn deletes_branch(&self) -> bool {
+        matches!(
+            self,
+            Self::Review {
+                delete_branch: true,
+                ..
+            }
+        )
+    }
+}
+
 impl Answer {
     pub(super) fn unknown(error: &str) -> Self {
         Self::Refused(format!(
@@ -401,6 +414,9 @@ const OUTDATED_SERVICE: &str = "cagents' background service is older than this w
 /// What a review by a service from before [`Judgement`] leaves out.
 const UNJUDGED: &str = "cagents' background service is older than this window, so it didn't look \
      for stashed changes or for pull requests into the branch.";
+/// The same where the branch stays anyway.
+pub(super) const STASH_UNJUDGED: &str = "cagents' background service is older than this window, \
+     so it didn't look for stashed changes.";
 
 /// Deletes the worktree on the person's `consent`. Blocks.
 pub(super) fn delete(subject: &Subject, consent: &Consent) -> Result<Done, Failure> {
@@ -582,9 +598,10 @@ pub(super) fn nothing_to_show(answer: &Answer) -> bool {
         judgement:
             Some(Judgement {
                 stash: None,
-                // Both are about a branch that could go.
+                // These are about a branch that could go.
                 elsewhere: _,
                 base_of: _,
+                unread: _,
                 disposable: _,
             }),
     } = &**review
@@ -624,16 +641,22 @@ pub(super) fn nothing_to_show(answer: &Answer) -> bool {
 pub(super) fn deletes_branch_by_default(review: &Review) -> bool {
     review.merged_pull_request.is_some()
         && landed_branch(review).is_some()
-        && branch_doubt(review).is_none()
+        && branch_doubts(review).is_empty()
 }
 
-/// What speaks for keeping a branch that could go, in one line. Only a person
+/// What speaks for keeping a branch that could go, a line each. Only a person
 /// who saw it may tick such a branch.
-pub(super) fn branch_doubt(review: &Review) -> Option<String> {
+pub(super) fn branch_doubts(review: &Review) -> Vec<String> {
     match &review.judgement {
-        Some(judgement) => judgement.reasons().into_iter().next(),
-        None => Some(UNJUDGED.to_owned()),
+        Some(judgement) => judgement.reasons(),
+        None => vec![UNJUDGED.to_owned()],
     }
+}
+
+/// Whether the service that made `review` is from before [`Judgement`]. One
+/// of a folder that is gone never has any.
+pub(super) fn unjudged(review: &Review) -> bool {
+    review.judgement.is_none() && review.inspection().is_some()
 }
 
 /// The ignored folders that tools fill again, as the project lists them. None
@@ -766,10 +789,8 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
             branch_offered: true
         }
     ) {
-        said.kept.extend(match &review.judgement {
-            Some(judgement) => judgement.stashed(),
-            None => Some(UNJUDGED.to_owned()),
-        });
+        said.kept
+            .extend(review.judgement.as_ref().and_then(Judgement::stashed));
     }
     let names = |all: &[String]| named(&all.iter().map(String::as_str).collect::<Vec<_>>(), 0);
     match inspection.nested.as_slice() {
@@ -853,7 +874,7 @@ fn short_ref(name: &str) -> &str {
 /// group's list says it of each.
 pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) -> Consequences {
     let (mut saved, mut unpushed, mut ignored, mut missing) = (0, 0, 0, 0);
-    let (mut stashed, mut unjudged) = (0, false);
+    let mut stashed = 0;
     for review in reviews {
         let Some(inspection) = review.inspection() else {
             missing += 1;
@@ -867,10 +888,12 @@ pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) 
                 && review.unpushed.is_some_and(|commits| commits > 0),
         );
         ignored += usize::from(notable_ignored(inspection, disposable(review)).is_some());
-        match &review.judgement {
-            Some(judgement) => stashed += usize::from(judgement.stash.is_some()),
-            None => unjudged = true,
-        }
+        stashed += usize::from(
+            review
+                .judgement
+                .as_ref()
+                .is_some_and(|judgement| judgement.stash.is_some()),
+        );
     }
     let has = |n: usize, what: &str| {
         format!(
@@ -917,9 +940,6 @@ pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) 
             "{}, named above.",
             has(stashed, "a stash to check")
         ));
-    }
-    if unjudged {
-        said.kept.push(UNJUDGED.to_owned());
     }
     said
 }

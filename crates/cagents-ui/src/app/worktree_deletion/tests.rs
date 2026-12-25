@@ -142,21 +142,20 @@ fn judged(
     })
 }
 
-/// Whatever speaks for the branch leaves it unticked and is said once: beside
-/// the tick, or else with what stays.
+/// Whatever speaks for the branch leaves it unticked and is said beside the
+/// tick, a line each. Only the stash matters where the branch stays anyway.
 #[test]
 fn a_branch_somebody_may_miss_is_not_ticked() {
     const STASHED: &str = "It has changes stashed on its branch.";
-    let stash = || Some("it has changes stashed on its branch".to_owned());
-    for (judgement, doubt, alone) in [
-        (Some(Judgement::default()), None, None),
+    for (judgement, doubts, alone) in [
+        (Some(Judgement::default()), vec![], None),
         (
             Some(Judgement {
-                stash: stash(),
+                stash: Some("it has changes stashed on its branch".into()),
                 base_of: Some(13),
                 ..Judgement::default()
             }),
-            Some(STASHED),
+            vec![STASHED, "Open pull request #13 merges into its branch."],
             Some(STASHED),
         ),
         (
@@ -164,24 +163,24 @@ fn a_branch_somebody_may_miss_is_not_ticked() {
                 elsewhere: Some("it landed in origin/part-1, not in the default branch".into()),
                 ..Judgement::default()
             }),
-            Some("It landed in origin/part-1, not in the default branch."),
+            vec!["It landed in origin/part-1, not in the default branch."],
             None,
         ),
         (
             Some(Judgement {
-                base_of: Some(13),
+                unread: Some("its pull requests couldn't be read".into()),
                 ..Judgement::default()
             }),
-            Some("Open pull request #13 merges into its branch."),
+            vec!["Its pull requests couldn't be read."],
             None,
         ),
         // A service that didn't look may not tick it either.
-        (None, Some(UNJUDGED), Some(UNJUDGED)),
+        (None, vec![UNJUDGED], None),
     ] {
         let merged = judged(judgement.clone(), |_, _| {});
         assert_eq!(landed_branch(&merged), Some("feature"));
-        assert_eq!(deletes_branch_by_default(&merged), doubt.is_none());
-        assert_eq!(branch_doubt(&merged).as_deref(), doubt);
+        assert_eq!(deletes_branch_by_default(&merged), doubts.is_empty());
+        assert_eq!(branch_doubts(&merged), doubts);
         let kept = |review: &Review, branch_offered| {
             consequences(review, Telling::Alone { branch_offered }).kept
         };
@@ -197,11 +196,27 @@ fn a_branch_somebody_may_miss_is_not_ticked() {
         assert_eq!(kept(&own, false), said);
         assert_eq!(consequences(&own, Telling::Listed).kept, said);
         // A Delete pressed early waits until that was read.
-        assert_eq!(
-            nothing_to_show(&Answer::Reviewed(Arc::new(own))),
-            alone.is_none()
-        );
+        let unread = alone.is_some() || unjudged(&own);
+        assert_eq!(nothing_to_show(&Answer::Reviewed(Arc::new(own))), !unread);
     }
+}
+
+/// What Git said of an error doesn't fill the dialog.
+#[test]
+fn a_doubt_takes_one_short_line() {
+    let review = judged(
+        Some(Judgement {
+            stash: Some(format!(
+                "the stash can't be read: fatal: a\nhint: {}",
+                "b".repeat(500)
+            )),
+            ..Judgement::default()
+        }),
+        |_, _| {},
+    );
+    let doubts = branch_doubts(&review);
+    assert!(doubts[0].starts_with("The stash can't be read: fatal: a hint: b"));
+    assert!(doubts[0].ends_with("b…") && doubts[0].chars().count() <= 121);
 }
 
 /// The project says which ignored folders tools fill again. Without its word,
@@ -945,10 +960,7 @@ fn a_group_totals_what_each_member_loses() {
             judged(None, |_, _| {})
         ])
         .kept,
-        [
-            "1 of these worktrees has a stash to check, named above.",
-            UNJUDGED
-        ]
+        ["1 of these worktrees has a stash to check, named above."]
     );
     assert_eq!(
         total(&[missing.clone(), missing.clone()]).lost,

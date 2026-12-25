@@ -778,11 +778,13 @@ fn a_review_says_what_is_stashed_and_which_ignored_folders_matter() {
     use crate::control::ControlClient;
     isolated(|fixture| {
         const LIST: &str = "cagents.cleanupDisposableDirectories";
+        // This daemon has no Work board, which reads pull requests.
+        const UNREAD: &str = "Its pull requests couldn't be read.";
         std::fs::write(fixture.worktree.join("tracked"), "one\n").unwrap();
         git(&fixture.worktree, &["add", "."]);
         git(&fixture.worktree, &["commit", "-q", "-m", "tracked"]);
         let judgement = fixture.review().judgement.unwrap();
-        assert_eq!(judgement.reasons(), Vec::<String>::new());
+        assert_eq!(judgement.reasons(), [UNREAD]);
         assert!(judgement.disposable.unwrap().contains(&"target".to_owned()));
 
         std::fs::write(fixture.worktree.join("tracked"), "two\n").unwrap();
@@ -799,7 +801,7 @@ fn a_review_says_what_is_stashed_and_which_ignored_folders_matter() {
         let judgement = review.judgement.clone().unwrap();
         assert_eq!(
             judgement.reasons(),
-            ["It has changes stashed on its branch."]
+            ["It has changes stashed on its branch.", UNREAD]
         );
         assert_eq!(judgement.disposable, Some(vec!["out".to_owned()]));
         // A window from before it gets the review it knows.

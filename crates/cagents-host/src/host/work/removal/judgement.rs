@@ -2,7 +2,7 @@
 //! default branch, whether something waits in the stash, whether the branch is
 //! still merged into, and which ignored folders matter. The dialog, `cagents
 //! work rm` and the automatic deletion all go by these.
-use super::{analysis, forge::Snapshot, landing};
+use super::{PullRequests, analysis, landing};
 use crate::{
     repository::{CancellationToken, RepositoryService},
     worktree_content::Inspection,
@@ -10,13 +10,18 @@ use crate::{
 };
 
 /// Judges what `inspection` found, with the project's pull requests as last
-/// read. What can't be read counts against the branch.
+/// read. What can't be read is a reason of its own to keep the branch, unless
+/// somebody asks for it to go.
 pub(super) fn judge(
-    snapshot: Option<&Snapshot>,
+    pull_requests: &PullRequests,
     inspection: &Inspection,
     cancellation: &CancellationToken,
 ) -> Judgement {
     let repository = RepositoryService::system("git");
+    let snapshot = pull_requests
+        .as_ref()
+        .ok()
+        .and_then(|snapshot| snapshot.as_deref());
     Judgement {
         stash: stashed(&repository, inspection, cancellation),
         elsewhere: landing::elsewhere(snapshot, inspection, cancellation)
@@ -24,6 +29,11 @@ pub(super) fn judge(
         base_of: snapshot
             .zip(inspection.branch.as_deref())
             .and_then(|(snapshot, branch)| snapshot.merging_into(branch)),
+        unread: inspection
+            .branch
+            .as_ref()
+            .and(pull_requests.as_ref().err())
+            .map(|unread| (*unread).to_owned()),
         disposable: repository
             .disposable_ignored_directories(&inspection.path, cancellation)
             .inspect_err(|error| {

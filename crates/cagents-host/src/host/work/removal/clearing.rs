@@ -43,7 +43,7 @@ impl Handle {
         let plan = subject.plan(inspection);
         let repository = RepositoryService::system("git");
         let now_ms = crate::chat::now_ms().unwrap_or_default();
-        let snapshot = self.forge_snapshot(&plan.project);
+        let snapshot = self.forge_snapshot(&plan.project).ok().flatten();
         let stays = landing::elsewhere(snapshot.as_deref(), &plan.inspection, cancellation)?
             .or_else(|| loses(&plan))
             .map(Stays::Lasting)

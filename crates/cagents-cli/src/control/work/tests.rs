@@ -979,7 +979,10 @@ fn a_removal_says_where_its_snapshot_can_be_restored() {
              {held} in {SNAPSHOT}; bring the worktree back with `{} work restore 1`",
             super::super::format::program()
         );
-        assert_eq!(removed_human(&removed("/repo/.git"), &verdict), restore);
+        assert_eq!(
+            removed_human(&removed("/repo/.git"), &verdict, None),
+            restore
+        );
     }
 }
 
@@ -987,7 +990,7 @@ fn a_removal_says_where_its_snapshot_can_be_restored() {
 /// and a daemon that can't tell isn't taken for one that found nothing.
 #[test]
 fn a_plan_says_what_speaks_for_the_branch() {
-    let plan = RemovalPlan {
+    let mut plan = RemovalPlan {
         project: "/repo/.git".into(),
         project_name: "repo".into(),
         item: "fix/login".into(),
@@ -1009,29 +1012,67 @@ fn a_plan_says_what_speaks_for_the_branch() {
         },
         merged_pull_request: None,
     };
-    let said = |judgement: Option<&Judgement>| {
-        let human = plan_human(&plan, judgement);
+    let said = |plan: &RemovalPlan, judgement: Option<&Judgement>| {
+        let human = plan_human(plan, judgement);
         human.lines().skip(2).map(str::to_owned).collect::<Vec<_>>()
     };
     assert_eq!(
-        said(Some(&Judgement::default())),
+        said(&plan, Some(&Judgement::default())),
         ["Its branch may go too."]
     );
     let judgement = Judgement {
         stash: Some("it has changes stashed on its branch".into()),
         elsewhere: Some("it landed in origin/part-1, not in the default branch".into()),
         base_of: Some(13),
+        unread: Some("its pull requests couldn't be read".into()),
         disposable: None,
     };
     assert_eq!(
-        said(Some(&judgement)),
+        said(&plan, Some(&judgement)),
         [
             "It has changes stashed on its branch.",
             "It landed in origin/part-1, not in the default branch.",
             "Open pull request #13 merges into its branch.",
+            "Its pull requests couldn't be read.",
         ]
     );
-    assert_eq!(said(None), [UNJUDGED]);
+    assert_eq!(said(&plan, None), [UNJUDGED]);
+
+    // The default branch, landed on its own remote, always stays.
+    plan.inspection.branch = Some("main".into());
+    plan.inspection.landed_in = Some("refs/remotes/origin/main".into());
+    assert!(said(&plan, Some(&Judgement::default())).is_empty());
+}
+
+/// Nobody has read the plan of a removal with `--yes`, so the answer repeats
+/// what it said of the stash, and of a branch that went.
+#[test]
+fn a_removal_repeats_what_spoke_for_the_branch() {
+    let judgement = Judgement {
+        stash: Some("it has changes stashed on its branch".into()),
+        unread: Some("its pull requests couldn't be read".into()),
+        ..Judgement::default()
+    };
+    let said = |deleted: Option<&str>, judgement: Option<&Judgement>| {
+        let removed = Removed {
+            project: "/repo/.git".into(),
+            path: "/repo/.worktrees/login".into(),
+            snapshot: None,
+            deleted_branch: deleted.map(Into::into),
+            branch_error: None,
+        };
+        let human = removed_human(&removed, &Verdict::Landed, judgement);
+        human.lines().skip(1).map(str::to_owned).collect::<Vec<_>>()
+    };
+    const STASHED: &str = "It has changes stashed on its branch.";
+    const DELETED: &str = "Deleted branch fix/login";
+    assert_eq!(said(None, Some(&judgement)), [STASHED]);
+    assert_eq!(
+        said(Some("fix/login"), Some(&judgement)),
+        [DELETED, STASHED, "Its pull requests couldn't be read."]
+    );
+    assert!(said(None, None).is_empty());
+    assert_eq!(said(Some("fix/login"), None), [DELETED, UNJUDGED]);
 }
 
 #[test]

@@ -5850,6 +5850,7 @@ mod tests {
             stash: Some("stashed".into()),
             elsewhere: Some("elsewhere".into()),
             base_of: Some(13),
+            unread: Some("unread".into()),
             disposable: Some(vec!["target".into()]),
         };
         let requests = [

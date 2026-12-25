@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::{
-    CancellationToken, ContentError, DISCARDING, abandoned_in, analysis, branch, forget_in,
+    CancellationToken, ContentError, DISCARDING, UNREAD, abandoned_in, analysis, branch, forget_in,
     judgement, restore,
 };
 use crate::{
@@ -252,15 +252,11 @@ pub(in crate::host) fn review(
     };
     let judgement = match &content {
         Content::Inspected(inspection) => {
-            let snapshot = host
+            let pull_requests = host
                 .services()
                 .work()
-                .and_then(|work| work.forge_snapshot(repository));
-            Some(judgement::judge(
-                snapshot.as_deref(),
-                inspection,
-                cancellation,
-            ))
+                .map_or(Err(UNREAD), |work| work.forge_snapshot(repository));
+            Some(judgement::judge(&pull_requests, inspection, cancellation))
         }
         Content::Missing { .. } | Content::Disconnected { .. } => None,
     };

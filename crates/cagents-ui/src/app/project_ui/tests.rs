@@ -1751,6 +1751,7 @@ fn worktree_deletion_transport_failure_stays_visible_and_retryable() {
             target: target.clone(),
             started_at: Instant::now(),
             consent: Answer::clean().consent(false).unwrap(),
+            branch_choice: None,
             failure: None,
         },
     );
@@ -1785,6 +1786,7 @@ fn a_worktree_delete_waiting_on_sessions_releases_only_its_original_attempt() {
                 started_at,
                 target: target.clone(),
                 consent: Answer::clean().consent(false).unwrap(),
+                branch_choice: None,
                 failure: None,
             },
         );
@@ -1834,6 +1836,7 @@ fn a_held_worktree_delete_refused_for_a_changed_workspace_asks_again() {
             started_at: Instant::now(),
             target: target.clone(),
             consent: Answer::clean().consent(false).unwrap(),
+            branch_choice: None,
             failure: None,
         },
     );
@@ -1865,7 +1868,7 @@ fn a_new_pane_requires_confirmation_even_if_a_held_deletion_was_also_blocked() {
     let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
     app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
     let target = app.project_target(project, Some(linked.id)).unwrap();
-    drop(app.start_worktree_deletion(target, Answer::clean().consent(false).unwrap()));
+    drop(app.start_worktree_deletion(target, Answer::clean().consent(false).unwrap(), None));
 
     let pane = CardId::new();
     let url = "https://example.test".parse::<url::Url>().unwrap();
@@ -2422,6 +2425,20 @@ fn a_question_totals_only_a_list_too_long_to_show_whole() {
             .len(),
         1
     );
+
+    // That the service didn't look for a stash is said once, by either.
+    let Answer::Reviewed(review) = &mut landed else {
+        unreachable!()
+    };
+    Arc::make_mut(review).judgement = None;
+    for id in &ids {
+        app.project_ui.answer_deletion_check(*id, landed.clone());
+    }
+    let rows = |count: usize| {
+        app.listed_worktree_deletion_rows(&listed[..count], count)
+            .len()
+    };
+    assert_eq!((rows(LISTED_WHOLE), rows(listed.len())), (1, 2));
 }
 
 /// What blocked a deletion can end while its dialog is open, which then asks
@@ -2973,6 +2990,7 @@ fn stalled_worktree_deletion_becomes_retryable() {
             target: target.clone(),
             started_at: Instant::now() - Duration::from_secs(46),
             consent: Answer::clean().consent(false).unwrap(),
+            branch_choice: None,
             failure: None,
         },
     );
@@ -4561,48 +4579,95 @@ fn a_merged_branch_goes_with_its_worktree_unless_unticked() {
     }
 }
 
-/// The daemon's word against deleting a branch leaves it unticked, also when it
-/// comes at the second look at one that was ticked by default. The person's own
-/// tick still counts.
+/// A tick there by default is judged afresh at every look. The person's own is
+/// kept, but only over what they knew of when they gave it.
 #[test]
-fn a_stash_unticks_the_branch_until_the_person_ticks_it() {
-    let merged = |stash: Option<&str>| {
+fn a_branch_goes_only_over_doubts_the_person_saw() {
+    let merged = |stash: bool, base_of: Option<u64>| {
         reviewed(|review, inspection| {
             review.merged_pull_request = Some(12);
-            review.judgement.as_mut().unwrap().stash = stash.map(Into::into);
+            let judgement = review.judgement.as_mut().unwrap();
+            judgement.stash = stash.then(|| "it has changes stashed".into());
+            judgement.base_of = base_of;
             inspection.verdict = crate::worktree_content::Verdict::Landed;
         })
     };
-    let (mut app, _directory, project, [first, _]) = two_worktrees();
-    drop(app.handle_project_action(Action::Command {
-        project_id: project,
-        worktree_id: Some(first.id),
-        command: ProjectCommand::Delete,
-    }));
-    for (answer, tick, deletes) in [
-        (merged(None), None, true),
-        (merged(Some("it has changes stashed")), None, false),
-        (merged(Some("it has changes stashed")), Some(true), true),
-        // They ticked it knowing of the stash.
-        (merged(Some("it has changes stashed")), None, true),
+    let (clean, stashed) = (|| merged(false, None), || merged(true, None));
+    for looks in [
+        // Theirs over the stash, until a pull request is news as well.
+        vec![
+            (clean(), None, true),
+            (stashed(), None, false),
+            (stashed(), Some(true), true),
+            (stashed(), None, true),
+            (merged(true, Some(13)), None, false),
+        ],
+        // Theirs, though it was ticked already, but not over a stash.
+        vec![
+            (clean(), Some(true), true),
+            (clean(), None, true),
+            (stashed(), None, false),
+        ],
+        vec![(clean(), Some(false), false), (clean(), None, false)],
     ] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        drop(app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(first.id),
+            command: ProjectCommand::Delete,
+        }));
+        for (answer, tick, deletes) in looks {
+            app.project_ui
+                .answer_deletion_check(first.id, answer.clone());
+            if let Some(tick) = tick {
+                drop(app.handle_project_action(Action::DeleteBranchToo("feature".into(), tick)));
+            }
+            drop(app.handle_project_action(Action::ConfirmDelete));
+            assert_eq!(
+                Some(&app.project_ui.deletions[&first.id].consent),
+                answer.consent(deletes).as_ref()
+            );
+            let target = app.project_ui.deletions[&first.id].target.clone();
+            drop(app.handle_project_action(Action::Deleted {
+                capture: Box::new(app.capture_worktree_removal(&target)),
+                target,
+                result: Err(Failure::reconfirm(WORKTREE_CHANGED)),
+            }));
+            drop(app.handle_project_action(Action::RetryDelete(first.id)));
+        }
+    }
+}
+
+/// A stash made since the confirmation doesn't change the worktree, so a retry
+/// that would delete the branch looks again, whoever ticked it.
+#[test]
+fn a_retry_asks_again_before_a_branch_goes() {
+    let merged = reviewed(|review, inspection| {
+        review.merged_pull_request = Some(12);
+        inspection.verdict = crate::worktree_content::Verdict::Landed;
+    });
+    for (tick, asks) in [(None, true), (Some(true), true), (Some(false), false)] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        drop(app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(first.id),
+            command: ProjectCommand::Delete,
+        }));
         app.project_ui
-            .answer_deletion_check(first.id, answer.clone());
+            .answer_deletion_check(first.id, merged.clone());
         if let Some(tick) = tick {
             drop(app.handle_project_action(Action::DeleteBranchToo("feature".into(), tick)));
         }
         drop(app.handle_project_action(Action::ConfirmDelete));
-        assert_eq!(
-            Some(&app.project_ui.deletions[&first.id].consent),
-            answer.consent(deletes).as_ref()
-        );
         let target = app.project_ui.deletions[&first.id].target.clone();
         drop(app.handle_project_action(Action::Deleted {
             capture: Box::new(app.capture_worktree_removal(&target)),
             target,
-            result: Err(Failure::reconfirm(WORKTREE_CHANGED)),
+            result: Err(Failure::retry("bash (process 99) is using this worktree")),
         }));
         drop(app.handle_project_action(Action::RetryDelete(first.id)));
+        assert_eq!(app.project_ui.dialog.is_some(), asks);
+        assert_eq!(app.project_ui.is_deleting(first.id), !asks);
     }
 }
 
