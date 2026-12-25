@@ -9,11 +9,12 @@
 //! A worktree made by a device operation, as for a phone, has no journal: its
 //! request makes it and is only counted here while it does.
 //!
-//! Lock order: `journal`, then `creations`, then `unheard`. The journal lock is held while a
-//! creation is admitted and while leftovers are settled, never while one
-//! runs, so settling can't touch a journal entry whose creation is under way.
-//! Letting go of an interrupted pull request checkout only borrows the store:
-//! it takes each creation's own lease first.
+//! Lock order: `settling`, then `journal`, then `creations`, then `unheard`. The
+//! journal lock is held while a creation is admitted and while the journal is
+//! opened, which settles all of it, never while one runs, so that can't touch a
+//! journal entry whose creation is under way. Settling a known one again and
+//! letting go of an interrupted pull request checkout only borrow the store:
+//! they take each creation's own lease first.
 
 use crate::{
     model::OperationId,
@@ -61,6 +62,8 @@ pub(in crate::host) struct Creations {
     /// earlier daemon left one: most daemons serve none.
     journal: Mutex<Option<Arc<StateStore>>>,
     creations: Mutex<HashMap<OperationId, Creation>>,
+    /// Held while creations are settled again, by one caller at a time.
+    settling: Mutex<()>,
     /// Creations that a window was told never arrived, so that a request for
     /// one still on its way to here starts nothing. The oldest go first.
     unheard: Mutex<VecDeque<OperationId>>,
@@ -130,6 +133,10 @@ impl Creation {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn unread(error: impl std::fmt::Display) -> String {
+    format!("Couldn't read the journal of worktree creations: {error}")
 }
 
 /// Lets go of a complete worktree whose creation was stopped before it could.
@@ -233,13 +240,37 @@ impl Creations {
         Ok(())
     }
 
-    /// Opens the journal and settles what has since come to an end, such as
-    /// that of a Git that outlived the daemon that started it.
+    /// Opens the journal and looks again at each creation that isn't settled:
+    /// a Git that outlived the daemon that started it may be done since. None
+    /// of these runs here and none can start again, so nobody has to wait for
+    /// Git: like an interrupted checkout, each is guarded by its own lease and
+    /// its unchanged journal entry.
     fn settle_again(&self) -> Result<(), String> {
-        let mut journal = lock(&self.journal);
-        let store = self.opened(&mut journal)?;
-        if !self.journaled_running() && lock(&self.creations).values().any(Creation::unsettled) {
-            self.settle(&store)?;
+        let _settling = lock(&self.settling);
+        let store = self.opened(&mut lock(&self.journal))?;
+        let unsettled: Vec<_> = lock(&self.creations)
+            .iter()
+            .filter(|(_, creation)| creation.unsettled())
+            .map(|(operation, _)| *operation)
+            .collect();
+        for operation in unsettled {
+            let mut found = RepositoryService::system("git")
+                .rehydrate_worktree_operation(store.as_ref(), operation)
+                .map_err(unread)?;
+            if let Some(report) = &mut found {
+                unlock_created(&store, report);
+            }
+            if let Some(creation) = lock(&self.creations).get_mut(&operation)
+                && creation.unsettled()
+            {
+                if let Some(report) = found {
+                    *creation = Creation::finished(report);
+                } else if let Creation::Finished { report, .. } = creation {
+                    // Nothing is done before the journal has it, so one it
+                    // doesn't have did nothing.
+                    report.state = WorktreeOperationState::NotCreated;
+                }
+            }
         }
         Ok(())
     }
@@ -259,7 +290,7 @@ impl Creations {
     fn settle(&self, store: &StateStore) -> Result<(), String> {
         let mut reports = RepositoryService::system("git")
             .rehydrate_worktree_operations(store)
-            .map_err(|error| format!("Couldn't read the journal of worktree creations: {error}"))?;
+            .map_err(unread)?;
         for report in &mut reports {
             unlock_created(store, report);
         }
@@ -270,18 +301,6 @@ impl Creations {
     /// Takes what the journal says about every creation it has.
     fn adopt(&self, reports: Vec<WorktreeOperationReport>) {
         let mut creations = lock(&self.creations);
-        // Nothing is done before the journal has it, so one it doesn't have
-        // did nothing.
-        for (operation, creation) in creations.iter_mut() {
-            if creation.unsettled()
-                && !reports
-                    .iter()
-                    .any(|report| report.operation_id == *operation)
-                && let Creation::Finished { report, .. } = creation
-            {
-                report.state = WorktreeOperationState::NotCreated;
-            }
-        }
         for report in reports {
             // The journal can't say whether a setup still waits for a window,
             // so what is settled here keeps what it knows.
@@ -781,7 +800,10 @@ mod tests {
                 created_at_unix_ms: 1,
             }),
         );
-        assert!(creations.operations(false).unwrap().is_empty());
+        // Another creation under way is no reason to wait, and left alone.
+        creations.run_for_test(request("running"));
+        let left = creations.operations(false).unwrap();
+        assert!(matches!(left[..], [Operation::Running { .. }]), "{left:?}");
         let Progress::Finished(report) = creations.progress(operation) else {
             panic!("it finished");
         };
