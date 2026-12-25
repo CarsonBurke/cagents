@@ -431,6 +431,11 @@ exec /bin/sleep 60
     let runtime = tempfile::tempdir_in("/tmp").unwrap();
     host.set_codex_listeners(CodexListenerRoots::in_runtime_directory(runtime.path()));
     let mut saved = reopened(root);
+    saved
+        .launch
+        .recipe
+        .arguments
+        .push("--dangerously-bypass-approvals-and-sandbox".into());
     let mut old_proof = host.lock().unwrap().proof().clone();
     if boot {
         old_proof.boot_id = BootId::new("earlier-boot");
@@ -683,10 +688,17 @@ exec /bin/sleep 60
     let arguments = crate::test_timing::wait_for("the paired CLI to record its arguments", || {
         std::fs::read_to_string(root.join("codex-view")).ok()
     });
+    // The CLI joins the thread in the mode it is in, whatever the launch
+    // recorded: Codex refuses permission options on another server's thread.
     assert_eq!(
         arguments.lines().collect::<Vec<_>>(),
-        current.launch.terminal_recipe().unwrap().arguments,
+        current
+            .launch
+            .terminal_recipe_with_permission_mode(None)
+            .unwrap()
+            .arguments,
     );
+    assert!(!arguments.contains("dangerously"), "{arguments}");
     let Reply::Resumed(again) = request(Operation::Resume(saved.id.to_string())).unwrap() else {
         panic!("expected already running");
     };

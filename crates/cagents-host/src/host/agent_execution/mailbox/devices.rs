@@ -20,7 +20,7 @@ use super::{AcceptanceError, Delivery, Message, Party, Sent, State};
 use crate::{
     agent_execution::{
         Lineage,
-        mailbox::{MAX_MESSAGE_BYTES, MAX_PENDING, MAX_WAIT_MS},
+        mailbox::{MAX_MESSAGE_BYTES, MAX_PENDING, MAX_WAIT_MS, NO_SESSION},
     },
     control::{ControlClient, ControlError, Hangup},
     device_trust::{
@@ -747,7 +747,9 @@ fn carry(
 ///
 /// The sender's lineage is the device's own, which could name a session of
 /// this computer: it is kept as derived from `link`, as the device derives
-/// the lineage it gives a session of this computer.
+/// the lineage it gives a session of this computer. A sender that is no
+/// session there, as a person at its CLI, is given a lineage too: without one
+/// it would be this computer's person.
 fn message(mail: RelayedMail, link: uuid::Uuid, device: &str, now: u64) -> Option<Message> {
     if mail.body.trim().is_empty()
         || mail.body.len() > MAX_MESSAGE_BYTES
@@ -755,17 +757,17 @@ fn message(mail: RelayedMail, link: uuid::Uuid, device: &str, now: u64) -> Optio
     {
         return None;
     }
+    let (sender, title) = match mail.sender_lineage {
+        Some(sender) => (sender, mail.sender_title),
+        None => (NO_SESSION, Some("someone there".to_owned())),
+    };
     Some(Message {
         id: mail.id,
         from: Party {
-            lineage: mail
-                .sender_lineage
-                .map(|lineage| peer_lineage(link, lineage)),
+            lineage: Some(peer_lineage(link, sender)),
             // A session of the device, which no session here is.
             session: None,
-            title: mail
-                .sender_title
-                .map(|title| title.chars().take(TITLE_CHARS).collect()),
+            title: title.map(|title| title.chars().take(TITLE_CHARS).collect()),
             device: Some(device.to_owned()),
         },
         to: Party {
@@ -869,18 +871,20 @@ pub(super) fn reply(
     original: &Message,
     body: String,
     wait_ms: Option<u64>,
+    id: MessageId,
 ) -> Result<RelayedDelivery, AcceptanceError> {
     let connected = |deadline| {
         let link = trust::relay_link(device).map_err(|error| answered(refusal(error)))?;
         connect(device, link, deadline, |_| Ok(())).map(|(client, _)| client)
     };
     reply_over(
-        connected, registry, device, replier, original, body, wait_ms,
+        connected, registry, device, replier, original, body, wait_ms, id,
     )
 }
 
 /// [`reply`] over the proved relays to `device` that `connect` makes by the
 /// deadline it is given.
+#[allow(clippy::too_many_arguments)]
 fn reply_over(
     mut connect: impl FnMut(Instant) -> Result<ControlClient, Failure>,
     registry: &SharedRegistry,
@@ -889,8 +893,8 @@ fn reply_over(
     original: &Message,
     body: String,
     wait_ms: Option<u64>,
+    id: MessageId,
 ) -> Result<RelayedDelivery, AcceptanceError> {
-    let id = MessageId::new();
     let request = Relay::Reply {
         id,
         lineage: replier.lineage,
@@ -1021,10 +1025,18 @@ mod tests {
         agent_execution::mailbox::Reach,
         device_trust::{LinkKey, Request},
         host::{
-            agent_execution::tests::{fixture, isolated},
+            agent_execution::{
+                mailbox::{Authority, Courier, Handoff, Outgoing, To, hand, message_run, to_agent},
+                tests::{
+                    confirmed_conversation, eventually, fixture, fixture_after_a_reboot, isolated,
+                    settled,
+                },
+            },
             client::serve_fixture_user,
             model::Registry,
         },
+        model::{AgentId, CardId, RunId},
+        workspace_model::ModelEdit,
     };
     use std::os::unix::net::UnixStream;
 
@@ -1074,17 +1086,9 @@ mod tests {
         }
     }
 
-    /// One daemon plays the device, and a registry of its own this computer:
-    /// both read the one trust store, which links this computer to the
-    /// device and registers it there as a peer.
-    #[test]
-    fn a_devices_mail_for_this_computers_session_is_kept_here_once_and_answered_there() {
-        const NAME: &str = "host::agent_execution::mailbox::devices::tests::a_devices_mail_for_this_computers_session_is_kept_here_once_and_answered_there";
-        if isolated(NAME).is_some() {
-            return;
-        }
-        let now = super::super::super::now;
-        let (device, _, device_registry) = fixture();
+    /// Links this computer to the device "desktop" and registers it there as
+    /// the returned peer, in the one trust store both read.
+    fn link_desktop() -> uuid::Uuid {
         let trust = trust::trust_path().unwrap();
         let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
         for request in [
@@ -1102,6 +1106,21 @@ mod tests {
         ] {
             trust::process_at(&trust, request).unwrap();
         }
+        peer
+    }
+
+    /// One daemon plays the device, and a registry of its own this computer:
+    /// both read the one trust store, which links this computer to the
+    /// device and registers it there as a peer.
+    #[test]
+    fn a_devices_mail_for_this_computers_session_is_kept_here_once_and_answered_there() {
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::a_devices_mail_for_this_computers_session_is_kept_here_once_and_answered_there";
+        if isolated(NAME).is_some() {
+            return;
+        }
+        let now = super::super::super::now;
+        let (device, _, device_registry) = fixture();
+        let peer = link_desktop();
         let local: SharedRegistry = Arc::new(Mutex::new(
             Registry::at(&device_registry.with_file_name("here.sqlite3")).unwrap(),
         ));
@@ -1225,6 +1244,7 @@ mod tests {
             kept_answer,
             "Thanks, fixing it".into(),
             Some(30_000),
+            MessageId::new(),
         )
         .and_then(RelayedDelivery::record)
         .unwrap_or_else(|error| panic!("{error}"));
@@ -1548,6 +1568,256 @@ mod tests {
         save(&key, true);
         assert!(carried());
         assert!(kept(id));
+    }
+
+    /// A device can leave out which session wrote, and give any title.
+    #[test]
+    fn relayed_mail_naming_no_session_is_neither_the_persons_nor_cagents_own() {
+        let link = uuid::Uuid::new_v4();
+        let given = |link, title: Option<&str>| {
+            let mail = RelayedMail {
+                lineage: Lineage(TerminalId::new()),
+                id: MessageId::new(),
+                sender_lineage: None,
+                sender_title: title.map(str::to_owned),
+                reply_to: None,
+                body: "Go on".into(),
+                waiting_ms: None,
+            };
+            message(mail, link, "desktop", 5).unwrap()
+        };
+        for title in [None, Some("cagents"), Some("you")] {
+            let kept = given(link, title);
+            assert!(!kept.from.is_user() && !kept.from.is_cagents());
+            let id = kept.from.short().unwrap();
+            assert!(
+                crate::agent_execution::mailbox::frame(&kept, 5).starts_with(&format!(
+                    "[cagents message from session {id} \"someone there\"; sent from desktop]\n"
+                ))
+            );
+        }
+        let sender = given(link, None).from.lineage;
+        assert_eq!(sender, given(link, None).from.lineage);
+        assert_ne!(sender, given(uuid::Uuid::new_v4(), None).from.lineage);
+    }
+
+    /// An agent here whose chat the person closed once nothing ran it, which
+    /// leaves its record open, and which can be opened again.
+    struct ClosedChat {
+        // Dropped first, which stops its thread.
+        courier: Courier,
+        host: SharedHost,
+        registry: SharedRegistry,
+        root: std::path::PathBuf,
+        agent: AgentId,
+        lineage: Lineage,
+        /// The run it finished before its chat was closed.
+        finished: RunId,
+    }
+
+    impl ClosedChat {
+        fn new() -> Self {
+            let (host, request, path) = fixture();
+            let accepted =
+                super::super::super::submit(&host, &Authority::default(), request).unwrap();
+            let run = settled(&host, accepted.run.id);
+            assert_eq!(run.state, crate::agent_execution::State::Succeeded);
+            let agent = accepted.agent.id;
+            // Its record names the conversation to open again.
+            let (chat, _) = confirmed_conversation(&host, &path, &accepted);
+            let session = chat.id;
+            {
+                let registry = super::super::registry(&host).unwrap();
+                let mut registry = registry.lock().unwrap();
+                let bound = registry.agent(agent).unwrap().session;
+                let named = crate::agent_execution::HostedSession::Chat(chat);
+                registry.bind_agent(agent, bound.as_ref(), named).unwrap();
+            }
+            crate::host::finish_chat_shutdown(&host).unwrap();
+            drop(host);
+
+            let (host, _, path) = fixture_after_a_reboot();
+            let registry = super::super::registry(&host).unwrap();
+            let lineage = {
+                let mut registry = registry.lock().unwrap();
+                registry
+                    .apply(&ModelEdit::SeedView {
+                        scope: accepted.agent.placement.clone(),
+                        panes: Vec::new(),
+                        closed: vec![CardId::from_uuid(agent.as_uuid())],
+                    })
+                    .unwrap();
+                let record = registry.agent(agent).unwrap();
+                assert!(!record.closed && registry.was_put_away(&record).unwrap());
+                let lineage = registry.session_lineage(session).unwrap();
+                lineage.unwrap_or(Lineage(session))
+            };
+            let courier = Courier::start(&host).unwrap();
+            courier.wait_for_scan(0);
+            Self {
+                courier,
+                host,
+                registry,
+                root: path.parent().unwrap().to_owned(),
+                agent,
+                lineage,
+                finished: accepted.run.id,
+            }
+        }
+
+        fn kept(&self, id: MessageId) -> Message {
+            let kept = self.registry.lock().unwrap().message(id).unwrap();
+            kept.expect("the message is kept here")
+        }
+
+        /// The courier leaves the message waiting and the chat closed, for
+        /// the reason a sender is told.
+        fn assert_leaves_waiting(&self, id: MessageId) {
+            self.courier.wake_and_wait_for_scan();
+            let message = self.kept(id);
+            let seal = self.host.services().mailbox_seal().unwrap();
+            let handed =
+                to_agent(&self.host, &self.registry, &seal, &message, false, false).unwrap();
+            assert_eq!(
+                handed.into_receipt(),
+                Some(Handoff::Held {
+                    agent: self.agent,
+                    reason: "The person closed its conversation; it receives the message once that is open again".into(),
+                }),
+                "{message:?}"
+            );
+            assert_eq!(self.kept(id).state, State::Pending, "{message:?}");
+            let latest = self.registry.lock().unwrap().latest_agent_run(self.agent);
+            assert_eq!(latest.unwrap().id, self.finished, "{message:?}");
+            assert_eq!(self.host.lock().unwrap().chats.len(), 0, "{message:?}");
+        }
+
+        /// The person writes to the agent from this computer.
+        fn person_writes(&self, body: &str) -> MessageId {
+            let handed = hand(
+                &self.host,
+                &Authority::default(),
+                Outgoing {
+                    to: To::Session(self.agent.to_string()),
+                    body: body.into(),
+                    wait_ms: None,
+                },
+            )
+            .unwrap();
+            let message = handed.delivery.sent.message;
+            assert!(message.from.is_user(), "{message:?}");
+            message.id
+        }
+
+        /// The agent takes the message as a run, which its provider answers.
+        fn assert_answers(&self, id: MessageId) {
+            let message = self.kept(id);
+            let seal = self.host.services().mailbox_seal().unwrap();
+            let request = message_run(self.agent, &message, &seal);
+            let accepted = || {
+                let registry = self.registry.lock().unwrap();
+                let origin = registry.agent(self.agent).unwrap().origin;
+                registry
+                    .previous_agent_acceptance(&origin, &request)
+                    .unwrap()
+            };
+            eventually(|| accepted().is_some(), "the message never became a run");
+            let run = settled(&self.host, accepted().unwrap().run.id);
+            assert_eq!(
+                run.state,
+                crate::agent_execution::State::Succeeded,
+                "{run:?}"
+            );
+            assert_eq!(self.kept(id).state, State::Delivered);
+        }
+
+        /// The order its provider got the messages numbered `QUEUE_ORDER_`.
+        fn order(&self) -> String {
+            std::fs::read_to_string(self.root.join("order")).unwrap()
+        }
+    }
+
+    /// Mail left on a device by no session there, as by a person at its CLI
+    /// or cagents itself, or by one of its sessions, is carried here and
+    /// waits for a chat the person closed. The person's own message opens
+    /// that chat, and what waited goes before it.
+    #[test]
+    fn a_devices_mail_waits_for_a_closed_chat_until_the_person_writes_to_it() {
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::a_devices_mail_waits_for_a_closed_chat_until_the_person_writes_to_it";
+        if isolated(NAME).is_some() {
+            return;
+        }
+        let now = super::super::super::now;
+        let closed = ClosedChat::new();
+        let peer = link_desktop();
+        let device = crate::host::service::test_host();
+        device
+            .lock()
+            .unwrap()
+            .install_model(Registry::at(&closed.root.join("device.sqlite3")).unwrap());
+        let device_registry = super::super::registry(&device).unwrap();
+        let linked = peer_lineage(peer, closed.lineage);
+        device_registry
+            .lock()
+            .unwrap()
+            .note_peer_lineage(peer, closed.lineage, linked, now())
+            .unwrap();
+        // After the courier started, which forgets devices not linked.
+        closed
+            .registry
+            .lock()
+            .unwrap()
+            .note_device_lineage("desktop", closed.lineage)
+            .unwrap();
+        let (mut client, link) = relay(&device, 64);
+
+        let there = Lineage(TerminalId::new());
+        let session = mail(there, linked, None, "").from;
+        let mut waiting = Vec::new();
+        for (order, from) in [(1, Party::user()), (2, Party::cagents()), (3, session)] {
+            let left = Message {
+                from,
+                ..mail(there, linked, None, &format!("Go on QUEUE_ORDER_{order}"))
+            };
+            device_registry.lock().unwrap().post_message(&left).unwrap();
+            if let Err(failure) = carry(
+                "desktop",
+                link,
+                &mut client,
+                &mut BTreeSet::new(),
+                &Control::default(),
+                &Arc::downgrade(&closed.host),
+                &closed.registry,
+            ) {
+                panic!("the mail is carried here: {failure}");
+            }
+            let kept = closed.kept(left.id);
+            assert_eq!(kept.from.device.as_deref(), Some("desktop"));
+            assert_eq!(kept.body, left.body);
+            waiting.push(left.id);
+            for &id in &waiting {
+                closed.assert_leaves_waiting(id);
+            }
+        }
+
+        waiting.push(closed.person_writes("Carry on QUEUE_ORDER_4"));
+        for id in waiting {
+            closed.assert_answers(id);
+        }
+        assert_eq!(closed.order(), "1\n2\n3\n4\n");
+    }
+
+    #[test]
+    fn the_persons_own_message_opens_the_chat_they_closed() {
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::the_persons_own_message_opens_the_chat_they_closed";
+        if isolated(NAME).is_some() {
+            return;
+        }
+        let closed = ClosedChat::new();
+        let id = closed.person_writes("Carry on QUEUE_ORDER_1");
+        closed.assert_answers(id);
+        assert_eq!(closed.order(), "1\n");
+        assert_eq!(closed.host.lock().unwrap().chats.len(), 1);
     }
 
     #[test]

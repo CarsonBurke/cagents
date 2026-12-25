@@ -311,8 +311,8 @@ impl MailPosted {
 enum Posting<'a> {
     /// Left here, and recorded as a new message.
     New,
-    /// Left by a linked computer's session, which may send it again.
-    Relayed,
+    /// Named by whoever left it, who may leave it again.
+    Once,
     /// Carried from the linked device it names, which may give it again.
     Carried(&'a str),
 }
@@ -483,7 +483,7 @@ fn has_user_message(db: &Connection, message: &Message) -> Result<bool, Acceptan
     let existing = db
         .query_row(
             "SELECT recipient_lineage IS ?2
-                 AND sender_lineage IS NULL AND body = ?3
+                 AND sender_lineage IS NULL AND sender_device IS NULL AND body = ?3
              FROM messages WHERE id = ?1",
             params![
                 message.id.to_string(),
@@ -530,13 +530,10 @@ impl Registry {
         self.post_routed_message(message, None, Posting::New)
     }
 
-    /// Records a reply a linked computer's session sent here, unless it was
-    /// kept already: that computer sends it again when it did not hear it was.
-    pub(crate) fn keep_relayed_message(
-        &mut self,
-        message: &Message,
-    ) -> Result<(), AcceptanceError> {
-        self.post_routed_message(message, None, Posting::Relayed)
+    /// Records a message whose ID its sender chose, unless it was kept already:
+    /// a sender that did not hear it was leaves it again.
+    pub(crate) fn keep_message_once(&mut self, message: &Message) -> Result<(), AcceptanceError> {
+        self.post_routed_message(message, None, Posting::Once)
     }
 
     /// Records mail `device` carried here for a session of this computer,
@@ -635,7 +632,7 @@ impl Registry {
                 message.from.device,
                 match posting {
                     Posting::Carried(device) => Some(device),
-                    Posting::New | Posting::Relayed => None,
+                    Posting::New | Posting::Once => None,
                 },
             ],
         )
@@ -1259,7 +1256,8 @@ impl Registry {
                 "UPDATE messages SET state = 'read', delivery_claim = NULL,
                      settled_ms = coalesce(settled_ms, ?3)
                  WHERE recipient_lineage = ?1 AND state IN ('pending', 'delivered')
-                   AND sender_lineage IS NULL AND sender_session IS NULL AND sender_title = ?2",
+                   AND sender_lineage IS NULL AND sender_session IS NULL AND sender_title = ?2
+                   AND sender_device IS NULL",
                 params![recipient, cagents, now as i64],
             )
             .map_err(|error| error.to_string())?;
@@ -1271,7 +1269,8 @@ impl Registry {
                      ON r.idempotency_key GLOB 'cagents-message:*'
                     AND r.idempotency_key = 'cagents-message:' || m.id
                  WHERE m.recipient_lineage = ?1 AND m.sender_lineage IS NULL
-                   AND m.sender_session IS NULL AND m.sender_title = ?2 AND r.state = 'accepted'",
+                   AND m.sender_session IS NULL AND m.sender_title = ?2
+                   AND m.sender_device IS NULL AND r.state = 'accepted'",
             )
             .and_then(|mut statement| {
                 statement
@@ -1636,8 +1635,14 @@ mod tests {
         let given = message(Party::cagents(), party(recipient), 2);
         let theirs = message(Party::user(), party(recipient), 3);
         let elsewhere = message(Party::cagents(), party(other), 4);
-        for message in [&waiting, &given, &theirs, &elsewhere] {
-            store.keep_relayed_message(message).unwrap();
+        // As kept from a device before its mail always named a session.
+        let from_device = Party {
+            device: Some("desktop".into()),
+            ..Party::cagents()
+        };
+        let carried = message(from_device, party(recipient), 4);
+        for message in [&waiting, &given, &theirs, &elsewhere, &carried] {
+            store.keep_message_once(message).unwrap();
         }
         assert!(store.deliver_message(given.id, recipient.0, 5).unwrap());
 
@@ -1645,11 +1650,17 @@ mod tests {
             .withdraw_cagents_messages(recipient, "Stopped", 6)
             .unwrap();
         assert_eq!((withdrawn.messages, withdrawn.runs), (2, 0));
-        let states = [&waiting, &given, &theirs, &elsewhere]
+        let states = [&waiting, &given, &theirs, &elsewhere, &carried]
             .map(|message| store.message(message.id).unwrap().unwrap().state);
         assert_eq!(
             states,
-            [State::Read, State::Read, State::Pending, State::Pending]
+            [
+                State::Read,
+                State::Read,
+                State::Pending,
+                State::Pending,
+                State::Pending
+            ]
         );
         let again = store
             .withdraw_cagents_messages(recipient, "Stopped", 7)

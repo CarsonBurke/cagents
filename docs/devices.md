@@ -466,7 +466,8 @@ agents and sessions, and the `send parent` messages its agents there send it,
 arrive in the session here as soon as they are sent, as messages from this
 computer's own sessions do: in a chat as its next prompt, or in a
 terminal through its hook or `cagents inbox`. A chat sees each marked
-`sent from build-host`. The session answers with `cagents reply`, as it would
+`sent from build-host`, and `cagents inbox` names the device before the
+sender's title. The session answers with `cagents reply`, as it would
 anything else, and its reply goes to the device at once. `cagents reply
 --wait` waits for the answer as it does between sessions here, and an agent on
 the device can wait for this session's answer while this computer is
@@ -518,12 +519,3 @@ with. When `unlink` reaches the device, the device
 closes that computer's connections at once, as it does when a device is linked
 again with a new key. Unlinking deletes the key here at once, so no connection
 can be proved again even when the device cannot be reached to forget it.
-
-## Explicit daemon endpoints
-
-Resolve the device at the start of an operation and pass its
-`DeviceEndpoint` into the worker. The status-bar stats subscription gets its
-endpoint from `device::registry().primary()`. Every reconnect uses that same
-endpoint's `existing_socket_path()` so the watch can wait for the daemon
-without starting it. As channels gain device assignments, resolve the channel's
-device at the same boundary and carry that endpoint through each request.

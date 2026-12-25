@@ -112,20 +112,7 @@ fn server_after_hello(
     let listener = crate::descriptor::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let worker = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut peer = loop {
-            match crate::descriptor::accept(&listener) {
-                Ok((peer, _)) => break peer,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "selected peer was not connected");
-                    thread::sleep(Duration::from_millis(2));
-                }
-                Err(error) => panic!("private listener: {error}"),
-            }
-        };
-        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        peer.set_write_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        let mut peer = connected(&listener);
         let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
         assert!(matches!(&hello.request, ClientRequest::Connect { .. }));
         serve(&mut peer, hello);
@@ -136,6 +123,25 @@ fn server_after_hello(
         listener
     });
     (directory, socket, worker)
+}
+
+/// The next connection to a nonblocking `listener`.
+fn connected(listener: &UnixListener) -> UnixStream {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let peer = loop {
+        match crate::descriptor::accept(listener) {
+            Ok((peer, _)) => break peer,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "selected peer was not connected");
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => panic!("private listener: {error}"),
+        }
+    };
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    peer.set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    peer
 }
 
 fn finished(worker: JoinHandle<UnixListener>) {
@@ -310,6 +316,137 @@ fn later_history_requests_use_the_deadline_of_the_same_connection() {
     );
     drop(read);
     finished(worker);
+}
+
+/// A device reads a whole file before it sends the first part. Cancelling
+/// closes the connection that waits for it at once: the peer sees it close.
+#[cfg(feature = "ui")]
+#[test]
+fn a_cancelled_file_copy_hangs_up_while_the_device_reads_the_file() {
+    use super::{ReadConnection, file_download};
+
+    let cancel = crate::process::CancellationToken::new();
+    let asked = cancel.clone();
+    let (directory, socket, worker) = server(move |peer| {
+        let auth = authenticate(peer, &Authority::default());
+        accepted(peer, &auth);
+        let first: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert!(matches!(
+            &first.request,
+            ClientRequest::DeviceOperation { operation: Operation::ReadFilePart(part) }
+                if part.offset == 0
+        ));
+        // Keep this connection open without answering the first part.
+        asked.cancel();
+    });
+    let (mut client, _hang_up) =
+        crate::control::ControlClient::connect_unless(&socket, &cancel).unwrap();
+    client.authenticate(Authority::default()).unwrap();
+    let connection = ReadConnection {
+        client,
+        deadline: None,
+    };
+    let cache = directory.path().join("cache");
+    file_download::fetch_over(
+        connection,
+        &cache,
+        "/".as_ref(),
+        "/device/video.mkv".as_ref(),
+        |_, _| panic!("no part arrived"),
+    )
+    .unwrap_err();
+    finished(worker);
+}
+
+/// Cancelling ends whatever a copy, or the look at the device's file after
+/// it, waits for: a device that doesn't greet as much as one that doesn't
+/// answer. The device isn't taken for one that went away. Runs in a process
+/// of its own, whose daemon socket is this test's.
+#[cfg(feature = "ui")]
+#[test]
+fn a_cancelled_copy_or_look_ends_before_and_after_the_device_greets() {
+    use super::{file_download, request_observed_unless};
+    use crate::{daemon_health, process::CancellationToken};
+    const CHILD: &str = "CAGENTS_TEST_CANCELLED_DEVICE_READ";
+
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::Builder::new().prefix("dv-").tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "device_service::request_tests::a_cancelled_copy_or_look_ends_before_and_after_the_device_greets",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("CAGENTS_NO_START", "1")
+            .env("HOME", root.path())
+            .env("XDG_RUNTIME_DIR", root.path())
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && output.contains("1 passed"),
+            "{output}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+
+    let socket = crate::terminal::ipc::daemon_socket_path().unwrap();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let copy = |cancel: &CancellationToken| {
+        let path = "/device/video.mkv".as_ref();
+        file_download::fetch("/".as_ref(), path, cancel, |_, _| {}).is_err()
+    };
+    let look = |cancel: &CancellationToken| {
+        request_observed_unless("/device".as_ref(), "video.mkv".as_ref(), cancel).is_err()
+    };
+    let reads: [(&str, &dyn Fn(&CancellationToken) -> bool); 2] =
+        [("copy", &copy), ("look", &look)];
+    for (name, read) in reads {
+        for greets in [false, true] {
+            let cancel = CancellationToken::new();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut peer = connected(&listener);
+                    let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+                    if greets {
+                        reply(
+                            &mut peer,
+                            &hello,
+                            ServerMessage::Response {
+                                response: ServerResponse::Connected {
+                                    proof: proof(),
+                                    resumed: vec![],
+                                },
+                            },
+                        );
+                        let auth = authenticate(&mut peer, &Authority::default());
+                        accepted(&mut peer, &auth);
+                        let asked: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+                        assert!(matches!(
+                            asked.request,
+                            ClientRequest::DeviceOperation { .. }
+                        ));
+                    }
+                    cancel.cancel();
+                    assert!(
+                        read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none(),
+                        "{name}: the connection closes"
+                    );
+                });
+                assert!(read(&cancel), "{name}");
+            });
+            assert_eq!(
+                daemon_health::current(),
+                daemon_health::State::Responsive,
+                "{name}: giving up is no outage"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "ui")]

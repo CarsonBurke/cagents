@@ -1757,6 +1757,220 @@ fn a_child_output_delta_without_an_item_does_not_create_work() {
     assert!(!state.holds_work());
 }
 
+/// A step of the subagent "child" that is still running.
+fn child_step(id: &str, output: &str) -> Event {
+    Event::SubagentItem {
+        id: "child".into(),
+        item: Item {
+            content: ItemContent::Tool {
+                name: "exec".into(),
+                input: "build".into(),
+                output: output.into(),
+                status: ToolStatus::Running,
+            },
+            ..text(id, "")
+        },
+    }
+}
+
+/// Steps a subagent runs at once each settle in their own row, in any order.
+#[test]
+fn a_long_step_that_ends_among_others_keeps_every_row_of_the_subagent() {
+    let mut state = Snapshot::default();
+    project_events_for_test(
+        &mut state,
+        vec![
+            child_step("first", ""),
+            child_step("second", ""),
+            child_step("third", ""),
+            Event::ToolSettlement {
+                parent: Some("child".into()),
+                id: "second".into(),
+                status: ToolStatus::Succeeded,
+                exit_code: None,
+                detail: Some(super::super::ToolSettlementDetail::Output(
+                    "a line of the build\n".repeat(5 * 1024),
+                )),
+            },
+        ],
+    );
+    let items = &state.subagents[0].items;
+    let ids = items.iter().map(|item| item.id.as_str());
+    assert_eq!(ids.collect::<Vec<_>>(), ["first", "second", "third"]);
+    assert!(matches!(
+        &items[1].content,
+        ItemContent::Tool { output, status: ToolStatus::Succeeded, .. }
+            if super::super::is_excerpt(output)
+    ));
+}
+
+/// Prints `lines` of about a kilobyte in the running step "long".
+fn long_step_prints(state: &mut Snapshot, lines: std::ops::Range<usize>) {
+    let line = |line: usize| format!("{line:03} {}\n", "of the build ".repeat(80));
+    let length = line(0).len();
+    let deltas = lines.map(|at| Event::SubagentOutputDelta {
+        id: "child".into(),
+        item_id: "long".into(),
+        offset: at * length,
+        delta: line(at),
+    });
+    project_events_for_test(state, deltas.collect());
+}
+
+fn child_rows(state: &Snapshot) -> Vec<&str> {
+    let items = &state.subagents[0].items;
+    items.iter().map(|item| item.id.as_str()).collect()
+}
+
+fn child_settles(id: &str, output: String) -> Event {
+    Event::ToolSettlement {
+        parent: Some("child".into()),
+        id: id.into(),
+        status: ToolStatus::Succeeded,
+        exit_code: None,
+        detail: Some(super::super::ToolSettlementDetail::Output(output)),
+    }
+}
+
+#[test]
+fn a_running_step_that_grows_too_long_pushes_out_no_row_beside_it() {
+    let mut state = Snapshot::default();
+    project_events_for_test(
+        &mut state,
+        vec![
+            child_step("before", ""),
+            child_settles("before", "done\n".repeat(200)),
+            child_step("long", ""),
+            child_step("after", &"starting\n".repeat(200)),
+        ],
+    );
+    long_step_prints(&mut state, 0..200);
+    assert_eq!(child_rows(&state), ["before", "long", "after"]);
+    assert!(matches!(
+        &state.subagents[0].items[1].content,
+        ItemContent::Tool { output, .. }
+            if super::super::is_excerpt(output)
+                && output.rfind("\n199 of the build").is_some_and(|at| at + 2048 > output.len())
+    ));
+}
+
+/// Two long rows are too much even cut.
+#[test]
+fn a_finished_step_makes_way_for_one_that_still_runs() {
+    let mut state = Snapshot::default();
+    project_events_for_test(
+        &mut state,
+        vec![
+            child_step("long", ""),
+            child_step("finished", ""),
+            child_step("after", ""),
+        ],
+    );
+    long_step_prints(&mut state, 0..100);
+    let output = "a line of the build\n".repeat(5 * 1024);
+    project_events_for_test(&mut state, vec![child_settles("finished", output)]);
+    assert_eq!(child_rows(&state), ["long", "after"]);
+    // Nothing that ran before it is left to make way.
+    long_step_prints(&mut state, 100..200);
+    assert_eq!(child_rows(&state), ["long", "after"]);
+}
+
+/// Alone they are too much, so each shows less of its middle.
+#[test]
+fn long_rows_a_subagent_still_needs_make_room_for_each_other() {
+    let output = "a line of the build\n".repeat(5 * 1024);
+    for second in [
+        // The newest, though it has ended.
+        vec![
+            child_step("second", ""),
+            child_settles("second", output.clone()),
+        ],
+        // It still runs.
+        vec![child_step("second", &output)],
+        // An answer, which has no status.
+        vec![Event::SubagentItem {
+            id: "child".into(),
+            item: text("second", &output),
+        }],
+    ] {
+        let mut state = Snapshot::default();
+        project_events_for_test(&mut state, vec![child_step("long", "")]);
+        long_step_prints(&mut state, 0..100);
+        project_events_for_test(&mut state, second);
+        assert_eq!(child_rows(&state), ["long", "second"]);
+        long_step_prints(&mut state, 100..200);
+        assert_eq!(child_rows(&state), ["long", "second"]);
+        let items = &state.subagents[0].items;
+        assert!(
+            items
+                .iter()
+                .map(|item| item.content.byte_len())
+                .sum::<usize>()
+                <= MAX_SUBAGENT_HISTORY_BYTES
+        );
+        assert!(matches!(
+            &items[0].content,
+            ItemContent::Tool { output, status: ToolStatus::Running, .. }
+                if super::super::is_excerpt(output) && output.contains("\n199 of the build")
+        ));
+        let (ItemContent::Tool { output, .. } | ItemContent::Text { text: output, .. }) =
+            &items[1].content
+        else {
+            panic!("{:?}", items[1]);
+        };
+        assert!(super::super::is_excerpt(output) && output.ends_with("a line of the build\n"));
+    }
+}
+
+/// The provider counts all of a step's output, of which its row keeps the two
+/// ends.
+#[test]
+fn a_subagents_running_step_goes_on_showing_output_past_what_its_row_keeps() {
+    let mut state = Snapshot::default();
+    let mut events = vec![child_step("long", "")];
+    let mut offset = 0;
+    let mut print = |id: &str, offset, delta: String| {
+        events.push(Event::SubagentOutputDelta {
+            id: "child".into(),
+            item_id: id.into(),
+            offset,
+            delta,
+        });
+    };
+    for line in 0..200 {
+        let delta = format!("{line} {}\n", "of the build ".repeat(80));
+        let length = delta.len();
+        print("long", offset, delta);
+        offset += length;
+    }
+    print("long", offset, "the last line\n".into());
+    // What isn't an excerpt has to be followed exactly.
+    events.push(child_step("short", "early"));
+    events.push(Event::SubagentOutputDelta {
+        id: "child".into(),
+        item_id: "short".into(),
+        offset: 100,
+        delta: "later".into(),
+    });
+    project_events_for_test(&mut state, events);
+    let outputs = state.subagents[0]
+        .items
+        .iter()
+        .map(|item| match &item.content {
+            ItemContent::Tool { output, .. } => output.as_str(),
+            other => panic!("the step's row was replaced: {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    let [long, short] = outputs[..] else {
+        panic!("{} rows", outputs.len());
+    };
+    assert!(long.starts_with("0 of the build"));
+    assert!(super::super::is_excerpt(long) && long.len() < offset);
+    let end = long.rfind("\n199 of the build").unwrap();
+    assert!(end > long.len() - 2 * 1024 && long.ends_with("\nthe last line\n"));
+    assert_eq!(short, "early");
+}
+
 #[test]
 fn unloaded_catalog_rows_do_not_take_followed_history_slots() {
     let mut state = Snapshot::default();
@@ -6638,7 +6852,7 @@ fn unix_websocket_rejects_oversized_frame_before_receiving_its_payload() {
         socket.get_mut().write_all(&[0x81, 127]).unwrap();
         socket
             .get_mut()
-            .write_all(&((FRAME_LIMIT + 1) as u64).to_be_bytes())
+            .write_all(&((READ_LIMIT + 1) as u64).to_be_bytes())
             .unwrap();
         // Keep the connection open: rejection cannot rely on EOF or timeout.
         released.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -8421,12 +8635,22 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
     assert_eq!(snapshot.requests, std::slice::from_ref(&request));
     assert_eq!(notes(&snapshot), 0);
 
+    // One the reviewer leaves to the person says why at once, though the
+    // agent, still waiting, says nothing that would publish it.
+    let mut deferred = review(request.clone(), "this one is yours");
+    deferred.answer = None;
+    handle.answer_reviewed(deferred).unwrap();
+    let noted = handle.snapshot(None).unwrap();
+    assert_eq!(noted.requests, std::slice::from_ref(&request));
+    assert_eq!(notes(&noted), 1);
+    assert!(noted.generation > snapshot.generation);
+
     // The request as read answers it, and the note joins the transcript.
     handle
         .answer_reviewed(review(request.clone(), "the task edits config"))
         .unwrap();
     let snapshot = until(&handle, |snapshot| {
-        !snapshot.busy && snapshot.requests.is_empty() && notes(snapshot) == 1
+        !snapshot.busy && snapshot.requests.is_empty() && notes(snapshot) == 2
     });
     assert!(snapshot.items.iter().any(|item| matches!(
         &item.content,
@@ -8440,7 +8664,7 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
         handle.answer_reviewed(review(request.clone(), "again")),
         Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_SUPERSEDED
     ));
-    assert_eq!(notes(&handle.snapshot(None).unwrap()), 1);
+    assert_eq!(notes(&handle.snapshot(None).unwrap()), 2);
 }
 
 #[test]
@@ -11875,6 +12099,110 @@ fn a_message_given_to_a_running_turn_keeps_what_the_provider_said_it_is_doing() 
         let running = handle.snapshot(None).unwrap();
         assert!(running.busy);
         assert_eq!(running.detail, crate::chat::WAITING_ON_BACKGROUND_WORK);
+    }
+    handle.close().unwrap();
+}
+
+/// A message written while the conversation looked idle can arrive after a
+/// turn began by itself. It waits for the next turn rather than being refused.
+#[test]
+fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
+    use super::super::PromptMode;
+    let command = |text: &str, mode| Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode,
+    };
+    let mut state = Snapshot::default();
+    state.capabilities.queue = true;
+    let goes = |state: &Snapshot, text: &str, mode| match meets_turn(state, command(text, mode)) {
+        Command::Prompt { mode, .. } => mode,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
+    state.busy = true;
+    assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Queue);
+    assert_eq!(goes(&state, "next", PromptMode::Steer), PromptMode::Steer);
+    // Only between turns does a command mean what it was sent for.
+    assert_eq!(goes(&state, " /clear", PromptMode::Send), PromptMode::Send);
+    // Nothing would hold it, so the provider says why it can't go.
+    state.capabilities.queue = false;
+    assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
+}
+
+/// A message the provider only takes into its queue may run now, later or
+/// not until asked, so the chat waits for the provider to say that it works.
+#[test]
+fn a_message_an_idle_provider_queues_does_not_make_the_chat_look_at_work() {
+    struct Queues(crossbeam_channel::Sender<()>);
+    impl Adapter for Queues {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            Ok(match command {
+                Command::Compact => Step {
+                    events: vec![Event::Ready(true)],
+                    ..Step::default()
+                },
+                Command::Prompt { text, .. } => {
+                    self.0.send(()).unwrap();
+                    Step {
+                        prompt_acknowledgement: Some(PromptAcknowledgement::Pending(text)),
+                        ..Step::default()
+                    }
+                }
+                // The provider's answer to the message.
+                _ => Step {
+                    prompt_acknowledgement: Some(PromptAcknowledgement::Settled {
+                        request: "message".into(),
+                        result: Ok(()),
+                    }),
+                    ..Step::default()
+                },
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (taken, submitted) = crossbeam_channel::unbounded();
+    let handle =
+        LocalHandle::start(spec, Box::new(Queues(taken)), initial, store, None, |_| {}).unwrap();
+    handle.command(Command::Compact).unwrap();
+    for (mode, busy) in [
+        (super::super::PromptMode::Queue, false),
+        // One that starts the turn is at work before the provider says so.
+        (super::super::PromptMode::Send, true),
+    ] {
+        let sender = thread::spawn({
+            let handle = handle.clone();
+            move || {
+                handle.try_command(Command::Prompt {
+                    text: "message".into(),
+                    attachments: Vec::new(),
+                    mode,
+                })
+            }
+        });
+        submitted.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.command(Command::Refresh).unwrap();
+        assert_eq!(sender.join().unwrap(), Ok(()));
+        assert_eq!(handle.snapshot(None).unwrap().busy, busy);
     }
     handle.close().unwrap();
 }
