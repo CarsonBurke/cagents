@@ -1053,7 +1053,11 @@ fn open(
                 let socket = cagents::terminal_ipc::daemon_socket_path()?;
                 cagents::control::ControlClient::connect(&socket)?;
             } else {
-                cagents::terminal::ensure_daemon_ready()?;
+                with_wait_notice(
+                    StartupWaitKind::Daemon,
+                    cagents::terminal::ensure_daemon_ready,
+                )
+                .ok_or("starting the background service panicked")??;
             }
         }
         cagents_ui_kit::ui_trace::startup("daemon ready");
