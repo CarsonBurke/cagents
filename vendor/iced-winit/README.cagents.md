@@ -64,7 +64,17 @@ it then.
 
 On X11 `GetMode` answers with the full screen state the window manager has given
 the window. Upstream answers with what the application asked for last, whatever
-the window manager has done since.
+the window manager has done since. `x11_visibility` also watches `_NET_WM_STATE`
+for `_NET_WM_STATE_MAXIMIZED_HORZ`, `_NET_WM_STATE_MAXIMIZED_VERT`, and
+`_NET_WM_STATE_FULLSCREEN` transitions (ignoring unrelated state churn such as
+`_NET_WM_STATE_FOCUSED`) and broadcasts `window::Event::StateChanged`, so a
+state change that keeps the window's size is not missed. When an X11 window
+opens full screen with a validated specific position (`X11RestoredFullscreen`),
+leaving that first full screen into a non-maximized window moves it back to its
+saved position if the current monitor still contains it, because X11 window
+managers may otherwise place a window created directly in full screen at the
+monitor's corner. The `window_visibility` contract in `cagents-iced-contracts`
+covers `visibility::X11FillState` and `visibility::X11RestoredFullscreen`.
 
 The pinned shell kept an already-elapsed `WaitUntil` deadline whenever a later
 one was requested, because it always preferred the earlier deadline. A redraw
@@ -240,9 +250,14 @@ A screen reader hears focus only from the surface that says it is focused, so
 a popup the toplevel's keys are routed to says so in the toplevel's stead for
 as long as either has the platform's keyboard (`a11y::HostFocus`,
 `Control::RoutesKeyboard`), and the last of several does. Without that a
-reader stayed on the control behind a dialog or the command palette. In a
-tree, an open list inside a modal dialog holds the reader's focus rather than
-the dialog (`modal_focus`).
+reader stayed on the control behind a dialog or the command palette. On
+Wayland, SCTK `KeyboardEventVariant::Enter` and `Leave` report non-subsurface
+surface keyboard focus straight to `a11y::HostFocus` through
+`Control::KeyboardFocus`, without emitting a general `WindowEvent::Focused(false)`
+to the application, so a grabbing popup and its window's stand-in lose reader
+focus as soon as the keyboard leaves the popup or the popup closes. In a tree,
+an open list inside a modal dialog holds the reader's focus rather than the
+dialog (`modal_focus`).
 
 The runner drops the application's `run_instance` future when it completes and
 then ignores further events, including those `process_event` delivers to
@@ -419,7 +434,6 @@ and keep handling input. The lost compositor stays until then, so that a window
 or popup opened in between has something to be created with; it is repaired
 with the rest. `graphics_recovery` in `crates/iced-contracts` covers the timing.
 Remove this when the pinned dependency replaces a lost device.
-
 ## A window opened hidden stays off the screen on Wayland
 
 `window::Settings::visible` had no effect on Wayland, which has no hidden
@@ -427,6 +441,20 @@ windows: a toplevel is on the screen from its first frame on. A window opened
 with it off now has its surface and renderer made and draws nothing until
 `window::set_mode` shows it, and it then appears with its first frame, on every
 platform. The window that takes over from another version's opens this way, so
-that making the graphics device is over before it is asked to appear. The
+that making the graphics device is over before it is asked to appear. On X11 it
+asks to be maximized then, as window managers disregard that before. The
 `window_visibility` contract covers the rule. Remove this when the pinned
 dependency can hold back a window's first frame.
+
+## Sanitized AccessKit snapshots
+
+`a11y::tree_update` validates emitted node graphs on a single-`FxHashSet`
+fast path and, when an anomaly is present, sanitizes the graph from the window
+root before handing a `TreeUpdate` to AccessKit—keeping the first node for each
+`NodeId` and pruning duplicate children, cycles, dangling child IDs, and
+unreachable orphans (falling focus back to the window root if needed). Ordinary
+valid snapshots take the fast path with one pre-sized `FxHashSet` and no node
+copies or map rebuilds. This guards against
+`accesskit_consumer::tree::State::update` panicking on duplicate child IDs.
+Covered by `a11y::tests` in `vendor/iced-winit/src/a11y.rs`. Remove this
+backport when the pinned dependency guarantees valid AccessKit snapshots.

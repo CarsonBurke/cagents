@@ -63,7 +63,8 @@ mod execution_deltas;
 pub(crate) mod fixture_seed;
 pub(super) mod floor;
 pub(super) use execution::{
-    AuthorityError, ExecutionError, ResidentRelease, Retained, same_authenticated_terminal,
+    AdoptedChat, AuthorityError, ClaimCas, ExecutionError, PreLaunchClaim, ResidentRelease,
+    Retained, same_authenticated_terminal,
 };
 mod late_sync;
 mod limit_waits;
@@ -386,6 +387,9 @@ pub(crate) struct Registry {
     /// Whether the daemon is closing its providers to exit, which is why a
     /// turn cancelled from then on ended.
     stopping: bool,
+    /// Bumped when `automation_prompt_settled` is updated outside the prompt
+    /// ledger (for example, on automation enable/disable or session opt-in).
+    prompt_settled_generation: u64,
     /// The chats whose provider this daemon saw to have ended, each with the
     /// daemon that ran it.
     ended_providers: HashMap<crate::model::TerminalId, crate::model::HostSessionProof>,
@@ -654,6 +658,7 @@ impl Registry {
             mail_posted: Default::default(),
             write_turn: super::lock::WriteTurn::for_database(path),
             unsynced: std::sync::Arc::new(late_sync::Unsynced::new(path)),
+            prompt_settled_generation: 0,
         }
     }
 

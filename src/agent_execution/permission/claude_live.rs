@@ -792,6 +792,33 @@ fn inspect_line(
     None
 }
 
+/// What a line of a Claude transcript is to one conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeLine {
+    /// A message of the conversation itself. What the person, or whoever
+    /// writes in their place, sent names the permission mode it had then.
+    Message { mode: Option<String> },
+    /// Anything else, as a subagent's message or another conversation's.
+    Other,
+    /// It names a permission mode and can't be read.
+    Unreadable,
+}
+
+/// Reads a line of a Claude transcript for the conversation `session_id`.
+pub fn read_claude_line(line: &[u8], session_id: &str) -> ClaudeLine {
+    let mut written = None;
+    let mode = match inspect_line(line, session_id, jiff::Timestamp::MIN, &mut written) {
+        Some(LiveModeOutcome::UnreadableNewer) => return ClaudeLine::Unreadable,
+        Some(LiveModeOutcome::Mode(mode)) => Some(mode),
+        Some(LiveModeOutcome::NoFreshMode) | None => None,
+    };
+    // Only a message of this conversation has its time noted.
+    match written {
+        Some(_) => ClaudeLine::Message { mode },
+        None => ClaudeLine::Other,
+    }
+}
+
 #[cfg(unix)]
 fn open_regular_owned_file(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};

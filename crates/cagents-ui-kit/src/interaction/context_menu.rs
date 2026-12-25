@@ -692,7 +692,8 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
         let press = match event {
             Event::Mouse(
                 mouse::Event::ButtonPressed(mouse::Button::Left)
-                | mouse::Event::WheelScrolled { .. },
+                | mouse::Event::WheelScrolled { .. }
+                | mouse::Event::CursorEntered,
             ) => cursor.position(),
             Event::Touch(cosmic::iced::touch::Event::FingerPressed { position, .. }) => {
                 Some(*position)
@@ -2100,6 +2101,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cursor_entered_without_motion_opens_submenu_folder() {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Size::new(500.0, 400.0);
+        let viewport = Rectangle::with_size(window);
+        let anchor = Point::new(80.0, 80.0);
+        let mut element = surface(widget::menu::items(
+            &std::collections::HashMap::new(),
+            vec![
+                widget::menu::Item::Button("First", None, RowAction(0)),
+                widget::menu::Item::Folder(
+                    "Worktrees in sidebar",
+                    vec![
+                        widget::menu::Item::Button("Grouped", None, RowAction(1)),
+                        widget::menu::Item::Button("Expanded", None, RowAction(2)),
+                    ],
+                ),
+                widget::menu::Item::Button("Last", None, RowAction(3)),
+            ],
+        ));
+        let widget = element.as_widget_mut();
+        let mut tree = Tree::new(&*widget);
+        widget.diff(&mut tree);
+        let row = widget.layout(&mut tree, &renderer, &layout::Limits::new(window, window));
+        let mut messages = Vec::new();
+        widget.update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            Layout::new(&row),
+            mouse::Cursor::Available(anchor),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        let mut popup = widget
+            .overlay(
+                &mut tree,
+                Layout::new(&row),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .expect("opened context menu");
+        let node = popup.as_overlay_mut().layout(&renderer, window);
+        popup.as_overlay_mut().update(
+            &Event::Window(window::Event::RedrawRequested(Instant::now())),
+            Layout::new(&node),
+            mouse::Cursor::Available(anchor),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+        );
+        let node = popup.as_overlay_mut().layout(&renderer, window);
+        assert_eq!(
+            Layout::new(&node).children().count(),
+            1,
+            "submenu should start closed"
+        );
+        let menu = Layout::new(&node).children().next().expect("measured menu");
+        let folder_bounds = menu.children().nth(1).expect("submenu folder row").bounds();
+        // Hover the label side of the folder row via CursorEntered alone (no
+        // preceding CursorMoved), matching Wayland surface-entry delivery.
+        let label_point = Point::new(
+            folder_bounds.x + folder_bounds.width * 0.25,
+            folder_bounds.center_y(),
+        );
+        popup.as_overlay_mut().update(
+            &Event::Mouse(mouse::Event::CursorEntered),
+            Layout::new(&node),
+            mouse::Cursor::Available(label_point),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+        );
+        let after = popup.as_overlay_mut().layout(&renderer, window);
+        assert_eq!(
+            Layout::new(&after).children().count(),
+            2,
+            "CursorEntered over folder label should open its submenu"
+        );
     }
 
     #[test]

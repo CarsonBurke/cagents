@@ -221,6 +221,12 @@ impl StartupPermissionPolicy {
     pub fn preserves_tool_rules(&self) -> bool {
         self.pinned.is_some()
     }
+
+    /// This policy with `mode` in place of its own. It keeps the tool rules it
+    /// had; one that asked for nothing has none, and takes the account's.
+    pub fn in_mode(self, mode: String) -> Self {
+        Self { mode, ..self }
+    }
 }
 
 /// What a conversation whose provider ended starts with again, however the

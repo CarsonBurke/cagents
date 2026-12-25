@@ -38,8 +38,9 @@ impl Runtime {
                 .reader()
                 .and_then(|handle| handle.resident_snapshot_with_clock())
                 .is_some_and(|(snapshot, _)| {
-                    self.logical_prose
-                        .has_projected(self.with_kept_place(&snapshot))
+                    self.over_saved_view_already(&snapshot).is_some_and(|read| {
+                        self.logical_prose.has_projected(self.with_kept_place(read))
+                    })
                 })
     }
 
@@ -778,6 +779,39 @@ impl Runtime {
             // the conversation, and a read that succeeds withdraws it.
             self.failures.retain(|note| note.text != *previous);
             self.unplaced_failures.retain(|notice| notice != previous);
+        }
+        if snapshot.error != self.snapshot.error
+            && let Some(previous) = &self.snapshot.error
+        {
+            // That the permission mode is still to come is true only while the
+            // chat says so, so its note keeps only what the provider reported.
+            let reported = chat::failure::without_mode_notice(previous);
+            let waited = reported != Some(previous.as_str());
+            // As it begins to wait, one note says both.
+            let begins = !waited
+                && snapshot.error.as_deref().is_some_and(|error| {
+                    error != previous && chat::failure::without_mode_notice(error) == reported
+                });
+            if waited || begins {
+                let stays = reported.filter(|_| waited);
+                if let Some(index) = self
+                    .failures
+                    .iter()
+                    .rposition(|note| note.text == *previous)
+                {
+                    match stays {
+                        Some(reported) => self.failures[index].text = reported.to_owned(),
+                        None => drop(self.failures.remove(index)),
+                    }
+                }
+                let mut unplaced = self.unplaced_failures.iter();
+                if let Some(index) = unplaced.position(|notice| notice == previous) {
+                    match stays {
+                        Some(reported) => self.unplaced_failures[index] = reported.to_owned(),
+                        None => drop(self.unplaced_failures.remove(index)),
+                    }
+                }
+            }
         }
         if snapshot.error != self.snapshot.error
             && let Some(error) = &snapshot.error

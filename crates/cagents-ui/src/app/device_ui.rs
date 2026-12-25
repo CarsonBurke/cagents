@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 
 mod diagnostics_and_launch;
+mod kept;
 mod types;
 use diagnostics_and_launch::*;
 pub(super) use diagnostics_and_launch::{cli_json, diagnose, open_counterpart};
@@ -124,7 +125,8 @@ fn editor_loaded(
     let unsaved = read
         .as_ref()
         .ok()
-        .and_then(|read| unsaved::find_other_than(&read.text, None, place));
+        .and_then(|read| unsaved::find_other_than(&read.text, None, place))
+        .map(Box::new);
     Action::EditorLoaded {
         generation,
         result: read.map(editor::Reply::Read),
@@ -231,6 +233,9 @@ pub(super) struct State {
     pub(super) comparison: Option<super::device_copy::Comparison>,
     linked_file: Option<PathBuf>,
     linked_fragment: Option<String>,
+    /// The linked file is one the window's last process had open, so the
+    /// keyboard isn't for it unless it was in it.
+    linked_again: bool,
     /// A folder being opened to show where a file in it is, and that file,
     /// whose row takes the keyboard once the folder is listed.
     shown_file: Option<(PathBuf, String)>,
@@ -822,6 +827,7 @@ impl Default for State {
             viewed_entry: None,
             comparison: None,
             linked_file: None,
+            linked_again: false,
             shown_file: None,
             linked_fragment: None,
             notice: None,
@@ -3082,6 +3088,7 @@ impl Cagents {
                 self.device_ui.panel = Panel::Files;
                 self.device_ui.choosing = false;
                 self.device_ui.linked_file = Some(file.into());
+                self.device_ui.linked_again = false;
                 self.device_ui.linked_fragment = fragment;
                 self.device_ui.path = directory.display().to_string();
                 self.device_ui.open = true;
@@ -3692,7 +3699,8 @@ impl Cagents {
                         self.device_ui.refused = None;
                         self.device_ui.unconfirmed_save = None;
                         self.device_ui.file_revision = file_revision;
-                        let linked = self.device_ui.linked_file.take().is_some();
+                        let linked = self.device_ui.linked_file.take().is_some()
+                            && !self.device_ui.linked_again;
                         let fragment = self.device_ui.linked_fragment.take();
                         // Markdown opens rendered, as in a repository pane,
                         // unless a link asked for a place in it, which only
@@ -3704,7 +3712,7 @@ impl Cagents {
                             });
                         self.device_ui.load_file_content(text);
                         if let Some(left) = left_unsaved {
-                            self.device_ui.recover_unsaved(left);
+                            self.device_ui.recover_unsaved(*left);
                         }
                         if let Some(fragment) = fragment {
                             self.device_ui.jump_to_fragment(&fragment);

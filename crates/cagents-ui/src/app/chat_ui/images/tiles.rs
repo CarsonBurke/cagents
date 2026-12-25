@@ -70,6 +70,35 @@ pub(in crate::app::chat_ui) fn file_name(content: &ItemContent) -> Option<&str> 
     })
 }
 
+/// Button styling for a gallery image tile: an accent-stroked ring on hover,
+/// press, and keyboard focus so the highlight remains clearly visible against
+/// light-theme tiles as well as dark ones.
+fn tile_button_style() -> cosmic::theme::Button {
+    let appearance = |focused: bool, theme: &cosmic::Theme| {
+        crate::ui_controls::focus_ring_within(design::button_style(), focused, theme)
+    };
+    cosmic::theme::Button::Custom {
+        active: Box::new(appearance),
+        disabled: Box::new(move |theme| appearance(false, theme)),
+        hovered: Box::new(move |focused, theme| widget::button::Style {
+            background: Some(iced::Background::Color(crate::ui_controls::hover_fill(
+                theme,
+            ))),
+            border_width: design::BORDER_WIDTH,
+            border_color: design::accent_color(theme),
+            ..appearance(focused, theme)
+        }),
+        pressed: Box::new(move |focused, theme| widget::button::Style {
+            background: Some(iced::Background::Color(crate::ui_controls::pressed_fill(
+                theme,
+            ))),
+            border_width: design::BORDER_WIDTH,
+            border_color: design::accent_color(theme),
+            ..appearance(focused, theme)
+        }),
+    }
+}
+
 /// The line under a tile that names its picture's file. It gives way in the
 /// middle, as names such as `settings-page-before.png` and
 /// `settings-page-after.png` differ at their end.
@@ -139,20 +168,24 @@ impl Runtime {
     ) -> Element<'static, Message> {
         let captioned = captioned(pictures);
         let tiles = pictures.iter().enumerate().map(|(position, item)| {
-            let tile = self.image_tile(item, position + 1);
-            if !captioned {
-                return tile;
-            }
-            let name = file_name(&item.content).unwrap_or_default().to_owned();
-            widget::column::with_children(vec![
-                tile,
-                widget::container(caption(name))
-                    .padding([0, INSET])
-                    .height(CAPTION_HEIGHT)
-                    .into(),
-            ])
-            .spacing(step::GAP_XS)
-            .into()
+            let (tile, tip) = self.image_tile(item, position + 1);
+            let content: Element<'static, Message> = if !captioned {
+                tile
+            } else {
+                let name = file_name(&item.content).unwrap_or_default().to_owned();
+                widget::column::with_children(vec![
+                    tile,
+                    widget::container(caption(name))
+                        .padding([0, INSET])
+                        .height(CAPTION_HEIGHT)
+                        .into(),
+                ])
+                .spacing(step::GAP_XS)
+                .into()
+            };
+            // Below the tile (and any caption beneath it), so it covers
+            // neither the step header above nor the file name below.
+            crate::interaction::tooltip(content, tip)
         });
         // At most as wide as its tiles side by side, so two pictures are
         // two full tiles rather than two narrow ones in a wide row.
@@ -169,8 +202,9 @@ impl Runtime {
     }
 
     /// One tile of a gallery: the picture, fit whole within the tile, which
-    /// opens it in the viewer, or what stands in for it until it is read.
-    fn image_tile(&self, item: &chat::Item, number: usize) -> Element<'static, Message> {
+    /// opens it in the viewer, or what stands in for it until it is read, along
+    /// with its tooltip text.
+    fn image_tile(&self, item: &chat::Item, number: usize) -> (Element<'static, Message>, String) {
         let label = label(&item.content, number);
         let cached = self.presentation_cache().get(self.cache_key(item));
         // `sync` stops every read the transcript no longer wants.
@@ -250,15 +284,13 @@ impl Runtime {
         let tile = crate::interaction::a11y_target(
             widget::button::custom(frame)
                 .name(name)
-                .class(crate::ui_controls::control_style(false, None))
+                .class(tile_button_style())
                 .padding(INSET)
                 .width(Length::Fill)
                 .on_press_maybe(press.map(action)),
         );
-        // Above, clear of the caption beneath that it would cover.
-        let tile = crate::interaction::tooltip_above(tile, tip);
         let tile = crate::ui_controls::owned(owner, tile);
-        match cached.and_then(|cached| cached.image.as_ref()) {
+        let tile = match cached.and_then(|cached| cached.image.as_ref()) {
             Some(handle) => {
                 let image = ImageRef::Transcript(self.target, handle.id());
                 let path = clipboard::has_copyable_path(self, &item.content);
@@ -267,7 +299,8 @@ impl Runtime {
                 })
             }
             None => tile,
-        }
+        };
+        (tile, tip)
     }
 
     /// The size the picture `id` names is read at: a tile's when it is drawn
@@ -447,5 +480,35 @@ mod tests {
         assert_eq!(run_length([false, true]), 0);
         assert_eq!(run_length([true; 7]), 7);
         assert_eq!(run_length(std::iter::empty()), 0);
+    }
+
+    #[test]
+    fn tile_button_style_draws_visible_accent_ring_in_light_and_dark_themes() {
+        let cosmic::theme::Button::Custom {
+            active,
+            hovered,
+            pressed,
+            ..
+        } = tile_button_style()
+        else {
+            panic!("expected custom button style");
+        };
+        for theme in [cosmic::Theme::light(), cosmic::Theme::dark()] {
+            let accent = design::accent_color(&theme);
+            let resting = active(false, &theme);
+            assert_eq!(resting.border_width, 0.0);
+
+            let focused = active(true, &theme);
+            assert_eq!(focused.border_width, design::BORDER_WIDTH);
+            assert_eq!(focused.border_color, accent);
+
+            let hover = hovered(false, &theme);
+            assert_eq!(hover.border_width, design::BORDER_WIDTH);
+            assert_eq!(hover.border_color, accent);
+
+            let down = pressed(false, &theme);
+            assert_eq!(down.border_width, design::BORDER_WIDTH);
+            assert_eq!(down.border_color, accent);
+        }
     }
 }

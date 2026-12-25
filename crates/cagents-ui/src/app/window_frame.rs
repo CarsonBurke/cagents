@@ -149,11 +149,8 @@ mod tests {
 
     /// A process of the window kept in `database`, and how the window opens.
     fn opened(database: &Path) -> (Cagents, window::Id, window::Settings) {
-        let (session, _) = SessionRuntime::open(
-            database.to_owned(),
-            crate::model::BootId::new("window-frame"),
-        )
-        .unwrap();
+        let (session, _) =
+            SessionRuntime::open(database, crate::model::BootId::new("window-frame")).unwrap();
         let view = (session.operation_store().load_window_view())
             .unwrap()
             .map(|view| serde_json::from_str(&view).unwrap());
@@ -199,12 +196,46 @@ mod tests {
         }
     }
 
-    fn filled(window: window::Id, fill: WindowFill, asked_at: Option<Size>) -> Message {
+    fn filled_at(
+        window: window::Id,
+        fill: WindowFill,
+        asked_at: Option<Size>,
+        generation: u64,
+    ) -> Message {
         Message::WindowFilled {
             window,
             fill,
             asked_at,
+            generation,
         }
+    }
+
+    fn filled(
+        app: &Cagents,
+        window: window::Id,
+        fill: WindowFill,
+        asked_at: Option<Size>,
+    ) -> Message {
+        filled_at(
+            window,
+            fill,
+            asked_at,
+            app.window_geometry.fill_query_generation,
+        )
+    }
+
+    fn moved(window: window::Id, x: f32, y: f32) -> Message {
+        Message::WindowMoved {
+            window,
+            position: Point::new(x, y),
+        }
+    }
+
+    fn specific_position(opens: &window::Settings) -> Point {
+        let window::Position::Specific(position) = opens.position else {
+            panic!("the window opens where the system likes");
+        };
+        position
     }
 
     fn database() -> (tempfile::TempDir, PathBuf) {
@@ -323,7 +354,7 @@ mod tests {
         app.settings.ui_scale = 1.25;
         drop(app.update(resized(main, 960.0, 640.0)));
         let free = app.window_geometry.size_there;
-        drop(app.update(filled(main, WindowFill::default(), free)));
+        drop(app.update(filled(&app, main, WindowFill::default(), free)));
         settled(&mut app);
         drop(app.update(Message::WindowMoved {
             window: main,
@@ -336,22 +367,236 @@ mod tests {
         }));
         drop(app.update(resized(main, 1_536.0, 864.0)));
         // An answer from before it was maximized comes late.
-        drop(app.update(filled(main, WindowFill::default(), free)));
+        drop(app.update(filled(&app, main, WindowFill::default(), free)));
         let whole = app.window_geometry.size_there;
-        drop(app.update(filled(main, MAXIMIZED, whole)));
-        drop(app.update(Message::WindowMoved {
-            window: main,
-            position: Point::ORIGIN,
-        }));
+        drop(app.update(filled(&app, main, MAXIMIZED, whole)));
+        // Maximized on the same 1920x1080 monitor containing (2000, 40).
+        drop(app.update(moved(main, 1_536.0, 0.0)));
         killed(app);
 
         let (_, _, opens) = opened(&database);
         assert!(opens.maximized);
         assert_eq!(opens.size, Size::new(1_200.0, 800.0));
-        let window::Position::Specific(position) = opens.position else {
-            panic!("the window opens where the system likes");
-        };
-        assert_eq!(position, Point::new(2_000.0, 40.0));
+        assert_eq!(specific_position(&opens), Point::new(2_000.0, 40.0));
+    }
+
+    #[test]
+    fn a_move_before_the_fill_answer_waits_until_fill_is_known() {
+        let (_directory, database) = database();
+        let (mut app, main, _) = opened(&database);
+        app.settings.ui_scale = 1.25;
+
+        // Opening free: the move arrives before the fill answer, and commits
+        // only once the answer for the opening size is in.
+        drop(app.update(resized(main, 960.0, 640.0)));
+        let free = app.window_geometry.size_there;
+        drop(app.update(moved(main, 160.0, 32.0)));
+        assert_eq!(app.window_geometry.frame().position(), None);
+        drop(app.update(filled(&app, main, WindowFill::default(), free)));
+        assert_eq!(
+            app.window_geometry.frame().position(),
+            Some(Point::new(200.0, 40.0))
+        );
+        settled(&mut app);
+
+        // Moving without a resize once the answer is in commits right away.
+        drop(app.update(moved(main, 240.0, 64.0)));
+        assert_eq!(
+            app.window_geometry.frame().position(),
+            Some(Point::new(300.0, 80.0))
+        );
+
+        // Maximizing: the move to the monitor's corner arrives before the
+        // fill answer and must not overwrite the window's own place.
+        drop(app.update(resized(main, 1_536.0, 864.0)));
+        let whole = app.window_geometry.size_there;
+        drop(app.update(moved(main, 0.0, 0.0)));
+        assert_eq!(
+            app.window_geometry.frame().position(),
+            Some(Point::new(300.0, 80.0))
+        );
+        drop(app.update(filled(&app, main, MAXIMIZED, whole)));
+        assert_eq!(
+            app.window_geometry.frame().position(),
+            Some(Point::new(300.0, 80.0))
+        );
+
+        // Unmaximizing: when the fill answer arrives before the restored move
+        // settles, the monitor's corner is still not saved as the window's own.
+        drop(app.update(resized(main, 960.0, 640.0)));
+        drop(app.update(filled(&app, main, WindowFill::default(), free)));
+        assert_eq!(
+            app.window_geometry.frame().position(),
+            Some(Point::new(300.0, 80.0))
+        );
+
+        // Maximizing again with the move before the fill answer keeps the
+        // free corner and size across restarts.
+        drop(app.update(resized(main, 1_536.0, 864.0)));
+        drop(app.update(moved(main, 0.0, 0.0)));
+        drop(app.update(filled(&app, main, MAXIMIZED, whole)));
+        killed(app);
+
+        let (_, _, opens) = opened(&database);
+        assert!(opens.maximized);
+        assert_eq!(opens.size, Size::new(1_200.0, 800.0));
+        assert_eq!(specific_position(&opens), Point::new(300.0, 80.0));
+    }
+
+    #[test]
+    fn a_filled_window_moved_to_another_monitor_opens_there_next_time() {
+        let (_directory, database) = database();
+        let (mut app, main, _) = opened(&database);
+        drop(app.update(resized(main, 1_200.0, 800.0)));
+        let free = app.window_geometry.size_there;
+        drop(app.update(filled(&app, main, WindowFill::default(), free)));
+        settled(&mut app);
+        drop(app.update(moved(main, 300.0, 80.0)));
+
+        // Maximizing on the first monitor keeps the free corner inside it.
+        drop(app.update(resized(main, 1_920.0, 1_080.0)));
+        let monitor_one = app.window_geometry.size_there;
+        drop(app.update(moved(main, 0.0, 0.0)));
+        drop(app.update(filled(&app, main, MAXIMIZED, monitor_one)));
+        assert_eq!(
+            app.window_geometry.frame().position(),
+            Some(Point::new(300.0, 80.0))
+        );
+
+        // Moving the maximized window to a second monitor of the same size
+        // sends no resize; the saved corner is outside it, so the new
+        // monitor's corner is saved.
+        drop(app.update(moved(main, 1_920.0, 0.0)));
+        killed(app);
+
+        let (mut app, main, opens) = opened(&database);
+        assert!(opens.maximized);
+        assert_eq!(opens.size, Size::new(1_200.0, 800.0));
+        assert_eq!(specific_position(&opens), Point::new(1_920.0, 0.0));
+
+        // Moving to a differently sized monitor to the left sends a resize
+        // and a move before the fill answer.
+        drop(app.update(resized(main, 1_920.0, 1_080.0)));
+        drop(app.update(moved(main, 1_920.0, 0.0)));
+        drop(app.update(filled(&app, main, MAXIMIZED, monitor_one)));
+        settled(&mut app);
+        drop(app.update(resized(main, 2_560.0, 1_440.0)));
+        let monitor_left = app.window_geometry.size_there;
+        drop(app.update(moved(main, -2_560.0, 0.0)));
+        drop(app.update(filled(&app, main, MAXIMIZED, monitor_left)));
+        killed(app);
+
+        let (_, _, opens) = opened(&database);
+        assert!(opens.maximized);
+        assert_eq!(opens.size, Size::new(1_200.0, 800.0));
+        assert_eq!(specific_position(&opens), Point::new(-2_560.0, 0.0));
+    }
+
+    #[test]
+    fn a_state_change_that_keeps_the_size_queries_and_saves_the_new_fill() {
+        let (_directory, database) = database();
+        let (mut app, main, _) = opened(&database);
+        app.settings.ui_scale = 1.0;
+
+        // Free -> maximized at 1920x1080.
+        drop(app.update(resized(main, 1_200.0, 800.0)));
+        let free = app.window_geometry.size_there;
+        drop(app.update(filled(&app, main, WindowFill::default(), free)));
+        settled(&mut app);
+        drop(app.update(moved(main, 300.0, 80.0)));
+        drop(app.update(resized(main, 1_920.0, 1_080.0)));
+        let whole = app.window_geometry.size_there;
+        drop(app.update(moved(main, 0.0, 0.0)));
+        drop(app.update(filled(&app, main, MAXIMIZED, whole)));
+        assert_eq!(app.window_edge_inset(), 0.0);
+
+        // Another window's state change asks nothing of the main window.
+        let other = window_geometry_message(&window::Event::StateChanged, window::Id::unique())
+            .expect("state change event");
+        let without_query = app.update(other).units();
+
+        // Maximized -> fullscreen with no resize asks the backend and saves
+        // fullscreen while keeping the free size and place.
+        let state_changed =
+            window_geometry_message(&window::Event::StateChanged, main).expect("state change");
+        assert!(app.update(state_changed).units() > without_query);
+        drop(app.update(filled(&app, main, FULLSCREEN, whole)));
+        assert!(app.window_now().fullscreen && !app.window_now().maximized);
+        killed(app);
+
+        let (mut app, main, opens) = opened(&database);
+        assert!(opens.fullscreen && !opens.maximized);
+        assert_eq!(opens.size, Size::new(1_200.0, 800.0));
+        assert_eq!(specific_position(&opens), Point::new(300.0, 80.0));
+
+        // Leaving fullscreen to a same-size free window updates fill and
+        // restores the resize border without needing a resize event.
+        drop(app.update(resized(main, 1_920.0, 1_080.0)));
+        let whole = app.window_geometry.size_there;
+        drop(app.update(filled(&app, main, FULLSCREEN, whole)));
+        settled(&mut app);
+        let without_query = app
+            .update(Message::WindowStateChanged(window::Id::unique()))
+            .units();
+        assert!(app.update(Message::WindowStateChanged(main)).units() > without_query);
+        drop(app.update(filled(&app, main, WindowFill::default(), whole)));
+        assert_eq!(app.window_edge_inset(), design::WINDOW_RESIZE_BORDER);
+        killed(app);
+
+        let (_, _, opens) = opened(&database);
+        assert!(!opens.fullscreen && !opens.maximized);
+        assert_eq!(opens.size, Size::new(1_920.0, 1_080.0));
+    }
+
+    #[test]
+    fn a_stale_fill_answer_at_the_same_size_does_not_overwrite_a_newer_query() {
+        let (_directory, database) = database();
+        let (mut app, main, _) = opened(&database);
+        app.settings.ui_scale = 1.0;
+
+        drop(app.update(resized(main, 1_200.0, 800.0)));
+        let free = app.window_geometry.size_there;
+        drop(app.update(filled(&app, main, WindowFill::default(), free)));
+        settled(&mut app);
+        drop(app.update(moved(main, 300.0, 80.0)));
+
+        // Resize to 1920x1080 starts query 1; before it answers, a same-size
+        // `_NET_WM_STATE` change starts query 2 at the same `size_there`.
+        drop(app.update(resized(main, 1_920.0, 1_080.0)));
+        let whole = app.window_geometry.size_there;
+        let first_generation = app.window_geometry.fill_query_generation;
+        drop(app.update(Message::WindowStateChanged(main)));
+        let second_generation = app.window_geometry.fill_query_generation;
+        assert!(second_generation > first_generation);
+
+        // Query 2 answers first with fullscreen; a late answer from query 1 at
+        // the exact same `whole` size must not overwrite fullscreen.
+        drop(app.update(filled_at(main, FULLSCREEN, whole, second_generation)));
+        assert!(app.window_now().fullscreen && !app.window_now().maximized);
+        drop(app.update(filled_at(main, MAXIMIZED, whole, first_generation)));
+        assert!(app.window_now().fullscreen && !app.window_now().maximized);
+
+        // Also when a newer query is already in flight before the earlier one
+        // answers: the earlier answer is dropped, then the newer one applies.
+        drop(app.update(Message::WindowStateChanged(main)));
+        let third_generation = app.window_geometry.fill_query_generation;
+        drop(app.update(Message::WindowStateChanged(main)));
+        let fourth_generation = app.window_geometry.fill_query_generation;
+        drop(app.update(filled_at(
+            main,
+            WindowFill::default(),
+            whole,
+            third_generation,
+        )));
+        assert!(app.window_now().fullscreen);
+        drop(app.update(filled_at(main, MAXIMIZED, whole, fourth_generation)));
+        assert!(app.window_now().maximized && !app.window_now().fullscreen);
+        killed(app);
+
+        let (_, _, opens) = opened(&database);
+        assert!(opens.maximized && !opens.fullscreen);
+        assert_eq!(opens.size, Size::new(1_200.0, 800.0));
+        assert_eq!(specific_position(&opens), Point::new(300.0, 80.0));
     }
 
     #[test]

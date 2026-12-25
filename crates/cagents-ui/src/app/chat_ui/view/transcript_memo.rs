@@ -1541,7 +1541,7 @@ impl Runtime {
                         text_copy::CopyKey::Item(id) | text_copy::CopyKey::Block(id, _) => {
                             Some(id.as_str())
                         }
-                        text_copy::CopyKey::Failure(_) => None,
+                        text_copy::CopyKey::Failure(_) | text_copy::CopyKey::SideAnswer(_) => None,
                     };
                     if let Some(id) = target_id {
                         for (index, item) in self.snapshot.items.iter().enumerate() {

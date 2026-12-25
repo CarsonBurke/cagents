@@ -11,7 +11,8 @@ mod text_copy;
 mod unread;
 use super::observed_at;
 use crate::chat::{
-    Command, CommandAction, Event, Item, ItemContent, Phase, Role, ToolSettlementDetail, ToolStatus,
+    Command, CommandAction, DeliveryKind, Event, Item, ItemContent, Phase, Role,
+    ToolSettlementDetail, ToolStatus,
 };
 use crate::digest::sha256_hex;
 use base64::Engine as _;
@@ -279,6 +280,7 @@ impl PendingAppend {
 
 struct ItemWrite {
     id: String,
+    replaced_id: Option<String>,
     ordinal: i64,
     inserted: bool,
     copy_invalidated: bool,
@@ -1086,9 +1088,9 @@ impl Store {
             .map_err(StoreError::from)
     }
     /// Every unbounded field becomes a byte-addressed chunk, so the serialized item
-    /// holds identity alone. Returns a non-fatal warning instead of an error when an
-    /// item's identity still cannot be cached intact: a single unrepresentable item
-    /// must never end the conversation.
+    /// holds identity alone. Oversized identity metadata is shortened in place, or
+    /// replaced with an inline notice when it still cannot fit, without failing the
+    /// conversation. Returns a non-fatal warning for unreadable inline media.
     pub(super) fn put(&mut self, item: Item, older: bool) -> Result<Option<String>, String> {
         self.put_inner(item, older).map_err(String::from)
     }
@@ -1113,6 +1115,9 @@ impl Store {
             if let Some(error) = write.index_error {
                 return Err(error);
             }
+            if let Some(replaced) = &write.replaced_id {
+                self.changed(replaced);
+            }
             self.changed(&write.id);
             self.dirty = true;
             #[cfg(test)]
@@ -1134,18 +1139,32 @@ impl Store {
         assigned: Option<i64>,
     ) -> Result<(Option<String>, Option<ItemWrite>), StoreError> {
         let older = origin != ItemOrigin::Live;
-        let previous: Option<(i64, Vec<u8>, i64)> = self
+        let previous: Option<(String, i64, Vec<u8>, i64)> = match self
             .db
             .query_row(
                 "SELECT ordinal,metadata,len0 FROM items WHERE id=?1",
                 [&item.id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-            .optional()?;
+            .optional()?
+        {
+            Some((ordinal, metadata, len0)) => Some((item.id.clone(), ordinal, metadata, len0)),
+            None => {
+                let notice_id = uncached_notice_id(&item.id);
+                self.db
+                    .query_row(
+                        "SELECT ordinal,metadata,len0 FROM items WHERE id=?1",
+                        [&notice_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?
+                    .map(|(ordinal, metadata, len0)| (notice_id, ordinal, metadata, len0))
+            }
+        };
         if origin == ItemOrigin::RecognizedReceipt && previous.is_none() {
             return Ok((None, None));
         }
-        if older && let Some((_, metadata, input_bytes)) = &previous {
+        if older && let Some((_, _, metadata, input_bytes)) = &previous {
             let cached: Item = postcard::from_bytes(metadata)?;
             // Completing the pending saved record supplies an outcome for a
             // call whose status was provisional when the transcript opened.
@@ -1199,33 +1218,35 @@ impl Store {
             item.started_at = item.at;
         }
         let mut preserve_input = false;
-        if let Some((_, metadata, _)) = &previous {
+        if let Some((previous_id, _, metadata, _)) = &previous {
             let old: Item = postcard::from_bytes(metadata)?;
-            // A reader's message the provider repeats keeps the place in its
-            // turn it had when it first arrived.
-            if !older && old.reader_message() && item.reader_message() {
-                item.set_steered(old.steered());
-            }
             item.started_at = old.started_at.or(old.at).or(item.started_at);
-            if older {
-                item.at = item.at.or(old.at);
-            } else if matches!(old.content, ItemContent::Delivery { .. })
-                && matches!(item.content, ItemContent::Delivery { .. })
-            {
-                // A delivery arrives once. Its row rewritten later, as a
-                // report whose text the provider gives after its heading,
-                // still arrived when it first did.
-                item.at = old.at.or(item.at);
-            }
-            if let (
-                ItemContent::Tool { name, input, .. },
-                ItemContent::Tool { name: old_name, .. },
-            ) = (&mut item.content, old.content)
-            {
-                if name.is_empty() {
-                    *name = old_name;
+            if *previous_id == item.id {
+                // A reader's message the provider repeats keeps the place in its
+                // turn it had when it first arrived.
+                if !older && old.reader_message() && item.reader_message() {
+                    item.set_steered(old.steered());
                 }
-                preserve_input = input.is_empty();
+                if older {
+                    item.at = item.at.or(old.at);
+                } else if matches!(old.content, ItemContent::Delivery { .. })
+                    && matches!(item.content, ItemContent::Delivery { .. })
+                {
+                    // A delivery arrives once. Its row rewritten later, as a
+                    // report whose text the provider gives after its heading,
+                    // still arrived when it first did.
+                    item.at = old.at.or(item.at);
+                }
+                if let (
+                    ItemContent::Tool { name, input, .. },
+                    ItemContent::Tool { name: old_name, .. },
+                ) = (&mut item.content, old.content)
+                {
+                    if name.is_empty() {
+                        *name = old_name;
+                    }
+                    preserve_input = input.is_empty();
+                }
             }
         }
         let mut warning = None;
@@ -1247,7 +1268,7 @@ impl Store {
         // length is kept beside it so that a part of the body can be given
         // back to the files it belongs to.
         let mut spans: Vec<usize> = Vec::new();
-        let (mut body0, body1, body2) = match &mut item.content {
+        let (mut body0, mut body1, mut body2) = match &mut item.content {
             ItemContent::Text { text, .. } => (std::mem::take(text), String::new(), String::new()),
             // A delivery's body is as unbounded as prose; who sent it is identity.
             ItemContent::Delivery { body, .. } => {
@@ -1285,13 +1306,6 @@ impl Store {
                 std::mem::take(path),
             ),
         };
-        let ordinal = match &previous {
-            Some((ordinal, _, _)) => *ordinal,
-            None => match assigned {
-                Some(ordinal) => ordinal,
-                None => self.edge_ordinals(older, 1)?[0],
-            },
-        };
         let mut metadata = postcard::to_stdvec(&item)?;
         let shortened = metadata.len() > METADATA_LIMIT;
         if shortened {
@@ -1304,10 +1318,12 @@ impl Store {
                 body0.truncate(spans.iter().sum());
             }
             metadata = postcard::to_stdvec(&item)?;
-            warning = Some(format!(
-                "Provider item {} exceeded the 64 KiB identity budget and was shortened to fit",
-                brief(&item.id)
-            ));
+            if metadata.len() <= METADATA_LIMIT {
+                tracing::debug!(
+                    item = brief(&item.id),
+                    "Shortened an oversized transcript item to fit"
+                );
+            }
         }
         if metadata.len() > METADATA_LIMIT {
             if matches!(&item.content, ItemContent::Changes { .. }) {
@@ -1316,16 +1332,31 @@ impl Store {
                     store.files_removed(std::slice::from_ref(&item.id))
                 })?;
             }
-            return Ok((
-                Some(format!(
-                    "Provider item {} exceeds the 64 KiB identity budget and was not cached",
-                    brief(&item.id)
-                )),
-                None,
-            ));
+            tracing::debug!(
+                item = brief(&item.id),
+                "Replaced an oversized transcript item with an inline notice"
+            );
+            let notice_id = uncached_notice_id(&item.id);
+            if previous.as_ref().is_some_and(|(id, ..)| *id == notice_id) {
+                return Ok((warning, None));
+            }
+            item = uncached_notice(notice_id, &item);
+            body0.clear();
+            body1.clear();
+            body2.clear();
+            spans.clear();
+            preserve_input = false;
+            metadata = postcard::to_stdvec(&item)?;
         }
+        let ordinal = match &previous {
+            Some((_, ordinal, _, _)) => *ordinal,
+            None => match assigned {
+                Some(ordinal) => ordinal,
+                None => self.edge_ordinals(older, 1)?[0],
+            },
+        };
         let len0 = if preserve_input {
-            previous.as_ref().map_or(0, |(_, _, length)| *length)
+            previous.as_ref().map_or(0, |(_, _, _, length)| *length)
         } else {
             body0.len() as i64
         };
@@ -1343,7 +1374,23 @@ impl Store {
             Some((_, body)) => self.copy_parent_prefix(&item.id, body)?,
             None => false,
         };
+        let replaced_id = previous
+            .as_ref()
+            .map(|(id, ..)| id)
+            .filter(|id| id.as_str() != item.id.as_str())
+            .cloned();
         let (copy_invalidated, indexed) = self.with_file_index(|store| {
+            let mut copy_invalidated = false;
+            if let Some(previous_id) = &replaced_id {
+                store.files_removed(std::slice::from_ref(previous_id))?;
+                copy_invalidated |= store
+                    .db
+                    .execute("DELETE FROM copy_sources WHERE item=?1", [previous_id])?
+                    > 0;
+                store
+                    .db
+                    .execute("DELETE FROM items WHERE id=?1", [previous_id])?;
+            }
             let db = &store.db;
             let encoded_spans = postcard::to_stdvec(&spans)?;
             db.execute("INSERT INTO items VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata,len0=excluded.len0,len1=excluded.len1,len2=excluded.len2,spans=excluded.spans", params![item.id,ordinal,metadata,len0,body1.len() as i64,body2.len() as i64,encoded_spans])?;
@@ -1355,7 +1402,7 @@ impl Store {
             }
             insert_body(db, &item.id, 1, 0, &body1)?;
             insert_body(db, &item.id, 2, 0, &body2)?;
-            let copy_invalidated = Self::copy_parent_put(
+            copy_invalidated |= Self::copy_parent_put(
                 db,
                 &item.id,
                 copy_body.map(|(field, body)| (field, body.len())),
@@ -1379,6 +1426,7 @@ impl Store {
         })?;
         let write = ItemWrite {
             id: item.id,
+            replaced_id,
             ordinal,
             inserted: previous.is_none(),
             copy_invalidated,
@@ -1432,6 +1480,18 @@ impl Store {
             .query_row([id], |row| row.get(0))
             .optional()
             .map_err(StoreError::from)
+    }
+
+    /// The database row representing provider item `id`: the item itself if
+    /// cached under `id`, or its inline notice under [`uncached_notice_id`].
+    fn stored_ordinal(&self, id: &str) -> Result<Option<(String, i64)>, StoreError> {
+        if let Some(ordinal) = self.ordinal(id)? {
+            return Ok(Some((id.to_owned(), ordinal)));
+        }
+        let notice_id = uncached_notice_id(id);
+        Ok(self
+            .ordinal(&notice_id)?
+            .map(|ordinal| (notice_id, ordinal)))
     }
 
     fn spaced(left: Option<i64>, right: Option<i64>, count: usize) -> Option<Vec<i64>> {
@@ -1491,7 +1551,9 @@ impl Store {
         }
         for _ in 0..2 {
             let bounds = if let Some(id) = before {
-                let right = self.ordinal(id)?.ok_or("History anchor disappeared")?;
+                let (_, right) = self
+                    .stored_ordinal(id)?
+                    .ok_or("History anchor disappeared")?;
                 let left = self.db.query_row(
                     "SELECT MAX(ordinal) FROM items WHERE ordinal<?1",
                     [right],
@@ -1499,8 +1561,8 @@ impl Store {
                 )?;
                 (left, Some(right))
             } else {
-                let left = self
-                    .ordinal(after.unwrap())?
+                let (_, left) = self
+                    .stored_ordinal(after.unwrap())?
                     .ok_or("History anchor disappeared")?;
                 let right = self.db.query_row(
                     "SELECT MIN(ordinal) FROM items WHERE ordinal>?1",
@@ -1657,20 +1719,20 @@ impl Store {
         let mut run = Vec::new();
         let mut warnings = Vec::new();
         for item in items {
-            if let Some(ordinal) = self.ordinal(&item.id)? {
+            if let Some((stored_id, ordinal)) = self.stored_ordinal(&item.id)? {
                 // A recovered result can update a tool invoked well before
                 // the tail. New rows from that record still belong at the tail.
                 if !matches!(origin, ItemOrigin::RecoveredTail { .. }) {
                     if !run.is_empty() {
                         let ordinals =
-                            self.history_ordinals(Some(&item.id), after.as_deref(), run.len())?;
+                            self.history_ordinals(Some(&stored_id), after.as_deref(), run.len())?;
                         for (item, ordinal) in run.drain(..).zip(ordinals) {
                             if let (Some(warning), _) = self.put_at(item, origin, Some(ordinal))? {
                                 warnings.push(warning);
                             }
                         }
                     }
-                    after = Some(item.id.clone());
+                    after = Some(stored_id);
                 }
                 // Keep the existing ordinal even when the recovered tail
                 // settles a tool or replay classifies a fallback row.
@@ -1710,8 +1772,8 @@ impl Store {
         }
         let stops = stop_evidence(&append.items);
         let after = if let Some(id) = append.after {
-            if self.ordinal(&id)?.is_some() {
-                Some(id)
+            if let Some((stored_id, _)) = self.stored_ordinal(&id)? {
+                Some(stored_id)
             } else if let Some((_, ordinal)) = self
                 .opening_history_end
                 .as_ref()
@@ -1814,17 +1876,22 @@ impl Store {
         after: Option<&str>,
         ids: Vec<String>,
     ) -> Result<(), StoreError> {
-        let anchor = after.map(|id| self.ordinal(id)).transpose()?.flatten();
-        let after = after.filter(|_| anchor.is_some());
-        let anchor = anchor.unwrap_or(i64::MIN);
+        let anchor_row = after
+            .map(|id| self.stored_ordinal(id))
+            .transpose()?
+            .flatten();
+        let after = anchor_row.as_ref().map(|(id, _)| id.as_str());
+        let anchor = anchor_row
+            .as_ref()
+            .map_or(i64::MIN, |(_, ordinal)| *ordinal);
         let mut seen = HashSet::new();
         let mut rows = Vec::new();
         for id in &ids {
-            if seen.insert(id)
-                && let Some(ordinal) = self.ordinal(id)?
+            if let Some((stored_id, ordinal)) = self.stored_ordinal(id)?
+                && seen.insert(stored_id.clone())
                 && ordinal > anchor
             {
-                rows.push((id, ordinal));
+                rows.push((stored_id, ordinal));
             }
         }
         let following = self
@@ -1897,7 +1964,7 @@ impl Store {
         self.edits.all();
         self.provider_rank = HistoryRank::default();
         for (id, _) in rows {
-            self.changed(id);
+            self.changed(&id);
         }
         self.dirty = true;
         Ok(())
@@ -1999,6 +2066,9 @@ impl Store {
             .into_iter()
             .map(|write| {
                 self.account_item_write(&write);
+                if let Some(replaced) = &write.replaced_id {
+                    self.changed(replaced);
+                }
                 self.changed(&write.id);
                 self.dirty = true;
                 write.id
@@ -2185,13 +2255,13 @@ impl Store {
                     )
                     .optional()?;
                 let Some((metadata, len0, len1)) = cached else {
-                    // Oversized identities are deliberately refused by put_at
-                    // without terminating the provider. Their later appends
-                    // must preserve that same nonfatal cache boundary.
-                    out.push(nonfatal(format!(
-                        "Output for uncached provider item {} was not cached",
-                        brief(&id)
-                    )));
+                    // Oversized identities are replaced with a notice by
+                    // write_item_at without failing the chat. Ignore their
+                    // later output appends too.
+                    tracing::debug!(
+                        item = brief(&id),
+                        "Ignored output delta for uncached transcript item"
+                    );
                     return Ok(out);
                 };
                 let mut item: Item = postcard::from_bytes(&metadata)?;
@@ -2351,12 +2421,13 @@ impl Store {
                     .map(|item| item.id.clone());
                 let warnings = self.merge_history(items, earlier, None, ItemOrigin::History)?;
                 if let Some(id) = opening_end {
-                    self.opening_history_end = self.ordinal(&id)?.map(|ordinal| (id, ordinal));
+                    self.opening_history_end =
+                        self.stored_ordinal(&id)?.map(|(_, ordinal)| (id, ordinal));
                 }
                 self.set_file_history_incomplete(has_earlier)?;
                 self.provider_earlier = has_earlier;
                 if let Some(oldest) = oldest {
-                    self.provider_floor = self.ordinal(&oldest)?;
+                    self.provider_floor = self.stored_ordinal(&oldest)?.map(|(_, ordinal)| ordinal);
                 }
                 self.provider_unfetched = unfetched.filter(|_| has_earlier);
                 if !earlier {
@@ -2421,7 +2492,19 @@ impl Store {
                             .db
                             .execute("DELETE FROM copy_sources WHERE item=?1", [&id])?
                             > 0;
-                        removed += store.db.execute("DELETE FROM items WHERE id=?1", [&id])?;
+                        let deleted = store.db.execute("DELETE FROM items WHERE id=?1", [&id])?;
+                        if deleted > 0 {
+                            removed += deleted;
+                        } else {
+                            let notice_id = uncached_notice_id(&id);
+                            invalidated |= store
+                                .db
+                                .execute("DELETE FROM copy_sources WHERE item=?1", [&notice_id])?
+                                > 0;
+                            removed += store
+                                .db
+                                .execute("DELETE FROM items WHERE id=?1", [&notice_id])?;
+                        }
                     }
                     Ok((invalidated, removed))
                 })?;
@@ -2585,7 +2668,8 @@ impl Store {
                 self.append_text(&append.id, role, thinking, &append.body)
             }
             AppendKind::ToolInput { offset } => {
-                self.append_tool_input(&append.id, offset, &append.body, append.at)
+                self.append_tool_input(&append.id, offset, &append.body, append.at)?;
+                Ok(None)
             }
         }
     }
@@ -2596,17 +2680,18 @@ impl Store {
         offset: usize,
         delta: &str,
         at: Option<u64>,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<(), StoreError> {
         let cached: Option<(Vec<u8>, usize)> = self
             .db
             .prepare_cached("SELECT metadata,len0 FROM items WHERE id=?1")?
             .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
         let Some((metadata, length)) = cached else {
-            return Ok(Some(format!(
-                "Input for uncached provider item {} was not cached",
-                brief(id)
-            )));
+            tracing::debug!(
+                item = brief(id),
+                "Ignored input delta for uncached transcript item"
+            );
+            return Ok(());
         };
         let mut item: Item = postcard::from_bytes(&metadata)?;
         if !matches!(
@@ -2619,7 +2704,7 @@ impl Store {
         {
             // A complete item can supersede its stream before a late
             // continuation arrives. Leave that item intact.
-            return Ok(None);
+            return Ok(());
         }
         item.started_at = item.started_at.or(item.at).or(at);
         item.at = at;
@@ -2643,7 +2728,7 @@ impl Store {
         transaction.commit()?;
         self.changed(id);
         self.trim_wal();
-        Ok(None)
+        Ok(())
     }
 
     fn append_text(
@@ -2655,6 +2740,13 @@ impl Store {
     ) -> Result<Option<String>, StoreError> {
         let mut warning = None;
         if !self.exists(id)? {
+            if self.exists(&uncached_notice_id(id))? {
+                tracing::debug!(
+                    item = brief(id),
+                    "Ignored text delta for uncached transcript item"
+                );
+                return Ok(None);
+            }
             warning = self.put_inner(
                 Item {
                     id: id.into(),
@@ -3842,6 +3934,9 @@ impl Store {
         })
     }
 }
+/// Marks display text that was trimmed to stay within its cache budget.
+const SHORTENED: &str = "… (shortened)";
+
 /// Bounds the identity fields a provider can make arbitrarily large so an
 /// oversized item is shortened rather than lost. What lives in a vector
 /// shares one budget and the vector is cut where that budget runs out: a
@@ -3855,8 +3950,8 @@ fn shrink(content: &mut ItemContent) {
             working_directory,
             ..
         } => {
-            clamp(label, NAME_BYTES);
-            clamp(command, NAME_BYTES);
+            shorten(label, NAME_BYTES);
+            shorten(command, NAME_BYTES);
             clamp(working_directory, NAME_BYTES);
         }
         // The patches are already chunks, so the paths are all there is to
@@ -3883,21 +3978,21 @@ fn shrink(content: &mut ItemContent) {
             changes.truncate(kept);
         }
         ItemContent::WebSearch { query, results } => {
-            clamp(query, NAME_BYTES);
+            shorten(query, NAME_BYTES);
             let mut budget = BULK_BYTES;
             results.retain_mut(|result| {
-                clamp(&mut result.title, NAME_BYTES);
+                shorten(&mut result.title, NAME_BYTES);
                 clamp(&mut result.url, NAME_BYTES);
                 let spent = result.title.len() + result.url.len() + ELEMENT_BYTES;
                 let Some(room) = budget.checked_sub(spent) else {
                     return false;
                 };
-                clamp(&mut result.snippet, room);
+                shorten(&mut result.snippet, room);
                 budget = room - result.snippet.len();
                 true
             });
         }
-        ItemContent::Tool { name, .. } => clamp(name, NAME_BYTES),
+        ItemContent::Tool { name, .. } => shorten(name, NAME_BYTES),
         ItemContent::Delivery {
             from,
             sender,
@@ -3906,12 +4001,25 @@ fn shrink(content: &mut ItemContent) {
         } => {
             clamp(from, NAME_BYTES);
             clamp(sender, NAME_BYTES);
-            clamp(summary, NAME_BYTES);
+            shorten(summary, NAME_BYTES);
         }
         // Prose and attachments keep nothing but their role and ID here; their
         // text was already taken out into chunks.
         ItemContent::Text { .. } | ItemContent::Image { .. } => {}
     }
+}
+/// Truncates display text to at most `limit` bytes without splitting a UTF-8
+/// sequence, ending with [`SHORTENED`] when trimmed and `limit` has room.
+fn shorten(text: &mut String, limit: usize) {
+    if text.len() <= limit {
+        return;
+    }
+    let Some(keep) = limit.checked_sub(SHORTENED.len()) else {
+        clamp(text, limit);
+        return;
+    };
+    clamp(text, keep);
+    text.push_str(SHORTENED);
 }
 /// Truncates to at most `limit` bytes without splitting a UTF-8 sequence.
 fn clamp(text: &mut String, limit: usize) {
@@ -3923,6 +4031,39 @@ fn clamp(text: &mut String, limit: usize) {
         end -= 1;
     }
     text.truncate(end);
+}
+/// Bounded, deterministic ID for the inline notice that replaces an item whose
+/// identity metadata still exceeds [`METADATA_LIMIT`] after [`shrink`].
+fn uncached_notice_id(id: &str) -> String {
+    format!("cagents-uncached:{}", sha256_hex(id.as_bytes()))
+}
+/// Plain-language transcript notice placed where an uncacheable item was,
+/// instead of failing the conversation.
+fn uncached_notice(id: String, original: &Item) -> Item {
+    let summary = match &original.content {
+        ItemContent::Command { .. } | ItemContent::Tool { .. } => {
+            "A tool call here was too large to show"
+        }
+        ItemContent::Changes { .. } => "An edit here was too large to show",
+        ItemContent::WebSearch { .. } => "A web search here was too large to show",
+        ItemContent::Image { .. } => "An image here was too large to show",
+        ItemContent::Text { .. } | ItemContent::Delivery { .. } => {
+            "A message here was too large to show"
+        }
+    };
+    Item {
+        id,
+        role: Role::System,
+        content: ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary: summary.into(),
+            body: String::new(),
+        },
+        started_at: original.started_at,
+        at: original.at,
+    }
 }
 /// A caching shortfall degrades presentation; it never terminates the provider.
 fn nonfatal(message: String) -> Event {

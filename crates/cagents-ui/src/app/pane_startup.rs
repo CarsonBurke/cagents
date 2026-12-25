@@ -639,15 +639,17 @@ impl Cagents {
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
             Err(error) => {
-                self.status = Some(
-                    self.fail_runtime_notice(
+                let notice = self
+                    .fail_runtime_notice(
                         Raised::asked_if(requested),
                         card,
                         error,
                         PaneFailure::Open,
                     )
-                    .with_key(NoticeKey::TerminalStart(card)),
-                );
+                    .with_key(NoticeKey::TerminalStart(card));
+                if requested || !self.startup_pane_notice_covers(card) {
+                    self.status = Some(notice);
+                }
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
         }
@@ -762,8 +764,9 @@ impl Cagents {
     /// Reads whether the main window is maximized or fullscreen from the
     /// windowing backend, which is what the shell's resize border consults.
     /// Wayland reports this through window states, which make the query
-    /// redundant; X11 has no such event, so there every resize asks again.
-    pub(super) fn query_window_filled(&self) -> Task<Message> {
+    /// redundant; elsewhere each resize and X11 `_NET_WM_STATE` change asks
+    /// again.
+    pub(super) fn query_window_filled(&mut self) -> Task<Message> {
         if self.window_geometry.state_observed {
             return Task::none();
         }
@@ -771,6 +774,7 @@ impl Cagents {
             return Task::none();
         };
         let asked_at = self.window_geometry.size_there;
+        let generation = self.window_geometry.next_fill_query_generation();
         let was_fullscreen = self.window_geometry.fill.fullscreen;
         iced::window::is_maximized(window)
             .then(move |maximized| {
@@ -789,6 +793,7 @@ impl Cagents {
                     window,
                     fill,
                     asked_at,
+                    generation,
                 })
             })
     }

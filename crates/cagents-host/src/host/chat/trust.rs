@@ -7,17 +7,18 @@
 //! every project, and the chat says that this is why. Any other project the
 //! provider has an answer for is left to it, and one that can't be told
 //! starts untrusted. A start fails over it in two cases only: the project is
-//! off, and what it forbids can't be kept, or it is on in a folder that is
-//! off, and that folder's MCP servers can't be left out.
+//! off, and what it forbids was read but can't be handed over, or it is on in a
+//! folder that is off, and that folder's MCP servers can't be left out.
 
 use super::*;
 use crate::{
-    agent_execution::Origin,
+    agent_execution::{Agent, Origin},
     chat::{
         Item,
         protocol::{Adapter, ProcessSpec, TransportSpec},
     },
-    project_trust::{self, CodexFallback, Decision, Place},
+    host::model::Registry,
+    project_trust::{self, Asked, ClaudeOff, CodexFallback, Decision, Place},
     settings::AppSettings,
     workspace_model::ModelProject,
 };
@@ -46,20 +47,24 @@ fn own_settings() -> Option<AppSettings> {
     crate::instance::settings_path().and_then(|path| readable(crate::settings::read_file(&path)))
 }
 
-/// `mode`, which the conversation of `launch` had in an earlier process, or
-/// as much of it as its project leaves a chat where that is off: nobody
-/// chooses a mode that is only given back. The caller doesn't hold the
-/// registry.
+/// `mode`, which the conversation of `session` had in an earlier process, or
+/// as much of it as its project leaves a chat where that is off. The provider
+/// reported the mode, so the project itself can have set it while it was on.
+/// `launch` starts the next process, and a mode somebody asked for with it
+/// stands, as does one somebody picked for the conversation. The caller holds
+/// neither the registry nor the host.
 pub(in crate::host) fn mode_within_limits(
     host: &SharedHost,
+    session: &Session,
     launch: &chat::Launch,
     mode: String,
 ) -> String {
-    mode_within(host, launch, own_settings().as_ref(), mode)
+    mode_within(host, session, launch, own_settings().as_ref(), mode)
 }
 
 fn mode_within(
     host: &SharedHost,
+    session: &Session,
     launch: &chat::Launch,
     settings: Option<&AppSettings>,
     mode: String,
@@ -67,33 +72,113 @@ fn mode_within(
     if !matches!(launch.provider, Provider::Claude | Provider::Codex) {
         return mode;
     }
+    if super::super::agent_execution::continuation::is_picked(host, session, &mode) {
+        return mode;
+    }
     let mut spec = ProcessSpec::from(&launch.recipe);
-    let registry = super::super::agent_execution::registry(host).ok();
-    let kept = registry.is_some();
-    let registered = registry.and_then(|registry| {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        registry.projects().ok()
-    });
-    let home = spec.environment.get("HOME").map(Path::new);
-    let projects = with_answered(registered.as_deref(), settings);
-    let unread = kept && registered.is_none();
-    let Some(place) = off_place(&spec.working_directory, &projects, home, settings, unread) else {
+    let Some((place, asked)) = off_now(host, session, &spec, settings) else {
         return mode;
     };
     let unread = settings.is_none();
     match launch.provider {
-        // One the launch names stands there, whatever the project's is.
-        Provider::Claude if !names(&spec.arguments, &CLAUDE_MODES) => {
-            match claude_off(launch, &place, unread, &mut spec.arguments) {
-                Ok((limits, _)) => project_trust::claude_mode_within(&limits, mode),
+        Provider::Claude => {
+            let named = names(&spec.arguments, &CLAUDE_MODES);
+            match claude_off(launch, &place, asked, unread, &mut spec.arguments) {
+                Ok(off) => off.mode_within(named, mode),
                 Err(_) => mode,
             }
         }
         Provider::Codex => {
-            let (trust, _) = project_trust::start_codex_off(&launch.recipe, &place, unread);
+            let (trust, _) =
+                project_trust::start_codex_off(&launch.recipe, &place, asked, unread, None);
             chat::protocol::codex::mode_within(&trust, mode)
         }
         _ => mode,
+    }
+}
+
+/// Where a process of `spec` started now for `session` works if its project is
+/// off, and which modes its launch names because somebody asked for them.
+fn off_now(
+    host: &SharedHost,
+    session: &Session,
+    spec: &ProcessSpec,
+    settings: Option<&AppSettings>,
+) -> Option<(Place, Asked)> {
+    let registry = super::super::agent_execution::registry(host).ok();
+    let kept = registry.is_some();
+    let (registered, asked) = registry.map_or((None, Asked::Both), |registry| {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let asked = asked(&registry, &agent_of(&registry, session), false);
+        (registry.projects().ok(), asked)
+    });
+    let home = spec.environment.get("HOME").map(Path::new);
+    let projects = with_answered(registered.as_deref(), settings);
+    let unread = kept && registered.is_none();
+    let place = off_place(&spec.working_directory, &projects, home, settings, unread)?;
+    Some((place, asked))
+}
+
+/// What the chat of `session` would say it leaves out if it was started now, if
+/// its project is off: nothing where it has nothing to say. The caller doesn't
+/// hold the registry.
+pub(in crate::host) fn off_notice(host: &SharedHost, session: &Session) -> Option<String> {
+    off_notice_with(host, session, own_settings().as_ref())
+}
+
+fn off_notice_with(
+    host: &SharedHost,
+    session: &Session,
+    settings: Option<&AppSettings>,
+) -> Option<String> {
+    let launch = &session.launch;
+    let mut spec = ProcessSpec::from(&launch.recipe);
+    let (place, asked) = off_now(host, session, &spec, settings)?;
+    let unread = settings.is_none();
+    let notice = match launch.provider {
+        // One that can't start says why to the person only.
+        Provider::Claude => claude_off(launch, &place, asked, unread, &mut spec.arguments)
+            .ok()
+            .and_then(|off| off.notice),
+        Provider::Codex => {
+            let chats = host.services().unfinished();
+            let picked = chats.and_then(|chats| chats.picked_mode(session));
+            let picked = picked.as_deref();
+            Some(project_trust::start_codex_off(&launch.recipe, &place, asked, unread, picked).1)
+        }
+        provider => project_trust::start_off(provider, &launch.recipe, &place, unread),
+    };
+    Some(match notice.map(|notice| notice.content) {
+        Some(chat::ItemContent::Delivery { body, .. }) => body,
+        _ => String::new(),
+    })
+}
+
+/// The agent whose chat `session` is.
+fn agent_of(registry: &Registry, session: &Session) -> Result<Option<Agent>, String> {
+    // A closed agent's session may still be open in another agent's.
+    let agent = registry.agent_of_session(session.id)?;
+    match &session.launch.session_id {
+        Some(conversation) if agent.as_ref().is_none_or(|agent| agent.closed) => {
+            Ok(registry.open_agent_started_with(conversation)?.or(agent))
+        }
+        _ => Ok(agent),
+    }
+}
+
+/// Which modes the launch of `agent`'s chat names because somebody asked for
+/// them. The person's own chats, and their automations, are taken to name no
+/// others, though a saved command that an agent proposed names that agent's:
+/// the person ran it as it is. One that can't be told isn't taken for asked.
+fn asked(registry: &Registry, agent: &Result<Option<Agent>, String>, managed: bool) -> Asked {
+    match agent {
+        Ok(Some(agent)) if matches!(agent.origin, Origin::Child { .. }) => registry
+            .agent_asked_mode(agent.id)
+            .map_or(Asked::Neither, |mode| Asked::with(mode.as_deref())),
+        Ok(Some(_)) => Asked::Both,
+        // An execution always has an agent.
+        Ok(None) if !managed => Asked::Both,
+        Ok(None) | Err(_) => Asked::Neither,
     }
 }
 
@@ -141,30 +226,28 @@ fn apply_with(
     let read = || {
         let registry = super::super::agent_execution::registry(host).map_err(|e| e.to_string())?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        // A closed agent's session may still be open in another agent's.
-        let agent =
-            registry
-                .agent_of_session(session.id)
-                .and_then(|agent| match &launch.session_id {
-                    Some(conversation) if agent.as_ref().is_none_or(|agent| agent.closed) => {
-                        Ok(registry.open_agent_started_with(conversation)?.or(agent))
-                    }
-                    _ => Ok(agent),
-                });
-        Ok::<_, String>((registry.projects().map_err(|e| e.to_string())?, agent))
+        let agent = agent_of(&registry, session);
+        let asked = asked(&registry, &agent, managed);
+        let projects = registry.projects().map_err(|e| e.to_string())?;
+        Ok::<_, String>((projects, agent, asked))
     };
     let registered = read();
     let settings = settings();
     // A daemon that keeps no projects has none to speak of.
     let kept = registered.is_ok() || super::super::agent_execution::registry(host).is_ok();
     let home = spec.environment.get("HOME").map(Path::new);
-    let listed = registered.as_ref().ok().map(|(projects, _)| &projects[..]);
+    let listed = registered.as_ref().ok().map(|(projects, ..)| &projects[..]);
     let projects = with_answered(listed, settings.as_ref());
     let unread = kept && registered.is_err();
     let directory = &spec.working_directory;
     let off = off_place(directory, &projects, home, settings.as_ref(), unread);
     if let Some(place) = &off {
-        return turn_off(launch, place, settings.is_none(), spec, adapter);
+        let unknown = if unread { Asked::Neither } else { Asked::Both };
+        let asked = registered.as_ref().map_or(unknown, |(.., asked)| *asked);
+        let chats = host.services().unfinished();
+        let picked = chats.and_then(|chats| chats.picked_mode(session));
+        let unread = settings.is_none();
+        return turn_off(launch, place, asked, unread, picked, spec, adapter);
     }
     let place = Place::of(&spec.working_directory, &projects, home);
     // A server this chat doesn't start is as it is.
@@ -172,7 +255,7 @@ fn apply_with(
         return Ok(None);
     }
     let agent = match registered {
-        Ok((_, agent)) => agent,
+        Ok((_, agent, _)) => agent,
         Err(error) => {
             tracing::warn!(%error, "Cannot read projects to trust one");
             spec.arguments
@@ -307,7 +390,14 @@ fn apply_with(
             "You can trust the project in Settings{computer}, under Projects. A new chat then has them."
         )
     };
-    let remedy = left.into_iter().chain([remedy]).collect::<Vec<_>>();
+    let still_runs = (decision == Decision::Ask)
+        .then(|| project_trust::still_runs(provider, &launch.recipe))
+        .flatten();
+    let remedy = left
+        .into_iter()
+        .chain(still_runs)
+        .chain([remedy])
+        .collect::<Vec<_>>();
     Ok(Some(off.left_out(&remedy.join(" "))))
 }
 
@@ -342,12 +432,16 @@ fn keep_asking(
 }
 
 /// Starts the chat of `launch` without what `place`, a project that is off,
-/// brings. `settings_unread` says that it is off because cagents' settings
-/// couldn't be read.
+/// brings. `asked` says which modes it names because somebody asked for them,
+/// `settings_unread` that the project is off because cagents' settings couldn't
+/// be read, and `picked` which mode the conversation has because somebody picked
+/// it.
 fn turn_off(
     launch: &chat::Launch,
     place: &Place,
+    asked: Asked,
     settings_unread: bool,
+    picked: Option<String>,
     spec: &mut ProcessSpec,
     adapter: &mut dyn Adapter,
 ) -> Result<Option<Item>, String> {
@@ -356,13 +450,19 @@ fn turn_off(
     }
     match launch.provider {
         Provider::Claude => {
-            let (limits, notice) = claude_off(launch, place, settings_unread, &mut spec.arguments)?;
-            adapter.restrict(&limits);
-            Ok(notice)
+            let arguments = &mut spec.arguments;
+            let off = claude_off(launch, place, asked, settings_unread, arguments)?;
+            adapter.restrict(&off.limits);
+            Ok(off.notice)
         }
         Provider::Codex => {
-            let (trust, notice) =
-                project_trust::start_codex_off(&launch.recipe, place, settings_unread);
+            let (trust, notice) = project_trust::start_codex_off(
+                &launch.recipe,
+                place,
+                asked,
+                settings_unread,
+                picked.as_deref(),
+            );
             // Codex reads the project's servers for the whole process too.
             spec.arguments.splice(0..0, trust.options());
             adapter.trust_project(trust);
@@ -396,25 +496,28 @@ fn names(arguments: &[String], options: &[&str]) -> bool {
 }
 
 /// Starts the Claude Code chat of `launch`, with `arguments`, without what
-/// `place` brings. Returns what it is restricted to, and its row.
+/// `place` brings. `asked` says whether somebody asked for a mode they name.
 fn claude_off(
     launch: &chat::Launch,
     place: &Place,
+    asked: Asked,
     settings_unread: bool,
     arguments: &mut Vec<String>,
-) -> Result<(serde_json::Map<String, serde_json::Value>, Option<Item>), String> {
+) -> Result<ClaudeOff, String> {
+    let own_mode = chat::claude_own_default_mode(&launch.recipe);
+    let named = names(arguments, &CLAUDE_MODES);
+    let chosen =
+        named && asked != Asked::Neither || chat::claude_environment_names_mode(&launch.recipe);
+    let unasked = (!chosen).then(|| own_mode.as_deref().unwrap_or("default"));
     // One the launch names stands, and so does what its settings leave to
     // Claude Code.
-    let names_mode =
-        names(arguments, &CLAUDE_MODES) || names(arguments, &["--settings", "--setting-sources"]);
-    let own_mode = (!names_mode)
-        .then(|| chat::claude_own_default_mode(&launch.recipe))
-        .flatten();
+    let leaves_mode = named || names(arguments, &["--settings", "--setting-sources"]);
     project_trust::start_claude_off(
         arguments,
         &launch.recipe,
         place,
-        own_mode.as_deref(),
+        own_mode.as_deref().filter(|_| !leaves_mode),
+        unasked,
         settings_unread,
     )
 }

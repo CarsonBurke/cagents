@@ -1088,7 +1088,7 @@ fn a_cancelled_named_request_or_upload_stops_before_during_and_after_connect() {
     ); 4] = [
         (
             "named request",
-            Capabilities::only(Capability::ProjectTrust),
+            Capabilities::only(Capability::ProjectTrustV2),
             &named,
         ),
         ("chat file upload", Capabilities::default(), &chat_file),
@@ -1157,7 +1157,7 @@ fn a_cancelled_named_request_or_upload_stops_before_during_and_after_connect() {
                                         Frame::Named(asked) => assert!(matches!(
                                             asked.capability(),
                                             Some(
-                                                Capability::ProjectTrust
+                                                Capability::ProjectTrustV2
                                                     | Capability::DeviceTerminalFilePart
                                             )
                                         )),
@@ -1354,4 +1354,47 @@ fn file_replace_look_and_replace_use_the_file_digest_deadline() {
         ));
         peer_thread.join().unwrap();
     }
+}
+
+#[test]
+fn connect_described_with_socket_returns_reusable_authenticated_client() {
+    let (_directory, socket, worker) = server(|peer| {
+        successful_user(peer);
+        let second: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(second.proof, Some(proof()));
+        assert!(matches!(
+            &second.request,
+            ClientRequest::DeviceOperation {
+                operation: Operation::Home
+            }
+        ));
+        reply(
+            peer,
+            &second,
+            ServerMessage::Response {
+                response: ServerResponse::DeviceOperation { reply: home() },
+            },
+        );
+    });
+    let expected_socket = socket.clone();
+    let (connected_socket, mut client) = super::connect_described_with_socket(
+        Authority::default(),
+        false,
+        || panic!("ordinary User retains the readiness path"),
+        || {
+            let client = crate::control::ControlClient::connect(&socket)
+                .map_err(super::ReadyError::Control)?;
+            Ok(crate::terminal::ReadyDaemon {
+                socket: socket.clone(),
+                client,
+            })
+        },
+        super::refusable,
+    )
+    .unwrap();
+    assert_eq!(connected_socket, expected_socket);
+    assert_eq!(client.device_operation(Operation::Home).unwrap(), home());
+    assert_eq!(client.device_operation(Operation::Home).unwrap(), home());
+    drop(client);
+    finished(worker);
 }

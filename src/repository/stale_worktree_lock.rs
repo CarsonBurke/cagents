@@ -203,7 +203,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 PendingOperationStatus::Pending | PendingOperationStatus::NeedsReconciliation
             ) && journal.state != WorktreeOperationState::ReconcileRequired;
             if unresolved {
-                self.settle_worktree_journal(&mut journal, Duration::ZERO);
+                self.settle_worktree_journal(
+                    &mut journal,
+                    Some(operation.created_at_unix_ms),
+                    Duration::ZERO,
+                );
                 if matches!(
                     journal.state,
                     WorktreeOperationState::Created | WorktreeOperationState::NotCreated
@@ -253,6 +257,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                         store,
                         repository,
                         &path,
+                        cancellation,
+                    )?;
+                    if kept.is_some() {
+                        return Ok(kept);
+                    }
+                }
+                _ if operation.status == PendingOperationStatus::RolledBack => {
+                    let kept = self.finish_handed_over_worktree_unlock(
+                        repository,
+                        &operation,
+                        &journal,
                         cancellation,
                     )?;
                     if kept.is_some() {
@@ -364,8 +379,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                  pull request out again."
             )));
         }
-        fs_safety::unlink_within(&lock.admin, OsStr::new("locked"))
-            .map_err(|error| ValidationError::Io(error.to_string()))?;
         lock.journal.state = WorktreeOperationState::NotCreated;
         lock.journal.detail = format!(
             "It was interrupted before it was finished. Its worktree is still at {place}, for you \
@@ -383,14 +396,106 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // Nobody else can have ended it while its lease is held here.
         let recorded = store
             .journaled_worktree_operation(id)
-            .ok()
-            .flatten()
+            .map_err(|error| ValidationError::Io(error.to_string()))?
             .map_or(lock.operation.payload, |operation| operation.payload);
-        // The worktree is free either way. Only creating another one with the
-        // same branch and folder would still find them taken.
-        if let Err(error) = lock.journal.persist(store, &recorded) {
-            tracing::warn!(operation = %id, %error, "could not record an interrupted checkout as over");
+        // Persist the terminal state before clearing Git's `locked` marker so
+        // a crash between them cannot leave the creation lease permanently
+        // occupied once the marker is gone.
+        lock.journal
+            .persist(store, &recorded)
+            .map_err(|error| ValidationError::Io(error.to_string()))?;
+        match fs_safety::unlink_within(&lock.admin, OsStr::new("locked")) {
+            Ok(()) => {}
+            Err(error) if error.is_not_found() => {}
+            Err(error) => return Err(ValidationError::Io(error.to_string()).into()),
         }
+        // Remove the operation lease once the marker is gone so a worktree
+        // later re-locked by hand is not unlocked automatically.
+        remove_handed_over_lease(&lock.journal.lease_path);
+        Ok(None)
+    }
+
+    /// Finishes removing Git's `locked` marker after a previous handover
+    /// persisted `NotCreated`/`RolledBack` and stopped before unlinking the
+    /// marker. Requires the original recorded lease file to still exist so a
+    /// worktree later re-locked by hand is never unlocked.
+    fn finish_handed_over_worktree_unlock(
+        &self,
+        repository: &Path,
+        operation: &PendingOperation,
+        journal: &WorktreeJournal,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError> {
+        let path = &journal.request.destination;
+        let place = path.display();
+        let id = operation.id;
+        let marker = format!("cagents:{id}");
+        let records = self.list_worktrees(repository, cancellation)?;
+        let Some(record) = records.iter().skip(1).find(|record| record.path == *path) else {
+            return Ok(None);
+        };
+        if !record.lock.locked
+            || record.lock.reason.as_deref() != Some(marker.as_str())
+            || record.bare
+            || record.detached
+            || record.prunable_reason.is_some()
+            || record.branch.as_deref() != Some(journal.request.branch.full_ref().as_str())
+            || !journal.effects_started
+            || journal.base_oid.is_none()
+        {
+            return Ok(None);
+        }
+        let Ok(file) = open_worktree_lease(&journal.lease_path, false) else {
+            return Ok(None);
+        };
+        if !named_lease_matches(&file, journal) {
+            return Ok(None);
+        }
+        let lease = match lock_worktree_lease(file, Duration::ZERO) {
+            Ok(lease) => lease,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(Some(format!(
+                    "The worktree at {place} is still being created. Check the pull request out \
+                     again once that is over."
+                )));
+            }
+            Err(_) => return Ok(None),
+        };
+        let Ok(checkout) = fs_safety::Root::open(path) else {
+            return Ok(None);
+        };
+        let Some(admin_path) = self.registered_worktree_admin_dir(journal, cancellation) else {
+            return Ok(None);
+        };
+        let Ok(admin) = fs_safety::Root::open(&admin_path) else {
+            return Ok(None);
+        };
+        let state = |name: &str| fs::symlink_metadata(admin.path().join(name));
+        if !state("index").is_ok_and(|metadata| metadata.is_file())
+            || !matches!(
+                state("index.lock"),
+                Err(error) if error.kind() == io::ErrorKind::NotFound
+            )
+        {
+            return Ok(None);
+        }
+        if cancellation.is_cancelled()
+            || !checkout.is_current()
+            || !admin.is_current()
+            || !named_lease_matches(&lease, journal)
+            || !has_creation_marker(&admin, id)
+        {
+            return Ok(Some(format!(
+                "The worktree at {place} changed meanwhile, so it was kept as it is. Check the \
+                 pull request out again."
+            )));
+        }
+        match fs_safety::unlink_within(&admin, OsStr::new("locked")) {
+            Ok(()) => {}
+            Err(error) if error.is_not_found() => {}
+            Err(error) => return Err(ValidationError::Io(error.to_string()).into()),
+        }
+        remove_handed_over_lease(&journal.lease_path);
         Ok(None)
     }
 
@@ -711,6 +816,20 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             checkout,
             admin,
         }))
+    }
+}
+
+fn remove_handed_over_lease(lease_path: &Path) {
+    match fs::remove_file(lease_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(
+                lease = %lease_path.display(),
+                %error,
+                "could not remove handed-over worktree operation lease"
+            );
+        }
     }
 }
 

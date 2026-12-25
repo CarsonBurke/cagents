@@ -49,6 +49,8 @@ pub use list_navigation::{
     selection_offset, track_child_y_bounds, track_scroll_y, track_scroll_y_changes,
     track_scroll_y_changes_with_user_scroll,
 };
+mod window_places;
+pub use window_places::{OwedPlaces, Places, Scrolled, watch_places_input, window_places};
 mod list_step;
 pub use list_step::{Ends, ListStep};
 mod reveal_focus;

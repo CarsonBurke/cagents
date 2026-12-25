@@ -677,6 +677,7 @@ pub(super) fn spawn_reserved(
             &residence.record,
         );
         holder.record = Some(residence.record.clone());
+        holder.directory = Some(residence.directory.clone());
         holder.fresh_start_pending = true;
         scope
     });
@@ -1048,6 +1049,10 @@ fn attach_with_replay_protection(
     holder.adoption_pending = evidence.is_some();
     holder.replay_protected = protect_replay && evidence.is_some();
     holder.registered = evidence.is_some();
+    holder.directory = evidence
+        .as_ref()
+        .and_then(|_| socket.parent())
+        .map(Path::to_owned);
     holder.record = evidence;
     holder.original_role = original_role;
     holder.screen_lost = screen_lost;
@@ -1353,6 +1358,8 @@ pub(super) struct Holder {
     screen_lost: bool,
     cleanup_proved: bool,
     record: Option<Record>,
+    /// Where `record` is registered.
+    directory: Option<PathBuf>,
     original_role: Option<crate::daemon::holder_registry::OriginalRole>,
 }
 
@@ -1382,6 +1389,16 @@ impl Holder {
     }
     pub(super) fn record(&self) -> Option<&Record> {
         self.record.as_ref()
+    }
+    /// What was typed into the terminal, recorded for as long as its record
+    /// lets a later daemon find it.
+    pub(super) fn typed(&self, execution: uuid::Uuid) -> Option<Arc<super::typed::Ledger>> {
+        let (record, directory) = (self.record.as_ref()?, self.directory.as_ref()?);
+        Some(super::typed::Ledger::open(
+            &registry::typed(directory, record.terminal),
+            record.execution(),
+            execution,
+        ))
     }
     pub(super) fn prove_cleanup(&mut self) {
         self.cleanup_proved = true;
@@ -1632,6 +1649,7 @@ impl Holder {
             screen_lost: false,
             cleanup_proved: false,
             record: None,
+            directory: None,
             original_role: None,
         }
     }
@@ -3589,7 +3607,18 @@ pub fn inspect(
     expected: &Record,
     proof: &crate::model::HostSessionProof,
 ) -> Result<(Recovery, bool), String> {
-    let (mut recovery, lost, _, archives_history) = inspect_replay(socket, expected, proof, false)?;
+    inspect_until(socket, expected, proof, Instant::now() + HANDOVER_TIMEOUT)
+}
+
+/// [`inspect`] of a holder that has until `deadline` to answer.
+pub fn inspect_until(
+    socket: &Path,
+    expected: &Record,
+    proof: &crate::model::HostSessionProof,
+    deadline: Instant,
+) -> Result<(Recovery, bool), String> {
+    let (mut recovery, lost, _, archives_history) =
+        inspect_replay_until(socket, expected, proof, false, deadline)?;
     let raw = recovery.clone();
     if !archives_history {
         recovery.archived_history = recovery.legacy_history(expected)?.flatten();
@@ -3652,10 +3681,20 @@ fn inspect_replay(
     proof: &crate::model::HostSessionProof,
     omit_history: bool,
 ) -> Result<(Recovery, bool, bool, bool), String> {
+    let deadline = Instant::now() + HANDOVER_TIMEOUT;
+    inspect_replay_until(socket, expected, proof, omit_history, deadline)
+}
+
+fn inspect_replay_until(
+    socket: &Path,
+    expected: &Record,
+    proof: &crate::model::HostSessionProof,
+    omit_history: bool,
+    deadline: Instant,
+) -> Result<(Recovery, bool, bool, bool), String> {
     if !expected.holder.is_current() {
         return Err("holder socket does not belong to the recorded process".into());
     }
-    let deadline = Instant::now() + HANDOVER_TIMEOUT;
     let control = crate::daemon::holder_registry::connect_until(socket, deadline)
         .map_err(|error| error.to_string())?;
     let peer = peer_credentials(&control).map_err(|error| error.to_string())?;

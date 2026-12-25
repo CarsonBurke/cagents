@@ -504,6 +504,8 @@ def run_harness(arguments):
     if identity(executable) != expected:
         refuse("test executable changed; keep this target frozen until tests finish")
     print(f"test-lib: running {len(selected)} exact {args.lane} tests", file=sys.stderr, flush=True)
+    if args.lane == "ui":
+        os.environ.setdefault("RUST_MIN_STACK", str(lane_manifest.WINDOW_STACK))
     command = [str(executable), "--exact", *sorted(selected)]
     if args.test_threads is not None:
         command.extend(("--test-threads", str(args.test_threads)))

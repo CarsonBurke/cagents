@@ -13,13 +13,34 @@ use super::*;
 /// descriptors are listed too, whether or not it owns a run, so a conversation
 /// whose helper is missing from them is one this daemon did not adopt.
 ///
+/// A chat whose helper didn't answer the start keeps what it was doing until
+/// the helper does, or has ended.
+///
 /// An agent held because its console could not reconnect keeps its runs too:
 /// its helper was authenticated and still owns them. It is not listed as an
 /// adopted one, since a prompt it never reported starting may be with it.
 pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::Retained {
-    let actors = {
+    let floor = crate::upgrade::floor::load();
+    let prepared_upgrade = match crate::upgrade::handoff::Store::existing() {
+        Ok(Some(store)) => match store.load() {
+            Ok(Some(checkpoint)) => checkpoint.phase == crate::upgrade::handoff::Phase::Prepared,
+            Ok(None) => false,
+            Err(_) => true,
+        },
+        Ok(None) => false,
+        Err(_) => true,
+    };
+    let (disk_occupied, holder_scan_ok) = scan_holder_directories();
+    let (actors, adopted_candidates, current_proof, startup_blocked, mut occupied_sessions) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
+        let proof = state.proof().clone();
+        let startup_blocked = state.startup_recovery().is_some();
+        let mut occupied = BTreeSet::new();
+        occupied.extend(state.chats.keys().copied());
+        occupied.extend(state.terminals.keys().copied());
+        occupied.extend(state.native_actor_startups.keys().copied());
+        occupied.extend(state.chat_spawning.all().map(|session| session.id));
+        let actors = state
             .chats
             .values()
             .filter_map(|record| {
@@ -27,10 +48,51 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
                 (identity.instance == record.execution_instance())
                     .then(|| (record.handle(), record.session()))
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        let adopted_candidates = match &floor {
+            Ok(ledger) => state
+                .chats
+                .iter()
+                .filter_map(|(&id, record)| {
+                    #[cfg(target_os = "linux")]
+                    let deferred = state.workspace_deferred_native.contains_key(&id);
+                    #[cfg(not(target_os = "linux"))]
+                    let deferred = false;
+                    if deferred || state.held_agent(id).is_some() || ledger.blocks_id(id) {
+                        return None;
+                    }
+                    let handle = record.handle();
+                    if handle
+                        .actor_identity()
+                        .is_some_and(|identity| identity.instance != record.execution_instance())
+                    {
+                        return None;
+                    }
+                    let session = record.session();
+                    (session.proof.as_ref() == Some(&proof)).then_some((handle, session))
+                })
+                .collect::<Vec<_>>(),
+            Err(_) => Vec::new(),
+        };
+        (actors, adopted_candidates, proof, startup_blocked, occupied)
     };
+    occupied_sessions.extend(disk_occupied);
+    let returning = returning_chats(host);
+    occupied_sessions.extend(&returning);
     let registry = crate::host::agent_execution::registry(host).ok();
-    let mut retained = crate::host::model::Retained::default();
+    let current_proof = current_proof.is_complete().then_some(current_proof);
+    let allow_claim_recovery =
+        floor.is_ok() && !prepared_upgrade && !startup_blocked && current_proof.is_some();
+    let mut retained = crate::host::model::Retained {
+        runs: Vec::new(),
+        actors: Vec::new(),
+        returning,
+        current_proof,
+        allow_claim_recovery,
+        adopted_chats: Vec::new(),
+        occupied_sessions,
+        holder_scan_ok,
+    };
     for (handle, source) in actors {
         let bound = registry.as_ref().and_then(|registry| {
             match registry
@@ -68,8 +130,83 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
         }
         retained.actors.extend(aliases);
     }
+    for (handle, mut session) in adopted_candidates {
+        if !handle.is_close_only()
+            && !handle.is_read_only_history()
+            && handle.owns_work()
+            && !handle.is_completed()
+            && !handle.lost_helper()
+            && !handle.is_out_of_reach()
+            && handle.failure().is_none()
+            && handle.continuity_loss().is_none()
+        {
+            session.launch.session_id = handle.session_id();
+            session.native_continuity = handle.native_continuity();
+            retained
+                .adopted_chats
+                .push(crate::host::model::AdoptedChat {
+                    session: crate::agent_execution::HostedSession::Chat(session),
+                    actor: handle.actor_identity().map(|identity| identity.instance),
+                });
+        }
+    }
     retained.runs.extend(held_runs(host, registry.as_ref()));
     retained
+}
+
+fn scan_holder_directories() -> (BTreeSet<TerminalId>, bool) {
+    use crate::daemon::holder_registry::{self, Kind};
+    let mut occupied = BTreeSet::new();
+    let mut ok = true;
+    for kind in [Kind::Native, Kind::Terminal] {
+        let Ok(directory) = holder_registry::directory(kind) else {
+            ok = false;
+            continue;
+        };
+        match std::fs::read_dir(&directory) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            let name = entry.file_name();
+                            let Some(name) = name.to_str() else {
+                                ok = false;
+                                continue;
+                            };
+                            if let Some(id) = parse_holder_entry_terminal_id(name) {
+                                occupied.insert(id);
+                            }
+                        }
+                        Err(_) => {
+                            ok = false;
+                        }
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                ok = false;
+            }
+        }
+    }
+    (occupied, ok)
+}
+
+fn parse_holder_entry_terminal_id(name: &str) -> Option<TerminalId> {
+    if name.starts_with('.') {
+        return None;
+    }
+    name.split('.').next()?.parse().ok()
+}
+
+/// The chats that the start left with a helper that lives, to be asked again.
+fn returning_chats(host: &SharedHost) -> std::collections::BTreeSet<TerminalId> {
+    use crate::daemon::holder_registry::Kind;
+    let returning = host.lifecycle().taking_up().still_returning(host);
+    let chats = returning
+        .into_iter()
+        .filter(|(kind, _)| *kind == Kind::Native);
+    chats.map(|(_, id)| id).collect()
 }
 
 /// The runs each agent held by itself owns, paired with every descriptor its
@@ -535,6 +672,7 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
     let Ok(registry) = crate::host::agent_execution::registry(host) else {
         return Ok(());
     };
+    let returning = returning_chats(host);
     let mut after = None;
     loop {
         let page = registry
@@ -594,7 +732,9 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                 // when its Agent was closed or its captured home was replaced.
                 // Re-read phase after any normal recovery/promotion and never
                 // turn this census into permission to send provider input.
+                // One that didn't answer has yet to have that opportunity.
                 let pending = ownership.is_pending()
+                    && !returning.contains(&ownership.source().id)
                     && registry
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())

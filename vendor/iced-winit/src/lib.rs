@@ -95,7 +95,15 @@ where
     let settings = program.settings();
     let window_settings = program.window();
 
-    let event_loop = EventLoop::new().expect("Create event loop");
+    let mut event_loop = EventLoop::builder();
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::EventLoopBuilderExtMacOS as _;
+        event_loop.with_activate_ignoring_other_apps(
+            !runtime::window::opens_in_background(),
+        );
+    }
+    let event_loop = event_loop.build().expect("Create event loop");
 
     #[cfg(wayland_platform)]
     let is_wayland =
@@ -507,6 +515,15 @@ where
 
                                 let visible = settings.visible;
                                 let maximized = settings.maximized;
+                                let restored_fullscreen =
+                                    if platform_specific::is_x11() {
+                                        visibility::X11RestoredFullscreen::new(
+                                            settings.fullscreen,
+                                            settings.position,
+                                        )
+                                    } else {
+                                        visibility::X11RestoredFullscreen::None
+                                    };
 
                                 #[cfg(target_arch = "wasm32")]
                                 let target =
@@ -615,6 +632,7 @@ where
                                         exit_on_close_request,
                                         make_visible: visible,
                                         maximized,
+                                        restored_fullscreen,
                                         on_open,
                                         resize_border,
                                     }),
@@ -661,6 +679,11 @@ where
                             Control::WindowHidden { id, hidden } => {
                                 self.sender
                                     .start_send(Event::WindowHidden { id, hidden })
+                                    .unwrap();
+                            }
+                            Control::WindowWmState { id, fill } => {
+                                self.sender
+                                    .start_send(Event::WindowWmState { id, fill })
                                     .unwrap();
                             }
                             #[cfg(feature = "a11y")]
@@ -746,6 +769,11 @@ where
                             #[cfg(feature = "a11y")]
                             Control::RoutesKeyboard(id) => {
                                 self.host_focus.routes(id);
+                                self.tell_host_focus();
+                            }
+                            #[cfg(all(feature = "a11y", wayland_platform))]
+                            Control::KeyboardFocus(id, focused) => {
+                                self.host_focus.keyboard(id, focused);
                                 self.tell_host_focus();
                             }
                             #[cfg(feature = "a11y")]
@@ -938,6 +966,7 @@ enum Event<Message: 'static> {
         exit_on_close_request: bool,
         make_visible: bool,
         maximized: bool,
+        restored_fullscreen: visibility::X11RestoredFullscreen,
         on_open: oneshot::Sender<window::Id>,
         resize_border: u32,
     },
@@ -950,6 +979,10 @@ enum Event<Message: 'static> {
     WindowHidden {
         id: window::Id,
         hidden: bool,
+    },
+    WindowWmState {
+        id: window::Id,
+        fill: visibility::X11FillState,
     },
     #[cfg(feature = "a11y")]
     Accessibility(window::Id, iced_accessibility::accesskit::ActionRequest),
@@ -995,6 +1028,11 @@ enum Control {
         id: window::Id,
         hidden: bool,
     },
+    #[allow(dead_code)]
+    WindowWmState {
+        id: window::Id,
+        fill: visibility::X11FillState,
+    },
     #[cfg(feature = "a11y")]
     Accessibility(window::Id, iced_accessibility::accesskit::ActionRequest),
     #[cfg(feature = "a11y")]
@@ -1006,6 +1044,10 @@ enum Control {
     /// A popup gets its window's keys from now on: see
     /// [`crate::a11y::HostFocus`].
     RoutesKeyboard(window::Id),
+    #[cfg(all(feature = "a11y", wayland_platform))]
+    /// The platform gave an SCTK surface the keyboard or took it: see
+    /// [`crate::a11y::HostFocus`].
+    KeyboardFocus(window::Id, bool),
     #[cfg(feature = "a11y")]
     UpdateAccessibility(window::Id, iced_accessibility::accesskit::TreeUpdate),
     PlatformSpecific(crate::platform_specific::Event),
@@ -1164,6 +1206,7 @@ async fn run_instance<P>(
                 exit_on_close_request,
                 make_visible,
                 maximized,
+                restored_fullscreen,
                 on_open,
                 resize_border,
             } => {
@@ -1224,6 +1267,7 @@ async fn run_instance<P>(
                     system_theme,
                     resize_border,
                 );
+                window.restored_fullscreen = restored_fullscreen;
 
                 window.raw.set_theme(conversion::window_theme(
                     window.state.theme_mode(),
@@ -1254,17 +1298,21 @@ async fn run_instance<P>(
                 );
                 let _ = ui_caches.remove(&id);
 
+                x11_visibility.watch(id, window.raw.as_ref());
+
+                // X11 window managers disregard what a window asked for before
+                // it was shown.
+                let maximize_when_shown =
+                    maximized && platform_specific::is_x11();
                 if make_visible {
                     window.raw.set_visible(true);
-                    // X11 window managers disregard what a window asked for
-                    // before it was shown.
-                    if maximized && platform_specific::is_x11() {
+                    if maximize_when_shown {
                         window.raw.set_maximized(true);
                     }
                 } else {
                     window.visibility.withhold();
+                    window.maximize_when_shown = maximize_when_shown;
                 }
-                x11_visibility.watch(id, window.raw.as_ref());
 
                 events.push((
                     Some(id),
@@ -1727,6 +1775,9 @@ async fn run_instance<P>(
                         let appears = window.visibility.presented();
                         if appears {
                             window.raw.set_visible(true);
+                            if window.maximize_when_shown {
+                                window.raw.set_maximized(true);
+                            }
                         }
                         // X11 drops what is drawn before a window is mapped,
                         // so its picture comes with the next frame.
@@ -1836,6 +1887,21 @@ async fn run_instance<P>(
                     winit::event::WindowEvent::SurfaceResized(_) => {
                         window.request_frame();
                     }
+                    winit::event::WindowEvent::PointerButton {
+                        state: winit::event::ElementState::Pressed,
+                        ..
+                    }
+                    | winit::event::WindowEvent::KeyboardInput {
+                        event:
+                            winit::event::KeyEvent {
+                                state: winit::event::ElementState::Pressed,
+                                ..
+                            },
+                        is_synthetic: false,
+                        ..
+                    } => {
+                        window.restored_fullscreen.cancel_pending();
+                    }
                     winit::event::WindowEvent::Occluded(occluded) => {
                         log::debug!(
                             target: "iced::winit::visibility",
@@ -1845,6 +1911,10 @@ async fn run_instance<P>(
                             window.request_draw();
                         } else if window.visibility.skips_frames() {
                             window.pause_for_visibility();
+                            // Such as one that X11 maps behind a screen locker.
+                            if !window.visibility.is_withheld() {
+                                runtime::frame::presented(id);
+                            }
                         }
                         if let Some(obscured) =
                             window.visibility.take_reported_obscured()
@@ -2260,6 +2330,33 @@ async fn run_instance<P>(
                             status: core::event::Status::Ignored,
                         });
                     }
+                }
+            }
+            Event::WindowWmState { id, fill } => {
+                if let Some(window) = window_manager.get_mut(id) {
+                    if let Some(corner) =
+                        window.restored_fullscreen.on_fill(fill)
+                        && window
+                            .raw
+                            .current_monitor()
+                            .and_then(|monitor| {
+                                conversion::monitor_bounds(&monitor)
+                            })
+                            .is_some_and(|bounds| bounds.contains(corner))
+                    {
+                        window.raw.set_outer_position(
+                            winit::dpi::LogicalPosition {
+                                x: corner.x,
+                                y: corner.y,
+                            }
+                            .into(),
+                        );
+                    }
+                    runtime.broadcast(subscription::Event::Interaction {
+                        window: id,
+                        event: core::Event::Window(window::Event::StateChanged),
+                        status: core::event::Status::Ignored,
+                    });
                 }
             }
             Event::Dnd(e) => {
@@ -3067,6 +3164,7 @@ where
             }
             window::Action::Move(id, position) => {
                 if let Some(window) = window_manager.get_mut(id) {
+                    window.restored_fullscreen.clear();
                     window.raw.set_outer_position(
                         winit::dpi::LogicalPosition {
                             x: position.x,

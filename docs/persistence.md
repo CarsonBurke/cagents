@@ -45,6 +45,11 @@ the store has wins. Text that was never saved and gives way to other text
 this way stays in the file for 30 days. The rules for adding a facet are at the
 top of `crates/cagents-window-store/src/persistence/carried.rs`.
 
+What is too large for a value is a file in `carried/` beside it, named after its
+SHA-256, that the value names. That is where a picture pasted for a chat on
+another computer is until that computer has it. A file goes once no value names
+it.
+
 The window's `cards` table carries the same descriptor the daemon's pane
 carries (`shared_kind` strips only browser scroll and the repository project),
 plus local presentation. Each window reconciles its copy against the daemon
@@ -122,6 +127,7 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | What every conversation used: counts by quarter of an hour, model, directory and account | daemon | yes | `usage.sqlite3` |
 | What was said in every conversation the providers keep, for searching | daemon | yes | `messages.sqlite3`, in the cache directory |
 | Which chats are at work, what stopped ones left unfinished, whose last turn failed, and which of those the person marked as done | daemon | yes | `chats.sqlite3` |
+| Which permission mode somebody picked for each conversation | daemon | yes | `chats.sqlite3` |
 | What each agent was last asked and how it last ended, a line each, with the times, until the chat is ended or 180 days pass | daemon | yes | `chats.sqlite3` |
 | Active channel/worktree, focused pane, per-worktree focus | window | no | window store |
 | Window layout (`window_view_v1`), workspace history | window | no | window store |

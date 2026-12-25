@@ -1,7 +1,7 @@
 //! A conversation that moves to another account, and what everyone else meets
 //! while it does.
 use super::{
-    account_recovery::{REACHED, Reached},
+    account_recovery::{GIVEN, REACHED, Reached},
     lost_agent_close_tests::{agent_open, close_agent, lost_agent},
     *,
 };
@@ -10,7 +10,10 @@ use crate::{
         Command, Event,
         protocol::{Adapter, ProcessSpec, Step},
     },
-    host::client::{control_gate, process_request},
+    host::{
+        agent_execution::continuation::choosing_mode,
+        client::{control_gate, process_request},
+    },
     model::LaunchRecipe,
 };
 use serde_json::{Value, json};
@@ -229,6 +232,7 @@ while IFS= read -r frame; do
     request=$(printf '%s' "$frame" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
     case "$frame" in *'"subtype":"interrupt"'*) printf '%s\n' '{{"type":"result","uuid":"interrupted","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming","session_id":"{CONVERSATION}"}}' ;; esac
     case "$frame" in *'"subtype":"set_permission_mode"'*)
+        printf '%s\n' "$frame" >> "$CLAUDE_CONFIG_DIR/modes"
         if [ -e "$CLAUDE_CONFIG_DIR/refuses-modes" ]; then
             printf '{{"type":"control_response","response":{{"subtype":"error","request_id":"%s","error":"not now"}}}}\n' "$request"
             continue
@@ -771,6 +775,107 @@ fn a_move_keeps_the_permission_mode_chosen_since_the_launch() {
     });
     let successor = chat.host.lock().unwrap().chats[&session.id].handle();
     successor.close().unwrap();
+}
+
+/// The original never took the mode, but the person chose it.
+#[test]
+fn a_move_gives_a_narrower_mode_the_original_never_took() {
+    let chat = AccountMove::new(false);
+    drop(choosing_mode(&chat.host, chat.source.id, "plan").unwrap());
+    assert_ne!(chat.handle.permission_mode().as_deref(), Some("plan"));
+    let (response, _) = chat.run(|_| {});
+    let ServerResponse::ChatAttached { session, snapshot } = response.unwrap() else {
+        panic!("the conversation was not opened on the other account")
+    };
+    assert_eq!(snapshot.permission_mode.as_deref(), Some("plan"));
+    let successor = chat.host.lock().unwrap().chats[&session.id].handle();
+    successor.close().unwrap();
+}
+
+/// An agent that plans in the first turn on the other account goes on planning:
+/// the mode the conversation brought is older than that.
+#[test]
+fn a_mode_the_agent_enters_after_a_move_is_not_set_back() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("acceptEdits");
+    let host = Arc::clone(&chat.host);
+    let id = chat.replacement.id;
+    // The mode is still held here, which is as early as a turn can begin.
+    GIVEN.set(Some(Box::new(move || {
+        let successor = host.lock().unwrap().chats[&id].handle();
+        assert_eq!(successor.permission_mode().as_deref(), Some("acceptEdits"));
+        // As the agent does it, which nobody chose.
+        let plan = Command::SetPermissionMode {
+            mode: "plan".into(),
+        };
+        successor.command(plan).unwrap();
+        crate::test_timing::eventually("the agent planning", || {
+            successor.permission_mode().as_deref() == Some("plan")
+        });
+        send(&host, id).unwrap();
+    })));
+    let (response, _) = chat.run(|_| {});
+    assert!(GIVEN.take().is_none(), "nothing was given");
+    let ServerResponse::ChatAttached { session, snapshot } = response.unwrap() else {
+        panic!("the conversation was not opened on the other account")
+    };
+    assert_eq!(snapshot.permission_mode.as_deref(), Some("plan"));
+    crate::test_timing::eventually("the message arriving", || {
+        chat.alternate_home.join("messages").exists()
+    });
+    let successor = chat.host.lock().unwrap().chats[&session.id].handle();
+    assert_eq!(successor.permission_mode().as_deref(), Some("plan"));
+    // Whatever was written to the provider is read before it ends.
+    successor.close().unwrap();
+    let modes = std::fs::read_to_string(chat.alternate_home.join("modes")).unwrap();
+    let modes: Vec<_> = modes.lines().collect();
+    assert_eq!(modes.len(), 2, "the older mode was set again: {modes:?}");
+    assert!(modes[0].contains("acceptEdits"), "{modes:?}");
+    assert!(modes[1].contains("plan"), "{modes:?}");
+}
+
+/// A process from an earlier version can show a mode only after the person went
+/// back to the one before.
+#[test]
+fn a_move_keeps_the_last_choice_while_an_earlier_one_shows() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("manual");
+    for mode in ["acceptEdits", "manual"] {
+        drop(choosing_mode(&chat.host, chat.source.id, mode).unwrap());
+    }
+    // The provider gets to the first of the two.
+    chat.choose_mode("acceptEdits");
+    let (response, _) = chat.run(|_| {});
+    let ServerResponse::ChatAttached { session, snapshot } = response.unwrap() else {
+        panic!("the conversation was not opened on the other account")
+    };
+    assert_eq!(snapshot.permission_mode.as_deref(), Some("manual"));
+    let successor = chat.host.lock().unwrap().chats[&session.id].handle();
+    successor.close().unwrap();
+}
+
+/// The person can do nothing about the mode there yet, but wait.
+#[test]
+fn a_message_sent_before_the_settings_arrive_is_told_of_the_move() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("manual");
+    let host = Arc::clone(&chat.host);
+    let id = chat.replacement.id;
+    let (response, steps) = chat.run(move |step| {
+        if step == Reached::Confirming {
+            let successor = host.lock().unwrap().chats[&id].handle();
+            crate::test_timing::eventually("the new provider becoming ready", || {
+                successor.is_ready()
+            });
+            let refused = send(&host, id).unwrap_err();
+            assert!(
+                refused.message.contains("is changing accounts"),
+                "{refused:?}"
+            );
+        }
+    });
+    assert_eq!(steps, STEPS);
+    chat.assert_moved(response);
 }
 
 /// Where the new process doesn't take the mode, nothing the person sends runs

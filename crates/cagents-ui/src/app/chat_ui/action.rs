@@ -182,6 +182,8 @@ pub enum Action {
     /// The reader of an unconnected chat's saved conversation opened, or
     /// could not.
     SavedViewOpened(Target, Ready),
+    /// A page has waited for this start for long enough to say so.
+    PageWaited(Target),
     /// What the opening of a pane's conversation names its channel, read
     /// once because the chat's loaded window starts after it.
     OpeningName(
@@ -631,6 +633,11 @@ pub enum Action {
         Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ),
     Find(Target, String),
+    /// Keystrokes typed into the chat Find bar, debounced before starting a
+    /// search so rapid typing echoes without rebuilding transcript highlights.
+    FindInput(Target, String),
+    /// Fires when the Find debounce window elapses for a given typing epoch.
+    FindDebounced(Target, u64),
     /// Back to the match before where it says so, or on to the next: through
     /// those in one message, then to the next newer or older one.
     FindNext(Target, bool),
@@ -938,6 +945,7 @@ impl Action {
             Self::Wake(_, Wake::AccountUsage) => None,
             Self::Wake(target, _)
             | Self::SavedViewOpened(target, _)
+            | Self::PageWaited(target)
             | Self::FlowRequest(target, ..)
             | Self::FlowReady(target, ..)
             | Self::LogicalProseRead(target, ..)
@@ -955,6 +963,8 @@ impl Action {
             | Self::OwnMessage(target, ..)
             | Self::FindRoomChanged(target, ..)
             | Self::FindRoomSettled(target)
+            | Self::FindInput(target, ..)
+            | Self::FindDebounced(target, ..)
             | Self::FindHighlight(target, ..)
             | Self::FindHighlighted(target, ..)
             | Self::SelectionRequested(target, ..)
@@ -1057,6 +1067,7 @@ impl Action {
             Self::Switch(..) => "Switch",
             Self::Ready(..) => "Ready",
             Self::SavedViewOpened(..) => "SavedViewOpened",
+            Self::PageWaited(..) => "PageWaited",
             Self::ReopeningReady(..) => "ReopeningReady",
             Self::ReadyAfterExitedQueue(..) => "ReadyAfterExitedQueue",
             Self::AccountCommitted(..) => "AccountCommitted",
@@ -1261,6 +1272,8 @@ impl Action {
             Self::ChangesRecoloured(..) => "ChangesRecoloured",
             Self::Files(..) => "Files",
             Self::Find(..) => "Find",
+            Self::FindInput(..) => "FindInput",
+            Self::FindDebounced(..) => "FindDebounced",
             Self::FindNext(..) => "FindNext",
             Self::FindArrow(..) => "FindArrow",
             Self::FindEnter(..) => "FindEnter",
@@ -1530,6 +1543,7 @@ impl Action {
             | Self::UnfoldEdits(..)
             | Self::ChangePatchView(..)
             | Self::Find(..)
+            | Self::FindInput(..)
             | Self::FindNext(..)
             | Self::FindArrow(..)
             | Self::FindEnter(..)
@@ -1643,6 +1657,7 @@ impl Action {
             | Self::ReturnedLocally(..)
             | Self::Wake(..)
             | Self::SavedViewOpened(..)
+            | Self::PageWaited(..)
             | Self::OpeningName(..)
             | Self::RetryOpeningName(..)
             | Self::MuseTitles(..)
@@ -1721,6 +1736,7 @@ impl Action {
             | Self::Files(..)
             | Self::FindRoomChanged(..)
             | Self::FindRoomSettled(..)
+            | Self::FindDebounced(..)
             | Self::FindAvailable
             | Self::FindGroups(..)
             | Self::FindWhole(..)
@@ -1900,6 +1916,63 @@ impl Action {
             Self::Answer(submission) => Some(submission.target),
             _ => None,
         }
+    }
+
+    /// Whether this only moves the reader through the conversation, for which
+    /// its saved page does.
+    pub(super) fn reads_page(&self) -> bool {
+        match self {
+            Self::Scrolled(..) | Self::RetryEarlierHistory(_) => true,
+            Self::Command(_, command) => saved_view::reads_history(command),
+            _ => false,
+        }
+    }
+
+    /// Whether this only changes what is written in the composer, which waits
+    /// for nothing of the agent's.
+    pub(super) fn writes_draft(&self) -> bool {
+        match self {
+            Self::Composer(_, action) => action.is_edit(),
+            Self::ComposerUndo(..)
+            | Self::Complete(..)
+            | Self::Attach(_)
+            | Self::Paste(_)
+            | Self::Dropped(..)
+            | Self::RemoveAttachment(..)
+            | Self::Quote(..)
+            | Self::QuoteWords(..)
+            | Self::RemoveQuote(..) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether this only changes what this window itself holds in its queue,
+    /// which waits for nothing of the agent's either.
+    pub(super) fn changes_held_queue(&self) -> bool {
+        matches!(
+            self,
+            Self::TakeBackQueued(_, None | Some(QueueEntry::Local(_)))
+                | Self::TakeBackAllQueued(_)
+                | Self::RemoveQueued(_, QueueEntry::Local(_))
+                | Self::ToggleQueue(_)
+        )
+    }
+
+    /// Whether this only writes in the pane, or moves through it. Nothing of
+    /// it goes to the agent. What comes back later, as a file chooser, drop or
+    /// clipboard read does, holds a reconnecting chat's start until it lands
+    /// (see [`Cagents::page_waits_for_attachments`]).
+    pub(super) fn only_writes(&self) -> bool {
+        self.writes_draft()
+            || matches!(
+                self,
+                Self::Composer(..)
+                    | Self::Field(..)
+                    | Self::Choice(..)
+                    | Self::DenialNote(..)
+                    | Self::CloseDenialNote(..)
+                    | Self::Scrolled(..)
+            )
     }
 
     /// The chat whose draft the person changes with this, or whose request

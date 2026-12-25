@@ -30,17 +30,19 @@ use crate::{
 use super::{
     control_gate::{self, ControlGate, Exclusive, Shared, WaitFailure},
     delivery::DeliveryQueue,
+    parting,
     state::{
         ClientId, DescriptorProjection, HostState, SharedHost, resolve_current_transcript,
         send_error, spawn_terminal,
     },
+    taking_up::Needs,
 };
 
 pub(super) mod older_clients;
 use older_clients::{is_cli_peer, older_client};
 
 mod abandonment;
-mod any_version;
+pub(super) mod any_version;
 mod device_files;
 mod dispatch;
 use dispatch::process_admitted_request;
@@ -325,6 +327,28 @@ fn serve_with<R: Into<Answer>>(
     host: SharedHost,
     handle: fn(&SharedHost, ClientId, ClientRequest) -> Result<RequestOutcome<R>, ProtocolError>,
 ) {
+    serve_connection_inner(
+        stream,
+        client_id,
+        host,
+        |host, client, request, _, _| handle(host, client, request).map_err(WireFailure::from),
+        |_| false,
+        // A named request wouldn't reach `handle`, which is to see what is typed.
+        Some(Capability::TerminalTyping),
+    );
+}
+
+#[cfg(test)]
+pub(in crate::host) fn serve_with_handler(
+    stream: UnixStream,
+    client_id: ClientId,
+    host: SharedHost,
+    handle: impl Fn(
+        &SharedHost,
+        ClientId,
+        ClientRequest,
+    ) -> Result<(ServerResponse, Vec<ServerMessage>, bool), ProtocolError>,
+) {
     serve_connection(stream, client_id, host, |host, client, request, _, _| {
         handle(host, client, request).map_err(WireFailure::from)
     });
@@ -349,6 +373,8 @@ fn serve_connection<R: Into<Answer>>(
         handle,
         #[cfg(test)]
         |_| false,
+        #[cfg(test)]
+        None,
     );
 }
 
@@ -376,6 +402,7 @@ pub(super) fn serve_with_fixture_user(
             answer_wire_request(host, client, request, Some(reader), transcript)
         },
         fixture_user,
+        None,
     );
 }
 
@@ -464,6 +491,7 @@ fn serve_connection_inner<R: Into<Answer>>(
         Option<&std::path::Path>,
     ) -> Result<RequestOutcome<R>, WireFailure>,
     #[cfg(test)] fixture_user: impl Fn(crate::daemon::PeerCredentials) -> bool,
+    #[cfg(test)] withheld: Option<Capability>,
 ) {
     let registration = Registration::new(Arc::clone(&host), client_id);
     let delivery = Arc::clone(&registration.delivery);
@@ -498,6 +526,8 @@ fn serve_connection_inner<R: Into<Answer>>(
     let mut older = None;
     let mut negotiated = Capabilities::default();
     let mut person_shell = false;
+    // Whether the client's program may run in a session that isn't there yet.
+    let mut unplaced = false;
     let mut pending_transcript = None;
     #[cfg(feature = "development")]
     let mut fixture_peer = None;
@@ -517,6 +547,10 @@ fn serve_connection_inner<R: Into<Answer>>(
                         let _ = push_error(&delivery, &host, frame.request_id, error);
                         break;
                     }
+                    let Some(in_hand) = delivery.take() else {
+                        break;
+                    };
+                    let _request = parting::carry_out(in_hand);
                     if !named::serve(
                         &host,
                         client_id,
@@ -558,7 +592,13 @@ fn serve_connection_inner<R: Into<Answer>>(
             };
             (envelope, capabilities, device_id, turn)
         };
+        // Until this round ends, the frame counts as in hand.
+        let Some(in_hand) = delivery.take() else {
+            break;
+        };
+        let carrying_out = parting::carry_out(in_hand);
         if protocol.is_none() {
+            let starting = !host.lifecycle().taking_up().is_open();
             let peer = record_peer(
                 &host,
                 client_id,
@@ -567,6 +607,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                 &fixture_user,
             );
             person_shell = peer.person_shell;
+            unplaced = starting && (peer.requires_session_authority || peer.person_shell);
             #[cfg(feature = "development")]
             {
                 fixture_peer = peer.pid;
@@ -622,6 +663,27 @@ fn serve_connection_inner<R: Into<Answer>>(
                 let _ = push_error(&delivery, &host, envelope.request_id, error);
                 break;
             }
+            let taking_up = host.lifecycle().taking_up();
+            let admitted = if unplaced {
+                taking_up.wait_for(&host, Needs::Everything)
+            } else {
+                taking_up.admit_resume(&host, &resume)
+            };
+            if let Err(error) = admitted {
+                let _ = push_error(&delivery, &host, envelope.request_id, error);
+                break;
+            }
+            if unplaced {
+                // What it may do goes by the session it runs in.
+                person_shell = record_peer(
+                    &host,
+                    client_id,
+                    &reader,
+                    #[cfg(test)]
+                    &fixture_user,
+                )
+                .person_shell;
+            }
             // An earlier turn counted these events, and this one's start over.
             if positions_from.is_some_and(|turn| Some(turn) != host.turn()) {
                 for cursor in &mut resume {
@@ -629,8 +691,9 @@ fn serve_connection_inner<R: Into<Answer>>(
                 }
             }
             // A client that resumes is answered only what it goes on with.
-            let resumable =
-                Capabilities::only(Capability::DeviceIdentity).with(Capability::DaemonLeaving);
+            let resumable = Capabilities::only(Capability::DeviceIdentity)
+                .with(Capability::DaemonLeaving)
+                .with(Capability::TerminalTyping);
             let capabilities = if resume.is_empty() {
                 let Ok(offer) = offer else {
                     let _ = push_error(
@@ -653,6 +716,9 @@ fn serve_connection_inner<R: Into<Answer>>(
                 // Any offer shows that the client reads what follows a reply.
                 offer.ok().flatten().map(|offer| resumable.intersect(offer))
             };
+            #[cfg(test)]
+            let capabilities = capabilities
+                .map(|agreed| withheld.map_or(agreed, |capability| agreed.without(capability)));
             let device_id = capabilities
                 .filter(|capabilities| capabilities.contains(Capability::DeviceIdentity))
                 .and_then(|_| host.device_id());
@@ -728,7 +794,11 @@ fn serve_connection_inner<R: Into<Answer>>(
             {
                 break;
             }
+            host.client_standing().admit(client_id);
             negotiated = answer.map(|answer| answer.capabilities).unwrap_or_default();
+            if negotiated.contains(Capability::DaemonLeaving) {
+                delivery.knows_last_word();
+            }
             for message in replay {
                 let message = ServerEnvelope {
                     version: PROTOCOL_VERSION,
@@ -750,6 +820,13 @@ fn serve_connection_inner<R: Into<Answer>>(
         if let Err(error) = validate_proof(envelope.proof.as_ref(), &current_proof(&host)) {
             let _ = push_error(&delivery, &host, envelope.request_id, error);
             break;
+        }
+
+        if let Err(error) = host.lifecycle().taking_up().admit(&host, &envelope.request) {
+            if push_error(&delivery, &host, envelope.request_id, error).is_err() {
+                break;
+            }
+            continue;
         }
 
         let request_id = envelope.request_id;
@@ -822,6 +899,12 @@ fn serve_connection_inner<R: Into<Answer>>(
         let transcript = pending_transcript
             .as_ref()
             .and_then(|recording| recording.for_request(&request));
+        let mut peer_request = (!matches!(
+            &request,
+            ClientRequest::PeerChallenge | ClientRequest::PeerAuthenticate { .. }
+        ))
+        .then(|| super::device_trust::begin_request(&host, client_id, &delivery))
+        .flatten();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             handle(&host, client_id, request, &reader, transcript)
         }))
@@ -847,7 +930,14 @@ fn serve_connection_inner<R: Into<Answer>>(
                 let response = match response.into() {
                     Answer::Now(response) => response,
                     Answer::Later(unanswered) => {
-                        answer_later(&host, client_id, &delivery, request_id, unanswered);
+                        answer_later(
+                            &host,
+                            client_id,
+                            &delivery,
+                            request_id,
+                            unanswered,
+                            peer_request.take(),
+                        );
                         continue;
                     }
                 };
@@ -865,7 +955,11 @@ fn serve_connection_inner<R: Into<Answer>>(
                     ) {
                         Ok(response) => response.into(),
                         Err(error) => {
-                            if push_error(&delivery, &host, request_id, error).is_err() {
+                            if push_error(&delivery, &host, request_id, error).is_err()
+                                || peer_request
+                                    .take()
+                                    .is_some_and(super::device_trust::InFlightRequest::finish)
+                            {
                                 break;
                             }
                             continue;
@@ -883,6 +977,8 @@ fn serve_connection_inner<R: Into<Answer>>(
                 let response_failed =
                     push_response(&delivery, &proof, request_id, response).is_err();
                 if shutdown {
+                    // It is answered before the daemon says its last word.
+                    drop(carrying_out);
                     host.lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .request_shutdown();
@@ -916,6 +1012,13 @@ fn serve_connection_inner<R: Into<Answer>>(
                     break;
                 }
             }
+        }
+        drop(hold);
+        if peer_request
+            .take()
+            .is_some_and(super::device_trust::InFlightRequest::finish)
+        {
+            break;
         }
     }
 
@@ -1897,6 +2000,44 @@ fn admit_shared_request_after_sandbox_approval(
     super::worktree_removal::admit(host, request)
 }
 
+/// Admits `request`, which holds `shared`, after asking the person where a
+/// sandboxed session needs their go-ahead. What that session opens stays
+/// admitted by the token this returns.
+fn admit_shared_request_or_ask<'gate>(
+    host: &SharedHost,
+    client_id: ClientId,
+    gate: &'gate ControlGate,
+    shared: &mut Option<Shared<'gate>>,
+    request: &ClientRequest,
+    stream: Option<&UnixStream>,
+) -> Result<Option<uuid::Uuid>, WireFailure> {
+    use super::agent_execution::terminals::AdmissionOutcome;
+    match admit_shared_request_or_challenge(host, client_id, request)? {
+        AdmissionOutcome::Admitted => Ok(None),
+        // The calling process was proved unconfined outside its provider's
+        // sandbox (for example, after provider-side escalation). Mint a
+        // single-connection approval token so a browser CDP endpoint
+        // stays admitted across the 1-second recheck while the session lives.
+        AdmissionOutcome::AdmittedOutsideSandbox => Ok(Some(uuid::Uuid::new_v4())),
+        AdmissionOutcome::NeedsSandboxApproval(challenge) => {
+            // Release control admission while waiting on the person so shutdown,
+            // updates, and unrelated requests proceed unimpeded.
+            drop(shared.take());
+            await_sandbox_approval(host, client_id, stream, challenge)?;
+            *shared = Some(if terminal_io_request(request) {
+                gate.terminal_io()
+            } else {
+                gate.shared()
+            });
+            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+                return Err(WireFailure::Abandoned);
+            }
+            admit_shared_request_after_sandbox_approval(host, client_id, request)?;
+            Ok(Some(uuid::Uuid::new_v4()))
+        }
+    }
+}
+
 const SANDBOX_APPROVAL_POLL: Duration = Duration::from_millis(100);
 
 /// Presents `challenge` on the session's native chat pane and waits without
@@ -2123,6 +2264,15 @@ fn answer_wire_request(
         ensure_request_open(host, &request)?;
         ensure_startup_recovery_request(host, &request)
     })?;
+    if let ClientRequest::ChatCommand { chat_id, command }
+    | ClientRequest::ChatDeliver {
+        chat_id, command, ..
+    } = &request
+        && (command.gives_work() || matches!(command, crate::chat::Command::SendQueuedNow))
+    {
+        // Before the gate, so that no other chat waits for one that starts.
+        super::agent_execution::continuation::started(host, *chat_id);
+    }
     let gate = control_gate(host);
     if let ClientRequest::DeviceOperation {
         operation: crate::device_service::Operation::RemoveMergedWorktree { .. },
@@ -2220,33 +2370,8 @@ fn answer_wire_request(
         }
         None => (None, Some(gate.shared())),
     };
-    let mut sandbox_approval = None;
-    match admit_shared_request_or_challenge(host, client_id, &request)? {
-        super::agent_execution::terminals::AdmissionOutcome::Admitted => {}
-        super::agent_execution::terminals::AdmissionOutcome::AdmittedOutsideSandbox => {
-            // The calling process was proved unconfined outside its provider's
-            // sandbox (for example, after provider-side escalation). Mint a
-            // single-connection approval token so a browser CDP endpoint
-            // stays admitted across the 1-second recheck while the session lives.
-            sandbox_approval = Some(uuid::Uuid::new_v4());
-        }
-        super::agent_execution::terminals::AdmissionOutcome::NeedsSandboxApproval(challenge) => {
-            // Release control admission while waiting on the person so shutdown,
-            // updates, and unrelated requests proceed unimpeded.
-            drop(shared.take());
-            await_sandbox_approval(host, client_id, stream, challenge)?;
-            shared = Some(if terminal_io_request(&request) {
-                gate.terminal_io()
-            } else {
-                gate.shared()
-            });
-            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
-                return Err(WireFailure::Abandoned);
-            }
-            admit_shared_request_after_sandbox_approval(host, client_id, &request)?;
-            sandbox_approval = Some(uuid::Uuid::new_v4());
-        }
-    }
+    let sandbox_approval =
+        admit_shared_request_or_ask(host, client_id, &gate, &mut shared, &request, stream)?;
     if let ClientRequest::Agent {
         authority,
         operation: crate::agent_execution::Operation::Submit(submit),
@@ -2818,12 +2943,18 @@ fn answer_later(
     delivery: &Arc<DeliveryQueue>,
     request_id: u64,
     unanswered: super::chat::Unanswered,
+    peer_request: Option<super::device_trust::InFlightRequest>,
 ) {
+    // Here too, until the client heard about a thread that didn't start.
+    let in_hand = Arc::new(parting::hand_over());
     let answering = {
         let (host, delivery) = (Arc::clone(host), Arc::clone(delivery));
+        let in_hand = Arc::clone(&in_hand);
         // A connection that closed meanwhile hears nothing. The outcome is
         // saved all the same, for whoever asks for the message next.
         move || {
+            let _in_hand = in_hand;
+            let _peer_request = peer_request;
             let _ = match unanswered.settle() {
                 Ok(response) => {
                     push_response(&delivery, &current_proof(&host), request_id, response)
@@ -2856,6 +2987,7 @@ fn writer_loop(mut stream: UnixStream, delivery: Arc<DeliveryQueue>) {
             break;
         }
     }
+    delivery.finish_writing();
     let _ = stream.shutdown(Shutdown::Both);
 }
 

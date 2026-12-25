@@ -20,10 +20,11 @@ const ASKS: &[&str] = &[
     r#"{"ask":"update","to":"/home/a/.local/share/cagents/versions/0.2.21"}"#,
     r#"{"ask":"prepare"}"#,
     r#"{"ask":"prepare","version":"0.2.21"}"#,
+    r#"{"ask":"window_failed","to":"/opt/cagents/versions/0.2.21-0123abcd","why":"its window crashed"}"#,
 ];
 const ANSWERS: &[&str] = &[
     // 0.2.20
-    r#"{"hello":{"version":"0.2.20","protocol":331,"oldest_protocol":331,"tree":"/versions/0.2.20","pid":7,"turn":3,"serving":true,"asks":["hello","status","work","stop"]}}"#,
+    r#"{"hello":{"version":"0.2.20","protocol":332,"oldest_protocol":332,"tree":"/versions/0.2.20","pid":7,"turn":3,"serving":true,"asks":["hello","status","work","stop"]}}"#,
     r#"{"status":{"serving":false,"stopping":false,"returning":2,"trouble":"No room on the disk","chats":3,"terminals":2,"working":1,"waiting":1,"left_running":1}}"#,
     r#"{"status":{"serving":true,"stopping":false,"returning":0,"chats":0,"terminals":0,"working":0,"waiting":0,"left_running":0,"next":{"version":"0.2.21","tree":"/versions/0.2.21-1f0c"},"preparing":{"state":"fetching","version":"0.2.22","received":7,"size":9}}}"#,
     r#"{"status":{"serving":true,"stopping":false,"returning":0,"chats":0,"terminals":0,"working":0,"waiting":0,"left_running":0,"preparing":{"state":"failed","version":"0.2.21","why":"It needs 3 MB more space"}}}"#,
@@ -33,6 +34,7 @@ const ANSWERS: &[&str] = &[
     r#"{"stop":{"accepted":true}}"#,
     r#"{"update":{"accepted":true}}"#,
     r#"{"prepare":{"accepted":true}}"#,
+    r#"{"window_failed":{"accepted":false}}"#,
     r#"{"refused":{"why":"Stopping would end 1 terminal","retry":false,"reason":"work"}}"#,
     r#"{"refused":{"why":"Too many changes are waiting","retry":true}}"#,
     r#"{"unsupported":"dance"}"#,

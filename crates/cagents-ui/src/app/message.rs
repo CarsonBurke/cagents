@@ -5,6 +5,8 @@ use super::*;
 #[derive(Debug, Clone)]
 pub enum Message {
     MarkdownFencesReady,
+    /// Of this window and the programs before and after this one.
+    Succession(succession::Event),
     Device(device_ui::Action),
     DeviceUpdate(device_update_ui::Action),
     Phone(phone_ui::Action),
@@ -515,6 +517,9 @@ pub enum Message {
         window: window::Id,
         position: iced::Point,
     },
+    /// The window manager changed a window state (such as maximized or full
+    /// screen) without necessarily resizing it, as on X11 `_NET_WM_STATE`.
+    WindowStateChanged(window::Id),
     WindowEdgeState {
         window: window::Id,
         fill: window_lifecycle::WindowFill,
@@ -526,6 +531,8 @@ pub enum Message {
         fill: window_lifecycle::WindowFill,
         /// The size the window had when it was asked.
         asked_at: Option<iced::Size>,
+        /// Which `query_window_filled` request this answers.
+        generation: u64,
     },
     ActivateUi {
         token: Option<String>,

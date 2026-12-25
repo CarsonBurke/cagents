@@ -661,6 +661,13 @@ impl ListedPullRequest {
         self.read_at
     }
 
+    /// When its checks were read, which can be before the listing was.
+    fn checks_read_at(&self) -> u64 {
+        self.pull_request
+            .checks_read_at
+            .map_or(self.read_at, |at| at.min(self.read_at))
+    }
+
     pub(crate) fn extend_confirmed_at(&mut self, confirmed_at: u64) -> bool {
         if confirmed_at <= self.confirmed_at {
             return false;
@@ -708,14 +715,17 @@ impl ListedPullRequest {
     fn lapses_at(&self, now: u64) -> Option<u64> {
         let state = WorktreePullRequestState::from_github(&self.pull_request)?;
         let state_until = state.holds_until(Some(self.confirmed_at));
-        let evidence_until = (matches!(
+        let open = matches!(
             state,
             WorktreePullRequestState::Open | WorktreePullRequestState::Draft
-        ) && (CheckStatus::of(&self.pull_request) != CheckStatus::Unknown
-            || self.pull_request.work_review().is_some()
-            || pull_request_has_conflicts(&self.pull_request)))
+        );
+        let evidence_until = (open
+            && (self.pull_request.work_review().is_some()
+                || pull_request_has_conflicts(&self.pull_request)))
         .then(|| state.holds_until(Some(self.read_at)));
-        [Some(state_until), evidence_until]
+        let checks_until = (open && CheckStatus::of(&self.pull_request) != CheckStatus::Unknown)
+            .then(|| state.holds_until(Some(self.checks_read_at())));
+        [Some(state_until), evidence_until, checks_until]
             .into_iter()
             .flatten()
             .filter(|&at| at > now && at != u64::MAX)
@@ -1016,6 +1026,9 @@ pub struct State {
     /// Where the list of pull requests is scrolled, and how tall its view.
     browser_viewport: crate::interaction::ListScroll,
     browser_scroll_id: widget::Id,
+    /// What this pane's lists are named after, if it is the same one in every
+    /// process; see [`Self::name_lists_after_pane`].
+    lists_of: Option<String>,
     /// The pull request opened last, whose place in the list the reader keeps
     /// after it is closed, couldn't be read, or left the list.
     last_opened: Option<u64>,
@@ -1351,6 +1364,14 @@ impl State {
         Self::with_git(api, Arc::new(git))
     }
 
+    /// Names the lists after `pane`, which no other has and which is the same
+    /// in every process, so that they [keep their
+    /// place](crate::interaction::window_places()).
+    pub fn name_lists_after_pane(&mut self, pane: String) {
+        self.browser_scroll_id = widget::Id::new(format!("{pane}.pull-requests"));
+        self.lists_of = Some(pane);
+    }
+
     /// [`Self::new`] with Git chosen at run time, such as a device's.
     pub fn with_git(api: Arc<dyn GitHubReviewApi>, git: ReviewGit) -> Self {
         Self {
@@ -1391,6 +1412,7 @@ impl State {
             browser_keys: BTreeMap::new(),
             browser_viewport: crate::interaction::ListScroll::default(),
             browser_scroll_id: widget::Id::unique(),
+            lists_of: None,
             last_opened: None,
             browser_filter: BrowserFilter::default(),
             browser_held_at: 0,
@@ -3066,6 +3088,16 @@ impl State {
             .flatten()
     }
 
+    /// The lists of a pull request that has just been opened.
+    fn name_lists_after(&mut self, number: u64) {
+        if let Some(pane) = &self.lists_of {
+            self.file_scroll_id = widget::Id::new(format!("{pane}.pull-request.{number}.files"));
+            if let Some(description) = &mut self.description {
+                description.name_after(&format!("{pane}.pull-request.{number}"));
+            }
+        }
+    }
+
     fn open(&mut self, target: ReviewTarget) -> ActionTask {
         let number = target.pull_request.number;
         if self.reviews(&target.repository, &target.worktree, number) {
@@ -3087,6 +3119,7 @@ impl State {
             self.cache_dirty |= self.discussion.has_unwritten_drafts();
         }
         self.target = Some(target);
+        self.name_lists_after(number);
         self.last_opened = Some(number);
         self.return_to_viewed();
         self.load = LoadState::Loading;
@@ -4787,7 +4820,7 @@ impl State {
                 Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
             );
             let checks_confirmed = open
-                && Holds::at(self.browser_held_at, Some(row.read_at))
+                && Holds::at(self.browser_held_at, Some(row.checks_read_at()))
                     .shows(WorktreePullRequestState::Open);
             let request = (open && requests_confirmed)
                 .then(|| self.requests.requested().get(&pr.number))
@@ -5067,9 +5100,12 @@ impl State {
                     let pull_request = &row.pull_request;
                     let row: Element<'a, Action> = widget::container(browser_row(
                         pull_request,
-                        Holds::at(self.browser_held_at, Some(row.confirmed_at)),
-                        Holds::at(self.browser_held_at, Some(row.read_at)),
-                        request_holds,
+                        RowHolds {
+                            state: Holds::at(self.browser_held_at, Some(row.confirmed_at)),
+                            evidence: Holds::at(self.browser_held_at, Some(row.read_at)),
+                            checks: Holds::at(self.browser_held_at, Some(row.checks_read_at())),
+                            request: request_holds,
+                        },
                         self.requests.label(pull_request.number),
                         self.shows(&source.repository, pull_request.number),
                         modal_open,
@@ -5450,28 +5486,38 @@ fn pull_request_has_conflicts(pull_request: &PullRequest) -> bool {
             .is_some_and(|status| status.0 == "DIRTY")
 }
 
+/// Whether each thing a browser row says still holds, which depends on when it
+/// was read.
+#[derive(Debug, Clone, Copy, Default)]
+struct RowHolds {
+    /// Whether it is open, a draft, merged or closed.
+    state: Holds,
+    /// Its review and conflicts, read with the listing.
+    evidence: Holds,
+    checks: Holds,
+    request: Holds,
+}
+
 /// One pull request in the browser: state glyph, title, and number, author,
 /// review/conflict status and checks beneath.
 fn browser_row<'a>(
     pull_request: &'a PullRequest,
-    state_holds: Holds,
-    checks_holds: Holds,
-    request_holds: Holds,
+    holds: RowHolds,
     review_request: Option<&'a str>,
     selected: bool,
     modal_open: bool,
 ) -> Element<'a, Action> {
     let last_state = WorktreePullRequestState::from_github(pull_request);
-    let state = state_holds.shown(last_state);
+    let state = holds.state.shown(last_state);
     let open = matches!(
         state,
         Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
     );
     let status = state
         .map(|state| state.label_in_sentence().to_owned())
-        .or_else(|| last_state.map(|state| state_holds.lapsed_words_in_sentence(Some(state))));
-    let evidence_holds = open && checks_holds.shows(WorktreePullRequestState::Open);
-    let checks = if evidence_holds {
+        .or_else(|| last_state.map(|state| holds.state.lapsed_words_in_sentence(Some(state))));
+    let evidence_holds = open && holds.evidence.shows(WorktreePullRequestState::Open);
+    let checks = if open && holds.checks.shows(WorktreePullRequestState::Open) {
         CheckStatus::of(pull_request)
     } else {
         CheckStatus::Unknown
@@ -5501,7 +5547,7 @@ fn browser_row<'a>(
     if conflicts {
         facts.push((Cow::Borrowed("Conflicts"), Some(design::destructive_text)));
     }
-    let requested = if open && request_holds.shows(WorktreePullRequestState::Open) {
+    let requested = if open && holds.request.shows(WorktreePullRequestState::Open) {
         review_request
     } else {
         None

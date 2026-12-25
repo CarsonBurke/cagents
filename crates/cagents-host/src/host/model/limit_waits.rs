@@ -38,8 +38,29 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
              PRIMARY KEY(lineage, account)
          ) STRICT;",
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    // A chat never registered as a session is its own lineage.
+    tx.execute(
+        "INSERT INTO chat_owed_modes(conversation, mode)
+         SELECT ?1 || lineage, '' FROM (
+             SELECT lineage FROM session_lineages
+             UNION SELECT resource FROM panes
+                 WHERE kind = 'chat' AND resource IS NOT NULL
+                   AND resource NOT IN (SELECT session_id FROM session_lineages)
+             UNION SELECT session_id FROM agents
+                 WHERE session_id IS NOT NULL
+                   AND session_id NOT IN (SELECT session_id FROM session_lineages)
+         )",
+        [EARLIER],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
+
+/// Rows of `chat_owed_modes` that name no mode are no conversation's. Each
+/// names, after this, the lineage of a chat from an earlier version, which
+/// kept no permission mode, until it is known which one it has.
+const EARLIER: &str = "earlier:";
 
 /// An older daemon carries nothing on by itself, so the waits end.
 pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
@@ -315,7 +336,7 @@ impl Registry {
     /// has with its provider.
     pub(in crate::host) fn owed_modes(&self) -> Result<BTreeMap<String, String>, String> {
         self.db
-            .prepare_cached("SELECT conversation, mode FROM chat_owed_modes")
+            .prepare_cached("SELECT conversation, mode FROM chat_owed_modes WHERE mode <> ''")
             .map_err(sql)?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .and_then(Iterator::collect)
@@ -331,7 +352,8 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        tx.execute("DELETE FROM chat_owed_modes", []).map_err(sql)?;
+        tx.execute("DELETE FROM chat_owed_modes WHERE mode <> ''", [])
+            .map_err(sql)?;
         for (conversation, mode) in modes {
             tx.execute(
                 "INSERT INTO chat_owed_modes(conversation, mode) VALUES (?1, ?2)",
@@ -340,6 +362,43 @@ impl Registry {
             .map_err(sql)?;
         }
         tx.commit().map_err(sql)
+    }
+
+    /// Whether `chat` is from an earlier version, and nothing was known of its
+    /// permission mode since.
+    pub(in crate::host) fn has_earlier_mode(&self, chat: TerminalId) -> Result<bool, String> {
+        let row = self.earlier_mode_row(chat)?;
+        self.db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM chat_owed_modes WHERE conversation = ?1)")
+            .and_then(|mut statement| statement.query_row([row], |row| row.get(0)))
+            .map_err(sql)
+    }
+
+    /// It is known from here on which permission mode `chat` has.
+    pub(in crate::host) fn settle_earlier_mode(&mut self, chat: TerminalId) -> Result<(), String> {
+        // Nearly every chat was settled long ago, and a look writes nothing.
+        if self.has_earlier_mode(chat)? {
+            self.db
+                .execute(
+                    "DELETE FROM chat_owed_modes WHERE conversation = ?1",
+                    [self.earlier_mode_row(chat)?],
+                )
+                .map_err(sql)?;
+        }
+        Ok(())
+    }
+
+    /// As the update finds `chat`.
+    #[cfg(test)]
+    pub(in crate::host) fn begin_as_earlier_mode(&mut self, chat: TerminalId) {
+        let row = self.earlier_mode_row(chat).unwrap();
+        let insert = "INSERT INTO chat_owed_modes(conversation, mode) VALUES (?1, '')";
+        self.db.execute(insert, [row]).unwrap();
+    }
+
+    fn earlier_mode_row(&self, chat: TerminalId) -> Result<String, String> {
+        let lineage = self.session_lineage(chat)?.unwrap_or(Lineage(chat));
+        Ok(format!("{EARLIER}{lineage}"))
     }
 
     /// The accounts the conversation left that are not back at `now_ms`.

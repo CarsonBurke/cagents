@@ -736,6 +736,7 @@ fn lost_connections_are_one_trouble_however_long_each_try_took() {
         cut: false,
         counted: true,
         updated: false,
+        prompt_key: None,
     };
     let lost = last(Cause::Connection, 6);
     assert!(Cause::Connection.recurs(&lost, (30 + 59) * MINUTE));
@@ -810,7 +811,7 @@ fn a_run_cut_off_with_its_daemon_goes_on_as_the_same_run() {
         let (mut registry, _directory, spawn) = fixture();
         let (run, queued) = at_work(&mut registry, &spawn);
         if told {
-            assert_eq!(registry.cut_off_agent_runs(5).unwrap(), 1);
+            assert_eq!(registry.cut_off_agent_runs(5, |_| false).unwrap(), 1);
             // What its process still says as it ends is about the turn that
             // was cut off.
             report(
@@ -1230,6 +1231,57 @@ fn only_a_start_since_the_run_last_went_on_is_the_computer_going_down() {
     assert!(!down(&registry));
 }
 
+/// What to look for in the conversation is the run's own prompt, which later
+/// turns only asked it to go on from, and only once the power failed.
+#[test]
+fn only_a_power_cut_puts_the_prompt_of_a_run_at_risk() {
+    let began = |registry: &mut Registry, run: RunId, key: &str, at: u64| {
+        assert!(claim(registry, run, at));
+        let revision = registry.agent_run(run).unwrap().revision;
+        let provider_key = key.to_owned();
+        registry
+            .report_agent_run(run, revision, Update::Started { provider_key }, at)
+            .unwrap();
+        assert_eq!(registry.agent_run_prompt_at_risk(run).unwrap(), None);
+    };
+    for between in ["nothing", "limit", "update", "kill"] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        let first = registry.agent_run(run).unwrap().provider_key;
+        assert!(first.is_some());
+        match between {
+            "limit" => {
+                report(&mut registry, run, State::Failed, limited(), 5);
+                let chat = chat(&registry, run);
+                assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+            }
+            "update" => update(&mut registry, run, 5, Some(said("Half.", 1, 1))),
+            "kill" => registry.interrupt_unproven_agent_runs(5).unwrap(),
+            _ => {}
+        }
+        if between != "nothing" {
+            assert_eq!(registry.agent_run_prompt_at_risk(run).unwrap(), None);
+            began(&mut registry, run, "asked to go on", 6);
+        }
+        registry.lose_power(10).unwrap();
+        let at_risk = registry.agent_run_prompt_at_risk(run).unwrap();
+        assert_eq!(at_risk, first, "{between}");
+
+        // It was gone, so the next turn has it.
+        registry.ask_agent_run_again(run).unwrap();
+        began(&mut registry, run, "asked again", 11);
+        registry.interrupt_unproven_agent_runs(12).unwrap();
+        assert_eq!(
+            registry.agent_run_prompt_at_risk(run).unwrap(),
+            None,
+            "a process that is killed has written out what it was asked"
+        );
+        began(&mut registry, run, "asked to go on again", 13);
+        let left = left(&registry.db, run).unwrap().unwrap();
+        assert_eq!(left.prompt_key.as_deref(), Some("asked again"));
+    }
+}
+
 /// Lost again before it went on, which its work can't have done.
 #[test]
 fn a_run_that_has_yet_to_go_on_did_not_take_the_computer_down() {
@@ -1378,6 +1430,22 @@ fn a_cut_off_run_that_cannot_go_on_is_left_to_look_at() {
     assert!(registry.agent_has_unverified_run(ended.agent).unwrap());
 }
 
+/// A daemon that ends before it took up a session leaves it at work in its
+/// helper, so its run isn't cut off either.
+#[test]
+fn a_run_whose_session_stays_with_its_helper_is_not_cut_off() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    let session = chat(&registry, run).to_string();
+    let before = registry.agent_run(run).unwrap();
+    assert_eq!(
+        registry.cut_off_agent_runs(5, |id| id == session).unwrap(),
+        0
+    );
+    assert_eq!(registry.agent_run(run).unwrap(), before);
+    assert_eq!(registry.cut_off_agent_runs(6, |_| false).unwrap(), 1);
+}
+
 /// A person who wrote to the agent decides what it does next, and one that may
 /// never have had its prompt has nothing to go on with.
 #[test]
@@ -1395,7 +1463,11 @@ fn a_run_someone_else_decides_about_is_only_interrupted() {
         if case == "taken over" {
             registry.claim_agent_interaction(agent, None).unwrap();
         }
-        assert_eq!(registry.cut_off_agent_runs(5).unwrap(), 0, "{case}");
+        assert_eq!(
+            registry.cut_off_agent_runs(5, |_| false).unwrap(),
+            0,
+            "{case}"
+        );
         registry.interrupt_unproven_agent_runs(6).unwrap();
         let ended = registry.agent_run(run).unwrap();
         assert_eq!(ended.state, State::Interrupted, "{case}");

@@ -94,3 +94,31 @@ fn helper_refuses_prepared_identity_with_wrong_launch_mode_or_resume_id() {
         .is_err()
     );
 }
+
+/// The helper's adapter is another one than the daemon restricted.
+#[test]
+fn a_helper_is_handed_what_a_project_that_is_off_forbids() {
+    let (_directory, source) = source();
+    let handed = |adapter: &dyn chat::protocol::Adapter| {
+        let metadata = adapter.provider_metadata();
+        serde_json::to_value(metadata.prepared_claude_identity().unwrap()).unwrap()
+    };
+    let (_, mut adapter) = chat::protocol::create(&source.launch).unwrap();
+    // Older builds write and read the identity without it.
+    let unrestricted = handed(adapter.as_ref());
+    assert!(unrestricted.get("limits").is_none());
+    let limits = serde_json::json!({"permissions": {"deny": ["Bash(curl:*)"]}});
+    adapter.restrict(limits.as_object().unwrap());
+    let restricted = handed(adapter.as_ref());
+    assert_eq!(restricted["limits"], limits);
+    for identity in [unrestricted, restricted] {
+        let prepared = serde_json::from_value(identity.clone()).unwrap();
+        let (_, adapter) = chat::protocol::create_prepared(chat::protocol::Prepared {
+            launch: source.launch.clone(),
+            claude: Some(prepared),
+            acp: None,
+        })
+        .unwrap();
+        assert_eq!(handed(adapter.as_ref()), identity);
+    }
+}

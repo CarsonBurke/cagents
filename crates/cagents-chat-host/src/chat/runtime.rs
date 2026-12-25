@@ -356,6 +356,21 @@ enum ActorCommand {
     },
 }
 
+impl ActorCommand {
+    fn chooses_mode(&self) -> bool {
+        matches!(
+            self,
+            Self::Provider {
+                command: Command::SetPermissionMode { .. },
+                ..
+            } | Self::RetainedProvider {
+                command: Command::SetPermissionMode { .. },
+                ..
+            }
+        )
+    }
+}
+
 struct SourceUpdate {
     source: super::Session,
     execution_console: Option<crate::model::LaunchRecipe>,
@@ -638,6 +653,16 @@ pub enum Update {
     /// [`super::Snapshot::latest`]. For the daemon alone, as the commands are.
     #[serde(skip)]
     Latest(Arc<super::latest::Latest>),
+    /// What the conversation's next process has to finish changed; see
+    /// [`super::Snapshot::left_to_do`]. For the daemon alone, which saves it
+    /// at once. No provider that says any has a retained helper.
+    #[serde(skip)]
+    LeftToDo,
+    /// A fork was made, or it is known what that lacks; see
+    /// [`super::Snapshot::fork_made`]. For the daemon alone, which saves it
+    /// before the fork opens.
+    #[serde(skip)]
+    ForkMade(super::ForkMade),
     #[cfg(test)]
     #[serde(skip)]
     LoginVerificationFinished {
@@ -804,9 +829,7 @@ struct Inner {
     prompt_cache: PromptCache,
     /// Also set while a stop is unconfirmed: either way no turn may start yet.
     compaction_pending: Arc<AtomicBool>,
-    /// Whether the courier may steer messages into the running turn, as the
-    /// actor last published it; see [`Actor::publish_activity`].
-    courier_steerable: Arc<AtomicBool>,
+    courier_steering: Arc<CourierSteering>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     visible: Arc<AtomicBool>,
     observe_next: Arc<AtomicBool>,
@@ -816,6 +839,12 @@ struct Inner {
     completed: Arc<AtomicBool>,
     exited_recovery_queue: Arc<Mutex<Option<Arc<[super::QueuedMessage]>>>>,
     stopped_continuity: Arc<Mutex<super::protocol::StoppedContinuity>>,
+    /// [`super::protocol::Adapter::permission_mode_settled`] as the provider
+    /// stopped.
+    stopped_mode_settled: Arc<AtomicBool>,
+    /// Whether a permission mode was refused because the chat was ending or had
+    /// ended, so the one the provider had isn't the person's last choice.
+    mode_refused: Arc<AtomicBool>,
     /// [`super::protocol::Adapter::unanswered_permission_mode`] as the provider
     /// stopped.
     unanswered_mode: Arc<Mutex<Option<String>>>,
@@ -1153,6 +1182,8 @@ impl super::protocol::LaunchCleanup for LocalHandle {
 }
 
 struct Actor {
+    /// See [`Inner::mode_refused`].
+    mode_refused: Arc<AtomicBool>,
     /// A restart the adapter asked for, which ends [`Actor::run`] for the
     /// worker to carry out; see [`Adapter::take_restart`].
     restart: Option<super::protocol::ProviderRestart>,
@@ -1180,7 +1211,7 @@ struct Actor {
     agent_addresses: AgentAddresses,
     prompt_cache: PromptCache,
     compaction_pending: Arc<AtomicBool>,
-    courier_steerable: Arc<AtomicBool>,
+    courier_steering: Arc<CourierSteering>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     tracked_compaction: Option<uuid::Uuid>,
     /// Set when [`Command::RunScheduled`] is accepted by the adapter, consumed
@@ -1262,6 +1293,10 @@ struct Actor {
     published_schedule: super::Schedule,
     /// The commands last published with [`Update::BackgroundCommands`].
     published_commands: Vec<String>,
+    /// What was left to do as [`Update::LeftToDo`] was last published.
+    published_left: Option<String>,
+    /// The fork last published with [`Update::ForkMade`].
+    published_fork: Option<super::ForkMade>,
     published_error: Option<String>,
     last_present: Instant,
     /// Whether [`READ_ON_SLICE`] ended before the pages did, so that the next
@@ -1613,16 +1648,27 @@ fn meets_turn(state: &Snapshot, stopping: bool, command: Command) -> Command {
     }
 }
 
+/// What the actor last published of the courier's way into a running turn;
+/// see [`Actor::publish_activity`].
+#[derive(Default)]
+struct CourierSteering {
+    /// Whether the courier may steer messages into the running turn now.
+    now: AtomicBool,
+    /// Whether the provider takes them into its turns at all.
+    turns: AtomicBool,
+}
+
 /// Whether the courier may start a turn: the conversation takes a prompt,
 /// and the provider holds nothing the person queued, which goes first.
 fn accepts_courier(state: &Snapshot) -> bool {
     accepts_prompt(state) && state.queued_messages.is_empty()
 }
 
-/// Whether the courier may steer messages into the running turn: its agent
-/// takes messages mid-turn, and the turn waits on nothing the person must
-/// answer, with nothing the person queued, which goes first. A turn that
-/// answers a correlated run is refused on the actor, which alone knows it.
+/// Whether the conversation leaves room for the courier to steer messages
+/// into the running turn: it waits on nothing the person must answer, with
+/// nothing the person queued, which goes first. Whether its agent takes them
+/// is the adapter's to say, not [`Capabilities::steer`](super::Capabilities),
+/// which is about the person's messages.
 fn accepts_courier_steer(state: &Snapshot) -> bool {
     state.ready
         && state.busy
@@ -1630,7 +1676,6 @@ fn accepts_courier_steer(state: &Snapshot) -> bool {
         && !state.exited
         && state.requests.is_empty()
         && state.queued_messages.is_empty()
-        && state.capabilities.steer
 }
 
 fn recognize_prompts<'a>(

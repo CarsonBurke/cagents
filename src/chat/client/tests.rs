@@ -407,8 +407,8 @@ fn only_the_daemons_busy_refusal_is_typed_busy() {
     );
 }
 
-/// A window asks again by itself only for the refusal that says the daemon is
-/// still bringing the chat up.
+/// A window asks again by itself only for the refusals that say the daemon is
+/// still bringing the chat up or taking it over.
 #[test]
 fn only_a_chat_coming_up_is_worth_asking_for_again_unasked() {
     use super::super::OWNERSHIP_CHANGING;
@@ -423,6 +423,7 @@ fn only_a_chat_coming_up_is_worth_asking_for_again_unasked() {
         .is_ownership_changing()
     };
     assert!(refused(OWNERSHIP_CHANGING, true));
+    assert!(refused(ipc::DAEMON_TAKING_OVER, true));
     assert!(!refused(OWNERSHIP_CHANGING, false));
     assert!(!refused("Exact native chat not found", true));
 }
@@ -9623,9 +9624,8 @@ fn retirement_worker_start_failure_refuses_before_handshake_or_payload_admission
         panic!("thread factory failure must refuse the client");
     };
     assert!(error.message.contains("retirement worker startup failed"));
-    let mut byte = [0];
     assert_eq!(
-        server.read(&mut byte).unwrap(),
+        server.read_to_end(&mut Vec::new()).unwrap(),
         0,
         "no Connect/ChatStart or body ownership may precede retirement admission"
     );

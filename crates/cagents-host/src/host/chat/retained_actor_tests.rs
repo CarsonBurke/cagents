@@ -91,17 +91,13 @@ fn retained_upgrade_isolated() -> bool {
     )
 }
 
-fn retained_upgrade_tail(fail_final_save: bool) {
+/// Runs the test `name` of this module in a process of its own, whose paths are
+/// all in the directory returned there. Returns nothing once that has passed.
+fn retained_upgrade_root(name: &str) -> Option<std::path::PathBuf> {
     use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
-    use crate::upgrade::handoff::{Phase, Store};
     const CHILD: &str = "CAGENTS_RETAINED_UPGRADE_TEST";
     const SCOPE: &str = "CAGENTS_RETAINED_UPGRADE_AUTHORITY_PRESENCE";
     const ROOT: &str = "CAGENTS_RETAINED_UPGRADE_ROOT";
-    let name = if fail_final_save {
-        "failed_final_upgrade_save_preserves_exact_claude_actor_and_successor_attachment"
-    } else {
-        "committed_upgrade_tail_preserves_exact_claude_actor_and_successor_attachment"
-    };
     let _helper = retained_helper_executable();
     if std::env::var(CHILD).as_deref() != Ok(name) {
         let root = std::path::PathBuf::from(
@@ -181,7 +177,7 @@ fn retained_upgrade_tail(fail_final_save: bool) {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
-        return;
+        return None;
     }
     let expected_scope = match std::env::var(SCOPE).unwrap().as_str() {
         "present" => true,
@@ -192,7 +188,19 @@ fn retained_upgrade_tail(fail_final_save: bool) {
         Authority::from_environment() != Authority::default(),
         expected_scope
     );
-    let root = std::path::PathBuf::from(std::env::var_os(ROOT).unwrap());
+    Some(std::path::PathBuf::from(std::env::var_os(ROOT).unwrap()))
+}
+
+fn retained_upgrade_tail(fail_final_save: bool) {
+    use crate::upgrade::handoff::{Phase, Store};
+    let name = if fail_final_save {
+        "failed_final_upgrade_save_preserves_exact_claude_actor_and_successor_attachment"
+    } else {
+        "committed_upgrade_tail_preserves_exact_claude_actor_and_successor_attachment"
+    };
+    let Some(root) = retained_upgrade_root(name) else {
+        return;
+    };
     install_provider(&root.join("bin/claude"));
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let proof = |incarnation| HostSessionProof {
@@ -527,6 +535,175 @@ fn retained_upgrade_tail(fail_final_save: bool) {
         "upgrade/recovery must not replay the accepted prompt"
     );
     cleanup.owner = None;
+    drop(notifications);
+    drop(lease);
+}
+
+/// A chat no agent has goes on in the same process after an update. The daemon
+/// that takes it over still owes it the mode the person chose, and starts no
+/// turn there until the process has it.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_permission_mode_still_owed_goes_with_a_chat_through_an_update() {
+    if retained_upgrade_isolated() {
+        return;
+    }
+    let name = "a_permission_mode_still_owed_goes_with_a_chat_through_an_update";
+    let Some(root) = retained_upgrade_root(name) else {
+        return;
+    };
+    install_provider(&root.join("bin/claude"));
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let proof = |incarnation| HostSessionProof {
+        host_session_id: HostSessionId::new("owed-mode-upgrade-fixture"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: HostIncarnation::new(incarnation),
+    };
+    let registry_path = root.join("registry.sqlite3");
+    let start_host = |proof: HostSessionProof| {
+        let mut state = HostState::new(proof);
+        state.enable_holder_recovery();
+        state.install_model(super::super::model::Registry::at(&registry_path).unwrap());
+        let host = Arc::new(HostLock::new(state));
+        let notifications = super::super::notifications::Broker::start(
+            &host,
+            crate::notifications::Application::Cagents,
+        )
+        .unwrap();
+        host.services()
+            .set_notifications(Some(notifications.handle()));
+        (host, notifications)
+    };
+    let first = proof("first");
+    let lease = crate::daemon::HostLease::acquire(&paths, &first).unwrap();
+    let (host, notifications) = start_host(first);
+    let launch = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        root.join("project"),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    let id = launch.id;
+    start_execution(
+        &host,
+        0,
+        launch,
+        Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
+    )
+    .unwrap();
+    let handle = host.lock().unwrap().chats[&id].handle();
+    let identity = handle.actor_identity().unwrap();
+    struct Cleanup(crate::daemon::holder_registry::Record);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for process in [&self.0.root, &self.0.holder] {
+                if process.is_current() {
+                    unsafe {
+                        libc::kill(process.pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+    let _cleanup = Cleanup(identity.record.clone());
+    super::super::agent_execution::await_provider_ready(&handle)
+        .map_err(|(_, error)| error)
+        .unwrap();
+    handle
+        .command(chat::Command::Prompt {
+            text: "One turn before the update".into(),
+            attachments: Vec::new(),
+            mode: chat::PromptMode::Send,
+        })
+        .unwrap();
+    wait_until(
+        || {
+            root.join("provider-done").exists()
+                && handle.is_idle()
+                && handle.confirmed_session_id().is_some()
+        },
+        "the turn before the update did not settle",
+    );
+    let conversation = handle.confirmed_session_id().unwrap();
+    fs::write(root.join("refuse-mode"), "").unwrap();
+    process(
+        &host,
+        0,
+        ClientRequest::ChatCommand {
+            chat_id: id,
+            command: chat::Command::SetPermissionMode {
+                mode: "plan".into(),
+            },
+        },
+    )
+    .unwrap();
+    wait_until(
+        || root.join("mode-refused").exists(),
+        "the permission mode was never refused",
+    );
+    let owed = |host: &SharedHost| host.services().owed_modes().get(&conversation);
+    assert_eq!(owed(&host).as_deref(), Some("plan"));
+
+    let control_gate = host.lock().unwrap().control_gate.clone();
+    let control = control_gate.exclusive();
+    let capability = host
+        .lock()
+        .unwrap()
+        .shutdown_preflight(Instant::now())
+        .unwrap()
+        .capability;
+    super::super::state::prepare_upgrade(&host, capability, false).unwrap();
+    drop(control);
+    super::super::finish_chat_shutdown(&host).unwrap();
+    let old_host = Arc::downgrade(&host);
+    let proxy_alive = handle.resource_lifetime();
+    drop(handle);
+    drop(notifications);
+    drop(host);
+    wait_until(
+        || old_host.strong_count() == 0 && !proxy_alive(),
+        "the first daemon did not let go of the chat",
+    );
+    drop(lease);
+
+    let next = proof("successor");
+    let lease = crate::daemon::HostLease::acquire(&paths, &next).unwrap();
+    let (successor, notifications) = start_host(next);
+    let unattached = super::super::state::restore_upgrade(&successor).unwrap();
+    assert!(unattached.is_empty());
+    let handle = successor.lock().unwrap().chats[&id].handle();
+    assert_eq!(handle.actor_identity(), Some(identity.clone()));
+    assert_eq!(owed(&successor).as_deref(), Some("plan"));
+    assert!(
+        super::super::agent_execution::begin_courier_work(&successor, id, &handle).is_none(),
+        "a turn could begin in the mode the person left"
+    );
+    fs::remove_file(root.join("refuse-mode")).unwrap();
+    super::super::agent_execution::continuation::give_owed_mode(&successor, id);
+    wait_until(
+        || handle.permission_mode().as_deref() == Some("plan"),
+        "the next daemon never gave the chat its permission mode",
+    );
+    // Whoever gave it can still hold the mode as the chat shows it.
+    wait_until(
+        || {
+            super::super::agent_execution::begin_courier_work(&successor, id, &handle).is_some()
+                && owed(&successor).is_none()
+        },
+        "the chat still waited for the permission mode it has",
+    );
+
+    let session = successor.lock().unwrap().chats[&id].session();
+    process(&successor, 0, ClientRequest::ChatAttach { session }).unwrap();
+    process(&successor, 0, ClientRequest::ChatClose { chat_id: id }).unwrap();
+    wait_until(
+        || !identity.record.root.is_current() && !identity.record.holder.is_current(),
+        "closing left the chat's process or its helper running",
+    );
     drop(notifications);
     drop(lease);
 }
@@ -1724,12 +1901,27 @@ def on_shutdown(_signal, _frame):
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGTERM)
 signal.signal(signal.SIGTERM, on_shutdown)
+# The settings of the launch, by the last option as Claude Code reads them: JSON or a file.
+given=[value for flag,value in zip(sys.argv,sys.argv[1:]) if flag=='--settings'][-1:]
+flags=json.loads(given[0] if given[0].lstrip().startswith('{') else pathlib.Path(given[0]).read_text()) if given else {}
+def control(request):
+    if request.get('subtype')=='apply_flag_settings':
+        # Each replaces the one of its name whole.
+        flags.update(request['settings'])
+        if 'permissions' in request['settings']:
+            with (root/'applied-permissions').open('a') as log: log.write(json.dumps(request['settings']['permissions'])+'\n')
+    elif request.get('subtype')=='get_settings':
+        return {'effective':flags,'sources':[{'source':'flagSettings','settings':flags}]}
+    return {}
 for line in sys.stdin:
     frame=json.loads(line)
     request=frame.get('request')
     trace({'event':'input','type':str(frame.get('type'))[:96],'subtype':str(request.get('subtype') if isinstance(request,dict) else None)[:96],'uuid':str(frame.get('uuid'))[:96]})
-    if frame.get('type')=='control_request':
-        send({'type':'control_response','response':{'subtype':'success','request_id':frame['request_id'],'response':{}}})
+    if frame.get('type')=='control_request' and request.get('subtype')=='set_permission_mode' and (root/'refuse-mode').exists():
+        send({'type':'control_response','response':{'subtype':'error','request_id':frame['request_id'],'error':'not now'}})
+        (root/'mode-refused').write_text('refused')
+    elif frame.get('type')=='control_request':
+        send({'type':'control_response','response':{'subtype':'success','request_id':frame['request_id'],'response':control(request)}})
     elif frame.get('type')=='user':
         with (root/'prompts').open('a') as log: log.write('prompt\n')
         if (root/'leave-detached-work').exists():
@@ -3428,6 +3620,287 @@ fn a_helpers_chat_says_that_its_project_is_not_trusted() {
     handle.close().unwrap();
     retained_actor::finish_close(&successor, &handle, &replacement).unwrap();
     drop(lease);
+}
+
+/// What a project that is off forbids holds in a chat that a helper serves,
+/// also over the rules saved with the chat, and is never saved as the chat's.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_helpers_chat_keeps_to_what_a_project_that_is_off_forbids() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let _helper_executable = retained_helper_executable();
+    const MODE: &str = "CAGENTS_OFF_PROJECT_ACTOR_TEST";
+    if std::env::var_os(MODE).is_none() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = directory.path();
+        for path in [
+            "home/.claude",
+            "run",
+            "data",
+            "config",
+            "cache",
+            "bin",
+            "project/.claude",
+        ] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        fs::write(root.join("persist-history"), "").unwrap();
+        let test = thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env_clear()
+            .envs(crate::retained_fixture::owner_env())
+            .env(
+                "CAGENTS_TEST_RETAINED_ACTOR_HELPER",
+                retained_helper_executable(),
+            )
+            .env(MODE, "1")
+            .env("CAGENTS_RETAINED_ACTOR_FIXTURE", "1")
+            .env("CAGENTS_HOLDER_ROOT", root)
+            .env("HOME", root.join("home"))
+            .env("CLAUDE_CONFIG_DIR", root.join("home/.claude"))
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "off project fixture failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    use chat::{PermissionBehavior as Behavior, PermissionSettingsUpdate as Update};
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());
+    install_provider(&root.join("bin/claude"));
+    let project = fs::canonicalize(root.join("project")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions": {"deny": ["Bash(curl:*)"], "ask": ["Bash(git push:*)"]}}"#,
+    )
+    .unwrap();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("off-project-fixture"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: HostIncarnation::new("only"),
+    };
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut state = HostState::new(proof);
+    state.enable_holder_recovery();
+    state.install_model(super::super::model::Registry::at(&root.join("registry.sqlite3")).unwrap());
+    let host = Arc::new(HostLock::new(state));
+    let notifications = super::super::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.services()
+        .set_notifications(Some(notifications.handle()));
+    struct Cleanup(crate::daemon::holder_registry::Record);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for process in [&self.0.root, &self.0.holder] {
+                if process.is_current() {
+                    unsafe {
+                        libc::kill(process.pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+    let served = |id: TerminalId| {
+        let handle = host.lock().unwrap().chats[&id].handle();
+        let identity = handle.actor_identity().expect("a helper serves the chat");
+        handle.set_visible(true);
+        wait_until(
+            || handle.attachment_snapshot().ready,
+            "the chat never started",
+        );
+        (handle, Cleanup(identity.record))
+    };
+    let prompt = |handle: &Handle| {
+        handle
+            .command(chat::Command::Prompt {
+                text: "A turn".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            })
+            .unwrap();
+    };
+    // Has the chat's provider stop, and resumes the chat with what it saved.
+    let resumed = |id: TerminalId, handle: &Handle| {
+        let _ = fs::remove_file(root.join("provider-done"));
+        prompt(handle);
+        wait_until(
+            || {
+                root.join("provider-done").exists()
+                    && handle.confirmed_session_id().is_some()
+                    && matches!(
+                        handle.check_update_readiness(),
+                        Ok(chat::runtime::UpdateReadiness::Idle)
+                    )
+            },
+            "the turn never finished",
+        );
+        let source = host.lock().unwrap().chats[&id].current_session();
+        fs::write(root.join("stop-on-prompt"), "").unwrap();
+        prompt(handle);
+        wait_until(
+            || handle.is_completed() && handle.attachment_snapshot().exited,
+            "the provider never stopped",
+        );
+        let ServerResponse::ChatResumePrepared { session } =
+            process_inner(&host, 2, ClientRequest::ChatPrepareResume { source }).unwrap()
+        else {
+            panic!("a stopped chat must prepare its resume");
+        };
+        let ServerResponse::ChatAttached { session, .. } = process(
+            &host,
+            2,
+            ClientRequest::ChatStart {
+                session,
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            },
+        )
+        .unwrap() else {
+            panic!("the prepared resume did not start");
+        };
+        session.id
+    };
+    let change = |handle: &Handle, update: Update| {
+        handle.command(chat::Command::UpdatePermissionSettings { update })
+    };
+    let shows = |handle: &Handle, expected: &[(Behavior, &str, &str)]| {
+        wait_until(
+            || {
+                handle
+                    .snapshot(None)
+                    .and_then(|snapshot| snapshot.permissions)
+                    .is_some_and(|shown| {
+                        shown
+                            .rules
+                            .iter()
+                            .map(|rule| (rule.behavior, rule.rule.as_str(), rule.source.as_str()))
+                            .eq(expected.iter().copied())
+                    })
+            },
+            &format!("the chat never showed {expected:?}"),
+        );
+    };
+    // The permissions the last provider was given while it ran.
+    let applied = || {
+        let log = fs::read_to_string(root.join("applied-permissions")).unwrap();
+        serde_json::from_str::<serde_json::Value>(log.lines().last().unwrap()).unwrap()
+    };
+    let settings = crate::instance::settings_path().unwrap();
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let (curl, push, rm, make) = (
+        "Bash(curl:*)",
+        "Bash(git push:*)",
+        "Bash(rm:*)",
+        "Bash(make)",
+    );
+
+    // The chat gets a rule of its own while nobody turned the project off.
+    let launch = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        project.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    let id = launch.id;
+    start_execution(
+        &host,
+        0,
+        launch,
+        Arc::new(chat::protocol::ExecutionContext::capture(&project).unwrap()),
+    )
+    .unwrap();
+    let (handle, _first) = served(id);
+    let add = Update::AddRule {
+        behavior: Behavior::Deny,
+        rule: rm.into(),
+    };
+    change(&handle, add).unwrap();
+    shows(&handle, &[(Behavior::Deny, rm, "flagSettings")]);
+
+    // Once it is off, the saved rule joins the project's and doesn't replace
+    // them.
+    let mut off = crate::settings::AppSettings::default();
+    off.project_trust
+        .insert(project.to_string_lossy().into_owned(), false);
+    crate::settings::save(&settings, &off).unwrap();
+    let id = resumed(id, &handle);
+    let (handle, _second) = served(id);
+    assert_eq!(
+        applied(),
+        serde_json::json!({"deny": [rm, curl], "ask": [push]})
+    );
+    handle.command(chat::Command::RefreshPermissions).unwrap();
+    shows(
+        &handle,
+        &[
+            (Behavior::Ask, push, "projectSettings"),
+            (Behavior::Deny, rm, "flagSettings"),
+            (Behavior::Deny, curl, "projectSettings"),
+        ],
+    );
+    // The project's rule stays, however the refusal is reported.
+    let _ = change(
+        &handle,
+        Update::RemoveRule {
+            behavior: Behavior::Deny,
+            rule: curl.into(),
+        },
+    );
+    let remove = Update::RemoveRule {
+        behavior: Behavior::Deny,
+        rule: rm.into(),
+    };
+    change(&handle, remove).unwrap();
+    shows(
+        &handle,
+        &[
+            (Behavior::Ask, push, "projectSettings"),
+            (Behavior::Deny, curl, "projectSettings"),
+        ],
+    );
+    let add = Update::AddRule {
+        behavior: Behavior::Allow,
+        rule: make.into(),
+    };
+    change(&handle, add).unwrap();
+    shows(
+        &handle,
+        &[
+            (Behavior::Allow, make, "flagSettings"),
+            (Behavior::Ask, push, "projectSettings"),
+            (Behavior::Deny, curl, "projectSettings"),
+        ],
+    );
+
+    // No longer off, the chat comes back with its own changes alone.
+    crate::settings::save(&settings, &crate::settings::AppSettings::default()).unwrap();
+    let id = resumed(id, &handle);
+    let (_handle, _third) = served(id);
+    assert_eq!(applied(), serde_json::json!({"allow": [make]}));
+    process(&host, 2, ClientRequest::ChatClose { chat_id: id }).unwrap();
 }
 
 /// Kill the actual host after the helper has durably retired but before the
@@ -5599,6 +6072,21 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
     // card does whose UI never saw the conversation ID.
     let unnamed = host.lock().unwrap().chats[&id].session();
     assert!(unnamed.has_unnamed_retained_actor());
+    process(
+        &host,
+        0,
+        ClientRequest::ChatCommand {
+            chat_id: id,
+            command: chat::Command::SetPermissionMode {
+                mode: "plan".into(),
+            },
+        },
+    )
+    .unwrap();
+    wait_until(
+        || handle.permission_mode().as_deref() == Some("plan"),
+        "the permission mode never changed",
+    );
     let mut conversation = None;
     if mode != "unconfirmed" {
         handle
@@ -5665,6 +6153,12 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
         "the successor resumes exactly what the ended actor confirmed, and nothing when it confirmed nothing"
     );
     assert!(chat::is_retained_resume_successor(&unnamed, &session));
+    assert_eq!(
+        super::super::agent_execution::continuation::chosen_mode(&successor, &session, None)
+            .as_deref(),
+        Some("plan"),
+        "the mode chosen before the conversation had an ID"
+    );
     assert_eq!(session.proof, None);
     assert_eq!(
         session.native_continuity,

@@ -286,6 +286,28 @@
         ]
       ]
     },
+    "cagents::chat::ForkMade": {
+      "Struct": [
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "permission_mode",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "confirmed",
+          "Bool"
+        ],
+        [
+          "left_to_do",
+          "Str"
+        ]
+      ]
+    },
     "cagents::chat::HistoryExtent": {
       "Struct": [
         [
@@ -1345,6 +1367,32 @@
           "returned_draft",
           {
             "Option": "Str"
+          }
+        ],
+        [
+          "next_permission_mode",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "refused_permission_mode",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "left_to_do",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "fork_made",
+          {
+            "Option": {
+              "Container": "cagents::chat::ForkMade"
+            }
           }
         ]
       ]

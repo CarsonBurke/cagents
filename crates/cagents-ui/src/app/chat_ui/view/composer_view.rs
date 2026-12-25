@@ -1169,10 +1169,20 @@ impl Runtime {
                 None if chosen.is_none() => chat::permission_mode::own(provider).into(),
                 None => "Permissions".into(),
             };
-            let name = if must_choose {
-                "Choose permissions".to_owned()
+            let waits = self.permission_mode_from_next_turn().is_some();
+            let (label, name) = if must_choose {
+                (label, "Choose permissions".to_owned())
+            } else if waits {
+                let now = snapshot.permission_mode.as_deref().map_or_else(
+                    || chat::permission_mode::own(provider).into(),
+                    |now| Cow::Borrowed(chat::permission_mode::label(provider, now)),
+                );
+                let name = format!("Choose permissions, now {now}, next turn {label}");
+                // What a narrow footer cuts off is the name's end.
+                (format!("Next turn: {label}").into(), name)
             } else {
-                format!("Choose permissions, now {label}")
+                let name = format!("Choose permissions, now {label}");
+                (label, name)
             };
             controls.permissions = Some(if transitioning {
                 footer_cell(crate::ui_controls::FadeText::caption(label))
@@ -1201,15 +1211,16 @@ impl Runtime {
                 .class(crate::ui_controls::control_style(open, None))
                 .padding(CONTROL_PADDING)
                 .on_press(action(Action::PermissionPicker(target, !open)));
-                crate::interaction::menu_tooltip_above(
-                    anchor,
-                    crate::workspace_widget::shortcut_tooltip_named(
-                        crate::workspace_widget::GlobalShortcut::ChatPermissions,
-                        shortcuts,
-                        "Choose permissions",
-                    ),
-                    open,
-                )
+                let mut tooltip = crate::workspace_widget::shortcut_tooltip_named(
+                    crate::workspace_widget::GlobalShortcut::ChatPermissions,
+                    shortcuts,
+                    "Choose permissions",
+                );
+                if waits {
+                    let now = snapshot.permission_mode.as_deref();
+                    tooltip = tooltip.note(chat::permission_mode::this_turn_keeps(provider, now));
+                }
+                crate::interaction::menu_tooltip_above(anchor, tooltip, open)
             });
         }
         controls
@@ -1696,7 +1707,10 @@ impl Runtime {
             let default_effort = reasoning_default(&self.snapshot, model, catalog);
             settings.push(
                 widget::container(design::popover_section_label("Reasoning effort"))
-                    .padding([0.0, design::POPOVER_ROW_INSET_X])
+                    .padding(design::with_vertical_rail(iced::Padding::from([
+                        0.0,
+                        design::POPOVER_ROW_INSET_X,
+                    ])))
                     .into(),
             );
             settings.push(reasoning_control(
@@ -1731,7 +1745,10 @@ impl Runtime {
                             action(Action::Command(target, Command::SetFastMode { enabled }))
                         })),
                 )
-                .padding([space::XXS, design::POPOVER_ROW_INSET_X]),
+                .padding(design::with_vertical_rail(iced::Padding::from([
+                    space::XXS,
+                    design::POPOVER_ROW_INSET_X,
+                ]))),
                 fast_mode_tooltip(mode),
             ));
         }
@@ -1741,12 +1758,7 @@ impl Runtime {
             pane.push(
                 widget::column::with_children(settings)
                     .spacing(space::S)
-                    // Align the footer's trailing edge with the model rows above,
-                    // which reserve the vertical scrollbar gutter.
-                    .padding(design::with_vertical_rail(iced::Padding::from([
-                        space::XXS,
-                        0.0,
-                    ])))
+                    .padding(iced::Padding::from([space::XXS, 0.0]))
                     .into(),
             );
         }
