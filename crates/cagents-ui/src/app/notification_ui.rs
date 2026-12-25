@@ -2026,7 +2026,7 @@ impl Cagents {
             }
             let card = CardId::from_uuid(activation.agent.id.as_uuid());
             if closed {
-                self.forget_closed_card(card);
+                self.let_closed_card_return(card);
             }
             let Some(task) = self.adopt_execution_agent_activation_display(
                 &activation.agent,

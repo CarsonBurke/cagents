@@ -1084,7 +1084,7 @@ impl Cagents {
         if !matches!(projection, Projection::ScopedChrome(_))
             || !self.shared_views.adoptions.is_empty()
             || !self.shared_views.restorations.is_empty()
-            || !self.shared_views.chat_adoptions.is_empty()
+            || self.shared_views.chats_need_recording()
         {
             self.materialize_replica_snapshot();
         }

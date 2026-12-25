@@ -534,6 +534,8 @@ enum ConversionCheckpoint {
         restorations: Vec<crate::persistence::TerminalPaneRestoration>,
     },
     IdentityReplacement(Box<IdentityReplacement>),
+    /// A closed chat the following snapshot shows open again.
+    ChatReturn(CardId),
     ChatRecovery(Box<ChatRecoveryWrite>),
     RetainedChatCopy {
         copy: Box<crate::persistence::RetainedChatCopy>,
@@ -613,6 +615,13 @@ struct QueueState {
     /// them neither with an older state that still shows the replaced
     /// conversations nor with a state that shows a change queued after them.
     staged_adoptions: Vec<IdentityReplacement>,
+    /// Closed chat cards a new event reopened, whose stored close has to be
+    /// retracted before a snapshot may show them open. Apart from
+    /// `identity_replacements`, since a card can need both.
+    chat_returns: HashSet<CardId>,
+    /// Those still waiting, as `staged_adoptions` do, for the write that
+    /// shows them.
+    staged_returns: HashSet<CardId>,
     retry_requested: bool,
     checkpoints: Vec<Checkpoint>,
     shutdown: bool,
@@ -709,12 +718,32 @@ impl QueueState {
         }
     }
 
+    /// Queues the return of a closed chat, in the place
+    /// [`Self::queue_identity_replacement`] gives a replacement.
+    fn queue_chat_return(&mut self, card: CardId) {
+        if self.ordered_identities {
+            if let Some(previous) = self.latest.take() {
+                self.conversions
+                    .push_back(ConversionCheckpoint::Snapshot(previous));
+            }
+            self.conversions
+                .push_back(ConversionCheckpoint::ChatReturn(card));
+        } else {
+            self.chat_returns.insert(card);
+        }
+    }
+
     /// Switches the lane to keeping writes in order, behind everything
-    /// already offered: the merged replacements, which arrived with the
-    /// pending snapshot that shows them, then that snapshot, then the staged
-    /// adoptions, which only the write being queued shows.
+    /// already offered: the merged replacements and returns, which arrived
+    /// with the pending snapshot that shows them, then that snapshot, then the
+    /// staged changes, which only the write being queued shows.
     fn keep_writes_in_order(&mut self) {
         self.ordered_identities = true;
+        self.conversions.extend(
+            std::mem::take(&mut self.chat_returns)
+                .into_iter()
+                .map(ConversionCheckpoint::ChatReturn),
+        );
         for replacement in std::mem::take(&mut self.identity_replacements).into_values() {
             self.conversions
                 .push_back(ConversionCheckpoint::IdentityReplacement(Box::new(
@@ -725,11 +754,15 @@ impl QueueState {
             self.conversions
                 .push_back(ConversionCheckpoint::Snapshot(previous));
         }
-        self.admit_staged_adoptions();
+        self.admit_staged_changes();
     }
 
-    /// Queues the staged adoptions ahead of the write being queued.
-    fn admit_staged_adoptions(&mut self) {
+    /// Queues the staged adoptions and returns ahead of the write being
+    /// queued.
+    fn admit_staged_changes(&mut self) {
+        for card in std::mem::take(&mut self.staged_returns) {
+            self.queue_chat_return(card);
+        }
         for adoption in std::mem::take(&mut self.staged_adoptions) {
             self.queue_identity_replacement(adoption);
         }
@@ -1004,7 +1037,7 @@ impl SessionRuntime {
         if queue.shutdown {
             return Err(WRITER_CLOSED.into());
         }
-        queue.admit_staged_adoptions();
+        queue.admit_staged_changes();
         queue.record_snapshot_changes(changes);
         let previous = queue.latest.replace(offer.state);
         changed.notify_one();
@@ -1216,7 +1249,7 @@ impl SessionRuntime {
         if queue.shutdown {
             return Err(WRITER_CLOSED.into());
         }
-        queue.admit_staged_adoptions();
+        queue.admit_staged_changes();
         queue.queue_identity_replacement(IdentityReplacement {
             card_id,
             expected_terminal_id: expected_id,
@@ -1248,6 +1281,20 @@ impl SessionRuntime {
                     expected_terminal_id: adoption.expected,
                     replacement: Replacement::SharedChat(adoption.canonical),
                 }));
+        }
+    }
+
+    /// Records that `cards`, chats whose close may already be stored, are shown
+    /// again because something new reopened them. Snapshots refuse to reopen
+    /// such a close on their own.
+    ///
+    /// They are staged as [`Self::stage_chat_adoptions`] stages its own.
+    pub fn stage_chat_returns(&self, cards: impl IntoIterator<Item = CardId>) {
+        let (lock, _) = &*self.queue;
+        if let Ok(mut queue) = lock.lock()
+            && !queue.shutdown
+        {
+            queue.staged_returns.extend(cards);
         }
     }
 
@@ -1380,7 +1427,7 @@ impl SessionRuntime {
         if let Ok(mut queue) = lock.lock()
             && !queue.shutdown
         {
-            queue.admit_staged_adoptions();
+            queue.admit_staged_changes();
 
             for replacement in replacements {
                 queue.queue_identity_replacement(replacement);
@@ -1509,7 +1556,7 @@ impl SessionRuntime {
         if let Ok(mut queue) = lock.lock() {
             // Nothing will write them now; what storage holds should still
             // follow what the shared views showed.
-            queue.admit_staged_adoptions();
+            queue.admit_staged_changes();
             queue.shutdown = true;
             changed.notify_one();
         }
@@ -1537,6 +1584,8 @@ struct PendingWrites {
     projects: HashMap<ProjectId, ProjectState>,
     worktrees: HashMap<WorktreeId, WorktreeState>,
     identity_replacements: HashMap<CardId, IdentityReplacement>,
+    /// Closed chats the pending snapshot shows open again.
+    chat_returns: HashSet<CardId>,
     workspace_generation: u64,
     card_generations: BTreeMap<CardId, u64>,
     /// Doubles as the set of projects storage holds a row for, which is what
@@ -2097,6 +2146,7 @@ trait SessionStore {
             "This store does not support shared chat identities"
         ))
     }
+    fn retract_chat_close(&self, card_id: CardId) -> Result<(), StoreError>;
     fn save_workspace(
         &self,
         state: &WorkspaceState,
@@ -2227,6 +2277,10 @@ impl SessionStore for StateStore {
         canonical: &crate::chat::Session,
     ) -> Result<(), StoreError> {
         Self::adopt_chat_identity(self, card_id, expected_id, canonical)
+    }
+
+    fn retract_chat_close(&self, card_id: CardId) -> Result<(), StoreError> {
+        Self::retract_chat_close(self, card_id)
     }
 
     fn save_workspace(
@@ -2363,6 +2417,9 @@ impl SessionStore for Arc<StateStore> {
         canonical: &crate::chat::Session,
     ) -> Result<(), StoreError> {
         StateStore::adopt_chat_identity(self, card_id, expected_id, canonical)
+    }
+    fn retract_chat_close(&self, card_id: CardId) -> Result<(), StoreError> {
+        StateStore::retract_chat_close(self, card_id)
     }
     fn save_workspace(
         &self,
@@ -2510,6 +2567,7 @@ impl PendingWrites {
             projects: HashMap::new(),
             worktrees: HashMap::new(),
             identity_replacements: HashMap::new(),
+            chat_returns: HashSet::new(),
             workspace_generation,
             card_generations,
             project_generations,
@@ -2532,6 +2590,7 @@ impl PendingWrites {
             && self.conversions.is_empty()
             && self.projects.is_empty()
             && self.identity_replacements.is_empty()
+            && self.chat_returns.is_empty()
             && self
                 .worktrees
                 .values()
@@ -2606,6 +2665,7 @@ impl PendingWrites {
                 }
                 ConversionCheckpoint::RetainedChatCopy { copy, .. } => Some(copy.workspace),
                 ConversionCheckpoint::IdentityReplacement(_)
+                | ConversionCheckpoint::ChatReturn(_)
                 | ConversionCheckpoint::ChatRecovery(_) => None,
             })
             .or_else(|| self.workspace.as_ref().map(|snapshot| snapshot.id))
@@ -2928,6 +2988,13 @@ impl PendingWrites {
                         }
                     }
                 }
+                ConversionCheckpoint::ChatReturn(card) => {
+                    if let Err(error) = store.retract_chat_close(card) {
+                        self.conversions
+                            .push_front(ConversionCheckpoint::ChatReturn(card));
+                        return Err(error);
+                    }
+                }
                 ConversionCheckpoint::Snapshot(mut snapshot) => {
                     self.translate_chat_rebindings(&mut snapshot);
                     if let Err(error) = self.project_retained_chat_copies(&mut snapshot) {
@@ -2984,7 +3051,8 @@ impl PendingWrites {
             ConversionCheckpoint::RetainedChatCopy { reply, .. } => reply.is_some(),
             ConversionCheckpoint::Snapshot(_)
             | ConversionCheckpoint::PaneAdoptions { .. }
-            | ConversionCheckpoint::IdentityReplacement(_) => false,
+            | ConversionCheckpoint::IdentityReplacement(_)
+            | ConversionCheckpoint::ChatReturn(_) => false,
         })
     }
 
@@ -3044,9 +3112,19 @@ impl PendingWrites {
             }
         }
 
+        // Retracting a close carries no content storage could refuse, so any
+        // failure is retried, ahead of the snapshot that depends on it.
+        for card in std::mem::take(&mut self.chat_returns) {
+            if let Err(error) = store.retract_chat_close(card) {
+                errors.push(error);
+                self.chat_returns.insert(card);
+            }
+        }
+
         // Conversion checkpoints precede the coalesced autosave, and every one
-        // of them follows the unordered replacements.
+        // of them follows the unordered replacements and returns.
         if self.identity_replacements.is_empty()
+            && self.chat_returns.is_empty()
             && let Err(error) = self.flush_checkpoints(store)
         {
             errors.push(error);
@@ -3312,6 +3390,7 @@ fn persistence_loop(
             && state.projects.is_empty()
             && state.worktrees.is_empty()
             && state.identity_replacements.is_empty()
+            && state.chat_returns.is_empty()
             && !state.retry_requested
             && state.checkpoints.is_empty()
             && !state.shutdown
@@ -3340,7 +3419,8 @@ fn persistence_loop(
             || !state.conversions.is_empty()
             || !state.projects.is_empty()
             || !state.worktrees.is_empty()
-            || !state.identity_replacements.is_empty();
+            || !state.identity_replacements.is_empty()
+            || !state.chat_returns.is_empty();
         // Producers preserve their enqueue times. Drain time is not new
         // activity; using it would add a second debounce to a prepared offer.
         let incoming_changes = state
@@ -3366,6 +3446,9 @@ fn persistence_loop(
         for replacement in std::mem::take(&mut state.identity_replacements).into_values() {
             merge_identity_replacement(&mut writes.identity_replacements, replacement);
         }
+        writes
+            .chat_returns
+            .extend(std::mem::take(&mut state.chat_returns));
         let retry_requested = std::mem::take(&mut state.retry_requested);
         let retry_answered_after = retry_requested.then_some(health.revision);
         if retry_requested && !(writes.is_settled() && writes.quarantine.is_empty()) {
@@ -3556,7 +3639,8 @@ fn persistence_loop(
                 .saturating_add(writes.conversions.len())
                 .saturating_add(writes.projects.len())
                 .saturating_add(writes.worktrees.len())
-                .saturating_add(writes.identity_replacements.len());
+                .saturating_add(writes.identity_replacements.len())
+                .saturating_add(writes.chat_returns.len());
             let complete = clean_marker && unsaved == 0 && refused.is_empty();
             let final_flush = crate::diagnostics::Event::FinalFlush {
                 complete,

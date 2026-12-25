@@ -152,6 +152,10 @@ impl SessionStore for FakeStore {
         self.write()
     }
 
+    fn retract_chat_close(&self, _card_id: CardId) -> Result<(), StoreError> {
+        self.write()
+    }
+
     fn save_workspace(
         &self,
         _state: &WorkspaceState,
@@ -1596,6 +1600,114 @@ fn adoptions_follow_the_older_state_when_the_lane_turns_ordered() {
     assert_eq!(order, ["older state", "adoption", "saved state"]);
 }
 
+/// A chat that returns waits like an adoption for the write that shows it,
+/// and may need one of its own as well.
+#[test]
+fn chat_returns_are_queued_with_the_write_that_shows_them() {
+    for ordered in [false, true] {
+        let directory = tempdir().unwrap();
+        let older = Arc::new(workspace());
+        let runtime = queue_only_runtime(&directory, &older, ordered);
+        let card = CardId::new();
+        runtime.stage_chat_adoptions([ChatIdentityAdoption {
+            card,
+            expected: TerminalId::new(),
+            canonical: staged_chat(&older),
+        }]);
+        runtime.stage_chat_returns([card]);
+        {
+            let queue = runtime.queue.0.lock().unwrap();
+            assert!(
+                queue.conversions.is_empty() && queue.chat_returns.is_empty(),
+                "the writer cannot take a staged return, ordered: {ordered}"
+            );
+        }
+        let saved = Arc::new(workspace());
+        runtime.snapshot(Arc::clone(&saved));
+
+        let queue = runtime.queue.0.lock().unwrap();
+        assert!(queue.staged_returns.is_empty());
+        assert!(
+            queue
+                .latest
+                .as_ref()
+                .is_some_and(|latest| Arc::ptr_eq(latest, &saved)),
+            "the state that shows it is written after it, ordered: {ordered}"
+        );
+        if ordered {
+            assert!(matches!(
+                queue.conversions.iter().collect::<Vec<_>>()[..],
+                [
+                    ConversionCheckpoint::Snapshot(state),
+                    ConversionCheckpoint::ChatReturn(returned),
+                    ConversionCheckpoint::IdentityReplacement(_),
+                ] if Arc::ptr_eq(state, &older) && *returned == card
+            ));
+        } else {
+            assert!(queue.conversions.is_empty());
+            assert_eq!(queue.chat_returns, HashSet::from([card]));
+            assert!(queue.identity_replacements.contains_key(&card));
+        }
+    }
+}
+
+/// A lane that turns ordered keeps a return already queued ahead of the
+/// pending state that shows it.
+#[test]
+fn a_queued_chat_return_precedes_its_state_when_the_lane_turns_ordered() {
+    let directory = tempdir().unwrap();
+    let runtime = queue_only_runtime(&directory, &Arc::new(workspace()), false);
+    let card = CardId::new();
+    runtime.stage_chat_returns([card]);
+    let shown = Arc::new(workspace());
+    runtime.snapshot(Arc::clone(&shown));
+    runtime.snapshot_conversion(Arc::new(workspace()));
+
+    let queue = runtime.queue.0.lock().unwrap();
+    assert!(queue.chat_returns.is_empty());
+    assert!(matches!(
+        queue.conversions.iter().collect::<Vec<_>>()[..],
+        [
+            ConversionCheckpoint::ChatReturn(returned),
+            ConversionCheckpoint::Snapshot(state),
+            ConversionCheckpoint::Snapshot(_),
+        ] if *returned == card && Arc::ptr_eq(state, &shown)
+    ));
+}
+
+/// Without the return storage would refuse the state that shows the chat, so
+/// a failure holds that state back until the return has landed.
+#[test]
+fn a_chat_return_that_fails_is_retried_ahead_of_its_state() {
+    for ordered in [false, true] {
+        let store = FakeStore::new([FakeWrite::Busy]);
+        let mut writes = empty_writes();
+        let card = CardId::new();
+        if ordered {
+            writes
+                .conversions
+                .push_back(ConversionCheckpoint::ChatReturn(card));
+        } else {
+            writes.chat_returns.insert(card);
+        }
+        writes.workspace = Some(Arc::new(workspace()));
+
+        assert_eq!(writes.flush(&store).len(), 1, "ordered: {ordered}");
+        assert!(!writes.is_settled());
+        assert!(writes.workspace.is_some());
+        assert_eq!(
+            store.attempts.load(Ordering::Relaxed),
+            1,
+            "the state waits, ordered: {ordered}"
+        );
+
+        let errors = writes.flush(&store);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(writes.is_settled());
+        assert_eq!(store.attempts.load(Ordering::Relaxed), 3);
+    }
+}
+
 #[test]
 fn conversion_checkpoints_preserve_discovered_identity_before_fast_cli_return() {
     let directory = tempdir().unwrap();
@@ -2418,6 +2530,10 @@ impl SessionStore for CatalogStore {
         Ok(())
     }
 
+    fn retract_chat_close(&self, _card_id: CardId) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     fn save_workspace(
         &self,
         _state: &WorkspaceState,
@@ -2941,6 +3057,9 @@ fn retained_copy_explicit_retry_commits_real_bytes_after_its_initial_error() {
             canonical: &crate::chat::Session,
         ) -> Result<(), StoreError> {
             self.store.adopt_chat_identity(card, expected, canonical)
+        }
+        fn retract_chat_close(&self, card: CardId) -> Result<(), StoreError> {
+            self.store.retract_chat_close(card)
         }
         fn save_workspace(
             &self,

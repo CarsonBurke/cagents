@@ -9493,6 +9493,99 @@ fn a_chat_left_out_of_a_snapshot_returns_under_its_own_identity() {
     assert!(card_refusal(lane.save(&store, &workspace), card).resurrects_closed_card());
 }
 
+/// The row a card has in storage: its existence, generation and whether its
+/// fingerprint still vouches for its content.
+fn stored_closure(store: &StateStore, card: CardId) -> Option<(Existence, i64, bool)> {
+    let row = store
+        .lock_inner()
+        .unwrap()
+        .connection
+        .query_row(
+            "SELECT existence_json, generation, content_hash IS NOT NULL
+             FROM cards WHERE card_id = ?1",
+            [card.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .unwrap()?;
+    Some((from_json("card existence", &row.0).unwrap(), row.1, row.2))
+}
+
+#[test]
+fn only_a_retracted_close_lets_a_chat_be_saved_open_again() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite3");
+    let boot_id = boot("chat-boot");
+    let store = StateStore::open(&path, boot_id.clone()).unwrap();
+    let (mut workspace, chat) = agent_workspace(crate::agent::Provider::Claude);
+    let card = workspace.cards[0].id;
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+    let terminal = stored_closure(&store, card);
+    store.retract_chat_close(card).unwrap();
+    assert_eq!(stored_closure(&store, card), terminal);
+    workspace.cards[0].kind = CardKind::Chat(chat);
+    lane.save(&store, &workspace).unwrap();
+
+    // Nothing to retract.
+    let open = stored_closure(&store, card);
+    store.retract_chat_close(card).unwrap();
+    assert_eq!(stored_closure(&store, card), open);
+    let missing = CardId::new();
+    store.retract_chat_close(missing).unwrap();
+    assert_eq!(stored_closure(&store, missing), None);
+
+    let mut stale = workspace.clone();
+    stale
+        .chat_drafts
+        .insert(card, "typed before the close".into());
+    let mut closed = workspace.clone();
+    closed.focused = None;
+    closed.cards[0].existence = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
+    lane.save(&store, &closed).unwrap();
+    assert!(card_refusal(lane.save(&store, &stale), card).resurrects_closed_card());
+
+    store.retract_chat_close(card).unwrap();
+    let (left_out, _, vouched) = stored_closure(&store, card).unwrap();
+    assert!(is_snapshot_absence(&left_out), "{left_out:?}");
+    assert!(!vouched);
+    let mut reopened = workspace;
+    reopened
+        .chat_drafts
+        .insert(card, "typed after the return".into());
+    let commit = lane.save(&store, &reopened).unwrap();
+    assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+    drop(store);
+    let store = StateStore::open(&path, boot_id).unwrap();
+    let returned = store.load_workspace(reopened.id, None).unwrap().unwrap();
+    assert!(returned.cards[0].existence.is_open());
+    assert_eq!(returned.chat_drafts[&card], "typed after the return");
+
+    // A close after the return is as final as the first, whether or not the
+    // pane was saved open in between.
+    lane.save(&store, &closed).unwrap();
+    assert!(card_refusal(lane.save(&store, &reopened), card).resurrects_closed_card());
+    store.retract_chat_close(card).unwrap();
+    lane.save(&store, &closed).unwrap();
+    assert_eq!(
+        stored_closure(&store, card).unwrap().0,
+        closed.cards[0].existence
+    );
+    assert!(card_refusal(lane.save(&store, &reopened), card).resurrects_closed_card());
+}
+
 #[test]
 fn closing_a_returned_chat_storage_refused_is_still_a_close() {
     let directory = tempdir().unwrap();

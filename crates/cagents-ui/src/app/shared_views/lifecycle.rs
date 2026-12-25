@@ -1803,7 +1803,7 @@ impl Cagents {
             self.shared_views.closed.remove(&id);
             self.forget_returned_close(id);
             if self.closed_here(id) {
-                self.forget_closed_card(id);
+                self.let_closed_card_return(id);
             }
         }
     }
@@ -1881,6 +1881,32 @@ impl Cagents {
                 self.forget_closed_card(id);
             }
         }
+    }
+
+    /// Lets the pane of a card closed here be admitted again, because a new
+    /// wait or the person asks for it.
+    ///
+    /// Storage holds the close and never reopens it on a snapshot's word, so
+    /// what is typed in the pane would not be saved. A chat is therefore
+    /// recorded as reopened and kept as one a save left out, which storage
+    /// takes back; [`Self::return_detached_chat`] still needs the
+    /// conversation it held.
+    pub(in crate::app) fn let_closed_card_return(&mut self, id: CardId) {
+        if !matches!(
+            self.card_state(id).map(|card| &card.kind),
+            Some(CardKind::Chat(_))
+        ) {
+            self.forget_closed_card(id);
+            return;
+        }
+        if let Some(card) = self.card_state_mut(id) {
+            card.existence = super::super::project_ui::removed_existence(
+                cagents_window_store::SNAPSHOT_ABSENCE_REASON,
+            );
+        }
+        // Its admission lists it in its channel again.
+        self.remove_shared_channel_member(id);
+        self.shared_views.chat_returns.insert(id);
     }
 
     /// Drops the record of a closed card, so its pane is admitted as new.

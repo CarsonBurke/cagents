@@ -152,12 +152,13 @@ impl Cagents {
         tracing::debug!(target: "cagents::workspace_pipeline", stage = "replica_snapshot_policy",
             replica, has_writer = self.session.is_some(),
             adoptions = self.shared_views.adoptions.len(), restorations = self.shared_views.restorations.len(),
-            chat_adoptions = self.shared_views.chat_adoptions.len(), "Considered replica snapshot capture");
+            chat_adoptions = self.shared_views.chat_adoptions.len(),
+            chat_returns = self.shared_views.chat_returns.len(), "Considered replica snapshot capture");
         if replica
             && self.session.is_some()
             && self.shared_views.adoptions.is_empty()
             && self.shared_views.restorations.is_empty()
-            && self.shared_views.chat_adoptions.is_empty()
+            && !self.shared_views.chats_need_recording()
         {
             self.mark_replica_snapshot(Instant::now());
             None
@@ -380,11 +381,12 @@ impl Cagents {
     }
 
     /// Records the conversations shared views re-pointed chat cards to since
-    /// the last save, for the write of the window's state that has to follow:
-    /// storage refuses a write that re-points a chat card unless the change
-    /// is recorded, and that write queues them ahead of itself.
+    /// the last save, and the closed chats that were reopened, for the write
+    /// of the window's state that has to follow: storage refuses a write that
+    /// re-points or reopens a chat card unless the change is recorded, and
+    /// that write queues them ahead of itself.
     pub(super) fn record_shared_chat_identities(&mut self) {
-        if self.shared_views.chat_adoptions.is_empty() {
+        if !self.shared_views.chats_need_recording() {
             return;
         }
         let Some(writer) = &self.session else {
@@ -392,6 +394,7 @@ impl Cagents {
         };
         let adoptions = std::mem::take(&mut self.shared_views.chat_adoptions);
         writer.stage_chat_adoptions(adoptions.into_values());
+        writer.stage_chat_returns(std::mem::take(&mut self.shared_views.chat_returns));
     }
 
     pub(super) fn commit_chat_session(&mut self, card: CardId, session: crate::chat::Session) {

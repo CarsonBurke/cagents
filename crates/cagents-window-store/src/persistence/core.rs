@@ -1885,6 +1885,31 @@ impl StateStore {
         Ok(())
     }
 
+    /// Lets a chat card the person closed be saved open again, because
+    /// something new reopened its pane.
+    ///
+    /// A snapshot can't tell that from an old copy of the card, so it never
+    /// reopens an explicit close. This turns the stored close into one
+    /// [`chat_may_return`] accepts; the card stays closed until a snapshot
+    /// shows it open, and closing it again is as final as before. A card
+    /// stored open, or not at all, is left alone.
+    pub fn retract_chat_close(&self, card_id: CardId) -> Result<()> {
+        let mut inner = self.lock_inner()?;
+        ensure_open(&inner)?;
+        let StoreInner {
+            connection,
+            offered_cards,
+            ..
+        } = &mut *inner;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        retract_chat_close_transaction(&transaction, card_id)?;
+        transaction.commit()?;
+        // The row keeps its generation, by which a refused close is recognized
+        // when it is offered again. That close now has something to store.
+        offered_cards.refused.remove(&card_id);
+        Ok(())
+    }
+
     /// A provider-confirmed account recovery retains the external conversation
     /// and changes only its account and runtime identity. Compare the complete
     /// source descriptor so a stale recovery cannot overwrite newer ownership.

@@ -25054,7 +25054,12 @@ fn a_pane_its_view_reopened_after_its_stop_is_not_taken_away() {
     assert!(app.shared_chat_close(card, session).is_none());
     assert!(app.durable.stopping_chats.is_empty());
     assert!(app.durable.pending_chat_pane_removals.is_empty());
-    assert!(app.card_state(card).is_none(), "it is admitted as new");
+    assert!(
+        app.card_state(card)
+            .is_some_and(cagents_window_store::chat_may_return),
+        "it is admitted again"
+    );
+    assert!(app.shared_views.chat_returns.contains(&card));
 }
 
 /// Another window replaces the conversation in a closed pane before the
