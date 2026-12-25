@@ -1680,7 +1680,7 @@ printf '%s\\n' "$target"
                 result = subprocess.run([*through, str(self.runner), "--instance", name], cwd=self.root,
                                         env=environment, capture_output=True, text=True, timeout=HANG_GUARD)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("it stops 50 seconds after it started", result.stdout)
+                self.assertIn("it stops 50 seconds after it started, as it belongs to a service manager", result.stdout)
                 record = self.sessions / f"cagents-{name}.runtime/cagents-run-development.owner"
                 wait_until(lambda: "watcher_start=" in record.read_text(), "no watcher recorded itself")
                 text = record.read_text()

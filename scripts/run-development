@@ -1538,7 +1538,7 @@ os.execv(sys.argv[1], sys.argv[1:])' "$@"
     if [ "$keep_instance" = true ]; then
         lifetime_note="runs until you stop it"
     elif [ -z "$(owner_process)" ]; then
-        lifetime_note="stops $(instance_grace) seconds after it started, as what started it has ended (--keep keeps it)"
+        lifetime_note="stops $(instance_grace) seconds after it started, as it belongs to a service manager, not a session (--keep keeps it)"
     else
         lifetime_note="stops $(instance_grace) seconds after the session that started it ends (--keep keeps it)"
     fi
