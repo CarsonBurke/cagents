@@ -7953,10 +7953,19 @@ fn a_child_after_a_resume_is_not_taken_for_a_replayed_subagent() {
 }
 
 /// A subagent whose call failed, or that the reader would not let start,
-/// never ran: it says so at once, is not settled as finished with the
-/// turn, and no child is taken for it.
+/// never ran: it is no agent to list, is not settled as finished with the
+/// turn, and no child is taken for it. The call's own row says why.
 #[test]
-fn a_subagent_that_never_started_ends_as_its_call_did() {
+fn a_subagent_that_never_started_is_not_listed() {
+    let retired = |step: &Step| {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::SubagentRetired { id } => Some(id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
     let mut acp = adapter(&[], None);
     let session = ready(&mut acp);
     let turn = prompt(&mut acp, "Have two subagents check it.");
@@ -7969,10 +7978,17 @@ fn a_subagent_that_never_started_ends_as_its_call_did() {
     failed["sessionUpdate"] = json!("tool_call_update");
     failed.as_object_mut().unwrap().remove("name");
     let step = acp.receive(update(&session, failed)).unwrap();
-    assert_eq!(
-        listed(&step),
-        [("tool:call_1", "", Some(ToolStatus::Failed), Some(false))]
-    );
+    assert!(listed(&step).is_empty());
+    assert_eq!(retired(&step), ["tool:call_1"]);
+
+    // One first reported as failed never lists its subagent either.
+    let step = acp
+        .receive(update(
+            &session,
+            invoke("call_0", "Planner", "Plan the change.", "failed"),
+        ))
+        .unwrap();
+    assert!(listed(&step).is_empty());
 
     // A call that reported its subagent started keeps it, whatever a late
     // revision says.
@@ -8000,15 +8016,7 @@ fn a_subagent_that_never_started_ends_as_its_call_did() {
             answers: Vec::new(),
         })
         .unwrap();
-    assert_eq!(
-        listed(&step),
-        [(
-            "tool:call_2",
-            "Tester",
-            Some(ToolStatus::Denied),
-            Some(false)
-        )]
-    );
+    assert!(listed(&step).is_empty() && retired(&step).is_empty());
 
     let step = acp
         .receive(update(
@@ -8024,6 +8032,37 @@ fn a_subagent_that_never_started_ends_as_its_call_did() {
     assert_eq!(
         listed(&step),
         [("tool:call_4", "", Some(ToolStatus::Succeeded), Some(false))]
+    );
+}
+
+/// A call that fails after its child was heard from did start its subagent,
+/// which stays listed, with what it did, as failed.
+#[test]
+fn a_subagent_heard_from_stays_listed_when_its_call_fails() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent check it.");
+    acp.receive(update(
+        &session,
+        invoke("call_1", "Checker", "Run make check.", "in_progress"),
+    ))
+    .unwrap();
+    let step = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "call_2", "make check", "completed"),
+        ))
+        .unwrap();
+    assert_eq!(child_steps(&step)[0].0, "tool:call_1");
+    let step = acp
+        .receive(update(
+            &session,
+            invoke("call_1", "Checker", "Run make check.", "failed"),
+        ))
+        .unwrap();
+    assert_eq!(
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Failed), Some(false))]
     );
 }
 
@@ -9344,12 +9383,23 @@ fn an_antigravity_that_approves_everything_is_shown_in_that_mode() {
             .unwrap_err();
         assert!(error.contains("can't be put back to asking"), "{error}");
     }
-    // What it is in is a no-op.
-    let step = acp
-        .command(Command::SetPermissionMode {
+    // Choosing it again has Antigravity accept edits again, once, and what it
+    // is in is a no-op.
+    let choose = |acp: &mut Acp| {
+        acp.command(Command::SetPermissionMode {
             mode: "bypassPermissions".into(),
         })
+        .unwrap()
+    };
+    let step = choose(&mut acp);
+    assert!(step.events.is_empty());
+    let setting = only_write(&step);
+    assert_eq!(setting["params"]["value"], "accept-edits");
+    let mut options = agy_new()["configOptions"].clone();
+    options[2]["currentValue"] = json!("accept-edits");
+    acp.receive(reply(setting, json!({"configOptions": options})))
         .unwrap();
+    let step = choose(&mut acp);
     assert!(step.writes.is_empty() && step.events.is_empty());
 
     // What the launch names wins over the setting, and shows as it is.
@@ -9503,6 +9553,109 @@ fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
     );
     saved.recipe.arguments.clear();
     assert_eq!(resume(&saved, &records, false), (true, None));
+}
+
+/// On an organisation's account the switch leaves edits asking, so such a
+/// conversation also takes Antigravity's own mode that accepts them. Failing
+/// to is said, but neither ends the conversation nor changes its shown or
+/// saved mode, and what Antigravity still asks reaches the reader.
+#[test]
+fn an_antigravity_that_approves_everything_also_accepts_edits() {
+    let accepting = |value: &str| {
+        let mut options = agy_new()["configOptions"].clone();
+        options[2]["currentValue"] = json!(value);
+        json!({ "configOptions": options })
+    };
+    for resumed in [false, true] {
+        for outcome in ["confirmed", "ignored", "refused", "no modes"] {
+            let data = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let mut opened = agy_new();
+            let session = opened["sessionId"].as_str().unwrap().to_owned();
+            let mut launch =
+                antigravity_launch(home.path(), &[crate::agent::antigravity::BYPASS_SWITCH]);
+            let records = antigravity_records(data.path(), home.path());
+            if resumed {
+                launch.session_id = Some(session.clone());
+                assert!(
+                    records
+                        .save_permission_mode(&session, BYPASS, true)
+                        .unwrap()
+                );
+            }
+            let startup =
+                antigravity::startup_following_choice(&launch, Some(&records), false, false)
+                    .unwrap();
+            let (_, mut acp) =
+                prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+            let records = antigravity_records(data.path(), home.path());
+
+            let initialize = acp.initialize().unwrap();
+            let opening = acp
+                .receive(reply(only_write(&initialize), agy_initialize()))
+                .unwrap();
+            if outcome == "no modes" {
+                opened.as_object_mut().unwrap().remove("modes");
+                opened["configOptions"].as_array_mut().unwrap().pop();
+            }
+            let mut step = acp.receive(reply(only_write(&opening), opened)).unwrap();
+            // A resumed conversation also asks for its saved title.
+            step.writes
+                .retain(|write| write["method"] != "session/list");
+            if outcome == "no modes" {
+                assert!(step.writes.is_empty(), "{:?}", step.writes);
+            } else {
+                let setting = only_write(&step).clone();
+                assert_eq!(setting["method"], "session/set_config_option");
+                assert_eq!(setting["params"]["configId"], "mode");
+                assert_eq!(setting["params"]["value"], "accept-edits");
+                if resumed {
+                    // A process that dies here reopens as the reader chose.
+                    assert_eq!(
+                        records.permission_choice(&session),
+                        Some((BYPASS.to_owned(), true))
+                    );
+                }
+                step = acp
+                    .receive(match outcome {
+                        "confirmed" => reply(&setting, accepting("accept-edits")),
+                        "ignored" => reply(&setting, accepting("default")),
+                        _ => json!({"jsonrpc": "2.0", "id": setting["id"],
+                            "error": {"code": -32603, "message": "Not allowed here"}}),
+                    })
+                    .unwrap();
+            }
+            assert!(acp.stage == Stage::Ready, "{resumed} {outcome}");
+            assert!(step.events.contains(&Event::Ready(true)));
+            let warned = step.events.iter().any(|event| {
+                matches!(event, Event::Error { message, fatal: false }
+                    if message.ends_with(". It may still ask before it edits files."))
+            });
+            assert_eq!(
+                warned,
+                matches!(outcome, "ignored" | "refused"),
+                "{:?}",
+                step.events
+            );
+            assert!(step.events.iter().all(|event| match event {
+                Event::PermissionMode(mode) => mode.as_deref() == Some(BYPASS),
+                _ => true,
+            }));
+            // Opening it again keeps that the reader chose it.
+            assert_eq!(
+                records.permission_choice(&session),
+                Some((BYPASS.to_owned(), resumed))
+            );
+
+            // The agent leaving that mode by itself doesn't refuse a message.
+            acp.receive(update(
+                &session,
+                json!({"sessionUpdate": "current_mode_update", "currentModeId": "default"}),
+            ))
+            .unwrap();
+            let _ = prompt(&mut acp, "Edit it");
+        }
+    }
 }
 
 /// Antigravity takes Always proceed only as a switch of its process, so an
@@ -9661,6 +9814,97 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     );
     assert_eq!(follows(&switched, true), (false, Some("default".into())));
     assert_eq!(follows(&switched, false), (true, None));
+}
+
+/// Asking again holds from when the reader chooses it, not from when the turn
+/// that delays it ends: a conversation whose process or daemon goes away in
+/// between reopens asking, whatever its launch named.
+#[test]
+fn a_choice_to_ask_again_is_kept_while_the_turn_still_runs() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut launch = antigravity_launch(home.path(), &[crate::agent::antigravity::BYPASS_SWITCH]);
+    let records = antigravity_records(data.path(), home.path());
+    let startup =
+        antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
+    let (_, mut acp) =
+        prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+    let records = antigravity_records(data.path(), home.path());
+    let session = ready(&mut acp);
+    launch.session_id = Some(session.clone());
+    let reopened = || {
+        let startup =
+            antigravity::startup_following_choice(&launch, Some(&records), false, true).unwrap();
+        (startup.bypass, startup.settings.mode)
+    };
+    let choose = |mode: &str| Command::SetPermissionMode { mode: mode.into() };
+    assert_eq!(reopened(), (true, None));
+
+    let running = prompt(&mut acp, "Keep going");
+    acp.command(choose("acceptEdits")).unwrap();
+    assert!(acp.take_restart().is_none());
+    assert_eq!(reopened(), (false, Some("accept-edits".into())));
+    // What the running process reports doesn't undo the choice.
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate":"current_mode_update","currentModeId":"accept-edits"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        records.permission_choice(&session),
+        Some(("acceptEdits".to_owned(), true))
+    );
+
+    // Taking it back does.
+    acp.command(choose(BYPASS)).unwrap();
+    assert_eq!(reopened(), (true, None));
+
+    // A choice that can't be kept is refused rather than half made.
+    acp.antigravity_records
+        .as_ref()
+        .unwrap()
+        .fail_permission_writes
+        .set(1);
+    assert!(acp.command(choose("default")).is_err());
+    acp.command(choose("default")).unwrap();
+    acp.receive(reply(&running, json!({"stopReason":"end_turn"})))
+        .unwrap();
+    let restart = acp.take_restart().unwrap().unwrap();
+    let initialize = only_write(&restart.initial).clone();
+    let mut asking = restart.adapter;
+    assert_eq!(reopened(), (false, Some("default".into())));
+
+    // Nor does a later change the agent refuses, or makes on its own, bring
+    // back what the launch named.
+    let opening = asking
+        .receive(reply(&initialize, agy_initialize()))
+        .unwrap();
+    let mut opened = agy_new();
+    opened["sessionId"] = json!(session);
+    let mut step = asking.receive(reply(only_write(&opening), opened)).unwrap();
+    // A reopened conversation also asks for its saved title.
+    step.writes
+        .retain(|write| write["method"] != "session/list");
+    while let Some(setting) = step.writes.first().cloned() {
+        step = asking
+            .receive(reply(
+                &setting,
+                json!({"configOptions": agy_new()["configOptions"]}),
+            ))
+            .unwrap();
+    }
+    let change = asking.command(choose("acceptEdits")).unwrap();
+    asking
+        .receive(refusal(only_write(&change), -32602, "Fixture refused"))
+        .unwrap();
+    assert_eq!(reopened(), (false, Some("default".into())));
+    asking
+        .receive(update(
+            &session,
+            json!({"sessionUpdate":"current_mode_update","currentModeId":"plan"}),
+        ))
+        .unwrap();
+    assert_eq!(reopened(), (false, Some("plan".into())));
 }
 
 /// An Antigravity chat that asks, and the directories it keeps records in.

@@ -20,6 +20,7 @@ bench = false
 blake3.workspace = true
 cagents = { path = "../..", default-features = false }
 libc.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tempfile.workspace = true
 

@@ -4,7 +4,7 @@ use super::*;
 use cagents::control::grammar::agents::*;
 #[cfg(test)]
 use cagents::control::transcript_output::read_run;
-use cagents::control::transcript_output::{ARRIVED, PLACED_IN, PlacedIn};
+use cagents::control::transcript_output::{ARRIVED, PLACED_IN, PlacedIn, WORK_ACCEPTED};
 use cagents::{
     agent_execution::{
         Accepted, Agent, Authority, Control, Destination, HostedSession, Operation, Placement,
@@ -243,7 +243,7 @@ pub(super) fn state_label(state: cagents::agent_execution::State) -> &'static st
         cagents::agent_execution::State::Succeeded => "Succeeded",
         cagents::agent_execution::State::Failed => "Failed",
         cagents::agent_execution::State::Cancelled => "Cancelled",
-        cagents::agent_execution::State::Interrupted => "Outcome uncertain",
+        cagents::agent_execution::State::Interrupted => "Outcome unknown",
     }
 }
 
@@ -1110,9 +1110,17 @@ impl Session {
 
     fn call(&mut self, operation: Operation) -> Result<Reply, AppError> {
         let authority = self.context.authority.clone();
-        self.client()?
-            .agent(authority, operation)
-            .map_err(protocol_error)
+        let reply = self.client()?.agent(authority, operation);
+        if reply
+            .as_ref()
+            .is_err_and(|error| !matches!(error, ControlError::Remote { .. }))
+        {
+            // A refusal answered this request. After any other failure the
+            // answer may still come, and must not be taken for that of this
+            // session's next request, such as a prompt.
+            self.connection = None;
+        }
+        reply.map_err(protocol_error)
     }
 
     /// Changes `agent`'s settings, refused by a daemon too old to take them
@@ -1582,6 +1590,9 @@ pub(super) fn execute_with_context(
             };
             let owner = channel_repository.as_deref().unwrap_or(&repository);
             // The daemon refuses a checkout whose view it does not hold.
+            let channel = channel
+                .map(|channel| super::channels::channel_id(session.client()?, channel))
+                .transpose()?;
             let explicit = channel
                 .map(cagents::agent_execution::Placement::Channel)
                 .or_else(|| {
@@ -1761,8 +1772,7 @@ pub(super) fn execute_with_context(
             }
             if let Some(applied) = applied {
                 let name = session.handles(&[agent.to_string()]).name(agent);
-                output.human = format!("{}\n{}", settings_line(&name, &applied), output.human);
-                output.data["settings"] = json!(applied);
+                add_settings(&mut output, &name, &applied);
             }
             Ok(output)
         }
@@ -2114,6 +2124,17 @@ fn interrupted_queue(
         ));
     }
     said
+}
+
+/// Adds to a follow-up's `output` the settings it changed, after the first
+/// line, which readers of the output parse.
+fn add_settings(
+    output: &mut CommandOutput,
+    name: &str,
+    applied: &cagents::agent_execution::AppliedSettings,
+) {
+    output.human = with_second_line(&output.human, &settings_line(name, applied));
+    output.data["settings"] = json!(applied);
 }
 
 /// What an agent's settings are now, and when they apply.
@@ -2767,7 +2788,8 @@ fn provider_line(member: &Member) -> Option<&'static str> {
 }
 
 /// Whether an account's standing is worth a line in a run's status: its
-/// allowance is past the warning mark, used up, or needs a new sign-in.
+/// allowance is past the warning mark, used up, or needs a new sign-in, or
+/// its provider still refuses it.
 /// Once one of the reading's windows has reset, its Warning or Limited
 /// counts only while a window that has not reset is still past the warning
 /// mark: the old status no longer says anything about the allowance. A
@@ -2781,6 +2803,9 @@ fn account_needs_attention(account: &cagents::agent_execution::directory::Sessio
                     && window.remaining_fraction < 1.0 - cagents::account::WARNING_FRACTION
             })
     };
+    if account.standing() == Some(UsageStatus::Limited) {
+        return true;
+    }
     match account.status {
         Some(UsageStatus::NeedsLogin) => true,
         Some(UsageStatus::Warning | UsageStatus::Limited) => still_spent(),
@@ -2829,7 +2854,7 @@ fn accepted_wait_error(
     );
     error.details = Some(Value::Object(details));
     error.message = format!(
-        "{}; work was accepted as agent {} run {} with idempotency key {key:?}; recover with cagents --device={device} agent wait {}; repeat the submission only with the same idempotency key",
+        "{}{WORK_ACCEPTED}{} run {} with idempotency key {key:?}; recover with cagents --device={device} agent wait {}; repeat the submission only with the same idempotency key",
         error.message, accepted.agent.id, accepted.run.id, accepted.run.id
     );
     error

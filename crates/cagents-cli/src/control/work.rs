@@ -11,6 +11,7 @@ use cagents::work::{
     RemovalPlan, Removed, Request, Response, Review, SavedSnapshot, Scope,
     holders::{Contributor, Holders, SendBack},
 };
+use cagents::worktree_content::Verdict;
 use cagents_work_client::{self as work_client, BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
 
 mod holders;
@@ -561,21 +562,26 @@ fn setup(
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             let exit_code = output.status.code();
             if !output.status.success() {
-                let detail = stderr.trim();
-                let message = if detail.is_empty() {
-                    format!(
-                        "Worktree setup command failed in {} (status: {}); worktree and completed copies were kept",
-                        worktree.display(),
-                        output.status
-                    )
-                } else {
-                    format!(
-                        "Worktree setup command failed in {} (status: {}): {detail}",
-                        worktree.display(),
-                        output.status
-                    )
-                };
-                return Err(AppError::new("work_setup_failed", message));
+                let mut message = format!(
+                    "Worktree setup command failed in {} ({}); worktree and completed copies were kept",
+                    worktree.display(),
+                    output.status
+                );
+                // Many tools report what went wrong on standard output.
+                for (stream, said) in [("stdout", &stdout), ("stderr", &stderr)] {
+                    if let Some(said) = last_lines(stream, said) {
+                        message.push_str(&said);
+                    }
+                }
+                return Err(AppError {
+                    kind: "work_setup_failed",
+                    message,
+                    details: Some(json!({
+                        "exit_code": exit_code,
+                        "stdout": stdout,
+                        "stderr": stderr,
+                    })),
+                });
             }
             let mut lines = vec![format!(
                 "Completed worktree setup in {} ({} copied, {} skipped, {} missing)",
@@ -604,6 +610,26 @@ fn setup(
             })
         }
     }
+}
+
+/// How many lines of each stream a failed setup command's message repeats.
+const SETUP_FAILURE_LINES: usize = 20;
+
+/// The end of what a setup command `said` on `stream`, under a heading.
+fn last_lines(stream: &str, said: &str) -> Option<String> {
+    let said = said.trim_end();
+    if said.is_empty() {
+        return None;
+    }
+    Some(
+        match said.rmatch_indices('\n').nth(SETUP_FAILURE_LINES - 1) {
+            Some((at, _)) => format!(
+                "\n{stream}, its last {SETUP_FAILURE_LINES} lines:\n{}",
+                &said[at + 1..]
+            ),
+            None => format!("\n{stream}:\n{said}"),
+        },
+    )
 }
 
 fn remove(
@@ -686,7 +712,7 @@ fn remove(
     };
     Ok(CommandOutput {
         command: "work.rm",
-        human: removed_human(&removed),
+        human: removed_human(&removed, &plan.inspection.verdict),
         data: json!({ "plan": plan, "removed": removed }),
     })
 }
@@ -694,10 +720,7 @@ fn remove(
 /// A removal's failed request. Without an answer it may still be running.
 fn unanswered(error: ControlError) -> AppError {
     match error {
-        error
-            if matches!(error, ControlError::ReplyTimeout { .. })
-                || error.is_connection_closed() =>
-        {
+        error if error.may_have_been_carried_out() => {
             let program = super::format::program();
             AppError::new(
                 "work_removal_unanswered",
@@ -832,14 +855,21 @@ fn plan_human(plan: &RemovalPlan) -> String {
     lines.join("\n")
 }
 
-/// What a removal did. The snapshot is in that device's repository alone, so
-/// the command to restore it names the device.
-fn removed_human(removed: &Removed) -> String {
+/// What a removal did to a worktree of which its plan gave this `verdict`. The
+/// snapshot is in that device's repository alone, so the command to restore it
+/// names the device.
+fn removed_human(removed: &Removed, verdict: &Verdict) -> String {
     let mut lines = vec![format!("Removed {}", removed.path.display())];
     if let Some(snapshot) = &removed.snapshot {
         let refname = &snapshot.refname;
+        // No plan names the others, which are kept unasked.
+        let held = if matches!(verdict, Verdict::Unsaved { .. }) {
+            "Unsaved work is"
+        } else {
+            "Commits it had moved away from are"
+        };
         lines.push(format!(
-            "Unsaved work is in {refname}; bring the worktree back with `{} work restore {}`",
+            "{held} in {refname}; bring the worktree back with `{} work restore {}`",
             super::format::program(),
             refname.rsplit('/').next().unwrap_or(refname),
         ));
@@ -927,7 +957,7 @@ fn list(
         board.items.retain(|item| item.column == column);
     }
     let holders_shown = !board.items.is_empty()
-        && (arguments.fields.is_empty() || arguments.fields.iter().any(|field| field == "holder"));
+        && (arguments.fields.is_empty() || selects_holders(&arguments.fields));
     // The board is worth listing without its holders.
     let mut reads_on = true;
     let (holders, holders_unavailable) = if holders_shown {
@@ -1081,6 +1111,13 @@ impl Listing<'_> {
     }
 }
 
+/// Whether any of the `fields` asked for comes from reading who holds each card.
+fn selects_holders(fields: &[String]) -> bool {
+    fields
+        .iter()
+        .any(|field| matches!(field.as_str(), "holder" | "sent_back"))
+}
+
 /// The listed board as `--json` reports it: the scope it was asked for,
 /// each project once, with the default branch its cards compare against,
 /// and the cards the listing shows, newest activity first, as compact rows.
@@ -1118,9 +1155,7 @@ fn board_json(
         })
         .collect();
     if detail == Detail::Complete {
-        let holders = selected
-            .iter()
-            .any(|field| matches!(field.as_str(), "holder" | "sent_back"));
+        let holders = selects_holders(selected);
         return Row::new(Detail::Sparse)
             .put("cards", super::fields::select(cards, selected))
             .put("omitted", &listed.omitted)

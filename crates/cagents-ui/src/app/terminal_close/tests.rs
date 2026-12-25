@@ -1713,7 +1713,11 @@ fn a_hidden_pane_whose_terminal_closed_waits_for_the_strip() {
     }));
     assert!(app.workspace.is_hidden(card), "it stays out of sight");
     assert!(app.card_state(card).unwrap().existence.is_open());
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert!(
+        !app.notice_stands(NoticeKey::CloseKept(card)),
+        "{:?}",
+        super::super::tests::last_notice(&app)
+    );
 
     let _ = app.workspace.cancel_close(other);
     drop(app.settle_close_queue());
@@ -2053,7 +2057,12 @@ fn ended_panes_closed_together_each_wait_their_turn() {
     drop(app.update(Message::CommitClose(first)));
     assert!(!app.card_state(first).unwrap().existence.is_open());
     assert_eq!(app.terminal_close_state.completed_release, Some(second));
-    assert!(app.status.is_none(), "neither pane was refused");
+    for card in [first, second] {
+        assert!(
+            !app.notice_stands(NoticeKey::CloseKept(card)),
+            "neither pane was refused"
+        );
+    }
 }
 
 /// The message that starts a pane would be dropped behind a dialog, and the
@@ -2101,6 +2110,38 @@ fn an_update_holds_the_queue_until_it_lets_go() {
         Some(behind)
     );
     assert!(app.status.is_none());
+}
+
+/// A pane told that it closes once the reader decides about unsaved changes
+/// closes when they cancel, and when the question goes with its own pane.
+#[test]
+fn a_pane_behind_a_question_about_unsaved_changes_closes_once_that_ends() {
+    for cancelled in [true, false] {
+        let (mut app, first) = retry_close_fixture();
+        let behind = queued_terminal(&mut app, first);
+        super::super::tests::insert_dirty_repository(&mut app, first);
+        drop(app.update(Message::CloseCard(first)));
+        app.queue_card_close_behind(behind, first, false);
+        drop(app.next_queued_card_close());
+        assert!(app.close_waiting_its_turn(behind), "the question holds it");
+
+        if cancelled {
+            drop(app.update(Message::CancelRepositoryClose));
+        } else {
+            app.cards.remove(&first);
+            drop(app.update(Message::DismissStatus));
+        }
+        assert!(app.dialogs.dirty_repository_close.is_none());
+        assert!(app.terminal_close_state.queued.is_empty());
+        assert_eq!(
+            app.terminal_close_state
+                .intent
+                .as_ref()
+                .map(|intent| intent.card),
+            Some(behind),
+            "cancelled {cancelled}"
+        );
+    }
 }
 
 /// A pane behind a discard dialog or in a group is spoken for, so Retry can't
@@ -2189,7 +2230,7 @@ fn a_removal_dropped_for_an_update_is_given_up() {
     assert!(app.card_state(first).unwrap().existence.is_open());
     assert!(!app.terminal_close_state.closed_cards.contains(&first));
     assert!(
-        app.status.is_some(),
+        app.notice_stands(NoticeKey::CloseKept(first)),
         "the pane stays, so the reader is told"
     );
 }
@@ -3154,7 +3195,7 @@ fn a_close_during_update_preparation_says_why_it_waits() {
     app.window_exit.update_prepared = true;
     drop(app.update(Message::CloseCard(settings)));
     assert!(app.card_state(settings).unwrap().existence.is_open());
-    let notice = app.status.as_ref().expect("the refusal is reported");
+    let notice = &app.notices.recent().next().expect("it is said").notice;
     assert!(
         notice.message.contains("update is being prepared"),
         "{notice:?}"
@@ -3170,7 +3211,7 @@ fn a_close_behind_a_dialog_says_the_dialog_comes_first() {
     drop(app.update(Message::CloseCard(settings)));
     assert!(app.card_state(settings).unwrap().existence.is_open());
     assert!(app.workspace.pending_close().is_none());
-    let notice = app.status.as_ref().expect("the refusal is reported");
+    let notice = &app.notices.recent().next().expect("it is said").notice;
     assert!(notice.message.contains("open dialog first"), "{notice:?}");
 }
 
@@ -3222,7 +3263,7 @@ fn a_close_during_another_rename_says_to_finish_it() {
     drop(app.update(Message::CloseCard(settings)));
     assert!(app.chrome_ui.is_open());
     assert!(app.workspace.pending_close().is_none());
-    let notice = app.status.as_ref().expect("the refusal is reported");
+    let notice = &app.notices.recent().next().expect("it is said").notice;
     assert!(notice.message.contains("rename first"), "{notice:?}");
     assert!(notice.message.contains("“Settings”"), "{notice:?}");
 }

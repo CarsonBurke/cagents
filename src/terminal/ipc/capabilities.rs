@@ -54,6 +54,9 @@ pub enum Capability {
     AgentSettings,
     Arrange,
     WorktreeDeletion,
+    /// Reads `worktree_deletion::Content::Disconnected`, which a review holds
+    /// for no other client. It is no operation of its own.
+    WorktreeDisconnected,
     CandidateItems,
     StewardQueue,
     WorktreeClearing,
@@ -140,6 +143,7 @@ impl Capability {
         Self::AgentSettings,
         Self::Arrange,
         Self::WorktreeDeletion,
+        Self::WorktreeDisconnected,
         Self::CandidateItems,
         Self::StewardQueue,
         Self::WorktreeClearing,
@@ -226,6 +230,7 @@ impl Capability {
             Self::AgentSettings => "agent.settings.v1",
             Self::Arrange => "workspace.arrange.v1",
             Self::WorktreeDeletion => "worktree.deletion.v1",
+            Self::WorktreeDisconnected => "worktree.away.v1",
             Self::CandidateItems => "candidate.items.v1",
             Self::StewardQueue => "steward.queue.v1",
             Self::WorktreeClearing => "worktree.clearing.v1",

@@ -119,15 +119,6 @@ fn project_argument(value: PathBuf) -> Result<PathBuf, AppError> {
 
 const MAX_DEFINITION_BYTES: u64 = 2 * 1024 * 1024;
 
-fn read_json_definition<T: serde::de::DeserializeOwned>(
-    path: &Path,
-    kind: &'static str,
-    entity: &str,
-) -> Result<T, AppError> {
-    parse_definition(&definition_bytes(path, kind, entity)?)
-        .map_err(|error| AppError::new(kind, error))
-}
-
 /// A definition, whose agents may name their provider and surface as commands
 /// take them and listings print them, such as `codex`, besides `Codex`, as a
 /// definition is saved. Those names aren't aliases on the types themselves
@@ -148,6 +139,61 @@ fn parse_definition<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json:
     } else {
         // Names the line of a mistake.
         serde_json::from_slice(bytes)
+    }
+}
+
+/// Refuses a definition, whose JSON is `bytes`, with a field that `known`, the
+/// same definition as it was understood, lacks.
+fn refuse_unknown_fields(bytes: &[u8], known: &Value, kind: &'static str) -> Result<(), AppError> {
+    let given: Value = serde_json::from_slice(bytes).map_err(|error| AppError::new(kind, error))?;
+    let Some((unknown, fields)) = unknown_field(&given, known) else {
+        return Ok(());
+    };
+    let place = match &unknown[..] {
+        [_] => String::new(),
+        // A variant is named by its place, counted from one.
+        [list, index, _] if index.bytes().all(|byte| byte.is_ascii_digit()) => format!(
+            " in {list}, entry {}",
+            index.parse::<usize>().map_or(1, |index| index + 1)
+        ),
+        [parents @ .., _] => format!(" in {}", parents.join(".")),
+        [] => unreachable!("an unknown field has a name"),
+    };
+    Err(AppError::new(
+        kind,
+        format!(
+            "Unknown field {:?}{place}. It takes {}",
+            unknown[unknown.len() - 1],
+            fields.join(", ")
+        ),
+    ))
+}
+
+/// The path of the first field of `given` that `known`, the same value as it
+/// was understood, lacks, and the fields allowed there. `known` has every field
+/// that may be given, whether or not it was.
+fn unknown_field(given: &Value, known: &Value) -> Option<(Vec<String>, Vec<String>)> {
+    let within = |name: String, given: &Value, known: &Value| {
+        unknown_field(given, known).map(|(mut path, fields)| {
+            path.insert(0, name);
+            (path, fields)
+        })
+    };
+    match (given, known) {
+        (Value::Object(given), Value::Object(known)) => {
+            given
+                .iter()
+                .find_map(|(name, value)| match known.get(name) {
+                    Some(understood) => within(name.clone(), value, understood),
+                    None => Some((vec![name.clone()], known.keys().cloned().collect())),
+                })
+        }
+        (Value::Array(given), Value::Array(known)) => given
+            .iter()
+            .zip(known)
+            .enumerate()
+            .find_map(|(index, (given, known))| within(index.to_string(), given, known)),
+        _ => None,
     }
 }
 
@@ -636,6 +682,7 @@ where
             TopCommand::Daemon {
                 command: DaemonCommand::Bridge { .. }
                     | DaemonCommand::Upgrade { .. }
+                    | DaemonCommand::LatestUpdate
                     | DaemonCommand::RecoverUpdate { .. }
                     | DaemonCommand::ReopenUpdateWindows { .. }
                     | DaemonCommand::InspectPendingUpdateRecovery { .. }
@@ -1197,6 +1244,7 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
             | TopCommand::Daemon {
                 command: DaemonCommand::ProtocolVersion
                     | DaemonCommand::VerifyUpdateLease
+                    | DaemonCommand::LatestUpdate
                     | DaemonCommand::CaptureUpdateCensus { .. }
                     | DaemonCommand::VerifyUpdateCensus { .. }
                     | DaemonCommand::InspectUpdateRecovery { .. }
@@ -1710,7 +1758,7 @@ fn describe_unattached(
         ),
         (
             UnattachedDisposition::Stopped,
-            "chat{s} could not be restarted after the background service update. Each restart was stopped and nothing was resent; open each in cagents to reopen it.",
+            "chat{s} could not be restarted after the background service update. The update left none of them running and resent nothing; open each in cagents to reopen it, unless its line below names another way.",
         ),
     ] {
         let group = conversations
@@ -2146,6 +2194,18 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 command: "daemon.downgrade_store",
                 data: json!({ "schema": schema, "converted": !printed.is_empty() }),
                 human: printed,
+            })
+        }
+        DaemonCommand::LatestUpdate => {
+            let update = cagents::update::status()
+                .map_err(|error| AppError::new("update", error))?
+                .map(cagents::device::provision::LatestUpdate::from);
+            Ok(CommandOutput {
+                command: "daemon.latest_update",
+                human: update
+                    .as_ref()
+                    .map_or_else(|| "Nothing was updated.".into(), ToString::to_string),
+                data: json!({ "update": update }),
             })
         }
         DaemonCommand::ProtocolVersion => Ok(CommandOutput {
@@ -2608,12 +2668,19 @@ fn terminal_output(
             ))
         }
         TerminalCommand::Show { terminal_id } => {
+            let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
             let terminals = client.list().map_err(protocol_error)?;
             let terminal = terminals
                 .iter()
                 .find(|terminal| terminal.session.id == terminal_id)
                 .ok_or_else(|| {
-                    AppError::new("not_found", format!("Unknown terminal {terminal_id}"))
+                    AppError::new(
+                        "not_found",
+                        format!(
+                            "Unknown terminal {terminal_id}; `{} terminal list --all` lists them",
+                            format::program()
+                        ),
+                    )
                 })?;
             Ok(terminal_list::show(terminal, client.proof()))
         }
@@ -2674,6 +2741,7 @@ fn terminal_output(
             })
         }
         TerminalCommand::Write { terminal_id, text } => {
+            let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
             let bytes = text.into_bytes();
             client
                 .write_awaiting_approval(terminal_id, bytes)
@@ -2685,6 +2753,7 @@ fn terminal_output(
             })
         }
         TerminalCommand::Close { terminal_id } => {
+            let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
             client.close_terminal(terminal_id).map_err(protocol_error)?;
             Ok(CommandOutput {
                 command: "terminal.close",
@@ -2693,6 +2762,7 @@ fn terminal_output(
             })
         }
         TerminalCommand::Snapshot { terminal_id } => {
+            let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
             let snapshot = client.snapshot(terminal_id).map_err(protocol_error)?;
             let human = snapshot.text.clone();
             Ok(CommandOutput {
@@ -2707,6 +2777,7 @@ fn terminal_output(
             timeout,
         } => {
             let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+            let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
             let snapshot = patience::patiently(&mut client, Some(deadline), |client| {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 client.wait_for_text(terminal_id, &text, remaining)
@@ -2984,6 +3055,24 @@ fn project_command_mutates(command: &ProjectCommand) -> bool {
         | ProjectCommand::Close { .. }
         | ProjectCommand::Order { .. } => true,
         ProjectCommand::List => false,
+    }
+}
+
+/// Whether a channel is given other than by its whole ID, and so is looked up
+/// in the shared model.
+fn channel_command_names_one(command: &ChannelCommand) -> bool {
+    let named = |handle: &Option<Handle<ChannelId>>| matches!(handle, Some(Handle::Named(_)));
+    match command {
+        ChannelCommand::Move { to, .. } => named(to),
+        ChannelCommand::Close { channel_id } => matches!(channel_id, Handle::Named(_)),
+        ChannelCommand::Rename { channel, .. } => named(channel),
+        ChannelCommand::Order {
+            channel,
+            before,
+            after,
+            ..
+        } => [channel, before, after].into_iter().any(named),
+        ChannelCommand::Spawn { .. } | ChannelCommand::List { .. } => false,
     }
 }
 
@@ -3327,8 +3416,8 @@ fn execute_channel_with(
             error
         }
     })?;
-    let model = selected
-        .map(|_| client.read_workspace_model())
+    let model = (selected.is_some() || channel_command_names_one(&command))
+        .then(|| client.read_workspace_model())
         .transpose()
         .map_err(protocol_error)?;
     let command = command.resolved_with_model(model.as_ref())?;
@@ -3390,6 +3479,7 @@ impl ResolveChannel for ChannelCommand {
         self,
         model: Option<&WorkspaceModel>,
     ) -> Result<ResolvedChannel, AppError> {
+        let id = |handle| channels::channel_in(model, handle);
         Ok(match self {
             Self::Move {
                 target,
@@ -3400,7 +3490,7 @@ impl ResolveChannel for ChannelCommand {
                 target,
                 to: match (to, new) {
                     (Some(channel), _) => {
-                        cagents::workspace_model::PaneDestination::Channel(channel)
+                        cagents::workspace_model::PaneDestination::Channel(id(channel)?)
                     }
                     (None, Some(title)) => match project {
                         // The daemon finds the open project holding this
@@ -3456,14 +3546,18 @@ impl ResolveChannel for ChannelCommand {
                     .transpose()?,
                 limit,
             },
-            Self::Close { channel_id } => ResolvedChannel::Close { channel_id },
+            Self::Close { channel_id } => ResolvedChannel::Close {
+                channel_id: id(channel_id)?,
+            },
             Self::Rename {
                 channel: Some(channel),
                 agent_name: true,
                 ..
-            } => ResolvedChannel::RemoveAgentName { channel },
+            } => ResolvedChannel::RemoveAgentName {
+                channel: id(channel)?,
+            },
             Self::Rename { name, channel, .. } => ResolvedChannel::Rename {
-                channel,
+                channel: channel.map(id).transpose()?,
                 name: name.unwrap_or_default(),
             },
             Self::Order {
@@ -3473,8 +3567,8 @@ impl ResolveChannel for ChannelCommand {
                 first,
                 ..
             } => ResolvedChannel::Order {
-                channel,
-                place: channels::place(before, after, first),
+                channel: channel.map(id).transpose()?,
+                place: channels::place(before, after, first).map(id).transpose()?,
             },
         })
     }

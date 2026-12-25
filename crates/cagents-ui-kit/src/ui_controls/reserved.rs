@@ -29,6 +29,7 @@ pub fn reserved<'a, Message: 'a>(
             .collect(),
         align,
         align_y: Vertical::Center,
+        width_only: false,
         live: false,
     })
 }
@@ -50,6 +51,24 @@ pub fn reserving<'a, Message: 'a>(
         labels: std::iter::once(current.into()).chain(states).collect(),
         align: Horizontal::Left,
         align_y,
+        width_only: false,
+        live: true,
+    })
+}
+
+/// As [`reserving`], but keeps only the width of `states` and is as tall as
+/// `current`. For words with something right beneath them: where a narrow
+/// place wraps another state's words onto more lines, those lines' room would
+/// read as a gap.
+pub fn reserving_width<'a, Message: 'a>(
+    current: impl Into<Element<'a, Message>>,
+    states: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(Reserved {
+        labels: std::iter::once(current.into()).chain(states).collect(),
+        align: Horizontal::Left,
+        align_y: Vertical::Top,
+        width_only: true,
         live: true,
     })
 }
@@ -60,6 +79,8 @@ struct Reserved<'a, Message> {
     labels: Vec<Element<'a, Message>>,
     align: Horizontal,
     align_y: Vertical,
+    /// The other labels keep their width, not their height.
+    width_only: bool,
     /// The first label takes input, the cursor and overlays: content that is
     /// used, not only read.
     live: bool,
@@ -127,12 +148,15 @@ impl<Message> Widget<Message, Theme, Renderer> for Reserved<'_, Message> {
                     .layout(state, renderer, &limits.loose())
             })
             .collect();
-        let largest = nodes.iter().fold(Size::ZERO, |largest, node| {
+        let mut largest = nodes.iter().fold(Size::ZERO, |largest, node| {
             Size::new(
                 largest.width.max(node.size().width),
                 largest.height.max(node.size().height),
             )
         });
+        if self.width_only {
+            largest.height = nodes[0].size().height;
+        }
         let mut current = nodes
             .into_iter()
             .next()

@@ -8,22 +8,31 @@
 //! and `ctrl` read alike and macOS shows `⇧` `⌘` `P` where Linux shows
 //! `Ctrl` `Shift` `P`.
 //!
+//! To a screen reader a chord is one phrase, `Control Shift P`, not a row of
+//! caps to put together, and a hint is its keys and what they do.
+//!
 //! The caps take their colors from the ink they are given rather than naming
 //! one, so a cap fades in with the tooltip that holds it and follows the
 //! theme of whatever surface it sits on.
 
 use std::borrow::Cow;
 
-use cagents::settings::{ShortcutBinding, ShortcutPlatform, ShownChord};
+use cagents::settings::{
+    ShortcutBinding, ShortcutKey, ShortcutPlatform, ShownChord, ShownKey,
+    normalize_shortcut_character,
+};
 use cosmic::iced::advanced::Renderer as _;
 use cosmic::iced::advanced::{
     Layout, Widget, layout, renderer,
     widget::{Operation, Tree},
 };
+use cosmic::iced::keyboard::{Key, key::Named};
 use cosmic::iced::{Alignment, Color, Length, Point, Rectangle, Size, mouse};
+use cosmic::widget::menu::{KeyBind, key_bind::Modifier};
 use cosmic::{Element, Renderer, Theme, widget};
 
 use crate::design::{self, space};
+use crate::ui_controls::spoken;
 
 /// A chord to show: the keys it was read into, or its text as written when
 /// it is not one the shortcut grammar reads, such as a setting mistyped by
@@ -51,10 +60,18 @@ impl<'a> KeyChord<'a> {
         }
     }
 
-    /// The chord as one line of text, as a menu or a screen reader gives it.
+    /// The chord as one line of text, as a menu prints it.
     pub fn label(&self) -> Cow<'_, str> {
         match self {
             Self::Parsed(chord) => Cow::Owned(chord.label(ShortcutPlatform::CURRENT)),
+            Self::Written(raw) => Cow::Borrowed(raw),
+        }
+    }
+
+    /// The chord in words, as a screen reader says it: `Control Shift P`.
+    pub fn spoken(&self) -> Cow<'_, str> {
+        match self {
+            Self::Parsed(chord) => Cow::Owned(chord.spoken(ShortcutPlatform::CURRENT)),
             Self::Written(raw) => Cow::Borrowed(raw),
         }
     }
@@ -103,6 +120,70 @@ impl From<ShortcutBinding> for KeyChord<'_> {
     }
 }
 
+/// The chord a native menu prints beside an item, the inverse of
+/// [`menu_keybind`](crate::workspace_widget::menu_keybind) and of the menus'
+/// own fixed chords. One no shortcut can hold stays as the menu prints it.
+impl From<&KeyBind> for KeyChord<'static> {
+    fn from(bind: &KeyBind) -> Self {
+        let key = match &bind.key {
+            Key::Character(text) if text.as_str() == " " => {
+                Some(ShownKey::Bound(ShortcutKey::Space))
+            }
+            Key::Character(text) => {
+                let mut characters = text.chars();
+                match (characters.next(), characters.next()) {
+                    (Some(character), None) => normalize_shortcut_character(character)
+                        .map(|character| ShownKey::Bound(ShortcutKey::Character(character))),
+                    _ => None,
+                }
+            }
+            Key::Named(named) => named_key(*named),
+            Key::Unidentified => None,
+        };
+        let held = |modifier| bind.modifiers.contains(&modifier);
+        match key {
+            Some(key) => Self::Parsed(ShownChord {
+                control: held(Modifier::Ctrl),
+                alt: held(Modifier::Alt),
+                shift: held(Modifier::Shift),
+                logo: held(Modifier::Super),
+                key,
+            }),
+            None => Self::Written(Cow::Owned(bind.to_string())),
+        }
+    }
+}
+
+fn named_key(named: Named) -> Option<ShownKey> {
+    let bound = match named {
+        Named::Enter => return Some(ShownKey::Enter),
+        Named::Escape => return Some(ShownKey::Escape),
+        Named::Backspace => return Some(ShownKey::Backspace),
+        Named::Delete => return Some(ShownKey::Delete),
+        Named::ArrowLeft => ShortcutKey::ArrowLeft,
+        Named::ArrowRight => ShortcutKey::ArrowRight,
+        Named::ArrowUp => ShortcutKey::ArrowUp,
+        Named::ArrowDown => ShortcutKey::ArrowDown,
+        Named::Tab => ShortcutKey::Tab,
+        Named::PageUp => ShortcutKey::PageUp,
+        Named::PageDown => ShortcutKey::PageDown,
+        Named::F1 => ShortcutKey::Function(1),
+        Named::F2 => ShortcutKey::Function(2),
+        Named::F3 => ShortcutKey::Function(3),
+        Named::F4 => ShortcutKey::Function(4),
+        Named::F5 => ShortcutKey::Function(5),
+        Named::F6 => ShortcutKey::Function(6),
+        Named::F7 => ShortcutKey::Function(7),
+        Named::F8 => ShortcutKey::Function(8),
+        Named::F9 => ShortcutKey::Function(9),
+        Named::F10 => ShortcutKey::Function(10),
+        Named::F11 => ShortcutKey::Function(11),
+        Named::F12 => ShortcutKey::Function(12),
+        _ => return None,
+    };
+    Some(ShownKey::Bound(bound))
+}
+
 impl std::fmt::Display for KeyChord<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.label())
@@ -127,18 +208,27 @@ pub const CAP_GAP: f32 = space::XXS;
 /// action: wider than the gap inside a chord, so they read as alternatives.
 pub const CHORD_GAP: f32 = space::S;
 
-/// `chord` as a row of key caps.
+/// `chord` as a row of key caps, which a screen reader reads as one phrase.
 pub fn key_caps<'a, Message: 'a>(chord: &KeyChord<'_>) -> Element<'a, Message> {
-    widget::row::with_children(
+    let caps = widget::row::with_children(
         chord
             .keys()
             .into_iter()
-            .map(|key| cap(key.to_owned()))
+            .map(|key| cap::<Message>(key.to_owned()))
             .collect::<Vec<_>>(),
     )
     .spacing(CAP_GAP)
-    .align_y(Alignment::Center)
-    .into()
+    .align_y(Alignment::Center);
+    spoken(caps, chord.spoken().into_owned())
+}
+
+/// `chords` in words, as alternatives: `Up Arrow or Down Arrow`.
+pub fn spoken_chords<'c>(chords: impl IntoIterator<Item = KeyChord<'c>>) -> String {
+    chords
+        .into_iter()
+        .map(|chord| chord.spoken().into_owned())
+        .collect::<Vec<_>>()
+        .join(" or ")
 }
 
 /// Several chords, such as every one bound to an action, as rows of key caps
@@ -160,7 +250,8 @@ pub fn chords_caps<'a, 'c, Message: 'a>(
 }
 
 /// A line of keyboard hints, such as a list's footer: each the keys that act
-/// and, after them, what they do, as `↑` `↓` choose, `Enter` run.
+/// and, after them, what they do, as `↑` `↓` choose, `Enter` run. A screen
+/// reader reads each as one phrase, `Enter: run`.
 pub fn key_hints<'a, 'c, Message: 'a>(
     hints: impl IntoIterator<Item = (&'c [&'c str], &'a str)>,
 ) -> Element<'a, Message> {
@@ -173,10 +264,13 @@ pub fn key_hints<'a, 'c, Message: 'a>(
                     .map(|chord| key_caps(&KeyChord::new(*chord)))
                     .collect();
                 hint.push(design::caption(action).into());
-                widget::row::with_children(hint)
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center)
-                    .into()
+                let keys = spoken_chords(chords.iter().map(|chord| KeyChord::new(*chord)));
+                spoken(
+                    widget::row::with_children(hint)
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center),
+                    format!("{keys}: {action}"),
+                )
             })
             .collect::<Vec<_>>(),
     )
@@ -375,6 +469,72 @@ mod tests {
             assert_eq!(KeyChord::new("Cmd+I").label(), "⌘I");
         }
         assert_eq!(keys("Hyper+X"), "Hyper+X");
+        assert_eq!(KeyChord::new("Hyper+X").spoken(), "Hyper+X");
+    }
+
+    /// A reader is given one phrase for a chord, and one for a hint's keys
+    /// with what they do, in the order they are drawn.
+    #[test]
+    fn a_reader_hears_chords_and_hints_as_phrases() {
+        let heard = |mut element: Element<'_, ()>| -> Vec<String> {
+            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(600.0, 100.0)),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            assert!(nodes.children().is_empty(), "{nodes:?}");
+            nodes
+                .root()
+                .iter()
+                .map(|node| node.node().label().unwrap_or_default().to_owned())
+                .collect()
+        };
+        assert_eq!(heard(key_caps(&KeyChord::new("Shift+F8"))), ["Shift F8"]);
+        assert_eq!(
+            heard(chords_caps(["Shift+Tab", "F6"].map(KeyChord::new))),
+            ["Shift Tab", "F6"]
+        );
+        assert_eq!(
+            heard(key_hints([
+                (&["Up", "Down"][..], "choose"),
+                (&["Escape"][..], "close"),
+            ])),
+            ["Up Arrow or Down Arrow: choose", "Escape: close"]
+        );
+    }
+
+    /// A menu's hint is the shortcut it was made from, and one no shortcut
+    /// can hold is as the menu prints it.
+    #[test]
+    fn a_menu_hint_reads_as_its_shortcut() {
+        for raw in [
+            "Ctrl+Shift+P",
+            "Alt+Down",
+            "Ctrl+Comma",
+            "Shift+F12",
+            "Ctrl+Space",
+            "Alt+PageUp",
+        ] {
+            let bind = crate::workspace_widget::menu_keybind(raw).unwrap();
+            assert_eq!(KeyChord::from(&bind), KeyChord::new(raw), "{raw}");
+        }
+        let bind = |key| KeyBind {
+            modifiers: vec![Modifier::Shift],
+            key,
+        };
+        assert_eq!(
+            KeyChord::from(&bind(Key::Named(Named::Enter))),
+            KeyChord::new("Shift+Enter")
+        );
+        let home = bind(Key::Named(Named::Home));
+        assert_eq!(KeyChord::from(&home).spoken(), home.to_string());
     }
 
     /// A one-letter cap is as wide as the narrowest cap, not its letter, and

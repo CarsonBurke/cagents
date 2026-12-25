@@ -747,6 +747,13 @@ impl RepositoryRuntime {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn post_persist_failure_fixture(card: CardId) -> (Self, RepositoryAction) {
+        Self::unconfirmed_save_fixture(card, "A\n")
+    }
+
+    /// An editor holding `text`, and the end of its save of `B`, which may not
+    /// have reached the disk.
+    #[cfg(any(test, feature = "test-support"))]
+    fn unconfirmed_save_fixture(card: CardId, text: &str) -> (Self, RepositoryAction) {
         let path = PathBuf::from("notes.txt");
         let descriptor = RepositoryView {
             selected_file: None,
@@ -777,7 +784,7 @@ impl RepositoryRuntime {
         };
         let mut document =
             EditorDocument::unlinked(path, "A\n".into(), blake3::hash(b"A\n"), false);
-        document.content = text_editor::Content::with_text("A\n");
+        document.content = text_editor::Content::with_text(text);
         document.dirty = false;
         document.revision = 2;
         document.active_save = Some(SaveTicket {
@@ -813,6 +820,14 @@ impl RepositoryRuntime {
     #[cfg(any(test, feature = "test-support"))]
     pub fn post_persist_warning_fixture(card: CardId) -> Self {
         let (mut runtime, completion) = Self::post_persist_failure_fixture(card);
+        let _ = runtime.update(completion);
+        runtime
+    }
+
+    /// As [`Self::post_persist_warning_fixture`], with no edit since the save.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clean_post_persist_warning_fixture(card: CardId) -> Self {
+        let (mut runtime, completion) = Self::unconfirmed_save_fixture(card, "B\n");
         let _ = runtime.update(completion);
         runtime
     }
@@ -954,6 +969,42 @@ impl RepositoryRuntime {
             }),
         );
         runtime
+    }
+
+    /// The same file in conflict: changed in `main`, deleted in `topic`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn shown_conflict_fixture(card: CardId) -> (Self, ShownConflict) {
+        let mut runtime = Self::shown_diff_fixture(card);
+        let shown = ShownConflict {
+            base: None,
+            ours: None,
+            theirs: None,
+            file: "absent".into(),
+            head: None,
+            operation: None,
+            progress: None,
+            applying: None,
+        };
+        let text = |text: &str| DiffSide::Text {
+            text: text.into(),
+            bytes: text.len() as u64,
+            executable: false,
+        };
+        runtime.set_diff_state(
+            DiffBasis::IndexToWorktree,
+            DiffState::ready(RenderedDiff::NoText(DiffContent::Unmerged {
+                base: text("removed\nkept\n"),
+                ours: text("added\nkept\n"),
+                theirs: DiffSide::Absent,
+                worktree: text("added\nkept\n"),
+                conflict: Some(Box::new(Conflict {
+                    shown: shown.clone(),
+                    ours: "main (this branch)".into(),
+                    theirs: "topic (being merged)".into(),
+                })),
+            })),
+        );
+        (runtime, shown)
     }
 
     /// The change at `index` of the comparison on screen, as its controls
@@ -3881,28 +3932,22 @@ impl RepositoryRuntime {
 
     /// Shows the line or heading `fragment` names in the open file.
     pub(super) fn show_fragment(&mut self, card: CardId, fragment: &str) -> Task<RepositoryAction> {
-        if let Some(coordinates) = fragment.strip_prefix('L') {
-            let (line, column) = coordinates
-                .split_once(':')
-                .or_else(|| coordinates.split_once('C'))
-                .unwrap_or((coordinates, "1"));
-            if let (Ok(line), Ok(column)) = (line.parse::<u32>(), column.parse::<u32>()) {
-                self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
-                self.move_cursor_to(LspPosition::new(
-                    line.saturating_sub(1),
-                    column.saturating_sub(1),
-                ));
-                if let DocumentState::Editable(document) = &mut self.document {
-                    document
-                        .content
-                        .restore_scroll_position(text_editor::ScrollPosition {
-                            line: line.saturating_sub(1) as usize,
-                            vertical: 0.0,
-                            horizontal: 0.0,
-                        });
-                }
-                return Task::none();
+        if let Some((line, column)) = crate::document_link::line_fragment(fragment) {
+            self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
+            self.move_cursor_to(LspPosition::new(
+                line.saturating_sub(1),
+                column.saturating_sub(1),
+            ));
+            if let DocumentState::Editable(document) = &mut self.document {
+                document
+                    .content
+                    .restore_scroll_position(text_editor::ScrollPosition {
+                        line: line.saturating_sub(1) as usize,
+                        vertical: 0.0,
+                        horizontal: 0.0,
+                    });
             }
+            return Task::none();
         }
         if fragment.is_empty() {
             return self.preview_at(card, 0.0);
@@ -4320,6 +4365,49 @@ impl RepositoryRuntime {
             hunks,
             worktree_text: stage.then(|| model.after.to_string()),
         }))
+    }
+
+    /// The conflict on screen, once it is the open file's as last read and
+    /// not one that is being read again.
+    fn shown_conflict(&self) -> Option<&Conflict> {
+        match self.diff_state(&self.diff_basis)? {
+            DiffState::Ready(
+                RenderedDiff::NoText(DiffContent::Unmerged {
+                    conflict: Some(conflict),
+                    ..
+                }),
+                _,
+            ) if !self.index_mutation_in_flight
+                && !self.mutation_refresh_pending
+                && !self.blocks_navigation() =>
+            {
+                Some(conflict)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn can_resolve_conflict(&self) -> bool {
+        self.shown_conflict().is_some()
+    }
+
+    /// What keeping one side of the conflict that was `shown` asks Git to do,
+    /// or `None` when that is no longer the conflict on screen.
+    pub fn conflict_resolution(
+        &self,
+        shown: &ShownConflict,
+        keep: ConflictSide,
+    ) -> Option<ResolveConflictRequest> {
+        let conflict = self.shown_conflict()?;
+        if conflict.shown != *shown {
+            return None;
+        }
+        Some(ResolveConflictRequest {
+            worktree: self.descriptor.worktree.clone(),
+            path: RepoPath::parse(self.diff_pathspec()?.as_os_str()).ok()?,
+            shown: shown.clone(),
+            keep,
+        })
     }
 
     pub(super) fn revert_hunk(&mut self, card: CardId, hunk: &HunkRef) -> Task<RepositoryAction> {
