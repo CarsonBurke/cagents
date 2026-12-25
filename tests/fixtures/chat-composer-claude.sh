@@ -80,7 +80,7 @@ fi
 if [ "${BASH_VERSINFO:-0}" -lt 5 ]; then
     for bash5 in /opt/homebrew/bin/bash /usr/local/bin/bash; do
         if [ -x "$bash5" ] && "$bash5" -c '[ "${BASH_VERSINFO:-0}" -ge 5 ]' 2>/dev/null; then
-            exec "$bash5" "$0" "$@"
+            exec "$bash5" "$0" ${1+"$@"}
         fi
     done
     printf '%s needs bash 5 or later, not %s. Put a newer bash ahead of it on PATH.\n' \
