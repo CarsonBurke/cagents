@@ -8,14 +8,13 @@ name: Update status
 # Run again with the same inputs and the SHA-256 that it showed, it signs that
 # document and no other, and publishes it.
 #
-# This cannot run yet. The setting that is missing, which it says when it fails:
-#   The environment "release" does not let the branch main use its signing key:
-#   it needs a deployment branch rule "main" of type branch, beside "v*" of type
-#   tag.
-# Only the repository's owner sets it:
-#   gh api -X POST repos/CarsonBurke/cagents/environments/release/deployment-branch-policies -f name=main -f type=branch
-# From then on any workflow on main can sign with that key, releases included.
-# scripts/release-status does the same on a computer that has a release key.
+# It signs with a key for update statuses and nothing else, which lies in the
+# environment "update-status", usable only from the branch main. That key counts
+# only by a release key's statement in packaging/update-status-keys, and only for
+# the turn it names. It can't ask computers to go back from a version, and doesn't
+# take over what an earlier status key signed: make such a status by hand.
+# scripts/release-status does the same on a computer that has a release key, and
+# needs none of this.
 
 on:
   workflow_dispatch:
@@ -36,10 +35,6 @@ on:
           - x86_64-unknown-linux-gnu
           - aarch64-apple-darwin
         default: all
-      go_back:
-        description: Computers that run it should go back
-        type: boolean
-        default: false
       restore:
         description: A version that is no longer taken back
         type: string
@@ -80,7 +75,8 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Require the setting that lets main sign
+      # Before any job names it: GitHub makes one that is missing, open to every branch.
+      - name: Require an environment that only main can use
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/release-actions require-status-environment
@@ -90,7 +86,6 @@ jobs:
           WITHDRAW: ${{ inputs.withdraw }}
           REASON: ${{ inputs.reason }}
           PLATFORM: ${{ inputs.platform }}
-          GO_BACK: ${{ inputs.go_back }}
           RESTORE: ${{ inputs.restore }}
           CANDIDATE: ${{ inputs.candidate }}
           LATEST: ${{ inputs.latest }}
@@ -100,17 +95,17 @@ jobs:
           [[ -z $WITHDRAW ]] || arguments+=("--withdraw=$WITHDRAW")
           [[ -z $REASON ]] || arguments+=("--reason=$REASON")
           [[ $PLATFORM == all ]] || arguments+=("--target=$PLATFORM")
-          [[ $GO_BACK != true ]] || arguments+=(--go-back)
           [[ -z $RESTORE ]] || arguments+=("--restore=$RESTORE")
           [[ -z $CANDIDATE ]] || arguments+=("--candidate=$CANDIDATE")
           [[ -z $LATEST ]] || arguments+=("--latest=$LATEST")
           document=$RUNNER_TEMP/update-status.json
-          scripts/release-status make "${arguments[@]}" --output "$document"
+          set -o pipefail
+          scripts/release-status make "${arguments[@]}" --status-key --output "$document" | tee "$RUNNER_TEMP/said"
           sha256=$(sha256sum "$document")
           sha256=${sha256%% *}
           {
-            sed 's/^/    /' "$document"
-            printf '\nSHA-256: %s\n\n' "$sha256"
+            sed 's/^/    /' "$RUNNER_TEMP/said"
+            echo
           } >> "$GITHUB_STEP_SUMMARY"
           if [[ -z $APPROVED ]]; then
             echo 'Nothing is signed. To sign and publish exactly this, run the workflow again with the same inputs and this SHA-256.' >> "$GITHUB_STEP_SUMMARY"
@@ -137,7 +132,7 @@ jobs:
     permissions:
       contents: read
     # Only this job can read the signing key.
-    environment: release
+    environment: update-status
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
@@ -152,7 +147,7 @@ jobs:
           path: ${{ runner.temp }}/document
       - name: Sign it
         env:
-          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          UPDATE_STATUS_SIGNING_KEY: ${{ secrets.UPDATE_STATUS_SIGNING_KEY }}
           APPROVED: ${{ inputs.sha256 }}
         run: |
           mkdir "$RUNNER_TEMP/status"
