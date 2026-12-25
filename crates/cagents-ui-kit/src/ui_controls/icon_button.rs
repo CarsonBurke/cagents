@@ -403,6 +403,45 @@ pub fn control_style(selected: bool, tone: Option<Tone>) -> cosmic::theme::Butto
     styled_control(selected, tone, false)
 }
 
+/// [`control_style`] for an opaque media target (such as an inline picture)
+/// whose content fills the button interior so a background focus fill would be
+/// hidden beneath it: draws a subtle neutral edge outside the media on
+/// keyboard focus (nothing after a pointer click) and never uses the accent.
+pub fn media_control_style() -> cosmic::theme::Button {
+    let appearance = |focused: bool, theme: &cosmic::Theme, fill: Option<iced::Color>| {
+        let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
+        let hc = theme.cosmic().is_high_contrast;
+        widget::button::Style {
+            background: fill.map(iced::Background::Color),
+            outline_width: if keyboard_focused {
+                if hc {
+                    2.0 * design::BORDER_WIDTH
+                } else {
+                    design::BORDER_WIDTH
+                }
+            } else {
+                0.0
+            },
+            outline_color: if keyboard_focused {
+                design::focus_edge(theme)
+            } else {
+                iced::Color::TRANSPARENT
+            },
+            ..design::button_style()
+        }
+    };
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |focused, theme| appearance(focused, theme, None)),
+        disabled: Box::new(move |theme| appearance(false, theme, None)),
+        hovered: Box::new(move |focused, theme| {
+            appearance(focused, theme, Some(hover_fill(theme)))
+        }),
+        pressed: Box::new(move |focused, theme| {
+            appearance(focused, theme, Some(pressed_fill(theme)))
+        }),
+    }
+}
+
 /// [`control_style`] with a resting outline, for a control set among text
 /// that would otherwise read as more text, such as a chip inside a row.
 pub fn outlined_control_style(selected: bool) -> cosmic::theme::Button {

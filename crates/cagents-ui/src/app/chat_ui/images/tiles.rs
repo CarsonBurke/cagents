@@ -70,30 +70,42 @@ pub(in crate::app::chat_ui) fn file_name(content: &ItemContent) -> Option<&str> 
     })
 }
 
-/// Button styling for a gallery image tile: a subtle neutral edge on hover
-/// and press, and the shared neutral focus treatment on keyboard focus.
+/// Button styling for a gallery image tile: an opaque thumbnail fills the
+/// tile interior, so hover, press, and keyboard focus (never after a click)
+/// draw a subtle neutral border instead of an accent ring.
 fn tile_button_style() -> cosmic::theme::Button {
     let appearance = |focused: bool, theme: &cosmic::Theme| {
-        crate::ui_controls::focus_ring_within(design::button_style(), focused, theme)
+        let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
+        widget::button::Style {
+            border_width: if keyboard_focused {
+                design::BORDER_WIDTH
+            } else {
+                0.0
+            },
+            border_color: if keyboard_focused {
+                design::focus_edge(theme)
+            } else {
+                iced::Color::TRANSPARENT
+            },
+            ..design::button_style()
+        }
     };
     cosmic::theme::Button::Custom {
         active: Box::new(appearance),
         disabled: Box::new(move |theme| appearance(false, theme)),
         hovered: Box::new(move |focused, theme| {
-            let base = appearance(focused, theme);
+            let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
             widget::button::Style {
-                background: base.background.or_else(|| {
-                    Some(iced::Background::Color(crate::ui_controls::hover_fill(
-                        theme,
-                    )))
-                }),
+                background: Some(iced::Background::Color(crate::ui_controls::hover_fill(
+                    theme,
+                ))),
                 border_width: design::BORDER_WIDTH,
-                border_color: if focused && !crate::interaction::pointer_pressed_last() {
+                border_color: if keyboard_focused {
                     design::focus_edge(theme)
                 } else {
                     design::field_edge_hovered(theme)
                 },
-                ..base
+                ..appearance(focused, theme)
             }
         }),
         pressed: Box::new(move |focused, theme| widget::button::Style {
@@ -519,10 +531,8 @@ mod tests {
             assert_eq!(resting.border_width, 0.0);
 
             let focused = active(true, &theme);
-            assert_eq!(
-                focused.background,
-                Some(iced::Background::Color(design::focus_fill(&theme)))
-            );
+            assert_eq!(focused.border_width, design::BORDER_WIDTH);
+            assert_eq!(focused.border_color, design::focus_edge(&theme));
             assert_ne!(focused.border_color, accent);
 
             let hover = hovered(false, &theme);

@@ -603,14 +603,14 @@ fn shift_tab_and_tab_reach_loaded_answer_and_attached_pictures() {
         &theme,
         true,
         false,
-        &crate::ui_controls::control_style(false, None),
+        &crate::ui_controls::media_control_style(),
     );
-    assert_eq!(
-        focused_style.background,
-        Some(iced::Background::Color(design::focus_fill(&theme))),
-        "focused picture button shows the soft neutral focus fill: {focused_style:?}"
+    assert!(
+        focused_style.outline_width > 0.0
+            && focused_style.outline_color == design::focus_edge(&theme),
+        "focused picture button shows a neutral focus edge outside the image: {focused_style:?}"
     );
-    assert_eq!(focused_style.outline_width, 0.0);
+    assert_ne!(focused_style.outline_color, design::accent_color(&theme));
 }
 
 /// Shift+Tab and Tab also reach a loaded picture inside a longer answer whose

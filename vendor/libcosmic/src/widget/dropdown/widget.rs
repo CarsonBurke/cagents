@@ -1026,12 +1026,12 @@ pub fn draw<'a, S>(
 
     if state.focused && state.focus_visible {
         let hc = theme.cosmic().is_high_contrast;
-        let on: Color = theme.current_container().on.into();
+        let on: iced_core::Color = theme.current_container().on.into();
         style.border.width = style.border.width.max(if hc { 2.0 } else { 1.0 });
         style.border.color = if hc {
             on
         } else {
-            Color {
+            iced_core::Color {
                 a: on.a * 0.36,
                 ..on
             }

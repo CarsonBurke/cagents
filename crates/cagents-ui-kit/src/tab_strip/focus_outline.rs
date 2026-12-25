@@ -205,6 +205,22 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusOutline<'_, Message> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        let outlined = tree.state.downcast_ref::<State>().outlined;
+        if outlined {
+            // Paint the soft neutral focus fill behind the tab's text and
+            // icons so it never veils them.
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: layout.bounds(),
+                    border: cosmic::iced::Border {
+                        radius: theme.cosmic().corner_radii.radius_s.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                design::focus_fill(theme),
+            );
+        }
         self.tab.as_widget().draw(
             &tree.children[0],
             renderer,
@@ -214,23 +230,18 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusOutline<'_, Message> {
             cursor,
             viewport,
         );
-        if tree.state.downcast_ref::<State>().outlined {
-            let hc = theme.cosmic().is_high_contrast;
+        if outlined && theme.cosmic().is_high_contrast {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: layout.bounds(),
                     border: cosmic::iced::Border {
-                        color: if hc {
-                            design::focus_edge(theme)
-                        } else {
-                            cosmic::iced::Color::TRANSPARENT
-                        },
-                        width: if hc { design::BORDER_WIDTH } else { 0.0 },
+                        color: design::focus_edge(theme),
+                        width: design::BORDER_WIDTH,
                         radius: theme.cosmic().corner_radii.radius_s.into(),
                     },
                     ..Default::default()
                 },
-                design::focus_fill(theme),
+                cosmic::iced::Color::TRANSPARENT,
             );
         }
     }

@@ -188,12 +188,23 @@ pub fn appearance(
 
     if focused {
         let on: Color = theme.current_container().on.into();
+        let quiet_variant = matches!(
+            style,
+            Button::Text
+                | Button::Transparent
+                | Button::Icon
+                | Button::IconVertical
+                | Button::HeaderBar
+                | Button::NavToggle
+                | Button::Link
+                | Button::MenuRoot
+        );
         let transparent_bg = match appearance.background {
             None => true,
             Some(Background::Color(color)) => color.a == 0.0,
             Some(Background::Gradient(_)) => false,
         };
-        if transparent_bg {
+        if quiet_variant || transparent_bg {
             appearance.background = Some(Background::Color(Color {
                 a: on.a * 0.18,
                 ..on

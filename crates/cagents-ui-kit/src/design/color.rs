@@ -481,7 +481,7 @@ pub fn focus_edge(theme: &Theme) -> Color {
         return on;
     }
     if strengths(theme).control_edge.is_some() {
-        mix(base(theme), on, 0.68)
+        mix(base(theme), on, 0.72)
     } else {
         mix(base(theme), on, 0.36)
     }

@@ -790,11 +790,12 @@ fn inline_chip_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
     let style = |hovered: bool| {
         move |focused: bool, theme: &cosmic::Theme| {
             let component = &theme.current_container().component;
+            let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
             crate::ui_controls::focus_ring(
                 widget::button::Style {
-                    background: hovered
+                    background: (hovered && !keyboard_focused)
                         .then(|| iced::Background::Color(design::soft_lift_pressed(theme))),
-                    icon_color: Some(if hovered {
+                    icon_color: Some(if hovered || keyboard_focused {
                         component.on.into()
                     } else {
                         design::muted_icon_color(theme)

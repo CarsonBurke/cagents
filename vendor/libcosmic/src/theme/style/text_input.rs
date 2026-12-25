@@ -208,7 +208,7 @@ impl StyleSheet for crate::Theme {
             TextInput::Default => Appearance {
                 background: background.into(),
                 border_radius: corner.radius_s.into(),
-                border_width: 1.0,
+                border_width: 2.0,
                 border_offset: None,
                 border_color: hover_edge,
                 icon_color: None,
@@ -225,7 +225,7 @@ impl StyleSheet for crate::Theme {
                 background: background.into(),
                 border_radius: corner.radius_xl.into(),
                 border_offset: None,
-                border_width: 1.0,
+                border_width: 2.0,
                 border_color: hover_edge,
                 icon_color: None,
                 text_color: None,
@@ -313,7 +313,7 @@ impl StyleSheet for crate::Theme {
             TextInput::Default => Appearance {
                 background: background.into(),
                 border_radius: corner.radius_s.into(),
-                border_width: 1.0,
+                border_width: 2.0,
                 border_offset: None,
                 border_color: focus_edge,
                 icon_color: None,
@@ -329,7 +329,7 @@ impl StyleSheet for crate::Theme {
             TextInput::Search | TextInput::ExpandableSearch => Appearance {
                 background: background.into(),
                 border_radius: corner.radius_xl.into(),
-                border_width: 1.0,
+                border_width: 2.0,
                 border_offset: None,
                 border_color: focus_edge,
                 icon_color: None,

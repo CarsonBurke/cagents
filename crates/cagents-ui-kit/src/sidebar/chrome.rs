@@ -143,10 +143,11 @@ pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: 
         if disabled {
             text.a *= 0.5;
         }
+        let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
         // A menu's keyboard row is its current row, filled as a selection.
         let selected = selected || (menu && focused && !disabled);
         style.text_color = Some(text);
-        style.icon_color = Some(if selected || focused {
+        style.icon_color = Some(if selected || keyboard_focused {
             text
         } else {
             design::muted_icon_color(theme)
