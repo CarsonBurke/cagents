@@ -100,9 +100,16 @@ struct Draft<'a> {
 
 /// Tells one content of `card`'s composer from another.
 fn composer(workspace: &WorkspaceState, card: CardId) -> String {
+    content(
+        workspace.chat_drafts.get(&card),
+        workspace.chat_draft_attachments.get(&card),
+    )
+}
+
+fn content(text: Option<&String>, attachments: Option<&Vec<crate::chat::Attachment>>) -> String {
     digest(&(
-        workspace.chat_drafts.get(&card).map_or("", String::as_str),
-        (workspace.chat_draft_attachments.get(&card)).map_or(&[][..], Vec::as_slice),
+        text.map_or("", String::as_str),
+        attachments.map_or(&[][..], Vec::as_slice),
     ))
 }
 
@@ -184,7 +191,11 @@ impl FoundDraft {
         stored
     }
 
+    /// What was in the composer, unless the window's store had it.
     fn composer(&self) -> Option<Composer> {
+        if self.saved == Some(content(self.text.as_ref(), self.attachments.as_ref())) {
+            return None;
+        }
         let composer = Composer {
             text: self.text.clone().unwrap_or_default(),
             attachments: self.attachments.clone().unwrap_or_default(),

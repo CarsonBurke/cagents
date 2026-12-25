@@ -31,7 +31,7 @@ const FACETS: &[&str] = &[
 ];
 
 /// Those of them that hold what a person typed and hasn't sent.
-const UNSENT: &[&str] = &[typed::UNSENT];
+const UNSENT: &[&str] = &[chats::DRAFT, chats::KEPT, typed::UNSENT];
 
 /// How much of a text that gave way is kept.
 const ASIDE_BYTES: usize = 1 << 20;

@@ -253,6 +253,14 @@ fn what_an_older_version_left_in_a_composer_wins_if_it_is_newer() {
             window = window.killed(&mut app);
             assert_eq!(window.aside(card).as_deref(), aside);
         }
+        // What was handed over again as the store had it is the store's, and
+        // takes no place aside.
+        window.older(card, "newest");
+        let mut app = window.open();
+        assert_eq!(shown(&app, card).0, "newest");
+        window = window.killed(&mut app);
+        let aside = aside.or((shows == LAST).then_some(LAST));
+        assert_eq!(window.aside(card).as_deref(), aside);
     }
 }
 
