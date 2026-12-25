@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -103,6 +104,7 @@ GH = r"""#!/usr/bin/python3 -I
 import json, os, shutil, subprocess, sys, zlib
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 
 state = Path(os.environ["FAKE_GITHUB"])
 origin = os.environ["FAKE_ORIGIN"]
@@ -1125,6 +1127,32 @@ class PublisherSignatures(unittest.TestCase):
         self.assertIn("sh ./install.sh --version 0.2.4\n", notes)
         self.assertNotIn("--restart-daemon", notes)
         self.assertIn("`cagents daemon upgrade`", notes)
+
+    def test_standalone_editor_notes_run_it_in_place_and_leave_the_home_alone(self):
+        release = self.historical_draft()
+        # A ~/.local/bin kept in a dotfiles folder, as GNU Stow links it.
+        home = self.directory / "home"
+        commands = home / "dotfiles/bin"
+        commands.mkdir(parents=True)
+        (commands / "mine").touch()
+        (home / ".local").mkdir()
+        (home / ".local/bin").symlink_to(commands)
+        downloads = home / "Downloads"
+        downloads.mkdir()
+        shutil.copy2(release / f"ceditor-0.2.4-{TARGET}.tar.gz", downloads)
+
+        notes = self.body("0.2.4")
+        unpack = re.search(r"tar -xzf ceditor-[^`\n]+", notes)
+        self.assertIsNotNone(unpack, notes)
+        result = subprocess.run(["/bin/sh", "-c", unpack[0]], cwd=downloads,
+                                env={"HOME": str(home), "PATH": os.defpath}, text=True,
+                                capture_output=True, timeout=HANG_GUARD)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((home / ".local/bin").is_symlink())
+        self.assertEqual([path.name for path in commands.iterdir()], ["mine"])
+        self.assertEqual([path.name for path in (home / ".local").iterdir()], ["bin"])
+        self.assertIn(f"{unpack[0]}\n./ceditor-0.2.4/bin/ceditor\n", notes)
+        self.assertTrue(os.access(downloads / "ceditor-0.2.4/bin/ceditor", os.X_OK))
 
     def test_v025_release_notes_describe_the_v024_upgrade_by_platform(self):
         self.drafted()

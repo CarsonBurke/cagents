@@ -923,9 +923,18 @@ EOF
     fi
     cat <<EOF
 The Debian package doesn't update in the app or through an APT repository:
-download each newer .deb and install it with apt. The standalone editor archive
-unpacks into \`~/.local\`:
-\`tar -xzf $EDITOR_ARCHIVE --strip-components=1 -C ~/.local\`.
+download each newer .deb and install it with apt.
+
+To use the editor without cagents, download \`$EDITOR_ARCHIVE\`,
+then unpack it and run it in place:
+
+\`\`\`sh
+tar -xzf $EDITOR_ARCHIVE
+./ceditor-$VERSION/bin/ceditor
+\`\`\`
+
+Keep its \`bin\` and \`lib\` directories together. This doesn't update a copy you
+unpacked into \`~/.local\` before.
 
 EOF
     if "$MACOS"; then
