@@ -281,17 +281,28 @@ fn declined(error: &dyn std::fmt::Display) {
 /// The version to go back to, if the running service can be replaced at once.
 fn previous_root(candidate: &InstallLayout) -> Option<PathBuf> {
     let owner = installed_daemon_owner(candidate).ok()??;
+    let served = served_version_root(candidate).ok()?;
+    let selected = locate(&served.join("bin").join(UI_BINARY)).ok()?;
     if owner.version_root == candidate.version_root
-        || installed_version(&owner.version).ok()? < OLDEST_REPLACEABLE
+        || !replaces(
+            &installed_version(&candidate.version).ok()?,
+            &installed_version(&owner.version).ok()?,
+            &installed_version(&selected.version).ok()?,
+        )
     {
         return None;
     }
-    let served = served_version_root(candidate).ok()?;
     Some(if served == candidate.version_root {
         owner.version_root
     } else {
         served
     })
+}
+
+/// Whether `new` may replace the version that runs. While it was fetched,
+/// somebody may have installed a later one.
+fn replaces(new: &Version, running: &Version, selected: &Version) -> bool {
+    *running >= OLDEST_REPLACEABLE && running.max(selected) <= new
 }
 
 fn stop(process: &PinnedProcess) -> Result<(), UpdateError> {
@@ -612,7 +623,8 @@ impl Takeover<'_> {
                     }
                 };
                 invalid(format!(
-                    "{went_wrong}, and {old} didn't start again either. {error}{kept}{windows}"
+                    "{went_wrong}, and {old} didn't start again either. {}{kept}{windows}",
+                    first_line(&error.to_string())
                 ))
             }
         }
@@ -1018,6 +1030,20 @@ mod tests {
         );
         assert_eq!(first_line("The disk is full."), "The disk is full.");
         assert_eq!(first_line(""), "");
+    }
+
+    #[test]
+    fn only_an_older_version_is_replaced() {
+        let version = |text| Version::parse(text).unwrap();
+        let replaces = |new, running, selected| {
+            super::replaces(&version(new), &version(running), &version(selected))
+        };
+        assert!(replaces("0.2.20", "0.2.19", "0.2.19"));
+        assert!(replaces("0.2.20", "0.2.19", "0.2.20"));
+        assert!(replaces("0.2.20", "0.2.20", "0.2.20"));
+        assert!(!replaces("0.2.20", "0.2.18", "0.2.18"));
+        assert!(!replaces("0.2.20", "0.2.21", "0.2.21"));
+        assert!(!replaces("0.2.20", "0.2.19", "0.2.21"));
     }
 
     #[test]
