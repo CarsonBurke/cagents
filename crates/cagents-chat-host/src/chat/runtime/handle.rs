@@ -1694,6 +1694,19 @@ impl Handle {
                 .copied(),
         }
     }
+    /// Whether the provider read `action` as declining pending request
+    /// `request_id` when it asked it, or `None` for a retained helper that
+    /// predates recording declining actions.
+    pub fn answer_declines(&self, request_id: &str, action: &str) -> Option<bool> {
+        match &self.0 {
+            Owner::Local(local) => local.answer_declines(request_id, action),
+            Owner::Remote(remote) => remote
+                .state()
+                .request_declines
+                .get(request_id)
+                .map(|declines| declines.iter().any(|id| id == action)),
+        }
+    }
     pub fn requests(&self) -> Vec<chat::Request> {
         match &self.0 {
             Owner::Local(local) => local.requests(),

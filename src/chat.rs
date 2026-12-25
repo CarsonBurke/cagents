@@ -1392,6 +1392,13 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub request_readings: std::collections::BTreeMap<String, RequestReading>,
+    /// Action IDs the provider reads as declining each pending request, by
+    /// request ID, kept by the conversation that reads them; absent when no
+    /// recording is available (such as from a retained helper that predates
+    /// it).
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub request_declines: std::collections::BTreeMap<String, Vec<String>>,
     pub capabilities: Capabilities,
     pub models: Vec<Model>,
     pub selected_model: Option<String>,
@@ -2997,6 +3004,10 @@ pub const REVIEW_LATE: &str = "The reviewer's answer reached the session too lat
 /// Why an answer that isn't the person's own was refused: its request is
 /// theirs alone; see [`Request::only_a_person_answers`].
 pub const PERSON_ONLY: &str = "Only a person can answer this request";
+/// Why a decline-only answer was refused: its action does not turn the pending
+/// request down, or the request is no longer pending.
+pub const SETTLED_RUN_DECLINE_ONLY: &str =
+    "A settled run may only decline a current pending request";
 
 impl ReviewedAnswer {
     /// Whether the answer, if any, answers `expected` and nothing else.
