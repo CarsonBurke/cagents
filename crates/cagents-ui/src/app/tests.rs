@@ -15283,10 +15283,10 @@ fn a_stash_or_an_operation_s_step_says_what_became_of_it() {
         let id = app.begin_mutation(&key, kind, None).unwrap();
         let refusal = MutationReport::worker_failed(operation, "fixture refusal");
         source_control_mutated(&mut app, &key, id, Some(refusal), false);
-        assert_ne!(notice(&app), Some(said), "it did not");
+        assert_ne!(latest_notice(&app).message.as_str(), said, "it did not");
         let id = app.begin_mutation(&key, kind, None).unwrap();
         source_control_mutated(&mut app, &key, id, None, false);
-        assert_eq!(notice(&app), Some(said));
+        assert_eq!(latest_notice(&app).message.as_str(), said);
     }
 }
 
@@ -15316,7 +15316,7 @@ fn aborting_says_which_operation_ended() {
         let id = app.begin_mutation(&key, MutationKind::Abort, None).unwrap();
         app.sidebar_model.source_control.as_mut().unwrap().operation = None;
         source_control_mutated(&mut app, &key, id, None, false);
-        assert_eq!(notice(&app), Some(said));
+        assert_eq!(latest_notice(&app).message.as_str(), said);
     }
 }
 
