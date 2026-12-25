@@ -2306,6 +2306,49 @@ fn a_stopped_turn_holds_its_queue_until_the_reader_starts_it() {
     assert_eq!(prompt_texts(next), ["one", "three"]);
 }
 
+/// A command, however it ends, is no answer to what waits for the reader. A
+/// message they send behind it, or one they move ahead, is.
+#[test]
+fn a_command_leaves_what_a_stop_left_waiting() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    let ids = parked(&mut acp, &["one", "two"]);
+    let command = |acp: &mut Acp| {
+        let step = acp
+            .command(Command::Slash {
+                command: "/compact".into(),
+            })
+            .unwrap();
+        only_write(&step).clone()
+    };
+    for stop_reason in ["end_turn", "refusal"] {
+        let compact = command(&mut acp);
+        assert_eq!(prompt_texts(&compact), ["/compact"]);
+        let step = acp
+            .receive(reply(&compact, json!({"stopReason": stop_reason})))
+            .unwrap();
+        assert!(finished(&step).is_some());
+        assert!(!acp.queued_turn_pending());
+        assert_eq!(queue_texts(&acp), ["one", "two"]);
+    }
+
+    let compact = command(&mut acp);
+    acp.command(Command::StartQueued { id: ids[1].clone() })
+        .unwrap();
+    acp.receive(reply(&compact, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(acp.queued_turn_pending());
+
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    parked(&mut acp, &["one"]);
+    let compact = command(&mut acp);
+    acp.command(send("two", PromptMode::Queue)).unwrap();
+    acp.receive(reply(&compact, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(acp.queued_turn_pending());
+}
+
 /// The reader's next message lets what a Stop held go, also when they write
 /// it before the turn has stopped. Until then the queue says it doesn't wait
 /// for them, and a second Stop takes that back.
