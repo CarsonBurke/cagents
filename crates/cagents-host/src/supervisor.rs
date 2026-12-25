@@ -138,6 +138,10 @@ struct Word {
     /// While on trial: everything the one before it had in hand goes on.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     healthy: bool,
+    /// While on trial and healthy: finish the trial now so this version can be
+    /// selected before moving on to another one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    keep_now: bool,
     /// While on trial: something doesn't.
     #[serde(skip_serializing_if = "Option::is_none")]
     unwell: Option<Unwell>,
@@ -1322,6 +1326,9 @@ impl Service {
                         self.served = Some(Instant::now());
                         deadline = Instant::now() + trial();
                     }
+                    if word.keep_now && healthy {
+                        break;
+                    }
                     if word.replace.is_some() {
                         // It asks its own supervisor again once it is kept.
                         if healthy {
@@ -1848,9 +1855,15 @@ struct LineState {
     unfit: Option<Unfit>,
     /// The same, while it isn't clear whether that was its fault.
     doubted: Option<Unfit>,
+    /// A version that was excused from doubt, so a put-off retry still marks it
+    /// as tried again rather than looping forever.
+    excused: Option<PathBuf>,
     /// Asked for while this daemon is on trial. Its turn comes once this one is
     /// healthy.
     after_trial: Option<PathBuf>,
+    /// Somebody wants this version selected as soon as it is healthy, rather
+    /// than waiting for the rest of its trial minute.
+    keep_after_trial: bool,
     /// While this daemon is on trial.
     trial: Option<Trial>,
     /// Those before this one that ended soon, until it has lived longer.
@@ -1936,6 +1949,7 @@ impl LineState {
     }
 
     fn want(&mut self, replace: Replace) {
+        self.keep_after_trial = false;
         if !self.supervised {
             self.unfit = Some(Unfit {
                 program: replace.program,
@@ -1961,6 +1975,9 @@ impl LineState {
         };
         if matches!(trial.found, Some(Found::Unwell(_))) {
             return true;
+        }
+        if matches!(found, Found::Unwell(_)) {
+            self.keep_after_trial = false;
         }
         if let Some(channel) = &self.channel
             && let Err(error) = channel.say(&found.word())
@@ -2024,6 +2041,7 @@ impl Line {
             return Err(CantReplace::Unsupervised);
         }
         if state.trial.as_ref().is_some_and(|own| !own.is_healthy()) {
+            state.keep_after_trial = false;
             state.after_trial = Some(program);
             self.say_so();
             return Ok(());
@@ -2036,12 +2054,34 @@ impl Line {
             };
         }
         state.unfit = None;
-        state.want(Replace {
-            program,
-            again: false,
-        });
+        let again = state.excused.as_deref() == Some(program.as_path());
+        state.want(Replace { program, again });
         self.say_so();
         Ok(())
+    }
+
+    /// Ends the trial early once this version is healthy so it becomes the
+    /// selected version right away, for a second update pressed during the
+    /// first minute.
+    pub(crate) fn keep_now(&self) {
+        let mut state = self.lock();
+        if state.underway().is_some() || state.after_trial.is_some() {
+            return;
+        }
+        let Some(trial) = &state.trial else {
+            return;
+        };
+        if matches!(trial.found, Some(Found::Unwell(_))) {
+            return;
+        }
+        let healthy = trial.is_healthy();
+        state.keep_after_trial = true;
+        if healthy && let Some(channel) = &state.channel {
+            let _ = channel.say(&Word {
+                keep_now: true,
+                ..Word::default()
+            });
+        }
     }
 
     /// The program that is to take this daemon's place.
@@ -2087,6 +2127,7 @@ impl Line {
     fn follow(&self, go: &Go) {
         let mut state = self.change();
         state.supervised = true;
+        state.excused = None;
         state.deaths = (go.deaths >= TOLD_FROM).then(|| Dying {
             times: go.deaths,
             until: Instant::now() + SOON,
@@ -2101,6 +2142,7 @@ impl Line {
         }
         state.instead = go.instead.clone();
         state.unselected = go.unselected;
+        state.keep_after_trial = false;
         state.trial = go.trial.clone().map(|before| Trial {
             before,
             found: None,
@@ -2111,13 +2153,21 @@ impl Line {
     pub(crate) fn healthy(&self) {
         let mut state = self.change();
         state.find(Found::Healthy);
-        if state.trial.as_ref().is_some_and(Trial::is_healthy)
-            && let Some(program) = state.after_trial.take()
-        {
-            state.want(Replace {
-                program,
-                again: false,
-            });
+        if state.trial.as_ref().is_some_and(Trial::is_healthy) {
+            if let Some(program) = state.after_trial.take() {
+                state.want(Replace {
+                    program,
+                    again: false,
+                });
+            } else if state.keep_after_trial
+                && state.underway().is_none()
+                && let Some(channel) = &state.channel
+            {
+                let _ = channel.say(&Word {
+                    keep_now: true,
+                    ..Word::default()
+                });
+            }
         }
     }
 
@@ -2145,6 +2195,7 @@ impl Line {
             %reason,
             "the other version wasn't at fault, so it is tried again"
         );
+        state.excused = Some(program.clone());
         state.want(Replace {
             program,
             again: true,
@@ -2156,6 +2207,8 @@ impl Line {
         let mut state = self.change();
         state.instead = None;
         state.trial = None;
+        state.excused = None;
+        state.keep_after_trial = false;
         state.unselected = true;
     }
 
@@ -2201,6 +2254,8 @@ impl Line {
     fn stay_alone(&self) {
         let mut state = self.change();
         state.supervised = false;
+        state.excused = None;
+        state.keep_after_trial = false;
         let wanted = state.wanted.take().map(|replace| replace.program);
         if let Some(program) = state.after_trial.take().or(wanted) {
             state.unfit = Some(Unfit {
@@ -2242,6 +2297,15 @@ impl Line {
                 ..Word::default()
             })?;
         }
+        if state.keep_after_trial
+            && state.underway().is_none()
+            && state.trial.as_ref().is_some_and(Trial::is_healthy)
+        {
+            own.say(&Word {
+                keep_now: true,
+                ..Word::default()
+            })?;
+        }
         state.channel = Some(own);
         Ok(())
     }
@@ -2254,6 +2318,7 @@ impl Line {
         let mut state = self.change();
         if let Some(Replace { program, .. }) = state.wanted.take() {
             tracing::warn!(program = %program.display(), %reason, "another version doesn't take this daemon's place");
+            state.excused = None;
             state.unfit = Some(Unfit { program, reason });
         }
     }
@@ -2287,6 +2352,10 @@ impl Line {
 
     pub(crate) fn has_no_supervisor(&self) {
         self.stay_alone();
+    }
+
+    pub(crate) fn keep_requested(&self) -> bool {
+        self.lock().keep_after_trial
     }
 }
 
@@ -2851,6 +2920,21 @@ mod tests {
             }
         );
 
+        // If that retry is put off (e.g. an installer held the fence), asking
+        // for the same version again still carries `again: true` so it cannot
+        // loop indefinitely.
+        line.put_off();
+        assert_eq!(line.wanted(), None);
+        assert_eq!(line.replace("/versions/two/bin/cagentsd".into()), Ok(()));
+        let retried = heard_first(&line).unwrap().replace.unwrap();
+        assert_eq!(
+            retried,
+            Replace {
+                program: "/versions/two/bin/cagentsd".into(),
+                again: true,
+            }
+        );
+
         let line = back(true);
         assert_eq!(line.wanted(), None);
         assert!(line.unfit().is_some());
@@ -2905,6 +2989,113 @@ mod tests {
         line.kept();
         assert_eq!(line.serving(&[]).instead, None);
         assert_eq!(line.trouble(), None);
+    }
+
+    #[test]
+    fn keep_now_ends_trial_as_soon_as_the_service_is_healthy() {
+        let line = Line::default();
+        line.follow(&on_trial());
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        // Before healthy, keep_now waits for healthy rather than sending early.
+        line.keep_now();
+        let supervisor = Channel(supervisor);
+        line.healthy();
+        assert!(supervisor.receive().unwrap().0.healthy);
+        assert!(supervisor.receive().unwrap().0.keep_now);
+
+        // A new supervisor that takes over hears keep_now too.
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        line.end();
+        let supervisor = Channel(supervisor);
+        assert!(supervisor.receive().unwrap().0.healthy);
+        assert!(supervisor.receive().unwrap().0.keep_now);
+
+        // Once kept, keep_now is cleared.
+        line.kept();
+        assert!(heard_first(&line).is_none());
+    }
+
+    #[test]
+    fn keep_now_and_replace_back_never_promote_rejected_version() {
+        let before = PathBuf::from("/versions/one/bin/cagentsd");
+
+        // Order 1a: keep_now before replace while still proving.
+        let line = Line::default();
+        line.follow(&on_trial());
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        line.keep_now();
+        assert!(line.keep_requested());
+        assert_eq!(line.replace(before.clone()), Ok(()));
+        assert!(!line.keep_requested());
+        line.healthy();
+        let supervisor = Channel(supervisor);
+        assert!(supervisor.receive().unwrap().0.healthy);
+        let next = supervisor.receive().unwrap().0;
+        assert!(!next.keep_now);
+        assert_eq!(next.replace.unwrap().program, before);
+        // Reconnecting a supervisor must not replay keep_now either.
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        line.end();
+        let supervisor = Channel(supervisor);
+        assert!(supervisor.receive().unwrap().0.healthy);
+        let replayed = supervisor.receive().unwrap().0;
+        assert!(!replayed.keep_now);
+        assert_eq!(replayed.replace.unwrap().program, before);
+        assert!(supervisor.receive().is_err());
+
+        // Order 1b: keep_now after healthy, then replace(before) clears it.
+        let line = Line::default();
+        line.follow(&on_trial());
+        line.healthy();
+        line.keep_now();
+        assert!(line.keep_requested());
+        assert_eq!(line.replace(before.clone()), Ok(()));
+        assert!(!line.keep_requested());
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        line.end();
+        let supervisor = Channel(supervisor);
+        assert!(supervisor.receive().unwrap().0.healthy);
+        let replayed = supervisor.receive().unwrap().0;
+        assert!(!replayed.keep_now);
+        assert_eq!(replayed.replace.unwrap().program, before);
+        assert!(supervisor.receive().is_err());
+
+        // Order 2a: replace(before) before keep_now while still proving.
+        let line = Line::default();
+        line.follow(&on_trial());
+        assert_eq!(line.replace(before.clone()), Ok(()));
+        line.keep_now();
+        assert!(!line.keep_requested());
+
+        // Order 2b: replace(before) before keep_now while healthy.
+        let line = Line::default();
+        line.follow(&on_trial());
+        line.healthy();
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        let supervisor = Channel(supervisor);
+        assert!(supervisor.receive().unwrap().0.healthy);
+        assert_eq!(line.replace(before.clone()), Ok(()));
+        assert_eq!(
+            supervisor.receive().unwrap().0.replace.unwrap().program,
+            before
+        );
+        line.keep_now();
+        assert!(!line.keep_requested());
+        line.end();
+        assert!(supervisor.receive().is_err());
+
+        // Unwell trial ignores keep_now too.
+        let line = Line::default();
+        line.follow(&on_trial());
+        line.unwell("a window crashed".into());
+        line.keep_now();
+        assert!(!line.keep_requested());
     }
 
     #[test]

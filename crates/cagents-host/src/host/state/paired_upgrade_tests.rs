@@ -1042,6 +1042,7 @@ fn run_effective_holder(failed_native: bool) {
         execution_environment: None,
         execution_recipe: Some(effective.clone()),
         archived_history: None,
+        launched_ceiling: None,
     };
     let refused = TerminalHandle::spawn(
         issued.clone(),

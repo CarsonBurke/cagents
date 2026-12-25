@@ -11095,6 +11095,69 @@ fn antigravity_routes_a_fresh_draft_and_keeps_an_existing_chat_on_its_home() {
     assert_eq!(original_chat.attachments, [attachment]);
 }
 
+/// Antigravity counts some models' quota apart, and its chat can't move, so
+/// one model's refusal doesn't keep a message from the model chosen next.
+#[test]
+fn a_limited_antigravity_chat_sends_to_the_model_chosen_next() {
+    let provider = Provider::Antigravity;
+    let (mut app, card, target, handle) = history_app_for(provider);
+    let alternate = app.account_ui.add_managed_fixture(provider, 105);
+    let now = crate::chat::now_ms().unwrap();
+    let ticket = app.account_ui.begin_probe_for_test(
+        &alternate,
+        crate::account::schedule::Trigger::Focus,
+        now,
+    );
+    drop(
+        app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+            ticket.answered(
+                account::probe::Outcome::Answered {
+                    identity: None,
+                    catalog: None,
+                    snapshot: Box::new(account::UsageSnapshot::state(
+                        account::UsageStatus::Ok,
+                        "",
+                        now,
+                    )),
+                },
+                false,
+            ),
+        ))),
+    );
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.models = vec![fixture_model("gemini", &[]), fixture_model("claude", &[])];
+        snapshot.selected_model = Some("gemini".into());
+    });
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime
+        .session
+        .launch
+        .recipe
+        .environment
+        .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+    drop(app.handle_chat_ui(Action::Model(target, "claude".into())));
+    settle(&mut app, card, Ok(()));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.selected_model = Some("claude".into());
+    });
+    write(&mut app, card, "Carry on");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.usage_limit = Some(crate::agent_execution::directory::UsageLimit {
+        summary: "Antigravity weekly limit reached".into(),
+        reset: None,
+        resets_at: i64::try_from(now / 1000 + 3600).ok(),
+    });
+    assert!(runtime.reported_account_limit());
+    assert!(runtime.commands.is_idle(), "nothing else holds the message");
+    assert!(app.account_to_leave(chat_runtime(&app, card)).is_none());
+
+    submit(&mut app, card);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), None);
+    assert!(!runtime.commands.is_idle(), "the message is on its way");
+    assert!(runtime.composer.text().trim().is_empty());
+}
+
 pub(super) fn report_codex_quota(app: &mut Cagents, id: &account::AccountId, allowed: bool) {
     let now = crate::chat::now_ms().unwrap();
     let ticket = app
@@ -12935,6 +12998,12 @@ pub(super) fn scrolled(
     let history_layout = app.chat_runtime(target).map(Runtime::history_layout);
     let scroll = scroll.with_history_layout(history_layout);
     drop(app.handle_chat_ui(Action::Scrolled(target, None, scroll, page)));
+}
+
+/// The reader scrolls the chat at `target` up.
+pub(in crate::app) fn scroll_up(app: &mut Cagents, target: Target) {
+    let scroll = view::Scroll::new(100.0, 25_000.0, 600.0);
+    scrolled(app, target, scroll, Some(view::Page::Earlier));
 }
 
 /// Publishes `handle`'s snapshot one generation on, after `edit`.
@@ -23317,6 +23386,78 @@ fn a_missing_folder_is_named_with_the_way_to_continue() {
         );
         assert!(!app.chat_takes_resume(card));
     }
+}
+
+/// A conversation the update stopped before its provider named it has nothing
+/// for Resume chat to start, so its tab offers the new chat it tells of, with
+/// the unsent message, and follows one started in another window.
+#[test]
+fn a_chat_stopped_before_it_was_recorded_offers_a_new_one() {
+    let reading = || {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let mut source = reading_saved_history(&mut app, card);
+        source.launch.session_id = None;
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+        chat_runtime_mut(&mut app, card).session = source.clone();
+        read_only_because(
+            &mut app,
+            card,
+            &source,
+            crate::upgrade::floor::default_limitation(&source),
+        );
+        write(&mut app, card, "Keep this unsent");
+        (app, card, source)
+    };
+    let (mut app, card, source) = reading();
+    assert!(app.chat_offers_fresh_conversation(card));
+    assert!(!app.chat_takes_resume(card));
+    let runtime = chat_runtime(&app, card);
+    let offer = runtime.stopped(false, false);
+    assert!(
+        offer
+            .guidance
+            .ends_with(blocked_recovery::UNRECORDED_FRESH_TRADEOFF),
+        "{offer:?}"
+    );
+    assert_eq!(
+        offer.primary,
+        Some(("Start a new chat", stopped::Press::StartFresh, true))
+    );
+    assert_eq!(
+        offer.secondary,
+        Some(("Close", stopped::Press::Close, true))
+    );
+    assert_eq!(
+        runtime.way_back("send", true).as_deref(),
+        Some("Press Start a new chat above, then send.")
+    );
+    assert_eq!(runtime.way_back("send", false), None);
+    let draft = source.fresh_start().unwrap();
+    assert!(draft.is_unstarted());
+    assert!(!app.chat_shows_replaced_conversation(card, &source));
+    assert!(app.chat_shows_replaced_conversation(card, &draft));
+
+    drop(app.handle_chat_ui(Action::StartFresh(card)));
+    assert!(matches!(
+        app.chat_ui.phases.get(&card),
+        Some(Phase::Closing { restart: Some(restart), .. }) if *restart == draft
+    ));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim_end(),
+        "Keep this unsent"
+    );
+
+    let (mut app, card, _) = reading();
+    app.release_replaced_conversation(card, true);
+    assert_eq!(app.chat_ui.drafts[&card].trim_end(), "Keep this unsent");
+    assert_eq!(
+        app.status.as_ref().unwrap().message,
+        format!(
+            "{} {}",
+            blocked_recovery::UNRECORDED_REPLACED_ELSEWHERE,
+            blocked_recovery::REPLACED_KEEPS_MESSAGE
+        )
+    );
 }
 
 /// Resume pressed with the folder still gone changes nothing on the card, so
