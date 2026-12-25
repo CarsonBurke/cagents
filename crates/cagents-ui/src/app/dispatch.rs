@@ -1847,7 +1847,7 @@ impl Cagents {
                 // Something may have begun since the question was asked.
                 if let Some(reason) = self.window_update_blocker() {
                     self.status = Some(TransientNotice::warning(Raised::Asked, reason));
-                    return Task::none();
+                    return self.focus_after_dialog();
                 }
                 self.give_up_unsent_changes(LeavingBy::Update);
                 self.update_update_ui(update)
