@@ -306,6 +306,7 @@ fn a_failed_update_stays_offered_for_another_try() {
     let _ = app.update_device_update(Action::Finished(Err(Failure {
         error: "ssh: connection refused".into(),
         report: None,
+        unsettled: None,
     })));
     assert!(matches!(
         &app.device_update_ui.run,
@@ -316,6 +317,61 @@ fn a_failed_update_stays_offered_for_another_try() {
     // A result with no update running changes nothing.
     let _ = app.update_device_update(Action::Finished(Ok(success())));
     assert!(app.device_update_ui.offer.is_some());
+}
+
+/// What the CLI says when it can't tell how the update ended is kept apart
+/// from a failure, and trying again looks for that update, starting none.
+#[test]
+fn an_update_whose_end_is_unknown_is_looked_for_rather_than_sent_again() {
+    let output = r#"{"ok":false,"error":{"kind":"device_update_unsettled","message":"Lost the connection to rr.","details":{"lost":true,"before":"earlier"}}}"#;
+    let failure = outcome(false, output, vec!["client_loop: Broken pipe".into()]).unwrap_err();
+    let lost = Unsettled {
+        lost: true,
+        before: Some("earlier".into()),
+    };
+    assert_eq!(failure.unsettled.as_ref(), Some(&lost));
+    assert_eq!(
+        update_arguments("rr", Some(&lost)),
+        [
+            "--json", "device", "update", "rr", "--follow", "--before", "earlier"
+        ]
+    );
+    let another = output.replace(r#"true,"before":"earlier""#, r#"false,"before":null"#);
+    let another = outcome(false, &another, Vec::new())
+        .unwrap_err()
+        .unsettled
+        .unwrap();
+    assert_eq!(
+        update_arguments("rr", Some(&another)),
+        ["--json", "device", "update", "rr", "--follow"]
+    );
+    assert_eq!(
+        update_arguments("rr", None),
+        ["--json", "device", "update", "rr", "--yes"]
+    );
+    // An ordinary failure is one, and sends again.
+    let refused = outcome(
+        false,
+        r#"{"ok":false,"error":{"kind":"device","message":"no space left"}}"#,
+        Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(refused.unsettled, None);
+
+    let mut app = app();
+    offer(&mut app, "rr", Need::Update(None));
+    running(&mut app, "rr", Need::Update(None));
+    let _ = app.update_device_update(Action::Finished(Err(failure)));
+    let unsettled = |app: &Cagents| {
+        app.device_update_ui
+            .run
+            .as_ref()
+            .and_then(|run| run.status.unsettled().cloned())
+    };
+    assert_eq!(unsettled(&app), Some(lost));
+    assert!(app.device_update_banner().is_some());
+    let _ = app.update_device_update(Action::Finished(Ok(success())));
+    assert!(app.device_update_ui.offer.is_some(), "it isn't running now");
 }
 
 #[test]
