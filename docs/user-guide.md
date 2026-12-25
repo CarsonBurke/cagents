@@ -1463,6 +1463,10 @@ selection, pane widths, inspector and scroll positions. Every window shows the s
 chats and terminals, so typing in one, or ending it, shows in all of them. Closing
 a window leaves them running.
 
+Web pages show in one window at a time, the first to open one. A browser tab in
+another window says so, keeps its page, and offers to open it in your system
+browser; once the first window is closed, **Retry** shows it.
+
 ## Scheduled automations
 
 Open **Automations** from the clock button at the top of the sidebar. Choose

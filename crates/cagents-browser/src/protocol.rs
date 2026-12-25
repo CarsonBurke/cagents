@@ -1300,6 +1300,9 @@ pub enum Event {
         pane: Option<PaneId>,
         message: String,
     },
+    /// Sent instead of [`Event::Ready`], before the host exits: another host
+    /// runs with this one's profile, which Chromium allows only one process.
+    ProfileInUse,
     /// The answer to [`Request::Snapshot`] `job`.
     Snapshot {
         job: u64,
@@ -1594,6 +1597,7 @@ impl Event {
             | Self::FrameMode { .. }
             | Self::FrameCheck { .. }
             | Self::Pong { .. }
+            | Self::ProfileInUse
             | Self::Snapshot { .. }
             | Self::CookiesImported { .. }
             | Self::OfferImport { .. }
