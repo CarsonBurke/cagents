@@ -4218,6 +4218,61 @@ fn the_newest_messages_are_read_after_the_helper_ended_with_its_window_elsewhere
         }
     }
 }
+/// A phone that followed the conversation is shown its result, wherever a
+/// window on the computer was or goes.
+#[test]
+fn a_reader_with_a_window_of_its_own_is_shown_the_end_of_an_ended_conversation() {
+    use chat::{find::Earlier, own_window::Scope};
+    let read = |served: &ServedHelper, ask: &chat::own_window::Ask| {
+        let (scope, response) = served.actor.own_window(ask).unwrap();
+        let crate::terminal_ipc::ServerResponse::ChatSnapshot {
+            snapshot: Some(snapshot),
+            ..
+        } = response.decode().unwrap()
+        else {
+            panic!("the window is whole");
+        };
+        (scope, snapshot)
+    };
+    for published in [true, false] {
+        let served = helper_shown_elsewhere();
+        let (last, newest) = {
+            let fixture = served.fixture.lock().unwrap();
+            fixture.server.actor.close().unwrap();
+            fixture.server.final_windows().unwrap()
+        };
+        let left = last.items.clone();
+        served
+            .actor
+            .publish_closed_inner(last, newest.filter(|_| published), None);
+        let mut ask = own_window(served.actor.0.source.id, 256);
+        // It had gone back as far as one reply holds.
+        ask.before = Some("message-172".into());
+        let (scope, shown) = read(&served, &ask);
+        if !published {
+            assert_eq!(scope, Scope::SharedOnly);
+            assert_eq!(shown.items, left);
+            continue;
+        }
+        let own = Scope::Own {
+            full: false,
+            earlier: Earlier::NeedsResume,
+        };
+        assert_eq!(scope, own);
+        assert_eq!(shown.items.last().unwrap().id, "message-299");
+        assert!(shown.exited && shown.has_earlier && !shown.has_later);
+
+        served.actor.submit(None, Command::Refresh).unwrap();
+        served
+            .actor
+            .submit(None, Command::Seek { index: 50 })
+            .unwrap();
+        assert_eq!(served.actor.snapshot(None).unwrap().items, left);
+        let (scope, moved) = read(&served, &ask);
+        assert_eq!(scope, own);
+        assert_eq!(moved.items, shown.items);
+    }
+}
 /// At the end already, the window its readers share is published alone.
 #[test]
 fn a_helper_that_ended_at_the_newest_messages_publishes_them_once() {

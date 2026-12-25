@@ -2,6 +2,7 @@
 //! encodes and the daemon relays as bytes, and the changed files panel.
 use super::*;
 use crate::agent_execution::mailbox::ReceiptLookup;
+use crate::chat::find::Earlier;
 use crate::chat::own_window::{Ask, Scope};
 use crate::chat::runtime::{ReadFailure, ReceiptRetries};
 use crate::terminal_ipc::{PreparedResponse, ServerResponse};
@@ -82,8 +83,9 @@ impl RemoteActor {
         })
         .map(|(_, response)| response)
     }
-    /// What `ask` wants to be shown. A helper that predates the read, or has
-    /// ended, gives the window its readers share, wherever that is.
+    /// What `ask` wants to be shown. A helper that ended leaves its newest
+    /// messages for it. One that predates the read, or left none, gives the
+    /// window its readers share, wherever that is.
     pub(in crate::chat::runtime) fn own_window(
         &self,
         ask: &Ask,
@@ -363,6 +365,21 @@ impl RemoteActor {
         ask: &Ask,
         deadline: Instant,
     ) -> Result<Result<(Scope, PreparedResponse), String>, String> {
+        // Of a reader's own, so that it stays where it is as those who share
+        // the other window go through what the helper left.
+        if let Some(newest) = self.final_newest() {
+            let scope = Scope::Own {
+                full: false,
+                earlier: if newest.has_earlier {
+                    Earlier::NeedsResume
+                } else {
+                    Earlier::None
+                },
+            };
+            return Ok(self
+                .final_presentation(&newest, ask.chat, None)
+                .map(|response| (scope, response)));
+        }
         let ended = self
             .0
             .final_snapshot
@@ -415,6 +432,25 @@ impl RemoteActor {
             }
         }
     }
+    /// A read of `snapshot`, which the helper left as it ended.
+    fn final_presentation(
+        &self,
+        snapshot: &Snapshot,
+        id: crate::model::TerminalId,
+        after: Option<u64>,
+    ) -> Result<PreparedResponse, String> {
+        if id != self.0.source.id {
+            return Err("Retained presentation names another chat".into());
+        }
+        if let Some(loss) = &self.state().continuity_loss {
+            return Err(loss.reason.clone());
+        }
+        Ok(ServerResponse::ChatSnapshot {
+            chat_id: id,
+            snapshot: (after != Some(snapshot.generation)).then(|| snapshot.clone()),
+        }
+        .into())
+    }
     /// One read within `deadline`. The outer error means the exchange
     /// failed; the inner one is the helper's refusal.
     fn presentation_until(
@@ -432,17 +468,7 @@ impl RemoteActor {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         if let Some(snapshot) = final_snapshot {
-            if id != self.0.source.id {
-                return Ok(Err("Retained presentation names another chat".into()));
-            }
-            if let Some(loss) = &self.state().continuity_loss {
-                return Ok(Err(loss.reason.clone()));
-            }
-            return Ok(Ok(ServerResponse::ChatSnapshot {
-                chat_id: id,
-                snapshot: (after != Some(snapshot.generation)).then(|| snapshot.as_ref().clone()),
-            }
-            .into()));
+            return Ok(self.final_presentation(&snapshot, id, after));
         }
         let binary = if let Some(binary) = self.0.binary_codec.get() {
             *binary
