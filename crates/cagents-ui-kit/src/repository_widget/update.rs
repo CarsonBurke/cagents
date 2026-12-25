@@ -255,11 +255,7 @@ impl RepositoryRuntime {
                 // either: no rebuild, no assignment to `files`, no repaint.
                 // A comparison that could not be named again last time, for
                 // a save or a choice in progress, gets another chance.
-                let rebase = self.refresh_head_basis(identity.card);
-                if self.search_failed() {
-                    return Task::batch([rebase, self.refresh_selected_status(identity.card)]);
-                }
-                rebase
+                self.recheck_change(identity.card)
             }
             RepositoryAction::FilesLoaded { identity, result } => {
                 if !self.accepts_file_list(&identity) || identity.path != Path::new(".") {
@@ -314,7 +310,7 @@ impl RepositoryRuntime {
                     self.drop_mutable_diffs();
                 }
                 let refresh_selected =
-                    (self.mutation_refresh_pending || background_changed || self.search_failed())
+                    (self.mutation_refresh_pending || background_changed || self.search_due())
                         && result.is_ok();
                 self.files = result.map_or_else(FileListState::Failed, FileListState::Ready);
                 let rebase = self.refresh_head_basis(identity.card);

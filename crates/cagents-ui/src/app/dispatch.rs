@@ -3536,21 +3536,19 @@ impl Cagents {
                 let changed = match result {
                     Ok(None) => {
                         if let Some(source) = self.sidebar_model.source_control.as_mut() {
-                            source.set_reloading(false);
+                            source.read_unchanged(None);
                         }
-                        false
+                        Some(false)
                     }
                     Ok(Some(source)) => {
                         self.sidebar_model.source_control = Some(*source);
-                        true
+                        Some(true)
                     }
                     Err(error) => {
-                        let source = SourceControlModel::failed_folder(key, error);
-                        let changed = self.sidebar_model.source_control.as_ref() != Some(&source);
-                        if changed {
-                            self.sidebar_model.source_control = Some(source);
+                        if let Some(source) = self.sidebar_model.source_control.as_mut() {
+                            source.read_failed(error);
                         }
-                        changed
+                        None
                     }
                 };
                 self.device_folder_read(changed)
@@ -3578,7 +3576,14 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
+                let stashed = self.stash_after_read(&read);
+                Task::batch([
+                    loaded,
+                    found,
+                    stashes,
+                    stashed,
+                    self.review_read_changes(&read),
+                ])
             }
             Message::SecondarySourceControlLoaded {
                 key,
@@ -3603,7 +3608,14 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
+                let stashed = self.stash_after_read(&read);
+                Task::batch([
+                    loaded,
+                    found,
+                    stashes,
+                    stashed,
+                    self.review_read_changes(&read),
+                ])
             }
             Message::SecondaryDirectoryFilesLoaded {
                 key,

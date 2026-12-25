@@ -2840,6 +2840,15 @@ fn comment_count(count: u64) -> String {
     }
 }
 
+/// "3 comments, 1 unresolved thread": what a changed file's count stands for.
+pub(super) fn discussion_label(comments: usize, unresolved: usize) -> String {
+    let threads = match unresolved {
+        1 => "1 unresolved thread".to_owned(),
+        count => format!("{count} unresolved threads"),
+    };
+    format!("{}, {threads}", comment_count(comments as u64))
+}
+
 /// One review verdict: a radio mark, its name, and what it tells the author.
 fn event_choice<'a>(
     event: ReviewEvent,
