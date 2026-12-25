@@ -111,6 +111,12 @@ impl KeyboardPlace {
     pub fn in_field(self) -> bool {
         matches!(self, Self::SidebarField | Self::InspectorField)
     }
+
+    /// Whether a control in a pane's inspector has the keyboard.
+    #[must_use]
+    pub fn in_inspector(self) -> bool {
+        matches!(self, Self::InspectorField | Self::InspectorControl)
+    }
 }
 
 static SIDEBAR: LazyLock<Id> = LazyLock::new(|| Id::new("keyboard-place.sidebar"));
@@ -227,8 +233,55 @@ impl Operation for FindKeyboard {
     }
 }
 
+/// Finds whether a control outside every pane has the keyboard.
+#[derive(Default)]
+struct FindOutsidePanes {
+    /// Whether the next traversal enters a pane, and whether one is being
+    /// walked.
+    entering: bool,
+    within: bool,
+    outside: bool,
+}
+
+impl Operation for FindOutsidePanes {
+    fn container(&mut self, id: Option<&Id>, _bounds: Rectangle) {
+        self.entering = id.is_some_and(|id| {
+            matches!(&id.0, Internal::Custom(_, name)
+                if name.starts_with(crate::workspace_widget::CARD_ID))
+        });
+    }
+
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        let around = self.within;
+        self.within |= std::mem::take(&mut self.entering);
+        operate(self);
+        self.within = around;
+    }
+
+    fn focusable(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        self.outside |= !self.within && state.is_focused();
+    }
+}
+
+/// Whether `event` presses Escape.
+fn is_escape(event: &keyboard::Event) -> bool {
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            ..
+        }
+    )
+}
+
 /// Finds the control that has the keyboard, if it has an [`Id`] to give the
-/// keyboard back by.
+/// keyboard back by. Text pressed to select it is none: given the keyboard, it
+/// would draw a ring that nobody on the pointer asked for.
 #[derive(Default)]
 struct Held(Option<Id>);
 
@@ -243,7 +296,7 @@ impl Operation for Held {
         _bounds: Rectangle,
         state: &mut dyn operation::Focusable,
     ) {
-        if self.0.is_none() && state.is_focused() {
+        if self.0.is_none() && state.is_focused() && state.is_control() {
             self.0 = id.cloned();
         }
     }
@@ -361,8 +414,8 @@ struct Sample {
     /// Window positions of the two latest pointer samples.
     previous: Option<Point>,
     current: Option<Point>,
-    /// When a key or a mouse button was last pressed, or an input method
-    /// last changed what it is composing.
+    /// When a key, a mouse button or a finger was last pressed, or an input
+    /// method last changed what it is composing.
     pressed: Option<Instant>,
     /// Whether an input method holds uncommitted text, which moving keyboard
     /// focus would take out from under the person writing it.
@@ -372,6 +425,8 @@ struct Sample {
     /// Where an overlay that let that press through had the keyboard, until
     /// the content beneath gets it.
     in_overlay: Option<KeyboardPlace>,
+    /// Whether the latest Escape was pressed on a control outside every pane.
+    escaped_outside_panes: bool,
 }
 
 impl InputTrace {
@@ -395,13 +450,17 @@ impl InputTrace {
                 sample.previous = None;
                 sample.current = None;
             }
-            Event::Mouse(mouse::Event::ButtonPressed(_)) => {
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(touch::Event::FingerPressed { .. }) => {
                 sample.pressed = Some(Instant::now());
             }
             Event::Keyboard(press @ keyboard::Event::KeyPressed { .. }) => {
                 sample.pressed = Some(Instant::now());
                 if may_be_shortcut(press) {
                     sample.keyboard = KeyboardPlace::Pane;
+                }
+                if is_escape(press) {
+                    sample.escaped_outside_panes = false;
                 }
             }
             // An input method may consume the keys it composes from, so its
@@ -450,6 +509,14 @@ impl InputTrace {
         }
     }
 
+    /// Whether the latest Escape was pressed on a control outside every pane,
+    /// such as one of the toolbar or the sidebar, though the workspace has a
+    /// focused pane all the while. Not when nothing had the keyboard.
+    #[must_use]
+    pub fn escaped_outside_panes(&self) -> bool {
+        self.0.get().escaped_outside_panes
+    }
+
     pub(crate) fn set_keyboard(&self, keyboard: KeyboardPlace) {
         self.0.set(Sample {
             keyboard,
@@ -465,8 +532,8 @@ impl InputTrace {
         });
     }
 
-    /// Whether a key or a mouse button was pressed, or an input method
-    /// composed, anywhere in the window at or after `instant`.
+    /// Whether a key, a mouse button or a finger was pressed, or an input
+    /// method composed, anywhere in the window at or after `instant`.
     #[must_use]
     pub fn pressed_since(&self, instant: Instant) -> bool {
         self.0
@@ -563,6 +630,20 @@ impl<Message> Widget<Message, Theme, Renderer> for Observed<'_, Message> {
             );
             let in_overlay = self.trace.0.get().in_overlay;
             self.trace.set_keyboard(in_overlay.unwrap_or(find.place));
+        }
+        // Before the content too, since a field gives the keyboard up on it.
+        if matches!(event, Event::Keyboard(press) if is_escape(press)) {
+            let mut find = FindOutsidePanes::default();
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut find,
+            );
+            self.trace.0.set(Sample {
+                escaped_outside_panes: find.outside,
+                ..self.trace.0.get()
+            });
         }
         let pressed = matches!(
             event,
@@ -944,6 +1025,35 @@ mod tests {
         assert_eq!(trace.keyboard(&chord), KeyboardPlace::Pane);
     }
 
+    /// A press on a divider gives the keyboard back to the field that had it,
+    /// and none to text pressed before to select it, though it has an ID too.
+    #[test]
+    fn a_divider_gives_the_keyboard_back_to_a_control_alone() {
+        /// What has the keyboard, and whether it is a control.
+        struct Holder(bool);
+        impl operation::Focusable for Holder {
+            fn is_focused(&self) -> bool {
+                true
+            }
+            fn focus(&mut self) {}
+            fn unfocus(&mut self) {}
+            fn is_control(&self) -> bool {
+                self.0
+            }
+        }
+
+        let id = Id::unique();
+        for (control, given) in [(true, Some(id.clone())), (false, None)] {
+            let mut held = Held::default();
+            held.focusable(
+                Some(&id),
+                Rectangle::with_size(Size::new(10.0, 10.0)),
+                &mut Holder(control),
+            );
+            assert_eq!(held.0, given, "a control: {control}");
+        }
+    }
+
     /// Two controls: a row hands a press to both, taken or not, and `Deaf`
     /// keeps a taken one from the second, as the workspace does.
     #[test]
@@ -1039,6 +1149,81 @@ mod tests {
     }
 
     #[test]
+    fn an_escape_is_known_to_be_outside_the_panes() {
+        use cosmic::iced::advanced::{clipboard, widget::operation::focusable::focus};
+        use cosmic::widget::{button, column, id_container, text_input};
+
+        let ids: [Id; 4] = std::array::from_fn(|_| Id::unique());
+        let [toolbar, field, in_pane, nowhere] = &ids;
+        let trace = InputTrace::default();
+        let mut window = observe(
+            column::with_children(vec![
+                button::text("New").id(toolbar.clone()).on_press(()).into(),
+                sidebar(text_input("", "text").id(field.clone()).on_input(|_| ())),
+                id_container(
+                    column::with_children(vec![
+                        button::text("Read").id(in_pane.clone()).on_press(()).into(),
+                    ]),
+                    crate::workspace_widget::card_widget_id(crate::model::CardId::new()),
+                )
+                .into(),
+            ]),
+            &trace,
+        );
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(400.0, 400.0));
+        let mut tree = Tree::new(&window);
+        let node = window.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let named = keyboard::Key::Named(keyboard::key::Named::Escape);
+        let mut escape = pressed("", keyboard::Modifiers::empty());
+        if let keyboard::Event::KeyPressed {
+            key, modified_key, ..
+        } = &mut escape
+        {
+            *key = named.clone();
+            *modified_key = named;
+        }
+        let mut send = |id: &Id, event: &keyboard::Event| {
+            window.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut focus::<()>(id.clone()),
+            );
+            window.as_widget_mut().update(
+                &mut tree,
+                &Event::Keyboard(event.clone()),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+            trace.escaped_outside_panes()
+        };
+        for (id, outside) in [
+            (toolbar, true),
+            (in_pane, false),
+            // The field gives the keyboard up on the key itself.
+            (field, true),
+            (nowhere, false),
+        ] {
+            assert_eq!(send(id, &escape), outside);
+        }
+        // Another key says nothing of the Escape before it.
+        assert!(send(toolbar, &escape));
+        assert!(send(in_pane, &pressed("f", keyboard::Modifiers::empty())));
+        // An overlay took this one.
+        trace.record(&Event::Keyboard(escape));
+        assert!(!trace.escaped_outside_panes());
+    }
+
+    #[test]
     fn a_chord_in_a_sidebar_popover_is_placed_in_the_sidebar() {
         use cosmic::iced::advanced::{clipboard, widget::operation::focusable::focus};
         use cosmic::widget::{popover, space, text_input};
@@ -1118,14 +1303,20 @@ mod tests {
 
     #[test]
     fn presses_are_timed_wherever_they_land() {
-        let trace = InputTrace::default();
-        let before = Instant::now();
-        assert!(!trace.pressed_since(before));
-        trace.record(&Event::Mouse(mouse::Event::ButtonPressed(
-            mouse::Button::Right,
-        )));
-        assert!(trace.pressed_since(before));
-        assert!(!trace.pressed_since(Instant::now() + std::time::Duration::from_secs(1)));
+        for press in [
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+            Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(1),
+                position: Point::ORIGIN,
+            }),
+        ] {
+            let trace = InputTrace::default();
+            let before = Instant::now();
+            assert!(!trace.pressed_since(before));
+            trace.record(&press);
+            assert!(trace.pressed_since(before), "{press:?}");
+            assert!(!trace.pressed_since(Instant::now() + std::time::Duration::from_secs(1)));
+        }
     }
 
     #[test]

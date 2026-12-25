@@ -63,6 +63,23 @@ impl Process {
         Self::read(self.pid).is_ok_and(|actual| actual == *self)
     }
 
+    /// Whether this exact process is certainly gone: nothing holds its pid, or
+    /// a later process does. [`Self::is_current`] also denies a process it
+    /// failed to read, as when this one is out of descriptors, so nothing may
+    /// discard a process's evidence on that answer.
+    #[cfg(feature = "host")]
+    pub fn is_gone(&self) -> bool {
+        self.absent_from(Self::read(self.pid))
+    }
+
+    #[cfg(feature = "host")]
+    fn absent_from(&self, read: io::Result<Self>) -> bool {
+        match read {
+            Ok(actual) => actual != *self,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    }
+
     /// A path that reaches the executable this process runs, for its
     /// identity. Linux names the running image itself, which stays valid when
     /// its pathname is replaced or removed; a caller confirms
@@ -97,11 +114,8 @@ impl Process {
         let Ok(stat) = fs::read(format!("/proc/{}/stat", self.pid)) else {
             return true;
         };
-        let zombie = std::str::from_utf8(&stat)
-            .ok()
-            .and_then(|stat| stat.rsplit_once(')'))
-            .and_then(|(_, fields)| fields.split_whitespace().next())
-            .is_some_and(|state| state == "Z");
+        let zombie = crate::model::agent_recovery::process_stat_fields(&stat)
+            .is_some_and(|mut fields| fields.next() == Some("Z"));
         zombie
             || crate::model::agent_recovery::process_identity(&stat)
                 .is_none_or(|(_, start)| start != self.start)
@@ -350,6 +364,31 @@ pub fn connect(path: &Path) -> io::Result<std::os::unix::net::UnixStream> {
 }
 
 impl Record {
+    /// Whether the holder is certainly gone, as [`Process::is_gone`] has it. A
+    /// holder never changes its user, so a pid that cannot be read because
+    /// another user's process holds it is no longer the holder's. The program
+    /// it runs may change user, as `sudo` does, so this is not asked of `root`.
+    #[cfg(feature = "host")]
+    pub fn holder_gone(&self) -> bool {
+        self.holder_absent_from(Process::read(self.holder.pid))
+    }
+
+    #[cfg(feature = "host")]
+    fn holder_absent_from(&self, read: io::Result<Process>) -> bool {
+        match read {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                // EPERM is the kernel's answer for another user's process. A
+                // sandbox around this daemon can give it too, but none is
+                // expected here.
+                // SAFETY: signal 0 delivers nothing and only checks permission.
+                self.holder.pid > 0
+                    && unsafe { libc::kill(self.holder.pid, 0) } != 0
+                    && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            }
+            read => self.holder.absent_from(read),
+        }
+    }
+
     pub fn is_outdated(&self) -> bool {
         self.build.as_ref().is_none_or(|build| {
             build.version != crate::version()
@@ -402,17 +441,15 @@ impl Record {
         let zombies = children
             .into_iter()
             .filter(|pid| {
-                fs::read_to_string(format!("/proc/{pid}/stat"))
-                    .ok()
-                    .and_then(|stat| {
-                        stat.rsplit_once(')').map(|(_, fields)| {
-                            let mut fields = fields.split_whitespace();
+                fs::read(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                    crate::model::agent_recovery::process_stat_fields(&stat).is_some_and(
+                        |mut fields| {
                             fields.next() == Some("Z")
                                 && fields.next().and_then(|parent| parent.parse::<i32>().ok())
                                     == Some(self.holder.pid)
-                        })
-                    })
-                    .unwrap_or(false)
+                        },
+                    )
+                })
             })
             .count();
         Ok(zombies)
@@ -918,7 +955,12 @@ fn observe_records(
             return Err(io::Error::other("holder discovery limit exceeded"));
         }
         let path = path?;
-        let record = read(&path)?;
+        let record = match read(&path) {
+            Ok(record) => record,
+            // A holder removes its own record once it has finished.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         if record.kind == kind
             && &record.boot == boot
             && record.path(directory) == path
@@ -1015,7 +1057,7 @@ fn ended_with_holder(record: &Record) -> bool {
 
 #[cfg(feature = "host")]
 pub fn discover(directory: &Path, boot: &BootId, kind: Kind) -> Result<Vec<Record>, String> {
-    discover_inner(directory, boot, kind, false)
+    discover_inner(directory, boot, kind, false, Process::read)
 }
 
 #[cfg(feature = "host")]
@@ -1024,7 +1066,7 @@ pub fn recovery_candidates(
     boot: &BootId,
     kind: Kind,
 ) -> Result<Vec<Record>, String> {
-    discover_inner(directory, boot, kind, true)
+    discover_inner(directory, boot, kind, true, Process::read)
 }
 
 #[cfg(feature = "host")]
@@ -1033,6 +1075,7 @@ fn discover_inner(
     boot: &BootId,
     kind: Kind,
     recovery: bool,
+    inspect: impl Fn(i32) -> io::Result<Process>,
 ) -> Result<Vec<Record>, String> {
     crate::secure_file::prepare_private_directory(directory).map_err(|error| error.to_string())?;
     let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
@@ -1059,7 +1102,9 @@ fn discover_inner(
             tracing::warn!(path = %path.display(), "ignored unrelated holder record");
             continue;
         }
-        if !record.holder.is_current() {
+        // A holder that could not be read may still serve its terminal, so its
+        // record stays and reaching it decides.
+        if record.holder_absent_from(inspect(record.holder.pid)) {
             // Candidate intake grants no mutation authority over the other
             // package's evidence, including an unresolved orphan root.
             if record.application == crate::instance::APPLICATION_ID && ended_with_holder(&record) {
@@ -1115,6 +1160,36 @@ mod tests {
 
         fs::write(live.path(directory), b"{").unwrap();
         assert!(observe().is_err());
+    }
+
+    #[test]
+    fn a_record_removed_while_records_are_listed_is_left_out() {
+        let directory = crate::test_fixture::tempdir_with_prefix("holder-finished-").unwrap();
+        let directory = directory.path();
+        let records = [record(), record()];
+        for record in &records {
+            record.create(directory).unwrap();
+        }
+
+        let observed = observe_records(
+            directory,
+            observed_directory(directory).unwrap().unwrap(),
+            records[0].kind,
+            &records[0].boot,
+            |examined| {
+                // Whichever session is read second finishes first.
+                for other in &records {
+                    if other.terminal != examined.terminal {
+                        fs::remove_file(other.path(directory)).unwrap();
+                    }
+                }
+                true
+            },
+        )
+        .unwrap();
+
+        assert_eq!(observed.len(), 1);
+        assert!(records.contains(&observed[0]));
     }
 
     #[cfg(feature = "host")]
@@ -1818,6 +1893,56 @@ mod tests {
             proof.remove(endpoint.parent().unwrap());
             assert!(!endpoint.exists());
         }
+    }
+
+    /// Being out of descriptors says nothing about a holder. Dropping its
+    /// record would leave a live shell that nothing can reach or close.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_holder_that_cannot_be_read_keeps_its_discovery_record() {
+        let directory = crate::test_fixture::tempdir_with_prefix("holder-unread-").unwrap();
+        let directory = directory.path();
+        let holder = record();
+        holder.create(directory).unwrap();
+        let path = holder.path(directory);
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EPERM] {
+            let unread = || Err(io::Error::from_raw_os_error(code));
+            assert!(!holder.holder.absent_from(unread()), "{code}");
+            assert_eq!(
+                discover_inner(directory, &holder.boot, holder.kind, false, |_| unread()).unwrap(),
+                vec![holder.clone()],
+                "{code}"
+            );
+            assert!(path.exists(), "{code}");
+        }
+        let left = discover_inner(directory, &holder.boot, holder.kind, false, |_| {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        assert!(left.unwrap().is_empty());
+        assert!(!path.exists(), "a holder that is gone leaves no record");
+    }
+
+    /// Another user's process on a dead holder's pid would otherwise keep the
+    /// record, and its terminal, for as long as that process runs.
+    #[cfg(feature = "host")]
+    #[test]
+    fn another_users_process_on_a_holders_pid_is_not_the_holder() {
+        // Root may read any process, and in a container pid 1 can be ours.
+        let user = crate::daemon::current_uid();
+        if user == 0 || fs::metadata("/proc/1").is_ok_and(|init| init.uid() == user) {
+            return;
+        }
+        let mut reused = record();
+        reused.holder = Process { pid: 1, start: 1 };
+        reused.root = reused.holder.clone();
+        let refused = || Err(io::Error::from_raw_os_error(libc::EPERM));
+        assert!(reused.holder_absent_from(refused()));
+        assert!(
+            !reused.root.absent_from(refused()),
+            "a program that changed its user may still run"
+        );
+        let shortage = Err(io::Error::from_raw_os_error(libc::EMFILE));
+        assert!(!reused.holder_absent_from(shortage));
     }
 
     #[cfg(feature = "host")]

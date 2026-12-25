@@ -807,6 +807,14 @@ class StartWorkTest {
     }
 
     @Test
+    fun aPermissionSettingTheComputerNoLongerOffersIsNotShownByItsId() {
+        val asked = AgentChoice(Surface.Chat, "codex", "retired_mode")
+        val shown = StartChoices().resolve(twoAgents).fixedTo(asked)
+        assertEquals("retired_mode", shown.permissionMode?.id)
+        assertEquals("Permissions no longer offered", shown.permissionMode?.label)
+    }
+
+    @Test
     fun permissionsAreTheComputersEachTime() {
         val usual = StartChoices().resolve(twoAgents)
         val last = LastStart().then(AgentChoice(Surface.Chat, "claude", "yolo", "opus", "high"), twoAgents)

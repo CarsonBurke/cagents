@@ -9,62 +9,22 @@
 //! or right after a list, or inside a quotation, and the opened quote shows it.
 use super::ReviewTarget;
 use crate::{
+    chat::quotation::{self, Quoted},
     github::{
         PullRequestCheck, PullRequestComment, PullRequestReviewThread, ReviewDiffSide,
         merging::Standing,
     },
     github_markdown::without_comments,
     notifications::presentation,
-    repository_widget::diff_quote::{QUOTED_BYTES, QUOTED_LINES, fence},
+    repository_widget::diff_quote::{QUOTED_BYTES, QUOTED_LINES},
 };
 use std::fmt::Write as _;
-
-/// What a quote in a message is of, as its first line says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Quoted {
-    /// Lines of code.
-    Lines,
-    /// A review discussion.
-    Discussion,
-    /// Checks that didn't pass.
-    Checks,
-}
-
-const DISCUSSION: &str = "a discussion on";
-const FAILED_CHECKS: &str = "the failed checks of";
 
 /// How much of a path, a check's name or an account's is written, in
 /// characters.
 const NAME: usize = 400;
 /// The most checks a quote lists.
 const CHECKS: usize = 20;
-
-impl Quoted {
-    /// What a quote is of whose first line says it is in `comparison`.
-    pub fn of(comparison: &str) -> Self {
-        let Some((what, number)) = comparison.rsplit_once(" pull request #") else {
-            return Self::Lines;
-        };
-        if number.is_empty() || !number.bytes().all(|digit| digit.is_ascii_digit()) {
-            return Self::Lines;
-        }
-        match what {
-            DISCUSSION => Self::Discussion,
-            FAILED_CHECKS => Self::Checks,
-            _ => Self::Lines,
-        }
-    }
-
-    /// What `quote`, the whole of it, is of.
-    pub fn in_quote(quote: &str) -> Self {
-        quote
-            .lines()
-            .next()
-            .and_then(|heading| heading.strip_suffix(':'))
-            .and_then(|heading| heading.rsplit_once(", in "))
-            .map_or(Self::Lines, |(_, comparison)| Self::of(comparison))
-    }
-}
 
 /// `thread` of the pull request `target`, with where it is and what was said.
 /// Of a long one, how it began and the newest comments read are kept.
@@ -105,7 +65,7 @@ pub(super) fn discussion(thread: &PullRequestReviewThread, target: &ReviewTarget
             thread.comments.len()
         ));
     }
-    quote(&place, DISCUSSION, number, &parts.join("\n\n"))
+    quote(&place, Quoted::Discussion, number, &parts.join("\n\n"))
 }
 
 /// The checks of the pull request `target` that failed where it stood at
@@ -146,7 +106,7 @@ pub(super) fn failed_checks(standing: &Standing, target: &ReviewTarget) -> Strin
         let page = target.repository.pull_request_url(number);
         let _ = write!(text, "\nand {more} more: {page}/checks");
     }
-    quote(&what, FAILED_CHECKS, number, &text)
+    quote(&what, Quoted::Checks, number, &text)
 }
 
 /// `text` that others chose, on one line and with nothing unseen in it.
@@ -158,13 +118,15 @@ fn name(text: &str) -> String {
     presentation::line(&shown, NAME)
 }
 
-fn short(commit: &str) -> &str {
-    commit.get(..7).unwrap_or(commit)
+/// With room below for the question.
+fn quote(what: &str, of: Quoted, number: u64, text: &str) -> String {
+    let mut quote = quotation::about_pull_request(what, of, number, text);
+    quote.push('\n');
+    quote
 }
 
-fn quote(what: &str, kind: &str, number: u64, text: &str) -> String {
-    let fence = fence(text);
-    format!("About {what}, in {kind} pull request #{number}:\n\n{fence}text\n{text}\n{fence}\n\n")
+fn short(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
 }
 
 /// Who wrote `comment`, and each line of it marked as quoted.
@@ -523,17 +485,5 @@ mod tests {
         assert!(quote.starts_with("About 22 checks that didn't pass, in the failed checks of"));
         assert!(quote.contains("\nAt commit 1a2b3c4\ntest: failed\n"));
         assert!(quote.contains("\nand 2 more: https://github.com/o/r/pull/7/checks\n```"));
-    }
-
-    #[test]
-    fn lines_of_a_pull_request_are_lines() {
-        for comparison in [
-            "pull request #7",
-            "pull request #7 since commit 1a2b3c4",
-            "the unstaged changes",
-            "a discussion on pull request #",
-        ] {
-            assert_eq!(Quoted::of(comparison), Quoted::Lines, "{comparison}");
-        }
     }
 }

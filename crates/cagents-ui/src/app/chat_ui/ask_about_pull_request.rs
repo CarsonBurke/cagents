@@ -7,7 +7,8 @@ use crate::{
         request_failure::Activity,
         work_ui::transport::{Context, Purpose},
     },
-    pull_request_review::{Action as ReviewAction, AgentAsk, Quoted, ReviewTarget, discussion_ui},
+    chat::quotation::Quoted,
+    pull_request_review::{Action as ReviewAction, AgentAsk, ReviewTarget, discussion_ui},
     repository_widget::AskedLines,
     work::show::{Asked, Subject},
 };
@@ -68,12 +69,12 @@ impl Cagents {
     }
 
     /// Puts `quote` in the chat [`Self::chat_working_on`] the pull request.
-    /// With none, lines go in the chat beside `card` in the checkout it is
-    /// read from, and a discussion or checks only in one there that already
-    /// quotes the pull request or in the one [`Self::asked_in`]. Either goes
-    /// in a new one otherwise, and a notice says which. Whoever went to
-    /// another pane since is not taken from it, and whoever went on to another
-    /// file there keeps reading it. Nothing is sent.
+    /// With none, it goes in one beside `card` that already quotes the pull
+    /// request, in the one [`Self::asked_in`], or else in a new one, and a
+    /// notice says which: the chat last used in the same checkout can be about
+    /// anything. Whoever went to another pane since is not taken from it, and
+    /// whoever went on to another file there keeps reading it. Nothing is
+    /// sent.
     pub(in crate::app) fn put_lines_in_agents_chat(
         &mut self,
         card: CardId,
@@ -97,15 +98,14 @@ impl Cagents {
         }
         let mut known = self.chat_working_on(&target, workers);
         let found = known.is_some();
-        let lines = Quoted::in_quote(&quote) == Quoted::Lines;
         let mut to = known.as_ref().map(|(chat, _)| *chat).or_else(|| {
             let number = Some(target.pull_request.number);
             self.chat_beside_where(card, &target.worktree, |chat| {
                 let mut quotes = chat.composer.quotes().iter();
-                lines || quotes.any(|quote| quote.pull_request() == number)
+                quotes.any(|quote| quote.pull_request() == number)
             })
         });
-        if to.is_none() && !lines {
+        if to.is_none() {
             known = self.asked_in(card, &target);
             to = known.as_ref().map(|(chat, _)| *chat);
         }
@@ -124,8 +124,7 @@ impl Cagents {
             ));
             return Task::none();
         }
-        // The chat beside the page takes lines whatever it is about.
-        if let Some(chat) = to.filter(|_| !lines) {
+        if let Some(chat) = to {
             self.remember_asked_in(card, chat);
         }
         if let Some(chat) = to.filter(|_| read_on) {
@@ -141,9 +140,9 @@ impl Cagents {
         quoted
     }
 
-    /// The chat that last took a discussion or the failed checks of the pull
-    /// request from the page `card`, or was begun for its lines, whether or not
-    /// they were sent since, if it is still open in the same project.
+    /// The chat that last took a quote of the pull request from the page
+    /// `card`, whether or not it was sent since, if it is still open in the
+    /// same project.
     fn asked_in(&self, card: CardId, target: &ReviewTarget) -> Option<(CardId, chat::Session)> {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return None;
@@ -161,9 +160,8 @@ impl Cagents {
         same.then_some((chat, session))
     }
 
-    /// Notes, for [`Self::asked_in`], that `chat` took a discussion or the
-    /// failed checks from `card`, or was begun for lines of it, if that is a
-    /// pull request's page.
+    /// Notes, for [`Self::asked_in`], that `chat` took a quote from `card`, if
+    /// that is a pull request's page.
     pub(super) fn remember_asked_in(&mut self, card: CardId, chat: CardId) {
         let cards = &self.durable.cards;
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card)
@@ -678,7 +676,7 @@ mod tests {
     /// The chat last used in the same folder can be about anything. One that
     /// quotes the pull request already isn't.
     #[test]
-    fn a_discussion_goes_beside_only_where_its_pull_request_is_quoted() {
+    fn a_quote_goes_beside_only_where_its_pull_request_is_quoted() {
         let (mut app, card, ask) = asking("");
         let folder = tempfile::tempdir().unwrap();
         let beside = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("beside"));
@@ -699,28 +697,22 @@ mod tests {
             while runtime.change_quotes(|composer| composer.remove_quote(0)) {}
         };
 
-        // Lines go there whatever it is about, which doesn't make it the chat
-        // for the pull request.
-        to(
-            &mut app,
-            "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n",
-        );
-        assert_eq!(chat_runtime(&app, beside).composer.quotes().len(), 1);
-        sent(&mut app, beside);
-        app.workspace.focus(card).unwrap();
-
         let runtime = chat_runtime_mut(&mut app, beside);
         assert!(runtime.change_quotes(|composer| composer.quote(&THREAD.replace("#7", "#8"))));
         to(&mut app, THREAD);
         assert_eq!(chat_runtime(&app, beside).composer.quotes().len(), 1);
         assert_eq!(chats(&app), 2, "it began a chat of its own");
 
-        // What follows joins it there.
+        // What follows joins it there, lines like the rest.
+        to(
+            &mut app,
+            "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n",
+        );
         to(&mut app, checks);
         assert_eq!(chat_runtime(&app, beside).composer.quotes().len(), 1);
         assert_eq!(chats(&app), 2);
         let opened = app.workspace.focused().expect("the new chat is shown");
-        assert_eq!(chat_runtime(&app, opened).composer.quotes().len(), 2);
+        assert_eq!(chat_runtime(&app, opened).composer.quotes().len(), 3);
         let said = |app: &Cagents, what: &str| {
             let notice = app.status.as_ref().expect("a notice");
             notice.message.starts_with(what)

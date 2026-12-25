@@ -3,6 +3,7 @@
 //! versions whole; a chat's has only what the agent reported of them, and
 //! writes its lines with the same functions.
 use super::diff_selection::{OLD, UNIFIED, line};
+use crate::chat::quotation;
 use crate::diff_view::{DiffMode, DiffModel, DiffRowKind, FOLD_CONTEXT, PatchTarget};
 use crate::text_selection::document::Side;
 use std::fmt::Write as _;
@@ -105,6 +106,25 @@ impl<'a> Lines<'a> {
                 lines(removed)
             )),
         }
+    }
+
+    /// The one change that has every selected line that was added or removed,
+    /// by its place among the model's, and whether they are all of it.
+    pub(super) fn change(&self) -> Option<(usize, bool)> {
+        let [removed, added] = self.changed();
+        let within =
+            |lines: &[u32], range: &Range<u32>| lines.iter().all(|line| range.contains(line));
+        if removed.is_empty() && added.is_empty() {
+            return None;
+        }
+        let index = self
+            .model
+            .hunks
+            .iter()
+            .position(|hunk| within(&removed, &hunk.before) && within(&added, &hunk.after))?;
+        let hunk = &self.model.hunks[index];
+        let whole = removed.len() == hunk.before.len() && added.len() == hunk.after.len();
+        Some((index, whole))
     }
 
     /// Whether they are all the comparison's changes.
@@ -267,25 +287,12 @@ pub fn quote<'a>(
             .filter(|extension| extension.chars().all(char::is_alphanumeric))
             .unwrap_or("")
     };
-    let fence = fence(&code);
-    let mut quote = format!("About {reference}, in {comparison}:\n\n");
-    let _ = write!(quote, "{fence}{language}\n{code}{fence}\n");
+    let mut quote = quotation::about(reference, comparison, language, &code);
     if shown < count {
-        let _ = writeln!(quote, "(The first {shown} of {count} lines.)");
+        quote.push_str(&quotation::first_of(shown, count));
     }
     quote.push('\n');
     quote
-}
-
-/// A code fence for `text`, longer than any run of backticks in it, which
-/// would end it.
-pub(crate) fn fence(text: &str) -> String {
-    let ticks = text
-        .split(|character| character != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
-    "`".repeat((ticks + 1).max(3))
 }
 
 /// Where lines are, as `path:12` or `path:12-18`: in the new version, or in

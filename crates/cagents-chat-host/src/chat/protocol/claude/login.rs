@@ -44,6 +44,11 @@ impl Login {
         }
     }
 
+    /// When the answer to the last check no longer counts.
+    pub(super) fn check_given_up_at(&self) -> Option<Instant> {
+        self.asked.map(|asked| asked + CHECK_GRACE)
+    }
+
     /// Where Claude says its key is from. A key that its own sign-in stored,
     /// or none, is its login's.
     pub(super) fn keyed_by(&mut self, source: &str) {

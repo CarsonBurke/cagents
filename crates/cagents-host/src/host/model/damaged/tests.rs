@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use rusqlite::Connection;
 use uuid::Uuid;
@@ -255,6 +258,37 @@ fn a_service_starts_after_a_page_of_any_table_is_damaged() {
         drop(start(&path, &table));
         assert_eq!(identity(&path), after, "{table}");
         assert_eq!(damaged_database::take_report(&path), None, "{table}");
+    }
+}
+
+/// Runs end with a loss of work, but a chat that is still to get its permission
+/// mode back is owed it as before.
+#[test]
+fn a_chat_is_still_owed_its_permission_mode_after_work_is_lost() {
+    let source = tempfile::tempdir().unwrap();
+    let saved = saved_registry(source.path());
+    let owed = BTreeMap::from([("conversation".to_owned(), "plan".to_owned())]);
+    let mut registry = Registry::at(&saved).unwrap();
+    registry.save_owed_modes(&owed).unwrap();
+    registry
+        .db
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    drop(registry);
+    let tables = trees(&saved, "table");
+    for (lost, loss) in [
+        ("messages", Loss::Work),
+        ("agent_runs", Loss::Work),
+        ("automations", Loss::Automations),
+    ] {
+        let (_, page) = tables.iter().find(|(table, _)| table == lost).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = damaged_copy(&saved, *page, directory.path());
+        let registry = start(&path, lost);
+        let report = damaged_database::take_report(&path).unwrap();
+        assert_eq!(report.loss, loss, "{lost}");
+        assert_eq!(count(&registry.db, UNFINISHED), 0, "{lost}");
+        assert_eq!(registry.owed_modes().unwrap(), owed, "{lost}");
     }
 }
 

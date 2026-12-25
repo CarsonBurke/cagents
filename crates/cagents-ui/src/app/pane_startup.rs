@@ -1354,6 +1354,7 @@ impl Cagents {
             from_candidates: None,
             asking_about: Vec::new(),
             asked_in: HashMap::new(),
+            opened_file: None,
         }
     }
 

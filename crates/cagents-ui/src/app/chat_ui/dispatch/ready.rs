@@ -203,6 +203,11 @@ impl Cagents {
             self.persist();
             return self.start_chat(target.card, named, attempt.intent, None, false);
         }
+        let missing_cli = result
+            .as_ref()
+            .err()
+            .and_then(|failure| chat::failure::not_installed_provider(&failure.message))
+            .filter(|provider| self.account_ui.cli_installed(*provider) != Some(true));
         let result = result.map_err(|failure| self.explain_missing_provider(target.card, failure));
         match result {
             Ok(handle) => {
@@ -251,6 +256,7 @@ impl Cagents {
                         self.chat_ui
                             .phases
                             .insert(target.card, Phase::Starting(attempt));
+                        self.chat_ui.rebinding.insert(target);
                         let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
                         return cosmic::task::future(async move {
                             let result = rebind_receipt(receipt)
@@ -293,6 +299,7 @@ impl Cagents {
                         self.chat_ui
                             .phases
                             .insert(target.card, Phase::Starting(attempt));
+                        self.chat_ui.rebinding.insert(target);
                         let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
                         return cosmic::task::future(async move {
                             let result = rebind_receipt(receipt)
@@ -399,6 +406,7 @@ impl Cagents {
                 handle.take_observed();
                 let visible =
                     self.workspace.visibility(target.card) == Some(VisibilityClass::Visible);
+                let mut keeps_place = false;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                     // A provider that ended took its queue with it,
                     // whichever daemon starts the next one.
@@ -421,6 +429,12 @@ impl Cagents {
                         runtime.settle_recalls(&snapshot);
                         waiting.clear();
                     }
+                    // An ended conversation goes on under a chat ID of its own.
+                    let read_as = resumed_source
+                        .as_ref()
+                        .map_or(session.id, |source| source.id);
+                    let kept_place = runtime.place_to_keep(read_as).filter(|_| visible);
+                    keeps_place = kept_place.is_some();
                     runtime.preparation.clear();
                     runtime.forget_local_presentations();
                     if runtime.retains_source_body() {
@@ -441,6 +455,7 @@ impl Cagents {
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;
                         runtime.forget_limit_wait();
+                        runtime.waiting_work = Default::default();
                     }
                     runtime.complete_exit_queue = false;
                     let previous_session = std::mem::replace(&mut runtime.session, session.clone());
@@ -479,12 +494,16 @@ impl Cagents {
                     runtime.later_asked = None;
                     runtime.error = None;
                     runtime.capacity_refusal = None;
+                    runtime.missing_cli_failure = None;
                     runtime.resume_failed = false;
                     if attempt.intent == chat::Intent::Resume || !snapshot.exited {
                         runtime.terminal_handoff_stopped = false;
                     }
                     runtime.start_blocked = None;
-                    runtime.logical_prose.release();
+                    if !keeps_place {
+                        runtime.logical_prose.release();
+                    }
+                    runtime.kept_place = kept_place;
                     runtime.resume_source_pinned = false;
                     runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
                     runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
@@ -780,6 +799,11 @@ impl Cagents {
                     self.check_update_resume_history(),
                     submitted,
                     disconnect_task,
+                    if keeps_place {
+                        Self::await_kept_place(target)
+                    } else {
+                        Task::none()
+                    },
                     usage,
                     limits,
                     opening_name,
@@ -796,6 +820,7 @@ impl Cagents {
                     } else {
                         self.ask_limit_wait(target)
                     },
+                    self.read_waiting_work_of(target),
                 ])
             }
             Err(failure)
@@ -836,6 +861,8 @@ impl Cagents {
                     runtime.unqueue();
                     runtime.capacity_refusal = (failure.recovery == chat::Recovery::Capacity)
                         .then(|| failure.message.clone());
+                    runtime.missing_cli_failure =
+                        missing_cli.map(|provider| (provider, failure.message.clone()));
                     runtime.start_blocked = blocked_recovery::Reopen::of(failure.recovery);
                     // The relink controls explain this refusal and
                     // disappear when the home becomes available again.
@@ -984,6 +1011,19 @@ impl Cagents {
                 }
                 let blocked = if unnamed_agent {
                     Some(blocked_recovery::Reopen::UnnamedAgent)
+                } else if account_source.is_none()
+                    // A managed Codex conversation's reconnect reports this
+                    // as one that may pass, which it can't by itself.
+                    && matches!(
+                        failure.recovery,
+                        chat::Recovery::Blocked | chat::Recovery::Retry
+                    )
+                    && crate::workspace_model::refused_for_closed_project(&failure.message)
+                    && self
+                        .closed_agent_project(target.card, &attempt.session)
+                        .is_some()
+                {
+                    Some(blocked_recovery::Reopen::ProjectClosed(attempt.intent))
                 } else {
                     blocked_recovery::Reopen::of(failure.recovery)
                 };
@@ -1045,11 +1085,14 @@ impl Cagents {
                 {
                     self.open_unconnected_chat(target, attempt.session.clone());
                 }
+                let coming_up = failure.is_ownership_changing();
                 let switch_notice = if let Some(CardRuntime::Chat(runtime)) =
                     self.cards.get_mut(&target.card)
                 {
                     runtime.capacity_refusal = (failure.recovery == chat::Recovery::Capacity)
                         .then(|| failure.message.clone());
+                    runtime.missing_cli_failure =
+                        missing_cli.map(|provider| (provider, failure.message.clone()));
                     runtime.error = Some(failure.message);
                     runtime.start_blocked = blocked;
                     // A resume that failed leaves its card where it
@@ -1063,7 +1106,11 @@ impl Cagents {
                     runtime.retry_saved_view();
                     self.end_idle_resume(target);
                     self.observe_agent_activity_for_card(target.card, None);
-                    Task::none()
+                    if coming_up {
+                        self.chat_still_coming_up(target.card, Instant::now())
+                    } else {
+                        Task::none()
+                    }
                 } else if matches!(
                     self.card_state(target.card).map(|state| &state.kind),
                     Some(CardKind::Chat(_))

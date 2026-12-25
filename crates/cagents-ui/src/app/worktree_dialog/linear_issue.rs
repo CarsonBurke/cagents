@@ -244,6 +244,29 @@ impl WorktreeDialog {
         WorktreeField::Branch.focus()
     }
 
+    /// Why there is no issue, and the branch the text makes without one.
+    fn without_issue(&self, named: &Named, reason: &str) -> String {
+        let branch = crate::repository::worktree_branch_input(&self.draft.branch)
+            .unwrap_or_else(|_| named.key.clone());
+        format!("{reason} Branch: {branch}")
+    }
+
+    /// What a screen reader hears about the issue once Linear has answered.
+    /// That it was asked is not worth a word: that changes with each key.
+    pub(super) fn issue_words(&self) -> Option<String> {
+        let named = self.named_issue()?;
+        match self.draft.answer()? {
+            IssueAnswer::Found(issue) => Some(format!(
+                "{}: {} ({}). Branch: {}.",
+                issue.identifier, issue.title, issue.state, issue.branch_name
+            )),
+            IssueAnswer::Unknown(reason) if named.certain => {
+                Some(format!("{}.", self.without_issue(&named, reason)))
+            }
+            IssueAnswer::Unknown(_) | IssueAnswer::Asking | IssueAnswer::Declined => None,
+        }
+    }
+
     /// What the line under the Branch field says about the issue.
     pub(super) fn issue_note(&self, editable: bool) -> Option<Element<'_, Message>> {
         let named = self.named_issue()?;
@@ -282,10 +305,8 @@ impl WorktreeDialog {
                     .into(),
             ),
             IssueAnswer::Unknown(reason) => named.certain.then(|| {
-                let branch = crate::repository::worktree_branch_input(&self.draft.branch)
-                    .unwrap_or_else(|_| named.key.clone());
                 widget::row::with_capacity(2)
-                    .push(caption(format!("{reason} Branch: {branch}")))
+                    .push(caption(self.without_issue(&named, reason)))
                     .push(
                         crate::ui_controls::button::quiet("Look up again")
                             .id(widget::Id::new("dialog.worktree.retry-issue"))

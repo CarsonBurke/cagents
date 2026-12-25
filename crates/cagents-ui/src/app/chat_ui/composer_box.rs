@@ -332,8 +332,17 @@ impl Cagents {
 
     /// Closes the box. What is in it stays for the next time.
     pub(in crate::app) fn close_quick_chat(&mut self) -> Task<Message> {
+        self.leave_quick_chat_for(|_| Task::none())
+    }
+
+    /// Closes the box for what `open` shows. The keyboard goes back to where
+    /// it was unless `open` brings another pane in front, which has it then.
+    pub(in crate::app) fn leave_quick_chat_for(
+        &mut self,
+        open: impl FnOnce(&mut Self) -> Task<Message>,
+    ) -> Task<Message> {
         let Some(target) = self.quick_chat.shown_card().and(self.quick_chat_target()) else {
-            return Task::none();
+            return open(self);
         };
         self.dismiss_chat_picker();
         // Nobody sees any more that it listens.
@@ -349,17 +358,24 @@ impl Cagents {
         if let Some(runtime) = self.cards.get_mut(&target.card) {
             let _ = runtime.set_visible(false);
         }
+        let pane = self.workspace.focused();
+        let opened = open(self);
+        let moved = self.workspace.focused() != pane;
+        if moved {
+            self.quick_chat.came_from = None;
+        }
         let focus = match self.quick_chat.keyboard {
-            Keyboard::Here => self.leave_quick_chat(),
+            Keyboard::Here if !moved => self.leave_quick_chat(),
             // It answers once the composer has had it.
             Keyboard::Moving => Task::none(),
-            // It never left the control the person was in.
-            Keyboard::Elsewhere | Keyboard::Asking => {
+            // It never left the control the person was in, or the pane
+            // opened has it.
+            Keyboard::Here | Keyboard::Elsewhere | Keyboard::Asking => {
                 self.quick_chat.keyboard = Keyboard::Elsewhere;
                 Task::none()
             }
         };
-        Task::batch([focus, self.save_unsent_text_soon()])
+        Task::batch([opened, focus, self.save_unsent_text_soon()])
     }
 
     /// Gives the keyboard back to the control the box opened over.

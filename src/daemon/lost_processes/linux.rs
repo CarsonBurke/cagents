@@ -110,9 +110,8 @@ pub fn listener_census(named: &[Process]) -> Result<Vec<Survivor>, String> {
 /// permits signalling it. Its `/proc` directory's owner is no proof: a
 /// process that made itself undumpable, as ssh does, shows root there.
 fn owned_by(process: &Path, uid: u32) -> Result<bool, String> {
-    let status = match std::fs::read(process.join("status")) {
-        // Its name, cut to 15 bytes, can end in part of a character.
-        Ok(status) => String::from_utf8_lossy(&status).into_owned(),
+    let status = match crate::process::stat::read_lossy(process.join("status")) {
+        Ok(status) => status,
         // Gone since it was listed: nothing to prove or end.
         Err(error)
             if error.kind() == io::ErrorKind::NotFound
@@ -164,7 +163,7 @@ fn scan(
 }
 
 fn survivor(process: &Path, pid: i32, stat: Stat, proved: bool) -> Survivor {
-    let name = std::fs::read_to_string(process.join("comm"))
+    let name = crate::process::stat::read_lossy(process.join("comm"))
         .map(|name| name.trim_end().to_owned())
         .unwrap_or_default();
     let command = std::fs::read(process.join("cmdline"))

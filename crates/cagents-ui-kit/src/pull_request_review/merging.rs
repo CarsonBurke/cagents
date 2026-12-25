@@ -47,11 +47,29 @@ impl State {
     /// Whether there is a merge to offer: of an open pull request, by a shell
     /// that merges.
     fn offers_merging(&self) -> bool {
-        self.merges
+        self.merges && self.is_unsettled()
+    }
+
+    pub(super) fn is_unsettled(&self) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|target| target.pull_request.state.0 == "OPEN")
+    }
+
+    /// Whether merging is what the page offers first, rather than reviewing:
+    /// it is the reader's own, which they can't approve, nothing stands
+    /// against it, and no comments wait to be submitted.
+    pub(super) fn merging_leads(&self) -> bool {
+        self.offers_merging()
             && self
-                .target
+                .context
                 .as_ref()
-                .is_some_and(|target| target.pull_request.state.0 == "OPEN")
+                .is_some_and(|context| context.viewer_is_author)
+            && self.has_discussion_authority()
+            && self.pending_count() == 0
+            && self
+                .standing()
+                .is_some_and(|standing| standing.held.is_none() && standing.against.is_empty())
     }
 
     /// Whether GitHub, once read, left open whether it can be merged. That is
@@ -98,7 +116,11 @@ impl State {
         }
         let target = self.target.as_ref()?;
         let asked = self.asked_to_merge()?;
-        let control = button::secondary("Merge");
+        let control = if self.merging_leads() {
+            button::primary("Merge")
+        } else {
+            button::secondary("Merge")
+        };
         let blocked = if self.has_discussion_authority() {
             self.held()
         } else {
@@ -193,6 +215,8 @@ mod tests {
         let mut loaded = test_support::loaded(Vec::new(), Vec::new());
         loaded.merging = standing;
         test_support::finish_load(&mut state, loaded);
+        // Merging leads only on the reader's own.
+        state.context.as_mut().unwrap().viewer_is_author = true;
         state
     }
 
@@ -211,6 +235,7 @@ mod tests {
         assert!(state.offers_merging());
         assert_eq!(state.held(), None);
         assert_eq!(state.merge_notes(false).len(), 1);
+        assert!(!state.merging_leads(), "reviewing comes first");
     }
 
     /// Only the line that names the checks that failed can be asked about, in
@@ -280,8 +305,12 @@ mod tests {
         let unsaid = reviewing(None);
         assert!(unsaid.offers_merging() && unsaid.held().is_none());
         assert_eq!(unsaid.merge_notes(false).len(), 1);
-        let ready = reviewing(Some(standing(Vec::new(), None)));
+        assert!(!held.merging_leads() && !settling.merging_leads() && !unsaid.merging_leads());
+        let mut ready = reviewing(Some(standing(Vec::new(), None)));
+        assert!(ready.merging_leads());
         assert!(ready.merge_notes(false).is_empty());
+        ready.context.as_mut().unwrap().viewer_is_author = false;
+        assert!(!ready.merging_leads(), "another's is there to be reviewed");
     }
 
     #[test]

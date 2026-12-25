@@ -91,6 +91,7 @@ impl EditorDocument {
             auto_close: false,
             closers: Default::default(),
             matched_brackets: Default::default(),
+            conflicts: Default::default(),
         }
     }
 

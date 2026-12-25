@@ -101,6 +101,8 @@ pub enum FailureKind {
     /// The process that keeps the conversation didn't answer a request in
     /// time, or its answer broke off. It is still running.
     Unresponsive,
+    /// The provider's CLI executable wasn't found.
+    NotInstalled,
 }
 
 /// Opens the runtime's report of a provider that memory exhaustion ended.
@@ -554,6 +556,8 @@ impl<'a> Failure<'a> {
             FailureKind::OutOfMemory
         } else if reports_command_out_of_memory(runtime_report) {
             FailureKind::CommandOutOfMemory
+        } else if not_installed_provider(runtime_report).is_some() {
+            FailureKind::NotInstalled
         } else if super::no_allowance_reason(provider, runtime_report).is_some() {
             // Before limits: the provider's reason may mention its quota.
             FailureKind::NoAllowance
@@ -719,6 +723,10 @@ impl<'a> Failure<'a> {
                 // The actor is still running: nothing was lost, and a read
                 // it missed is asked for again until it answers.
                 "This can happen while the computer is very busy. The conversation is kept, and this clears once it answers.",
+            ),
+            (FailureKind::NotInstalled, _) => (
+                format!("{program} isn't installed"),
+                "Install it, then try again.",
             ),
         };
         if let Some(reset) = &reset {
@@ -1402,14 +1410,14 @@ delivery_outcomes! {
     /// conversation stayed on its account; the daemon may be hung, which the
     /// daemon health banner reports with its own restart.
     refused send ACCOUNT_SWITCH_UNANSWERED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon didn't respond in time to move the conversation to another account.",
-        "Send again, or restart the daemon if this keeps happening.";
+        "Send again, or restart the background service if this keeps happening.";
     /// A send that needed an automatic account switch, when no daemon could
     /// be reached to ask: its socket was missing or refused the connection,
     /// the connection closed before its handshake, or it speaks another
     /// protocol. Nothing was asked, so the conversation stayed on its
     /// account; a daemon that is gone or mismatched has its own banner.
     refused send ACCOUNT_SWITCH_UNREACHED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon couldn't be reached to move the conversation to another account.",
-        "Send again, or restart the daemon if this keeps happening.";
+        "Send again, or restart the background service if this keeps happening.";
 }
 
 impl DeliveryOutcome {
@@ -1535,6 +1543,14 @@ mod tests {
         // Text quoting the report is not one.
         assert_eq!(not_installed_provider(&format!("Earlier: {report}")), None);
         assert!(!is_notice(&report));
+        let parsed = Failure::parse(Provider::Claude, &claude)
+            .expect("missing provider report parses as NotInstalled");
+        assert_eq!(parsed.kind, FailureKind::NotInstalled);
+        assert_eq!(parsed.summary, "Claude Code isn't installed");
+        assert_eq!(
+            connection_cause(Provider::Claude, &claude),
+            "Claude Code isn't installed."
+        );
     }
 
     /// The message stays in the composer, and the answer above it is as

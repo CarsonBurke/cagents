@@ -824,6 +824,8 @@ struct PublishedState {
     /// An adopted original has not proved its startup commit. Its raw prefix
     /// and parked reader remain on the original worker until explicit Close.
     startup_unresolved: AtomicBool,
+    /// The program ran before this worker, under another one.
+    adopted: AtomicBool,
     /// An installed update still holds the promotion ticket. Even checked
     /// Close cannot act on the original before the ticket is released.
     startup_parked: AtomicBool,
@@ -989,6 +991,7 @@ impl PublishedState {
             #[cfg(target_os = "macos")]
             completed_screen_cached: AtomicBool::new(false),
             startup_unresolved: AtomicBool::new(false),
+            adopted: AtomicBool::new(false),
             startup_parked: AtomicBool::new(false),
             startup_diagnostic: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -1592,6 +1595,17 @@ impl RenderStreamFixture {
     /// Reports the agent the worker would observe in the foreground.
     pub fn set_agent_activity(&self, activity: Option<crate::agent::Activity>) {
         self.handle.inner.published.set_agent_activity(activity);
+    }
+
+    /// Reports when the terminal last received output.
+    pub fn set_activity(&self, activity: Option<TerminalOutputActivity>) {
+        *self
+            .handle
+            .inner
+            .published
+            .activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = activity;
     }
 
     pub fn acknowledged_generation(&self) -> u64 {

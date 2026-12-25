@@ -789,6 +789,8 @@ pub enum Message {
         generation: u64,
     },
     CancelDialog,
+    /// Escape pressed in the dialog on top, which took the key.
+    EscapeDialog,
     KeyEvent {
         event: keyboard::Event,
         /// Whether a widget already consumed this keystroke. The shell's
@@ -814,6 +816,8 @@ pub enum Message {
     TogglePaneInspector(CardId),
     /// Collapses this pane's inspector from over its content.
     ClosePaneInspector(CardId),
+    /// Returns the keyboard from this pane's docked inspector to the pane.
+    LeavePaneInspector(CardId),
     ContextSection(context_sections::Action),
     /// The search of files in this pane's inspector.
     FileSearch(CardId, crate::project_search_ui::Action),
@@ -834,6 +838,7 @@ pub enum Message {
         project: String,
         trusted: bool,
     },
+    DeviceProjectTrust(device_project_trust::Action),
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
         field: SettingsField,

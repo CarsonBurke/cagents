@@ -647,16 +647,7 @@ fn request(request: &chat::Request) -> api::PendingRequest {
                 choices_only: field.choices_only,
             })
             .collect(),
-        actions: request
-            .actions
-            .iter()
-            .map(|action| api::Choice {
-                note: action.id == chat::DENY && request.takes_denial_note(),
-                label: spelled_out(&action_label(action)).into_owned(),
-                description: spelled_out(&action.description).into_owned(),
-                ..choice(action)
-            })
-            .collect(),
+        actions: answers(request),
         parts: request_parts(request),
     }
 }
@@ -696,30 +687,131 @@ fn choice(choice: &chat::Choice) -> api::Choice {
     }
 }
 
-/// An answer's label as the phone app reads it. It tells a lasting answer by
-/// how its label starts, in the words it was released with, and shows no terms
-/// under a plan's main answer, so what approving allows goes in the label.
-fn action_label(action: &chat::Choice) -> String {
+/// A request's answers as the phone app reads them.
+fn answers(request: &chat::Request) -> Vec<api::Choice> {
+    let mut answers: Vec<_> = request
+        .actions
+        .iter()
+        .map(|action| {
+            let (label, description) = action_words(action);
+            api::Choice {
+                note: action.id == chat::DENY && request.takes_denial_note(),
+                label: spelled_out(&label).into_owned(),
+                description: spelled_out(&description).into_owned(),
+                ..choice(action)
+            }
+        })
+        .collect();
+    // Two rules may both be named by their descriptions alone.
+    for index in 1..answers.len() {
+        let label = &answers[index].label;
+        if label == ALLOW_AND_REMEMBER && answers[..index].iter().any(|one| one.label == *label) {
+            let numbered = (2..)
+                .map(|number| format!("{label} ({number})"))
+                .find(|label| answers.iter().all(|one| one.label != *label));
+            answers[index].label = numbered.unwrap_or_default();
+        }
+    }
+    answers
+}
+
+/// How the label starts, on the phone, of an answer that allows for good.
+const ALLOW_AND_REMEMBER: &str = "Allow and remember";
+
+/// The words by which the phone app tells that an answer refuses, wherever
+/// its label has them.
+const REFUSALS: [&str; 5] = ["DENY", "DECLINE", "REJECT", "CANCEL", "ABORT"];
+
+/// The words by which it tells that an answer lasts, of one with none of
+/// [`REFUSALS`].
+const LASTING: [&str; 4] = ["SESSION", "ALWAYS", "EVERY", "REMEMBER"];
+
+/// An answer's label and description as the phone app reads them. It tells
+/// what an answer grants by the label's words, those it was released with,
+/// and shows no terms under a plan's main answer, so what approving allows
+/// goes in the label. A rule that holds a word for refusing is named by the
+/// description alone, which the phone shows with every answer that allows
+/// more than its request.
+fn action_words(action: &chat::Choice) -> (String, Cow<'_, str>) {
+    let description = Cow::Borrowed(action.description.as_str());
     if action.label == "Approve"
         && let Some(mode) = chat::plan_approval_mode(&action.id)
     {
-        return match mode {
+        let label = match mode {
             "bypassPermissions" => "Approve and bypass permissions",
             "auto" => "Approve and use auto mode",
             "acceptEdits" => "Approve and accept edits automatically",
             _ => "Approve and ask before edits",
-        }
-        .into();
+        };
+        return (label.into(), description);
     }
-    for (label, phone) in [
-        (chat::ALLOW_AND_REMEMBER, "Allow and remember"),
-        (chat::DENY_AND_REMEMBER, "Deny and remember"),
-    ] {
-        if let Some(rule) = action.label.strip_prefix(label) {
-            return format!("{phone}{rule}");
-        }
+    if let Some(rule) = action.label.strip_prefix(chat::DENY_AND_REMEMBER) {
+        return (format!("Deny and remember{rule}"), description);
     }
-    action.label.clone()
+    if let Some(rule) = action.label.strip_prefix(chat::ALLOW_AND_REMEMBER) {
+        let upper = rule.to_uppercase();
+        if !REFUSALS.iter().any(|word| upper.contains(word)) {
+            return (format!("{ALLOW_AND_REMEMBER}{rule}"), description);
+        }
+        let description = if names(&action.description, rule) {
+            description
+        } else {
+            format!("{}. {}", action.label, action.description)
+                .trim_end()
+                .to_owned()
+                .into()
+        };
+        return (ALLOW_AND_REMEMBER.into(), description);
+    }
+    // Codex numbers answers it would otherwise word alike.
+    let (label, number) = match action.label.rsplit_once(" (") {
+        Some((label, _)) if label.ends_with(chat::FOR_THIS_CHAT) => {
+            (label, &action.label[label.len()..])
+        }
+        _ => (action.label.as_str(), ""),
+    };
+    if label.ends_with(chat::FOR_THIS_CHAT) {
+        return (format!("{label} session{number}"), description);
+    }
+    // An answer without such a word reads as one for this request alone.
+    let upper = action.label.to_uppercase();
+    let says = |words: &[&str]| words.iter().any(|word| upper.contains(word));
+    let label = if says(&REFUSALS) || says(&LASTING) {
+        action.label.clone()
+    } else if action
+        .description
+        .starts_with(chat::ACP_LASTING_DESCRIPTION)
+    {
+        format!("{} (remembered)", action.label)
+    } else if chat::decides_with_terms(action)
+        || action.description == chat::subject::UNKNOWN_ANSWER
+    {
+        format!("{} (may be remembered)", action.label)
+    } else {
+        action.label.clone()
+    };
+    (label, description)
+}
+
+/// Whether `description` names the rule a label ends with, which may be
+/// quoted, be numbered, and have a part left out where it is long.
+fn names(description: &str, rule: &str) -> bool {
+    let rule = match rule.rsplit_once(" (") {
+        Some((rule, number))
+            if number
+                .strip_suffix(')')
+                .is_some_and(|number| number.parse::<usize>().is_ok()) =>
+        {
+            rule
+        }
+        _ => rule,
+    };
+    let rule = rule
+        .trim()
+        .trim_start_matches('\u{201c}')
+        .trim_end_matches('\u{201d}');
+    rule.split('\u{2026}')
+        .all(|part| description.contains(part))
 }
 
 fn tool_status(status: chat::ToolStatus) -> api::ToolStatus {

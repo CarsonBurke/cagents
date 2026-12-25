@@ -187,6 +187,21 @@ fn an_enter_meant_for_the_way_out_never_merges() {
     assert!(confirms(&typed(&app, confirm_focus_id(), enter(false))));
 }
 
+/// One Escape closes the question from the message being written, whose
+/// fields would take the key to blur themselves.
+#[test]
+fn one_escape_closes_the_question_from_its_message() {
+    for focused in [title_focus_id(), body_focus_id()] {
+        let mut app = asked(question(Vec::new(), None));
+        drop(dialog_ui::tests::press(
+            &mut app,
+            focused.clone(),
+            dialog_ui::tests::key_press(keyboard::key::Named::Escape),
+        ));
+        assert!(!app.merge_pull_request.is_open(), "{focused:?}");
+    }
+}
+
 #[test]
 fn enter_merges_nothing_while_something_stands_against_it() {
     let mut app = crate::app::tests::context_inspector_test_app(true);
@@ -366,7 +381,9 @@ fn an_unclear_merge_whose_question_closed_is_looked_at_again() {
         merge_answer(&mut app, ticket, Ok(Reply::Unknown("Lost.".into())));
         let said = app.status.as_ref().unwrap().message.clone();
         assert_eq!(said, "#1 may have merged");
-        assert!(app.merge_pull_request.under_way.is_empty());
+        assert_eq!(app.merge_pull_request.under_way.len(), 1);
+        assert_eq!(app.merge_pull_request.under_way[0].doing, Doing::Asking);
+        assert!(app.merge_pull_request.under_way[0].unclear);
         send(
             &mut app,
             Action::Looked {
@@ -374,10 +391,227 @@ fn an_unclear_merge_whose_question_closed_is_looked_at_again() {
                 answer: Ok(Reply::Question(Box::new(question(Vec::new(), held)))),
             },
         );
+        assert!(app.merge_pull_request.under_way.is_empty());
         app.status.as_ref().unwrap().message.clone()
     };
     assert_eq!(looked(Some(Held::Merged)), MERGED);
     assert_eq!(looked(None), "#1 isn't merged, as far as GitHub says now");
+}
+
+/// While a follow-up look after a closed unclear merge is still in flight,
+/// asking again re-attaches the waiting question instead of opening a fresh
+/// mergeable one, and the arriving look settles it cleanly.
+#[test]
+fn a_closed_unclear_merge_reattaches_while_looking_and_settles_on_look() {
+    let closed_and_unknown = || {
+        let mut app = asked(question(Vec::new(), None));
+        send(&mut app, Action::Confirm);
+        let ticket = dialog(&mut app).ticket;
+        send(&mut app, Action::Dismiss);
+        merge_answer(&mut app, ticket, Ok(Reply::Unknown("Lost.".into())));
+        assert!(!app.merge_pull_request.is_open());
+        assert_eq!(app.merge_pull_request.under_way.len(), 1);
+        assert_eq!(app.merge_pull_request.under_way[0].doing, Doing::Asking);
+        assert!(app.merge_pull_request.under_way[0].unclear);
+        app
+    };
+
+    // Re-attached while `Looked` is pending, then settled as still open.
+    let mut app = closed_and_unknown();
+    drop(app.ask_merge(asking()));
+    assert!(app.merge_pull_request.is_open());
+    assert!(app.merge_pull_request.under_way.is_empty());
+    assert_eq!(dialog(&mut app).doing, Doing::Asking);
+    assert!(dialog(&mut app).unclear);
+    assert_eq!(dialog(&mut app).failure.as_deref(), Some("Lost."));
+    assert!(dialog(&mut app).confirmed().is_none());
+    send(&mut app, Action::Confirm);
+    assert_eq!(dialog(&mut app).doing, Doing::Asking, "nothing is sent");
+
+    // Dismissing again before the look returns keeps it under way.
+    send(&mut app, Action::Dismiss);
+    assert_eq!(app.merge_pull_request.under_way.len(), 1);
+    drop(app.ask_merge(asking()));
+    assert!(app.merge_pull_request.under_way.is_empty());
+
+    send(
+        &mut app,
+        Action::Looked {
+            key: key(),
+            answer: Ok(Reply::Question(Box::new(question(Vec::new(), None)))),
+        },
+    );
+    assert_eq!(dialog(&mut app).doing, Doing::Waiting);
+    assert!(!dialog(&mut app).unclear);
+    assert_eq!(dialog(&mut app).failure.as_deref(), Some("Lost."));
+    assert!(dialog(&mut app).confirmed().is_some());
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    assert!(app.status.is_none());
+    send(&mut app, Action::Dismiss);
+    assert!(app.merge_pull_request.under_way.is_empty());
+
+    // Re-attached while `Looked` is pending, then settled as already merged.
+    let mut app = closed_and_unknown();
+    drop(app.ask_merge(asking()));
+    send(
+        &mut app,
+        Action::Looked {
+            key: key(),
+            answer: Ok(Reply::Question(Box::new(question(
+                Vec::new(),
+                Some(Held::Merged),
+            )))),
+        },
+    );
+    assert_eq!(dialog(&mut app).doing, Doing::Waiting);
+    assert!(!dialog(&mut app).unclear);
+    assert_eq!(dialog(&mut app).failure, None);
+    assert_eq!(dialog(&mut app).heading(), "#1 is merged");
+    assert!(dialog(&mut app).confirmed().is_none());
+    assert_eq!(app.status.as_ref().unwrap().message, MERGED);
+    assert!(app.merge_pull_request.under_way.is_empty());
+
+    // Re-attached while `Looked` is pending, then the look fails.
+    let mut app = closed_and_unknown();
+    drop(app.ask_merge(asking()));
+    send(
+        &mut app,
+        Action::Looked {
+            key: key(),
+            answer: Err("Offline.".into()),
+        },
+    );
+    assert_eq!(dialog(&mut app).doing, Doing::Unanswered);
+    assert_eq!(dialog(&mut app).failure.as_deref(), Some("Lost."));
+    assert!(dialog(&mut app).may_ask_again());
+    assert!(dialog(&mut app).confirmed().is_none());
+    send(&mut app, Action::Dismiss);
+    assert!(app.merge_pull_request.under_way.is_empty());
+
+    // Stays closed and the look fails: under_way clears rather than leaking.
+    let mut app = closed_and_unknown();
+    send(
+        &mut app,
+        Action::Looked {
+            key: key(),
+            answer: Err("Offline.".into()),
+        },
+    );
+    assert!(app.merge_pull_request.under_way.is_empty());
+    assert_eq!(app.status.as_ref().unwrap().message, "#1 may have merged");
+}
+
+/// Repository spelling differences between a lowercased remote/monitor key
+/// and canonical GitHub casing still match under-way merges and completion.
+#[test]
+fn merge_guards_match_pull_request_keys_case_insensitively() {
+    let lower_key = PullRequestKey::from_url("https://github.com/owner/repo/pull/1").unwrap();
+    let upper_key = PullRequestKey::from_url("https://github.com/Owner/Repo/pull/1").unwrap();
+    assert_ne!(lower_key, upper_key);
+    assert!(unsent::is_same(&lower_key, &upper_key));
+
+    let mut pr = test_support::pull_request(1);
+    pr.url = "https://github.com/Owner/Repo/pull/1".into();
+    let pr_question = |held| Question {
+        pull_request: pr.clone(),
+        ..question(Vec::new(), held)
+    };
+    let merged_reply = || {
+        let mut merged = pr.clone();
+        merged.state = RemoteValue("MERGED".into());
+        Ok(Reply::Merged {
+            pull_request: Box::new(merged),
+            read: None,
+        })
+    };
+
+    // Confirm with lowercased key, dismiss, re-attach with canonical case,
+    // and complete with canonical case.
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    drop(app.open_merge_question(Asked {
+        pull_request: lower_key.clone(),
+        shown: Some("a".repeat(40)),
+    }));
+    answer_with(&mut app, pr_question(None));
+    send(&mut app, Action::Title("Mine (#1)".into()));
+    send(&mut app, Action::Confirm);
+    let ticket = dialog(&mut app).ticket;
+    send(&mut app, Action::Dismiss);
+    assert_eq!(app.merge_pull_request.under_way.len(), 1);
+
+    drop(app.ask_merge(Asked {
+        pull_request: upper_key.clone(),
+        shown: Some("a".repeat(40)),
+    }));
+    assert!(app.merge_pull_request.is_open());
+    assert!(app.merge_pull_request.under_way.is_empty());
+    assert_eq!(dialog(&mut app).doing, Doing::Merging);
+    assert_eq!(dialog(&mut app).ticket, ticket);
+
+    send(
+        &mut app,
+        Action::Merged {
+            key: upper_key.clone(),
+            ticket,
+            answer: merged_reply(),
+        },
+    );
+    assert!(!app.merge_pull_request.is_open());
+    assert!(app.merge_pull_request.under_way.is_empty());
+    assert_eq!(app.status.as_ref().unwrap().message, MERGED);
+    assert!(app.unsent_text().merges.is_empty());
+
+    // Confirm with lowercased key, dismiss, Reply::Unknown, re-attach and
+    // settle `Looked` with canonical case.
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    drop(app.open_merge_question(Asked {
+        pull_request: lower_key.clone(),
+        shown: Some("a".repeat(40)),
+    }));
+    answer_with(&mut app, pr_question(None));
+    send(&mut app, Action::Confirm);
+    let ticket = dialog(&mut app).ticket;
+    send(&mut app, Action::Dismiss);
+    send(
+        &mut app,
+        Action::Merged {
+            key: upper_key.clone(),
+            ticket,
+            answer: Ok(Reply::Unknown("Lost.".into())),
+        },
+    );
+    assert_eq!(app.merge_pull_request.under_way.len(), 1);
+
+    drop(app.ask_merge(Asked {
+        pull_request: upper_key.clone(),
+        shown: None,
+    }));
+    assert!(app.merge_pull_request.under_way.is_empty());
+    assert_eq!(dialog(&mut app).doing, Doing::Asking);
+    assert!(dialog(&mut app).unclear);
+
+    send(
+        &mut app,
+        Action::Looked {
+            key: upper_key.clone(),
+            answer: Ok(Reply::Question(Box::new(pr_question(None)))),
+        },
+    );
+    assert_eq!(dialog(&mut app).doing, Doing::Waiting);
+    assert!(!dialog(&mut app).unclear);
+    assert!(app.status.is_none());
+
+    // Merged completion with differing case closes an open question for the
+    // same pull request even with a different ticket.
+    send(
+        &mut app,
+        Action::Merged {
+            key: upper_key,
+            ticket: ticket + 99,
+            answer: merged_reply(),
+        },
+    );
+    assert!(!app.merge_pull_request.is_open());
 }
 
 /// Closed only once it looks again, the question still says what became of
