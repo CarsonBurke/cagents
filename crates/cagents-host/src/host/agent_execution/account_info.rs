@@ -201,6 +201,7 @@ pub(super) fn read(
                     runtime.block_on(probe::run_with_standard_deadline(
                         account.clone(),
                         cache.clone(),
+                        false,
                     ))
                 } else {
                     runtime.block_on(probe::run(account.clone(), cache.clone(), true))
@@ -402,10 +403,7 @@ impl Accounts {
             id: account.id(),
             label,
             status: usage.map(|usage| usage.status),
-            stale: RemainingWindow::stale(
-                usage.and_then(|usage| self.now.checked_sub(usage.observed_at)),
-                &remaining,
-            ),
+            stale: usage.is_none_or(|usage| RemainingWindow::stale(usage, &remaining, self.now)),
             remaining,
             observed_at: usage.map(|usage| usage.observed_at),
             ordinary_usage_allowed: usage.and_then(|usage| usage.ordinary_usage_allowed),

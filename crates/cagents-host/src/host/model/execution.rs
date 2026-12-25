@@ -1092,8 +1092,9 @@ impl Registry {
     }
 
     /// Sessions whose accepted prompts can wait for the successor. A matching
-    /// older run with an unproved outcome disables automatic dispatch even
-    /// when its accepted successor is now the latest directory row.
+    /// older run with an unproved outcome that nobody acknowledged disables
+    /// automatic dispatch even when its accepted successor is now the latest
+    /// directory row.
     pub(in crate::host) fn agent_queues_ready_for_update(
         &self,
     ) -> Result<BTreeSet<TerminalId>, String> {
@@ -1104,7 +1105,7 @@ impl Registry {
                  WHERE a.session_id IS NOT NULL
                    AND EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND {UNSENT})
                    AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
-                       (r.state IN ('running', 'waiting', 'interrupted')
+                       (r.state IN ('running', 'waiting') OR ({UNACKNOWLEDGED_INTERRUPTION})
                         OR (r.state = 'accepted' AND NOT ({UNSENT}))))"
             ))
             .map_err(|error| error.to_string())?;
@@ -3945,7 +3946,9 @@ impl Registry {
     /// Both processes must come from boots before `boot`, so neither can still
     /// act; the agent then follows the pane, which records the later reopen,
     /// and authority left to either is dropped. An agent with unsettled work
-    /// is left for that work's own recovery. Returns how many were rebound.
+    /// is left for that work's own recovery, and so is a finished automation
+    /// run whose pane a window will show as its saved transcript: following
+    /// the pane would forget that the run ended. Returns how many were rebound.
     pub(in crate::host) fn adopt_reopened_panes(
         &mut self,
         boot: &crate::model::BootId,
@@ -3989,6 +3992,9 @@ impl Registry {
                 || shown.launch.provider != bound.launch.provider
                 || shown.launch.recipe.working_directory != bound.launch.recipe.working_directory
                 || unsettled(&tx, agent.id)?
+                || (matches!(agent.origin, Origin::Automation { .. })
+                    && crate::workspace_model::views::reads_finished_run(&agent, &shown)
+                    && process_ended(&tx, agent.id)?)
             {
                 continue;
             }

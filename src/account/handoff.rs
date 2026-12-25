@@ -829,6 +829,49 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_conversation_in_several_files_is_not_copied_in_part() {
+        let id = uuid::Uuid::new_v4();
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let sessions = home.join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let target = home.join("alternate");
+        let lineage = || rollouts::lineage(&home, &target, &id.to_string());
+        let meta = |id: uuid::Uuid, base: serde_json::Value| {
+            let payload = serde_json::json!({
+                "id": id, "history_mode": "paginated", "history_base": base
+            });
+            let meta = serde_json::json!({"type": "session_meta", "payload": payload});
+            format!("{meta}\n")
+        };
+        let rollout = sessions.join(format!("rollout-2026-11-27T10-00-00-{id}.jsonl"));
+        fs::write(&rollout, meta(id, serde_json::Value::Null)).unwrap();
+        assert!(lineage().unwrap().unwrap().bases.is_empty());
+        // Codex began this one when the person went back to an earlier message.
+        let own = uuid::Uuid::new_v4();
+        let later = rollout.with_file_name(format!("rollout-2026-11-27T11-00-00-{id}_{own}.jsonl"));
+        fs::write(&later, "").unwrap();
+        let refused = lineage().err().unwrap();
+        assert!(refused.contains("more than one file"), "{refused}");
+        fs::remove_file(&later).unwrap();
+        // A fork has a name like any other, and says what it continues. That
+        // goes along once it is there.
+        let first = meta(own, serde_json::Value::Null);
+        let base = serde_json::json!({
+            "thread_id": own, "end_ordinal_exclusive": 1, "end_byte_offset": first.len()
+        });
+        fs::write(&rollout, meta(id, base)).unwrap();
+        let refused = lineage().err().unwrap();
+        assert!(refused.contains("isn't saved on this account"), "{refused}");
+        let original = sessions.join(format!("rollout-2026-11-27T09-00-00-{own}.jsonl"));
+        fs::write(&original, &first).unwrap();
+        let bases = lineage().unwrap().unwrap().bases;
+        assert_eq!(bases.len(), 1);
+        assert_eq!(bases[0].source, original);
+        assert_eq!(bases[0].length, first.len() as u64);
+    }
+
+    #[test]
     fn long_matching_history_extends_exactly_and_identical_copy_preserves_the_entry() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 

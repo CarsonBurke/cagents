@@ -133,6 +133,7 @@ impl ControlClient {
             | Operation::ContinueInterrupted { .. }
             | Operation::Deliver(_)
             | Operation::Resume(_) => Some(AGENT_RESUME_TIMEOUT),
+            Operation::Transcript(_) => Some(TRANSCRIPT_TIMEOUT),
             _ => None,
         }
         .map(|budget| Instant::now() + budget);
