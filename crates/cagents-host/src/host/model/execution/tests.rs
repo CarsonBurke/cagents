@@ -2294,6 +2294,62 @@ fn a_free_slot_goes_to_the_person_and_then_to_the_least_busy_caller() {
     assert_eq!(waiting, [&person[..], &[others], &agents].concat());
 }
 
+/// A later release can save an agent, a run or a run's state that this one has
+/// no word for. What it can't read stays queued, with what the same agent has
+/// behind it, and hides no other agent.
+#[test]
+fn what_cannot_be_read_keeps_its_queue_and_hides_no_other_agent() {
+    let (mut registry, _directory, request) = fixture();
+    let [readable, agent, run, state] = ["readable", "agent", "run", "state"].map(|key| {
+        let request = Submit {
+            idempotency_key: key.into(),
+            ..request.clone()
+        };
+        registry.submit_agent(&Origin::User, &request, 1).unwrap()
+    });
+    let held = [&agent, &run, &state].map(|first| {
+        let next = follow_up(first.agent.id, &format!("behind {}", first.run.id));
+        let next = registry.submit_agent(&Origin::User, &next, 2).unwrap();
+        (first.run.id, next.run.id)
+    });
+    for (change, id) in [
+        (
+            "UPDATE agents SET record = json_set(record, '$.spec.provider', 'Later') WHERE id = ?1",
+            agent.agent.id.to_string(),
+        ),
+        (
+            "UPDATE agent_runs SET record = json_set(record, '$.state', 'Later') WHERE id = ?1",
+            run.run.id.to_string(),
+        ),
+        (
+            "UPDATE agent_runs SET state = 'later', record = json_set(record, '$.state', 'Later')
+             WHERE id = ?1",
+            state.run.id.to_string(),
+        ),
+    ] {
+        assert_eq!(registry.db.execute(change, [id]).unwrap(), 1);
+    }
+
+    let listed: Vec<_> = registry
+        .agents(None)
+        .unwrap()
+        .into_iter()
+        .map(|agent| agent.id)
+        .collect();
+    assert_eq!(listed, [state.agent.id, run.agent.id, readable.agent.id]);
+    let queued: Vec<_> = registry
+        .queued_agent_runs()
+        .unwrap()
+        .into_iter()
+        .map(|queued| queued.run.id)
+        .collect();
+    assert_eq!(queued, [readable.run.id]);
+    for (first, behind) in held {
+        assert_eq!(registry.run_ahead_of(behind).unwrap(), Some(first));
+        assert!(registry.agent_run_is_queued(behind).unwrap());
+    }
+}
+
 #[test]
 fn an_agent_holds_at_most_max_queued_prompts_behind_its_run() {
     use crate::agent_execution::mailbox::State as Mail;
