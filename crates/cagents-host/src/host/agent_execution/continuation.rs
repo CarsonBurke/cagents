@@ -3189,10 +3189,12 @@ impl<'a> Attempt<'a> {
                 announce(self.host, &registry(self.host)?);
                 return Ok(if sent { After::Asked } else { After::Over });
             }
-            // A daemon that ends from here on doesn't know whether it was
-            // asked, and one that doesn't get here knows it was not.
-            self.wait.phase = WaitPhase::Asking;
-            let unsaid = self.wait.unsaid.take();
+            // A daemon that ends from here on can still ask a surviving
+            // `takes_once` helper whether it took the prompt; otherwise it
+            // leaves the wait for the person to decide.
+            let asking_actor = handle.surviving_once_actor();
+            self.wait.begin_asking(asking_actor);
+            let unsaid = self.wait.unsaid.take_if(|_| asking_actor.is_none());
             if !self.save()? {
                 return Ok(After::Look);
             }
@@ -3219,7 +3221,10 @@ impl<'a> Attempt<'a> {
             });
             if let Some(after) = ask_outcome(started.id, sent, || {
                 self.wait.phase = WaitPhase::Waiting;
-                self.wait.unsaid = unsaid;
+                self.wait.clear_asking();
+                if let Some(unsaid) = unsaid {
+                    self.wait.unsaid = Some(unsaid);
+                }
                 self.save().map(drop)
             })? {
                 return Ok(after);

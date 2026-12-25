@@ -12,6 +12,19 @@ use crate::chat::{
     protocol::{Adapter, ProcessSpec, Step},
 };
 use std::{collections::BTreeMap, sync::Arc};
+/// Local proxy state for inputs submitted by this daemon to a retained helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalInputStatus {
+    /// No local input is pending or uncertain on this proxy.
+    Clear,
+    /// An input from this proxy is still in flight, pending acknowledgement,
+    /// or actively retransmitting/settling.
+    InFlight,
+    /// An uncertain input became unresolvable (`unsettleable` and no longer
+    /// retransmitting), so this proxy cannot safely submit new inputs.
+    Unsettleable,
+}
+
 #[derive(Clone)]
 pub struct Handle(Owner);
 
@@ -149,6 +162,17 @@ impl Handle {
                 std::sync::Arc::new(notify),
             );
         (Self(Owner::Remote(remote)), helper)
+    }
+    /// Reattaches a fresh proxy to an existing surviving
+    /// [`ScriptedHelper`](super::retained_actor::transport::scripted_helper::ScriptedHelper),
+    /// preserving its `actor_instance` as after a daemon restart.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_scripted_reattach(
+        helper: &super::retained_actor::transport::scripted_helper::ScriptedHelper,
+        source: &crate::chat::Session,
+        scope: Result<crate::account::scope::LaunchAccountScope, String>,
+    ) -> Self {
+        Self(Owner::Remote(helper.reattach(source, scope)))
     }
     /// A retained attachment whose proxy already recorded a terminal failure.
     #[cfg(any(test, feature = "test-support"))]
@@ -505,6 +529,22 @@ impl Handle {
                 remote.call_until("ack_outbox", serde_json::json!([through]), deadline)
             }
             _ => Err("This actor has no retained outcome outbox".into()),
+        }
+    }
+    /// Status of inputs submitted by this daemon's local proxy to its helper.
+    pub fn local_input_status(&self) -> LocalInputStatus {
+        match &self.0 {
+            Owner::Local(_) => LocalInputStatus::Clear,
+            Owner::Remote(remote) => remote.local_input_status(),
+        }
+    }
+    /// Marks the current uncertain input on this proxy as unresolvable
+    /// (`unsettleable` with no retransmission), as when settling times out.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_stop_settling_uncertain_input(&self) {
+        match &self.0 {
+            Owner::Remote(remote) => remote.fixture_stop_settling_uncertain_input(),
+            Owner::Local(_) => panic!("only a retained actor has an uncertain input fence"),
         }
     }
     #[cfg(any(test, feature = "test-support"))]

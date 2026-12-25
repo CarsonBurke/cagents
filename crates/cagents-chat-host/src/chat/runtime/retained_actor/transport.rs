@@ -1080,9 +1080,19 @@ impl RemoteActor {
         let mut untold = Resident::clone(remote.state.get_mut().unwrap());
         untold.delegation_restrictions = None;
         remote.untold_restrictions = untold_restrictions(&source, &untold);
+        remote.environment = Mutex::new(crate::terminal_ipc::ChatExecutionEnvironment(
+            source.launch.recipe.environment.clone(),
+        ));
         remote.source = source;
         remote.launch_account_scope = scope;
         actor
+    }
+    /// Sets the proxy's actor instance to match an existing surviving helper,
+    /// as after a daemon restart. Only before the proxy is shared.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::chat::runtime) fn fixture_set_instance(&mut self, instance: uuid::Uuid) {
+        let remote = Arc::get_mut(&mut self.0).expect("the fixture proxy is unshared");
+        remote.identity.instance = instance;
     }
     /// The helper opens the frames of mail and of what cagents itself sends,
     /// as an installed one does. Only before the proxy is shared.
