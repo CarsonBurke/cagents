@@ -617,15 +617,20 @@ impl SourceControlModel {
         self.groups.iter().any(|group| !group.is_empty())
     }
 
-    /// Whether changes can be put aside or taken back now. Git does neither
+    /// Why changes can't be put aside or taken back now. Git does neither
     /// before the first commit, or while it stopped at conflicts.
-    pub fn can_stash(&self) -> bool {
-        !self.busy()
-            && self.head_oid.is_some()
-            && self.operation.is_none()
-            && self
-                .group(ChangeArea::Conflict)
-                .is_none_or(ChangeGroup::is_empty)
+    pub fn stash_refusal(&self) -> Option<Cow<'static, str>> {
+        if self.busy() {
+            Some("Git operation in progress".into())
+        } else if let Some(operation) = &self.operation {
+            Some(format!("Finish or abort the {} first", operation.kind.noun()).into())
+        } else if self.conflict_count() > 0 {
+            Some("Resolve the conflicts first".into())
+        } else if self.head_oid.is_none() {
+            Some("This branch has no commits yet".into())
+        } else {
+            None
+        }
     }
 
     /// What a stash of the changes is called: the first file and how many

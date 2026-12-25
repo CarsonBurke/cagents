@@ -446,6 +446,19 @@ impl Cagents {
         Task::none()
     }
 
+    /// Reloads the bound worktree and every other one an inspector shows.
+    pub(super) fn reload_shown_source_controls(&mut self) -> Task<Message> {
+        let shown: Vec<ActiveWorktreeKey> = self
+            .sidebar_model
+            .source_control
+            .iter()
+            .map(|source| &source.key)
+            .chain(self.inspector_sources.entries.keys())
+            .cloned()
+            .collect();
+        Task::batch(shown.iter().map(|key| self.reload_source_control(key)))
+    }
+
     pub(super) fn source_control_snapshot_task(&mut self, key: ActiveWorktreeKey) -> Task<Message> {
         let remote = crate::device::is_remote();
         self.cancel_source_read();
