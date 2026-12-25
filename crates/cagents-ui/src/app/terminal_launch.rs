@@ -263,7 +263,17 @@ pub(super) fn reopened_agent(session: &TerminalSession) -> Option<(LaunchRecipe,
 
 /// What relaunching this terminal starts, or why it starts nothing.
 pub(crate) fn terminal_relaunch_plan(session: &TerminalSession) -> Result<Relaunch, String> {
+    runs_again(session)?;
     terminal_relaunch(session, &saved_relaunch(session).0).map(|(_, relaunch)| relaunch)
+}
+
+/// A worktree's setup commands run once from cagents, whatever became of
+/// them: the daemon refuses their saved recipe after that.
+fn runs_again(session: &TerminalSession) -> Result<(), String> {
+    if crate::upgrade::is_worktree_setup_recipe(&session.launch) {
+        return Err(terminal_failure::SETUP_RUNS_ONCE.into());
+    }
+    Ok(())
 }
 
 /// The command a relaunch falls back to, and the last exit it carries.
@@ -284,6 +294,7 @@ pub(super) fn saved_relaunch(session: &TerminalSession) -> (LaunchRecipe, Option
 pub(super) fn fresh_terminal_relaunch(
     session: &TerminalSession,
 ) -> Result<TerminalSession, String> {
+    runs_again(session)?;
     let (recipe, last_exit) = saved_relaunch(session);
     let resume_recipe = session.agent_resume_recipe();
     let resume_hint = resume_recipe

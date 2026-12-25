@@ -196,6 +196,12 @@ const RETRY_SHELL: &str = "Retry starts a new shell in this pane.";
 /// Retry would refuse to start anything, so the pane disables it. The disabled
 /// Retry's accessible description repeats this.
 pub(super) use crate::terminal::recovery::RETRY_UNAVAILABLE;
+/// The same, for the terminal of a worktree's setup commands.
+pub(super) const SETUP_RUNS_ONCE: &str = "cagents starts a worktree's setup commands only once. To run them again, open a new terminal and enter `cagents work setup run .`";
+/// What to do about setup commands whose terminal didn't open.
+const SETUP_NOT_STARTED_GUIDANCE: &str =
+    "To run them, open a new terminal and enter `cagents work setup run .`";
+const SETUP_NOT_STARTED: &str = "setup_start_failed";
 /// The title of a new terminal's pane when the terminal didn't open, naming
 /// the device it was to run on.
 pub(super) fn creation_title(pane: Option<&str>) -> Cow<'static, str> {
@@ -207,8 +213,10 @@ pub(super) fn creation_title(pane: Option<&str>) -> Cow<'static, str> {
     }
 }
 
-/// Why a new terminal didn't open and what the user can do next.
-pub(super) fn creation_failure(reason: &str, login_busy: bool) -> Failure {
+/// Why a new terminal didn't open and what the user can do next. Retry may no
+/// longer start the commands of a `setup` terminal, so it names the way that
+/// does.
+pub(super) fn creation_failure(reason: &str, login_busy: bool, setup: bool) -> Failure {
     if login_busy {
         return Failure::Creation {
             incident: uuid::Uuid::new_v4(),
@@ -244,9 +252,19 @@ pub(super) fn creation_failure(reason: &str, login_busy: bool) -> Failure {
     }
     Failure::Creation {
         incident: uuid::Uuid::new_v4(),
-        code: "start_failed",
+        code: if setup {
+            SETUP_NOT_STARTED
+        } else {
+            "start_failed"
+        },
+        guidance: if !setup {
+            Some("Fix the problem above, then choose Retry.")
+        } else if sentence.contains("cagents work setup run") {
+            None
+        } else {
+            Some(SETUP_NOT_STARTED_GUIDANCE)
+        },
         message: sentence,
-        guidance: Some("Fix the problem above, then choose Retry."),
     }
 }
 /// What Retry launches in place of a terminal.
@@ -286,13 +304,21 @@ fn new_terminal(session: &TerminalSession) -> NewTerminal {
         Err(_) => NewTerminal::Refused,
     }
 }
+/// Why Retry can't start `session` again.
+fn retry_unavailable(session: &TerminalSession) -> &'static str {
+    if crate::upgrade::is_worktree_setup_recipe(&session.launch) {
+        SETUP_RUNS_ONCE
+    } else {
+        RETRY_UNAVAILABLE
+    }
+}
 fn new_terminal_consequence(session: &TerminalSession) -> Cow<'static, str> {
     match new_terminal(session) {
         NewTerminal::Resume => RETRY_RESUME.into(),
         NewTerminal::Picker(provider) => retry_picker(provider).into(),
         NewTerminal::Shell => RETRY_SHELL.into(),
         NewTerminal::Fresh => RETRY_FRESH.into(),
-        NewTerminal::Refused => RETRY_UNAVAILABLE.into(),
+        NewTerminal::Refused => retry_unavailable(session).into(),
     }
 }
 /// What Retry will do once the daemon has restored its terminals. A pane with a
@@ -306,7 +332,7 @@ fn restoring_consequence(session: &TerminalSession) -> Cow<'static, str> {
         NewTerminal::Picker(provider) => retry_after_restoring_picker(provider).into(),
         NewTerminal::Shell => RETRY_AFTER_RESTORING_SHELL.into(),
         NewTerminal::Fresh => RETRY_AFTER_RESTORING_FRESH.into(),
-        NewTerminal::Refused => RETRY_UNAVAILABLE.into(),
+        NewTerminal::Refused => retry_unavailable(session).into(),
     }
 }
 /// What Retry does for a terminal whose daemon is gone: the plan recovery will
@@ -317,7 +343,7 @@ fn replacement_consequence(session: &TerminalSession) -> Cow<'static, str> {
         NewTerminal::Picker(provider) => retry_picker(provider).into(),
         NewTerminal::Shell => RETRY_SHELL.into(),
         NewTerminal::Fresh => RETRY_FRESH.into(),
-        NewTerminal::Refused => RETRY_UNAVAILABLE.into(),
+        NewTerminal::Refused => retry_unavailable(session).into(),
     }
 }
 /// The same plan, once Retry has established that the process is gone.
@@ -333,7 +359,7 @@ fn after_check_consequence(session: &TerminalSession) -> Cow<'static, str> {
         NewTerminal::Fresh => {
             "Retry checks that it has stopped, then runs the saved command again from the beginning in this pane.".into()
         }
-        NewTerminal::Refused => RETRY_UNAVAILABLE.into(),
+        NewTerminal::Refused => retry_unavailable(session).into(),
     }
 }
 /// What Retry will do once the terminal holding this work has stopped.
@@ -444,7 +470,10 @@ impl Details {
     /// explained the last attempt.
     fn expects_no_launch(&self) -> bool {
         self.retry_refusal.is_some()
-            || matches!(self.consequence.as_ref(), RETRY_REFUSED | RETRY_UNAVAILABLE)
+            || matches!(
+                self.consequence.as_ref(),
+                RETRY_REFUSED | RETRY_UNAVAILABLE | SETUP_RUNS_ONCE
+            )
             || self.retry_is_blocked()
     }
     fn attempt_title(&self) -> &'static str {
@@ -1378,7 +1407,7 @@ impl Cagents {
             self.cards.get(&card),
             Some(CardRuntime::Failed(Failure::Terminal(details)))
                 if details.retry_is_blocked()
-        )
+        ) || self.setup_not_started(card)
     }
     /// Retry can't help for now, and the pane says to open a new terminal, so
     /// it offers one beside Retry.
@@ -1390,15 +1419,32 @@ impl Cagents {
                     details.consequence.as_ref(),
                     RETRY_BLOCKED_RETIRED | RETRY_BLOCKED_REFUSED
                 )
+        ) || self.setup_not_started(card)
+    }
+    /// Whether `card` says that a worktree's setup commands didn't start.
+    fn setup_not_started(&self, card: CardId) -> bool {
+        matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Failed(Failure::Creation {
+                code: SETUP_NOT_STARTED,
+                ..
+            }))
         )
     }
     /// Retry would start nothing whatever else changes, so the pane disables it.
     pub(super) fn terminal_retry_unavailable(&self, card: CardId) -> bool {
-        matches!(
-            self.cards.get(&card),
-            Some(CardRuntime::Failed(Failure::Terminal(details)))
-                if details.consequence == RETRY_UNAVAILABLE
-        )
+        self.terminal_retry_refusal(card).is_some()
+    }
+    /// Why the pane disables Retry, if it does.
+    pub(super) fn terminal_retry_refusal(&self, card: CardId) -> Option<&'static str> {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Failed(Failure::Terminal(details))) => {
+                [RETRY_UNAVAILABLE, SETUP_RUNS_ONCE]
+                    .into_iter()
+                    .find(|refusal| details.consequence == *refusal)
+            }
+            _ => None,
+        }
     }
     /// Retry opens the conversation that already finished in this terminal,
     /// rather than starting it again.

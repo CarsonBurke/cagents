@@ -123,6 +123,9 @@ impl TerminalRelaunch {
                 "Run {name} again in {}",
                 display_path(&session.launch.working_directory)
             ),
+            Self::NewTerminal if crate::upgrade::is_worktree_setup_recipe(&session.launch) => {
+                super::terminal_failure::SETUP_RUNS_ONCE.into()
+            }
             Self::NewTerminal => format!(
                 "Open a new terminal: running {name} again could reopen a chat it has since left"
             ),

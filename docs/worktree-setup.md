@@ -19,11 +19,11 @@ The Worktrees pane shows how it went on the worktree's row while that terminal i
 open: **Setting up**, **Setup finished** or **Setup failed**. Choose it to go to
 the terminal.
 
-The commands run there once. Right before they do, cagents reads the setup file
-and its trust in the primary checkout again. If either changed, or can't be
-read, the terminal says so and nothing runs. If the background service restarts
-before they start, they don't run either. In each case, `cagents work setup run`
-runs them once you have read them.
+They run there once. Right before they do, cagents reads the setup file and its
+trust in the main checkout again. If either changed, or can't be read, nothing
+runs, and the pane says why. If the background service restarts before they
+start, they don't run either. To run them then, or again after they ended, choose
+**Open new terminal** in that pane and enter `cagents work setup run .`
 
 ## CLI commands
 
@@ -71,6 +71,10 @@ cagents work setup show    # read the commands
 cagents work setup trust   # trust them for this project
 cagents work setup run .   # run them in this worktree
 ```
+
+An agent that makes a worktree with `git worktree add` runs its setup the same
+way, with `cagents work setup run PATH`. The commands then run in the agent's own
+shell, within what that agent may do.
 
 ## What setup copies and runs
 
@@ -136,10 +140,11 @@ replay after restart or an uncertain creation result.
 
 The window asks the daemon to reserve the setup terminal's ID, then saves its
 pane. The daemon starts a setup recipe only from that saved pane, for the
-person, under an ID it reserved and nothing has used, and only while the recipe
-is exactly what the primary checkout's trusted file gives for that worktree. It
-spends the ID before the process starts. A restarted daemon knows no earlier
-reservations, so it refuses every saved setup recipe.
+person or a session on that computer with Full approvals, under an ID it reserved
+and nothing has used, and only while the recipe is exactly what the main
+checkout's trusted file gives for that worktree. It spends the ID before the
+process starts. A restarted daemon knows no earlier reservations, so it refuses
+every saved setup recipe. In a device window, that daemon is the device's.
 
 `RepositoryService::update_worktree_setup_intent` changes only a settled Created
 journal. Callers supply the exact prior intent and the updated intent; both this
