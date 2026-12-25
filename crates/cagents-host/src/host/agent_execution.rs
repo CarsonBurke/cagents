@@ -65,6 +65,7 @@ pub(super) use resume::{
 pub(super) use starting::Unnamed;
 pub(super) mod terminals;
 mod transcript;
+mod waiting_account;
 pub(super) use transcript::{Conversation, Rollouts, conversation, conversation_id, sessions};
 pub(super) mod working_directory;
 pub(super) use ownership::{
@@ -1415,7 +1416,7 @@ fn start_with_interrupt(
         forgo_continuations(host, &registry, accepted.agent.id)?;
     }
     let (
-        agent,
+        mut agent,
         mut run,
         queued,
         behind,
@@ -1578,6 +1579,16 @@ fn start_with_interrupt(
             return Ok((Start::Queued { behind: None }, None));
         }
         run = store.agent_run(id)?;
+        drop(store);
+        // Nothing of a new agent has started, and once its launch is claimed
+        // below no other start gets here.
+        (agent, run) = match waiting_account::settle(host, &registry, agent, run)? {
+            Ok(settled) => settled,
+            Err(why) => {
+                account_selection::release_run(host, id, false);
+                return Err(fail(why));
+            }
+        };
     }
     let within_lead = |agent: &Agent| {
         require_within_lead(host, &registry, agent)
@@ -5645,9 +5656,14 @@ pub(super) fn process(
             let origin = origin(host, &authority)?;
             let registry = registry(host)?;
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            Ok(Reply::Submitted(
-                registry.submitted(&origin, &key)?.map(Box::new),
-            ))
+            let mut submitted = registry.submitted(&origin, &key)?;
+            if submitted.is_none()
+                && origin == Origin::User
+                && let Ok(agent) = key.parse()
+            {
+                submitted = registry.never_sent(agent)?;
+            }
+            Ok(Reply::Submitted(submitted.map(Box::new)))
         }
         Operation::List => {
             let origin = origin(host, &authority)?;
