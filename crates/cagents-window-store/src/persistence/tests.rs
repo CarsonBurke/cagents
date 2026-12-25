@@ -9690,7 +9690,9 @@ fn window_with_undecodable_chat(
             sending: crate::model::MessageSending {
                 key: crate::chat::DeliveryKey::new_v4(),
                 service: None,
+                lost: false,
             },
+            distinct: false,
             earlier: Vec::new(),
         }],
     );
