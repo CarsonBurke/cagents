@@ -2,7 +2,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-use super::{look, open_or_repair};
+use super::{look, open_or_copy, open_or_repair};
 use crate::damaged_database;
 
 /// Gives `check` a copy of the closed store at `saved` for each thing in it,
@@ -106,4 +106,31 @@ fn a_store_that_is_not_damaged_is_never_replaced() {
     assert_eq!(refused.unwrap_err(), "made by a newer version");
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+/// A message the ledger says was taken isn't sent again because the disk lost
+/// something else of it, and what was lost is never said not to be sent.
+#[test]
+fn a_damaged_delivery_ledger_opens_with_the_keys_that_can_be_read() {
+    use crate::chat::{DeliveryKey, runtime::Deliveries, sent::Became};
+
+    let directory = tempfile::tempdir().unwrap();
+    let saved = directory.path().join(Deliveries::FILE_NAME);
+    drop(Deliveries::open(&saved, open_or_copy).unwrap());
+    let key = DeliveryKey::new_v4();
+    let db = Connection::open(&saved).unwrap();
+    db.execute(
+        "INSERT INTO chat_deliveries(chat, key, settled) VALUES ('chat', ?1, 1)",
+        [key.to_string()],
+    )
+    .unwrap();
+    db.close().unwrap();
+    with_each_part_damaged(&saved, |part, path| {
+        let deliveries = Deliveries::open(path, open_or_copy).unwrap();
+        let expected = match part {
+            "chat_deliveries" | "sqlite_schema" => Became::Unknown,
+            _ => Became::Taken,
+        };
+        assert_eq!(deliveries.became(key, false), expected, "{part}");
+    });
 }

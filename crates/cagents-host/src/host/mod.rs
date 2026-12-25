@@ -1241,7 +1241,12 @@ fn open_chat_deliveries(
 ) -> io::Result<(Option<Arc<crate::chat::runtime::Deliveries>>, bool)> {
     use crate::chat::runtime::Deliveries;
 
-    match Deliveries::open() {
+    let path = || {
+        crate::instance::project_dirs()
+            .map(|directories| directories.data_dir().join(Deliveries::FILE_NAME))
+            .ok_or_else(|| "the data directory is unavailable".to_owned())
+    };
+    match path().and_then(|path| Deliveries::open(&path, damaged::open_or_copy)) {
         Ok(deliveries) => return Ok((Some(Arc::new(deliveries)), true)),
         Err(error) if require_durable_workspace => {
             return Err(io::Error::other(format!(
@@ -1268,7 +1273,7 @@ fn open_chat_deliveries(
         let Some(deliveries) = fallback.upgrade() else {
             return service::Next::Stop;
         };
-        match deliveries.restore_persistence() {
+        match path().and_then(|path| deliveries.restore_persistence(&path, damaged::open_or_copy)) {
             Ok(()) => {
                 tracing::info!("the persistent message delivery ledger is available again");
                 service::Next::Stop
@@ -1307,6 +1312,7 @@ fn look_for_damage() {
                 unfinished::FILE_NAME,
                 work::FILE_NAME,
                 notifications::FILE_NAME,
+                crate::chat::runtime::Deliveries::FILE_NAME,
             ] {
                 if let Err(error) = damaged::look(&directories.data_dir().join(store)) {
                     tracing::warn!(%error, store, "a database could not be checked for damage");
