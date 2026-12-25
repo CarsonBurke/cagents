@@ -1432,12 +1432,12 @@ class PublisherSignatures(unittest.TestCase):
         self.assertNotIn("installer was invoked", result.stdout)
         self.assertEqual(result.returncode, 1, result.stderr)
 
-    def test_terminal_install_notes_leave_the_background_service_running(self):
+    def test_terminal_install_notes_say_what_happens_to_a_running_cagents(self):
         self.historical_draft()
         notes = self.body("0.2.4")
         self.assertIn("sh ./install.sh --version 0.2.4\n", notes)
         self.assertNotIn("--restart-daemon", notes)
-        self.assertIn("`cagents update`", notes)
+        self.assertIn("its windows close and open again", notes)
 
     def test_standalone_editor_notes_run_it_in_place_and_leave_the_home_alone(self):
         release = self.historical_draft()

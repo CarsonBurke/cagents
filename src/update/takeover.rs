@@ -282,7 +282,7 @@ fn declined(error: &dyn std::fmt::Display) {
 fn previous_root(candidate: &InstallLayout) -> Option<PathBuf> {
     let owner = installed_daemon_owner(candidate).ok()??;
     let served = served_version_root(candidate).ok()?;
-    let selected = locate(&served.join("bin").join(UI_BINARY)).ok()?;
+    let selected = locate(&served.join("bin/cagents")).ok()?;
     if owner.version_root == candidate.version_root
         || !replaces(
             &installed_version(&candidate.version).ok()?,
