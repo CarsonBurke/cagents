@@ -3671,7 +3671,7 @@ mod tests {
         assert_eq!(recorded.phase, UpdatePhase::Complete);
         assert_eq!(
             recorded.message,
-            format!("Update installed; saved windows reopened\n\n{notes}")
+            format!("Updated to cagents {}\n\n{notes}", recorded.version)
         );
 
         let unverified = Census::load(&census_path(state, job))
