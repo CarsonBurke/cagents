@@ -5292,6 +5292,16 @@ fn an_unsent_message_is_thrown_away_and_taken_back() {
     drop(app.update_resume(Action::Query("zeppelin".into())));
     assert_eq!(app.resume_ui.visible.len(), 1, "found by its words again");
     assert!(app.resume_key_event(&delete).is_none(), "a letter's");
+    // The field empties before the key is told of here.
+    drop(app.update_resume(Action::Query(String::new())));
+    assert!(app.resume_key_event(&delete).is_none(), "the last letter's");
+    choose(&mut app, started.card);
+    app.resume_ui.loading = true;
+    assert!(app.resume_key_event(&delete).is_none(), "a chat is opening");
+    app.resume_ui.loading = false;
+    assert!(app.resume_key_event(&delete).is_some());
+    assert!(app.resume_key_event(&undo).is_some());
+    drop(app.update_resume(Action::Query("zeppelin".into())));
 
     drop(app.update_resume(Action::Discard(draft.card)));
     drop(app.update_resume(Action::Discard(started.card)));

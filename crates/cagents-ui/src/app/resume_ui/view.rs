@@ -1010,31 +1010,32 @@ impl Cagents {
                 (&["Tab"], "where to look", state.scope.is_some()),
                 (&["Escape"], "close", true),
             ];
-            let hints = crate::interaction::key_hints(
+            crate::interaction::key_hints(
                 hints
                     .into_iter()
                     .filter(|(_, _, offered)| *offered)
                     .map(|(keys, what, _)| (keys, what)),
-            );
-            if state.discarded.is_empty() {
-                hints
-            } else {
-                widget::row::with_children(vec![
-                    design::caption("Discarded.").into(),
-                    crate::interaction::tooltip_above(
-                        crate::ui_controls::button::secondary("Undo")
-                            .compact()
-                            .name("Undo discard")
-                            .on_press(Message::ResumeConversation(Action::UndoDiscard)),
-                        crate::interaction::RichTip::new("Undo")
-                            .shortcut(format!("{}+Z", settings::ModifierNames::CURRENT.primary)),
-                    ),
-                    hints,
-                ])
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into()
-            }
+            )
+        };
+        // Whatever else there is to say: closing makes it final.
+        let status = if state.discarded.is_empty() {
+            status
+        } else {
+            widget::row::with_children(vec![
+                design::caption("Discarded.").into(),
+                crate::interaction::tooltip_above(
+                    crate::ui_controls::button::secondary("Undo")
+                        .compact()
+                        .name("Undo discard")
+                        .on_press(Message::ResumeConversation(Action::UndoDiscard)),
+                    crate::interaction::RichTip::new("Undo")
+                        .shortcut(format!("{}+Z", settings::ModifierNames::CURRENT.primary)),
+                ),
+                status,
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into()
         };
         workspace_switcher::panel_footer(
             status,

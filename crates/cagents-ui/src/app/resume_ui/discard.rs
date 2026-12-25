@@ -22,8 +22,12 @@ impl Cagents {
         let (Source::Saved(entry), Some(_)) = (&row.source, &row.unsent) else {
             return Vec::new();
         };
-        // An agent not known to have stopped may still send some of it.
-        if self.workspace_write_held() || self.has_background_close(&entry.session) {
+        // A chat that is opening may take it back, and an agent not known to
+        // have stopped may still send some of it.
+        if self.resume_ui.loading
+            || self.workspace_write_held()
+            || self.has_background_close(&entry.session)
+        {
             return Vec::new();
         }
         if entry.open {
