@@ -170,7 +170,10 @@ if [ -f "$history" ]; then
                 and ((.message.content | type) == "string" or ((.message.content | type) == "array"
                     and any(.message.content[]; .type != "tool_result")))
               then .turn += 1 else . end)
-        | .parent, .turn' "$history")
+        | .parent, .turn' "$history") || {
+        printf '%s\n' 'fixture: could not read the saved conversation' >&2
+        exit 2
+    }
     # A line cut short has no newline, and the next record must not join it.
     # Counted in bytes: a crash can leave NULs, which a shell string drops.
     # A fixture with a separate writer can leave the line for it to finish.
