@@ -377,8 +377,11 @@ fn attach_retained(
     Ok(Some(TerminalSurface::from(handle)))
 }
 
+/// An end well ahead of now was recorded by another computer, whose clock runs
+/// ahead of this one's. Waiting for this clock to reach it could leave Enter
+/// dead for minutes.
 fn enter_relaunches(ended_at_unix_ms: i64, now_unix_ms: i64) -> bool {
-    now_unix_ms.saturating_sub(ended_at_unix_ms) >= ENTER_RELAUNCH_GRACE_MS
+    now_unix_ms.abs_diff(ended_at_unix_ms) >= ENTER_RELAUNCH_GRACE_MS.unsigned_abs()
 }
 
 /// Where a terminal action originated, including the launch in that pane.
@@ -1489,6 +1492,9 @@ mod tests {
             10_000 + ENTER_RELAUNCH_GRACE_MS - 1
         ));
         assert!(enter_relaunches(10_000, 10_000 + ENTER_RELAUNCH_GRACE_MS));
+        // A device's clock a little ahead of this one, and far ahead.
+        assert!(!enter_relaunches(10_000, 9_900));
+        assert!(enter_relaunches(10_000 + 30_000, 10_000));
     }
 
     #[test]
