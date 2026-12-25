@@ -6703,6 +6703,44 @@ fn a_terminal_started_in_place_of_another_shows_what_that_printed() {
 }
 
 #[test]
+fn a_shell_starts_again_in_the_folder_it_was_in_last() {
+    let root = tempdir().unwrap();
+    let (first, last) = (root.path().join("first"), root.path().join("my last"));
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&last).unwrap();
+    let other = recorded_session("exit", root.path(), None);
+    let url = |directory| url::Url::from_directory_path(directory).unwrap();
+    let printed = format!(
+        "\x1b]7;{}\x07$ cd\r\n\x1b]7;{}\x1b\\$ ssh elsewhere\r\n\x1b]7;file://elsewhere.invalid/tmp\x07$ ",
+        url(&first),
+        url(&last),
+    );
+    crate::secure_file::open_private_append_file(other.transcript_path.as_ref().unwrap())
+        .unwrap()
+        .write_all(printed.as_bytes())
+        .unwrap();
+    let mut again = recorded_session("exit", root.path(), Some(&other));
+    // A command runs again where it ran.
+    assert_eq!(prior_output::last_directory(&again), None);
+    again.launch.arguments.clear();
+    assert_eq!(prior_output::last_directory(&again), Some(last.join("")));
+    // One another user owns, as after `sudo -s`, would not start at all.
+    if unsafe { libc::geteuid() } != 0 {
+        fs::set_permissions(&last, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(prior_output::last_directory(&again), None);
+    }
+    fs::remove_dir(&last).unwrap();
+    // What it printed itself since is newer.
+    crate::secure_file::open_private_append_file(again.transcript_path.as_ref().unwrap())
+        .unwrap()
+        .write_all(format!("\x1b]7;{}\x07$ ", url(&first)).as_bytes())
+        .unwrap();
+    assert_eq!(prior_output::last_directory(&again), Some(first.join("")));
+    fs::remove_dir(&first).unwrap();
+    assert_eq!(prior_output::last_directory(&again), None);
+}
+
+#[test]
 fn earlier_output_leaves_out_what_was_cleared_and_full_screen_programs() {
     let root = tempdir().unwrap();
     let earlier = |printed: &[u8]| {
