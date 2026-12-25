@@ -155,8 +155,7 @@ pub(super) fn read_newest(mut answer: Value) -> Result<Snapshot, String> {
         .map_or(UnreadPrompts::Unsaid, |unread| {
             serde_json::from_value(unread).map_or(UnreadPrompts::Lost, UnreadPrompts::Known)
         });
-    let mut snapshot: Snapshot =
-        serde_json::from_value(answer).map_err(|error| error.to_string())?;
+    let mut snapshot: Snapshot = reading::read(answer)?;
     snapshot.unread_prompts = unread;
     Ok(snapshot)
 }
@@ -240,7 +239,7 @@ pub(super) fn validate_pair(
                     .proof
                     .as_ref()
                     .is_none_or(|proof| proof.boot_id != record.boot)
-                || previous.is_some_and(|old| old != record)
+                || previous.is_some_and(|old| !old.same_holder(record))
         })
     {
         return Err("Paired view does not retain the exact original terminal holder".into());
