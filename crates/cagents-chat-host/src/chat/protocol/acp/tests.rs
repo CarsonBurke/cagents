@@ -905,7 +905,9 @@ fn an_agent_with_only_the_older_states_is_driven_by_their_own_methods() {
         .unwrap();
     let request = only_write(&step).clone();
     assert_eq!(request["method"], "session/set_mode");
+    assert!(acp.mode_pending());
     let step = acp.receive(reply(&request, Value::Null)).unwrap();
+    assert!(!acp.mode_pending());
     assert!(step.events.iter().any(|event| matches!(event,
         Event::PermissionMode(Some(mode)) if mode == "auto")));
     assert!(
@@ -2304,6 +2306,49 @@ fn a_stopped_turn_holds_its_queue_until_the_reader_starts_it() {
         .find(|frame| frame["method"] == "session/prompt")
         .unwrap();
     assert_eq!(prompt_texts(next), ["one", "three"]);
+}
+
+/// A command, however it ends, is no answer to what waits for the reader. A
+/// message they send behind it, or one they move ahead, is.
+#[test]
+fn a_command_leaves_what_a_stop_left_waiting() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    let ids = parked(&mut acp, &["one", "two"]);
+    let command = |acp: &mut Acp| {
+        let step = acp
+            .command(Command::Slash {
+                command: "/compact".into(),
+            })
+            .unwrap();
+        only_write(&step).clone()
+    };
+    for stop_reason in ["end_turn", "refusal"] {
+        let compact = command(&mut acp);
+        assert_eq!(prompt_texts(&compact), ["/compact"]);
+        let step = acp
+            .receive(reply(&compact, json!({"stopReason": stop_reason})))
+            .unwrap();
+        assert!(finished(&step).is_some());
+        assert!(!acp.queued_turn_pending());
+        assert_eq!(queue_texts(&acp), ["one", "two"]);
+    }
+
+    let compact = command(&mut acp);
+    acp.command(Command::StartQueued { id: ids[1].clone() })
+        .unwrap();
+    acp.receive(reply(&compact, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(acp.queued_turn_pending());
+
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    parked(&mut acp, &["one"]);
+    let compact = command(&mut acp);
+    acp.command(send("two", PromptMode::Queue)).unwrap();
+    acp.receive(reply(&compact, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(acp.queued_turn_pending());
 }
 
 /// The reader's next message lets what a Stop held go, also when they write
@@ -5424,6 +5469,39 @@ fn any_other_file_or_an_oversized_image_goes_by_its_path() {
     let sheet = sheet.canonicalize().unwrap();
     assert!(shown.iter().any(|item| item.content.attached_file() == sheet.to_str()
         && matches!(&item.content, ItemContent::Image { description, .. } if description == "10Gmail121226B (2) (1).xlsx")));
+}
+
+/// What waits goes together in one frame, which can be no larger than the
+/// runtime writes: images past that go by their paths.
+#[test]
+fn queued_images_past_what_a_frame_holds_go_by_their_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("screenshot.png");
+    let mut png = super::super::file_references::tests::PIXEL.to_vec();
+    png.resize(TEST_PROFILE.max_image_bytes as usize, 0);
+    std::fs::write(&path, png).unwrap();
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    acp.images = Some(true);
+    let current = prompt(&mut acp, "hold");
+    for text in ["these", "and these"] {
+        acp.command(Command::Prompt {
+            text: text.into(),
+            attachments: vec![crate::chat::Attachment::file(path.clone()); 15],
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
+    }
+    acp.receive(reply(&current, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let step = acp.prepare_queued_turn().unwrap();
+    let frame = &step.writes[0];
+    assert!(frame.to_string().len() < 32 * 1024 * 1024);
+    let blocks = frame["params"]["prompt"].as_array().unwrap();
+    let count = |kind: &str| blocks.iter().filter(|block| block["type"] == kind).count();
+    assert_eq!(count("image") + count("resource_link"), 30);
+    assert!(count("image") > 15, "{} images", count("image"));
+    assert!(count("resource_link") > 0);
 }
 
 #[test]

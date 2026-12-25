@@ -312,13 +312,20 @@ impl Application for Editor {
         );
         let task = (|| {
             if self.settings_open
-                && let Message::Key(keyboard::Event::KeyPressed { key, modifiers, .. }, _) =
-                    &message
+                && let Message::Key(
+                    keyboard::Event::KeyPressed {
+                        key,
+                        physical_key,
+                        modifiers,
+                        ..
+                    },
+                    _,
+                ) = &message
                 && modifiers.control()
                 && !modifiers.shift()
                 && !modifiers.alt()
                 && !modifiers.logo()
-                && matches!(key, keyboard::Key::Character(value) if value.eq_ignore_ascii_case("f"))
+                && cagents_ui_kit::interaction::latin_key(key, *physical_key) == Some('f')
             {
                 return iced::widget::operation::focus(
                     cagents_ui_kit::settings_widgets::search_id(),
@@ -2196,8 +2203,7 @@ impl Application for Editor {
                 message @ (Message::QuickOpen
                 | Message::GoToLine
                 | Message::QuickOpenQueryChanged(_)
-                | Message::QuickOpenNext
-                | Message::QuickOpenPrevious
+                | Message::QuickOpenStep(_)
                 | Message::QuickOpenActivate
                 | Message::QuickOpenPick(_)
                 | Message::QuickOpenListed { .. }
@@ -2775,7 +2781,7 @@ impl Application for Editor {
             if !listed
                 && let Some(left) = tab
                     .review
-                    .left_draft_notice(self.modal_open(), tab.runtime.comment_room())
+                    .left_draft_notice(self.modal_open(), tab.review.draft_room(&tab.runtime))
             {
                 editor.push(left.map(move |action| Message::PullRequestReview(tab.id, action)));
             }
@@ -2901,7 +2907,7 @@ impl Application for Editor {
                         review_panel(
                             &tab.review,
                             self.modal_open(),
-                            tab.runtime.comment_room(),
+                            tab.review.draft_room(&tab.runtime),
                             &self.shortcuts.chords(),
                         )
                         .map(move |action| Message::PullRequestReview(id, action)),

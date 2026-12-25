@@ -26,6 +26,10 @@ pub const MAX_PRECHECK_SECONDS: u32 = 300;
 /// What a run's diagnostic starts with that lists what ended with its chat.
 pub const STOPPED_WITH_IT: &str =
     "What its agent had left running in the background stopped with it: ";
+/// What a finished run's diagnostic starts with, before any it has of its own,
+/// while its agent may still have more to say.
+pub const SUBAGENTS_AT_WORK: &str =
+    "Its subagents are still at work, so its agent may have more to say.";
 pub const MISFIRE_GRACE_MS: u64 = 15 * 60 * 1000;
 /// The longest [`Definition::reuse_minutes`]: thirty days.
 pub const MAX_REUSE_MINUTES: u32 = 30 * 24 * 60;
@@ -1494,11 +1498,13 @@ impl RunAccount {
 /// What a firing reads as while it waits for an agent slot.
 pub const AWAITING_AGENT_SLOT: &str = "Waiting for an agent slot";
 /// What a firing reads as while its account has no usage left, is signed out,
-/// or its provider has no capacity for its model. Its diagnostic opens with
-/// the same words, and goes on with which account and until when.
+/// its provider has no capacity for its model, or it can't reach its provider.
+/// Its diagnostic opens with the same words, and goes on with which account
+/// and until when.
 pub const AWAITING_USAGE: &str = "Waiting for usage";
 pub const AWAITING_SIGN_IN: &str = "Waiting for a sign-in";
 pub const AWAITING_CAPACITY: &str = "Waiting for the model";
+pub const AWAITING_CONNECTION: &str = "Waiting for the network";
 /// What a firing reads as while its run could not start, with nothing sent
 /// yet, and is tried again. Its diagnostic goes on with why.
 pub const AWAITING_RETRY: &str = "Trying again";
@@ -1521,6 +1527,31 @@ impl Firing {
         self.state == FiringState::Accepted && self.run.is_none()
     }
 
+    /// Whether its run is over while subagents it left at work may still have
+    /// its agent say more: what that said so far isn't what came of the run.
+    pub fn awaits_subagents(&self) -> bool {
+        self.release_pending
+            && self.state == FiringState::Succeeded
+            && self
+                .diagnostic
+                .as_deref()
+                .is_some_and(|diagnostic| diagnostic.starts_with(SUBAGENTS_AT_WORK))
+    }
+
+    /// What there is to say of it, from its diagnostic. A release that doesn't
+    /// know that a run waits for its subagents lets go of the run and leaves
+    /// that it does there.
+    pub fn note(&self) -> Option<&str> {
+        let says = self.diagnostic.as_deref()?;
+        let note = if self.awaits_subagents() {
+            says
+        } else {
+            says.strip_prefix(SUBAGENTS_AT_WORK)
+                .map_or(says, str::trim_start)
+        };
+        (!note.is_empty()).then_some(note)
+    }
+
     /// Why this firing waits, where it does for something other than its turn:
     /// to start, or to go on after its account or model stopped it.
     pub fn waits_for(&self) -> Option<&'static str> {
@@ -1536,11 +1567,16 @@ impl Firing {
     }
 
     /// As [`waits_for`](Self::waits_for), for a wait that ends with its
-    /// account or model rather than with a free slot.
+    /// account, model or network rather than with a free slot.
     pub fn waits_for_account(&self) -> Option<&'static str> {
-        [AWAITING_USAGE, AWAITING_SIGN_IN, AWAITING_CAPACITY]
-            .into_iter()
-            .find(|label| self.state == FiringState::Accepted && self.says(label))
+        [
+            AWAITING_USAGE,
+            AWAITING_SIGN_IN,
+            AWAITING_CAPACITY,
+            AWAITING_CONNECTION,
+        ]
+        .into_iter()
+        .find(|label| self.state == FiringState::Accepted && self.says(label))
     }
 
     /// Which account its run went to, named as `name` has it, and why.

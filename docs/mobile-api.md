@@ -1205,7 +1205,7 @@ same words. A phone needs no permission for it beyond being paired.
 or out of date, and `reading` until its branches and pull requests have been
 read once, when none listed doesn't mean there are none. `items` are last touched first. An item keeps its `id` when
 its branch gets a pull request, and names nothing on the computer. `title` is
-the best name there is for the work, and `summary` the first sentence written
+the best name there is for the work, and `summary` the first sentences written
 about what it does. `branch` is absent for a pull request whose branch isn't on
 the computer. `size` counts what its commits change, once measured, and
 `uncommitted` the files changed in its checkout since; `unpushed` says the

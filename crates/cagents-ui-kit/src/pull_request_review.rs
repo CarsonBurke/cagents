@@ -150,7 +150,31 @@ pub struct ReviewTarget {
 /// Why a file isn't marked while the viewer shows another, or an earlier
 /// version of it.
 const NOT_UNDER_REVIEW: &str =
-    "The diff on screen isn’t the one under review. Choose a file to go back to it.";
+    "What’s on screen isn’t what’s under review. Choose a file to go back to it.";
+/// The same while the viewer shows no file.
+const NO_FILE_OPEN: &str = "No file is open. Choose the one to mark viewed.";
+/// Why a file isn't opened over one with edits that aren't saved.
+const UNSAVED_EDITS: &str =
+    "The open file has unsaved edits. Save or discard them, then try again.";
+/// The same while they are being saved.
+const EDITS_SAVING: &str =
+    "The open file’s edits are still being saved. Try again once that’s done.";
+/// The same while the disk hasn't confirmed the last save, which discarding
+/// the edits doesn't settle.
+const SAVE_UNCONFIRMED: &str = "The open file’s last save isn’t confirmed. Choose Retry save or Reload in the file, then try again.";
+
+/// Why nothing opens over the file `runtime` shows, while something keeps it.
+fn kept_open(runtime: &crate::repository_widget::RepositoryRuntime) -> Option<&'static str> {
+    if !runtime.blocks_navigation() {
+        None
+    } else if runtime.is_saving() {
+        Some(EDITS_SAVING)
+    } else if runtime.has_durability_warning() {
+        Some(SAVE_UNCONFIRMED)
+    } else {
+        Some(UNSAVED_EDITS)
+    }
+}
 
 /// Why the pull request can't be checked out while it is read.
 const CHECKOUT_WAITS: &str = "The pull request is still being read. Check it out once that’s done.";
@@ -502,6 +526,21 @@ pub enum Effect {
     /// Say that something the person asked for was refused, where nothing in
     /// the review may show it.
     Refused(String),
+}
+
+impl Effect {
+    /// Whether it shows a file.
+    fn opens(&self) -> bool {
+        matches!(self, Self::OpenFile { .. })
+    }
+
+    /// Whether it scrolls the file on screen to a discussion.
+    fn scrolls(&self) -> bool {
+        matches!(
+            self,
+            Self::RevealFileDiscussion | Self::RevealLineDiscussion { .. }
+        )
+    }
 }
 
 /// What a person has to say to an agent about a pull request.
@@ -1067,7 +1106,11 @@ impl State {
         {
             return;
         }
+        let restores = !self.discussion.has_local_work();
         self.restore_drafts(snapshot.drafts.clone(), snapshot.drafts_version.clone());
+        if restores {
+            self.claim_drafts(&snapshot.viewer);
+        }
         self.restore_selection = snapshot.selected.clone();
         self.seen = viewed::Seen::restored(&snapshot.viewer, &snapshot.viewed_at);
         // The row the review was opened from may have come without it.
@@ -1188,6 +1231,7 @@ impl State {
         };
         let write_order = cache::WriteOrder::capture();
         self.forget_discarded_draft();
+        self.discussion.save_claimed();
         let draft_version = self
             .drafts_need_save()
             .then(|| uuid::Uuid::new_v4().to_string());
@@ -1696,7 +1740,7 @@ impl State {
         };
         // Before the file an effect opens is shown, or not, for them.
         runtime.set_discussed_files(self.discussed_files());
-        for effect in self.take_effects() {
+        for effect in self.effects_on(runtime) {
             match effect {
                 Effect::OpenFile {
                     path,
@@ -1739,6 +1783,28 @@ impl State {
         applied
     }
 
+    /// Takes the effects to carry out on `runtime`. What scrolls the selected
+    /// file opens it first where `runtime` has gone from it, as by Back or to a
+    /// file of the worktree.
+    /// Nothing opens over edits that aren't saved, nor scrolls there.
+    fn effects_on(&mut self, runtime: &crate::repository_widget::RepositoryRuntime) -> Vec<Effect> {
+        let mut effects = self.take_effects();
+        if runtime.blocks_navigation() {
+            effects.retain(|effect| !effect.opens() && !effect.scrolls());
+            self.discussion.focus_waits = false;
+            return effects;
+        }
+        if effects.iter().any(Effect::scrolls)
+            && !effects.iter().any(Effect::opens)
+            && self.is_left_in(runtime)
+            && let Some(index) = (self.selected.as_ref()).and_then(|path| self.file_index(path))
+        {
+            self.emit_open(index);
+            effects.splice(..0, self.take_effects());
+        }
+        effects
+    }
+
     /// Resolves `Action::Select(number)` against the review's listed PRs (with
     /// an optional host-provided fallback target) into `Action::Open(target)`,
     /// returning `None` when the selected PR is unknown. All other actions pass
@@ -1763,20 +1829,39 @@ impl State {
     pub fn apply_action(
         &mut self,
         card: crate::model::CardId,
-        action: Action,
+        mut action: Action,
         runtime: &mut crate::repository_widget::RepositoryRuntime,
     ) -> (ActionTask, AppliedRepositoryEffects) {
+        // What answers a read is no press, and is refused without a word.
+        let pressed = !action.allowed_while_modal();
+        let left = self.is_left_in(runtime);
+        let shows_file = runtime.selected_path().is_some();
+        if let Action::Discussion(discussion_ui::Action::Reanchored { away, .. }) = &mut action {
+            *away = left && !(shows_file && runtime.reviews_pull_request());
+        }
         // Back goes to another file or version than the one this would mark.
-        let task = if matches!(action, Action::MarkViewedAndAdvance) && self.is_left_in(runtime) {
-            self.notice = Some(NOT_UNDER_REVIEW.into());
-            ActionTask::none()
-        } else if runtime.shows_earlier_rows() && self.marks_shown(&action, runtime) {
-            self.notice = Some(viewed::STILL_READ.into());
-            ActionTask::none()
-        } else {
-            let action = self.step_past_changes(action, runtime);
-            self.update(action)
-        };
+        let task =
+            if matches!(action, Action::MarkViewedAndAdvance) && self.context.is_some() && left {
+                let why = if shows_file {
+                    NOT_UNDER_REVIEW
+                } else {
+                    NO_FILE_OPEN
+                };
+                self.notice = Some(why.into());
+                ActionTask::none()
+            } else if runtime.shows_earlier_rows() && self.marks_shown(&action, runtime) {
+                self.notice = Some(viewed::STILL_READ.into());
+                ActionTask::none()
+            } else {
+                let action = self.step_past_changes(action, runtime);
+                self.update(action)
+            };
+        if pressed
+            && let Some(why) = kept_open(runtime)
+            && self.effects.iter().any(|it| it.opens() || it.scrolls())
+        {
+            self.notice = Some(why.into());
+        }
         let mut applied = self.apply_repository_effects(card, runtime);
         applied.focus = self.changes_read(runtime);
         (task, applied)
@@ -1870,14 +1955,14 @@ impl State {
     }
 
     /// Whether `runtime` shows another file or version than the selected one,
-    /// which hasn't just changed.
+    /// which hasn't just changed, or none.
     fn is_left_in(&self, runtime: &crate::repository_widget::RepositoryRuntime) -> bool {
-        let (Some(selected), Some(shown)) = (&self.selected, runtime.selected_path()) else {
-            return false;
-        };
-        self.context.is_some()
-            && !self.opening_waits
-            && (selected.as_path() != shown || !self.is_current(runtime.selected_diff_basis()))
+        self.selected.as_ref().is_some_and(|selected| {
+            self.range.is_some()
+                && !self.opening_waits
+                && (runtime.selected_path() != Some(selected.as_path())
+                    || !self.is_current(runtime.selected_diff_basis()))
+        })
     }
 
     /// Takes the effects accumulated since the last drain, oldest first.
@@ -2165,6 +2250,7 @@ impl State {
                             && self.loaded_snapshot.as_ref().is_some_and(|previous| {
                                 loaded.discussion_stamp.is_some()
                                     && loaded.discussion_stamp == previous.discussion_stamp
+                                    && self.discussion.is_read_as(&loaded.context.viewer)
                                     && same_diff_authority(&loaded.context, &previous.context)
                             });
                         self.loaded_snapshot = Some(loaded.clone());
@@ -3314,6 +3400,7 @@ impl State {
             self.authority_revision = self.authority_revision.wrapping_add(1);
         }
         self.context = Some(loaded.context.clone());
+        self.claim_drafts(&loaded.context.viewer);
         self.range = Some(loaded.range.clone());
         self.invalidate_stale_existing_checkout();
         self.load = LoadState::Ready;
@@ -3443,7 +3530,14 @@ impl State {
         self.selected = Some(path);
         if matches!(
             self.notice.as_deref(),
-            Some(NOT_UNDER_REVIEW | viewed::STILL_READ)
+            Some(
+                NOT_UNDER_REVIEW
+                    | NO_FILE_OPEN
+                    | UNSAVED_EDITS
+                    | EDITS_SAVING
+                    | SAVE_UNCONFIRMED
+                    | viewed::STILL_READ
+            )
         ) {
             self.notice = None;
         }
@@ -3929,7 +4023,7 @@ impl State {
     /// directory. Folders start open and may be folded independently. Beneath
     /// it, where it moves no row, is the way to a comment left half written.
     ///
-    /// `room` is what the file shown beside it leaves for that comment, and
+    /// `room` is the [`Self::draft_room`] of what is shown beside it, and
     /// `chords` are the shell's bindings for the review's commands, which the
     /// controls that run them show in their tooltips.
     pub fn file_list(
