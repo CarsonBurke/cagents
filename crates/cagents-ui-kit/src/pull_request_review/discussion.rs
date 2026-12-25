@@ -261,22 +261,37 @@ fn verify_anchor_base(
             },
             ..
         }
-    ) && authority.context.base_oid != current.base_oid
+    ) && !same_merge_base(api, key, authority, current, cancellation)?
     {
-        let merge_base = api
-            .review_merge_base(key, &current.base_oid, &current.head_oid, cancellation)
-            .map_err(|error| Outcome::Refused(error.to_string()))?;
-        if authority
-            .merge_base
-            .as_ref()
-            .is_none_or(|expected| expected.as_str() != merge_base)
-        {
-            return Err(Outcome::Refused("The changes this comment was written on have moved. Your draft is kept; bring it up to the latest changes, then post it.".into()));
-        }
+        return Err(Outcome::Refused("The changes this comment was written on have moved. Your draft is kept; bring it up to the latest changes, then post it.".into()));
     }
     Ok(())
 }
 
+/// Whether the pull request still starts from the commit it did. The base
+/// branch moving on by itself doesn't change that, and so not the diff;
+/// giving the pull request another base usually does.
+fn same_merge_base(
+    api: &dyn GitHubReviewApi,
+    key: &PullRequestKey,
+    authority: &Authority,
+    current: &ReviewContext,
+    cancellation: &CancellationToken,
+) -> Result<bool, Outcome> {
+    if authority.context.base_oid == current.base_oid {
+        return Ok(true);
+    }
+    let merge_base = api
+        .review_merge_base(key, &current.base_oid, &current.head_oid, cancellation)
+        .map_err(|error| Outcome::Refused(error.to_string()))?;
+    Ok(authority
+        .merge_base
+        .as_ref()
+        .is_some_and(|expected| expected.as_str() == merge_base))
+}
+
+/// Checks that the pull request, its diff and the account are the ones the
+/// person saw.
 pub(super) fn verify_authority(
     api: &dyn GitHubReviewApi,
     git: &dyn crate::repository::PullRequestGit,
@@ -284,7 +299,11 @@ pub(super) fn verify_authority(
     cancellation: &CancellationToken,
 ) -> Result<(PullRequestKey, ReviewContext), Outcome> {
     let (key, current) = verify_identity(api, git, authority, cancellation)?;
-    same_authority(&authority.context, &current)?;
+    if authority.context.head_oid != current.head_oid
+        || !same_merge_base(api, &key, authority, &current, cancellation)?
+    {
+        same_authority(&authority.context, &current)?;
+    }
     Ok((key, current))
 }
 

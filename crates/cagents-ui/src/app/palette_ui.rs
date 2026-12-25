@@ -921,9 +921,10 @@ impl Cagents {
                         self.retry_shortcut_drafts();
                         self.palette.recording = None;
                         self.palette.recording_error = None;
+                        let save = self.save_settings_task(false);
                         self.refresh_settings_feedback();
                         Task::batch([
-                            self.save_settings_task(false),
+                            save,
                             self.synchronize_settings(&previous),
                             self.return_recorder_focus(),
                         ])

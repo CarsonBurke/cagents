@@ -28,6 +28,8 @@ use cosmic::{
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+mod unsent;
+
 /// From this width the list sits beside the open command.
 const SIDE_BY_SIDE_WIDTH: f32 = 700.0;
 const LIST_WIDTH: f32 = 260.0;
@@ -35,6 +37,9 @@ const LIST_WIDTH: f32 = 260.0;
 const COMPACT_HEADER_WIDTH: f32 = 440.0;
 /// The runs a command's page lists.
 const HISTORY: u32 = 10;
+/// The most of the pane that what is told above its body takes; the rest of
+/// it scrolls.
+const TOLD_SHARE: f32 = 0.4;
 const ACCEPTS: [&str; 3] = [
     accepts_label(Accepts::Nothing),
     accepts_label(Accepts::PullRequest),
@@ -437,6 +442,8 @@ impl Draft {
 
 #[derive(Default)]
 pub struct State {
+    /// What was written when the window last went, until its form opens.
+    unsent: Vec<crate::commands::UnsentCommand>,
     rows: Vec<Summary>,
     catalog: Catalog,
     proposals: Vec<ProposalSummary>,
@@ -479,6 +486,11 @@ impl State {
         if self.catalog != Catalog::Read {
             return None;
         }
+        self.unsent.retain(|unsent| {
+            unsent
+                .base
+                .is_none_or(|(id, _)| rows.iter().any(|row| row.id == id))
+        });
         let Open::Command(command) = &self.open else {
             return None;
         };
@@ -671,7 +683,7 @@ impl State {
                 if let Some(ask) = self.ask_before_leaving(&action) {
                     return ask;
                 }
-                self.draft = Some(Draft::new(None, &self.turned_off));
+                self.open_draft(Draft::new(None, &self.turned_off));
                 self.removing = false;
                 Some(Effect::Focus(name_id()))
             }
@@ -679,7 +691,7 @@ impl State {
                 let Open::Command(command) = &self.open else {
                     return None;
                 };
-                self.draft = Some(Draft::new(Some(command), &self.turned_off));
+                self.open_draft(Draft::new(Some(command), &self.turned_off));
                 self.removing = false;
                 Some(Effect::Focus(name_id()))
             }
@@ -899,7 +911,8 @@ impl State {
                 let reread = matches!(&self.open, Open::Command(open) if open.id == id);
                 self.open = Open::Command(command.clone());
                 if edit && self.draft.is_none() {
-                    self.draft = Some(Draft::new(Some(command), &self.turned_off));
+                    let draft = Draft::new(Some(command), &self.turned_off);
+                    self.open_draft(draft);
                     return Some(Effect::Focus(name_id()));
                 }
                 if reread && matches!(self.history, History::Read(_)) {
@@ -1192,21 +1205,39 @@ impl State {
         } else if self.is_open() {
             self.detail(size.width, false)
         } else {
-            // What came of the last request has no page to be told on.
-            widget::column::with_capacity(2)
-                .push_maybe(self.told().map(|told| {
-                    widget::container(told).padding([space::L, space::L, 0.0, space::L])
-                }))
-                .push(self.list())
-                .into()
+            self.list()
         };
-        let mut column = widget::column::with_capacity(5)
+        // An editor is saved from its foot, so why it wasn't is told where its
+        // scrolling can't hide it; a list alone has no page to tell it on.
+        let told = (self.draft.is_some() || !(side_by_side || self.is_open()))
+            .then(|| self.told())
+            .flatten()
+            .map(|told| {
+                widget::container(
+                    widget::scrollable(
+                        widget::container(told)
+                            .padding([space::S, space::L])
+                            .width(Length::Fill),
+                    )
+                    .width(Length::Fill),
+                )
+                .max_height(size.height * TOLD_SHARE)
+                .width(Length::Fill)
+            });
+        // One place, kept while it is empty: a field typed into beneath it
+        // stays the same field as these come and go.
+        let above = widget::column::with_capacity(3)
+            .push_maybe(self.discard_bar())
+            .push_maybe(
+                self.discarding
+                    .is_some()
+                    .then(crate::design::horizontal_rule),
+            )
+            .push_maybe(told);
+        widget::column::with_capacity(4)
             .push(self.header(size.width))
-            .push(crate::design::horizontal_rule());
-        if let Some(bar) = self.discard_bar() {
-            column = column.push(bar).push(crate::design::horizontal_rule());
-        }
-        column
+            .push(crate::design::horizontal_rule())
+            .push(above)
             .push(body)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1325,9 +1356,15 @@ impl State {
 
     /// The page of what is open, `beside` the list or in its place.
     fn detail(&self, width: f32, beside: bool) -> Element<'_, Action> {
+        // An editor's is told above it instead.
+        let told = if self.draft.is_none() {
+            self.told()
+        } else {
+            None
+        };
         let column = widget::column::with_capacity(2)
             .spacing(space::L)
-            .push_maybe(self.told());
+            .push_maybe(told);
         let content: Element<'_, Action> = if let Some(draft) = &self.draft {
             self.draft_view(draft, width)
         } else {

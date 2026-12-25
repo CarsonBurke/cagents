@@ -1473,6 +1473,120 @@ fn offers_undo(state: &State) -> bool {
         .any(|text| text == "Undo")
 }
 
+/// Only words the reader can still send or cancel hold them at a file. Those
+/// GitHub has, or may have, stay with the file while the reader goes on.
+#[test]
+fn a_comment_being_sent_does_not_hold_the_reader() {
+    let mut state = ready();
+    let path = Path::new("file.rs");
+    drop(state.update_discussion(Action::Begin(anchor())));
+    assert_eq!(state.written_on(Some(path)), None, "nothing is written");
+    write_draft(&mut state, "Rename this");
+    assert_eq!(state.written_on(Some(path)), Some("file.rs"));
+    assert_eq!(state.written_on(Some(Path::new("other.rs"))), None);
+
+    state.discussion.busy = true;
+    assert_eq!(
+        state.written_on(Some(path)),
+        Some("file.rs"),
+        "something else is being sent"
+    );
+    state.discussion.sent = Some(cache::Sent::Composer);
+    assert_eq!(state.written_on(Some(path)), None);
+    state.discussion.busy = false;
+    state.discussion.unknown = Some("The connection was lost.".into());
+    assert_eq!(state.written_on(Some(path)), None);
+    state.close_unwritten_comment();
+    assert_eq!(state.draft_path(), Some("file.rs"));
+
+    state.discussion.unknown = None;
+    assert_eq!(
+        state.written_on(Some(path)),
+        Some("file.rs"),
+        "GitHub refused it"
+    );
+}
+
+/// A comment whose place moved shows above every file until it is put on the
+/// latest changes, and then only on its own, which opens.
+#[test]
+fn putting_a_moved_comment_on_the_latest_changes_goes_to_it() {
+    let push = |state: &mut State, head: &str, names: &[&str]| {
+        let entries = names.iter().map(|name| entry(name, ChangeKind::Modified));
+        let mut next = loaded(entries.collect(), vec![]);
+        next.context.head_oid = head.repeat(40);
+        next.pull_request.head_ref_oid = head.repeat(40);
+        next.range.head = Oid::parse(head.repeat(40)).unwrap();
+        state.adopt(&next);
+        state.selected = Some(RepoPath::parse("other.rs").unwrap());
+        drop(state.take_effects());
+    };
+    let went_to = |state: &mut State| match &state.take_effects()[..] {
+        [Effect::OpenFile { path, .. }, reveal] => {
+            assert_eq!(path.display(), "file.rs");
+            reveal.clone()
+        }
+        effects => panic!("its file opens and then shows it: {effects:?}"),
+    };
+    let both = ["file.rs", "other.rs"];
+
+    let mut state = ready();
+    drop(state.update_discussion(Action::BeginFile("file.rs".into())));
+    write_draft(&mut state, "Rename this");
+    push(&mut state, "d", &both);
+    drop(state.update_discussion(Action::Reanchor));
+    assert_eq!(went_to(&mut state), Effect::RevealFileDiscussion);
+    assert_eq!(state.selected.as_ref().unwrap().display(), "file.rs");
+
+    // Its file can be gone. The comment then stays where it can be read.
+    push(&mut state, "e", &["other.rs"]);
+    drop(state.update_discussion(Action::Reanchor));
+    assert!(state.take_effects().is_empty());
+    assert!(state.composer_stale(state.discussion.composer.as_ref().unwrap()));
+    assert!(state.notice.as_ref().unwrap().contains("file.rs"));
+
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Rename this");
+    push(&mut state, "d", &both);
+    drop(state.update_discussion(Action::Reanchored {
+        generation: state.generation,
+        composer_revision: state.discussion.composer_revision,
+        context: state.context.clone().unwrap(),
+        result: Ok(anchor()),
+    }));
+    assert_eq!(went_to(&mut state), reveals_line_7());
+
+    // Its lines can be found in a file the pull request changes no more, and
+    // that can come out while they are looked for.
+    push(&mut state, "e", &["other.rs"]);
+    let answer = Action::Reanchored {
+        generation: state.generation,
+        composer_revision: state.discussion.composer_revision,
+        context: state.context.clone().unwrap(),
+        result: Ok(anchor()),
+    };
+    for action in [answer, Action::Reanchor] {
+        state.notice = None;
+        drop(state.update_discussion(action));
+        assert!(state.take_effects().is_empty());
+        assert!(state.composer_stale(state.discussion.composer.as_ref().unwrap()));
+        assert!(state.notice.as_ref().unwrap().contains("file.rs"));
+    }
+    assert_eq!(state.left_draft(), None, "every file shows it");
+    state.selected = None;
+    assert_eq!(state.left_draft(), Some("file.rs"));
+    drop(state.update_discussion(Action::ShowComposer));
+    assert_eq!(state.selected.as_ref().unwrap().display(), "other.rs");
+}
+
+fn reveals_line_7() -> Effect {
+    Effect::RevealLineDiscussion {
+        side: crate::github::ReviewDiffSide::Right,
+        line: 7,
+    }
+}
+
 #[test]
 fn a_cancelled_comment_can_be_taken_up_again() {
     let mut state = ready();
@@ -1606,7 +1720,7 @@ fn a_cancelled_reply_to_a_thread_that_is_gone_comes_back_on_its_line() {
             } else {
                 assert_eq!(destination, open.0);
             }
-            assert_eq!(state.take_effects(), [Effect::RevealLineDiscussion(7)]);
+            assert_eq!(state.take_effects(), [reveals_line_7()]);
         }
     }
 }
@@ -1657,8 +1771,108 @@ async fn a_cancelled_copy_of_another_windows_draft_is_not_offered_back() {
         drop(state.update_discussion(Action::Cancel));
         assert!(offers_undo(&state));
         save(&mut state).await;
+        // An answer that comes late still counts for the save after it.
+        for answer in answers {
+            drop(state.update_inner(answer));
+        }
         assert_eq!(offers_undo(&state), !elsewhere || rewritten);
     }
+}
+
+/// A comment another window sent can't be sent from here too because it was
+/// cancelled and taken up again before that was known.
+#[tokio::test]
+async fn a_comment_taken_up_again_too_soon_is_not_sent_twice() {
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let save = async |state: &mut State| {
+        state.cache_dirty = true;
+        state.discussion.drafts_saved = false;
+        let task = state.persist_cache();
+        for action in reanchor_receipt_tests::outputs(task).await {
+            drop(state.update_inner(action));
+        }
+    };
+    let mut state = ready();
+    state.cache = Some(store.clone());
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    save(&mut state).await;
+    let taken = state.discussion.cache_version.clone();
+    assert!(taken.is_some());
+
+    // Cleared there as it is once it is posted.
+    let mut other = ready();
+    other.cache = Some(store);
+    other.discussion.cache_version = taken.clone();
+    save(&mut other).await;
+    assert_eq!(other.cache_save_error, None);
+
+    drop(state.update_discussion(Action::Cancel));
+    let cleared = state.persist_cache();
+    drop(state.update_discussion(Action::Undo));
+    let undone = state.persist_cache();
+    let cleared = reanchor_receipt_tests::outputs(cleared).await;
+    let undone = reanchor_receipt_tests::outputs(undone).await;
+    for answer in cleared.into_iter().chain(undone) {
+        drop(state.update_inner(answer));
+        assert_eq!(state.discussion.cache_version, taken);
+    }
+    assert!(state.cache_save_error.is_some());
+
+    save(&mut state).await;
+    assert!(state.cache_save_error.is_some(), "it was sent from there");
+    drop(state.update_discussion(Action::Cancel));
+    save(&mut state).await;
+    assert!(!offers_undo(&state));
+}
+
+/// A comment whose save was refused is only here, even when the answer to the
+/// save that cleared it comes first.
+#[tokio::test]
+async fn a_comment_that_was_never_saved_outlives_its_cancelling() {
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let mut other = ready();
+    other.cache = Some(store.clone());
+    other.discussion.comment = text_editor::Content::with_text("Reads well.");
+    other.discussion.drafts_saved = false;
+    other.cache_dirty = true;
+    let task = other.persist_cache();
+    for action in reanchor_receipt_tests::outputs(task).await {
+        drop(other.update_inner(action));
+    }
+    assert_eq!(other.cache_save_error, None);
+
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    drop(state.update_discussion(Action::Cancel));
+    state.cache = Some(store);
+    drop(state.update_discussion(Action::Undo));
+    let undone = state.persist_cache();
+    drop(state.update_discussion(Action::Cancel));
+    let cleared = state.persist_cache();
+    let undone = reanchor_receipt_tests::outputs(undone).await;
+    let cleared = reanchor_receipt_tests::outputs(cleared).await;
+    assert!(matches!(
+        (undone.as_slice(), cleared.as_slice()),
+        (
+            [super::super::Action::CacheSaved { result: Err(_), .. }],
+            [super::super::Action::CacheSaved {
+                result: Ok(false),
+                ..
+            }]
+        )
+    ));
+    for answer in cleared.into_iter().chain(undone) {
+        drop(state.update_inner(answer));
+        assert!(offers_undo(&state));
+    }
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(draft(&state).unwrap().1, "Why twice?");
 }
 
 /// Once its removal is saved, what was cancelled here is only here, whatever
@@ -1744,18 +1958,18 @@ fn a_late_answer_leaves_what_was_cancelled_since() {
     let mut state = ready();
     drop(state.update_discussion(Action::Begin(anchor())));
     write_draft(&mut state, "Why twice?");
-    state.drafts_saving("first".into());
-    state.drafts_saving("second".into());
-    state.draft_version_saved("first", true);
-    state.drafts_not_saved("second");
+    state.drafts_saving("first".into(), None);
+    state.drafts_saving("second".into(), None);
+    state.draft_save_answered("first", DraftSaved::Kept);
+    state.draft_save_answered("second", DraftSaved::Failed);
     drop(state.update_discussion(Action::Cancel));
     let basis = |state: &State| state.discussion.cancelled[0].basis.clone();
     assert_eq!(basis(&state).as_deref(), Some("first"));
 
-    state.drafts_saving("third".into());
-    state.draft_version_saved("first", true);
+    state.drafts_saving("third".into(), Some("first".into()));
+    state.draft_save_answered("first", DraftSaved::Kept);
     assert_eq!(basis(&state).as_deref(), Some("first"));
-    state.draft_version_saved("third", true);
+    state.draft_save_answered("third", DraftSaved::Kept);
     assert_eq!(basis(&state), None);
 }
 
@@ -2014,6 +2228,73 @@ fn a_refused_submission_keeps_the_popover_and_its_draft() {
         assert!(
             state.notice.is_none(),
             "the refusal belongs in the popover, not under it"
+        );
+    }
+}
+
+/// While GitHub can't be asked, Submit says until when, rather than to submit
+/// again after a read that never starts.
+#[test]
+fn submitting_during_a_rate_limit_says_until_when() {
+    use crate::github::polling;
+
+    for limited in [true, false] {
+        // Private hosts, so no other test shares their polling budget.
+        let host = format!("submit-while-limited-{limited}.invalid");
+        let mut state = ready();
+        state.target.as_mut().unwrap().repository =
+            GitHubRepoKey::new(&host, None, "o", "r").unwrap();
+        let host = state.target.as_ref().unwrap().repository.authority();
+        if limited {
+            polling::pause(&host, polling::RateLimit::secondary(polling::now() + 120));
+        } else {
+            polling::failed_scoped(&host);
+        }
+        state.discussion.rewritten = true;
+        drop(state.update_discussion(Action::PrepareSubmit));
+        let said = state.discussion.submit_error.as_deref().unwrap();
+        assert_eq!(said.contains("Retrying at"), limited, "{said}");
+        assert_eq!(said.contains("submit again"), !limited, "{said}");
+        assert_eq!(
+            state.refreshing, !limited,
+            "a press doesn't wait out a failure"
+        );
+        assert_eq!(state.review_catch_up_owed, limited);
+        assert!(state.discussion.confirmation.is_none());
+
+        read_discussion(&mut state, pending_comment());
+        let said = state.discussion.submit_error.as_deref().unwrap();
+        assert!(!said.contains("Retrying at"), "the limit is over: {said}");
+        assert!(said.contains("submit again"), "{said}");
+    }
+}
+
+/// The time a rate limit named is over by the time the read after it fails.
+#[test]
+fn a_refused_submission_names_no_time_that_is_over() {
+    for discussion in [false, true] {
+        let mut state = ready();
+        state.target.as_mut().unwrap().repository =
+            GitHubRepoKey::new("submit-after-the-limit.invalid", None, "o", "r").unwrap();
+        state.discussion.submit_error = Some(format!("{UNREAD} Retrying at 9:00."));
+        let (generation, load) = (state.generation, state.load_generation);
+        let lost = "The connection was lost.";
+        drop(if discussion {
+            state.update_discussion(Action::Loaded {
+                generation,
+                load,
+                result: Err(lost.into()),
+            })
+        } else {
+            state.update_inner(super::super::Action::Loaded {
+                generation,
+                load,
+                result: Err(lost.into()),
+            })
+        });
+        assert_eq!(
+            state.discussion.submit_error,
+            Some(format!("{UNREAD} {lost}"))
         );
     }
 }

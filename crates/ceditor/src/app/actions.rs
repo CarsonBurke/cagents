@@ -360,7 +360,7 @@ impl Editor {
         self.saved_session = session.clone();
         let save = self.capture_preference(PreferenceWrite::Session(session));
         if let Err(error) = save.run() {
-            self.notice = Some(error);
+            self.push_notice(error);
         }
     }
 
@@ -640,13 +640,13 @@ impl Editor {
             return Task::none();
         }
         let Some(directory) = self.untitled_root() else {
-            self.notice = Some("ceditor configuration directory is unavailable".into());
+            self.push_notice("ceditor configuration directory is unavailable".into());
             return Task::none();
         };
         let path = match allocate_untitled_path(&directory) {
             Ok(path) => path,
             Err(error) => {
-                self.notice = Some(error);
+                self.push_notice(error);
                 return Task::none();
             }
         };
@@ -683,11 +683,17 @@ impl Editor {
                 .update(RepositoryAction::CloseToolbarOverflow { card: id }),
         );
         let Some(image) = image else {
-            self.notice = Some("That image is no longer shown. Open it again to copy it.".into());
+            self.set_notice(
+                NoticeSource::ImageCopy,
+                Some("That image is no longer shown. Open it again to copy it.".into()),
+            );
             return close;
         };
         if !image_clipboard::supported() {
-            self.notice = Some(image_clipboard::UNSUPPORTED.into());
+            self.set_notice(
+                NoticeSource::ImageCopy,
+                Some(image_clipboard::UNSUPPORTED.into()),
+            );
             return close;
         }
         self.clipboard_copy += 1;
@@ -797,7 +803,7 @@ impl Editor {
             Ok(Some(path)) => path,
             Ok(None) => return Task::none(),
             Err(error) => {
-                self.notice = Some(error);
+                self.push_notice(error);
                 return Task::none();
             }
         };
@@ -805,7 +811,7 @@ impl Editor {
             path.parent()
                 .is_some_and(|parent| paths_equal(parent, &directory))
         }) {
-            self.notice = Some("Choose a location outside Untitled notes.".into());
+            self.push_notice("Choose a location outside Untitled notes.".into());
             return Task::none();
         }
         // Edits made while the chooser was open belong to the saved note: its
@@ -824,7 +830,7 @@ impl Editor {
             (pending.text, pending.language)
         };
         if let Err(error) = create_new_file(&path, &text) {
-            self.notice = Some(error);
+            self.push_notice(error);
             return Task::none();
         }
         if self.exiting {
@@ -914,7 +920,7 @@ impl Editor {
             let opened = match result {
                 Ok(opened) => opened,
                 Err(error) => {
-                    self.notice = Some(error);
+                    self.push_notice(error);
                     return Task::none();
                 }
             };
@@ -936,7 +942,7 @@ impl Editor {
         if text != note.text
             && let Err(error) = std::fs::write(&note.path, &text)
         {
-            self.notice = Some(format!("{}: {error}", note.path.display()));
+            self.push_notice(format!("{}: {error}", note.path.display()));
             return Task::none();
         }
         let active = self.active == Some(note.card);
@@ -952,7 +958,7 @@ impl Editor {
         let opened = match result {
             Ok(opened) => opened,
             Err(error) => {
-                self.notice = Some(error);
+                self.push_notice(error);
                 return Task::none();
             }
         };
@@ -991,8 +997,15 @@ impl Editor {
         let _ = self.keep_carried_text(id);
         self.close_document(id);
         if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
-            self.tabs.remove(index);
+            let root = self.tabs.remove(index).runtime.descriptor.worktree.clone();
             self.tab_removed(id, index);
+            if self
+                .tabs
+                .iter()
+                .all(|tab| tab.runtime.descriptor.worktree != root)
+            {
+                self.set_notice(NoticeSource::Repository(root), None);
+            }
         }
         self.history.forget(id);
         if self.active == Some(id) {
@@ -1157,7 +1170,7 @@ impl Editor {
             // the change beside edits that need the reader.
             let Some(save) = self.leave_file(id) else {
                 if travel.is_some() {
-                    self.notice = Some(
+                    self.push_notice(
                         "Save or discard the current file before opening another file.".into(),
                     );
                     return Task::none();
@@ -1535,7 +1548,7 @@ impl Editor {
             self.closing = None;
             self.close_confirmed = false;
         }
-        self.notice = Some(reason.to_owned());
+        self.push_notice(reason.to_owned());
         Some(self.cancel_exit())
     }
 
@@ -1623,7 +1636,7 @@ impl Editor {
             return task;
         }
         if self.note_operation_recovery_close_blocked() {
-            self.notice = Some(
+            self.push_notice(
                 "A file change hasn’t finished, so this window stays open. What it needs is at the top of the window.".into(),
             );
             return self.cancel_exit();
@@ -1633,7 +1646,7 @@ impl Editor {
             .iter()
             .find_map(|tab| tab.review.restart_blocker())
         {
-            self.notice = Some(reason.to_owned());
+            self.push_notice(reason.to_owned());
             return self.cancel_exit();
         }
 
@@ -1672,7 +1685,7 @@ impl Editor {
 
     pub(super) fn save_settings(&mut self, reset: bool) -> Task<Message> {
         if !self.settings_writable {
-            self.notice = Some(SETTINGS_UNWRITABLE.into());
+            self.push_notice(SETTINGS_UNWRITABLE.into());
             return Task::none();
         }
         // Preference changes are low frequency. One ordered atomic write avoids
@@ -1729,7 +1742,7 @@ impl Editor {
                 PreferenceWrite::Assistance { settings, enabled },
             )));
         } else {
-            self.notice = Some(
+            self.push_notice(
                 "Repair the settings file before saving the language-server assistance preference."
                     .into(),
             );
@@ -1759,7 +1772,12 @@ impl Editor {
 
     /// Whether there is a notice to show and dismiss.
     pub(super) fn has_notices(&self) -> bool {
-        self.notice.is_some() || self.tabs.iter().any(|tab| tab.lsp_error.is_some())
+        self.notice.is_some()
+            || self
+                .sourced_notices
+                .values()
+                .any(|notice| !notice.dismissed)
+            || self.tabs.iter().any(|tab| tab.lsp_error.is_some())
     }
 
     /// The last notice cleared on its own while the popover was open, which
@@ -1797,7 +1815,7 @@ impl Editor {
         .on_press_maybe((self.notices_open || !self.modal_open()).then_some(Message::Notices));
         let content = self.notices_open.then(|| {
             let mut details = Vec::new();
-            if let Some(notice) = &self.notice {
+            if let Some(notice) = self.notices_text() {
                 details.push(widget::text::title4("Editor notice").into());
                 details.push(
                     widget::text::body(notice)
@@ -2071,6 +2089,10 @@ impl Editor {
             return Task::none();
         }
         let Some(tab) = self.tab_mut(id) else {
+            // The tab closed before GitHub answered for marks made there.
+            if let Some(said) = action.refused_marks() {
+                self.notice = Some(said);
+            }
             return Task::none();
         };
         let Some(action) = tab.review.resolve_action(action, |_| None) else {
@@ -2109,8 +2131,8 @@ impl Editor {
         for url in applied.open_urls {
             tasks.push(self.open_external_link(url));
         }
-        if let Some(said) = applied.marks_refused {
-            self.notice = Some(said);
+        if let Some(said) = applied.refused {
+            self.push_notice(said);
         }
         if let Some(target) = applied.checkout {
             self.begin_review_checkout(id, target);
@@ -2241,7 +2263,7 @@ impl Editor {
             tab.runtime.descriptor.worktree == root
                 && (tab.mutation.is_some() || tab.runtime.blocks_navigation())
         }) {
-            self.notice = Some("Save open files and wait for pending Git operations before changing this worktree.".into());
+            self.set_notice(NoticeSource::Git(root), Some("Save open files and wait for pending Git operations before changing this worktree.".into()));
             return None;
         }
         for tab in &mut self.tabs {
@@ -2290,13 +2312,16 @@ impl Editor {
     }
 
     pub(super) fn finish_mutation(&mut self, id: CardId, notice: Option<String>) -> Task<Message> {
-        self.notice = notice;
         let Some(root) = self
             .tab(id)
             .map(|tab| tab.runtime.descriptor.worktree.clone())
         else {
+            if let Some(notice) = notice {
+                self.push_notice(notice);
+            }
             return Task::none();
         };
+        self.set_notice(NoticeSource::Git(root.clone()), notice);
         let mut affected = Vec::new();
         for tab in &mut self.tabs {
             if tab.runtime.descriptor.worktree == root {
