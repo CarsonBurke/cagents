@@ -264,6 +264,60 @@ fn the_last_tab_lands_on_the_next_channel_and_stays_in_reach() {
     assert!(has_tab(&app, working), "undo works from where it landed");
 }
 
+/// Opens the page `kind` and closes it again.
+fn close_page(app: &mut Cagents, kind: CardKind) -> CardId {
+    drop(app.open_utility_card(kind.clone()));
+    let page = app.utility_card(&kind).unwrap();
+    drop(app.update(Message::CloseCard(page)));
+    drop(app.update(Message::CommitClose(page)));
+    assert!(!is_open(app, page));
+    page
+}
+
+/// Undo brings back what closed last, also once a pane that had closed before
+/// the tab was reopened by itself.
+#[test]
+fn undo_brings_back_the_pane_closed_after_a_tab_when_an_earlier_one_is_back() {
+    let mut app = context_inspector_test_app(false);
+    let working = working_chat(&mut app, "working");
+    let kept = live_chat(&mut app, Some("kept"));
+    in_channels(&mut app, &[working, kept], &[]);
+    let settings = close_page(&mut app, CardKind::Settings);
+    drop(app.update(Message::CloseCard(working)));
+    close_page(&mut app, CardKind::Accounts);
+    drop(app.reopen_closed_pane(settings));
+    assert!(app.utility_card(&CardKind::Settings).is_some());
+
+    press(&mut app, Command::ReopenPane);
+    assert!(app.utility_card(&CardKind::Accounts).is_some());
+    assert!(!has_tab(&app, working), "its tab closed before Accounts");
+
+    press(&mut app, Command::ReopenPane);
+    assert!(has_tab(&app, working));
+}
+
+/// However many panes close after a tab, undo starts with the last of them.
+#[test]
+fn undo_starts_with_the_last_pane_after_many_have_closed() {
+    let mut app = context_inspector_test_app(false);
+    let working = working_chat(&mut app, "working");
+    let kept = live_chat(&mut app, Some("kept"));
+    in_channels(&mut app, &[working, kept], &[]);
+    let first = close_page(&mut app, CardKind::Settings);
+    drop(app.update(Message::CloseCard(working)));
+    for _ in 0..32 {
+        close_page(&mut app, CardKind::Settings);
+    }
+    assert!(
+        app.recently_closed.iter().all(|(card, _)| card.id != first),
+        "the pane closed before the tab is no longer listed"
+    );
+
+    press(&mut app, Command::ReopenPane);
+    assert!(app.utility_card(&CardKind::Settings).is_some());
+    assert!(!has_tab(&app, working));
+}
+
 /// Which chats a press on the channel's row brings back, in turn.
 fn back_in_turn(app: &mut Cagents, channel: ChannelId, presses: usize) -> Vec<CardId> {
     (0..presses)

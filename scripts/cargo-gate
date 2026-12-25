@@ -128,7 +128,9 @@ scripts/build-disk-guard runs scripts/prune-build-dirs, which removes Cargo
 build output nothing has used for a week, and native-evidence builds unused
 for 12 hours, and has scripts/cargo-offload bound the offload build slots
 here that no lease holds, as their leases do. Below a floor it refuses the
-build.
+build. All of this is for builds that run here; the executables an offloaded
+build brings back into a linked worktree's target are listed, and removed a
+week after a build last brought any there.
 
 Environment:
   CAGENTS_BUILD_REMOTE   Host that compiles (default fw16); `local` builds here
