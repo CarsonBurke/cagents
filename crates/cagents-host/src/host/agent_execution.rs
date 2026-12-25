@@ -482,8 +482,16 @@ fn spawn_spec(
     let mut selected = spec.clone();
     let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
     let project = crate::project_location::resolve(&spec.target.repository, Some(&model))?;
-    selected.target.directory =
-        std::fs::canonicalize(&spec.target.directory).map_err(|e| e.to_string())?;
+    selected.target.directory = std::fs::canonicalize(&spec.target.directory).map_err(|error| {
+        let place = spec.target.directory.display();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "The folder {place} doesn't exist, so no agent can start there. If it is on a disk that isn't connected, connect the disk. Otherwise choose another folder, or make the worktree again if it was one."
+            )
+        } else {
+            format!("No agent can start in {place}: {error}")
+        }
+    })?;
     // A saved conversation goes on where it was, which its provider files it
     // under.
     if matches!(destination, Destination::New(_)) {

@@ -2026,6 +2026,7 @@ pub struct SidebarWorktree {
     pub head_repository: Option<crate::github::GitHubRepoKey>,
     pub detached: bool,
     pub locked: bool,
+    lock_reason: Option<String>,
     pub dirty: Option<DirtyState>,
     pub untracked_omitted: bool,
     pub ahead: Option<u64>,
@@ -2060,6 +2061,7 @@ impl SidebarWorktree {
             branch,
             detached,
             locked,
+            lock_reason,
             dirty,
             untracked_omitted,
             ahead,
@@ -2098,6 +2100,7 @@ impl SidebarWorktree {
             && *folded_pr_title == other.chrome.folded_pr_title
             && (!status
                 || *locked == other.locked
+                    && *lock_reason == other.lock_reason
                     && *dirty == other.dirty
                     && *untracked_omitted == other.untracked_omitted
                     && *ahead == other.ahead
@@ -2158,6 +2161,7 @@ impl SidebarWorktree {
             branch,
             detached,
             locked,
+            lock_reason: None,
             dirty,
             untracked_omitted: false,
             ahead,
@@ -2174,6 +2178,11 @@ impl SidebarWorktree {
 
     pub fn checkout_birth_time(&self) -> Option<i64> {
         self.checkout_birth_time
+    }
+
+    /// What locked it, for its lock badge.
+    pub fn lock_label(&self) -> String {
+        crate::repository::lock_label(self.lock_reason.as_deref())
     }
 
     /// The literal branch name, or the directory for a detached worktree.
@@ -2206,6 +2215,7 @@ impl SidebarWorktree {
             ahead,
             behind,
         );
+        row.lock_reason = record.lock.reason.clone();
         row.untracked_omitted = status.is_some_and(|status| status.untracked_omitted);
         row.refresh_status_chrome();
         row.created_at_unix_ms = record.created_at_unix_ms;
@@ -2237,6 +2247,7 @@ impl SidebarWorktree {
             self.chrome.folded_branch = self.branch.as_deref().map(fold);
         }
         self.locked = record.lock.locked;
+        self.lock_reason.clone_from(&record.lock.reason);
         self.created_at_unix_ms = record.created_at_unix_ms;
         self.checkout_birth_time = record.created_at_unix_ms;
         if let Some(status) = status {

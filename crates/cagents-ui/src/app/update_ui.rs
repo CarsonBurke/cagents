@@ -1471,12 +1471,7 @@ impl Cagents {
 
     /// Whether a Settings pane the user can see shows the About page.
     fn about_visible(&self) -> bool {
-        self.settings_ui.category == SettingsCategory::About
-            && self.durable.cards.iter().any(|card| {
-                card.kind == CardKind::Settings
-                    && card.existence.is_open()
-                    && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-            })
+        self.settings_ui.category == SettingsCategory::About && self.settings_pane_visible()
     }
 
     /// Focus returning is when a stale window is about to be used again.

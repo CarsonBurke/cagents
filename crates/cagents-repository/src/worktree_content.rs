@@ -15,10 +15,12 @@
 //! the target changes nothing. A custom merge driver voids a merge proof.
 //!
 //! Ignored files are always deleted with the worktree; an inspection lists
-//! them, with ignored directories collapsed. Its token binds the content it
-//! judged, so the daemon can refuse a removal when anything changed after the
-//! user saw the plan. Changes inside a collapsed ignored directory are not
-//! bound, nor are those inside the repository of a submodule that is no longer
+//! them, with ignored directories collapsed. It leaves out files that are
+//! unchanged copies of the main checkout's own, since nothing is lost with
+//! them. Its token binds the content it judged, and which files were such
+//! copies, so the daemon can refuse a removal when anything changed after the
+//! user saw the plan. Changes inside a collapsed ignored directory it lists are
+//! not bound, nor are those inside the repository of a submodule that is no longer
 //! checked out, which is bound by name. Removal also drops the worktree's admin
 //! directory: its `config.worktree` and sparse-checkout patterns; and its HEAD
 //! reflog. Commits reachable only from that, such as those a `reset --hard` left
@@ -65,7 +67,9 @@ pub struct Inspection {
     /// The first repositories below the top level, ignored directories
     /// included, such as a tool's cached clone. Removal deletes them whole.
     pub nested: Vec<String>,
-    /// The first ignored entries removal deletes, directories collapsed.
+    /// The first ignored entries whose content removal loses, directories
+    /// collapsed. A copy of the main checkout's file is among them only once
+    /// either differs.
     pub ignored: Vec<IgnoredEntry>,
     pub ignored_total: u32,
     /// Binds the inspected content. Absent for a blocked worktree, which is
@@ -193,8 +197,41 @@ pub fn unfinished_operation(admin: &Path) -> Option<Operation> {
         .map(|(_, operation)| operation)
 }
 
+/// The commit of the uncommitted changes that a merge set aside in the worktree
+/// whose Git directory is `admin`, and has yet to put back. `git merge --squash
+/// --autostash` leaves it once its conflict is restored away: no operation is
+/// in progress then, and neither `git status` nor the stash tells of it.
+pub fn merge_autostash(admin: &Path) -> std::io::Result<Option<String>> {
+    let file = admin.join("MERGE_AUTOSTASH");
+    let content = match std::fs::read(&file) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            let unreadable = format!("{} can't be read: {error}", file.display());
+            return Err(std::io::Error::new(error.kind(), unreadable));
+        }
+    };
+    let commit = content.trim_ascii();
+    if matches!(commit.len(), 40 | 64) && commit.iter().all(u8::is_ascii_hexdigit) {
+        return Ok(Some(String::from_utf8_lossy(commit).into_owned()));
+    }
+    // `git merge --quit` leaves such a file where it is.
+    Err(std::io::Error::other(format!(
+        "{} should name the commit of changes that a merge set aside, but is damaged. `git fsck` \
+         may still list that commit as dangling. Once you have what you need, delete the file, \
+         then try again",
+        file.display()
+    )))
+}
+
 /// Where snapshots live. Shared by every worktree, unlike `refs/worktree/`.
 pub const SNAPSHOT_REFS: &str = "refs/cagents/snapshots/";
+
+/// Where the records of worktrees deleted because they were finished live:
+/// [`Snapshot`]s, named alike. Unlike those, they keep nothing as far as a
+/// removal is concerned: that one worktree could go must not be why another
+/// can.
+pub const FINISHED_REFS: &str = "refs/cagents/finished/";
 
 /// A stash-shaped commit holding a worktree's uncommitted content: its tree is
 /// `W`, and its parents are HEAD, the index and, when there are any, the

@@ -5496,6 +5496,7 @@ impl ListedProject {
             path: self.main.clone(),
             kind: ProjectEntryKind::Choose,
             held_registry: None,
+            resumes: None,
         });
     }
 }

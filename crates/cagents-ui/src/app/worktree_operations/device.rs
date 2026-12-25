@@ -294,6 +294,7 @@ impl Cagents {
                 started: Instant::now(),
                 completed_elapsed: None,
                 restored: false,
+                listed: false,
                 termination_requested: false,
                 finished: false,
                 detail: String::new(),

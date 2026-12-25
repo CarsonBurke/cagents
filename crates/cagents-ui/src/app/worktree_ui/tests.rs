@@ -2770,6 +2770,7 @@ fn a_created_nested_worktree_opens_in_its_own_channel_with_a_terminal_there() {
             created_at_unix_ms: None,
         },
         warnings: Vec::new(),
+        resumes: None,
     });
     // The parent's strip keeps its own pane, which is not the new
     // worktree's: the new worktree gets a channel of its own, which this
@@ -2922,6 +2923,7 @@ fn a_created_worktree_renders_below_the_primary_and_above_an_older_sibling() {
         repository: repository.clone(),
         worktree,
         warnings,
+        resumes: None,
     });
 
     let entry = &app.sidebar_model.projects[0];

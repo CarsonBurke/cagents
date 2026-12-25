@@ -3,6 +3,7 @@
 //! The leases themselves are in [`crate::worktree_protection`].
 #[cfg(feature = "host")]
 mod aside;
+mod progress;
 
 use crate::worktree_protection::acquire;
 #[cfg(any(test, feature = "test-support"))]
@@ -10,12 +11,11 @@ use crate::worktree_protection::acquire;
 pub use crate::worktree_protection::fixture_protection;
 pub use crate::worktree_protection::protect_root_operation;
 #[cfg(feature = "host")]
-pub use aside::{
-    Progress, Survey, make_whole, recover, recover_now, survey, survey_unless, underway,
-};
+pub use aside::{MissingRecord, Survey, make_whole, recover, recover_now, survey, survey_unless};
 #[cfg(any(feature = "host", feature = "ui", not(test)))]
 pub(crate) use cagents_repository::worktree_cleanup::protect_operation;
 pub use cagents_repository::worktree_cleanup::{Protection, protect};
+pub use progress::{Progress, cut_short_advice, underway};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -432,13 +432,11 @@ fn remove_fenced_checkout(
     let record = record_at(&records, path)
         .ok_or("Git no longer lists this worktree. Nothing was deleted.")?;
     if record.lock.locked {
-        return Err(match &record.lock.reason {
-            Some(reason) => format!(
-                "This worktree is locked: {}. Unlock it with git worktree unlock first.",
-                reason.trim().trim_end_matches('.')
-            ),
-            None => "This worktree is locked. Unlock it with git worktree unlock first.".into(),
-        });
+        return Err(crate::repository::worktree_locked(
+            &target.repository,
+            path,
+            record.lock.reason.as_deref(),
+        ));
     }
     if !force {
         let command = cleanup_status_command(path);

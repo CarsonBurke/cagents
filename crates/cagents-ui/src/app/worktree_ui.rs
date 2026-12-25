@@ -1135,7 +1135,7 @@ pub(super) fn reads_saved_history(card: &CardState) -> bool {
         if !session.native_continuity.retains_provider() && session.launch.needs_read_only_history())
 }
 
-fn worktree_is_missing(path: &Path) -> bool {
+pub(super) fn worktree_is_missing(path: &Path) -> bool {
     path.is_absolute()
         && !path.components().any(|part| {
             matches!(

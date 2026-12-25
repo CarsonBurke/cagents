@@ -15,6 +15,9 @@ copy and run. Choose **Trust commands** once you have read them; they run in a
 terminal in the new worktree. Until you do, only the files are copied. **Skip
 setup** leaves both out for that worktree.
 
+If the file can't be used, the worktree is created without it, and a notice says
+what is wrong with it.
+
 The Worktrees pane shows how it went on the worktree's row while that terminal is
 open: **Setting up**, **Setup finished** or **Setup failed**. Choose it to go to
 the terminal.
@@ -123,24 +126,35 @@ and 32 commands, scans to 100,000 directory entries, copies to 10,000 files and
 individual files to 64 MiB. Exceeding a limit reports an error and keeps the
 checkout. Existing production/development sessions are unaffected by setup.
 
-Creation requests can retain `WorktreeSetupIntent`: the reviewed plan, primary
-checkout, Skip choice, setup run identity, and completed-copy checkpoint. Legacy
-requests default to no intent. This metadata never authorizes automatic shell
-replay after restart or an uncertain creation result.
+If a worktree was created and its setup never began, because Cagents closed first
+or couldn't confirm the creation, the next start says in Notices that it may not
+have been set up and offers **Run setup**. The offer is for the folder that the
+creation made, not for a later one at the same path; where the filesystem
+doesn't record when a folder was made, there is none. Cagents never runs setup by
+itself, commands still need trust, and dismissing the notice is remembered. A
+worktree that was deleted since, or a pull request checkout that changed since it
+was reviewed, is not set up, here or on a device; the window says why. This is
+checked before copying and again before the commands are handed over. When setup
+is refused or its copying fails, the notice also gives the
+`cagents work setup prepare` command for that worktree, to do it yourself.
 
-`RepositoryService::update_worktree_setup_intent` changes only a settled Created
-journal. Callers supply the exact prior intent and the updated intent; both this
-expectation and a whole-payload compare-and-swap must match. A stale callback
-cannot overwrite a newer resumed run. This method performs no Git, filesystem or
-shell effects; callers still verify configuration/trust before explicit setup.
+Creation requests retain `WorktreeSetupIntent`: the reviewed plan, primary
+checkout, Skip choice, and whether the setup was handled, which is to say handed
+over or declined. Requests recorded by earlier versions carry no such mark and
+are never offered. `mark_worktree_setup_handled` sets it on a settled Created
+journal with a whole-payload compare-and-swap, and performs no Git, filesystem or
+shell effects. This metadata never authorizes automatic shell replay after a
+restart or an uncertain creation result.
 
 Copies preserve source access ACLs as well as mode bits and remove inherited
 access ACLs when the source has none. An ACL-copy error prevents publication of
 the temporary copy; the created worktree is retained for inspection.
 
-`worktree_setup_creation` reads one settled creation through the same identity
-checks without reconciling or rewriting it. It returns no row when absent and
-an error for invalid evidence; resume callers verify the current checkout too.
+`recorded_worktree_creation` reads one creation without reconciling or rewriting
+it, for a caller about to open its checkout. It returns no row when absent, an
+error for invalid evidence, and an unknown outcome for a pull request checkout
+that no longer matches its reviewed source or commit. `rehydrate_worktree_operations`
+reports settled rows as recorded, without that check.
 
 The copy restores the source group and replaces inherited ACL identities while
 its file is still unnamed, before applying source mode bits. This

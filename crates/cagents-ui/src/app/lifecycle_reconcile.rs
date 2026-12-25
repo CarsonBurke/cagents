@@ -241,6 +241,7 @@ impl Cagents {
         // Every focus move lands here, including those whose handlers return
         // early and so skip the check at the end of `update`.
         tasks.push(self.flush_settings_on_blur());
+        tasks.push(self.read_staying_worktrees_when_shown());
         let mut schedule_delayed_sweep = false;
         let mut reconcile_now = focus_changed;
         for transition in update.transitions {

@@ -68,9 +68,20 @@ pub(super) fn restore(
         }
         Err(error) => return Err(unanswered(error)),
     };
+    let copying = cagents::worktree_setup::copies_files(
+        &restored.path,
+        &cagents::process::CancellationToken::new(),
+    )
+    .then(|| {
+        let path = restored.path.display().to_string();
+        format!(
+            "{program} work setup prepare {}",
+            super::super::format::shell_word(&path)
+        )
+    });
     Ok(CommandOutput {
         command: "work.restore",
-        human: human(&restored),
+        human: human(&restored, copying.as_deref()),
         data: json!({ "snapshot": snapshot, "restored": restored }),
     })
 }
@@ -103,7 +114,8 @@ fn named<'a>(snapshots: &'a [SavedSnapshot], name: &str) -> Result<&'a SavedSnap
     }
 }
 
-fn human(restored: &Restored) -> String {
+/// `copying` is the command that copies the files setup copies, if any.
+fn human(restored: &Restored, copying: Option<&str>) -> String {
     let mut text = format!(
         "Restored {}",
         super::super::format::plain(&restored.path.display().to_string())
@@ -112,6 +124,11 @@ fn human(restored: &Restored) -> String {
         text.push_str(&format!(" on {}", super::super::format::plain(branch)));
     }
     text.push_str(" with what its snapshot kept. Ignored files such as .env were not kept.");
+    if let Some(command) = copying {
+        text.push_str(&format!(
+            "\nFiles that setup copies aren't in it. `{command}` copies them."
+        ));
+    }
     if let Some(note) = &restored.note {
         text.push_str(&format!("\n{}.", super::super::format::plain(note)));
     }
@@ -137,9 +154,14 @@ mod tests {
             snapshot("a", "refs/cagents/snapshots/1-abc"),
             snapshot("a", "refs/cagents/snapshots/2-abc"),
             snapshot("b", "refs/cagents/snapshots/2-abc"),
+            snapshot("b", "refs/cagents/finished/3-abc"),
         ];
         for name in ["refs/cagents/snapshots/1-abc", "1-abc"] {
             assert_eq!(named(&snapshots, name), Ok(&snapshots[0]));
+        }
+        // One of a finished worktree is found alike.
+        for name in ["refs/cagents/finished/3-abc", "3-abc"] {
+            assert_eq!(named(&snapshots, name), Ok(&snapshots[3]));
         }
         assert_eq!(named(&snapshots, "2-abc"), Err(true));
         for name in ["abc", "1", ""] {
@@ -155,14 +177,14 @@ mod tests {
             note: None,
         };
         assert_eq!(
-            human(&restored),
+            human(&restored, None),
             "Restored /project/wt on feature with what its snapshot kept. Ignored files such as .env were not kept."
         );
         restored.branch = None;
         restored.note = Some("feature has moved on".into());
         assert_eq!(
-            human(&restored),
-            "Restored /project/wt with what its snapshot kept. Ignored files such as .env were not kept.\nfeature has moved on."
+            human(&restored, Some("cagents work setup prepare /project/wt")),
+            "Restored /project/wt with what its snapshot kept. Ignored files such as .env were not kept.\nFiles that setup copies aren't in it. `cagents work setup prepare /project/wt` copies them.\nfeature has moved on."
         );
     }
 }

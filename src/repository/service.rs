@@ -3716,9 +3716,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         };
         let existing = local.is_some() || selected_remote.is_some();
         if existing && !input.base.trim().is_empty() {
-            return Err(ValidationError::InvalidBase(
-                "An existing branch keeps its history; clear the base override or choose a new branch".into()
-            ).into());
+            return Err(ValidationError::InvalidBase(format!(
+                "{}{BASE_OF_EXISTING_BRANCH}",
+                branch.as_str()
+            ))
+            .into());
         }
         let listed = self.list_worktrees(&repository, cancellation)?;
         let (base, track) = if let Some((remote, name)) = selected_remote {
@@ -4080,8 +4082,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         worktree: &WorktreeRecord,
         cancellation: &CancellationToken,
     ) -> RepositoryError {
-        let missing = !worktree.path.exists();
-        if missing
+        let refusal = branch_checked_out(branch, worktree, common_dir);
+        // A locked record is looked at once it is unlocked.
+        let may_go = matches!(
+            &refusal,
+            ValidationError::BranchCheckedOut {
+                missing: true,
+                record: DeadRecord::Gone | DeadRecord::Unsure,
+                ..
+            }
+        );
+        if may_go
             && let Err(refusal) = MissingWorktree::check_unsaved(
                 self,
                 repository,
@@ -4093,12 +4104,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         {
             return self.missing_refusal(refusal, cancellation);
         }
-        ValidationError::BranchCheckedOut {
-            branch: branch.as_str().to_owned(),
-            path: worktree.path.clone(),
-            missing,
-        }
-        .into()
+        refusal.into()
     }
 
     /// A `refusal` of [`MissingWorktree`], which a cancelled check gives too.

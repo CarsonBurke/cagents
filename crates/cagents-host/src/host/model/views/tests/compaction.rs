@@ -546,3 +546,69 @@ fn whatever_would_open_in_a_directory_names_it() {
     assert!(!names(&registry, "daily"));
     drop(root);
 }
+
+#[test]
+fn only_a_setup_that_ended_with_success_leaves_its_directory_unnamed() {
+    use crate::model::{TerminalContinuity, TerminalExit};
+
+    let (mut registry, _root, repository) = fixture(ProjectKind::Folder);
+    let ended = |code: Option<i32>, signal: Option<&str>| {
+        Some(TerminalExit {
+            code,
+            signal: signal.map(str::to_owned),
+            occurred_at_unix_ms: 1,
+        })
+    };
+    let success = || ended(Some(0), None);
+    // What the pane is, and whether it still names its directory.
+    let cases = [
+        ("finished", true, success(), false),
+        ("failed", true, ended(Some(1), None), true),
+        ("killed", true, ended(Some(0), Some("Killed")), true),
+        ("unknown", true, None, true),
+        ("shell", false, success(), true),
+    ];
+    for (name, setup, last_exit, named) in cases {
+        let directory = repository.join(name);
+        let mut pane = live_source_pane();
+        let CardKind::Terminal(session) = &mut pane.kind else {
+            unreachable!()
+        };
+        session.launch.working_directory = directory.clone();
+        if setup {
+            session
+                .launch
+                .environment
+                .insert("CAGENTS_WORKTREE_SETUP".into(), "1".into());
+        }
+        session.continuity = TerminalContinuity::RelaunchAvailable {
+            recipe: session.launch.clone(),
+            last_exit,
+        };
+        let mut running = live_source_pane();
+        if let CardKind::Terminal(session) = &mut running.kind {
+            session.launch.working_directory = directory.clone();
+            session
+                .launch
+                .environment
+                .insert("CAGENTS_WORKTREE_SETUP".into(), "1".into());
+        }
+        registry
+            .apply_delta(&seed_edit(&worktree(&repository, name), vec![pane], vec![]))
+            .unwrap();
+        assert_eq!(
+            registry.names_directory(&[&directory]).unwrap(),
+            named,
+            "{name}"
+        );
+        // One that still runs, saved in another checkout's view.
+        registry
+            .apply_delta(&seed_edit(
+                &worktree(&repository, &format!("beside-{name}")),
+                vec![running],
+                vec![],
+            ))
+            .unwrap();
+        assert!(registry.names_directory(&[&directory]).unwrap(), "{name}");
+    }
+}

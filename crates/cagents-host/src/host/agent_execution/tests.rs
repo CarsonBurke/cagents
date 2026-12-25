@@ -5313,8 +5313,21 @@ fn a_new_agent_works_only_in_a_directory_inside_its_project() {
         .unwrap();
     assert!(open.is_empty(), "a refused request records no agent");
 
-    // A folder inside the project is the project's.
     let nested = root.join("project").join("nested");
+    let mut missing = request.clone();
+    missing.idempotency_key = "missing".into();
+    let Destination::New(spec) = &mut missing.destination else {
+        unreachable!()
+    };
+    spec.target.directory = nested.clone();
+    let error = submit(&host, &Authority::default(), missing).unwrap_err();
+    let error = error.to_string();
+    assert!(
+        error.contains(&format!("The folder {} doesn't exist", nested.display())),
+        "{error}"
+    );
+
+    // A folder inside the project is the project's.
     std::fs::create_dir(&nested).unwrap();
     let mut inside = request;
     let Destination::New(spec) = &mut inside.destination else {

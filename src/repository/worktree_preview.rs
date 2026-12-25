@@ -38,6 +38,13 @@ pub enum WorktreeStart {
     Remote { remote: String, branch: String },
 }
 
+impl WorktreeOutcome {
+    /// Whether the branch exists, here or on a remote.
+    pub fn checks_out_existing(&self) -> bool {
+        !matches!(self.start, WorktreeStart::NewBranch { .. })
+    }
+}
+
 /// A local branch and the remote one it is a copy of, at different commits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LocalCopy {

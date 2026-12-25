@@ -465,6 +465,15 @@ pub fn load(primary: &Path) -> Result<Option<SetupPlan>, SetupError> {
     }))
 }
 
+/// Whether `cagents work setup prepare` has files to copy into `worktree`. Not
+/// when that can't be told, as for a worktree on another device.
+pub fn copies_files(worktree: &Path, cancel: &CancellationToken) -> bool {
+    !crate::device::is_remote()
+        && primary_checkout(worktree, cancel)
+            .and_then(|primary| load(&primary))
+            .is_ok_and(|plan| plan.is_some_and(|plan| !plan.copy.is_empty()))
+}
+
 fn current(primary: &Path, plan: &SetupPlan) -> Result<(), SetupError> {
     if load(primary)?.as_ref() != Some(plan) {
         return Err(SetupError::ConfigChanged);
@@ -1173,6 +1182,19 @@ mod tests {
     fn assert_no_command(plan: &SetupPlan, result: &SetupPreparation) {
         assert_eq!(result.command, None);
         assert_eq!(result.trust_required, plan.requires_trust());
+    }
+
+    #[test]
+    fn a_worktree_gets_files_copied_only_if_its_project_names_some() {
+        let fixture = Fixture::new();
+        let copies = || copies_files(&fixture.destination, &CancellationToken::new());
+        assert!(!copies());
+        fixture.config("setup = 'true'");
+        assert!(!copies());
+        fixture.config("copy = ['.env']");
+        assert!(copies());
+        fs::write(fixture.primary.join(CONFIG_PATH), "copy = ['../secret']").unwrap();
+        assert!(!copies());
     }
 
     #[test]

@@ -2973,5 +2973,12 @@ mod tests {
                 .map(String::as_str),
             Some("feature")
         );
+
+        // One that has left its branch since isn't said to be on it.
+        for row in &mut fixture.app.sidebar_model.projects[0].worktrees {
+            row.detached |= row.path == linked;
+        }
+        fixture.app.remember_worktree_branches(project);
+        assert!(!fixture.app.channel_ui.known_branches.contains_key(&linked));
     }
 }

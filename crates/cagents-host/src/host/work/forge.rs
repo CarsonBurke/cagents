@@ -163,6 +163,18 @@ impl Snapshot {
             })
     }
 
+    /// An open pull request that merges into `branch`, of those listed here:
+    /// one that somebody else opened from a branch checked out nowhere isn't.
+    pub fn merging_into(&self, branch: &str) -> Option<u64> {
+        self.pull_requests
+            .iter()
+            .chain(self.others.values())
+            .find(|pull_request| {
+                pull_request.state.0 == "OPEN" && pull_request.base_ref_name == branch
+            })
+            .map(|pull_request| pull_request.number)
+    }
+
     /// Someone else's pull request for a checked-out branch, as read.
     fn insert_other(&mut self, branch: &str, pull_request: PullRequest, read: Option<Read>) {
         self.others.insert(branch.to_owned(), pull_request);

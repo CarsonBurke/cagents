@@ -3,7 +3,7 @@
 //! name, and what landed only there is not in the project.
 use std::path::Path;
 
-use super::{Handle, Subject};
+use super::forge::Snapshot;
 use crate::{
     github::{GitHubRepoKey, remote_repository_key},
     repository::{CancellationToken, RepositoryService, is_ref_of_branch},
@@ -61,85 +61,106 @@ impl Remotes {
     }
 }
 
-impl Handle {
-    /// The ref that the work of `subject` has to have landed in: `default`,
-    /// Git's own idea of the default branch, where the clone has one
-    /// repository. With several, only its merged pull request says which is
-    /// the project's, and only GitHub whether that is a fork. Otherwise says
-    /// why the worktree stays.
-    pub(super) fn landing_ref(
-        &self,
-        subject: &Subject,
-        inspection: &Inspection,
-        default: Option<String>,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<String>, String> {
-        // What landed nowhere stays, whatever this says.
-        if inspection.verdict != Verdict::Landed {
-            return Ok(default);
-        }
-        let remotes = Remotes::of(&subject.request.path, cancellation)?;
-        if !remotes.several() {
-            return Ok(default);
-        }
-        let head = inspection.head.as_deref();
-        let merged = inspection.branch.as_deref().and_then(|branch| {
-            let snapshot = self
-                .shared()
-                .projects
-                .get(&subject.item.project)?
-                .snapshot
-                .clone()?;
-            let pull_request = snapshot
-                .for_branch(branch, head)
-                .filter(|pull_request| pull_request.state.0 == "MERGED")?
-                .clone();
-            Some((snapshot.repository.clone(), pull_request))
-        });
-        let Some((repository, pull_request)) = merged else {
-            return Err(
-                "its clone has several remotes, and no merged pull request says which one is \
+/// Why the landed work of the `inspection` isn't known to be in the project's
+/// default branch. Work that landed nowhere is for its verdict to say.
+pub(super) fn elsewhere(
+    snapshot: Option<&Snapshot>,
+    inspection: &Inspection,
+    cancellation: &CancellationToken,
+) -> Result<Option<String>, String> {
+    if inspection.verdict != Verdict::Landed {
+        return Ok(None);
+    }
+    let default = RepositoryService::system("git")
+        .default_branch_ref(&inspection.path, cancellation)
+        .map_err(|error| error.to_string())?;
+    Ok(
+        landing_ref(snapshot, inspection, default, cancellation).map_or_else(Some, |landing| {
+            aside(inspection.landed_in.as_deref(), landing.as_deref())
+        }),
+    )
+}
+
+/// Merged into another pull request's branch, work may never reach the default
+/// one, and that branch may go.
+fn aside(landed_in: Option<&str>, default: Option<&str>) -> Option<String> {
+    let landed = landed_in.filter(|landed| Some(*landed) != default)?;
+    Some(format!(
+        "it landed in {}, not in the default branch",
+        landed
+            .strip_prefix("refs/remotes/")
+            .or_else(|| landed.strip_prefix("refs/heads/"))
+            .unwrap_or(landed)
+    ))
+}
+
+/// The ref that the inspected work has to have landed in: `default`,
+/// Git's own idea of the default branch, where the clone has one
+/// repository. With several, only its merged pull request says which is
+/// the project's, and only GitHub whether that is a fork. Otherwise says
+/// why the worktree stays.
+fn landing_ref(
+    snapshot: Option<&Snapshot>,
+    inspection: &Inspection,
+    default: Option<String>,
+    cancellation: &CancellationToken,
+) -> Result<Option<String>, String> {
+    let remotes = Remotes::of(&inspection.path, cancellation)?;
+    if !remotes.several() {
+        return Ok(default);
+    }
+    let head = inspection.head.as_deref();
+    let merged = inspection.branch.as_deref().and_then(|branch| {
+        let snapshot = snapshot?;
+        let pull_request = snapshot
+            .for_branch(branch, head)
+            .filter(|pull_request| pull_request.state.0 == "MERGED")?
+            .clone();
+        Some((snapshot.repository.clone(), pull_request))
+    });
+    let Some((repository, pull_request)) = merged else {
+        return Err(
+            "its clone has several remotes, and no merged pull request says which one is \
                  the project's"
-                    .to_owned(),
-            );
-        };
-        let name = format!("{}/{}", repository.owner, repository.name);
-        let Some(base) = pull_request.base_repository else {
-            return Err(format!(
-                "its pull request merged into {name}, and it isn't known yet whether that is a fork"
-            ));
-        };
-        if base.is_fork {
-            return Err(format!(
-                "its pull request merged into {name}, which is a fork"
-            ));
-        }
-        if default
-            .as_deref()
-            .is_some_and(|default| remotes.hold(default, &repository))
-        {
-            return Ok(default);
-        }
-        // Git takes a fork's default branch for the clone's, as it does until
-        // it has asked `upstream` for its own. GitHub's word then has to cover
-        // everything in the worktree: this very commit merged into the
-        // project's default branch, and nothing was added to it.
-        let covered = Some(pull_request.head_ref_oid.as_str()) == head
-            && inspection.staged + inspection.modified + inspection.untracked == 0
-            && base
-                .default_branch_ref
-                .is_some_and(|branch| branch.name == pull_request.base_ref_name)
-            && default.is_some_and(|default| {
-                default.starts_with("refs/remotes/")
-                    && is_ref_of_branch(&default, &pull_request.base_ref_name)
-            });
-        if covered {
-            Ok(inspection.landed_in.clone())
-        } else {
-            Err(format!(
-                "it can't be told that it landed in the default branch of {name}"
-            ))
-        }
+                .to_owned(),
+        );
+    };
+    let name = format!("{}/{}", repository.owner, repository.name);
+    let Some(base) = pull_request.base_repository else {
+        return Err(format!(
+            "its pull request merged into {name}, and it isn't known yet whether that is a fork"
+        ));
+    };
+    if base.is_fork {
+        return Err(format!(
+            "its pull request merged into {name}, which is a fork"
+        ));
+    }
+    if default
+        .as_deref()
+        .is_some_and(|default| remotes.hold(default, &repository))
+    {
+        return Ok(default);
+    }
+    // Git takes a fork's default branch for the clone's, as it does until
+    // it has asked `upstream` for its own. GitHub's word then has to cover
+    // everything in the worktree: this very commit merged into the
+    // project's default branch, and nothing was added to it.
+    let covered = Some(pull_request.head_ref_oid.as_str()) == head
+        && inspection.staged + inspection.modified + inspection.untracked == 0
+        && base
+            .default_branch_ref
+            .is_some_and(|branch| branch.name == pull_request.base_ref_name)
+        && default.is_some_and(|default| {
+            default.starts_with("refs/remotes/")
+                && is_ref_of_branch(&default, &pull_request.base_ref_name)
+        });
+    if covered {
+        Ok(inspection.landed_in.clone())
+    } else {
+        Err(format!(
+            "it can't be told that it landed in the default branch of {name}"
+        ))
     }
 }
 
@@ -171,6 +192,19 @@ mod tests {
             .several()
         );
         assert!(remotes(&[("origin", PROJECT), ("copy", "/srv/app.git")]).several());
+    }
+
+    /// The branch a pull request merged into may go without reaching main.
+    #[test]
+    fn work_that_landed_aside_is_named_with_where() {
+        const MAIN: Option<&str> = Some("refs/remotes/origin/main");
+        assert_eq!(aside(MAIN, MAIN), None);
+        assert_eq!(aside(None, MAIN), None);
+        assert_eq!(
+            aside(Some("refs/remotes/origin/part-1"), MAIN).unwrap(),
+            "it landed in origin/part-1, not in the default branch"
+        );
+        assert!(aside(MAIN, None).is_some());
     }
 
     #[test]

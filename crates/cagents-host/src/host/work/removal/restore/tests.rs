@@ -549,7 +549,11 @@ fn a_lock_nobody_holds_is_left_to_the_person() {
         assert!(!error.contains("right now"), "{error}");
         git(&["worktree", "unlock", "../feature tree"]);
         let error = fixture.restore(&snapshot).unwrap_err();
-        assert!(error.contains("worktree remove -- "), "{error}");
+        let (disk, remove) = (
+            error.find("connect the disk first"),
+            error.find("worktree remove -- "),
+        );
+        assert!(disk.is_some() && disk < remove, "{error}");
         git(&["worktree", "remove", "../feature tree"]);
     }
     fixture.restore(&snapshot).unwrap();
@@ -864,6 +868,8 @@ fn only_a_snapshot_is_restored() {
         "refs/cagents/snapshots/",
         "refs/cagents/snapshots/1-..",
         "refs/cagents/snapshots/x-abc",
+        "refs/cagents/finished/x-abc",
+        "refs/cagents/other/1-abc",
     ] {
         let error = fixture.restore(name).unwrap_err();
         assert!(error.contains("is not the name of a snapshot"), "{error}");

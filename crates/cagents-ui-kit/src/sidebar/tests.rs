@@ -2105,6 +2105,33 @@ fn waiting_indicator_survives_read_acknowledgement_and_ci_does_not_recolor_pr_st
     assert_eq!(pull_request_tone(&pr), PullRequestTone::Danger);
 }
 
+#[test]
+fn a_locked_row_names_the_reason_as_it_was_last_read() {
+    let record = |lock: WorktreeLock| WorktreeRecord {
+        id: WorktreeId::from_uuid(Uuid::from_u128(7)),
+        path: "/repo/feature".into(),
+        created_at_unix_ms: None,
+        head_oid: None,
+        branch: Some("refs/heads/feature".into()),
+        detached: false,
+        bare: false,
+        lock,
+        prunable_reason: None,
+    };
+    let locked = |reason: &str| {
+        record(WorktreeLock {
+            locked: true,
+            reason: Some(reason.into()),
+        })
+    };
+    let mut row = SidebarWorktree::from_repository(&locked("on a USB disk"), None);
+    assert_eq!(row.lock_label(), "Locked: on a USB disk");
+    let before = row.clone();
+    row.apply_repository(&locked("in a container"), None, None);
+    assert_eq!(row.lock_label(), "Locked: in a container");
+    assert!(!row.draws_as(&before, true), "the badge is drawn again");
+}
+
 fn worktree(id: u128, branch: &str, dirty: bool) -> SidebarWorktree {
     let mut row = SidebarWorktree::from_repository(
         &WorktreeRecord {

@@ -129,6 +129,52 @@ fn restart_with(
     restored
 }
 
+/// The journal keeps an unsettled creation, which every start reads again.
+#[test]
+fn a_dismissed_creation_of_a_closed_project_stays_dismissed_until_it_settles() {
+    use crate::{
+        model::OperationId,
+        repository::{WorktreeOperationReport, WorktreeOperationState},
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let report = |operation_id, state| WorktreeOperationReport {
+        operation_id,
+        generation: 1,
+        request: None,
+        state,
+        outcome: None,
+        detail: String::new(),
+        created_at_unix_ms: 1,
+    };
+    let (dismissed, unread) = (OperationId::new(), OperationId::new());
+    let start = |app: &mut Cagents, state| {
+        drop(app.restore_worktree_operations(Ok(vec![
+            report(dismissed, state),
+            report(unread, WorktreeOperationState::OutcomeUnknown),
+        ])));
+    };
+    let mut app = fixture(directory.path());
+    start(&mut app, WorktreeOperationState::OutcomeUnknown);
+    let entry = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(NoticeKey::WorktreeCreate(dismissed)))
+        .expect("each is reported")
+        .id;
+    drop(app.update(Message::DismissNotice(entry)));
+
+    let mut app = restart(app, &database, false);
+    start(&mut app, WorktreeOperationState::OutcomeUnknown);
+    assert!(!app.notice_stands(NoticeKey::WorktreeCreate(dismissed)));
+    assert!(app.notice_stands(NoticeKey::WorktreeCreate(unread)));
+
+    // Settled, it has nothing more to say and isn't kept.
+    let mut app = restart(app, &database, false);
+    start(&mut app, WorktreeOperationState::NotCreated);
+    assert!(app.project_ui.dismissed_creations.is_empty());
+}
+
 #[test]
 fn merged_worktree_notice_acknowledgements_follow_exact_rows_across_window_reopen() {
     use chrome_ui::Action;
@@ -723,4 +769,42 @@ fn a_full_disk_is_said_again_after_a_restart_unless_it_was_seen() {
     assert!(!full(&mut app, 50));
     let mut app = restart(app, &database, false);
     assert!(full(&mut app, 95), "there was room since");
+}
+
+#[test]
+fn deleted_finished_worktrees_are_said_again_after_a_restart_unless_seen() {
+    use chrome_ui::Action;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let told = |app: &mut Cagents| {
+        let gone = crate::work::FinishedDeletion {
+            project: "/repo/.git".into(),
+            path: "/worktrees/feature".into(),
+            branch: Some("feature".into()),
+            snapshot: "refs/cagents/finished/feature".into(),
+            at_unix_ms: 6,
+        };
+        let listed = worktree_restore::Action::Listed(Some(crate::work::FinishedListing {
+            deletions: vec![gone],
+            unread: Vec::new(),
+        }));
+        drop(app.update(Message::WorktreeRestore(listed)));
+        app.notices
+            .recent()
+            .any(|entry| matches!(entry.notice.key, Some(NoticeKey::WorktreeRestore(_))))
+    };
+
+    // Saved without a word on these, as by a version that didn't tell of them.
+    let mut app = restart(fixture(directory.path()), &database, false);
+    assert!(told(&mut app));
+    let mut app = restart(app, &database, false);
+    assert!(told(&mut app), "nobody saw it");
+
+    let entry = app.notices.recent().next().unwrap().id;
+    drop(app.update(Message::ChromeUi(Action::ToggleNotices)));
+    app.refresh_ui.focused = true;
+    drop(app.update(Message::ChromeUi(Action::NoticeVisible(entry))));
+    let mut app = restart(app, &database, false);
+    assert!(!told(&mut app), "it was seen");
 }

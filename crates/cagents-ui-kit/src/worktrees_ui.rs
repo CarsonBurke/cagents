@@ -1626,7 +1626,7 @@ impl<'a> View<'a> {
             title.push(mark(Icon::Info, "Detached HEAD"));
         }
         if worktree.locked {
-            title.push(mark(Icon::Lock, "Locked worktree"));
+            title.push(mark(Icon::Lock, worktree.lock_label()));
         }
         title.push(match indicators.pull_request {
             Some(pr) => crate::ui_controls::fade_text(format!("#{} {}", pr.number, pr.title))
@@ -2172,7 +2172,7 @@ impl<'a> View<'a> {
 }
 
 /// A durable fact about a checkout, as a small muted glyph with its name.
-fn mark<'a>(icon: Icon, name: &'static str) -> Element<'a, Action> {
+fn mark<'a>(icon: Icon, name: impl Into<crate::interaction::TipBody<'a>>) -> Element<'a, Action> {
     crate::interaction::tooltip(
         widget::icon(icon.handle())
             .size(design::COMPACT_ICON_SIZE)

@@ -7,7 +7,6 @@ use crate::{
     device_service::{self, GitOperation},
     process::CancellationToken,
     worktree_creation::{self, FOLLOW, Reply, Request},
-    worktree_setup::SetupPreparation,
 };
 use std::path::Path;
 
@@ -97,21 +96,16 @@ pub(super) fn answer(
         .map(Reply::Progress),
         Request::Cancel { operation } => creations.cancel(operation).map(Reply::Progress),
         Request::Operations { settled } => creations.operations(settled).map(Reply::Operations),
-        Request::PrepareSetup { operation, .. } => {
-            if creations.take_setup(operation) {
-                let prepared = carry_out(request, &CancellationToken::new());
-                // Only the answer says which commands the window is to run.
-                if request_abandoned(stream, true) {
-                    creations.return_setup(operation);
-                }
-                prepared
-            } else {
-                Ok(Reply::SetupPrepared(Box::new(SetupPreparation {
-                    skipped: true,
-                    ..Default::default()
-                })))
-            }
-        }
+        Request::PrepareSetup {
+            operation,
+            primary,
+            worktree,
+            plan,
+        } => creations
+            .prepare_setup(operation, &primary, &worktree, &plan, || {
+                request_abandoned(stream, true)
+            })
+            .map(|prepared| Reply::SetupPrepared(Box::new(prepared))),
         // Runs to its end without its window, since half of it would be left
         // for a person to sort out.
         Request::Trust { .. } | Request::ReconcilePullRequest(_) => {
@@ -160,13 +154,6 @@ fn carry_out(request: Request, cancel: &CancellationToken) -> Result<Reply, Stri
                 worktree_creation::resolve(&input, consent.as_ref(), cancel).map(Box::new),
             ))
         }
-        Request::PrepareSetup {
-            primary,
-            worktree,
-            plan,
-            operation: _,
-        } => worktree_creation::prepare_setup(&primary, &worktree, &plan, cancel)
-            .map(|prepared| Reply::SetupPrepared(Box::new(prepared))),
         Request::PreparePullRequest(target) => {
             crate::pull_request_checkout::prepare(&target, cancel)
                 .map(|prepared| Reply::PullRequest(Box::new(prepared)))
@@ -178,7 +165,8 @@ fn carry_out(request: Request, cancel: &CancellationToken) -> Result<Reply, Stri
         Request::Start { .. }
         | Request::Follow { .. }
         | Request::Cancel { .. }
-        | Request::Operations { .. } => unreachable!("answered from the journal"),
+        | Request::Operations { .. }
+        | Request::PrepareSetup { .. } => unreachable!("answered from the journal"),
     }
 }
 

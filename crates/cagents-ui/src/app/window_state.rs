@@ -1,7 +1,7 @@
 //! Window bootstrap, persisted view/settings save lanes, inspector transition,
 //! close-confirmation state, and pull-request dialog draft models.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +17,7 @@ use crate::sidebar::{self, ActiveWorktreeKey};
 
 use super::{
     DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, context_sections,
-    pane_inspector, pull_request_ui, slots,
+    pane_inspector, pull_request_ui, slots, worktree_restore,
 };
 
 /// Per-project GitHub availability with a monotonic revision counter so
@@ -230,10 +230,18 @@ pub(super) struct WindowView {
     pub(super) settings_search: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<crate::model::WorktreeId, String>,
+    /// Absent from a window saved before it kept them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) dismissed_creations: BTreeSet<crate::model::OperationId>,
     /// Whether the person saw here that the disk is almost full, since it
     /// last had room.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) saw_disk_is_full: bool,
+    /// The deletions of finished worktrees that the person has seen here, for
+    /// as long as they may be told of. Absent from a window saved before it
+    /// told of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) finished_worktrees_seen: Option<worktree_restore::Deletions>,
     /// Absent from a window saved before it had a workspace.
     #[serde(default, skip_serializing_if = "slots::Slots::is_empty")]
     pub(super) slots: slots::Slots,

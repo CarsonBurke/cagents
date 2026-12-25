@@ -2,7 +2,7 @@
 //! out here, or asked of the selected device.
 
 use super::*;
-use crate::{device_service::Unanswered, repository::WorktreeOperationState, terminal_ipc::named};
+use crate::{device_service::Unanswered, terminal_ipc::named};
 use std::time::Duration;
 
 /// Follows "NAME runs an older cagents that".

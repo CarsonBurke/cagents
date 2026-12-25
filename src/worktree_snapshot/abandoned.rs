@@ -38,9 +38,9 @@ pub fn abandoned(
     })
 }
 
-/// Deletes the snapshot of a removal that failed, which was taken only for
-/// abandoned commits, if the log of the worktree at `admin` still names each
-/// of them. Otherwise it stays.
+/// Deletes the snapshot of a removal that failed, which holds nothing but
+/// commits, if the worktree at `admin` still has each of them, as its HEAD or
+/// in the log of it. Otherwise it stays.
 pub fn forget(
     repository: &Path,
     admin: &Path,
@@ -48,14 +48,27 @@ pub fn forget(
     cancellation: &CancellationToken,
 ) -> bool {
     let git = |arguments: &[&str]| checked(&git_command(repository).args(arguments), cancellation);
-    let Ok(log) = logged(&admin.join("logs/HEAD")) else {
+    let Ok(mut held) = logged(&admin.join("logs/HEAD")) else {
         return false;
     };
+    // Git may be set to keep no log.
+    let head = git_command(admin)
+        .arg(git_directory(admin))
+        .args(["rev-parse", "--verify", "HEAD"]);
+    if let Ok(head) = checked(&head, cancellation) {
+        held.insert(head.trim_ascii_end().to_vec());
+    }
     git(&["rev-parse", &format!("{}^2^@", snapshot.oid)]).is_ok_and(|kept| {
         kept.trim_ascii_end()
             .split(|byte| *byte == b'\n')
-            .all(|commit| log.contains(commit))
+            .all(|commit| held.contains(commit))
     }) && git(&["update-ref", "-d", &snapshot.refname, &snapshot.oid]).is_ok()
+}
+
+fn git_directory(admin: &Path) -> OsString {
+    let mut argument = OsString::from("--git-dir=");
+    argument.push(admin);
+    argument
 }
 
 fn find(
@@ -98,8 +111,7 @@ fn find(
     let keeping = crate::repository::RepositoryService::system("git")
         .keeping_revisions(repository, cancellation)
         .map_err(|error| error.to_string())?;
-    let mut directory = OsString::from("--git-dir=");
-    directory.push(admin);
+    let directory = git_directory(admin);
     let last = |commit_graph: bool| {
         let command = git_command(admin)
             .args([

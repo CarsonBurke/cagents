@@ -27,6 +27,7 @@ pub struct Setting<'a, Message> {
     label_in_control: bool,
     stacked: bool,
     switch: bool,
+    beneath: Option<Element<'a, Message>>,
     keywords: String,
 }
 
@@ -48,6 +49,13 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
     /// control that holds it.
     pub fn error(mut self, error: Option<&'a str>) -> Self {
         self.error = error;
+        self
+    }
+
+    /// Shows what came of the setting under its row, if there is anything to
+    /// say.
+    pub fn beneath(mut self, beneath: Option<Element<'a, Message>>) -> Self {
+        self.beneath = beneath;
         self
     }
 
@@ -132,6 +140,10 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
                 )
                 .into(),
             );
+        }
+        if let Some(beneath) = self.beneath {
+            children.push(gap(rhythm::LABEL_TO_CONTROL));
+            children.push(beneath);
         }
         crate::interaction::focus_group(widget::column::with_children(children).width(Length::Fill))
     }
@@ -218,6 +230,7 @@ pub fn field<'a, Message: Clone + 'a>(
         label_in_control: false,
         stacked: false,
         switch: false,
+        beneath: None,
         keywords: label.to_lowercase().replace([' ', '-'], "_"),
     }
 }
@@ -329,7 +342,8 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
                 let line = !self.compact
                     && setting.label_in_control
                     && setting.detail.is_empty()
-                    && setting.error.is_none();
+                    && setting.error.is_none()
+                    && setting.beneath.is_none();
                 let row = setting.view(query);
                 if line {
                     widget::container(row)

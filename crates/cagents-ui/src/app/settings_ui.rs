@@ -21,6 +21,7 @@ pub(super) struct State {
     /// confirms first like every other destructive action in the shell.
     pub(super) reset_confirm: bool,
     pub(super) reset_keyboard_nav: Option<bool>,
+    pub(super) staying_worktrees: staying_worktrees::State,
 }
 
 impl State {
@@ -38,6 +39,7 @@ impl State {
             save_error: None,
             reset_confirm: false,
             reset_keyboard_nav: None,
+            staying_worktrees: staying_worktrees::State::default(),
         }
     }
 
@@ -767,6 +769,7 @@ impl Cagents {
                 testing_notification: self.notification_ui.testing,
                 device_notifications: self.notification_ui.device_explanation(),
                 dictation: self.dictation_settings(),
+                staying_worktrees: self.settings_ui.staying_worktrees.view(),
                 workspace_width: self.workspace.viewport_width(),
             },
         )
@@ -808,6 +811,9 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::InstallDictationModel(id) => Message::ChatUi(chat_ui::Action::DictationInstall(id)),
         Action::FilterByKey => Message::Palette(palette_ui::Action::FilterKey),
         Action::RecordShortcut(field) => Message::Palette(palette_ui::Action::Record(field)),
+        Action::ToggleStayingWorktrees => {
+            Message::StayingWorktrees(staying_worktrees::Action::Toggle)
+        }
     }
 }
 
