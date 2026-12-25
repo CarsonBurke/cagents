@@ -1158,6 +1158,7 @@ mod tests {
         state.apply(&SidebarAction::RequestAbortOperation {
             key: secondary.clone(),
             kind: OperationKind::Rebase,
+            extra_changed_files: 0,
         });
         assert!(state.pending_git_confirmation().is_some());
         state.apply(&SidebarAction::CancelGitConfirmation);
@@ -1171,6 +1172,7 @@ mod tests {
         state.apply(&SidebarAction::RequestAbortOperation {
             key: unknown,
             kind: OperationKind::Rebase,
+            extra_changed_files: 0,
         });
         assert!(state.pending_git_confirmation().is_none());
     }
@@ -1208,6 +1210,7 @@ mod tests {
             subject: None,
             progress: None,
             message: Some("Merge branch 'main'".into()),
+            extra_changed_files: 0,
         });
 
         let source = SourceControlModel::ready(main_key(), &snap);
@@ -1318,6 +1321,7 @@ mod tests {
             subject: Some("main".into()),
             progress: Some((2, 4)),
             message: None,
+            extra_changed_files: 0,
         });
 
         let source = SourceControlModel::ready(main_key(), &snap);
@@ -1353,6 +1357,7 @@ mod tests {
                 subject: None,
                 progress: None,
                 message: None,
+                extra_changed_files: 0,
             });
             let source = SourceControlModel::ready(main_key(), &snap);
             let digest = digest_of(&source, None).expect("digest");
@@ -1387,6 +1392,7 @@ mod tests {
             subject: None,
             progress: None,
             message: Some("Merge branch 'main'".into()),
+            extra_changed_files: 0,
         });
         let source = SourceControlModel::ready(main_key(), &snap);
         let digest = digest_of(&source, None).expect("digest");

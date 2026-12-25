@@ -218,6 +218,9 @@ pub(super) enum NoticeKey {
     WorktreesDeleted,
     /// Worktrees whose deletion saved what they held, and bringing them back.
     WorktreeRestore(uuid::Uuid),
+    /// Uncommitted edits saved before aborting a Git operation, and restoring
+    /// them afterwards.
+    AbortRestore(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
     /// The window in this slot, which a switch to this one left open. It
