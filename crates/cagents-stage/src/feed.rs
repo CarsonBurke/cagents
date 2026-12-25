@@ -175,14 +175,25 @@ impl Feed {
         Ok(metadata)
     }
 
-    /// What `latest` says about itself and the releases before it.
+    /// What `latest` says about itself and the releases before it. One this
+    /// version cannot use is none: a later release may sign it with a key that
+    /// is not known here, and still lead to the version that knows it. Whoever
+    /// could spoil it could also leave it out.
     pub(crate) fn status(&self, latest: &str, patience: &mut Patience) -> Result<Option<Status>> {
-        match self.signed(Purpose::Status, latest, STATUS, STATUS_LIMIT, patience) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|error| invalid(format!("unreadable release status: {error}"))),
+        let status = self
+            .signed(Purpose::Status, latest, STATUS, STATUS_LIMIT, patience)
+            .and_then(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| invalid(format!("unreadable release status: {error}")))
+            });
+        match status {
+            Ok(status) => Ok(Some(status)),
             Err(Error::Fetch(FetchError::Missing(_))) => Ok(None),
-            Err(error) => Err(error),
+            Err(error) if error.offline() => Err(error),
+            Err(error) => {
+                tracing::warn!(%error, latest, "ignored the status of a release");
+                Ok(None)
+            }
         }
     }
 

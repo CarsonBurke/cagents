@@ -1591,47 +1591,50 @@ fn run_noticing(
                 if start_after.is_some_and(|after| now < after) {
                     break;
                 }
-                let plan = match transport.carrier.admit(
-                    &transport.device,
-                    transport.no_start,
-                    admitting_since,
-                ) {
-                    Admission::Start(plan) => {
-                        admitting_since = None;
-                        plan
-                    }
-                    Admission::Wait => {
-                        admitting_since.get_or_insert_with(std::time::SystemTime::now);
-                        start_after = Some(now + DIAL_POLL);
-                        break;
-                    }
-                    Admission::Down(reason) => {
-                        // Found down by a recent dial, here or in another
-                        // process: say so at once rather than dial again.
-                        admitting_since = None;
-                        replace = false;
-                        replace_after = Some(now + REPLACE_RETRY);
-                        let failure = StreamFailure {
-                            unreachable: Some(reason),
-                            ..StreamFailure::default()
-                        };
-                        let carrier = transport.carrier.diagnostics();
-                        for waiting in queued.drain(..) {
-                            let _ = waiting.status.dial_failure_carrier.set(carrier);
-                            *waiting
-                                .status
-                                .failure
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner()) = failure.clone();
-                            waiting
-                                .status
-                                .awaiting
-                                .store(false, std::sync::atomic::Ordering::Release);
-                            let _ = waiting.socket.shutdown(std::net::Shutdown::Both);
+                // A probe for a silent session when nothing new is waiting is
+                // unattended even on a bridge that may start the daemon.
+                let unattended = transport.no_start || queued.is_empty();
+                let plan =
+                    match transport
+                        .carrier
+                        .admit(&transport.device, unattended, admitting_since)
+                    {
+                        Admission::Start(plan) => {
+                            admitting_since = None;
+                            plan
                         }
-                        break;
-                    }
-                };
+                        Admission::Wait => {
+                            admitting_since.get_or_insert_with(std::time::SystemTime::now);
+                            start_after = Some(now + DIAL_POLL);
+                            break;
+                        }
+                        Admission::Down(reason) => {
+                            // Found down by a recent dial, here or in another
+                            // process: say so at once rather than dial again.
+                            admitting_since = None;
+                            replace = false;
+                            replace_after = Some(now + REPLACE_RETRY);
+                            let failure = StreamFailure {
+                                unreachable: Some(reason),
+                                ..StreamFailure::default()
+                            };
+                            let carrier = transport.carrier.diagnostics();
+                            for waiting in queued.drain(..) {
+                                let _ = waiting.status.dial_failure_carrier.set(carrier);
+                                *waiting
+                                    .status
+                                    .failure
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner()) = failure.clone();
+                                waiting
+                                    .status
+                                    .awaiting
+                                    .store(false, std::sync::atomic::Ordering::Release);
+                                let _ = waiting.socket.shutdown(std::net::Shutdown::Both);
+                            }
+                            break;
+                        }
+                    };
                 replace = false;
                 let retry = if woken.take().is_some() {
                     WAKE_RETRY

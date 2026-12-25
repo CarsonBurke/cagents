@@ -162,6 +162,80 @@ fn a_program_that_does_not_start_says_what_is_missing() {
 }
 
 #[test]
+fn only_what_worked_before_has_to_work() {
+    let _alone = alone();
+    let without_screen = |number: &str| {
+        let mut files = version(number, OK);
+        files[1].2 = b"#!/bin/sh\nexit 127\n".to_vec();
+        files
+    };
+    let world = World::new("0.2.20", &without_screen("0.2.20"));
+    world.publish("0.2.21", &without_screen("0.2.21"), &[]);
+    assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.21");
+}
+
+#[test]
+fn what_a_program_says_besides_makes_no_difference() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    // More than is read of it.
+    let talk = "i=0; while [ $i -lt 2000 ]; do i=$((i+1)); \
+                echo 'one line of what it does, about fifty letters long'; done";
+    let mut new = version("0.2.21", &format!("{talk}\n{OK}\necho a warning >&2"));
+    new[1].2 = b"#!/bin/sh\necho a warning >&2\necho cagents-ui 0.2.21\n".to_vec();
+    world.publish("0.2.21", &new, &[]);
+    assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.21");
+}
+
+/// macOS ends a program whose signature it saw half written.
+#[test]
+fn a_program_that_was_put_together_here_runs() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    let mut new = version("0.2.21", OK);
+    new.push(("share/true", "base", fs::read("/usr/bin/true").unwrap()));
+    world.publish("0.2.21", &new, &[]);
+    let program = offer(&world).unwrap().unwrap().root().join("share/true");
+    let status = Command::new(program).status().unwrap();
+    assert!(status.success(), "{status}");
+}
+
+#[test]
+fn what_is_spoiled_is_not_fetched_every_hour() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let flip = |bytes: &mut Vec<u8>| bytes.iter_mut().for_each(|byte| *byte ^= 1);
+    world.pieces("0.2.21", flip);
+    assert!(matches!(offer(&world), Err(Error::Spoiled { .. })));
+    world.pieces("0.2.21", flip);
+    assert!(offer(&world).unwrap().is_none());
+    // Unless somebody asks for it.
+    let lock = world.install.lock().unwrap();
+    let want = Wanted {
+        version: "0.2.21".into(),
+        ..Wanted::default()
+    };
+    world
+        .install
+        .update_state(&lock, |state| assert!(state.want(want)))
+        .unwrap();
+    drop(lock);
+    assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.21");
+}
+
+#[test]
+fn copies_that_were_left_go_even_if_there_is_nothing_to_try() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.20", &version("0.2.20", OK), &[]);
+    let left = world.install.incoming().join("try-out/stores");
+    fs::create_dir_all(&left).unwrap();
+    assert!(offer(&world).unwrap().is_none());
+    assert!(!left.parent().unwrap().exists());
+}
+
+#[test]
 fn an_offer_that_was_taken_back_is_none() {
     let _alone = alone();
     let world = World::new("0.2.20", &version("0.2.20", OK));
@@ -196,12 +270,25 @@ fn an_offer_that_was_taken_back_is_none() {
 #[test]
 fn a_program_that_does_not_end_is_ended_with_all_it_started() {
     let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    let current = world.install.current().unwrap();
     let folder = tempfile::tempdir().unwrap();
+    let trial = Trial {
+        current: &current,
+        tree: &current,
+        folder: folder.path(),
+    };
     let started = Instant::now();
-    let mut command = Command::new("/bin/sh");
-    command.args(["-c", "sleep 60 & echo $!; wait"]);
-    let refusal = run(&mut command, folder.path(), Duration::from_millis(500));
-    assert!(refusal.is_err_and(|refusal| refusal.passing));
+    let run = |script: &str| {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        trial.run(&mut command, Duration::from_millis(500), "it did not start")
+    };
+    // Its input tells it that somebody still waits.
+    let refusal = run("read line; echo closed; sleep 60").err().unwrap();
+    assert_eq!(refusal.pause, Some(SHORT_PAUSE));
+    assert!(!refusal.detail.contains("closed"), "{}", refusal.detail);
+    assert!(run("sleep 60 & echo $!; wait").is_err());
     assert!(started.elapsed() < Duration::from_secs(20));
     let child = fs::read_to_string(folder.path().join("output")).unwrap();
     let child: libc::pid_t = child.trim().parse().unwrap();

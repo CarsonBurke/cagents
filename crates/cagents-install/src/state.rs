@@ -114,8 +114,14 @@ impl State {
     /// Whether `tree` was tried here and did not work, or its version was
     /// taken back, so that it is not offered.
     pub fn refuses(&self, tree: &str, version: &str) -> bool {
+        // One from the future was written while the clock was wrong, and says
+        // nothing about how long it has been.
+        let now = now().as_secs();
         self.failed.iter().any(|failed| {
-            failed.tree == tree && failed.retry.is_none_or(|retry| now().as_secs() < retry)
+            failed.tree == tree
+                && failed
+                    .retry
+                    .is_none_or(|retry| (failed.at..retry).contains(&now))
         }) || self.withdrawn.iter().any(|it| it.version == version)
     }
 
@@ -240,15 +246,28 @@ impl Install {
         reason: &str,
         pause: Option<Duration>,
     ) -> Result<()> {
+        self.refuse_named(lock, tree.name(), tree.version(), reason, pause)
+    }
+
+    /// The same for one that is not here, or not completely: `tree` is the
+    /// name its folder would have.
+    pub fn refuse_named(
+        &self,
+        lock: &Lock,
+        tree: &str,
+        version: &str,
+        reason: &str,
+        pause: Option<Duration>,
+    ) -> Result<()> {
         self.check(lock)?;
-        let unset = self.unset_next(tree.name());
+        let unset = self.unset_next(tree);
         let at = now().as_secs();
         self.update_state(lock, |state| {
-            state.settled(tree.version());
-            state.failed.retain(|failed| failed.tree != tree.name());
+            state.settled(version);
+            state.failed.retain(|failed| failed.tree != tree);
             state.failed.push(Failed {
-                tree: tree.name().to_owned(),
-                version: tree.version().to_owned(),
+                tree: tree.to_owned(),
+                version: version.to_owned(),
                 reason: reason.to_owned(),
                 at,
                 retry: pause.map(|pause| at.saturating_add(pause.as_secs())),

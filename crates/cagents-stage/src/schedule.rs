@@ -14,6 +14,8 @@ const SETTLE: Duration = Duration::from_secs(15);
 const RECENT: Duration = Duration::from_secs(10 * 60);
 const WHILE_BUSY: Duration = Duration::from_secs(2 * 60);
 const WHILE_OFFLINE: Duration = Duration::from_secs(60);
+/// Nobody has to wait longer because of what a server says.
+const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What came of a look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +24,8 @@ pub enum Looked {
     /// Somebody else is at it.
     Busy,
     Offline,
+    /// The server wants to be left alone for this long.
+    Refused(Duration),
 }
 
 #[derive(Debug)]
@@ -81,6 +85,10 @@ impl Schedule {
             Looked::Offline => {
                 self.offline += 1;
                 (WHILE_OFFLINE * 2_u32.pow((self.offline - 1).min(8))).min(INTERVAL)
+            }
+            Looked::Refused(pause) => {
+                // No sooner than asked, whatever `spread` takes away.
+                (pause.min(LONGEST) * 6 / 5).max(WHILE_OFFLINE)
             }
         };
         // From five sixths to seven sixths of it.
@@ -148,5 +156,11 @@ mod tests {
         assert_eq!(wait(), INTERVAL);
         schedule.changed(now);
         assert_eq!(schedule.wait(now), SETTLE);
+        for spread in [0.0, 1.0] {
+            schedule.looked(now, Looked::Refused(3 * INTERVAL), spread);
+            assert!(schedule.wait(now) >= 3 * INTERVAL);
+            schedule.looked(now, Looked::Refused(Duration::MAX), spread);
+            assert!(schedule.wait(now) < 2 * LONGEST);
+        }
     }
 }
