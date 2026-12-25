@@ -278,6 +278,7 @@ pub fn clear_abandoned(parent: &fs_safety::Root, name: &OsStr) -> bool {
 
 /// The next contents of a locked file, written beside it. Only
 /// [`Self::publish`] gives them its name; until then dropping this removes them.
+#[cfg_attr(not(any(feature = "ui", feature = "host")), allow(dead_code))]
 pub(crate) struct Replacement<'a> {
     lock: &'a GitFileLock,
     /// `None` once it is published.
@@ -287,6 +288,7 @@ pub(crate) struct Replacement<'a> {
 
 impl Replacement<'_> {
     /// Replaces the locked file, which stays locked.
+    #[cfg_attr(not(any(feature = "ui", feature = "host")), allow(dead_code))]
     pub(crate) fn publish(mut self) -> Result<(), String> {
         let target = self
             .lock
@@ -413,6 +415,7 @@ impl GitFileLock {
 
     /// A new empty file, which only this user can read, for the next contents
     /// of the file this locks.
+    #[cfg_attr(not(any(feature = "ui", feature = "host")), allow(dead_code))]
     pub(crate) fn replacement(&self) -> Result<Replacement<'_>, String> {
         let (file, name) = fs_safety::create_temporary_in(&self.parent, 0o600)
             .map_err(|error| error.to_string())?;
