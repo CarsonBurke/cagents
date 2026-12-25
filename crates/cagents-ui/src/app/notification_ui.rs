@@ -114,6 +114,10 @@ const MAX_VIEWED_RUN_RECEIPTS: usize = 128;
 struct AttentionUpdates {
     /// The cards with news.
     unread: BTreeSet<CardId>,
+    /// The notices that were read elsewhere since the last look.
+    reads: Vec<uuid::Uuid>,
+    /// The cards those leave without news.
+    read: BTreeSet<CardId>,
     /// For each card whose news says a run failed or ended without an
     /// outcome, the worst it says.
     concerns: BTreeMap<CardId, crate::sidebar::UpdateConcern>,
@@ -282,6 +286,9 @@ pub(super) struct State {
     visible_notices: BTreeSet<uuid::Uuid>,
     visible_acknowledged: bool,
     acknowledged: BTreeSet<uuid::Uuid>,
+    /// The notices read here, and those read elsewhere that already took the
+    /// mark off their card. Each does so once: it says nothing of later news.
+    applied_reads: BTreeSet<uuid::Uuid>,
     /// See [`AttentionUpdates::background_failures`].
     background_failures: BTreeMap<uuid::Uuid, RunId>,
     shown_merged_worktrees: BTreeSet<uuid::Uuid>,
@@ -336,6 +343,7 @@ impl Default for State {
             visible_notices: BTreeSet::new(),
             visible_acknowledged: false,
             acknowledged: BTreeSet::new(),
+            applied_reads: BTreeSet::new(),
             background_failures: BTreeMap::new(),
             shown_merged_worktrees: BTreeSet::new(),
             testing: false,
@@ -438,6 +446,7 @@ impl State {
     }
 
     pub(super) fn acknowledge(&mut self, id: uuid::Uuid) {
+        self.applied_reads.insert(id);
         if self.acknowledged.insert(id) {
             // Explicit local reads must retire their excerpt immediately,
             // including while the broker acknowledgement is disconnected.
@@ -1525,14 +1534,22 @@ impl Cagents {
                         .iter()
                         .any(|notice| notice.id == *id && !notice.acknowledged)
                 });
+                let noticed: BTreeSet<_> =
+                    snapshot.notices.iter().map(|notice| notice.id).collect();
+                self.notification_ui
+                    .applied_reads
+                    .retain(|id| noticed.contains(id));
                 self.notification_ui.snapshot = snapshot;
                 self.sync_read_run_attention();
                 self.sync_merged_worktree_notices();
                 let AttentionUpdates {
                     unread,
+                    reads,
+                    read,
                     concerns,
                     background_failures,
                 } = self.notification_attention_updates(&self.notification_ui.snapshot);
+                self.apply_reads_elsewhere(reads, read);
                 self.sidebar_state.set_update_concerns(concerns);
                 self.notification_ui.background_failures = background_failures;
                 self.refresh_automation_attention();
@@ -2025,21 +2042,29 @@ impl Cagents {
         }
         let cards = self.notification_attention_cards();
         for notice in &snapshot.notices {
-            if notice.acknowledged || self.notification_ui.acknowledged.contains(&notice.id) {
+            if self.notification_ui.acknowledged.contains(&notice.id)
+                || (notice.acknowledged && self.notification_ui.applied_reads.contains(&notice.id))
+            {
                 continue;
             }
-            let Some(card) = notice
+            let card = notice
                 .event
                 .source_session()
-                .and_then(|session| cards.get(&session).copied().flatten())
-            else {
-                if let Target::AgentRun(run) = notice.event.target
+                .and_then(|session| cards.get(&session).copied().flatten());
+            let Some(card) = card else {
+                if !notice.acknowledged
+                    && let Target::AgentRun(run) = notice.event.target
                     && matches!(notice.event.evidence.kind, Kind::Failed | Kind::Interrupted)
                 {
                     updates.background_failures.insert(notice.id, run);
                 }
                 continue;
             };
+            if notice.acknowledged {
+                updates.reads.push(notice.id);
+                updates.read.insert(card);
+                continue;
+            }
             updates.unread.insert(card);
             let concern = match notice.event.evidence.kind {
                 Kind::Failed => UpdateConcern::Failed,
@@ -2052,7 +2077,17 @@ impl Cagents {
                 .and_modify(|kept| *kept = (*kept).max(concern))
                 .or_insert(concern);
         }
+        updates.read.retain(|card| !updates.unread.contains(card));
         updates
+    }
+
+    /// Takes the mark off the cards whose news was read in another window or
+    /// on a phone. It comes before the rest of what the notices say, so the
+    /// Attention list keeps their rows in place as it does for a read here.
+    /// Nothing is sent back: the journal is where these reads come from.
+    fn apply_reads_elsewhere(&mut self, reads: Vec<uuid::Uuid>, read: BTreeSet<CardId>) {
+        self.notification_ui.applied_reads.extend(reads);
+        self.read_card_updates(&read.into_iter().collect::<Vec<_>>());
     }
 
     /// Journal and workspace-model watches are independent. Reconsider retained
@@ -2061,15 +2096,19 @@ impl Cagents {
     pub(super) fn reproject_notification_unread(&mut self) {
         let AttentionUpdates {
             unread: cards,
+            reads,
+            read,
             concerns,
             background_failures,
         } = self.notification_attention_updates(&self.notification_ui.snapshot);
+        let read_elsewhere = !read.is_empty();
+        self.apply_reads_elsewhere(reads, read);
         let concerns_changed = self.sidebar_state.set_update_concerns(concerns);
         if self.notification_ui.background_failures != background_failures {
             self.notification_ui.background_failures = background_failures;
             self.refresh_automation_attention();
         }
-        if cards.is_empty() && !concerns_changed {
+        if cards.is_empty() && !concerns_changed && !read_elsewhere {
             return;
         }
         for card in cards {
