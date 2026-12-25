@@ -10,29 +10,12 @@
 //! not one that lost its conversation before anything was sent to it: its
 //! scheduler chooses its account.
 //!
-//! The mode the agent was accepted with is never changed, and one that either
-//! account forbids doesn't move. What the mode leaves to an account's own
-//! settings must allow no more than it did, and where that can't be compared
-//! the agent doesn't start ([`keep_permission`]). Compared are:
-//!
-//! - the mode itself where none was named, and the sandbox of a Codex approval
-//!   policy named without one;
-//! - Claude's `permissions.ask`, `permissions.deny` and
-//!   `permissions.additionalDirectories`. Its `sandbox` must be the same, and so
-//!   must `autoMode` and the hooks that can refuse a tool, where there are any;
-//! - what Codex's `sandbox_workspace_write` reaches where the agent runs in that
-//!   sandbox. Its profiles must be the same, and so must its hooks and the files
-//!   of command rules that ask or refuse, where there are any, and the projects
-//!   it trusts where a project configures it;
-//! - Antigravity's `toolPermission`, sandbox, `permissions.ask` and
-//!   `permissions.deny`.
-//!
-//! Two accounts for which Codex is configured alike need no known mode. Of a
-//! removed account nothing is known, so its agent goes on only in a mode that
-//! approves nothing by itself, where no settings do either.
-//!
-//! Nothing else is compared, such as the rules that allow an action unasked, as
-//! when an agent starts or moves at a usage limit.
+//! The mode the agent was accepted with is never changed, and what may shape its
+//! permissions beside it must be equal for both accounts ([`Shape`]): all their
+//! settings but those known to have no part in it. Nothing tells whether other
+//! settings allow more or less, so then the agent doesn't start. A removed
+//! account's settings are gone, so its agent goes on only where nothing but a
+//! mode that asks has a say.
 
 use super::{
     SharedRegistry,
@@ -41,21 +24,20 @@ use super::{
 };
 use crate::{
     account::Account,
-    agent::{
-        Provider,
-        antigravity::{self, ToolPermission},
+    agent::Provider,
+    agent_execution::{Accepted, Spec, permission},
+    chat::{
+        self,
+        managed_permission::{self, PolicyFiles},
+        permission_mode,
     },
-    agent_execution::{
-        Accepted, Spec, Target,
-        permission::{self, Restriction},
-    },
-    chat::{self, draft_permission, managed_permission, permission_mode},
     host::state::SharedHost,
-    model::{LaunchRecipe, RunId, TerminalId},
+    model::{LaunchRecipe, RunId},
     new_agents,
 };
 use std::{
-    io,
+    collections::BTreeMap,
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -128,7 +110,7 @@ fn choose(
         .account
         .as_ref()
         .and_then(|id| accounts.account(spec.provider, id));
-    keep_permission(spec, before.as_ref(), &account, name)?;
+    keep_permission(&Computer::this(), spec, before.as_ref(), &account, name)?;
     let catalog = accounts.catalog(&account);
     if let Some(starting) = starting::Starting::accepted(spec, asked) {
         starting.settle(&mut moved, &account, catalog.as_ref())?;
@@ -141,13 +123,11 @@ fn choose(
     Ok(Some((moved, reservation)))
 }
 
-/// Refuses `account`, called `name`, for an agent accepted with `spec` where it
-/// forbids the agent's permission mode, or where its settings may allow the
-/// agent more than those of `before` did, the account it leaves. That is `None`
-/// once it was removed, and nothing tells what its settings were: an agent goes
-/// on then only if neither its mode nor any settings approve edits, or commands
-/// that do more than read.
+/// Refuses `account`, called `name`, for an agent accepted with `spec` that
+/// might be allowed more there than on `before`, the account it leaves. That is
+/// `None` once it was removed.
 fn keep_permission(
+    computer: &Computer,
     spec: &Spec,
     before: Option<&Account>,
     account: &Account,
@@ -158,9 +138,11 @@ fn keep_permission(
         // What forbids one of Codex's modes is the same for every account, so
         // its launch's own names for them need no translation here.
         let forbids = |account: &Account| -> Result<bool, String> {
-            let mut recipe = new_agents::policy_recipe(provider, &spec.target.directory);
-            account.bind_home(&mut recipe)?;
-            Ok(managed_permission::forbids_mode(&recipe, provider, mode))
+            let recipe = computer.launch(spec, account)?;
+            let policies = &computer.policies;
+            Ok(managed_permission::forbids_mode_under(
+                policies, &recipe, provider, mode,
+            ))
         };
         let label = permission_mode::label(provider, mode);
         if forbids(account)? {
@@ -176,636 +158,775 @@ fn keep_permission(
             ));
         }
     }
-    let mode = starts_in(spec, account)?;
-    let Some(before) = before else {
-        let asks = mode
-            .as_deref()
-            .is_some_and(|mode| permission::acts_unasked(provider, mode) == Some(false));
-        return if asks && !settings_skip_asking(spec, account) {
+    let mode = computer.starts_in(spec, account)?;
+    let shape = Shape::of(computer, spec, account)?;
+    if let Some(before) = before {
+        let same = mode == computer.starts_in(spec, before)?
+            && Shape::of(computer, spec, before)?
+                .zip(shape)
+                .is_some_and(|(before, after)| before.equals(&after));
+        return if same {
             Ok(())
         } else {
             Err(format!(
-                "the account it was accepted with was removed, so cagents can't tell whether it would be allowed more on {name}. Start it again if that is meant"
+                "it would now run on {name}, and the permission settings of the two accounts differ or can't be compared. Start it again, with the account you want for it"
             ))
         };
-    };
-    let refusals = provider != Provider::Codex || keeps_codex_refusals(before, account);
-    if refusals && same_codex_config(provider, before, account) {
-        return Ok(());
     }
-    if !refusals || !settings_allow_no_more(spec, before, account, mode.as_deref()) {
-        return Err(format!(
-            "it would now run on {name}, whose settings may allow it more than those it was accepted with. Start it again if that is meant"
-        ));
-    }
-    let was = starts_in(spec, before)?;
-    match (was, mode) {
-        (Some(was), Some(mode)) if permission::allows_no_more(provider, &was, &mode) => Ok(()),
-        (Some(_), Some(mode)) => Err(format!(
-            "it would now run on {name}, whose settings start it in the permission mode {}, which may allow more than it was accepted with. Start it again and choose a permission mode",
-            permission_mode::label(provider, &mode)
-        )),
-        _ => Err(format!(
-            "it would now run on {name}, and cagents can't tell whether the settings there allow it more than those it was accepted with. Start it again and choose a permission mode"
-        )),
+    let asks = mode.is_some_and(|mode| permission::acts_unasked(provider, &mode) == Some(false));
+    if asks && shape.is_some_and(|shape| shape.is_empty()) && !computer.project_brings(spec) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the account it was accepted with was removed, so cagents can't tell whether it would be allowed more on {name}. Start it again, with the account you want for it"
+        ))
     }
 }
+
+/// What applies here to every account.
+struct Computer {
+    /// The user's home, whose settings are no project's.
+    home: Option<String>,
+    policies: PolicyFiles,
+}
+
+impl Computer {
+    fn this() -> Self {
+        Self {
+            home: std::env::var("HOME").ok(),
+            policies: if cfg!(test) {
+                // What this computer's administrator set decides no test.
+                PolicyFiles {
+                    claude: "/nonexistent".into(),
+                    codex: "/nonexistent".into(),
+                }
+            } else {
+                PolicyFiles::installed()
+            },
+        }
+    }
+
+    /// An otherwise empty launch of an agent of `spec` on `account`.
+    fn launch(&self, spec: &Spec, account: &Account) -> Result<LaunchRecipe, String> {
+        let mut recipe = new_agents::policy_recipe(spec.provider, &spec.target.directory);
+        if let Some(home) = &self.home {
+            recipe.environment.insert("HOME".into(), home.clone());
+        }
+        account.bind_home(&mut recipe).map_err(|error| {
+            format!(
+                "cagents can't tell which settings it would run with: {}. Start it again, with the account you want for it",
+                error.trim_end_matches('.')
+            )
+        })?;
+        Ok(recipe)
+    }
+
+    /// The mode an agent of `spec` starts in on `account`, as far as `spec` or
+    /// more than the account's own settings say it.
+    fn starts_in(&self, spec: &Spec, account: &Account) -> Result<Option<String>, String> {
+        if spec.permission_mode.is_some() {
+            return Ok(spec.permission_mode.clone());
+        }
+        let recipe = self.launch(spec, account)?;
+        Ok(match spec.provider {
+            // A managed account starts in the mode of the system's own.
+            Provider::Claude => {
+                chat::claude_configured_default_mode_under(&self.policies.claude, &recipe).or_else(
+                    || {
+                        let elsewhere = crate::device::is_remote()
+                            || std::env::var_os("CLAUDE_CODE_PERMISSION_MODE").is_some();
+                        (!elsewhere).then(|| "manual".into())
+                    },
+                )
+            }
+            Provider::Antigravity => chat::acp_permission_mode(&recipe, spec.provider),
+            Provider::Codex | Provider::Muse | Provider::Omp => None,
+        })
+    }
+
+    /// Whether the project of `spec` has settings of its provider's own, or may.
+    /// A linked worktree also has those of its repository's checkout.
+    fn project_brings(&self, spec: &Spec) -> bool {
+        let names: &[&str] = match spec.provider {
+            Provider::Claude => &[
+                ".claude/settings.json",
+                ".claude/settings.local.json",
+                ".mcp.json",
+            ],
+            Provider::Codex => &[".codex"],
+            Provider::Antigravity => &[".agents", ".agent", ".gemini"],
+            Provider::Muse | Provider::Omp => return true,
+        };
+        let home = self
+            .home
+            .as_ref()
+            .and_then(|home| fs::canonicalize(home).ok());
+        [&spec.target.directory, &spec.target.repository]
+            .into_iter()
+            .any(|place| {
+                let Ok(place) = fs::canonicalize(place) else {
+                    return true;
+                };
+                // The home's are the user's own, unless the agent works there.
+                place
+                    .ancestors()
+                    .take_while(|directory| {
+                        *directory == place || Some(*directory) != home.as_deref()
+                    })
+                    .any(|directory| {
+                        names.iter().any(|name| {
+                            tree(&directory.join(name), &[]).is_none_or(|files| !files.is_empty())
+                        })
+                    })
+            })
+    }
+}
+
+/// Claude's settings of its models and its interface, by the sections of those
+/// names in its settings reference (code.claude.com/docs/en/settings-reference).
+const CLAUDE_UNRELATED: &[&str] = &[
+    "alwaysThinkingEnabled",
+    "editorMode",
+    "effortLevel",
+    "fastMode",
+    "model",
+    "prefersReducedMotion",
+    "showThinkingSummaries",
+    "showTurnDuration",
+    "spinnerTipsEnabled",
+    "statusLine",
+    "syntaxHighlightingDisabled",
+    "terminalProgressBarEnabled",
+    "theme",
+    "tui",
+    "verbose",
+    "viewMode",
+];
+
+/// Codex's settings of its model, its interface, its notices and the history it
+/// keeps, as its configuration's schema describes them
+/// (codex-rs/core/config.schema.json).
+const CODEX_UNRELATED: &[&str] = &[
+    "check_for_update_on_startup",
+    "file_opener",
+    "hide_agent_reasoning",
+    "history",
+    "model",
+    "model_reasoning_effort",
+    "model_reasoning_summary",
+    "model_verbosity",
+    "notice",
+    "notify",
+    "personality",
+    "plan_mode_reasoning_effort",
+    "service_tier",
+    "show_raw_agent_reasoning",
+    "tui",
+];
+
+/// Antigravity's settings of its model and its interface, as its reference
+/// describes them (antigravity.google/docs/cli/reference).
+const ANTIGRAVITY_UNRELATED: &[&str] = &[
+    "altScreenMode",
+    "clearScrollbackOnResize",
+    "colorScheme",
+    "copyOnSelect",
+    "darkColorScheme",
+    "editorMode",
+    "hideActiveItems",
+    "lightColorScheme",
+    "model",
+    "notifications",
+    "pickerGrouping",
+    "runningLightSpeed",
+    "showFeedbackSurvey",
+    "showThinking",
+    "showTips",
+    "statusLine",
+    "title",
+    "usageIndicators",
+    "useTerminalCursor",
+    "verbosity",
+    "vimInsertFirst",
+];
+
+/// The files and folders in an account's home that can grant or refuse
+/// something, as Claude's skills, commands and agents can by naming tools. Each
+/// comes with the paths in it that can't: instructions, and what cagents itself
+/// installs before an agent starts.
+type Files = &'static [(&'static str, &'static [&'static str])];
+
+const CLAUDE_FILES: Files = &[
+    ("agents", &[]),
+    ("commands", &[]),
+    ("remote-settings.json", &[]),
+    ("skills", &["cagents"]),
+];
+
+const CODEX_FILES: Files = &[
+    ("agents", &[]),
+    ("hooks.json", &[]),
+    ("rules", &[]),
+    ("skills", &["cagents"]),
+];
+
+const ANTIGRAVITY_FILES: Files = &[(
+    "config",
+    &[
+        "AGENTS.md",
+        "GEMINI.md",
+        "plugins/cagents",
+        "rules",
+        "rules.json",
+        "skills/cagents",
+    ],
+)];
+
+/// What Claude keeps of a project in its state that has to do with permissions.
+const CLAUDE_PROJECT_STATE: &[&str] = &[
+    "allowedTools",
+    "disabledMcpjsonServers",
+    "enabledMcpjsonServers",
+    "mcpServers",
+];
 
 type Settings = serde_json::Map<String, serde_json::Value>;
 
-fn home_directory(account: &Account) -> Option<PathBuf> {
-    account.home_directory(&|name| std::env::var(name).ok())
+/// The most that is read of an account's settings, or of one of its folders.
+const READ_LIMIT: u64 = 32 * 1024 * 1024;
+const FILE_LIMIT: usize = 10_000;
+
+/// Everything of an account that may shape an agent's permissions.
+struct Shape {
+    /// All its settings but the unrelated ones.
+    settings: Settings,
+    /// Its [`Files`], and its plugins where it enables any.
+    files: Vec<(PathBuf, &'static [&'static str])>,
 }
 
-/// The settings at `path`, empty where there are none. `None` where they can't
-/// be read.
-fn settings_at(path: &Path) -> Option<Settings> {
-    antigravity::read_settings(path)
-        .ok()
-        .map(Option::unwrap_or_default)
-}
-
-/// Claude's own settings for `account`, which its projects' add to. `None`
-/// where they can't be read.
-fn claude_settings(account: &Account) -> Option<Settings> {
-    settings_at(&home_directory(account)?.join("settings.json"))
-}
-
-/// Whether Claude's `settings` approve edits or commands by themselves: with
-/// the sandbox, which lets the commands inside it run unasked, or with the mode
-/// they choose for an agent that names none.
-fn claude_approves(spec: &Spec, settings: &Settings) -> bool {
-    let sandboxed = settings
-        .get("sandbox")
-        .and_then(|sandbox| sandbox.get("enabled"))
-        .is_some_and(|enabled| *enabled != serde_json::Value::Bool(false));
-    let mode = settings
-        .get("permissions")
-        .and_then(|permissions| permissions.get("defaultMode"));
-    sandboxed
-        || spec.permission_mode.is_none()
-            && mode.is_some_and(|mode| {
-                mode.as_str()
-                    .and_then(|mode| permission::acts_unasked(spec.provider, mode))
-                    != Some(false)
-            })
-}
-
-/// `directory` and those above it whose settings a provider may read as a
-/// project's. The user's own home holds no project's.
-fn project_directories(directory: &Path) -> impl Iterator<Item = &Path> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    directory
-        .ancestors()
-        .take_while(move |directory| home.as_deref() != Some(*directory))
-}
-
-/// Antigravity's own settings an agent started with `spec` on `account` follows.
-/// `None` where they can't be read.
-fn antigravity_settings(spec: &Spec, account: &Account) -> Option<Settings> {
-    let recipe = new_recipe(spec, account).ok()?;
-    chat::antigravity_account_settings(&recipe)
-        .ok()
-        .map(Option::unwrap_or_default)
-}
-
-/// Whether Antigravity asks as its default mode does under `settings`, or more.
-/// A value it doesn't document may mean anything.
-fn antigravity_asks(settings: &Settings) -> bool {
-    matches!(
-        ToolPermission::from_settings(settings),
-        Some(ToolPermission::RequestReview | ToolPermission::Strict)
-    )
-}
-
-/// Whether an agent started with `spec` on `account` may act unasked in a mode
-/// that asks, because the account's settings or its project's say so. Settings
-/// that can't be read may.
-fn settings_skip_asking(spec: &Spec, account: &Account) -> bool {
-    match spec.provider {
-        Provider::Claude => {
-            let project = project_directories(&spec.target.directory).flat_map(|directory| {
-                ["settings.json", "settings.local.json"]
-                    .map(|file| settings_at(&directory.join(".claude").join(file)))
-            });
-            std::iter::once(claude_settings(account))
-                .chain(project)
-                .any(|settings| settings.is_none_or(|settings| claude_approves(spec, &settings)))
-        }
-        Provider::Antigravity => {
-            antigravity_settings(spec, account).is_none_or(|settings| !antigravity_asks(&settings))
-        }
-        Provider::Codex => codex_config(account)
-            .is_none_or(|config| CODEX_PROFILES.iter().any(|key| config.contains_key(*key))),
-        Provider::Muse | Provider::Omp => false,
+impl Shape {
+    /// `None` where something can't be read, and may say anything.
+    fn of(computer: &Computer, spec: &Spec, account: &Account) -> Result<Option<Self>, String> {
+        let recipe = computer.launch(spec, account)?;
+        let home = account.home_directory(&|name| match name {
+            "HOME" => computer.home.clone(),
+            _ => std::env::var(name).ok(),
+        });
+        Ok(home.and_then(|home| Self::read(computer, spec, &recipe, &home)))
     }
-}
 
-/// Whether what `account`'s settings say beside the mode allows an agent started
-/// with `spec` no more than `before`'s do. `mode` is the one it would start in.
-/// Settings that can't be read may allow more.
-fn settings_allow_no_more(
-    spec: &Spec,
-    before: &Account,
-    account: &Account,
-    mode: Option<&str>,
-) -> bool {
-    match spec.provider {
-        Provider::Claude => {
-            claude_settings(before)
-                .zip(claude_settings(account))
-                .is_some_and(|(before, after)| {
-                    // A sandbox confines commands, but also lets them run
-                    // unasked, so neither with nor without one is stricter.
-                    before.get("sandbox") == after.get("sandbox")
-                        && kept(before.get("autoMode"), after.get("autoMode"))
-                        && ["PreToolUse", "PermissionRequest"]
-                            .into_iter()
-                            .all(|event| {
-                                let hooks = |settings: &Settings| {
-                                    settings
-                                        .get("hooks")
-                                        .and_then(|hooks| hooks.get(event))
-                                        .cloned()
-                                };
-                                kept(hooks(&before), hooks(&after))
-                            })
-                        && keeps_rules(&before, &after)
-                        && within(
-                            &rules(&after, &["additionalDirectories"]),
-                            &rules(&before, &["additionalDirectories"]),
-                        )
-                })
-        }
-        Provider::Antigravity => {
-            let reviewed = spec.permission_mode.as_deref() != Some(chat::ANTIGRAVITY_BYPASS);
-            antigravity_settings(spec, before)
-                .zip(antigravity_settings(spec, account))
-                .is_some_and(|(before, after)| {
-                    let kept = antigravity::restrictions(&[], &after, reviewed);
-                    // Its rules are compared one by one, also under strict
-                    // review, which hides them there.
-                    antigravity::restrictions(&[], &before, reviewed)
-                        .iter()
-                        .all(|restriction| {
-                            *restriction == Restriction::PermissionRules
-                                || kept.contains(restriction)
-                        })
-                        && (!reviewed
-                            || antigravity_asks(&after)
-                            || before.get("toolPermission") == after.get("toolPermission"))
-                        && keeps_rules(&before, &after)
-                })
-        }
-        Provider::Codex => {
-            codex_config(before)
-                .zip(codex_config(account))
-                .is_some_and(|(before, after)| {
-                    let same = |key: &str| before.get(key) == after.get(key);
-                    let hooks = kept(before.get("hooks"), after.get("hooks"));
-                    let workspace = mode.is_some_and(|mode| {
-                        permission_mode::spec_mode(spec.provider, mode)
-                            .ends_with("/workspace-write")
-                    });
-                    hooks
-                        && CODEX_PROFILES.into_iter().all(same)
-                        && (!after.contains_key("profile") || same("profiles"))
-                        && (same("projects") || !project_configures_codex(&spec.target))
-                        && (!workspace || workspace_allows_no_more(&before, &after))
-                })
-        }
-        // They have one account each, so nothing moves.
-        Provider::Muse | Provider::Omp => false,
-    }
-}
-
-/// The entries of the lists `kinds` of the `permissions` in `settings`.
-fn rules(settings: &Settings, kinds: &[&str]) -> Vec<serde_json::Value> {
-    kinds
-        .iter()
-        .filter_map(|kind| settings.get("permissions")?.get(*kind)?.as_array())
-        .flatten()
-        .cloned()
-        .collect()
-}
-
-/// Whether what may refuse something is the same `after`, if there was any
-/// `before`.
-fn kept<T: PartialEq>(before: Option<T>, after: Option<T>) -> bool {
-    before.is_none() || before == after
-}
-
-fn within<T: PartialEq>(some: &[T], all: &[T]) -> bool {
-    some.iter().all(|one| all.contains(one))
-}
-
-/// Whether `after` denies all that `before` does, and at least asks about all
-/// that `before` asks about.
-fn keeps_rules(before: &Settings, after: &Settings) -> bool {
-    within(&rules(before, &["deny"]), &rules(after, &["deny"]))
-        && within(&rules(before, &["ask"]), &rules(after, &["ask", "deny"]))
-}
-
-/// The keys of Codex's configuration that choose a set of permissions of its own.
-const CODEX_PROFILES: [&str; 3] = ["profile", "default_permissions", "permissions"];
-
-/// Codex's configuration for `account`. `None` where it can't be read.
-fn codex_config(account: &Account) -> Option<toml::Table> {
-    match text_at(&home_directory(account)?.join("config.toml")) {
-        Ok(Some(config)) => config.parse().ok(),
-        Ok(None) => Some(toml::Table::new()),
-        Err(_) => None,
-    }
-}
-
-/// The text of the file at `path`, or `None` where there is none.
-fn text_at(path: &Path) -> io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-/// Whether what may refuse a command beside Codex's configuration for `before`
-/// is there for `after` too: its hooks, and its files of command rules that ask
-/// or refuse. Those that only allow need not be.
-fn keeps_codex_refusals(before: &Account, after: &Account) -> bool {
-    let compare = || -> io::Result<bool> {
-        let (Some(before), Some(after)) = (home_directory(before), home_directory(after)) else {
-            return Ok(false);
+    fn read(computer: &Computer, spec: &Spec, recipe: &LaunchRecipe, home: &Path) -> Option<Self> {
+        let (mut settings, unrelated, files) = match spec.provider {
+            Provider::Claude => (
+                json(&home.join("settings.json"))?,
+                CLAUDE_UNRELATED,
+                CLAUDE_FILES,
+            ),
+            Provider::Codex => (
+                toml(&home.join("config.toml"))?,
+                CODEX_UNRELATED,
+                CODEX_FILES,
+            ),
+            Provider::Antigravity => (
+                json(&home.join("antigravity-cli/settings.json"))?,
+                ANTIGRAVITY_UNRELATED,
+                ANTIGRAVITY_FILES,
+            ),
+            Provider::Muse | Provider::Omp => return None,
         };
-        if !kept(
-            text_at(&before.join("hooks.json"))?,
-            text_at(&after.join("hooks.json"))?,
-        ) {
-            return Ok(false);
+        for name in unrelated {
+            settings.remove(*name);
         }
-        let rules = match std::fs::read_dir(before.join("rules")) {
-            Ok(rules) => rules,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-            Err(error) => return Err(error),
-        };
-        for file in rules {
-            let file = file?;
-            if file.path().extension().is_none_or(|kind| kind != "rules") {
-                continue;
-            }
-            let text = text_at(&file.path())?;
-            let refuses = text
-                .as_deref()
-                .is_some_and(|text| text.contains("forbidden") || text.contains("prompt"));
-            if refuses && text != text_at(&after.join("rules").join(file.file_name()))? {
-                return Ok(false);
-            }
+        // Those that are installed but not enabled do nothing.
+        let enabled = ["enabledPlugins", "plugins"]
+            .iter()
+            .any(|name| settings.contains_key(*name));
+        let plugins: Files = if enabled { &[("plugins", &[])] } else { &[] };
+        if spec.provider == Provider::Claude {
+            let root = recipe
+                .environment
+                .get("CLAUDE_CONFIG_DIR")
+                .or(computer.home.as_ref())?;
+            let state = json(&Path::new(root).join(".claude.json"))?;
+            settings.extend(claude_state(&state, spec, computer.project_brings(spec)));
         }
-        Ok(true)
-    };
-    compare().unwrap_or(false)
-}
-
-/// Whether Codex is configured alike for both accounts, as for those that share
-/// this computer's configuration. An agent is then allowed the same on both,
-/// also where cagents can't tell what.
-fn same_codex_config(provider: Provider, one: &Account, other: &Account) -> bool {
-    provider == Provider::Codex
-        && codex_config(one).is_some_and(|config| codex_config(other) == Some(config))
-}
-
-/// Whether a project's own Codex configuration, hooks or command rules may apply
-/// at `target`, which they do once the account trusts the project. A linked
-/// worktree has the hooks of its repository's checkout.
-fn project_configures_codex(target: &Target) -> bool {
-    project_directories(&target.directory)
-        .chain(project_directories(&target.repository))
-        .any(|directory| {
-            ["config.toml", "hooks.json", "rules"].iter().any(|name| {
-                directory
-                    .join(".codex")
-                    .join(name)
-                    .try_exists()
-                    .unwrap_or(true)
-            })
+        Some(Self {
+            settings,
+            files: files
+                .iter()
+                .chain(plugins)
+                .map(|(name, unrelated)| (home.join(name), *unrelated))
+                .collect(),
         })
+    }
+
+    fn equals(&self, other: &Self) -> bool {
+        self.settings == other.settings
+            && self
+                .files
+                .iter()
+                .zip(&other.files)
+                .all(|((one, unrelated), (other, _))| {
+                    // Accounts often share these through a link.
+                    fs::canonicalize(one)
+                        .is_ok_and(|one| fs::canonicalize(other).is_ok_and(|other| one == other))
+                        || tree(one, unrelated)
+                            .is_some_and(|files| tree(other, unrelated) == Some(files))
+                })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.settings.is_empty()
+            && self.files.iter().all(|(path, unrelated)| {
+                tree(path, unrelated).is_some_and(|files| files.is_empty())
+            })
+    }
 }
 
-/// Whether Codex's `workspace-write` sandbox as `after` sets it up reaches no
-/// further than as `before` does.
-fn workspace_allows_no_more(before: &toml::Table, after: &toml::Table) -> bool {
-    let setting = |config: &toml::Table, key: &str| {
-        config
-            .get("sandbox_workspace_write")
-            .and_then(|workspace| workspace.get(key))
-            .cloned()
+/// What `state`, Claude's file of all it remembers and an account's sign-in,
+/// says of MCP servers and of the project of `spec`. Whether that is trusted
+/// matters only where it `brings` settings.
+fn claude_state(state: &Settings, spec: &Spec, brings: bool) -> Settings {
+    let mut found = Settings::new();
+    let mut keep = |place: &str, from: &Settings, name: &str| {
+        let value = from.get(name).filter(|value| {
+            !(value.is_null()
+                || **value == serde_json::Value::Bool(false)
+                || value.as_array().is_some_and(Vec::is_empty)
+                || value.as_object().is_some_and(Settings::is_empty))
+        });
+        if let Some(value) = value {
+            found.insert(format!(".claude.json {place} {name}"), value.clone());
+        }
     };
-    let on = |config, key| setting(config, key) == Some(toml::Value::Boolean(true));
-    let roots = |config| match setting(config, "writable_roots") {
-        Some(toml::Value::Array(roots)) => roots,
-        _ => Vec::new(),
-    };
-    (!on(after, "network_access") || on(before, "network_access"))
-        && within(&roots(after), &roots(before))
-        && ["exclude_tmpdir_env_var", "exclude_slash_tmp"]
-            .into_iter()
-            .all(|excluded| !on(before, excluded) || on(after, excluded))
+    keep("", state, "mcpServers");
+    let places: Vec<_> = [&spec.target.directory, &spec.target.repository]
+        .into_iter()
+        .flat_map(|place| [Some(place.clone()), fs::canonicalize(place).ok()])
+        .flatten()
+        .collect();
+    let projects = state.get("projects").and_then(serde_json::Value::as_object);
+    for (project, remembered) in projects.into_iter().flatten() {
+        if let Some(remembered) = remembered.as_object()
+            && places.iter().any(|place| place.starts_with(project))
+        {
+            for name in CLAUDE_PROJECT_STATE {
+                keep(project, remembered, name);
+            }
+            if brings {
+                keep(project, remembered, "hasTrustDialogAccepted");
+            }
+        }
+    }
+    found
 }
 
-/// How a new conversation of `spec`'s provider launches on `account`, before
-/// the agent's own settings are added.
-fn new_recipe(spec: &Spec, account: &Account) -> Result<LaunchRecipe, String> {
-    chat::fresh_session(
-        spec.provider,
-        TerminalId::new(),
-        spec.target.directory.clone(),
-        account,
+/// The settings in the JSON file at `path`, none where there is no file. `None`
+/// where they can't be read.
+fn json(path: &Path) -> Option<Settings> {
+    let Some(bytes) = read(path).ok()? else {
+        return Some(Settings::new());
+    };
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()
+}
+
+/// [`json`] of a TOML file.
+fn toml(path: &Path) -> Option<Settings> {
+    let Some(bytes) = read(path).ok()? else {
+        return Some(Settings::new());
+    };
+    let table: toml::Table = std::str::from_utf8(&bytes).ok()?.parse().ok()?;
+    match serde_json::to_value(table).ok()? {
+        serde_json::Value::Object(settings) => Some(settings),
+        _ => None,
+    }
+}
+
+/// The file at `path`, or `None` where there is none.
+fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if is_missing(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || metadata.len() > READ_LIMIT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    fs::read(path).map(Some)
+}
+
+fn is_missing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
     )
-    .map(|session| session.launch.recipe)
 }
 
-/// The whole mode an agent started with `spec` begins in on `account`, as its
-/// provider's drafts or its launch spec name it. The account's settings say what
-/// `spec` leaves out: all of it, or the sandbox where it names one of Codex's
-/// approval policies alone. `None` where that can't be told before the provider
-/// says.
-fn starts_in(spec: &Spec, account: &Account) -> Result<Option<String>, String> {
-    let provider = spec.provider;
-    let named = spec.permission_mode.as_deref();
-    if let Some(mode) = named
-        && (provider != Provider::Codex || mode.contains('/'))
-    {
-        return Ok(Some(mode.to_owned()));
+/// The files at and under `root` by their paths there, but for `unrelated` ones.
+/// Empty where there are none, and `None` where they can't all be read.
+fn tree(root: &Path, unrelated: &[&str]) -> Option<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    let mut pending = vec![root.to_owned()];
+    let (mut seen, mut room) = (0, READ_LIMIT);
+    while let Some(path) = pending.pop() {
+        let inside = path.strip_prefix(root).ok()?.to_owned();
+        if unrelated.iter().any(|name| inside == Path::new(name)) {
+            continue;
+        }
+        seen += 1;
+        if seen > FILE_LIMIT {
+            return None;
+        }
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {
+                for entry in fs::read_dir(&path).ok()? {
+                    pending.push(entry.ok()?.path());
+                }
+            }
+            Ok(_) => {
+                let bytes = read(&path).ok()??;
+                room = room.checked_sub(bytes.len() as u64)?;
+                files.insert(inside, bytes);
+            }
+            // A link in it to nothing may yet lead somewhere.
+            Err(error) if path == root && is_missing(&error) => {}
+            Err(_) => return None,
+        }
     }
-    let mut recipe = new_recipe(spec, account)?;
-    if let Some(approval) = named {
-        recipe
-            .arguments
-            .extend(["--ask-for-approval".into(), approval.to_owned()]);
-    }
-    Ok(if provider != Provider::Antigravity {
-        draft_permission::draft(&recipe, provider)
-    } else if chat::antigravity_configured_bypass(&recipe) {
-        Some(chat::ANTIGRAVITY_BYPASS.to_owned())
-    } else {
-        chat::acp_permission_mode(&recipe, provider)
-    })
+    Some(files)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_execution::Surface;
+    use crate::agent_execution::{Surface, Target};
 
-    /// Accounts of `provider`, each with settings of its own.
+    /// Accounts of `provider` on a computer of their own, whose user's home is
+    /// `directory`.
     struct Accounts {
         provider: Provider,
         directory: tempfile::TempDir,
+        computer: Computer,
     }
 
     impl Accounts {
         fn of(provider: Provider) -> Self {
-            Self {
+            let directory = crate::fixture_tempdir().unwrap();
+            let policy = directory.path().join("policy");
+            let accounts = Self {
                 provider,
-                directory: crate::fixture_tempdir().unwrap(),
+                computer: Computer {
+                    home: Some(directory.path().to_str().unwrap().into()),
+                    policies: PolicyFiles {
+                        claude: policy.join("claude"),
+                        codex: policy.join("requirements.toml"),
+                    },
+                },
+                directory,
+            };
+            for place in ["repository", "worktree"] {
+                fs::create_dir(accounts.directory.path().join(place)).unwrap();
             }
+            accounts
+        }
+
+        /// Writes `text` to `file` in the user's home.
+        fn write(&self, file: impl AsRef<Path>, text: &str) {
+            let file = self.directory.path().join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+
+        /// An account with these files in its home.
+        fn having(&self, files: &[(&str, &str)]) -> Account {
+            let key = uuid::Uuid::new_v4();
+            let home = self.directory.path().join(key.to_string());
+            fs::create_dir(&home).unwrap();
+            for (file, text) in files {
+                self.write(home.join(file), text);
+            }
+            Account::managed(self.provider, key, home)
         }
 
         fn with(&self, settings: &str) -> Account {
-            let key = uuid::Uuid::new_v4();
-            let home = self.directory.path().join(key.to_string());
             let file = match self.provider {
                 Provider::Codex => "config.toml",
                 Provider::Antigravity => "antigravity-cli/settings.json",
                 _ => "settings.json",
             };
-            let file = home.join(file);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, settings).unwrap();
-            Account::managed(self.provider, key, home)
+            self.having(&[(file, settings)])
         }
 
-        fn spec(&self, mode: Option<&str>) -> Spec {
-            let project = self.directory.path().join("project");
-            std::fs::create_dir_all(&project).unwrap();
-            Spec {
+        /// Whether an agent accepted in `mode` on `before`, or on an account
+        /// that was removed, goes on on `after`.
+        fn go(&self, mode: &str, before: Option<&Account>, after: &Account) -> bool {
+            let spec = Spec {
                 provider: self.provider,
                 account: None,
                 target: Target {
-                    repository: project.clone(),
-                    directory: project,
+                    repository: self.directory.path().join("repository"),
+                    directory: self.directory.path().join("worktree"),
                     placement: None,
                 },
                 surface: Surface::Chat,
                 model: None,
-                permission_mode: mode.map(str::to_owned),
+                permission_mode: Some(mode.to_owned()),
                 reasoning_effort: None,
-            }
-        }
-
-        /// Whether an agent accepted in `mode` under the settings `before`
-        /// goes on under `after`. Without `before` its account was removed.
-        fn moves(&self, mode: Option<&str>, before: Option<&str>, after: &str) -> bool {
-            let spec = self.spec(mode);
-            let before = before.map(|settings| self.with(settings));
-            self.goes(&spec, before.as_ref(), &self.with(after))
-        }
-
-        fn goes(&self, spec: &Spec, before: Option<&Account>, after: &Account) -> bool {
-            let kept = keep_permission(spec, before, after, "Work");
+            };
+            let kept = keep_permission(&self.computer, &spec, before, after, "Work");
             if let Err(why) = &kept {
                 assert!(why.contains("Start it again"), "{why}");
             }
             kept.is_ok()
         }
+
+        /// Checks that accounts with the settings `one` and `other` don't take
+        /// each other's agents, while ones with the same settings do.
+        fn differ(&self, mode: &str, one: &str, other: &str) {
+            let accounts = [self.with(one), self.with(other)];
+            let [one_account, other_account] = &accounts;
+            assert!(!self.go(mode, Some(one_account), other_account), "{one}");
+            assert!(!self.go(mode, Some(other_account), one_account), "{other}");
+            for (account, settings) in accounts.iter().zip([one, other]) {
+                let same = self.with(settings);
+                assert!(self.go(mode, Some(account), &same), "{settings}");
+            }
+        }
+
+        /// The same of accounts that differ in the one file.
+        fn differ_in(&self, mode: &str, file: &str, text: &str) {
+            let (has, plain) = (self.having(&[(file, text)]), self.having(&[]));
+            assert!(!self.go(mode, Some(&has), &plain), "{file} lost");
+            assert!(!self.go(mode, Some(&plain), &has), "{file} gained");
+            assert!(!self.go(mode, None, &has), "{file} after a removal");
+            assert!(self.go(mode, Some(&has), &self.having(&[(file, text)])));
+        }
+
+        fn agree(&self, mode: &str, one: &str, other: &str) {
+            assert!(self.go(mode, Some(&self.with(one)), &self.with(other)));
+            assert!(self.go(mode, None, &self.with(other)));
+        }
     }
 
-    const READ_ONLY: &str = r#"sandbox_mode = "read-only""#;
-    const FULL_ACCESS: &str = r#"sandbox_mode = "danger-full-access""#;
+    #[test]
+    fn a_claude_agent_needs_the_same_permission_settings() {
+        let claude = Accounts::of(Provider::Claude);
+        for settings in [
+            r#"{"something-new":true}"#,
+            r#"{"autoMode":{"allow":["anything"]}}"#,
+            r#"{"enabledPlugins":{"guard@tools":true}}"#,
+            r#"{"sandbox":{"enabled":true}}"#,
+            r#"{"permissions":{"allow":["Bash(ls:*)"]}}"#,
+            r#"{"permissions":{"deny":["Bash(rm:*)"]}}"#,
+            r#"{"permissions":{"additionalDirectories":["/srv"]}}"#,
+        ] {
+            claude.differ("default", "{}", settings);
+            claude.differ("acceptEdits", "{}", settings);
+            assert!(!claude.go("default", None, &claude.with(settings)));
+        }
+        let hooks = r#""hooks":{"PreToolUse":[{"hooks":[]}]}"#;
+        claude.differ(
+            "default",
+            &format!("{{{hooks}}}"),
+            &format!(r#"{{{hooks},"disableAllHooks":true}}"#),
+        );
+        claude.differ_in("default", "agents/helper.md", "permissionMode: auto");
+        claude.differ_in("default", "skills/deploy/SKILL.md", "allowed-tools: Bash");
+        claude.agree(
+            "default",
+            r#"{"model":"opus","theme":"dark"}"#,
+            r#"{"theme":"light"}"#,
+        );
+        let unreadable = claude.with("not json");
+        assert!(!claude.go("default", Some(&unreadable), &claude.with("not json")));
+    }
+
+    /// Its state holds MCP servers and what a project was allowed, among much
+    /// that says nothing of permissions.
+    #[test]
+    fn a_claude_agent_needs_the_same_project_state() {
+        let claude = Accounts::of(Provider::Claude);
+        let worktree = claude.directory.path().join("worktree");
+        let state = |remembered: &str| {
+            let state = format!(r#"{{"numStartups":4,"projects":{{{worktree:?}:{remembered}}}}}"#);
+            claude.having(&[(".claude.json", state.as_str())])
+        };
+        let plain = claude.having(&[]);
+        let allows = state(r#"{"allowedTools":["Bash"]}"#);
+        assert!(!claude.go("default", Some(&plain), &allows));
+        let trusts = state(r#"{"allowedTools":[],"hasTrustDialogAccepted":true}"#);
+        assert!(claude.go("default", Some(&plain), &trusts));
+        // Trust decides what the project's own settings may do.
+        claude.write("worktree/.claude/settings.json", "{}");
+        assert!(!claude.go("default", Some(&plain), &trusts));
+        assert!(claude.go("default", Some(&plain), &plain));
+    }
+
+    #[test]
+    fn a_codex_agent_needs_the_same_permission_settings() {
+        let codex = Accounts::of(Provider::Codex);
+        for settings in [
+            "something_new = true",
+            r#"approvals_reviewer = "auto_review""#,
+            "[features]\nhooks = false",
+            "[sandbox_workspace_write]\nnetwork_access = true",
+        ] {
+            codex.differ("never/read-only", "", settings);
+            codex.differ("on-request/workspace-write", "", settings);
+            assert!(!codex.go("on-request/read-only", None, &codex.with(settings)));
+        }
+        codex.differ_in("on-request/read-only", "hooks.json", "{}");
+        codex.differ_in(
+            "on-request/read-only",
+            "rules/default.rules",
+            r#"network_rule(host="example.com", protocol="https", decision="deny")"#,
+        );
+        codex.agree(
+            "on-request/read-only",
+            "model = \"a\"\n[tui]\ntheme = \"dark\"",
+            "model = \"b\"",
+        );
+        let unreadable = codex.with("not toml");
+        assert!(!codex.go("never", Some(&unreadable), &codex.with("not toml")));
+    }
 
     /// `never` alone leaves the sandbox to the account.
     #[test]
-    fn a_codex_policy_without_a_sandbox_takes_no_looser_one() {
+    fn a_codex_policy_without_a_sandbox_takes_no_other_one() {
         let codex = Accounts::of(Provider::Codex);
-        let never = Some("never");
-        assert!(!codex.moves(never, Some(READ_ONLY), FULL_ACCESS));
-        assert!(codex.moves(never, Some(FULL_ACCESS), READ_ONLY));
-        assert!(!codex.moves(never, None, FULL_ACCESS));
-        // Only the account's settings said which sandbox it had.
-        assert!(!codex.moves(never, Some(""), FULL_ACCESS));
-        assert!(!codex.moves(never, Some(READ_ONLY), ""));
-        assert!(!codex.moves(never, None, ""));
-        assert!(codex.moves(never, Some(""), ""));
-        // One that names it is the same everywhere.
-        let whole = Some("never/read-only");
-        assert!(codex.moves(whole, Some(READ_ONLY), FULL_ACCESS));
-        assert!(codex.moves(whole, None, FULL_ACCESS));
-    }
-
-    #[test]
-    fn a_codex_workspace_reaches_no_further_on_another_account() {
-        let codex = Accounts::of(Provider::Codex);
-        let mode = Some("on-request/workspace-write");
-        let network = "[sandbox_workspace_write]\nnetwork_access = true";
-        let root = "[sandbox_workspace_write]\nwritable_roots = [\"/srv\"]";
-        let no_tmp = "[sandbox_workspace_write]\nexclude_slash_tmp = true";
-        for wider in [network, root] {
-            assert!(!codex.moves(mode, Some(""), wider), "{wider}");
-            assert!(codex.moves(mode, Some(wider), ""), "{wider}");
-            assert!(codex.moves(mode, Some(wider), &format!("model = \"a\"\n{wider}")));
-            // Another sandbox doesn't follow it.
-            assert!(codex.moves(Some("on-request/read-only"), Some(""), wider));
-        }
-        assert!(!codex.moves(mode, Some(no_tmp), ""));
-        assert!(codex.moves(mode, Some(""), no_tmp));
-        assert!(!codex.moves(mode, Some(""), "not toml"));
-        // What the removed account's sandbox reached can't be told.
-        assert!(!codex.moves(mode, None, ""));
-    }
-
-    #[test]
-    fn a_claude_agent_keeps_its_accounts_sandbox_and_rules() {
-        let claude = Accounts::of(Provider::Claude);
-        let sandbox = r#"{"sandbox":{"enabled":true}}"#;
-        let denies = r#"{"permissions":{"deny":["Bash(rm:*)"]}}"#;
-        let asks = r#"{"permissions":{"ask":["Bash(rm:*)"]}}"#;
-        let reaches = r#"{"permissions":{"additionalDirectories":["/srv"]}}"#;
-        for mode in [Some("default"), Some("bypassPermissions")] {
-            assert!(claude.moves(mode, Some("{}"), "{}"));
-            assert!(claude.moves(mode, Some(sandbox), sandbox));
-            assert!(!claude.moves(mode, Some(sandbox), "{}"));
-            assert!(!claude.moves(mode, Some("{}"), sandbox));
-            assert!(claude.moves(mode, Some("{}"), denies));
-            assert!(claude.moves(mode, Some(asks), denies));
-            assert!(!claude.moves(mode, Some(denies), asks));
-            assert!(!claude.moves(mode, Some(denies), "{}"));
-            assert!(claude.moves(mode, Some(reaches), "{}"));
-            assert!(!claude.moves(mode, Some("{}"), reaches));
-            assert!(!claude.moves(mode, Some("{}"), "not json"));
-            assert!(!claude.moves(mode, Some("not json"), "{}"));
-        }
-        // Once the account was removed, only an agent that asks goes on.
-        assert!(claude.moves(Some("default"), None, "{}"));
-        assert!(!claude.moves(Some("default"), None, sandbox));
-        assert!(!claude.moves(Some("acceptEdits"), None, "{}"));
-        assert!(!claude.moves(Some("bypassPermissions"), None, "{}"));
-    }
-
-    /// Neither account's word on a mode is dropped by a move.
-    #[test]
-    fn a_mode_the_first_account_forbids_is_not_gained_by_moving() {
-        let claude = Accounts::of(Provider::Claude);
-        let forbids = r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#;
-        let bypass = Some("bypassPermissions");
-        assert!(!claude.moves(bypass, Some(forbids), "{}"));
-        assert!(!claude.moves(bypass, Some("{}"), forbids));
-        assert!(claude.moves(Some("default"), Some(forbids), "{}"));
-    }
-
-    #[test]
-    fn a_claude_agent_keeps_the_hooks_that_can_refuse_a_tool() {
-        let claude = Accounts::of(Provider::Claude);
-        let refuses = r#"{"hooks":{"PreToolUse":[{"hooks":[]}]}}"#;
-        let tells = r#"{"hooks":{"Stop":[{"hooks":[]}]}}"#;
-        let mode = Some("default");
-        assert!(!claude.moves(mode, Some(refuses), "{}"));
-        assert!(claude.moves(mode, Some(refuses), refuses));
-        assert!(claude.moves(mode, Some(tells), "{}"));
-    }
-
-    /// A project's settings can approve edits where no account's do.
-    #[test]
-    fn a_project_can_approve_edits_for_an_agent_without_a_mode() {
-        let claude = Accounts::of(Provider::Claude);
-        let account = claude.with("{}");
-        let (unnamed, asks) = (claude.spec(None), claude.spec(Some("default")));
-        assert!(!settings_skip_asking(&unnamed, &account));
-        let settings = unnamed.target.directory.join(".claude");
-        std::fs::create_dir_all(&settings).unwrap();
-        std::fs::write(
-            settings.join("settings.json"),
-            r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
-        )
-        .unwrap();
-        assert!(settings_skip_asking(&unnamed, &account));
-        // The mode it was given overrides the project's.
-        assert!(!settings_skip_asking(&asks, &account));
-    }
-
-    #[test]
-    fn a_codex_agent_keeps_the_rules_and_hooks_that_can_refuse_a_command() {
-        let codex = Accounts::of(Provider::Codex);
-        let spec = codex.spec(Some("on-request/read-only"));
-        let with = |file: &str, text: &str| {
-            let account = codex.with("");
-            let file = home_directory(&account).unwrap().join(file);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, text).unwrap();
-            account
-        };
-        let plain = codex.with("");
-        for (file, text) in [
-            (
-                "rules/default.rules",
-                r#"prefix_rule(pattern=["rm"], decision="forbidden")"#,
-            ),
-            ("hooks.json", "{}"),
-        ] {
-            let refuses = with(file, text);
-            assert!(!codex.goes(&spec, Some(&refuses), &plain), "{file}");
-            assert!(codex.goes(&spec, Some(&refuses), &with(file, text)));
-            assert!(codex.goes(&spec, Some(&plain), &refuses));
-        }
-        let allows = with(
-            "rules/default.rules",
-            r#"prefix_rule(pattern=["ls"], decision="allow")"#,
+        codex.differ(
+            "never",
+            r#"sandbox_mode = "read-only""#,
+            r#"sandbox_mode = "danger-full-access""#,
         );
-        assert!(codex.goes(&spec, Some(&allows), &plain));
+        assert!(!codex.go("never", None, &codex.with("")));
     }
 
-    /// What a project brings applies once an account trusts it.
     #[test]
-    fn a_codex_project_that_brings_rules_needs_the_same_trust() {
-        let codex = Accounts::of(Provider::Codex);
-        let mode = Some("on-request/read-only");
-        let project = codex.directory.path().join("project");
-        let trusts = format!("[projects.{project:?}]\ntrust_level = \"trusted\"");
-        assert!(codex.moves(mode, Some(""), &trusts));
-        std::fs::create_dir_all(project.join(".codex/rules")).unwrap();
-        assert!(!codex.moves(mode, Some(""), &trusts));
-        assert!(codex.moves(mode, Some(&trusts), &trusts));
-    }
-
-    /// Strict review asks whatever the mode, so an agent whose mode stays the
-    /// same would still be asked less without it.
-    #[test]
-    fn an_antigravity_agent_keeps_what_its_accounts_settings_restrict() {
+    fn an_antigravity_agent_needs_the_same_permission_settings() {
         let antigravity = Accounts::of(Provider::Antigravity);
-        let strict = r#"{"toolPermission":"strict"}"#;
-        let sandbox = r#"{"enableTerminalSandbox":true}"#;
-        let denies = r#"{"permissions":{"deny":["command(rm)"]}}"#;
-        let denies_other = r#"{"permissions":{"deny":["command(ls)"]}}"#;
-        let strict_denies = r#"{"toolPermission":"strict","permissions":{"deny":["command(rm)"]}}"#;
-        for mode in [None, Some("default")] {
-            assert!(antigravity.moves(mode, Some(strict), strict));
-            assert!(antigravity.moves(mode, Some("{}"), strict));
-            assert!(antigravity.moves(mode, Some("{}"), denies));
-            assert!(antigravity.moves(mode, Some(denies), strict_denies));
-            for (before, after) in [
-                (strict, "{}"),
-                (sandbox, "{}"),
-                (denies, "{}"),
-                (denies, denies_other),
-                (strict_denies, strict),
-                (strict_denies, denies),
-                ("{}", r#"{"toolPermission":"proceed-in-sandbox"}"#),
-                ("{}", r#"{"toolPermission":"something-new"}"#),
-            ] {
-                assert!(
-                    !antigravity.moves(mode, Some(before), after),
-                    "{before} to {after}"
-                );
-            }
-            assert!(antigravity.moves(mode, None, "{}"));
-            assert!(!antigravity.moves(mode, None, r#"{"toolPermission":"proceed-in-sandbox"}"#));
+        for settings in [
+            r#"{"something-new":true}"#,
+            r#"{"toolPermission":"strict"}"#,
+            r#"{"permissions":{"deny":["command(rm)"]}}"#,
+        ] {
+            antigravity.differ("default", "{}", settings);
+            assert!(!antigravity.go("default", None, &antigravity.with(settings)));
         }
+        antigravity.differ(
+            "default",
+            r#"{"toolPermission":"proceed-in-sandbox"}"#,
+            r#"{"toolPermission":"proceed-in-sandbox","enableTerminalSandbox":true}"#,
+        );
+        antigravity.differ(
+            "default",
+            r#"{"toolPermission":"strict","permissions":{"deny":["command(rm)"]}}"#,
+            r#"{"toolPermission":"strict"}"#,
+        );
+        antigravity.differ_in("default", "config/hooks.json", "{}");
+        antigravity.agree(
+            "default",
+            r#"{"model":"a","colorScheme":"dark"}"#,
+            r#"{"model":"b"}"#,
+        );
+        // cagents installs its own plugin for each account.
+        let installed = antigravity.having(&[("config/plugins/cagents/hooks.json", "{}")]);
+        assert!(antigravity.go("default", Some(&antigravity.with("{}")), &installed));
+        assert!(antigravity.go("default", None, &installed));
+    }
+
+    /// Only a mode that approves nothing is safe without the old settings.
+    #[test]
+    fn a_removed_accounts_agent_goes_on_only_where_it_asks() {
+        for (provider, asks, acts) in [
+            (Provider::Claude, "default", "acceptEdits"),
+            (
+                Provider::Codex,
+                "on-request/read-only",
+                "on-request/workspace-write",
+            ),
+            (Provider::Antigravity, "default", "bypassPermissions"),
+        ] {
+            let accounts = Accounts::of(provider);
+            let plain = accounts.having(&[]);
+            assert!(accounts.go(asks, None, &plain), "{asks}");
+            assert!(!accounts.go(acts, None, &plain), "{acts}");
+        }
+    }
+
+    /// The main checkout's settings apply in its linked worktrees too.
+    #[test]
+    fn a_removed_accounts_agent_needs_a_project_without_settings() {
+        for (provider, mode, file, text) in [
+            (
+                Provider::Claude,
+                "default",
+                ".claude/settings.local.json",
+                r#"{"sandbox":{"enabled":true}}"#,
+            ),
+            (
+                Provider::Claude,
+                "default",
+                ".claude/settings.local.json",
+                r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+            ),
+            (
+                Provider::Codex,
+                "never/read-only",
+                ".codex/rules/project.rules",
+                r#"prefix_rule(pattern=["rm"], decision="allow")"#,
+            ),
+            (
+                Provider::Codex,
+                "on-request/read-only",
+                ".codex/config.toml",
+                r#"approvals_reviewer = "auto_review""#,
+            ),
+            (Provider::Antigravity, "default", ".agents/hooks.json", "{}"),
+        ] {
+            for place in ["repository", "worktree"] {
+                let accounts = Accounts::of(provider);
+                let plain = accounts.having(&[]);
+                assert!(accounts.go(mode, None, &plain));
+                accounts.write(Path::new(place).join(file), text);
+                assert!(!accounts.go(mode, None, &plain), "{place}/{file}");
+                // It applies to both accounts alike.
+                assert!(accounts.go(mode, Some(&plain), &accounts.having(&[])));
+            }
+        }
+    }
+
+    #[test]
+    fn a_mode_either_account_forbids_is_not_gained_by_moving() {
+        let claude = Accounts::of(Provider::Claude);
+        let bypass = "bypassPermissions";
+        let forbids = r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#;
+        claude.differ("default", "{}", forbids);
+        let (forbids, plain) = (claude.with(forbids), claude.with("{}"));
+        assert!(!claude.go(bypass, Some(&forbids), &plain));
+        assert!(!claude.go(bypass, Some(&plain), &forbids));
+        assert!(claude.go(bypass, Some(&plain), &claude.with("{}")));
+        claude.write(
+            "policy/claude/managed-settings.json",
+            r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+        );
+        assert!(!claude.go(bypass, Some(&plain), &claude.with("{}")));
+    }
+
+    /// Accounts often share a folder, which then needs no reading.
+    #[test]
+    fn accounts_that_share_their_files_are_the_same() {
+        let codex = Accounts::of(Provider::Codex);
+        let (one, other) = (codex.having(&[]), codex.having(&[]));
+        codex.write("shared/default.rules", "");
+        let shared = codex.directory.path().join("shared");
+        // It can't be read whole, for it leads nowhere.
+        std::os::unix::fs::symlink("nowhere", shared.join("broken.rules")).unwrap();
+        for account in [&one, &other] {
+            let home = account.home_directory(&|_| None).unwrap();
+            std::os::unix::fs::symlink(&shared, home.join("rules")).unwrap();
+        }
+        assert!(codex.go("on-request/read-only", Some(&one), &other));
+        assert!(!codex.go("on-request/read-only", Some(&one), &codex.having(&[])));
     }
 }
