@@ -540,6 +540,14 @@ fn a_choice_cut_short_leaves_the_conflict_and_can_be_undone() {
     let index = Index::new(&service);
     let saved = index.saved_discards(&worktree).unwrap().remove(0);
     assert!(saved.conflict);
+    // Deleting the worktree would take it away for good.
+    let going = index.discarded_files(&worktree).unwrap();
+    assert_eq!(going.len(), 1);
+    assert_eq!(going[0].path, path("file"));
+    assert_eq!(
+        fs::read(&going[0].copy).ok(),
+        before.1.clone().map(|it| it.0)
+    );
     let undone = index
         .restore_discarded(&worktree, None, &saved.recovery, &cancel())
         .unwrap();
@@ -592,6 +600,7 @@ fn a_submodules_conflict_changes_only_what_is_recorded() {
         String::from_utf8(git_output(&worktree, &["ls-files", "-s", "--", "module"])).unwrap(),
         format!("160000 {} 0\tmodule\n", commit("3"))
     );
+    assert!(index.discarded_files(&worktree).unwrap().is_empty());
     let undone = index
         .restore_discarded(&worktree, None, &recovery, &cancel())
         .unwrap();

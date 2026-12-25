@@ -4,13 +4,13 @@ use crate::{
     account::LiveReport,
     agent::{ActivityState, background::Background},
     device::DeviceEndpoint,
-    model::{HostSessionProof, TerminalId},
+    model::{DaemonRun, DaemonTurn, HostSessionProof, TerminalId},
     terminal_ipc::{
         self as ipc, ClientEnvelope, ClientRequest, FrameCodec, PROTOCOL_VERSION, ServerEnvelope,
         ServerMessage, ServerResponse,
         capabilities::Capabilities,
         client_session::{
-            DeadlineReader, DeadlineWriter, ReplyError, connect_until, validate_reply,
+            DeadlineReader, DeadlineWriter, Greeting, ReplyError, connect_until, validate_reply,
         },
         named::Operation as _,
     },
@@ -109,7 +109,8 @@ fn chat_stream(endpoint: DeviceEndpoint, intent: Intent) -> Result<ChatStream, S
 enum ChatStream {
     Proven {
         stream: UnixStream,
-        proof: HostSessionProof,
+        protocol: u16,
+        run: DaemonRun,
         capabilities: Capabilities,
     },
     Bare(UnixStream),
@@ -132,11 +133,13 @@ impl From<UnixStream> for ChatStream {
 
 impl From<crate::control::ControlClient> for ChatStream {
     fn from(client: crate::control::ControlClient) -> Self {
+        let protocol = client.protocol();
         let capabilities = client.capabilities();
-        let (stream, proof) = client.into_handshaken_stream();
+        let (stream, run) = client.into_handshaken_stream();
         Self::Proven {
             stream,
-            proof,
+            protocol,
+            run,
             capabilities,
         }
     }
@@ -681,6 +684,7 @@ struct InnerPayload {
     /// The stranded card this handle's daemon-prepared successor replaces.
     resumed_from: Option<Session>,
     proof: HostSessionProof,
+    turn: Option<DaemonTurn>,
     wire: Arc<Mutex<Wire>>,
     cancel: UnixStream,
     publication: Arc<Publications>,
@@ -1074,7 +1078,7 @@ fn write_request(
     };
     let hidden = visibility == Some(false);
     wire.write_frame(&ClientEnvelope {
-        version: PROTOCOL_VERSION,
+        version: wire.codec.protocol(),
         request_id: id,
         proof: Some(proof.clone()),
         request,
@@ -1157,7 +1161,7 @@ fn transmit_text_copy(
         .write(
             &mut DeadlineWriter { stream, deadline },
             &ClientEnvelope {
-                version: PROTOCOL_VERSION,
+                version: codec.protocol(),
                 request_id: id,
                 proof: Some(proof.clone()),
                 request,
@@ -1266,6 +1270,7 @@ impl ClientHandle {
                     upgrade_recovery: None,
                     resumed_from: None,
                     proof,
+                    turn: None,
                     wire: Arc::new(Mutex::new(Wire {
                         stream,
                         codec: FrameCodec::new(ipc::MAX_FRAME_BYTES),
@@ -2110,8 +2115,7 @@ impl ClientHandle {
         {
             return Err("Only an exact explicit history start can be retried".into());
         }
-        let retained_resume = session.native_continuity.is_retained_actor()
-            && session.launch.provider == crate::agent::Provider::Claude;
+        let retained_resume = session.native_continuity.is_retained_actor();
         let direct_acp_resume = session.launch.provider.speaks_acp() && session.terminal.is_none();
         if intent == Intent::Resume
             && (source.is_some()
@@ -2158,7 +2162,7 @@ impl ClientHandle {
             None => source.clone(),
         };
         let open_history = intent == Intent::OpenHistory;
-        let (mut stream, proof, capabilities) =
+        let (mut stream, DaemonRun { proof, turn }, capabilities) =
             chat_handshake(stream.into(), &mut codec, expected.as_ref(), intent).map_err(
                 |error| {
                     if unasked {
@@ -2205,7 +2209,7 @@ impl ClientHandle {
         let request = if open_history {
             AttachRequest::History(
                 ipc::named::NamedEnvelope::new(
-                    PROTOCOL_VERSION,
+                    codec.protocol(),
                     attach_request,
                     proof.clone(),
                     ipc::named::ChatOpenHistory::CAPABILITY,
@@ -2282,7 +2286,7 @@ impl ClientHandle {
                     wake.as_ref(),
                 )?
             } else {
-                resume_retained_claude(
+                resume_retained(
                     &mut stream,
                     &mut codec,
                     &mut attach_request,
@@ -2307,7 +2311,7 @@ impl ClientHandle {
                 .write(
                     &mut stream,
                     &ClientEnvelope {
-                        version: PROTOCOL_VERSION,
+                        version: codec.protocol(),
                         request_id,
                         proof: Some(proof.clone()),
                         request: prepare_resume_request(session.clone(), resume_origin, false),
@@ -2429,7 +2433,7 @@ impl ClientHandle {
             AttachRequest::Baseline(request) => codec.write(
                 &mut writer,
                 &ClientEnvelope {
-                    version: PROTOCOL_VERSION,
+                    version: codec.protocol(),
                     request_id: attach_request,
                     proof: Some(proof.clone()),
                     request: *request,
@@ -2487,7 +2491,7 @@ impl ClientHandle {
             let envelope: ServerEnvelope = frame
                 .map_err(|error| frame_read_error(error, CHAT_ATTACH_TIMEOUT))?
                 .ok_or("Daemon disconnected")?;
-            if envelope.version != PROTOCOL_VERSION {
+            if envelope.version != codec.protocol() {
                 #[cfg(feature = "ui")]
                 crate::daemon_health::incompatible_stream(
                     &stream,
@@ -2597,7 +2601,7 @@ impl ClientHandle {
                                     Instant::now() + CHAT_IO_TIMEOUT,
                                 ),
                                 &ClientEnvelope {
-                                    version: PROTOCOL_VERSION,
+                                    version: codec.protocol(),
                                     request_id: attach_request,
                                     proof: Some(proof.clone()),
                                     request: request.clone(),
@@ -2682,9 +2686,11 @@ impl ClientHandle {
         let mut reader_stream = stream.try_clone().map_err(|e| e.to_string())?;
         let cancel = stream.try_clone().map_err(|error| error.to_string())?;
         let body_requested = Arc::new(AtomicBool::new(true));
+        let mut requests = FrameCodec::new(ipc::MAX_CLIENT_FRAME_BYTES);
+        requests.speak(codec.protocol());
         let wire = Arc::new(Mutex::new(Wire {
             stream,
-            codec: FrameCodec::new(ipc::MAX_CLIENT_FRAME_BYTES),
+            codec: requests,
             body_requested: body_requested.clone(),
             announced: false,
             hidings: 0,
@@ -2738,6 +2744,7 @@ impl ClientHandle {
                 upgrade_recovery,
                 resumed_from,
                 proof: proof.clone(),
+                turn,
                 wire: wire.clone(),
                 cancel,
                 publication: publication.clone(),
@@ -2888,7 +2895,7 @@ impl ClientHandle {
                     // Only a search and a Stop are asked by name here, and
                     // whoever asked may have stopped waiting.
                     Ok(Some(ipc::named::Frame::Named(answer))) => {
-                        if answer.version != PROTOCOL_VERSION || answer.proof != proof { break "Chat daemon identity/version changed; refusing replacement".into(); }
+                        if answer.version != codec.protocol() || answer.proof != proof { break "Chat daemon identity/version changed; refusing replacement".into(); }
                         if let Some(reply) = find_pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&answer.request_id) {
                             let found = answer.decode_payload::<ipc::named::ChatFindReply>();
                             let _ = reply.try_send(found.map(|found| found.0).map_err(|error| error.to_string()));
@@ -2902,7 +2909,7 @@ impl ClientHandle {
                     Err(error) => break format!("Chat daemon frame failed: {error}"),
                 };
                 if !body_requested.load(Ordering::Acquire) { codec.release_spare(); }
-                if envelope.version != PROTOCOL_VERSION || envelope.proof != proof { break "Chat daemon identity/version changed; refusing replacement".into(); }
+                if envelope.version != codec.protocol() || envelope.proof != proof { break "Chat daemon identity/version changed; refusing replacement".into(); }
                 if queue_read.as_ref().is_some_and(|read| Some(read.request) == envelope.request_id) {
                     let read = queue_read.take().expect("checked correlated queue reply");
                     match read.accept(&wire, &proof, &next, envelope.message, wake.as_ref()) {
@@ -3423,6 +3430,13 @@ impl ClientHandle {
     pub fn proof(&self) -> Option<HostSessionProof> {
         Some(self.inner.proof.clone())
     }
+    /// Which run of the daemon this connection is to.
+    pub fn run(&self) -> DaemonRun {
+        DaemonRun {
+            proof: self.inner.proof.clone(),
+            turn: self.inner.turn,
+        }
+    }
     fn lock_pending_reply<'a, T>(
         &self,
         replies: &'a Mutex<BTreeMap<u64, T>>,
@@ -3644,15 +3658,15 @@ impl ClientHandle {
             id,
             answer,
         };
+        let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
         let frame = ipc::named::NamedEnvelope::new(
-            PROTOCOL_VERSION,
+            wire.codec.protocol(),
             id,
             self.inner.proof.clone(),
             ipc::named::ChatFind::CAPABILITY,
             ipc::named::ChatFind(request.clone()),
         )
         .map_err(|error| error.to_string())?;
-        let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
         // The daemon refuses a search of a chat it takes to be hidden, and
         // the visibility worker may not have told it otherwise yet.
         if !wire.announced && self.inner.visible.load(Ordering::Acquire) {
@@ -3817,8 +3831,9 @@ impl ClientHandle {
                 .map(|()| false);
         }
         self.await_reply(Some(place), false, false, |id| {
+            let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
             let frame = ipc::named::NamedEnvelope::new(
-                PROTOCOL_VERSION,
+                wire.codec.protocol(),
                 id,
                 self.inner.proof.clone(),
                 ipc::named::ChatStop::CAPABILITY,
@@ -3828,7 +3843,6 @@ impl ClientHandle {
                 },
             )
             .map_err(|error| error.to_string())?;
-            let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
             wire.write_frame(&frame.wire())
                 .map_err(|error| error.to_string())
         })

@@ -567,6 +567,26 @@ fn one_session_at_a_time_sets_a_pages_emulation() {
 }
 
 #[test]
+fn a_refused_command_leaves_a_pages_emulation_to_others() {
+    let mut world = World::new();
+    let agent = world.agent(world.own);
+    world.attach(&agent, 1, OWN_PAGE, "S1");
+    world.attach(&agent, 2, OWN_PAGE, "S2");
+    let resize = |id: i64, session: &str| {
+        json!({"id": id, "sessionId": session, "method": "Emulation.setDeviceMetricsOverride",
+            "params": {"width": 800, "height": 600, "deviceScaleFactor": 1, "mobile": false}})
+    };
+    // The window is behind, so the first is never sent.
+    assert!(world.waiting.take(RELAY_AGENT_MESSAGES, RELAY_QUEUE));
+    world.send(&agent, resize(3, "S1"));
+    assert_eq!(error_message(&answer(&received(&agent), 3)), BUSY);
+    world.waiting.give(RELAY_AGENT_MESSAGES);
+
+    world.send(&agent, resize(4, "S2"));
+    world.expect_call("Emulation.setDeviceMetricsOverride");
+}
+
+#[test]
 fn a_root_auto_attach_attaches_only_the_agents_pages() {
     let mut world = World::new();
     let agent = world.agent(world.own);
@@ -962,6 +982,28 @@ fn a_relay_that_ends_takes_its_targets_and_a_new_one_shows_them_once() {
 }
 
 #[test]
+fn a_command_too_large_for_the_relay_is_refused_and_the_relay_goes_on() {
+    let mut world = World::new();
+    let own = world.own;
+    let agent = world.agent(own);
+    world.attach(&agent, 1, OWN_PAGE, "S1");
+    world.calls();
+    world.send(
+        &agent,
+        json!({"id": 2, "sessionId": "S1", "method": "Runtime.evaluate", "params": {
+            "expression": "x".repeat(devtools::MAX_FRAME),
+        }}),
+    );
+    assert_eq!(error_message(&answer(&received(&agent), 2)), TOO_LARGE);
+    assert!(world.calls().is_empty(), "the window is sent none of it");
+    world.send(
+        &agent,
+        json!({"id": 3, "sessionId": "S1", "method": "Runtime.evaluate", "params": {}}),
+    );
+    world.expect_call("Runtime.evaluate");
+}
+
+#[test]
 fn agents_filling_the_relay_are_refused_and_the_relay_keeps_room_for_the_hub() {
     let ended = Arc::new(AtomicBool::new(false));
     let mut world = World::with_relay(RELAY_QUEUE, ended.clone());
@@ -1012,6 +1054,36 @@ fn agents_filling_the_relay_are_refused_and_the_relay_keeps_room_for_the_hub() {
         .count();
     assert_eq!(detached, agents.len());
     assert!(!ended.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_take_over_detaches_agents_whose_commands_fill_the_relays_bytes() {
+    let ended = Arc::new(AtomicBool::new(false));
+    let mut world = World::with_relay(1024, ended.clone());
+    let agent = world.agent(world.own);
+    world.attach(&agent, 1, OWN_PAGE, "S1");
+    let queued = world.hub.relays[&world.relay].link.queued.clone();
+    let fill = |limit: usize| {
+        let held = queued.0.load(Ordering::Acquire);
+        assert!(queued.take(limit - held, limit));
+    };
+    fill(RELAY_BYTES);
+    world.send(
+        &agent,
+        json!({"id": 2, "sessionId": "S1", "method": "Runtime.evaluate", "params": {}}),
+    );
+    assert_eq!(error_message(&answer(&received(&agent), 2)), BUSY);
+
+    world.hub.taken_over(world.own_pane);
+    world.expect_call("Target.detachFromTarget");
+    assert!(!ended.load(Ordering::Acquire), "the relay goes on");
+
+    // A window that reads not even those loses its relay, which ends its
+    // sessions too.
+    fill(RELAY_BYTES + RELAY_RESERVE);
+    let relay = world.hub.relays.get_mut(&world.relay).unwrap();
+    assert!(!relay.call_value(Call::Ignored, "Browser.getVersion", json!({}), None));
+    assert!(ended.load(Ordering::Acquire));
 }
 
 #[test]

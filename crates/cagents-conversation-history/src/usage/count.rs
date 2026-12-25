@@ -20,7 +20,7 @@ const PROGRESS_MS: i64 = 1_000;
 pub struct Sweep<'a> {
     pub roots: &'a [Root],
     /// The running conversations whose cost is reported as their turns end,
-    /// by session, each with when it was first seen running. What they use is
+    /// by session, each with from when it is known to run. What they use is
     /// counted a turn at a time, together with its cost.
     pub running: HashMap<String, i64>,
     pub now_ms: i64,

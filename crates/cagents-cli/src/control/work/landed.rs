@@ -46,6 +46,51 @@ struct Unremoved {
     ends: bool,
 }
 
+/// How a completed removal was invoked, so its follow-up commands name the
+/// same program and project.
+#[derive(Clone, Copy)]
+struct Ran<'a> {
+    program: &'a str,
+    project: Option<&'a str>,
+}
+
+/// Why a worktree whose pull request merged was not placed in `Landed`
+/// and stays instead of being cleared.
+fn merged_stay_reason(item: &Item, shell: Option<&Path>, path: &Path) -> String {
+    let mut reasons = Vec::new();
+    if item
+        .pull_request
+        .as_ref()
+        .is_some_and(|pull_request| !pull_request.contains_local_head)
+    {
+        reasons.push("it has commits beyond its merged pull request".to_owned());
+    }
+    match &item.dirty {
+        Some(dirty) if dirty.paths > 0 => {
+            reasons.push("it has uncommitted changes".to_owned());
+        }
+        None => {
+            reasons.push(match &item.error {
+                Some(error) => format!(
+                    "its changes could not be read: {}",
+                    super::super::format::home_shortened(error)
+                ),
+                None => "its changes could not be read".to_owned(),
+            });
+        }
+        Some(_) => {}
+    }
+    if !item.sessions.is_empty() {
+        reasons.push("a terminal or chat is open there".to_owned());
+    } else if shell.is_some_and(|directory| directory.starts_with(path)) {
+        reasons.push("this shell is inside it".to_owned());
+    }
+    if reasons.is_empty() {
+        return format!("its card is in {}", item.column.label());
+    }
+    reasons.join("; ")
+}
+
 /// The landed worktrees among `items` that the daemon is asked about, the
 /// rest of the landed ones with why they stay. `shell` is this command's own
 /// working directory, which would refuse the removal of a worktree it is in.
@@ -56,10 +101,25 @@ fn candidates(items: Vec<Item>, shell: Option<&Path>) -> (Vec<(Item, String)>, V
         let Some(worktree) = &item.worktree else {
             continue;
         };
-        if item.column != Column::Landed || worktree.primary {
+        if worktree.primary {
             continue;
         }
         let path = &worktree.path;
+        if item.column != Column::Landed {
+            let merged = !item.pinned
+                && item
+                    .pull_request
+                    .as_ref()
+                    .is_some_and(|pull_request| pull_request.state == PullRequestState::Merged);
+            if merged {
+                kept.push(Kept {
+                    item: item.label(),
+                    path: path.clone(),
+                    reason: merged_stay_reason(&item, shell, path),
+                });
+            }
+            continue;
+        }
         let reason = if !item.sessions.is_empty() {
             "a terminal or chat is open there"
         } else if shell.is_some_and(|directory| directory.starts_with(path)) {
@@ -145,18 +205,29 @@ fn clear(
     cleared
 }
 
+/// Fetches the project's remotes first when `fetch` is asked, then reads the
+/// Work board (asking for a fresh scan and forge poll after fetching).
+fn prepare_board<D>(
+    daemon: &mut D,
+    fetch: bool,
+    fetch_remotes: impl FnOnce(&mut D) -> Result<(), AppError>,
+    read_board: impl FnOnce(&mut D, bool) -> Result<Board, AppError>,
+) -> Result<Board, AppError> {
+    if fetch {
+        fetch_remotes(daemon)?;
+    }
+    read_board(daemon, fetch)
+}
+
 pub(super) fn remove(
     arguments: RemoveArgs,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    // The daemon would refuse each removal, after minutes of checking them.
-    if arguments.yes && context.hosted_agent() {
-        return Err(AppError::new(
-            "work_removal_user_only",
-            "Only the person can remove worktrees. Run this with --dry-run and tell them what it would clear",
-        ));
-    }
-    let mut daemon = Daemon::connect(context, false)?;
+    let mut daemon = Daemon::connect_to_remove(&arguments, context)?;
+    let named = arguments
+        .project
+        .as_ref()
+        .map(|project| project.display().to_string());
     let scope = match daemon.scope(arguments.project)? {
         Scope::All => {
             return Err(AppError::new(
@@ -166,15 +237,28 @@ pub(super) fn remove(
         }
         scope => scope,
     };
-    let request = Request::Board {
-        scope: scope.clone(),
-        fresh: false,
-    };
-    let Response::Board(board) = daemon.send(request, BOARD_TIMEOUT)? else {
-        return Err(AppError::new("work", "Unexpected Work board response"));
-    };
     // Progress is for a person waiting; with --json, only errors are said.
     let progress = super::super::human_output();
+    let board = prepare_board(
+        &mut daemon,
+        arguments.fetch,
+        |daemon| daemon.fetch_work(&scope, progress),
+        |daemon, fresh| {
+            let request = Request::Board {
+                scope: scope.clone(),
+                fresh,
+            };
+            let timeout = if fresh {
+                FRESH_BOARD_TIMEOUT
+            } else {
+                BOARD_TIMEOUT
+            };
+            let Response::Board(board) = daemon.send(request, timeout)? else {
+                return Err(AppError::new("work", "Unexpected Work board response"));
+            };
+            Ok(board)
+        },
+    )?;
     let sorted = sort(
         board.items,
         local_directory().as_deref(),
@@ -214,9 +298,23 @@ pub(super) fn remove(
                 super::super::format::plain(&plan.item)
             );
         }
-        remove_planned(plan, scope.clone(), arguments.delete_branch, context)
+        remove_planned(
+            plan,
+            scope.clone(),
+            named.as_deref(),
+            arguments.delete_branch,
+            context,
+        )
     });
-    let output = output(&sorted, &cleared, Some(&program), progress);
+    let output = output(
+        &sorted,
+        &cleared,
+        Some(Ran {
+            program: &program,
+            project: named.as_deref(),
+        }),
+        progress,
+    );
     if cleared.failed.is_empty() {
         return Ok(output);
     }
@@ -227,6 +325,29 @@ pub(super) fn remove(
 }
 
 impl Daemon {
+    fn fetch_work(&mut self, scope: &Scope, progress: bool) -> Result<(), AppError> {
+        if !self
+            .client
+            .supports(cagents::terminal_ipc::capabilities::Capability::WorkFetch)
+        {
+            return Err(AppError::new(
+                "unsupported",
+                older_service("The running background service is older than this command."),
+            ));
+        }
+        if progress {
+            eprintln!("Fetching remotes...");
+        }
+        match self.client.work_fetch(scope.clone(), PLAN_TIMEOUT) {
+            Ok(Some(())) => Ok(()),
+            Ok(None) => Err(AppError::new(
+                "unsupported",
+                older_service("The running background service is older than this command."),
+            )),
+            Err(error) => Err(protocol_error(error)),
+        }
+    }
+
     fn plan_clearing(
         &mut self,
         scope: &Scope,
@@ -241,7 +362,7 @@ impl Daemon {
             Ok(Some(plan)) => Ok(plan),
             Ok(None) => Err(Unplanned::Failed(AppError::new(
                 "unsupported",
-                "The running background service is older than this command. Restart cagents to update it",
+                older_service("The running background service is older than this command."),
             ))),
             Err(ControlError::Remote { code, message, .. }) if of_one_worktree(code) => {
                 Err(Unplanned::Stays(message))
@@ -272,6 +393,7 @@ fn removal(plan: &RemovalPlan, scope: Scope, delete_branch: bool) -> Option<Remo
 fn remove_planned(
     plan: &RemovalPlan,
     scope: Scope,
+    project: Option<&str>,
     delete_branch: bool,
     context: &ServiceRequestContext,
 ) -> Result<Removed, Unremoved> {
@@ -290,7 +412,7 @@ fn remove_planned(
             true,
             AppError::new("work", "Unexpected Work board response"),
         )),
-        Err(error) => Err(failed(ends(&error), unanswered(error))),
+        Err(error) => Err(failed(ends(&error), unanswered(error, project))),
     }
 }
 
@@ -311,7 +433,12 @@ fn of_one_worktree(code: ProtocolErrorCode) -> bool {
 
 /// The plan, or with `ran`, what the removal did. `explained` says that the
 /// plan was already shown.
-fn output(sorted: &Sorted, cleared: &Cleared, ran: Option<&str>, explained: bool) -> CommandOutput {
+fn output(
+    sorted: &Sorted,
+    cleared: &Cleared,
+    ran: Option<Ran<'_>>,
+    explained: bool,
+) -> CommandOutput {
     CommandOutput {
         command: "work.rm",
         data: json!({
@@ -322,7 +449,7 @@ fn output(sorted: &Sorted, cleared: &Cleared, ran: Option<&str>, explained: bool
             "untried": cleared.untried,
         }),
         human: match ran {
-            Some(program) => cleared_human(sorted, cleared, program, explained),
+            Some(ran) => cleared_human(sorted, cleared, ran, explained),
             None => sorted_human(sorted),
         },
     }
@@ -381,7 +508,9 @@ fn kept_human(heading: &str, kept: &[Kept]) -> Option<String> {
     })
 }
 
-fn cleared_human(sorted: &Sorted, cleared: &Cleared, program: &str, explained: bool) -> String {
+fn cleared_human(sorted: &Sorted, cleared: &Cleared, ran: Ran<'_>, explained: bool) -> String {
+    let program = ran.program;
+    let project = ran.project.map(format_project).unwrap_or_default();
     let branches = cleared
         .removed
         .iter()
@@ -418,7 +547,7 @@ fn cleared_human(sorted: &Sorted, cleared: &Cleared, program: &str, explained: b
         .count();
     if saved > 0 {
         sections.push(format!(
-            "Commits that {} had moved away from are kept. `{program} work snapshots` lists where.",
+            "Commits that {} had moved away from are kept. `{program} work snapshots{project}` lists where.",
             worktrees(saved)
         ));
     }
@@ -429,7 +558,7 @@ fn cleared_human(sorted: &Sorted, cleared: &Cleared, program: &str, explained: b
             more => format!("\n{more} more weren't tried."),
         };
         sections.push(format!(
-            "{failed}{untried}\nRun `{program} work rm --landed --dry-run` to see what is left."
+            "{failed}{untried}\nRun `{program} work rm --landed{project} --dry-run` to see what is left."
         ));
     }
     if !sorted.kept.is_empty() {

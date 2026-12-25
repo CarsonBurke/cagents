@@ -1518,6 +1518,41 @@ fn a_device_is_known_once_it_has_connected_and_can_again() {
     );
 }
 
+/// A name more for the same device is no other computer to update, and one the
+/// person keeps apart says so.
+#[cfg(feature = "host")]
+#[test]
+fn a_device_is_updated_together_with_this_computer_unless_it_says_otherwise() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let id = |number: u128| uuid::Uuid::from_u128(number).to_string();
+    let devices = serde_json::json!([
+        {"name": "desk", "host": "desk.lan", "device_id": id(1)},
+        {"name": "desk-vpn", "host": "10.0.0.2", "device_id": id(1)},
+        {"name": "server", "host": "server.lan", "update_together": false},
+        {"name": "shared", "host": "shared.lan", "device_id": id(2)},
+        {"name": "shared-vpn", "host": "10.0.0.3", "device_id": id(2), "update_together": false},
+        {"name": "nas-relay", "carrier": {"kind": "relay"}, "device_id": id(3), "update_together": false},
+        {"name": "nas", "host": "nas.lan", "device_id": id(3)},
+        {"name": "mac", "host": "mac.lan", "update_together": true},
+        {"name": "later", "host": "-oProxyCommand=true"},
+    ]);
+    fs::write(&path, serde_json::json!({ "devices": devices }).to_string()).unwrap();
+    let linked = linked_from_path(&path).unwrap();
+    let linked: Vec<_> = linked
+        .iter()
+        .map(|linked| (linked.device.name.as_str(), linked.together))
+        .collect();
+    let expected = [
+        ("desk", true),
+        ("server", false),
+        ("shared", false),
+        ("nas", false),
+        ("mac", true),
+    ];
+    assert_eq!(linked, expected);
+}
+
 #[test]
 fn only_another_carrier_can_leave_out_the_host() {
     let directory = tempfile::tempdir().unwrap();
@@ -2901,7 +2936,7 @@ fn ssh_stdio_distinguishes_write_eof_from_an_abandoned_reply_path() {
             // SSH stdin EOF must reach the daemon without closing its
             // ability to reply or ending the bridge.
             drop(ssh_input.take());
-            assert_eq!(daemon.read(&mut [0]).unwrap(), 0);
+            assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
             daemon.write_all(b"waiting").unwrap();
             assert!(
                 crate::descriptor::wait_for_activity(
@@ -2925,7 +2960,7 @@ fn ssh_stdio_distinguishes_write_eof_from_an_abandoned_reply_path() {
             .unwrap();
         worker.join().unwrap();
         if !half_close {
-            assert_eq!(daemon.read(&mut [0]).unwrap(), 0);
+            assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
         }
         assert!(daemon.write_all(b"late response").is_err());
     }
@@ -2968,7 +3003,7 @@ fn ssh_forwarding_drop_reaps_child_and_unblocks_pipe_workers() {
     drop(forwarding);
     assert!(start.elapsed() < Duration::from_secs(2));
     use std::io::Read;
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_eq!(client.read_to_end(&mut Vec::new()).unwrap(), 0);
     // SAFETY: this exact child PID is queried without waiting or sending a
     // signal. ECHILD proves the guard has already reaped it.
     assert_eq!(
@@ -3039,10 +3074,22 @@ fn streams_multiplex_over_a_private_master_and_spill_to_the_next() {
             .collect::<Vec<_>>()
     };
     let plain = arguments(None);
-    assert!(!plain.iter().any(|argument| argument.contains("Control")));
+    // On its own it adds only that it never becomes the user's master.
+    let shared = plain.len() - 5;
+    assert!(
+        !plain[..shared]
+            .iter()
+            .any(|argument| argument.contains("Control"))
+    );
     assert_eq!(
-        plain[plain.len() - 3..],
-        ["--", "user@build-host", "'/home/a b/cagents' daemon bridge"]
+        plain[shared..],
+        [
+            "-o",
+            "ControlMaster=no",
+            "--",
+            "user@build-host",
+            "'/home/a b/cagents' daemon bridge"
+        ]
     );
     let directory = Path::new("/run/user/1000/cagents/device-0123456789ab");
     let control = control_path(directory, 0).unwrap();
@@ -3054,7 +3101,7 @@ fn streams_multiplex_over_a_private_master_and_spill_to_the_next() {
         plain[plain.len() - 3..]
     );
     assert_eq!(
-        multiplexed[plain.len() - 3..multiplexed.len() - 3],
+        multiplexed[shared..multiplexed.len() - 3],
         [
             "-o",
             "ControlMaster=auto",
@@ -3082,8 +3129,8 @@ fn streams_multiplex_over_a_private_master_and_spill_to_the_next() {
 /// A multiplexed session's SSH joins the master shared for its
 /// destination; only a session that leads may become that master, in a
 /// scope of its own, and the master it starts always ends a bounded time
-/// after its last session. A session on its own adds no control options,
-/// so the user's own apply. No command built here ever lets a master
+/// after its last session. A session on its own may ride the user's own
+/// master and never becomes it. No command built here ever lets a master
 /// persist without a bound.
 #[test]
 fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
@@ -3113,7 +3160,7 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
     };
     let lead = Route::Lead(master.clone());
     assert_eq!(
-        session_ssh(&lead).get_program(),
+        session_ssh(&lead, None).get_program(),
         if cfg!(target_os = "linux") {
             "systemd-run"
         } else {
@@ -3123,7 +3170,7 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
     if cfg!(target_os = "linux") {
         // The scope comes from the user's own manager, whatever runtime
         // directory this process has; SSH in it gets this process's back.
-        let scope = session_ssh(&lead);
+        let scope = session_ssh(&lead, None);
         let environment = scope.get_envs().collect::<Vec<_>>();
         let manager = crate::user_runtime::user_manager_runtime();
         assert!(environment.contains(&(
@@ -3146,7 +3193,7 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
         added[2..].to_vec()
     };
     assert_eq!(
-        options(session_ssh(&lead)),
+        options(session_ssh(&lead, None)),
         [
             "-o",
             "ControlMaster=auto",
@@ -3162,7 +3209,7 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
     // A session that joins rides a master that listens, and never starts
     // one.
     assert_eq!(
-        options(session_ssh(&Route::Join(master.clone()))),
+        options(session_ssh(&Route::Join(master.clone()), None)),
         [
             "-o",
             "ControlMaster=no",
@@ -3170,7 +3217,11 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
             "ControlPath=/run/user/1000/cagents/ssh/0123456789ab-2"
         ]
     );
-    assert!(options(session_ssh(&Route::Alone)).is_empty());
+    let alone = ["-o", "ControlMaster=no"];
+    assert_eq!(options(session_ssh(&Route::Alone, None)), alone);
+    for command in [ssh(None), lone_ssh()] {
+        assert_eq!(arguments(command)[plain.len()..], alone);
+    }
     assert!(!plain.iter().any(|argument| argument.contains("Control")));
 
     let persist = |command: Command| {
@@ -3187,9 +3238,9 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
     };
     let control = master.control.as_str();
     for command in [
-        session_ssh(&lead),
-        session_ssh(&Route::Join(master.clone())),
-        session_ssh(&Route::Alone),
+        session_ssh(&lead, None),
+        session_ssh(&Route::Join(master.clone()), None),
+        session_ssh(&Route::Alone, None),
         ssh(Some(control)),
         ssh(None),
     ] {
@@ -3198,6 +3249,142 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
             "a master must end within minutes of its last session"
         );
     }
+}
+
+#[test]
+fn session_ssh_emits_single_connect_timeout_with_override() {
+    let connect_timeouts = |command: Command| {
+        command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap().to_owned())
+            .filter(|arg| arg.starts_with("ConnectTimeout="))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        connect_timeouts(session_ssh(&shared_ssh::Route::Alone, None)),
+        [format!("ConnectTimeout={}", CONNECT_TIMEOUT.as_secs())]
+    );
+    assert_eq!(
+        connect_timeouts(session_ssh(
+            &shared_ssh::Route::Alone,
+            Some(Duration::from_secs(13))
+        )),
+        ["ConnectTimeout=13"]
+    );
+    assert_eq!(
+        connect_timeouts(session_ssh(&shared_ssh::Route::Alone, Some(Duration::ZERO))),
+        ["ConnectTimeout=1"]
+    );
+    assert_eq!(
+        connect_timeouts(session_ssh(
+            &shared_ssh::Route::Alone,
+            Some(Duration::from_millis(500))
+        )),
+        ["ConnectTimeout=1"]
+    );
+}
+
+#[test]
+fn prepared_client_matches_exact_socket_and_authority_is_take_once_and_clears_on_close() {
+    use crate::{
+        agent_execution::Authority,
+        control::ControlClient,
+        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+        terminal_ipc::{
+            ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+            ServerResponse, read_frame, write_frame,
+        },
+    };
+
+    let make_client = || {
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let worker = thread::spawn(move || {
+            let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+            assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+            let proof = HostSessionProof {
+                host_session_id: HostSessionId::new("prepared-client-fixture"),
+                boot_id: BootId::new("fixture-boot"),
+                host_incarnation: HostIncarnation::new("fixture-incarnation"),
+            };
+            write_frame(
+                &mut peer,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(hello.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof,
+                            resumed: vec![],
+                        },
+                    },
+                },
+            )
+            .unwrap();
+            // Wait until the client closes its end.
+            assert!(read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none());
+        });
+        let client = ControlClient::from_stream(client_stream).unwrap();
+        (client, worker)
+    };
+
+    let context = ConnectionContext::new(Device {
+        name: "studio".into(),
+        host: "studio".into(),
+        executable: default_executable(),
+    });
+    let socket = PathBuf::from("/tmp/prepared-client-a.sock");
+    let other_socket = PathBuf::from("/tmp/prepared-client-b.sock");
+    let session_a = Authority::session("session-a".into());
+    let session_b = Authority::session("session-b".into());
+
+    let (client, worker) = make_client();
+    context.stash_prepared_client(socket.clone(), session_a.clone(), client);
+
+    // Mismatched socket or authority returns None and keeps the stashed client.
+    assert!(
+        context
+            .take_prepared_client(&other_socket, &session_a)
+            .is_none()
+    );
+    assert!(context.take_prepared_client(&socket, &session_b).is_none());
+    assert!(
+        context
+            .take_prepared_client(&socket, &Authority::default())
+            .is_none()
+    );
+
+    // Exact match returns Some once, then None on a second take.
+    let taken = context.take_prepared_client(&socket, &session_a);
+    assert!(taken.is_some());
+    assert!(context.take_prepared_client(&socket, &session_a).is_none());
+    drop(taken);
+    worker.join().unwrap();
+
+    // Closing the context (as Cleanup::drop does) drops any stashed client and
+    // refuses further stashing.
+    let (client, worker) = make_client();
+    context.stash_prepared_client(socket.clone(), Authority::default(), client);
+    context.close();
+    worker.join().unwrap();
+    assert!(
+        context
+            .take_prepared_client(&socket, &Authority::default())
+            .is_none()
+    );
+
+    let (client, worker) = make_client();
+    context.stash_prepared_client(socket.clone(), Authority::default(), client);
+    worker.join().unwrap();
+    assert!(
+        context
+            .take_prepared_client(&socket, &Authority::default())
+            .is_none()
+    );
 }
 #[test]
 fn default_remote_bridge_finds_the_installed_link_after_path() {

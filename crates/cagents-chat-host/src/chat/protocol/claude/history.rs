@@ -37,14 +37,15 @@ impl History {
         self.handed.0 += links;
         self.handed.1 += items;
         let (links, items) = self.handed;
-        if self.offset == 0 {
+        let left = self.offset + self.ending.as_ref().map_or(0, |ending| ending.links_before);
+        if left == 0 {
             0
         } else if links == 0 {
-            self.offset as u64
+            left as u64
         } else {
             // A link left is history that exists, however few items it is
             // estimated to hold.
-            ((self.offset as f64 * items as f64 / links as f64).round() as u64).max(1)
+            ((left as f64 * items as f64 / links as f64).round() as u64).max(1)
         }
     }
     /// The account configuration and resolved directory whose transcript a
@@ -83,6 +84,11 @@ impl History {
     /// opened, without reading any of it.
     pub(super) fn confirm(config: &Path, cwd: &Path, id: &str) -> Result<(), HistoryUnavailable> {
         Self::transcript(config, cwd, id).map(drop)
+    }
+
+    pub(super) fn length(config: &Path, cwd: &Path, id: &str) -> Option<u64> {
+        let (_, file) = Self::transcript(config, cwd, id).ok()?;
+        file.metadata().ok().map(|metadata| metadata.len())
     }
 
     fn transcript(
@@ -278,6 +284,67 @@ impl History {
         }
     }
 
+    /// Whether `error` refused a page only because the transcript before the
+    /// indexed end is to be read first.
+    pub(super) fn goes_on_after(&self, error: &str) -> bool {
+        error == BEFORE_ENDING && self.ending.as_ref().is_some_and(|ending| ending.goes_on)
+    }
+
+    /// The whole transcript, as it was when its end was indexed, and the place
+    /// in its chain where the pages handed over so far begin.
+    pub(super) fn index_rest(
+        &self,
+        saved_root: Option<&Path>,
+    ) -> Result<(Self, usize), super::super::SetupError> {
+        let ending = self
+            .ending
+            .as_ref()
+            .ok_or("The Claude transcript is already indexed whole")?;
+        let stops = saved_root
+            .and_then(|root| stop_markers::load(root, &self.session_id).ok())
+            .unwrap_or_default();
+        let mut whole = Self::index_through(
+            self.file
+                .try_clone()
+                .map_err(|error| super::super::SetupError::Unavailable(error.to_string()))?,
+            &self.session_id,
+            TOOL_REF_BYTES,
+            TOOL_REFS,
+            stops,
+            &stopped_by_updates(saved_root),
+            Some(ending.end),
+        )?;
+        // A record keeps its place in the file, where its ID can be there twice.
+        let shown = &self.chain[self.offset..];
+        let marks = shown
+            .iter()
+            .take_while(|link| link.offset().is_none())
+            .count();
+        // All of the transcript can leave out a record that its end shows, as
+        // a queued message that turns out to have been taken before the end.
+        // The pages then go on from the next one there is.
+        let at = shown.get(marks).and_then(Link::offset).and_then(|shown| {
+            let place = |joins: &dyn Fn(u64) -> bool| {
+                whole
+                    .chain
+                    .iter()
+                    .position(|link| link.offset().is_some_and(joins))
+            };
+            place(&|offset| offset == shown).or_else(|| place(&|offset| offset >= shown))
+        });
+        let Some(at) = at else {
+            return Err("Earlier messages can't be joined to the ones shown".into());
+        };
+        let marked = whole.chain[..at]
+            .iter()
+            .rev()
+            .take(marks)
+            .take_while(|link| link.offset().is_none())
+            .count();
+        whole.subagent_dir.clone_from(&self.subagent_dir);
+        Ok((whole, at - marked))
+    }
+
     /// Whether the record at `offset` is about a tool call made before the
     /// indexed end, or of a message that can have begun there.
     fn reaches_before_ending(&self, offset: u64, frame: &Value) -> bool {
@@ -328,6 +395,40 @@ impl History {
         through: Option<u64>,
         ending: bool,
     ) -> Result<Self, Unindexed> {
+        #[cfg(test)]
+        if history_scan::READS.get() == history_scan::Reads::Both {
+            use history_scan::{READS, Reads, assert_same};
+            let version = |file: &File| {
+                file.metadata()
+                    .and_then(|now| Ok((now.len(), now.modified()?)))
+            };
+            let index = |reads| {
+                READS.set(reads);
+                let index = Self::index_from(
+                    file.try_clone().expect("a file open in a test"),
+                    id,
+                    tool_bytes_limit,
+                    tool_count_limit,
+                    stops.clone(),
+                    stopped_by_updates,
+                    from,
+                    through,
+                    ending,
+                );
+                READS.set(Reads::Both);
+                index
+            };
+            let before = version(&file).ok();
+            let (kept, whole) = (index(Reads::Kept), index(Reads::Whole));
+            // Another thread of the test may write to it meanwhile.
+            if before.is_some() && before == version(&file).ok() {
+                assert_eq!(kept.is_ok(), whole.is_ok(), "one way of reading fails");
+                if let (Ok(kept), Ok(whole)) = (&kept, &whole) {
+                    assert_same(kept, whole);
+                }
+            }
+            return kept;
+        }
         use std::io::BufRead as _;
         let read_started = SystemTime::now();
         let metadata = file
@@ -1143,7 +1244,13 @@ impl History {
             handed: (0, 0),
         };
         if ending && from > 0 {
+            let end = history.tail.as_ref().map_or(end, |tail| tail.at);
+            let indexed = end.saturating_sub(from).max(1);
+            let links_before = history.chain.len() as f64 * from as f64 / indexed as f64;
             history.ending = Some(Ending {
+                end,
+                links_before: links_before as usize,
+                goes_on: false,
                 calls: nodes
                     .values()
                     .flat_map(|node| &node.tool_refs)

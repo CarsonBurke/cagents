@@ -221,6 +221,7 @@ mod service {
             // function shows the user as the shutdown result.
             .env_remove(instance::UI_LAUNCH_HANDSHAKE_ENV)
             .env_remove(instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
+            .env(instance::UI_LAUNCH_FROM_APP_ENV, "1")
             .process_group(0)
             .output()
             .map_err(|error| {

@@ -10,7 +10,10 @@ use cosmic::{
 };
 use std::borrow::Cow;
 
+mod combobox_widget;
 mod switch_row;
+
+pub use combobox_widget::{Combobox, ComboboxOption, combobox};
 
 /// The narrowest a setting's name may become beside its control before the
 /// control moves beneath it.
@@ -24,6 +27,7 @@ pub struct Setting<'a, Message> {
     detail: Cow<'a, str>,
     control: Element<'a, Message>,
     error: Option<&'a str>,
+    warning: Option<&'a str>,
     label_in_control: bool,
     stacked: bool,
     switch: bool,
@@ -51,6 +55,13 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
         self
     }
 
+    /// Shows an advisory note beneath the control without preventing saving
+    /// (hidden while an [`Self::error`] is shown).
+    pub fn warning(mut self, warning: Option<&'a str>) -> Self {
+        self.warning = warning;
+        self
+    }
+
     /// Shows `line` in place of the control, for a setting that is changed
     /// somewhere else. Everything that finds the setting still does.
     pub fn set_elsewhere(mut self, line: String) -> Self {
@@ -59,6 +70,7 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
             .width(Length::Fill)
             .into();
         self.error = None;
+        self.warning = None;
         self.label_in_control = false;
         self.switch = false;
         self.stacked()
@@ -145,6 +157,13 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
                 )
                 .into(),
             );
+        } else if let Some(warning) = self.warning {
+            children.push(gap(rhythm::LABEL_TO_CONTROL));
+            children.push(
+                design::description(warning)
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .into(),
+            );
         }
         crate::interaction::focus_group(widget::column::with_children(children).width(Length::Fill))
     }
@@ -228,6 +247,7 @@ pub fn field<'a, Message: Clone + 'a>(
         detail: detail.into(),
         control,
         error: None,
+        warning: None,
         label_in_control: false,
         stacked: false,
         switch: false,
@@ -342,7 +362,8 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
                 let line = !self.compact
                     && setting.label_in_control
                     && setting.detail.is_empty()
-                    && setting.error.is_none();
+                    && setting.error.is_none()
+                    && setting.warning.is_none();
                 let row = setting.view(query);
                 if line {
                     widget::container(row)

@@ -1,4 +1,4 @@
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "ui"))]
 pub mod holder;
 pub mod ipc;
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -8,7 +8,7 @@ pub mod recovery;
 #[doc(hidden)]
 pub mod client_session {
     pub use super::ipc::client_session::{
-        DeadlineReader, DeadlineWriter, HandshakeError, ReplyError, connect_until,
+        DeadlineReader, DeadlineWriter, Greeting, HandshakeError, ReplyError, connect_until,
         validate_handshake,
     };
 }
@@ -18,6 +18,7 @@ pub use search::SearchMatch;
 mod startup;
 mod theme;
 mod types;
+pub mod typing;
 pub use theme::{
     ENHANCED_TEXT_CONTRAST, FAINT_ALPHA, LegibleInk, MINIMUM_TEXT_CONTRAST, PaneColors,
     TerminalMinimumContrast, TerminalPalette, TerminalTheme, ThemeColor,
@@ -61,7 +62,8 @@ pub use snapshot::{
 };
 pub use startup::{
     HostedTerminalStartError, ReadyDaemon, connect_ready_daemon, connect_ready_daemon_for,
-    ensure_daemon_ready, ensure_daemon_ready_for, ensure_daemon_ready_on, start_daemon,
+    ensure_daemon_ready, ensure_daemon_ready_for, ensure_daemon_ready_on, past_update,
+    start_daemon,
 };
 pub use startup::{
     connect_ready_daemon_at, connect_ready_daemon_for_explicit_action,

@@ -2,7 +2,8 @@ use super::{FIELDS_HELP, PathBuf};
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct SessionsArgs {
-    /// List every open project, and the agents of automations that answer
+    /// List every open project, the chats and terminals on linked devices
+    /// that agents here may use, and the agents of automations that answer
     /// permission prompts, which other listings leave out. With --channel,
     /// list that channel, those agents included.
     #[arg(long, conflicts_with = "project")]
@@ -20,10 +21,10 @@ pub struct SessionsArgs {
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
     /// Show each beneath the one that started it, as a tree.
-    #[arg(long, conflicts_with_all = ["rollup", "fields"])]
+    #[arg(long, conflicts_with_all = ["rollup", "fields", "channel", "limit"])]
     pub tree: bool,
     /// Show the count and context usage of each project and worktree.
-    #[arg(long, conflicts_with_all = ["tree", "fields", "limit"])]
+    #[arg(long, conflicts_with_all = ["tree", "fields", "channel", "limit"])]
     pub rollup: bool,
     /// Show only this provider (e.g., claude, codex, agy, muse, omp).
     #[arg(long, value_parser = super::agents::parse_provider)]
@@ -72,10 +73,14 @@ impl FieldsArgs {
 /// selects from.
 pub const FIELDS: &[&str] = &[
     "id",
+    "device",
+    "also_on",
     "relation",
     "provider",
     "surface",
     "state",
+    "needs",
+    "background",
     "title",
     "project",
     "directory",

@@ -1,6 +1,8 @@
 mod device_identity_tests;
 mod explicit_authority_tests;
 mod input_rejection_tests;
+mod leaving_tests;
+mod typing_tests;
 
 mod reconnect_publication {
     use super::*;
@@ -77,22 +79,92 @@ use std::os::unix::net::UnixListener;
 
 use cagents::{
     model::LaunchRecipe,
-    terminal::ipc::{TerminalDescriptor, read_frame},
+    terminal::ipc::{TerminalDescriptor, read_frame, write_frame},
     test_fixture::terminal::{accept_connection, proof},
 };
 
 use super::*;
 #[test]
-fn attachment_worker_receipt_cannot_change_on_an_existing_surface() {
+fn a_terminal_keeps_its_worker_until_another_daemon_takes_over() {
     let state = HostedPublishedState::new(None, true, Arc::new(|_| {}));
+    let unsaid = || state.worker_unsaid.load(Ordering::Acquire);
     let original = uuid::Uuid::new_v4();
-    assert!(!state.observe_worker(uuid::Uuid::nil()));
-    assert!(state.observe_worker(original));
-    assert!(state.observe_worker(original));
+    let other = uuid::Uuid::new_v4();
+    assert!(state.follow(&run("daemon", 1)));
+    assert!(!unsaid(), "there is no earlier program to mistake it for");
+    assert_eq!(state.observe_worker(uuid::Uuid::nil()), SeenWorker::Invalid);
+    assert_eq!(state.observe_worker(original), SeenWorker::Same);
+    assert_eq!(state.observe_worker(original), SeenWorker::Same);
     state.mark_detached();
-    assert!(!state.observe_worker(uuid::Uuid::new_v4()));
+    assert!(state.follow(&run("daemon", 1)));
+    assert_eq!(state.observe_worker(other), SeenWorker::Invalid);
     assert_eq!(*state.execution_instance.lock().unwrap(), Some(original));
+
+    for (next, worker, seen) in [
+        (run("daemon", 2), original, SeenWorker::Same),
+        (run("another", 3), original, SeenWorker::Same),
+        (run("a third", 4), other, SeenWorker::Replaced),
+    ] {
+        assert!(state.follow(&next));
+        assert!(unsaid());
+        assert_eq!(state.observe_worker(worker), seen);
+        assert!(!unsaid());
+        assert_eq!(*state.execution_instance.lock().unwrap(), Some(worker));
+    }
+    assert_eq!(state.observe_worker(original), SeenWorker::Invalid);
 }
+
+fn run(incarnation: &str, turn: u64) -> DaemonRun {
+    DaemonRun {
+        proof: proof(incarnation),
+        turn: Some(turn.to_string().parse().unwrap()),
+    }
+}
+
+/// The view asks for a certain daemon until it knows what runs in the terminal,
+/// and only then can it tell whether another daemon has the same one.
+#[test]
+fn a_terminal_is_followed_to_the_daemon_that_took_it_over() {
+    let worker = uuid::Uuid::new_v4();
+    let known = |first: &DaemonRun| {
+        let state = HostedPublishedState::new(None, true, Arc::new(|_| {}));
+        assert!(state.follow(first));
+        assert_eq!(state.expected_host().as_ref(), Some(&first.proof));
+        assert!(
+            !state.follow(&run("another", 7)),
+            "nothing tells them apart"
+        );
+        assert_eq!(state.observe_worker(worker), SeenWorker::Same);
+        state.confirm_attachment(&first.proof);
+        assert_eq!(state.expected_host(), None);
+        state
+    };
+    let state = known(&run("daemon", 1));
+    state.event_sequence.store(9, Ordering::Release);
+    state.generation.store(12, Ordering::Release);
+    // One that ended before it attached the terminal isn't the one it is with.
+    assert!(state.follow(&run("ended early", 2)));
+    assert_eq!(state.proof(), Some(proof("daemon")));
+    assert!(state.follow(&run("next", 3)));
+    assert_eq!(state.event_sequence.load(Ordering::Acquire), 0);
+    state.confirm_attachment(&proof("next"));
+    assert_eq!(state.proof(), Some(proof("next")));
+    // The next daemon's pictures count on from the last this view has.
+    assert_eq!(state.acknowledged_generation.load(Ordering::Acquire), 12);
+    // A daemon can also keep the proof of the one it takes over from.
+    state.event_sequence.store(9, Ordering::Release);
+    assert!(state.follow(&run("next", 4)));
+    assert_eq!(state.event_sequence.load(Ordering::Acquire), 0);
+
+    let unnamed = DaemonRun::from(proof("next"));
+    let mut rebooted = run("next", 3);
+    rebooted.proof.boot_id = cagents::model::BootId::new("another boot");
+    // Its first run could take a position in the other's events for its own.
+    for other in [run("next", 1), run("next", 2), unnamed, rebooted] {
+        assert!(!known(&run("daemon", 2)).follow(&other), "{other:?}");
+    }
+}
+
 #[test]
 fn stopping_an_attachment_interrupts_blocked_socket_io() {
     let stop = Arc::new(WorkerStop::default());
@@ -287,6 +359,36 @@ fn connection_loss_invalidates_activity_without_discarding_grid_or_high_water() 
         }));
         assert_eq!(published.activity(), None);
     }
+}
+
+/// The next daemon hosts the same terminal and counts from the start.
+#[test]
+fn what_the_next_turn_of_the_daemon_says_is_news() {
+    use cagents::model::TerminalOutputActivity;
+
+    let (published, _) = published_state(false);
+    let (events, received) = crossbeam_channel::bounded(4);
+    let output = |sequence| TerminalOutputActivity {
+        sequence,
+        last_output_at_unix_ms: 1_000,
+    };
+    assert!(published.follow(&run("daemon", 1)));
+    accept_server_event(&events, &published, 7, TerminalEvent::Bell).unwrap();
+    published.observe_activity(Some(output(40)));
+
+    // Reaching the same daemon again starts nothing over.
+    assert!(published.follow(&run("daemon", 1)));
+    accept_server_event(&events, &published, 1, TerminalEvent::Bell).unwrap();
+    published.observe_activity(Some(output(2)));
+    assert_eq!(received.try_iter().count(), 1);
+    assert_eq!(published.activity(), Some(output(40)));
+
+    assert!(published.follow(&run("daemon", 2)));
+    assert_eq!(published.turn(), Some(DaemonTurn::FIRST.next()));
+    accept_server_event(&events, &published, 1, TerminalEvent::Bell).unwrap();
+    published.observe_activity(Some(output(2)));
+    assert_eq!(received.try_iter().count(), 1);
+    assert_eq!(published.activity(), Some(output(2)));
 }
 
 #[test]
@@ -702,6 +804,83 @@ fn rejected_spawn_wakes_attachment_waiter_without_consuming_failure_event() {
     ));
 }
 
+/// A start the daemon keeps refusing ends with its reason. Blaming the
+/// connection would send the person to look in the wrong place.
+#[test]
+fn a_start_refused_until_time_runs_out_reports_the_daemons_reason() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = cagents::descriptor::bind(&socket).unwrap();
+    let pinned = proof("refusing");
+    let handle = HostedTerminalHandle::attach_or_spawn_at(
+        socket,
+        session(),
+        TerminalSpawnOptions::default(),
+        Some(pinned.clone()),
+        |_| {},
+    )
+    .unwrap();
+    let ended = Arc::new(AtomicBool::new(false));
+    let daemon = thread::spawn({
+        let ended = ended.clone();
+        move || {
+            let mut refusals = 0;
+            listener.set_nonblocking(true).unwrap();
+            while !ended.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = cagents::descriptor::accept(&listener) else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let answer = |stream: &mut UnixStream, request_id, message| {
+                    write_frame(
+                        stream,
+                        &ServerEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id: Some(request_id),
+                            proof: pinned.clone(),
+                            message,
+                        },
+                    )
+                    .unwrap();
+                };
+                let connect: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+                answer(
+                    &mut stream,
+                    connect.request_id,
+                    ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: pinned.clone(),
+                            resumed: Vec::new(),
+                        },
+                    },
+                );
+                let spawn: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+                assert!(matches!(spawn.request, ClientRequest::Spawn { .. }));
+                answer(
+                    &mut stream,
+                    spawn.request_id,
+                    ServerMessage::Error(ProtocolError::new(
+                        ProtocolErrorCode::TerminalUnavailable,
+                        "the folder is gone",
+                        true,
+                    )),
+                );
+                refusals += 1;
+                // Closing first could cost the handle the refusal.
+                while let Ok(Some(_)) = read_frame::<ClientEnvelope>(&mut stream) {}
+            }
+            refusals
+        }
+    });
+    let failure = handle.wait_until_attached(ATTACHMENT_TIMEOUT * 3);
+    ended.store(true, Ordering::Release);
+    assert_eq!(failure, Err("the folder is gone".to_owned()));
+    assert!(daemon.join().unwrap() > 1, "it was tried again first");
+}
+
 fn assert_handshake_stops(message: ServerMessage, correlated: bool) {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("daemon.sock");
@@ -982,7 +1161,11 @@ fn recovered_terminal_does_not_send_input_without_the_exact_worker() {
         let capability = AttachCheckedTerminal::CAPABILITY;
         assert_eq!(
             hello.capabilities.unwrap(),
-            Some(Capabilities::only(capability))
+            Some(
+                Capabilities::only(capability)
+                    .with(Capability::DaemonLeaving)
+                    .with(Capability::TerminalTyping)
+            )
         );
         assert!(matches!(hello.envelope.request, ClientRequest::Connect {
             expected_host: Some(ref expected), ref resume,
@@ -1195,13 +1378,6 @@ fn transient_disconnect_and_retryable_handshake_preserve_same_host_reconnect() {
         )
         .unwrap();
         if attempt == 1 {
-            assert!(matches!(
-                handle
-                    .events()
-                    .recv_timeout(Duration::from_secs(2))
-                    .unwrap(),
-                TerminalEvent::Error { .. }
-            ));
             continue;
         }
         let attach: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
@@ -1215,6 +1391,25 @@ fn transient_disconnect_and_retryable_handshake_preserve_same_host_reconnect() {
             visibility.request,
             ClientRequest::SetVisibility { .. }
         ));
+        assert_eq!(handle.proof(), None);
+        let mut terminal = TerminalDescriptor::relaunchable(
+            terminal_id,
+            LaunchRecipe::shell("/".into()).unwrap(),
+            None,
+        );
+        terminal.attached = true;
+        write_frame(
+            &mut stream,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(attach.request_id),
+                proof: pinned.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Attached { terminal },
+                },
+            },
+        )
+        .unwrap();
         let input: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
         assert_eq!(input.proof, Some(pinned.clone()));
         assert!(matches!(
@@ -1222,7 +1417,13 @@ fn transient_disconnect_and_retryable_handshake_preserve_same_host_reconnect() {
             ClientRequest::Input { terminal_id: id, bytes }
                 if id == terminal_id && bytes == *b"x"
         ));
-        assert_eq!(handle.proof(), None);
+        // Being turned away for a moment is nobody's concern.
+        assert!(
+            handle
+                .events()
+                .try_iter()
+                .all(|event| !matches!(event, TerminalEvent::Error { .. }))
+        );
         drop(handle);
         break;
     }
@@ -1549,19 +1750,21 @@ fn a_hidden_view_is_not_hidden_again() {
 }
 
 #[test]
-fn requested_stop_preempts_a_carried_shutdown_before_reconnect() {
+fn requested_stop_preempts_a_waiting_shutdown_before_reconnect() {
     let stop = WorkerStop::default();
-    let (_command_tx, command_rx) = crossbeam_channel::bounded(COMMAND_CAPACITY);
+    let (command_tx, command_rx) = crossbeam_channel::bounded(COMMAND_CAPACITY);
     let (completed_tx, _completed_rx) = crossbeam_channel::bounded(1);
-    let mut carried = Some(ClientCommand::ShutdownTerminal(completed_tx));
+    command_tx
+        .try_send(ClientCommand::ShutdownTerminal(completed_tx))
+        .unwrap();
+    let mut outbox = Outbox::new(command_rx);
 
     stop.request();
 
     assert_eq!(
-        wait_before_reconnect(&stop, &command_rx, &mut carried, MAX_RECONNECT_DELAY,),
+        wait_before_reconnect(&stop, &mut outbox, MAX_RECONNECT_DELAY),
         ConnectionEnd::Stop
     );
-    assert!(matches!(carried, Some(ClientCommand::ShutdownTerminal(_))));
 }
 
 #[test]
@@ -1597,12 +1800,12 @@ fn redraw_credit_wakes_idle_client_and_coalesces_to_latest_generation() {
     assert_eq!(published.acknowledged_generation.load(Ordering::Acquire), 2);
     assert_eq!(
         published.acknowledgement_rx.try_recv(),
-        Err(TryRecvError::Empty)
+        Err(crossbeam_channel::TryRecvError::Empty)
     );
     published.acknowledge(2);
     assert_eq!(
         published.acknowledgement_rx.try_recv(),
-        Err(TryRecvError::Empty)
+        Err(crossbeam_channel::TryRecvError::Empty)
     );
     published.acknowledge(3);
     assert!(matches!(

@@ -340,6 +340,9 @@ pub fn parse_usage(response: &Value, observed_at: u64) -> UsageSnapshot {
         rate_limit_tier: metadata.rate_limit_tier,
         detail,
         resets_unread: None,
+        key_setting: None,
+        off_plan: false,
+        shell_key: None,
     }
 }
 
@@ -449,6 +452,7 @@ pub fn parse_resets(body: &Value, now_secs: u64) -> Vec<super::UsageReset> {
                     used_windows: Some(windows),
                     ..ClaudeResetUsage::default()
                 }),
+            read_at: None,
         });
     }
     let session = &body["juniper_tide"];
@@ -466,6 +470,7 @@ pub fn parse_resets(body: &Value, now_secs: u64) -> Vec<super::UsageReset> {
                 .then(|| program_restriction(session, now_secs))
                 .flatten(),
             claude_usage: None,
+            read_at: None,
         });
     }
     resets
@@ -969,7 +974,7 @@ pub(super) fn reset_clears_window(scopes: &[super::ResetScope], window: &UsageWi
         && scopes.iter().any(|scope| scope.clears(window))
 }
 
-fn update_reset_holds(
+pub(super) fn update_reset_holds(
     snapshot: &mut UsageSnapshot,
     reported: &[UsageWindow],
     observed_at: u64,

@@ -1,0 +1,121 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::AccountsHistory"
+  },
+  "server": {
+    "Container": "cagents::account::history::UsageHistory"
+  },
+  "containers": {
+    "cagents::account::WindowKind": {
+      "Enum": [
+        [
+          "Session",
+          "Unit"
+        ],
+        [
+          "Weekly",
+          "Unit"
+        ],
+        [
+          "Scoped",
+          "Unit"
+        ],
+        [
+          "Other",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::account::history::AccountHistory": {
+      "Struct": [
+        [
+          "login",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "windows",
+          {
+            "Map": [
+              "Str",
+              {
+                "Container": "cagents::account::history::WindowHistory"
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::account::history::Point": {
+      "Struct": [
+        [
+          "from",
+          "U64"
+        ],
+        [
+          "until",
+          "U64"
+        ],
+        [
+          "used",
+          "U32"
+        ],
+        [
+          "resets_at",
+          {
+            "Option": "I64"
+          }
+        ]
+      ]
+    },
+    "cagents::account::history::UsageHistory": {
+      "Struct": [
+        [
+          "version",
+          "U32"
+        ],
+        [
+          "accounts",
+          {
+            "Map": [
+              "Str",
+              {
+                "Container": "cagents::account::history::AccountHistory"
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::account::history::WindowHistory": {
+      "Struct": [
+        [
+          "kind",
+          {
+            "Container": "cagents::account::WindowKind"
+          }
+        ],
+        [
+          "label",
+          "Str"
+        ],
+        [
+          "span_secs",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "points",
+          {
+            "Seq": {
+              "Container": "cagents::account::history::Point"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::AccountsHistory": "UnitStruct"
+  }
+}

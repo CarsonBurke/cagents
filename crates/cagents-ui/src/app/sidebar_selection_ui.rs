@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     interaction::{Ends, ListStep},
-    model::{ChannelId, WorktreeId},
+    model::WorktreeId,
     sidebar::{SelectionIntent, SelectionRow},
 };
 
@@ -107,7 +107,10 @@ pub(in crate::app) mod tests {
             })
             .collect();
         assert_eq!(channels.len(), 3);
-        let beside = |ids: &[ChannelId]| app.sidebar_row_beside(ids.iter().copied());
+        let beside = |ids: &[ChannelId]| {
+            let leaving: Vec<_> = ids.iter().copied().map(SelectionRow::Channel).collect();
+            app.sidebar_row_beside(&leaving)
+        };
         assert_eq!(
             beside(&channels[..1]),
             Some(SelectionRow::Channel(channels[1])),
@@ -131,6 +134,43 @@ pub(in crate::app) mod tests {
         assert_eq!(beside(&[ChannelId::new()]), None, "one not listed");
     }
 
+    /// The row beside them takes the keyboard from the row of a worktree that
+    /// goes with others.
+    #[test]
+    fn worktrees_deleted_together_hand_the_keyboard_to_the_row_beside_them() {
+        let (mut app, _directory) = select_worktrees();
+        let rows = app.sidebar_state.selected_rows(&app.visible_sidebar_rows());
+        assert_eq!(rows.len(), 2);
+        let beside = app.sidebar_row_beside(&rows).expect("the project stays");
+        let mut window = super::super::tests::Keyboard::new(&mut app);
+        window.press(keyboard::key::Named::Shift);
+        window.focus(&sidebar::selection_row_focus_id(rows[1]));
+        drop(window.app.begin_sidebar_group_delete());
+        for row in &rows {
+            let SelectionRow::Worktree(_, id) = *row else {
+                panic!("{row:?} is not a worktree");
+            };
+            window
+                .app
+                .project_ui
+                .answer_deletion_check(id, worktree_deletion::Answer::clean());
+        }
+        let dialog = window
+            .app
+            .sidebar_selection_ui
+            .dialog
+            .take()
+            .expect("the question");
+        let (deletions, focus) = window.app.delete_confirmed_rows(dialog, None);
+        drop(deletions);
+        assert!(window.app.project_ui.deletion_running());
+        window.run(focus);
+        assert_eq!(
+            window.focused(),
+            Some(sidebar::selection_row_focus_id(beside))
+        );
+    }
+
     /// It goes on from the row that leaves, or from nowhere, and never from
     /// where it was moved meanwhile.
     #[test]
@@ -149,8 +189,10 @@ pub(in crate::app) mod tests {
             let holds = holder.map_or_else(Task::none, |id| {
                 iced::widget::operation::focus(id.clone()).map(cosmic::Action::App)
             });
-            let task = holds
-                .chain(sidebar::hand_on_from_channels([leaving], next).map(cosmic::Action::App));
+            let task = holds.chain(
+                sidebar::hand_on_from_rows([SelectionRow::Channel(leaving)], next)
+                    .map(cosmic::Action::App),
+            );
             assert_eq!(
                 super::super::tests::focused_element(
                     widget::column::with_children(Vec::from(controls)).into(),
@@ -533,6 +575,33 @@ pub(in crate::app) mod tests {
         );
         drop(app.update_sidebar_selection(Action::Dismiss));
         assert!(!app.modal_is_open());
+    }
+
+    /// Cancelling a group's deletion gives the keyboard to the dialog that
+    /// waited beneath it, and not to the first row, which that one covers.
+    #[test]
+    fn a_cancelled_group_deletion_returns_to_the_form_it_covered() {
+        use super::super::tests::{Keyboard, pull_request_test_dialog};
+        use keyboard::key::Named;
+        for escape in [true, false] {
+            let (mut app, _, ids) = fixture();
+            let form = pull_request_test_dialog();
+            app.dialogs.pull_request = Some(form.clone());
+            select(&mut app, &ids[..2]);
+            drop(app.begin_sidebar_group_delete());
+            let first = app.sidebar_selection_ui.dialog.as_ref().unwrap().targets[0].row;
+            assert!(app.visible_sidebar_rows().contains(&first));
+
+            let mut window = Keyboard::new(&mut app);
+            window.focus(&close_focus_id());
+            window.press(if escape { Named::Escape } else { Named::Enter });
+            assert!(window.app.sidebar_selection_ui.dialog.is_none());
+            assert!(!window.app.channel_ui.deletion_running());
+            assert_eq!(window.app.dialogs.pull_request, Some(form));
+            assert_eq!(window.focused(), Some(pull_request_dialog_focus_id()));
+            window.press(Named::Escape);
+            assert!(!window.app.modal_is_open(), "the next one closes the form");
+        }
     }
 
     #[test]
@@ -1100,27 +1169,51 @@ impl Cagents {
             .map(|project| sidebar::selection_row_focus_id(*project))
     }
 
-    /// The row the keyboard goes on to as the rows of `channels` leave the
+    /// The row the keyboard goes on to as the rows `leaving` leave the
     /// sidebar: the one after them, or else the one before.
-    pub(super) fn sidebar_row_beside(
-        &self,
-        channels: impl Iterator<Item = ChannelId>,
-    ) -> Option<SelectionRow> {
-        let leaving: Vec<ChannelId> = channels.collect();
-        let stays = |row: &&SelectionRow| match **row {
-            SelectionRow::Channel(id) => !leaving.contains(&id) && !self.channel_ui.is_deleting(id),
-            SelectionRow::Card(_) => false,
-            SelectionRow::Project(_) | SelectionRow::Worktree(..) => true,
+    pub(super) fn sidebar_row_beside(&self, leaving: &[SelectionRow]) -> Option<SelectionRow> {
+        let stays = |row: &&SelectionRow| {
+            !leaving.contains(*row)
+                && match **row {
+                    SelectionRow::Channel(id) => !self.channel_ui.is_deleting(id),
+                    SelectionRow::Card(_) => false,
+                    SelectionRow::Project(_) | SelectionRow::Worktree(..) => true,
+                }
         };
         let rows = self.visible_sidebar_rows();
-        let first = rows
-            .iter()
-            .position(|row| matches!(row, SelectionRow::Channel(id) if leaving.contains(id)))?;
+        let first = rows.iter().position(|row| leaving.contains(row))?;
         rows[first..]
             .iter()
             .find(stays)
             .or_else(|| rows[..first].iter().rev().find(stays))
             .copied()
+    }
+
+    /// The rows that leave the sidebar with `project`: its heading and those
+    /// listed under it.
+    pub(super) fn sidebar_rows_of_project(&self, project: ProjectId) -> Vec<SelectionRow> {
+        let heading = SelectionRow::Project(project);
+        let mut rows = self
+            .visible_sidebar_rows()
+            .into_iter()
+            .skip_while(|row| *row != heading);
+        rows.next()
+            .into_iter()
+            .chain(rows.take_while(|row| !matches!(row, SelectionRow::Project(_))))
+            .collect()
+    }
+
+    /// Takes the keyboard on to `next`, the row beside `leaving`, as those rows
+    /// go; see [`sidebar::hand_on_from_rows`]. A reader on the pointer had no
+    /// keyboard there to lose.
+    pub(super) fn hand_on_from_sidebar_rows(
+        leaving: impl IntoIterator<Item = SelectionRow>,
+        next: Option<SelectionRow>,
+    ) -> Task<Message> {
+        next.filter(|_| !crate::interaction::pointer_pressed_last())
+            .map_or_else(Task::none, |next| {
+                sidebar::hand_on_from_rows(leaving, next).map(cosmic::Action::App)
+            })
     }
 
     pub(super) fn select_sidebar_rows(&mut self, row: SelectionRow, intent: SelectionIntent) {
@@ -1360,7 +1453,8 @@ impl Cagents {
             }
             let visible = self.visible_sidebar_rows();
             return match dialog.targets.first().map(|target| target.row) {
-                Some(row) if visible.contains(&row) => {
+                // A dialog this one covered has the keyboard before the row.
+                Some(row) if visible.contains(&row) && !self.modal_is_open() => {
                     iced::widget::operation::focus(sidebar::selection_row_focus_id(row))
                         .map(cosmic::Action::App)
                 }
@@ -1426,8 +1520,27 @@ impl Cagents {
             self.sidebar_selection_ui.resolving = Some(dialog);
             return self.begin_dirty_close(DirtyCloseIntent::SelectedChannels, unsaved);
         }
+        let (deletions, focus) = self.delete_confirmed_rows(dialog, confirmation);
+        // First, so a deletion that asks something keeps the keyboard.
+        Task::batch([focus, deletions])
+    }
+
+    /// Deletes every member of `dialog`, and with that returns where the
+    /// keyboard goes from there.
+    fn delete_confirmed_rows(
+        &mut self,
+        dialog: Dialog,
+        confirmation: Option<settings::Confirmation>,
+    ) -> (Task<Message>, Task<Message>) {
         let mut tasks = Vec::new();
         let mut started = false;
+        // Channels hand the keyboard on themselves, and a project does once it
+        // has gone.
+        let worktrees = dialog
+            .worktrees()
+            .map(|(project, worktree, _)| SelectionRow::Worktree(project, worktree))
+            .collect::<Vec<_>>();
+        let beside = self.sidebar_row_beside(&worktrees);
         for target in dialog.targets {
             tasks.push(match target.row {
                 SelectionRow::Channel(id) => self.delete_channel(id),
@@ -1459,8 +1572,17 @@ impl Cagents {
             }
         }
         self.sidebar_state.clear_row_selection();
-        // First, so a deletion that asks something keeps the keyboard.
-        Task::batch([self.focus_after_dialog(), Task::batch(tasks)])
+        let next = if self.modal_is_open() {
+            Task::none()
+        } else {
+            Self::hand_on_from_sidebar_rows(
+                worktrees.into_iter().filter(|row| {
+                    matches!(row, SelectionRow::Worktree(_, id) if self.project_ui.is_deleting(*id))
+                }),
+                beside,
+            )
+        };
+        (Task::batch(tasks), self.focus_after_dialog().chain(next))
     }
 
     /// Whether a selected worktree's review is still due or refused, so there
