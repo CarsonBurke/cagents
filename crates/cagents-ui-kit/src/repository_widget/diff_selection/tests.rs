@@ -1375,7 +1375,11 @@ fn reverting_one_of_two_lines_that_say_the_same_leaves_the_other() {
         drop(pane.runtime.update(action));
         let left = "a\n\nb\n";
         assert_eq!(pane.runtime.editor_text().unwrap(), left);
-        assert!(delete(&mut pane).is_empty(), "before it is compared again");
+        // Before it is compared again.
+        assert!(matches!(
+            delete(&mut pane)[..],
+            [RepositoryAction::LinesRefused { .. }]
+        ));
 
         show(&mut pane.runtime, before, left);
         pane.frame();
@@ -1384,6 +1388,84 @@ fn reverting_one_of_two_lines_that_say_the_same_leaves_the_other() {
         assert_eq!(caret.head.row, 1, "on the line that is left");
         assert!(delete(&mut pane).is_empty());
         assert_eq!(pane.runtime.editor_text().unwrap(), left);
+    }
+}
+
+/// Staging or unstaging either of two added lines that say the same leaves only
+/// a caret, so a second Space does nothing to the other. One that failed keeps
+/// the line selected, to be tried again.
+#[test]
+fn staging_one_of_two_lines_that_say_the_same_leaves_the_other() {
+    let (none, two) = ("a\nb\n", "a\n\n\nb\n");
+    let one = "a\n\nb\n";
+    // Shows a comparison, as current.
+    let compare = |pane: &mut Pane, before: &str, after: &str| {
+        let runtime = &mut pane.runtime;
+        show(runtime, before, after);
+        runtime.working_diff.applied = runtime.wanted_working_diff();
+        pane.frame();
+    };
+    let space = |pane: &mut Pane| {
+        let key = keyboard::Key::Character(" ".into());
+        pane.pressed(key, keyboard::Modifiers::empty(), false)
+    };
+    for (stages, split, row) in [
+        (true, false, 1),
+        (true, false, 2),
+        (true, true, 1),
+        (true, true, 2),
+        (false, false, 1),
+        (false, false, 2),
+        (false, true, 1),
+        (false, true, 2),
+    ] {
+        let case = format!("stages {stages}, split {split}, row {row}");
+        let mut pane = Pane::new(none, two);
+        if !stages {
+            pane.runtime.diff_basis = DiffBasis::HeadToIndex;
+            compare(&mut pane, none, two);
+        }
+        if split {
+            pane = pane.split();
+        }
+        let side = if split { NEW } else { UNIFIED };
+        let (from, to) = (pane.at(side, row, 0.0), pane.at(side, row + 1, 0.0));
+        pane.drag(from, to);
+
+        for fails in [true, false] {
+            let pressed = space(&mut pane);
+            assert!(
+                matches!(
+                    pressed[..],
+                    [RepositoryAction::StageLines { stage, .. }] if stage == stages
+                ),
+                "{case}: {pressed:?}"
+            );
+            pane.runtime.index_mutation_started();
+            // Before Git is done.
+            assert!(
+                matches!(
+                    space(&mut pane)[..],
+                    [RepositoryAction::LinesRefused { .. }]
+                ),
+                "{case}"
+            );
+            pane.runtime.index_mutation_finished();
+            if fails {
+                compare(&mut pane, none, two);
+                let selection = pane.runtime.selection().unwrap();
+                assert!(!selection.is_empty(), "{case}");
+                assert_eq!(selection.rows(), row..row + 1, "{case}");
+            }
+        }
+        let (before, after) = if stages { (one, two) } else { (none, one) };
+        compare(&mut pane, before, after);
+        let caret = pane.runtime.selection().expect("a caret to go on from");
+        assert!(caret.is_empty(), "{case}");
+        let left = pane.runtime.diff_model().unwrap();
+        let left = left.change_starts(pane.runtime.diff_mode);
+        assert_eq!(left, [caret.head.row], "{case}");
+        assert!(space(&mut pane).is_empty(), "{case}");
     }
 }
 

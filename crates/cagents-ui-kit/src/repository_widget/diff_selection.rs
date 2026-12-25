@@ -21,11 +21,28 @@ pub(super) struct DiffTextState {
     keyboard: bool,
     /// The caret was put somewhere the reader asked to see.
     reveal: bool,
-    /// The person staged or reverted something here, which the comparison is
-    /// still to show.
-    own_change: bool,
+    /// What the person did here that the comparison is still to show, unless
+    /// they select something else first.
+    own_change: Option<OwnChange>,
     /// The text left the screen with the keyboard in it.
     adrift: Option<Adrift>,
+}
+
+/// Something the person did to the comparison on screen.
+enum OwnChange {
+    Revert,
+    /// A stage or unstage, with the index's text from before it. The index has
+    /// another once it went through, and the same one if it failed.
+    Index(Arc<str>),
+}
+
+/// The text of the index in `model`, a comparison by `basis`.
+fn index_text<'a>(model: &'a DiffModel, basis: &DiffBasis) -> Option<&'a Arc<str>> {
+    match basis {
+        DiffBasis::IndexToWorktree => Some(&model.before),
+        DiffBasis::HeadToIndex => Some(&model.after),
+        _ => None,
+    }
 }
 
 /// The keyboard, from when the text that had it leaves the screen until it
@@ -228,6 +245,21 @@ fn caret_on(model: &DiffModel, mode: DiffMode, row: usize) -> Selection {
     Selection::caret(side, At { row, byte: 0 })
 }
 
+/// The caret left of `selection` once its lines were staged, unstaged or
+/// reverted: on the first of them that was a change.
+fn unselected(model: &DiffModel, mode: DiffMode, selection: Selection) -> Selection {
+    if selection.is_empty() {
+        return selection;
+    }
+    selection
+        .rows()
+        .find(|row| Lines::new(model, mode, *row..row + 1).has_change())
+        .map_or_else(
+            || Selection::caret(selection.side, selection.head),
+            |row| caret_on(model, mode, row),
+        )
+}
+
 /// Whether `selection` has a line that was added or removed.
 fn has_change(model: &DiffModel, mode: DiffMode, selection: Selection) -> bool {
     Lines::new(model, mode, selection.rows()).has_change()
@@ -353,23 +385,41 @@ impl RepositoryRuntime {
     /// Moves the selection to the rows of `model`, which replaces the
     /// comparison on screen. While the keyboard is in the text its caret stays
     /// there, and goes on to the next change once the person staged or
-    /// reverted its own.
+    /// reverted its own. That leaves only a caret: a line that says the same
+    /// may have taken the place of a selected one, and a second press must not
+    /// take that too.
     pub(super) fn carry_diff_selection(&self, previous: &DiffModel, model: &DiffModel) {
         let mut state = self.diff_text.borrow_mut();
         let Some(held) = &state.held else {
             return;
         };
-        let (mode, selection) = (held.mode, held.selection);
+        let (mode, mut selection) = (held.mode, held.selection);
         if !held.is_of(previous, mode) || held.is_of(model, mode) {
             return;
         }
-        let altered = held.altered;
-        // What Git is still doing comes with a later comparison.
-        let own = if self.index_mutation_in_flight {
-            state.own_change
-        } else {
-            std::mem::take(&mut state.own_change)
+        let mut altered = held.altered;
+        let own = match &state.own_change {
+            None => false,
+            Some(OwnChange::Revert) => true,
+            Some(OwnChange::Index(earlier)) => {
+                index_text(model, &self.diff_basis).is_some_and(|index| index != earlier)
+            }
         };
+        // What Git is still doing comes with a later comparison.
+        if own || !(self.index_mutation_in_flight || self.mutation_refresh_pending) {
+            state.own_change = None;
+        }
+        if own {
+            // A press beside another change leaves the view there.
+            if state.keyboard
+                && !selection.is_empty()
+                && !crate::interaction::pointer_pressed_last()
+            {
+                state.reveal = true;
+            }
+            selection = unselected(previous, mode, selection);
+            altered = false;
+        }
         let done = own && has_change(previous, mode, selection);
         let kept = carried(previous, model, mode, selection)
             .filter(|kept| !(state.keyboard && done && !has_change(model, mode, *kept)));
@@ -389,35 +439,16 @@ impl RepositoryRuntime {
         };
     }
 
-    /// The next comparison shows what the person did here, unless they select
-    /// something else first.
-    pub(super) fn expect_own_change(&self) {
-        self.diff_text.borrow_mut().own_change = true;
+    /// Awaits what the person has Git do to the index, which may fail.
+    pub(super) fn expect_index_change(&self) {
+        let model = self.diff_model();
+        let index = model.and_then(|model| index_text(model, &self.diff_basis));
+        self.diff_text.borrow_mut().own_change = index.cloned().map(OwnChange::Index);
     }
 
-    /// Leaves a caret where lines were reverted, on the first change that was
-    /// selected, for [`Self::carry_diff_selection`] to go on from. Lines that
-    /// say the same may follow, and a second press must not take those too.
-    pub(super) fn unselect_reverted(&self) {
-        let (Some(model), Some(selection)) = (self.diff_model(), self.selection()) else {
-            return;
-        };
-        if selection.is_empty() {
-            return;
-        }
-        let mode = self.diff_mode;
-        let caret = selection
-            .rows()
-            .find(|row| Lines::new(model, mode, *row..row + 1).has_change())
-            .map_or_else(
-                || Selection::caret(selection.side, selection.head),
-                |row| caret_on(model, mode, row),
-            );
-        self.select(Some(caret));
-        // A press beside another change leaves the view there.
-        if self.has_keyboard() && !crate::interaction::pointer_pressed_last() {
-            self.reveal_diff_caret();
-        }
+    /// Awaits the comparison without what the person just reverted.
+    pub(super) fn expect_revert(&self) {
+        self.diff_text.borrow_mut().own_change = Some(OwnChange::Revert);
     }
 
     /// Moves the selection to layout `mode` of the comparison on screen.
@@ -1036,7 +1067,7 @@ impl Document for RepositoryRuntime {
     fn select(&self, selection: Option<Selection>) {
         let model = self.diff_model();
         let mut state = self.diff_text.borrow_mut();
-        state.own_change = false;
+        state.own_change = None;
         state.held = model
             .zip(selection)
             .map(|(model, selection)| Held::new(model, self.diff_mode, selection));

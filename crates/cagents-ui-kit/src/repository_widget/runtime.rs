@@ -4091,7 +4091,7 @@ impl RepositoryRuntime {
     /// otherwise leave the index and the file disagreeing.
     pub fn index_mutation_started(&mut self) {
         self.index_mutation_in_flight = true;
-        self.expect_own_change();
+        self.expect_index_change();
     }
 
     /// Records that the admitted Git mutation finished, whatever it did. The
@@ -4345,8 +4345,7 @@ impl RepositoryRuntime {
         if let Applied::Changed(protocol) = document.restore(start, end, restored) {
             self.push_lsp_change(protocol);
             self.reverted = Some(what);
-            self.unselect_reverted();
-            self.expect_own_change();
+            self.expect_revert();
         }
         Task::batch([self.markdown_task(card), self.working_diff_task(card)])
     }
