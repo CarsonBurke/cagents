@@ -1493,6 +1493,47 @@ fn read_discussion(state: &mut State, conversation: PullRequestConversation) {
     }));
 }
 
+/// No diff shows a discussion once a push takes its file out of the changes,
+/// so the description's page does, with everything that can be done there.
+#[test]
+fn a_discussion_on_a_file_no_longer_changed_shows_beneath_the_description() {
+    use crate::pull_request_review::{
+        test_support::finish_load,
+        tests::{element_texts, press_named},
+    };
+
+    let mut state = ready_unselected().with_descriptions(false);
+    let shows = |state: &State, text: &str| {
+        element_texts(state.description_page(None, 900.0))
+            .iter()
+            .any(|shown| shown.contains(text))
+    };
+    read_discussion(&mut state, pending_comment());
+    assert!(!shows(&state, "On file.rs"), "its diff has it");
+    let without = loaded(vec![entry("other.rs", ChangeKind::Modified)], vec![]);
+    finish_load(&mut state, without);
+    assert!(shows(&state, "On file.rs"));
+
+    let reply = press_named(|| state.description_page(None, 900.0), "Reply");
+    for action in reply.expect("the discussion's controls") {
+        drop(state.update(action));
+    }
+    write_draft(&mut state, "Agreed");
+    assert!(shows(&state, "This answers"), "what is being written");
+    assert!(
+        !state.left_draft(CommentRoom::Elsewhere),
+        "it is on the page"
+    );
+    state.selected = Some(RepoPath::parse("other.rs").unwrap());
+    assert!(state.has_leading_annotation("other.rs", [9, 9]));
+    state.selected = None;
+
+    drop(state.update_discussion(Action::Cancel));
+    let back = loaded(vec![entry("file.rs", ChangeKind::Modified)], vec![]);
+    finish_load(&mut state, back);
+    assert!(!shows(&state, "On file.rs"));
+}
+
 /// An open discussion's header folds it like a resolved one's, and resolving
 /// it folds it as ever.
 #[test]

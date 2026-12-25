@@ -3398,6 +3398,7 @@ impl State {
                 .iter()
                 .any(|file| previous.get(&file.entry.path) != Some(&(file.viewed, file.sync)));
         self.files_truncated = loaded.files.truncated;
+        self.find_left_behind();
         self.rebuild_rows();
         self.clear_answered_mark();
         if authority_changed {

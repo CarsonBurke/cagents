@@ -317,6 +317,9 @@ pub(super) struct DiscussionState {
     /// aren't in it.
     read_as: Option<String>,
     threads: HashMap<String, FileThreads>,
+    /// The files with threads that the pull request changes no more, which
+    /// no diff shows.
+    left_behind: Vec<String>,
     markdown: HashMap<String, Arc<[markdown::Item]>>,
     /// The fences of every comment in [`Self::markdown`].
     fences: crate::code_fence::Fences,
@@ -389,6 +392,7 @@ impl Default for DiscussionState {
             conversation: None,
             read_as: None,
             threads: HashMap::new(),
+            left_behind: Vec::new(),
             markdown: HashMap::new(),
             fences: crate::code_fence::Fences::default(),
             turned: HashMap::new(),
@@ -1119,6 +1123,7 @@ impl State {
                                 file.leading.push(index);
                             }
                         }
+                        self.find_left_behind();
                         self.discussion.markdown = conversation
                             .threads
                             .iter()
@@ -2918,7 +2923,9 @@ impl State {
     /// Whether the reader can still send words that aren't on screen, where
     /// there is `room` for them.
     fn left_draft(&self, room: CommentRoom) -> bool {
+        let beneath_description = self.shows_description() && self.answered_left_behind().is_some();
         room != CommentRoom::Shown
+            && !beneath_description
             && self.written().is_some_and(|composer| {
                 self.adrift(composer) || self.draft_path().is_some_and(|path| self.lists(path))
             })
@@ -3015,6 +3022,49 @@ impl State {
         self.files
             .iter()
             .any(|file| file.entry.path.as_path() == Path::new(path))
+    }
+
+    pub(super) fn find_left_behind(&mut self) {
+        let mut left_behind: Vec<String> = (self.discussion.threads.keys())
+            .filter(|path| !self.lists(path))
+            .cloned()
+            .collect();
+        left_behind.sort_unstable();
+        self.discussion.left_behind = left_behind;
+    }
+
+    /// The file whose discussion the comment being written answers or edits,
+    /// where [`Self::left_behind`] shows that.
+    fn answered_left_behind(&self) -> Option<&str> {
+        let composer = self.discussion.composer.as_ref()?;
+        if !matches!(
+            composer.destination,
+            Destination::Reply(_) | Destination::Edit(_)
+        ) {
+            return None;
+        }
+        self.draft_path()
+            .filter(|path| (self.discussion.left_behind.iter()).any(|left| left == path))
+    }
+
+    /// The discussions on files that the pull request changes no more.
+    pub(super) fn left_behind(&self) -> Option<Element<'_, super::Action>> {
+        let conversation = self.discussion.conversation.as_ref()?;
+        let left_behind = &self.discussion.left_behind;
+        if left_behind.is_empty() {
+            return None;
+        }
+        let answered = self.answered_left_behind();
+        let mut files = widget::column::with_capacity(left_behind.len());
+        for path in left_behind {
+            let threads = (conversation.threads.iter()).filter(|thread| thread.path == *path);
+            let title = design::caption(format!("On {path}, which isn’t in the latest changes"))
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
+            files = files
+                .push(widget::container(title).padding([0.0, space::M]))
+                .push(self.discussions(threads, false, answered == Some(path.as_str())));
+        }
+        Some(files.into())
     }
 
     /// Closes the open comment if nothing is written in it, so that it doesn't
@@ -3225,9 +3275,24 @@ impl State {
         leading: bool,
         bounds: Option<[usize; 2]>,
     ) -> Element<'a, super::Action> {
+        self.discussions(
+            self.threads_at(path, old, new, leading, bounds),
+            leading,
+            self.composer_at(path, old, new, leading, bounds),
+        )
+    }
+
+    /// `threads`, above their file when `leading`, and the comment being
+    /// written if `composing`.
+    fn discussions<'a>(
+        &'a self,
+        threads: impl Iterator<Item = &'a PullRequestReviewThread>,
+        leading: bool,
+        composing: bool,
+    ) -> Element<'a, super::Action> {
         let enabled = self.can_mutate_discussion();
         let mut rows: Vec<Element<'a, Action>> = Vec::new();
-        for thread in self.threads_at(path, old, new, leading, bounds) {
+        for thread in threads {
             // Only a resolved one starts folded.
             let turned = self.discussion.turned.get(&thread.id) == Some(&thread.resolved);
             let expanded = turned == thread.resolved;
@@ -3361,9 +3426,7 @@ impl State {
             .as_ref()
             .is_some_and(|context| context.pending.is_some());
         let pending_on_old_head = self.pending_on_old_head();
-        if self.composer_at(path, old, new, leading, bounds)
-            && let Some(composer) = &self.discussion.composer
-        {
+        if composing && let Some(composer) = &self.discussion.composer {
             let label = match &composer.destination {
                 Destination::Line(anchor) if anchor.start_line != anchor.line => {
                     format!("New comment · lines {}–{}", anchor.start_line, anchor.line)

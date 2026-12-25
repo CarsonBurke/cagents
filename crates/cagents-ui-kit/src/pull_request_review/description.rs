@@ -226,11 +226,15 @@ impl State {
                 .max_width(design::READABLE_MEASURE + 2.0 * space::S)
                 .padding([space::S, space::S + space::XS])
         });
+        let left_behind = self.left_behind().map(|discussions| {
+            widget::container(discussions).max_width(design::READABLE_MEASURE + 2.0 * space::S)
+        });
         let page = widget::scrollable(
             widget::container(
-                widget::column::with_capacity(2)
+                widget::column::with_capacity(3)
                     .push_maybe(above)
                     .push(text)
+                    .push_maybe(left_behind)
                     .width(Length::Fill),
             )
             .padding(design::with_vertical_rail(Padding::ZERO)),
