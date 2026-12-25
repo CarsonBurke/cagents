@@ -787,7 +787,47 @@ fn write(file: &mut File, record: &Record) -> io::Result<()> {
         ));
     }
     file.write_all_at(&bytes, 0)?;
-    file.set_len(bytes.len() as u64)
+    file.set_len(bytes.len() as u64)?;
+    flush(file)
+}
+
+/// Put a record on the disk. A new claim is flushed before it is named:
+/// otherwise a power cut can keep the name and lose the bytes, and nobody may
+/// take over an empty record.
+fn flush(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    ON_FLUSH.with_borrow(|observe| {
+        if let Some(observe) = observe {
+            observe(file);
+        }
+    });
+    match file.sync_all() {
+        // Some network filesystems can't flush, notably with macOS's
+        // F_FULLFSYNC. That is no reason to keep cagents from starting.
+        Err(error)
+            if error.raw_os_error().is_some_and(|code| {
+                [
+                    libc::EINVAL,
+                    libc::ENOSYS,
+                    libc::ENOTSUP,
+                    libc::ENOTTY,
+                    libc::EOPNOTSUPP,
+                ]
+                .contains(&code)
+            }) =>
+        {
+            tracing::debug!(%error, "this filesystem can't flush a saved-data claim");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Sees each record this thread's claims are about to flush.
+    static ON_FLUSH: std::cell::RefCell<Option<Box<dyn Fn(&File)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1191,6 +1231,40 @@ mod tests {
         );
         assert_eq!(read_path(&claim).unwrap(), Some(claim_record.clone()));
         acquire(&claim, claim_record, Claimant::Daemon, Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn a_claim_is_flushed_before_it_is_named_and_after_each_rewrite() {
+        let claims = tempfile::tempdir().unwrap();
+        let path = claims.path().join(DAEMON_CLAIM);
+        let runtime = Runtime::new();
+        let _lease = runtime.hold();
+        let flushed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        ON_FLUSH.set(Some(Box::new({
+            let flushed = flushed.clone();
+            move |file: &File| {
+                let record = read(file).expect("a whole record is flushed");
+                flushed
+                    .borrow_mut()
+                    .push((path.exists(), record.host_session.unwrap()));
+            }
+        })));
+        for session in ["first", "second"] {
+            drop(
+                claim_daemon_state_in(
+                    claims.path(),
+                    &runtime.lock,
+                    Some(session),
+                    Claimant::Daemon,
+                )
+                .unwrap(),
+            );
+        }
+        ON_FLUSH.set(None);
+        assert_eq!(
+            *flushed.borrow(),
+            [(false, "first".to_owned()), (true, "second".to_owned())]
+        );
     }
 
     #[test]
