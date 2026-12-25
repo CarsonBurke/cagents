@@ -78,6 +78,19 @@ fn an_update_check_names_what_the_device_lacks() {
     };
     assert_eq!(older("null"), Some(Need::Behind("0.0.1".into())));
     assert_eq!(older(r#""It wasn't installed with install.sh.""#), None);
+    // Or where there is a command to run on it instead.
+    let installer = checked(
+        r#"{"ok":true,"data":{"state":"older","protocol":null,"version":"0.0.1","blocked":"Run this on the Mac:","install_command":"install cagents","note":null}}"#,
+    )
+    .unwrap();
+    assert_eq!(installer.need, Some(Need::Behind("0.0.1".into())));
+    assert_eq!(
+        installer.blocked,
+        Some(Blocked {
+            reason: "Run this on the Mac:".into(),
+            command: Some("install cagents".into()),
+        })
+    );
     // One without cagents that this computer can't install it on says why.
     let refused = checked(
         r#"{"ok":true,"data":{"state":"install","protocol":null,"blocked":"rr is a Linux aarch64 computer.","note":null}}"#,
@@ -136,7 +149,7 @@ fn a_usable_device_on_an_older_release_is_offered_its_update_once() {
     let mut app = app();
     let need = |app: &Cagents| app.device_update_subject().map(|subject| subject.need);
     assert_eq!(need(&app), None);
-    let _ = app.update_device_update(Action::Behind("0.0.1".into()));
+    let _ = app.update_device_update(Action::Behind("0.0.1".into(), None));
     assert_eq!(need(&app), Some(Need::Behind("0.0.1".into())));
 
     // An outage says so, rather than offering an update that can't be sent.
@@ -146,8 +159,18 @@ fn a_usable_device_on_an_older_release_is_offered_its_update_once() {
     assert_eq!(need(&app), None);
     app.daemon_health_ui.health = crate::daemon_health::State::Responsive;
 
+    // One that is to be updated there starts no update from here.
+    let blocked = Blocked {
+        reason: "Run this on the Mac:".into(),
+        command: Some("install cagents".into()),
+    };
+    let _ = app.update_device_update(Action::Behind("0.0.1".into(), Some(blocked)));
+    assert!(app.device_update_banner().is_some());
+    let _ = app.update_device_update(Action::Start("build-host".into()));
+    assert!(app.device_update_ui.run.is_none());
+
     let _ = app.update_device_update(Action::Dismiss);
-    let _ = app.update_device_update(Action::Behind("0.0.1".into()));
+    let _ = app.update_device_update(Action::Behind("0.0.1".into(), None));
     assert_eq!(need(&app), None);
 }
 

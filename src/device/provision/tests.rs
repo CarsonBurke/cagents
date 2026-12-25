@@ -360,12 +360,23 @@ fn a_device_without_cagents_that_cannot_get_it_from_here_says_why() {
     assert_eq!(
         install_refused(&arm, &refused),
         Some(Check::Install {
+            blocked: Some(installer.clone())
+        })
+    );
+    // An older one that needs the same is told the same.
+    let older = installed("0.2.3");
+    assert_eq!(install_refused(&older, &refused), None);
+    assert_eq!(
+        update_needs_installer(&older, Some(208), &refused),
+        Some(Check::Update {
+            protocol: Some(208),
             blocked: Some(installer)
         })
     );
     // One that may pass is no reason that it can't be installed.
     let offline = Err(io::Error::other("Could not verify the release"));
     assert_eq!(install_refused(&arm, &offline), None);
+    assert_eq!(update_needs_installer(&older, None, &offline), None);
 
     arm.arch = "x86_64".into();
     let planned = plan(&device("cagents"), &OURS, &arm, &Daemon::Stopped);
