@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Fetch what a release's patches are made from: the cagents archives of the
-# last two published releases before VERSION (see scripts/release-files).
+# last two releases before VERSION that everybody was offered, so no prerelease
+# (see scripts/release-files).
 # Releases carry no patches yet, so no release step runs this.
 #
 #   scripts/fetch-older-releases VERSION DIR
@@ -47,7 +48,7 @@ allowed_signers "$(<"$ROOT_DIR/src/update/release-keys.pub")" > "$WORK_DIR/allow
 if ! timeout 120 gh api --hostname github.com --paginate "repos/$REPOSITORY/releases?per_page=100" > "$WORK_DIR/listing" \
     || ! jq -rs --arg version "$VERSION" '
         def key: split(".") | map(tonumber);
-        [.[][] | select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
+        [.[][] | select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
             | {version: .tag_name[1:], names: [.assets[].name]} | select((.version | key) < ($version | key))]
         | sort_by(.version | key) | reverse | .[:2][]
         | ([.names[] | capture("^release-metadata(-(?<generation>[1-9][0-9]*))?\\.json$").generation // "1" | tonumber] | max) as $newest
@@ -56,7 +57,7 @@ if ! timeout 120 gh api --hostname github.com --paginate "repos/$REPOSITORY/rele
     warn "cannot list the published releases, so $VERSION gets no patches"
     exit 0
 fi
-[[ -s $WORK_DIR/older ]] || warn "no release is published before $VERSION, so it gets no patches"
+[[ -s $WORK_DIR/older ]] || warn "no release before $VERSION was offered to everybody, so it gets no patches"
 
 fetch() {
     local version=$1 metadata=$2 directory=$WORK_DIR/$1 archives archive sha256
