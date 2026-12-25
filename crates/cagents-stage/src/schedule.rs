@@ -82,6 +82,7 @@ impl Schedule {
             Looked::Done => {
                 self.answered = Some(now);
                 self.offline = 0;
+                self.refused = Duration::ZERO;
                 INTERVAL
             }
             Looked::Busy => WHILE_BUSY,
@@ -173,6 +174,10 @@ mod tests {
             schedule.looked(now, Looked::Refused(Duration::MAX), spread);
             assert!(schedule.wait(now) < 2 * LONGEST);
         }
+        // Until it gave an answer after all, to somebody who asked.
+        schedule.looked(now, Looked::Done, 0.5);
+        schedule.changed(now + RECENT);
+        assert_eq!(schedule.wait(now + RECENT), SETTLE);
         // One that always wants only a moment is not asked every minute.
         let mut schedule = Schedule::new(now);
         let mut wait = || {

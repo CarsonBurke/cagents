@@ -37,6 +37,9 @@ pub enum Error {
     /// Another one is at it already.
     #[error("the next version is being prepared already")]
     Busy,
+    /// Its publisher took it back, or never offered it to this computer.
+    #[error("cagents {version} is not offered at the moment")]
+    Gone { version: String },
     #[error("the next version needs {} MB more space on the disk", megabytes(*missing))]
     Space { missing: u64 },
     #[error(transparent)]
@@ -72,9 +75,11 @@ impl Error {
             }
             Self::Fetch(_) => "the server with the new versions gave no usable answer".into(),
             Self::Install(_) | Self::Invalid(_) => "the new version could not be prepared".into(),
-            Self::Busy | Self::Space { .. } | Self::Spoiled { .. } | Self::Unfit { .. } => {
-                self.to_string()
-            }
+            Self::Busy
+            | Self::Gone { .. }
+            | Self::Space { .. }
+            | Self::Spoiled { .. }
+            | Self::Unfit { .. } => self.to_string(),
         }
     }
 
@@ -269,12 +274,9 @@ impl Stager<'_> {
     /// returns it complete and verified. Returns `None` when there is nothing
     /// newer that can be used here.
     fn prepare(&self, _: &Only, report: &mut dyn FnMut(Event)) -> Result<Option<Tree>> {
-        let prepared = self.look(report);
+        let mut version = None;
+        let prepared = self.look(&mut version, report);
         let error = prepared.as_ref().err().map(ToString::to_string);
-        let version = match &prepared {
-            Ok((version, _)) => version.clone(),
-            Err(_) => None,
-        };
         let recorded = self.install.lock().and_then(|lock| {
             self.install.update_state(&lock, |state| {
                 state.checked = Some(Checked {
@@ -284,37 +286,50 @@ impl Stager<'_> {
                 });
             })
         });
-        let (_, tree) = prepared?;
+        let tree = prepared?;
         recorded?;
         Ok(tree)
     }
 
-    /// The newest version offered, and its tree if it is to be used here.
-    fn look(&self, report: &mut dyn FnMut(Event)) -> Result<(Option<String>, Option<Tree>)> {
+    /// The version to go to from here, complete. `latest` becomes the one
+    /// everybody is offered as soon as that is known.
+    fn look(
+        &self,
+        latest: &mut Option<String>,
+        report: &mut dyn FnMut(Event),
+    ) -> Result<Option<Tree>> {
         let install = self.install;
         let current = install.current()?;
         let mut patience = Patience::default();
-        let Some(latest) = patience.persist(|| self.feed.latest())? else {
-            return Ok((None, None));
+        *latest = patience.persist(|| self.feed.latest())?;
+        let Some(latest) = latest.clone() else {
+            return Ok(None);
         };
-        self.read_status(&mut patience)?;
-        // Somebody may have asked for a version that is not offered to
-        // everybody yet, or that their other computers run.
-        let state = install.state();
+        let state = self.read_status(&mut patience)?;
+        // What replaces it may take hours to get here.
+        self.take_back(&install.lock()?, &state, Some(&latest))?;
         let ahead = |version: &String| newer(version, &latest).unwrap_or(false);
-        let asked = state.wanted.map(|wanted| wanted.version);
-        let asked = asked.into_iter().chain(self.first.map(str::to_owned));
-        // What is ready because somebody asked stays, until everybody is
-        // offered something newer.
+        // Somebody pressed a button, here or on another computer, that named
+        // the version offered then. Should it be taken back meanwhile, their
+        // press does not bring it here all the same.
+        let wanted = state.wanted.as_ref().map(|wanted| wanted.version.clone());
+        let (wanted, gone) = match wanted {
+            Some(version) if !self.offered(&state, &version, &latest) => (None, Some(version)),
+            wanted => (wanted, None),
+        };
+        // What is ready because somebody asked for that very version stays,
+        // until everybody is offered something newer.
         let ready = state.staged.filter(|staged| staged.asked);
         let ready = ready.map(|staged| staged.version).filter(ahead);
         let candidate = state.candidate.filter(|_| self.early);
         let candidate = candidate.filter(ahead);
-        let first = asked
-            .chain(ready)
-            .map(|version| (version, true))
+        let first = wanted
+            .map(|version| (version, false))
+            .into_iter()
+            .chain(self.first.map(|version| (version.to_owned(), true)))
+            .chain(ready.map(|version| (version, true)))
             .chain(candidate.map(|version| (version, false)));
-        let mut unusable = None;
+        let mut unusable = gone.map(|version| Error::Gone { version });
         for (version, asked) in first {
             if version == latest {
                 break;
@@ -329,7 +344,7 @@ impl Stager<'_> {
                     tracing::warn!(%error, version, "a version somebody asked for is unusable");
                     unusable.get_or_insert(error);
                 }
-                ready => return Ok((Some(latest), ready?)),
+                ready => return ready,
             }
         }
         match (
@@ -337,7 +352,7 @@ impl Stager<'_> {
             unusable,
         ) {
             (None, Some(error)) => Err(error),
-            (ready, _) => Ok((Some(latest), ready)),
+            (ready, _) => Ok(ready),
         }
     }
 
@@ -397,15 +412,15 @@ impl Stager<'_> {
         Ok(())
     }
 
-    /// Whether `tree` may be offered while `latest` is what everybody is
+    /// Whether `version` may be offered while `latest` is what everybody is
     /// offered: making an older release the latest again takes back the ones
     /// after it.
-    fn offered(&self, state: &State, tree: &str, version: &str, latest: &str) -> bool {
+    fn offered(&self, state: &State, version: &str, latest: &str) -> bool {
         !newer(version, latest).unwrap_or(false)
             || state
                 .staged
                 .as_ref()
-                .is_some_and(|staged| staged.tree == tree && staged.asked)
+                .is_some_and(|staged| staged.version == version && staged.asked)
             || (self.early && state.candidate.as_deref() == Some(version))
     }
 
@@ -414,8 +429,7 @@ impl Stager<'_> {
     /// some time ago.
     pub fn taken_back(&self, tree: &Tree) -> Result<Option<String>> {
         let mut patience = Patience::none();
-        self.read_status(&mut patience)?;
-        let state = self.install.state();
+        let state = self.read_status(&mut patience)?;
         let version = tree.version();
         if let Some(it) = state.withdrawn.iter().find(|it| it.version == version) {
             return Ok(Some(format!(
@@ -425,27 +439,38 @@ impl Stager<'_> {
         }
         let latest = patience.persist(|| self.feed.latest())?;
         Ok(latest
-            .filter(|latest| !self.offered(&state, tree.name(), version, latest))
-            .map(|_| format!("cagents {version} is not offered any more")))
+            .filter(|latest| !self.offered(&state, version, latest))
+            .map(|_| {
+                let version = version.to_owned();
+                Error::Gone { version }.to_string()
+            }))
     }
 
-    /// Remembers what the publisher says about the releases. Without a word
-    /// from them, what they said before stands.
-    fn read_status(&self, patience: &mut Patience) -> Result<()> {
-        let seen = self.install.state().status_number;
+    /// Everything known about the versions, with what the publisher says about
+    /// them now. Without a word from them, what they said before stands.
+    fn read_status(&self, patience: &mut Patience) -> Result<State> {
+        let mut state = self.install.state();
         let Some(status) = self.feed.status(patience)? else {
-            return Ok(());
+            return Ok(state);
         };
-        if status.number <= seen {
-            return Ok(());
+        if status.number <= state.status_number {
+            return Ok(state);
         }
-        let lock = self.install.lock()?;
-        self.install.update_state(&lock, |state| {
+        let note = |state: &mut State| {
             state.status_number = status.number;
             state.withdrawn = status.withdrawn(self.feed.target);
-            state.candidate = status.candidate;
-        })?;
-        Ok(())
+            state.candidate.clone_from(&status.candidate);
+        };
+        note(&mut state);
+        // It counts now, also if the disk is full.
+        let noted = self
+            .install
+            .lock()
+            .and_then(|lock| self.install.update_state(&lock, note));
+        if let Err(error) = noted {
+            tracing::warn!(%error, "could not remember what became of the releases");
+        }
+        Ok(state)
     }
 }
 
