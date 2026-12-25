@@ -266,7 +266,7 @@ impl Capability {
             Self::ShowDeviceNotices => "notifications.device.v1",
             Self::AttendedSide => "notifications.attended.v1",
             Self::WorktreeCreation => "device.worktree.creation.v1",
-            Self::EndCodexForChat => "terminal.end_codex_for_chat.v1",
+            Self::EndCodexForChat => "terminal.end_codex.v1",
             Self::AgentStandings => "agent.standing.v1",
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",

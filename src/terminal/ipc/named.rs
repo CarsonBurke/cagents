@@ -2623,7 +2623,7 @@ mod tests {
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
         // changes shape afterwards.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/wire-formats/capabilities/terminal.end_codex_for_chat.v1.json");
+            .join("tests/fixtures/wire-formats/capabilities/terminal.end_codex.v1.json");
         let proof = HostSessionProof {
             host_session_id: "session".into(),
             boot_id: "boot".into(),
