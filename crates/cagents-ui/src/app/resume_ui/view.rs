@@ -299,6 +299,7 @@ impl Cagents {
                         "Restore {}, then open Resume again to continue it.",
                         transcript.display()
                     ))
+                    .focus_stop(true)
                     .size(design::TEXT_CAPTION)
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .width(Length::Fill)
