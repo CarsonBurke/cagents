@@ -109,6 +109,9 @@ impl Runtime {
         source_clock: Option<chat::client::SourceClock>,
     ) {
         let snapshot = self.over_saved_view(snapshot);
+        if self.outlived_error(&snapshot) {
+            self.error = None;
+        }
         let (mut snapshot, landing) = self.over_kept_place(snapshot);
         // Hidden publications number new children too, so a child keeps the
         // number it first appeared with for as long as it stays listed.
@@ -179,6 +182,22 @@ impl Runtime {
         // A subagent that appeared under a resting pointer keeps the row it
         // appeared in until the pointer leaves.
         self.follow_agents_hold();
+    }
+
+    /// Whether this window's own error is about an earlier turn than the one
+    /// `snapshot` has begun. The daemon drops its copy then, and this one
+    /// would have every later turn end with an error. One that the daemon
+    /// still reports stays, as does one that keeps the chat from going on.
+    fn outlived_error(&self, snapshot: &Snapshot) -> bool {
+        self.error.is_some()
+            && self.error != snapshot.error
+            && snapshot.turn_generation > self.snapshot.turn_generation
+            && snapshot.session_id.is_some()
+            && snapshot.session_id == self.snapshot.session_id
+            && self.connected()
+            && self.start_blocked.is_none()
+            && !self.capacity_refused()
+            && !self.identity_refused()
     }
 
     /// Note the turn in which `snapshot`'s plan changed, returning whether the

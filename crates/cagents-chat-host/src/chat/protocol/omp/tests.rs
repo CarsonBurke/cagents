@@ -6303,6 +6303,38 @@ fn switching_sessions_rechecks_unscoped_activity_before_loading_history() {
 }
 
 #[test]
+fn a_turn_found_in_a_switched_session_can_be_stopped_before_its_history_loads() {
+    let mut adapter = Omp {
+        started: true,
+        ready: true,
+        session_id: Some("old".into()),
+        ..Omp::default()
+    };
+    let request = adapter.request("get_state");
+    let mut running = state_reply(&request, "new");
+    running["data"]["isStreaming"] = true.into();
+    let switched = adapter.receive(running).unwrap();
+    assert!(switched.events.contains(&Event::Ready(false)));
+    assert!(adapter.activity.turn_is_busy());
+
+    let stop = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(stop.writes.len(), 1);
+    assert_eq!(stop.writes[0]["type"], "abort");
+    // Only Stop goes ahead of the history.
+    assert!(adapter.command(Command::Compact).is_err());
+
+    adapter.receive(abort_reply(&stop.writes[0])).unwrap();
+    let ended = adapter
+        .receive(json!({"type":"agent_end","isTerminal":true}))
+        .unwrap();
+    assert!(!adapter.activity.turn_is_busy());
+    let loading = adapter
+        .receive(state_reply(&write(&ended, "get_state"), "new"))
+        .unwrap();
+    write(&loading, "get_messages_page");
+}
+
+#[test]
 fn intermediate_agent_end_does_not_announce_or_settle_the_run() {
     let mut adapter = Omp::default();
     adapter.receive(json!({"type":"agent_start"})).unwrap();

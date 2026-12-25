@@ -2024,6 +2024,7 @@ impl Runtime {
             }
             // The same goes for the model its settings name.
             self.configured_model.retarget();
+            self.limit_wait.retarget();
             self.target = target;
         }
     }
