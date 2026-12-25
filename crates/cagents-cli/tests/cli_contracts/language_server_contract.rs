@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 //! `cagents daemon language-server`, as a window on another computer uses it
-//! over SSH: one request on stdin, a marked reply, then the server's own bytes.
+//! over SSH: a greeting, one request on stdin, a marked reply, then the server's
+//! own bytes.
 
 use crate::startup_environment::Home;
 use cagents::language_server::{MARKER, Reply, Request, write_chunks, write_heartbeat};
@@ -50,12 +51,17 @@ impl Helper {
         }
     }
 
+    fn reply(&mut self) -> Reply {
+        let line = self.line();
+        serde_json::from_str(line.strip_prefix(MARKER).expect("a marked reply")).unwrap()
+    }
+
     fn request(&mut self, request: &Request) -> Reply {
+        assert_eq!(self.reply(), Reply::Listening);
         let mut line = serde_json::to_vec(request).unwrap();
         line.push(b'\n');
         self.stdin.as_mut().unwrap().write_all(&line).unwrap();
-        let answer = self.line();
-        serde_json::from_str(answer.strip_prefix(MARKER).expect("a marked reply")).unwrap()
+        self.reply()
     }
 
     fn take(&mut self, count: usize) -> Vec<u8> {
@@ -128,7 +134,7 @@ fn command(home: &Home) -> Command {
 }
 
 fn serve(command: &[&str], root: &Path) -> Request {
-    Request::Serve {
+    Request::Start {
         command: command.iter().map(|word| (*word).to_owned()).collect(),
         root: root.to_owned(),
     }
@@ -144,7 +150,7 @@ fn a_window_can_ask_which_folder_a_server_runs_in() {
     std::os::unix::fs::symlink(&worktree, &link).unwrap();
     let worktree = worktree.canonicalize().unwrap();
     assert_eq!(
-        Helper::start(&mut command(&home)).request(&Request::Root {
+        Helper::start(&mut command(&home)).request(&Request::FindRoot {
             worktree: link,
             path: "package/src/file.txt".into(),
             markers: vec!["marker.toml".into()],

@@ -1,9 +1,10 @@
 //! A language server for a window on another computer: the far end of
 //! `cagents daemon language-server`, which that computer starts over SSH.
 //!
-//! The window writes one [`Request`] as a line of JSON, and is answered with
-//! [`MARKER`] and a [`Reply`] on a line of their own, so that whatever a login
-//! file printed first can be skipped. After [`Reply::Ready`] the helper's
+//! The helper says [`Reply::Listening`] at once, which tells the window that
+//! the link works before anything slow. The window writes one [`Request`] as a
+//! line of JSON and gets one more [`Reply`]. Each reply is a line of JSON after
+//! [`MARKER`], so that whatever a login file printed first can be skipped. After [`Reply::Ready`] the helper's
 //! stdout is the server's, byte for byte, and its stdin carries the server's
 //! input in chunks: a big-endian `u32` length, then that many bytes. A chunk
 //! of no bytes is a heartbeat. sshd may not notice a link that was silently
@@ -12,7 +13,8 @@
 //! The server never outlives the helper's reasons to run it: it ends, with
 //! everything it left in its process group, when the window's input ends or
 //! goes silent, when nobody reads its output any more, or when its folder is
-//! replaced.
+//! replaced. The helper's exit code tells these apart: see
+//! [`ROOT_GONE_EXIT`] and [`WINDOW_SILENT_EXIT`].
 
 use std::{
     ffi::{OsStr, OsString},
@@ -37,10 +39,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::descriptor::OutputHangup;
 
-/// What the line holding the [`Reply`] starts with.
+/// What a line holding a [`Reply`] starts with.
 pub const MARKER: &str = "cagents-language-server ";
 /// The most bytes one chunk of the server's input may hold.
 pub const MAX_CHUNK: usize = 64 * 1024;
+/// The helper's exit code once the server's folder was removed or replaced.
+pub const ROOT_GONE_EXIT: u8 = 66;
+/// The helper's exit code once the window sent neither input nor a heartbeat
+/// for too long.
+pub const WINDOW_SILENT_EXIT: u8 = 68;
+/// What ssh itself exits with when the connection fails.
+const SSH_FAILED_EXIT: u8 = 255;
 const MAX_REQUEST: usize = 64 * 1024;
 const MAX_MARKERS: usize = 64;
 const MAX_MARKER_BYTES: usize = 256;
@@ -53,19 +62,21 @@ const QUEUED_CHUNKS: usize = 16;
 pub enum Request {
     /// Which directory a server for the file at `path`, relative to
     /// `worktree`, runs in; see [`crate::language_server_root::discover`].
-    Root {
+    FindRoot {
         worktree: PathBuf,
         path: PathBuf,
         markers: Vec<String>,
     },
     /// Run `command` in `root`.
-    Serve { command: Vec<String>, root: PathBuf },
+    Start { command: Vec<String>, root: PathBuf },
 }
 
-/// The answer to a [`Request`].
+/// What the helper says: `Listening`, then the answer to the [`Request`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reply {
+    /// The helper is here, and has done nothing yet.
+    Listening,
     /// Both canonical on this computer.
     Root { worktree: PathBuf, root: PathBuf },
     /// The server runs; its output follows.
@@ -97,7 +108,7 @@ const LIMITS: Limits = Limits {
     silence: Duration::from_secs(60),
     check: Duration::from_secs(5),
     grace: Duration::from_millis(500),
-    termination: Duration::from_secs(2),
+    termination: Duration::from_secs(1),
 };
 
 /// Writes `bytes` as the server's input, in as many chunks as they need.
@@ -204,17 +215,26 @@ fn serve_on(
     search_path: impl FnOnce() -> Option<OsString>,
     limits: Limits,
 ) -> io::Result<u8> {
+    reply(&mut output, &Reply::Listening)?;
     let mut input = BufReader::with_capacity(MAX_CHUNK, input);
     let answer = match read_request(&mut input, Instant::now() + limits.request) {
-        Ok(Request::Root {
+        Ok(Request::FindRoot {
             worktree,
             path,
             markers,
         }) => find_root(&worktree, &path, &markers),
-        Ok(Request::Serve { command, root }) => match Server::start(&command, &root, search_path) {
-            Ok(server) => return supervise(server, input, output, limits),
-            Err(answer) => answer,
-        },
+        Ok(Request::Start { command, root }) => {
+            // Before the folder is opened: a login shell can take seconds, in
+            // which the window may leave and the worktree be deleted.
+            let search_path = search_path();
+            if window_left(&mut input)? {
+                return Ok(0);
+            }
+            match start(&command, &root, search_path) {
+                Ok((server, folder)) => return supervise(server, folder, input, output, limits),
+                Err(answer) => answer,
+            }
+        }
         Err(error) => refused(error),
     };
     reply(&mut output, &answer)?;
@@ -282,6 +302,21 @@ fn read_request(input: &mut BufReader<File>, deadline: Instant) -> io::Result<Re
     })
 }
 
+/// Whether the window's input ended, without waiting for more of it.
+fn window_left(input: &mut BufReader<File>) -> io::Result<bool> {
+    if !input.buffer().is_empty()
+        || !crate::descriptor::wait_for_activity(
+            input.get_ref().as_fd(),
+            libc::POLLIN,
+            Some(Instant::now() + Duration::from_millis(1)),
+        )?
+    {
+        return Ok(false);
+    }
+    // A socket whose other end closed can answer with an error instead.
+    Ok(matches!(input.fill_buf(), Ok([]) | Err(_)))
+}
+
 fn find_root(worktree: &Path, path: &Path, markers: &[String]) -> Reply {
     if !worktree.is_absolute() {
         return refused("The worktree must be an absolute path");
@@ -312,6 +347,13 @@ fn find_root(worktree: &Path, path: &Path, markers: &[String]) -> Reply {
         &AtomicBool::new(false),
     )
     .unwrap_or_else(|| worktree.clone());
+    // The reply is JSON, and the root is the worktree or inside it.
+    if root.to_str().is_none() {
+        return refused(format!(
+            "{} has a name that isn't valid UTF-8",
+            root.display()
+        ));
+    }
     Reply::Root { worktree, root }
 }
 
@@ -326,93 +368,98 @@ struct Server {
     /// Set once the child is reaped, after which its group's id may be
     /// another's.
     status: Option<ExitStatus>,
+}
+
+/// The folder a server runs in.
+struct Folder {
     root: PathBuf,
     /// Keeps the folder's inode from being used again while it is compared.
     directory: File,
 }
 
-impl Server {
-    /// Starts `command` in `root`, or says why it can't.
-    fn start(
-        command: &[String],
-        root: &Path,
-        search_path: impl FnOnce() -> Option<OsString>,
-    ) -> Result<Self, Reply> {
-        let Some((program, arguments)) = command
-            .split_first()
-            .filter(|(program, _)| !program.is_empty())
-        else {
-            return Err(refused("The language server command is empty"));
-        };
-        if !root.is_absolute() {
-            return Err(refused("The project folder must be an absolute path"));
-        }
-        // Linux can hold a directory it has no permission to read.
-        let flags = libc::O_DIRECTORY | libc::O_CLOEXEC;
-        #[cfg(target_os = "linux")]
-        let flags = flags | libc::O_PATH;
-        let directory = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(flags)
-            .open(root)
-            .map_err(|error| refused(format!("{} could not be opened: {error}", root.display())))?;
-        let search_path = search_path();
-        // Never the project, whose files must not stand in for the person's
-        // programs.
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|home| home.is_absolute())
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let resolved =
-            resolve_program(program, search_path.as_deref(), &home).ok_or_else(|| {
-                Reply::Missing {
-                    program: program.clone(),
-                }
-            })?;
-        let mut process = Command::new(&resolved);
-        process
-            .args(arguments)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .process_group(0);
-        match search_path {
-            Some(path) => process.env("PATH", path),
-            None => process.env_remove("PATH"),
-        };
-        crate::install_guard::sanitize_child_environment(&mut process);
-        let folder = directory.as_raw_fd();
-        // SAFETY: the hook only makes async-signal-safe system calls and
-        // allocates nothing, and `directory` stays open past the spawn.
-        unsafe {
-            process.pre_exec(move || {
-                // The folder that was opened, not whatever has its name now.
-                if libc::fchdir(folder) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                crate::daemon::seal_inherited_descriptors()
-            });
-        }
-        let child = process.spawn().map_err(|error| {
-            // The search found the program, so only a configured path that
-            // names nothing, or a script whose interpreter is absent (such as
-            // `#!/usr/bin/env node`), is not found now.
-            refused(if error.kind() != io::ErrorKind::NotFound {
-                format!("`{program}` could not be started: {error}")
-            } else if resolved.exists() {
-                format!("`{program}` could not be started: its interpreter was not found")
-            } else {
-                format!("`{program}` doesn't exist")
-            })
+/// Starts `command` in `root`, or says why it can't.
+fn start(
+    command: &[String],
+    root: &Path,
+    search_path: Option<OsString>,
+) -> Result<(Server, Folder), Reply> {
+    let Some((program, arguments)) = command
+        .split_first()
+        .filter(|(program, _)| !program.is_empty())
+    else {
+        return Err(refused("The language server command is empty"));
+    };
+    if !root.is_absolute() {
+        return Err(refused("The project folder must be an absolute path"));
+    }
+    // Linux can hold a directory it has no permission to read.
+    let flags = libc::O_DIRECTORY | libc::O_CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let flags = flags | libc::O_PATH;
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(root)
+        .map_err(|error| refused(format!("{} could not be opened: {error}", root.display())))?;
+    // Never the project, whose files must not stand in for the person's
+    // programs.
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let resolved =
+        resolve_program(program, search_path.as_deref(), &home).ok_or_else(|| Reply::Missing {
+            program: program.clone(),
         })?;
-        Ok(Self {
+    let mut process = Command::new(&resolved);
+    process
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    match search_path {
+        Some(path) => process.env("PATH", path),
+        None => process.env_remove("PATH"),
+    };
+    crate::install_guard::sanitize_child_environment(&mut process);
+    let folder = directory.as_raw_fd();
+    // SAFETY: the hook only makes async-signal-safe system calls and
+    // allocates nothing, and `directory` stays open past the spawn.
+    unsafe {
+        process.pre_exec(move || {
+            // The folder that was opened, not whatever has its name now.
+            if libc::fchdir(folder) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            crate::daemon::seal_inherited_descriptors()
+        });
+    }
+    let child = process.spawn().map_err(|error| {
+        // The search found the program, so only a configured path that
+        // names nothing, or a script whose interpreter is absent (such as
+        // `#!/usr/bin/env node`), is not found now.
+        refused(if error.kind() != io::ErrorKind::NotFound {
+            format!("`{program}` could not be started: {error}")
+        } else if resolved.exists() {
+            format!("`{program}` could not be started: its interpreter was not found")
+        } else {
+            format!("`{program}` doesn't exist")
+        })
+    })?;
+    Ok((
+        Server {
             child,
             status: None,
+        },
+        Folder {
             root: root.to_owned(),
             directory,
-        })
-    }
+        },
+    ))
+}
 
+impl Folder {
     /// Whether another folder, or none, has the name of the server's by now.
     fn replaced(&self) -> bool {
         let Ok(own) = self.directory.metadata() else {
@@ -427,7 +474,9 @@ impl Server {
             ),
         }
     }
+}
 
+impl Server {
     /// Kills whatever is left of the group, and reaps the server. Until then
     /// the unreaped server keeps the group's id from being given to another.
     fn reap(&mut self) -> io::Result<ExitStatus> {
@@ -522,6 +571,7 @@ impl Progress {
 
 fn supervise(
     mut server: Server,
+    folder: Folder,
     input: BufReader<File>,
     mut output: File,
     limits: Limits,
@@ -574,16 +624,25 @@ fn supervise(
         output: false,
         exit: false,
     };
+    let mut silent = false;
     while !progress.next(Instant::now() + limits.check) {
-        if waiting.longer_than(limits.silence) {
-            report("the window stopped answering");
-            break;
-        }
-        if server.replaced() {
-            report("the project folder was replaced");
+        silent = waiting.longer_than(limits.silence);
+        if silent || folder.replaced() {
             break;
         }
     }
+    let reason = if silent {
+        report("the window stopped answering");
+        Some(WINDOW_SILENT_EXIT)
+    } else if folder.replaced() {
+        // Also when the server ended first: this is likely why.
+        report("the project folder was removed or replaced");
+        Some(ROOT_GONE_EXIT)
+    } else {
+        None
+    };
+    // An open folder would keep its worktree from being deleted.
+    drop(folder);
 
     // A server whose input or output ended is usually already on its way out.
     let exited = progress.exits_within(limits.grace);
@@ -594,14 +653,19 @@ fn supervise(
         progress.exits_within(limits.termination);
     }
     let status = server.reap()?;
-    Ok(if exited {
-        status
-            .code()
-            .and_then(|code| u8::try_from(code).ok())
-            .unwrap_or(1)
-    } else {
-        0
+    Ok(match reason {
+        Some(code) => code,
+        None if exited => server_exit(status.code()),
+        None => 0,
     })
+}
+
+/// The helper's exit code for a server that ended by itself with `code`, or by
+/// a signal: its own, unless that one means something else here.
+fn server_exit(code: Option<i32>) -> u8 {
+    code.and_then(|code| u8::try_from(code).ok())
+        .filter(|code| ![ROOT_GONE_EXIT, WINDOW_SILENT_EXIT, SSH_FAILED_EXIT].contains(code))
+        .unwrap_or(1)
 }
 
 /// Says why serving ended, to whoever still reads this helper's stderr.

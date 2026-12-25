@@ -10,33 +10,46 @@ const QUICK: Limits = Limits {
     termination: Duration::from_secs(10),
 };
 
-/// Serves `sh -c script` in `root` on a thread of its own, past
-/// [`Reply::Ready`]. Returns the window's end and the thread.
-fn window(
-    script: &str,
-    root: &Path,
+type Window = BufReader<UnixStream>;
+type Served = thread::JoinHandle<io::Result<u8>>;
+
+fn read_reply(window: &mut Window) -> Reply {
+    let mut line = String::new();
+    window.read_line(&mut line).unwrap();
+    serde_json::from_str(line.strip_prefix(MARKER).expect("a marked reply")).unwrap()
+}
+
+/// Sends `request` to a helper on a thread of its own, once it listens.
+/// Returns the window's end, the thread and the answer.
+fn ask(
+    request: &Request,
+    search_path: impl FnOnce() -> Option<OsString> + Send + 'static,
     limits: Limits,
-) -> (BufReader<UnixStream>, thread::JoinHandle<io::Result<u8>>) {
-    let (mut window, helper) = UnixStream::pair().unwrap();
+) -> (Window, Served, Reply) {
+    let (window, helper) = UnixStream::pair().unwrap();
     window
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     let output = File::from(OwnedFd::from(helper.try_clone().unwrap()));
     let input = File::from(OwnedFd::from(helper));
-    let served =
-        thread::spawn(move || serve_on(input, output, || Some("/usr/bin:/bin".into()), limits));
-    let mut request = serde_json::to_vec(&Request::Serve {
+    let served = thread::spawn(move || serve_on(input, output, search_path, limits));
+    let mut window = BufReader::new(window);
+    assert_eq!(read_reply(&mut window), Reply::Listening);
+    let mut line = serde_json::to_vec(request).unwrap();
+    line.push(b'\n');
+    window.get_mut().write_all(&line).unwrap();
+    let answer = read_reply(&mut window);
+    (window, served, answer)
+}
+
+/// Runs `sh -c script` in `root`.
+fn window(script: &str, root: &Path, limits: Limits) -> (Window, Served) {
+    let request = Request::Start {
         command: vec!["sh".into(), "-c".into(), script.into()],
         root: root.to_owned(),
-    })
-    .unwrap();
-    request.push(b'\n');
-    window.write_all(&request).unwrap();
-    let mut window = BufReader::new(window);
-    let mut line = String::new();
-    window.read_line(&mut line).unwrap();
-    let answer = line.strip_prefix(MARKER).expect("a marked reply");
-    assert_eq!(serde_json::from_str::<Reply>(answer).unwrap(), Reply::Ready);
+    };
+    let (window, served, answer) = ask(&request, || Some("/usr/bin:/bin".into()), limits);
+    assert_eq!(answer, Reply::Ready);
     (window, served)
 }
 
@@ -49,7 +62,7 @@ fn a_silent_window_ends_the_server() {
     };
     // `window` stays open throughout: only the silence can end this.
     let (window, served) = window("exec sleep 600", root.path(), limits);
-    assert_eq!(served.join().unwrap().unwrap(), 0);
+    assert_eq!(served.join().unwrap().unwrap(), WINDOW_SILENT_EXIT);
     drop(window);
 }
 
@@ -61,7 +74,7 @@ fn a_replaced_project_folder_ends_the_server() {
     let (window, served) = window("exec sleep 600", &root, QUICK);
     fs::rename(&root, parent.path().join("moved")).unwrap();
     fs::create_dir(&root).unwrap();
-    assert_eq!(served.join().unwrap().unwrap(), 0);
+    assert_eq!(served.join().unwrap().unwrap(), ROOT_GONE_EXIT);
     drop(window);
 }
 
@@ -77,6 +90,61 @@ fn a_server_that_exits_passes_on_its_last_output_and_code() {
     window.read_exact(&mut output).unwrap();
     assert_eq!(&output, b"last");
     assert_eq!(served.join().unwrap().unwrap(), 7);
+}
+
+#[test]
+fn a_servers_own_code_is_never_taken_for_another_ending() {
+    assert_eq!(server_exit(Some(0)), 0);
+    assert_eq!(server_exit(Some(101)), 101);
+    for code in [
+        None,
+        Some(255),
+        Some(ROOT_GONE_EXIT.into()),
+        Some(WINDOW_SILENT_EXIT.into()),
+    ] {
+        assert_eq!(server_exit(code), 1, "{code:?}");
+    }
+}
+
+#[test]
+fn looking_for_a_root_never_runs_the_login_shell() {
+    let worktree = tempfile::tempdir().unwrap();
+    let request = Request::FindRoot {
+        worktree: worktree.path().to_owned(),
+        path: "file.rs".into(),
+        markers: Vec::new(),
+    };
+    let (_window, served, answer) = ask(&request, || panic!("the PATH was read"), QUICK);
+    let root = worktree.path().canonicalize().unwrap();
+    assert_eq!(
+        answer,
+        Reply::Root {
+            worktree: root.clone(),
+            root,
+        }
+    );
+    assert_eq!(served.join().unwrap().unwrap(), 0);
+}
+
+#[test]
+fn a_window_that_left_during_the_login_shell_starts_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let (window, helper) = UnixStream::pair().unwrap();
+    let output = File::from(OwnedFd::from(helper.try_clone().unwrap()));
+    let input = File::from(OwnedFd::from(helper));
+    let request = Request::Start {
+        command: vec!["touch".into(), "started".into()],
+        root: root.path().to_owned(),
+    };
+    let mut line = serde_json::to_vec(&request).unwrap();
+    line.push(b'\n');
+    (&window).write_all(&line).unwrap();
+    let leave = || {
+        drop(window);
+        Some("/usr/bin:/bin".into())
+    };
+    assert_eq!(serve_on(input, output, leave, QUICK).unwrap(), 0);
+    assert!(!root.path().join("started").exists());
 }
 
 #[test]
