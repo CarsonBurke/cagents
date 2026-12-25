@@ -5494,6 +5494,7 @@ impl ListedProject {
             kind: ProjectEntryKind::Choose,
             held_registry: None,
             resumes: None,
+            creation: None,
         });
     }
 }

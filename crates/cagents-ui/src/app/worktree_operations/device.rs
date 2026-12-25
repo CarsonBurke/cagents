@@ -16,9 +16,9 @@ const MAX_DOUBLINGS: u32 = 5;
 const RELIST: Duration = Duration::from_secs(60);
 
 /// How long the window that started a creation has to set the worktree up
-/// before another does it. The device hands the setup out once, whoever asks
-/// first, and that window is the one the user is waiting at.
-pub(super) const SETUP_GRACE: Duration = Duration::from_secs(15);
+/// before one opened since does it. The device hands the setup out once,
+/// whoever asks first, and that window is the one the user is waiting at.
+const SETUP_GRACE: Duration = Duration::from_secs(15);
 
 /// What this window knows of the creations its device runs for any window.
 #[derive(Debug, Default)]
@@ -260,11 +260,12 @@ impl Cagents {
                     report,
                     setup_waits,
                 } => {
-                    // One this window still follows ends there.
+                    // One this window still follows ends there, and one whose
+                    // setup waits here runs it once its worktree is opened.
                     let following = self
                         .worktree_operations
                         .get(&id)
-                        .is_some_and(|operation| !operation.finished);
+                        .is_some_and(|operation| !operation.finished || operation.setup_waits);
                     if setup_waits && !following {
                         setups.push((*report).clone());
                     }
@@ -305,6 +306,7 @@ impl Cagents {
                 losses: 0,
                 taken_on: true,
                 elsewhere: true,
+                setup_waits: false,
                 outdated_origin: None,
             });
             followed.push(self.follow_device_worktree(id));

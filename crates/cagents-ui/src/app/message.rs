@@ -743,6 +743,7 @@ pub enum Message {
     },
     /// Sets up a worktree that nothing is known to have set up.
     RunWorktreeSetup(crate::model::OperationId),
+    OpenCreatedWorktree(crate::model::OperationId),
     WorktreeSetupPrepared {
         worktree: PathBuf,
         result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
@@ -762,12 +763,14 @@ pub enum Message {
     },
     WorktreeOperationsRehydrated(Result<Vec<crate::repository::WorktreeOperationReport>, String>),
     PrWorktreeCreated {
+        creation: crate::model::OperationId,
         origin: Box<pr_checkout_ui::PrCheckoutOrigin>,
         repository: PathBuf,
         worktree: WorktreeRecord,
         warnings: Vec<crate::process::ProcessFailure>,
     },
     WorktreeCreated {
+        creation: crate::model::OperationId,
         project_id: ProjectId,
         repository: PathBuf,
         worktree: WorktreeRecord,

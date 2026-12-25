@@ -2666,6 +2666,7 @@ impl Cagents {
                 Task::none()
             }
             Message::RunWorktreeSetup(creation) => self.run_worktree_setup(creation),
+            Message::OpenCreatedWorktree(creation) => self.open_created_worktree(creation),
             Message::WorktreeSetupPrepared { worktree, result } => {
                 self.finish_worktree_setup_prepare(worktree, result.map(|prep| *prep))
             }
@@ -2689,6 +2690,7 @@ impl Cagents {
             }
             Message::SubmitWorktree => self.submit_worktree_dialog(),
             Message::PrWorktreeCreated {
+                creation,
                 origin,
                 repository,
                 worktree,
@@ -2702,6 +2704,7 @@ impl Cagents {
                     return Task::none();
                 }
                 self.dispatch(Message::WorktreeCreated {
+                    creation,
                     project_id: origin.project,
                     repository,
                     worktree,
@@ -2710,6 +2713,7 @@ impl Cagents {
                 })
             }
             Message::WorktreeCreated {
+                creation,
                 project_id,
                 repository,
                 worktree,
@@ -2718,6 +2722,7 @@ impl Cagents {
             } => {
                 if crate::device::is_remote() {
                     return self.enter_created_device_worktree(
+                        creation,
                         project_id,
                         worktree.path,
                         &warnings,
@@ -2759,7 +2764,10 @@ impl Cagents {
                 self.sync_worktree_operation_rows();
                 // The new row, its channel and that channel's first pane
                 // are projected after this update.
-                let terminal = if self.workspace_write_held() {
+                let terminal = if self.left_worktree_creation(creation) {
+                    self.offer_created_worktree(creation, &worktree.path, &warnings);
+                    Task::none()
+                } else if self.workspace_write_held() {
                     self.notices.record(TransientNotice::warning(Raised::Asked, chat_ui::WAITING_FOR_WORKSPACE));
                     Task::none()
                 } else {

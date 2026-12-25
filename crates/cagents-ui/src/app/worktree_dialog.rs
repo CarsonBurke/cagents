@@ -2442,6 +2442,7 @@ mod tests {
                     unreachable!();
                 };
                 drop(app.update(Message::PrWorktreeCreated {
+                    creation: id,
                     origin: Box::new(origin),
                     repository: request.repository,
                     worktree,

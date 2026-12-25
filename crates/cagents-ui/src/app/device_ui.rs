@@ -477,6 +477,8 @@ struct ProjectEntry {
     held_registry: Option<uuid::Uuid>,
     /// The chat a created worktree was made again for.
     resumes: Option<Box<resume_ui::ReturningChat>>,
+    /// The creation that made it, while its person may still wait for it.
+    creation: Option<crate::model::OperationId>,
 }
 
 struct ProjectDiscovery {
@@ -1401,23 +1403,62 @@ impl Cagents {
             });
         }
         if entry.kind == ProjectEntryKind::CreatedWorktree {
+            if let Some(creation) = entry.creation
+                && self.left_worktree_creation(creation)
+            {
+                self.offer_created_worktree(creation, &entry.path, &[]);
+                return Task::none();
+            }
             return self.enter_created_worktree(entry.path, entry.resumes);
         }
         self.open_chosen_project(entry.path)
     }
 
-    /// Opens a worktree the creation dialog made on the device.
+    /// Opens a worktree the creation dialog made on the device, or offers it
+    /// to someone who went on to something else.
     pub(super) fn enter_created_device_worktree(
         &mut self,
+        creation: crate::model::OperationId,
         project_id: ProjectId,
         path: PathBuf,
         warnings: &[crate::process::ProcessFailure],
         resumes: Option<Box<resume_ui::ReturningChat>>,
     ) -> Task<Message> {
+        if self.left_worktree_creation(creation) {
+            self.offer_created_worktree(creation, &path, warnings);
+            let Some(project) = self.sidebar_model.project(project_id) else {
+                return Task::none();
+            };
+            let repository = project.repository.clone();
+            return self.repository_load_task(repository, Some(project_id), false);
+        }
         self.status = Some(worktree_operations::created_worktree_notice(
             &path, warnings,
         ));
-        self.enter_device_worktree(project_id, path, ProjectEntryKind::CreatedWorktree, resumes)
+        self.enter_device_worktree(
+            project_id,
+            path,
+            ProjectEntryKind::CreatedWorktree,
+            resumes,
+            Some(creation),
+        )
+    }
+
+    /// Opens a worktree made on the device when its person asks for it, which
+    /// can be before the device lists it.
+    pub(super) fn open_created_device_worktree(
+        &mut self,
+        project_id: ProjectId,
+        path: PathBuf,
+        resumes: Option<Box<resume_ui::ReturningChat>>,
+    ) -> Task<Message> {
+        self.enter_device_worktree(
+            project_id,
+            path,
+            ProjectEntryKind::CreatedWorktree,
+            resumes,
+            None,
+        )
     }
 
     /// Opens a pull request's existing checkout on the device, reading the
@@ -1434,7 +1475,7 @@ impl Cagents {
         if listed {
             self.open_checkout(path, false, DurableChange::Navigation).1
         } else {
-            self.enter_device_worktree(project_id, path, ProjectEntryKind::CreatedWorktree, None)
+            self.open_created_device_worktree(project_id, path, None)
         }
     }
 
@@ -1446,6 +1487,7 @@ impl Cagents {
         path: PathBuf,
         kind: ProjectEntryKind,
         resumes: Option<Box<resume_ui::ReturningChat>>,
+        creation: Option<crate::model::OperationId>,
     ) -> Task<Message> {
         let held_registry = self
             .workspace_write_held()
@@ -1468,6 +1510,7 @@ impl Cagents {
             kind,
             held_registry,
             resumes,
+            creation,
         });
         self.repository_load_task(repository, Some(project_id), false)
     }
@@ -1582,6 +1625,7 @@ impl Cagents {
                 project_id,
                 path,
                 ProjectEntryKind::DeletedWorktree,
+                None,
                 None,
             ),
         }
@@ -3100,12 +3144,8 @@ impl Cagents {
                             Raised::Asked,
                             "Worktree created on the device.",
                         ));
-                        let enter = self.enter_device_worktree(
-                            source.project_id,
-                            path,
-                            ProjectEntryKind::CreatedWorktree,
-                            None,
-                        );
+                        let enter =
+                            self.open_created_device_worktree(source.project_id, path, None);
                         return Task::batch([focus, enter]);
                     }
                     Ok(Reply::Text(text)) => {
@@ -3352,6 +3392,7 @@ impl Cagents {
             },
             held_registry: None,
             resumes: None,
+            creation: None,
         });
         // The chooser closes first, so it doesn't hold back the entry it
         // chose.

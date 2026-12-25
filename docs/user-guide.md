@@ -720,7 +720,10 @@ one and its agent can work without touching the files of another.
 To create one, right-click the project and choose **New worktree…**, or open the
 Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choose
 **Create worktree**, and start a chat or terminal there. The project needs at least
-one commit first. To delete one, open the
+one commit first. The window opens the new worktree when it is ready. If you have
+gone on to something else by then, you stay where you are, and a notice has **Open
+worktree**. The project's setup, if it has one, then runs when you open it. To
+delete one, open the
 **⋯** menu on its row in the Worktrees pane and choose **Delete worktree…**.
 Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).

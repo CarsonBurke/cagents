@@ -2686,6 +2686,7 @@ impl Cagents {
         offset: Option<f32>,
         change: DurableChange,
     ) -> Task<Message> {
+        let arrived = self.arrive_in_created_worktree(&path);
         self.active_workspace = Some(path);
         // In the workspace, the scope is where the window returns, and the
         // strip shows the slots, with what the scope was opened for in the
@@ -2700,13 +2701,13 @@ impl Cagents {
                     .focused
                     .is_some_and(|card| slots::card_is_open(&self.durable, card));
             let strip = self.slots_strip(scoped.focused);
-            return self.install_slots_strip(strip, change);
+            return Task::batch([self.install_slots_strip(strip, change), arrived]);
         }
         self.slots_ui.installed = false;
         let strip = Self::rebuild_workspace(&scoped);
         self.input_focus.awaiting_pane =
             (strip.focused().is_none() && self.shows_unasked().is_none()).then(Instant::now);
-        self.install_strip(strip, offset, change)
+        Task::batch([self.install_strip(strip, offset, change), arrived])
     }
 
     /// Replaces the strip with `strip`, scrolled to `offset` or else to its

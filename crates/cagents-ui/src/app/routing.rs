@@ -181,6 +181,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::TerminalTransfer(action) => action.is_user_action(),
         Message::NewTerminal
         | Message::RunWorktreeSetup(_)
+        | Message::OpenCreatedWorktree(_)
         | Message::NewEditor
         | Message::OpenRepository
         | Message::FocusCard(_)
@@ -493,6 +494,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | pull_request_ui::Action::OpenInBrowser(_)
             )
             | Message::ChromeUi(chrome_ui::Action::Launch(_))
+            | Message::OpenCreatedWorktree(_)
             | Message::MovePaneToChannel { .. }
             | Message::MovePaneBack { .. }
             | Message::PaneDropToChannel { .. }

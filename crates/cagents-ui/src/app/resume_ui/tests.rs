@@ -4760,6 +4760,7 @@ async fn a_chat_whose_worktree_was_deleted_makes_it_again_and_goes_on_there() {
 
     std::fs::create_dir(&worktree).unwrap();
     drop(app.update(Message::WorktreeCreated {
+        creation: crate::model::OperationId::new(),
         project_id,
         repository,
         worktree: crate::repository::WorktreeRecord {

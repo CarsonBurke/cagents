@@ -264,6 +264,15 @@ impl Cagents {
         path: PathBuf,
         resumes: Option<Box<ReturningChat>>,
     ) -> Task<Message> {
+        let arrived = self.arrive_in_created_worktree(&path);
+        Task::batch([self.show_created_worktree(path, resumes), arrived])
+    }
+
+    fn show_created_worktree(
+        &mut self,
+        path: PathBuf,
+        resumes: Option<Box<ReturningChat>>,
+    ) -> Task<Message> {
         let Some(chat) = resumes.map(|chat| *chat) else {
             return self.open_checkout(path, true, DurableChange::Content).1;
         };

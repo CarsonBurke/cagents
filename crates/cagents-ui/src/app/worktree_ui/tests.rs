@@ -2756,6 +2756,7 @@ fn a_created_nested_worktree_opens_in_its_own_channel_with_a_terminal_there() {
     )];
     let _ = app.restore_worktree_scope();
     let _ = app.update(Message::WorktreeCreated {
+        creation: crate::model::OperationId::new(),
         project_id: project,
         repository: root.path().into(),
         worktree: WorktreeRecord {
@@ -2919,6 +2920,7 @@ fn a_created_worktree_renders_below_the_primary_and_above_an_older_sibling() {
         panic!("a created operation reports its outcome");
     };
     let _ = app.update(Message::WorktreeCreated {
+        creation: crate::model::OperationId::new(),
         project_id: project,
         repository: repository.clone(),
         worktree,

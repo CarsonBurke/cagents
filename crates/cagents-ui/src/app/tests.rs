@@ -5751,6 +5751,7 @@ fn a_deferred_local_open_waits_only_for_a_dialog_or_a_save() {
         (app, card)
     };
     let created = |path: &Path| Message::WorktreeCreated {
+        creation: crate::model::OperationId::new(),
         project_id,
         repository: repository.clone(),
         worktree: WorktreeRecord {

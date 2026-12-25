@@ -47,6 +47,9 @@ pub(super) struct ActiveWorktreeOperation {
     /// Another window, or this one before it was reopened, started it on the
     /// device. That window opens what it makes; this one only shows it.
     elsewhere: bool,
+    /// What it made is set up once this window opens it: the setup's terminal
+    /// would take the keyboard from someone who went on to something else.
+    setup_waits: bool,
     /// The pull request it was for, which changed while the device was lost.
     /// Whoever asked for it is told so when it is ready.
     outdated_origin: Option<super::pr_checkout_ui::PrCheckoutOrigin>,
@@ -127,6 +130,14 @@ impl ActiveWorktreeOperation {
         } else {
             None
         }
+    }
+
+    /// The chat it was made again for, unless the person called that off.
+    fn returning_chat(&self) -> Option<&super::resume_ui::ReturningChat> {
+        self.draft
+            .as_ref()
+            .filter(|_| !self.termination_requested)
+            .and_then(|draft| draft.resumes.as_ref())
     }
 
     /// What to tell the person of a creation that ended without a worktree,
@@ -358,6 +369,7 @@ impl Cagents {
                 losses: 0,
                 taken_on: false,
                 elsewhere: false,
+                setup_waits: false,
                 outdated_origin: None,
             },
         );
@@ -438,16 +450,121 @@ impl Cagents {
         }
         Task::none()
     }
-    /// The way back to the dialog, with what was typed, from the notice of a
-    /// creation that made nothing.
+    /// Whether the person went on to something else after asking for this
+    /// worktree. Its dialog closed as it began, so any press since then was
+    /// meant for whatever had the keyboard.
+    pub(super) fn left_worktree_creation(&self, id: OperationId) -> bool {
+        self.worktree_operations.get(&id).is_some_and(|operation| {
+            self.input_focus
+                .input_trace
+                .pressed_since(operation.started)
+        })
+    }
+    /// Says that the worktree at `path` is ready, with the way to it, and
+    /// leaves the person where they are.
+    pub(super) fn offer_created_worktree(
+        &mut self,
+        id: OperationId,
+        path: &Path,
+        warnings: &[crate::process::ProcessFailure],
+    ) {
+        let mut notice = created_worktree_notice(path, warnings)
+            .with_key(NoticeKey::WorktreeCreate(id))
+            .until_dismissed();
+        if let Some(operation) = self.worktree_operations.get(&id) {
+            let waiting = match (operation.setup_waits, operation.returning_chat().is_some()) {
+                (true, true) => Some("Its setup runs and the chat resumes when you open it."),
+                (true, false) => Some("Its setup runs when you open it."),
+                (false, true) => Some("The chat resumes when you open it."),
+                (false, false) => None,
+            };
+            if let Some(waiting) = waiting {
+                notice.message = format!(
+                    "{} {waiting}",
+                    super::worktree_dialog::punctuated(&notice.message)
+                );
+            }
+        }
+        // The chat's folder is there again, however the person gets to it.
+        self.resume_ui
+            .missing
+            .retain(|directory| !directory.starts_with(path));
+        self.status = Some(notice);
+    }
+    /// Opens what a creation made, from the notice that it is ready.
+    pub(super) fn open_created_worktree(&mut self, id: OperationId) -> Task<Message> {
+        // Pressed twice, it opens once.
+        if !self.notice_stands(NoticeKey::WorktreeCreate(id)) || self.refuse_workspace_write() {
+            return Task::none();
+        }
+        let Some(operation) = self.worktree_operations.get(&id) else {
+            return Task::none();
+        };
+        let Some((path, _)) = operation.created_worktree.clone() else {
+            return Task::none();
+        };
+        let project = operation.project;
+        let resumes = operation.returning_chat().cloned().map(Box::new);
+        if crate::device::is_remote() {
+            return self.open_created_device_worktree(project, path, resumes);
+        }
+        self.enter_created_worktree(path, resumes)
+    }
+    /// The window opens the worktree at `path`, however it got there: nothing
+    /// needs to say any more that it is ready, and a setup that waited runs.
+    pub(super) fn arrive_in_created_worktree(&mut self, path: &Path) -> Task<Message> {
+        let made: Vec<_> = self
+            .worktree_operations
+            .iter_mut()
+            .filter(|(_, operation)| {
+                operation
+                    .created_worktree
+                    .as_ref()
+                    .is_some_and(|(created, _)| created == path)
+            })
+            .map(|(&id, operation)| {
+                let intent = std::mem::take(&mut operation.setup_waits)
+                    .then(|| operation.request.as_ref()?.setup_intent.clone())
+                    .flatten();
+                (id, intent)
+            })
+            .collect();
+        let mut setups = Vec::new();
+        for (id, intent) in made {
+            self.resolve_notice(NoticeKey::WorktreeCreate(id));
+            if let Some(intent) = intent {
+                setups.push(self.prepare_worktree_setup_task(
+                    id,
+                    path.to_path_buf(),
+                    &intent,
+                    Duration::ZERO,
+                ));
+            }
+        }
+        Task::batch(setups)
+    }
+    /// The way on from a creation's notice: to the worktree it made, or back
+    /// to the dialog, with what was typed, if it made none.
     pub(super) fn worktree_creation_action(
         &self,
         id: OperationId,
         control: String,
     ) -> Option<NoticeAction> {
         let operation = self.worktree_operations.get(&id)?;
+        let project = self.sidebar_model.project(operation.project)?;
+        if let Some((path, _)) = &operation.created_worktree {
+            // Listed once and no more, it was removed elsewhere.
+            let stands = !operation.listed || project.worktrees.iter().any(|row| row.path == *path);
+            return stands.then(|| {
+                NoticeAction::new(
+                    "Open worktree",
+                    format!("Open worktree {}", operation.label),
+                    control,
+                    Message::OpenCreatedWorktree(id),
+                )
+            });
+        }
         operation.reopenable_draft()?;
-        self.sidebar_model.project(operation.project)?;
         Some(NoticeAction::new(
             "Edit…",
             format!("Edit and retry creating {}", operation.label),
@@ -483,8 +600,8 @@ impl Cagents {
         self.resolve_notice(NoticeKey::WorktreeSetup(id));
         self.prepare_worktree_setup_task(id, worktree, &intent, Duration::ZERO)
     }
-    /// Withdraws the offers to set up what creations other than `by` made at
-    /// `path`.
+    /// Withdraws the offers to set up or open what creations other than `by`
+    /// made at `path`.
     fn withdraw_setups_at(&mut self, path: &Path, by: OperationId) {
         let replaced: Vec<_> = self
             .worktree_operations
@@ -499,6 +616,10 @@ impl Cagents {
             .map(|(&id, _)| id)
             .collect();
         for id in replaced {
+            if let Some(operation) = self.worktree_operations.get_mut(&id) {
+                operation.setup_waits = false;
+            }
+            self.resolve_notice(NoticeKey::WorktreeCreate(id));
             self.resolve_notice(NoticeKey::WorktreeSetup(id));
         }
     }
@@ -550,6 +671,7 @@ impl Cagents {
             !forgotten
         });
         for id in gone {
+            self.resolve_notice(NoticeKey::WorktreeCreate(id));
             self.resolve_notice(NoticeKey::WorktreeSetup(id));
         }
         self.sync_worktree_operation_rows();
@@ -579,6 +701,7 @@ impl Cagents {
         generation: u64,
         result: Result<WorktreeOperationReport, String>,
     ) -> Task<Message> {
+        let left = self.left_worktree_creation(id);
         let Some(operation) = self.worktree_operations.get_mut(&id) else {
             return Task::none();
         };
@@ -637,6 +760,12 @@ impl Cagents {
                 None
             }
         };
+        let setup_waits = (left || elsewhere)
+            && operation.created_worktree.is_some()
+            && setup_intent.as_ref().is_some_and(|intent| {
+                !intent.skip && intent.primary.is_some() && intent.plan.is_some()
+            });
+        operation.setup_waits = setup_waits;
         if resumes.is_some() {
             if operation.created_worktree.is_none() {
                 operation.detail = format!(
@@ -672,22 +801,14 @@ impl Cagents {
             if let Some(repository) = listed {
                 tasks.push(self.repository_load_task(repository, Some(project_id), false));
             }
-            if let (Some(WorktreeCreationOutcome::Created { worktree, .. }), Some(intent)) =
-                (&outcome, &setup_intent)
-            {
-                tasks.push(self.prepare_worktree_setup_task(
-                    id,
-                    worktree.path.clone(),
-                    intent,
-                    device::SETUP_GRACE,
-                ));
-            }
             return Task::batch(tasks);
         }
         if let (Some(repository), Some(WorktreeCreationOutcome::Created { worktree, warnings })) =
             (repository, outcome)
         {
-            let setup = if let Some(intent) = &setup_intent {
+            let setup = if setup_waits {
+                Task::none()
+            } else if let Some(intent) = &setup_intent {
                 self.prepare_worktree_setup_task(id, worktree.path.clone(), intent, Duration::ZERO)
             } else if let Some(error) = invalid_setup {
                 cosmic::task::message(Message::WorktreeSetupPrepared {
@@ -701,6 +822,7 @@ impl Cagents {
                 return Task::batch([
                     close,
                     cosmic::task::message(Message::PrWorktreeCreated {
+                        creation: id,
                         origin: Box::new(origin),
                         repository,
                         worktree,
@@ -712,6 +834,7 @@ impl Cagents {
             return Task::batch([
                 close,
                 cosmic::task::message(Message::WorktreeCreated {
+                    creation: id,
                     project_id,
                     repository,
                     worktree,
@@ -859,6 +982,7 @@ impl Cagents {
                             losses: 0,
                             taken_on: true,
                             elsewhere: false,
+                            setup_waits: false,
                             outdated_origin: None,
                         },
                     );
@@ -1078,6 +1202,7 @@ mod tests {
             losses: 0,
             taken_on: false,
             elsewhere: false,
+            setup_waits: false,
             outdated_origin: None,
         }
     }
@@ -1410,6 +1535,7 @@ mod tests {
                     losses: 0,
                     taken_on: false,
                     elsewhere: false,
+                    setup_waits: false,
                     outdated_origin: None,
                 },
             );
@@ -1504,6 +1630,7 @@ mod tests {
 
         // The window shows what it created without waiting for a listing.
         drop(app.update(Message::WorktreeCreated {
+            creation: id,
             project_id: project,
             repository: "/repo".into(),
             worktree,
@@ -1515,6 +1642,206 @@ mod tests {
         app.sidebar_model.projects[0].worktrees.clear();
         app.sync_worktree_operation_rows();
         assert!(app.sidebar_model.projects[0].operations.is_empty());
+    }
+
+    const TOPIC: &str = "/repo/.worktrees/topic";
+
+    /// A creation under way in `project`, and the report it ends with.
+    fn creating(app: &mut Cagents, project: ProjectId) -> WorktreeOperationReport {
+        let report = set_up_report(setup(Some(false)));
+        app.worktree_operations.insert(
+            report.operation_id,
+            ActiveWorktreeOperation {
+                generation: report.generation,
+                request: report.request.clone(),
+                created_worktree: None,
+                finished: false,
+                state: None,
+                ..created(project, "topic")
+            },
+        );
+        report
+    }
+
+    fn press(app: &Cagents) {
+        app.input_focus
+            .input_trace
+            .record(&iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                iced::mouse::Button::Left,
+            )));
+    }
+
+    /// What the finished creation tells the window it made.
+    fn announced(app: &mut Cagents, report: WorktreeOperationReport) -> Message {
+        let (id, generation) = (report.operation_id, report.generation);
+        let done = app.finish_worktree_operation(id, generation, Ok(report));
+        answer(done, |message| {
+            matches!(message, Message::WorktreeCreated { .. }).then_some(message)
+        })
+    }
+
+    /// The standing offer to open what `id` made: its text and its action.
+    fn offered(app: &Cagents, id: OperationId) -> Option<(String, Vec<String>)> {
+        app.notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::WorktreeCreate(id)))
+            .map(|entry| {
+                (
+                    entry.notice.message.clone(),
+                    app.logged_actions(entry)
+                        .into_iter()
+                        .map(|action| action.label.into_owned())
+                        .collect(),
+                )
+            })
+    }
+
+    #[test]
+    fn a_new_worktree_moves_only_someone_who_still_waits_for_it() {
+        for went_on in [false, true] {
+            let (mut app, project) = app_with_repo();
+            let before = app.active_workspace.clone();
+            let report = creating(&mut app, project);
+            let id = report.operation_id;
+            if went_on {
+                press(&app);
+            }
+            let made = announced(&mut app, report);
+            drop(app.update(made));
+            assert_eq!(app.sidebar_model.projects[0].worktrees.len(), 1);
+            if !went_on {
+                assert_eq!(app.active_workspace.as_deref(), Some(Path::new(TOPIC)));
+                assert_eq!(offered(&app, id), None);
+                continue;
+            }
+            assert_eq!(app.active_workspace, before, "they keep their place");
+            assert_eq!(
+                offered(&app, id),
+                Some((
+                    format!("Created worktree {TOPIC}. Its setup runs when you open it."),
+                    vec!["Open worktree".to_owned()]
+                ))
+            );
+            drop(app.update(Message::OpenCreatedWorktree(id)));
+            assert_eq!(app.active_workspace.as_deref(), Some(Path::new(TOPIC)));
+            assert_eq!(offered(&app, id), None);
+            assert!(!app.worktree_operations[&id].setup_waits);
+        }
+    }
+
+    /// What held the arrival back was itself something else to do.
+    #[test]
+    fn a_new_worktree_held_by_a_dialog_is_offered_when_it_closes() {
+        let (mut app, project) = app_with_repo();
+        let before = app.active_workspace.clone();
+        let report = creating(&mut app, project);
+        let id = report.operation_id;
+        let made = announced(&mut app, report);
+        app.resume_ui.open = true;
+        drop(app.update(made));
+        assert_eq!(app.deferred_navigation.len(), 1);
+        press(&app);
+        let released = crate::app::tests::ready_app_messages(app.update(Message::CancelDialog));
+        for message in released {
+            if matches!(message, Message::WorktreeCreated { .. }) {
+                drop(app.update(message));
+            }
+        }
+        assert_eq!(app.active_workspace, before);
+        assert!(offered(&app, id).is_some());
+    }
+
+    /// A setup's terminal takes the keyboard, so it waits for whoever opens
+    /// the worktree, in whichever window and from wherever they do.
+    #[test]
+    fn a_setup_nobody_waits_for_runs_once_its_worktree_is_opened() {
+        for elsewhere in [false, true] {
+            let (mut app, project) = app_with_repo();
+            let report = creating(&mut app, project);
+            let id = report.operation_id;
+            if elsewhere {
+                app.worktree_operations.get_mut(&id).unwrap().elsewhere = true;
+            } else {
+                press(&app);
+            }
+            drop(app.finish_worktree_operation(id, report.generation, Ok(report)));
+            assert!(app.worktree_operations[&id].setup_waits);
+            let opened = app.arrive_in_created_worktree(Path::new(TOPIC));
+            assert!(!app.worktree_operations[&id].setup_waits);
+            let set_up = answer(opened, |message| match message {
+                Message::WorktreeSetupPrepared { worktree, .. } => Some(worktree),
+                _ => None,
+            });
+            assert_eq!(set_up, Path::new(TOPIC));
+        }
+    }
+
+    #[test]
+    fn an_offered_worktree_says_its_chat_waits_and_goes_with_the_worktree() {
+        let (mut app, project) = app_with_repo();
+        let id = OperationId::new();
+        app.worktree_operations.insert(
+            id,
+            ActiveWorktreeOperation {
+                draft: Some(WorktreeDraft {
+                    resumes: Some(crate::app::resume_ui::ReturningChat::for_test(Some(
+                        "topic",
+                    ))),
+                    ..WorktreeDraft::branch("topic")
+                }),
+                ..created(project, TOPIC)
+            },
+        );
+        app.resume_ui.missing.insert(TOPIC.into());
+        app.offer_created_worktree(id, Path::new(TOPIC), &[]);
+        assert!(app.resume_ui.missing.is_empty(), "its folder is there");
+        let notice = app.status.clone().expect("the offer");
+        assert_eq!(
+            notice.message,
+            format!("Created worktree {TOPIC}. The chat resumes when you open it.")
+        );
+
+        app.forget_worktree_creation(Path::new(TOPIC));
+        assert!(!app.notice_stands(NoticeKey::WorktreeCreate(id)));
+    }
+
+    /// A device lists what it made only once its project is read again, and
+    /// the person can go on until then.
+    #[test]
+    fn a_worktree_made_on_a_device_moves_only_someone_who_still_waits_for_it() {
+        for pressed in ["never", "before it was made", "before it was listed"] {
+            let (mut app, project) = app_with_repo();
+            let before = app.active_workspace.clone();
+            let id = OperationId::new();
+            app.worktree_operations.insert(id, created(project, TOPIC));
+            if pressed == "before it was made" {
+                press(&app);
+            }
+            drop(app.enter_created_device_worktree(id, project, TOPIC.into(), &[], None));
+            if pressed == "before it was listed" {
+                press(&app);
+            }
+            let row = &mut app.sidebar_model.projects[0];
+            row.reloading = false;
+            row.worktrees.push(SidebarWorktree::new(
+                crate::model::WorktreeId::new(),
+                TOPIC.into(),
+                Some("topic".into()),
+                false,
+                false,
+                None,
+                None,
+                None,
+            ));
+            drop(app.update(Message::EnterDeviceProject));
+            if pressed == "never" {
+                assert_eq!(app.active_workspace.as_deref(), Some(Path::new(TOPIC)));
+                assert_eq!(offered(&app, id), None);
+            } else {
+                assert_eq!(app.active_workspace, before, "{pressed}");
+                assert!(offered(&app, id).is_some(), "{pressed}");
+            }
+        }
     }
 
     #[test]
