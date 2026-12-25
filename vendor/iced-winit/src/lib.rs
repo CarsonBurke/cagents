@@ -1860,6 +1860,10 @@ async fn run_instance<P>(
                             window.request_draw();
                         } else if window.visibility.skips_frames() {
                             window.pause_for_visibility();
+                            // Such as one that X11 maps behind a screen locker.
+                            if !window.visibility.is_withheld() {
+                                runtime::frame::presented(id);
+                            }
                         }
                         if let Some(obscured) =
                             window.visibility.take_reported_obscured()
