@@ -166,21 +166,31 @@ impl ControlClient {
             });
         }
         let resolved = match &operation {
-            Request::ResolveProposal { id, .. }
+            Request::ResolveProposal { id, approved, .. }
                 if self.supports(Capability::AutomationVisibility) =>
             {
-                Some(*id)
+                Some((*id, *approved))
             }
             _ => None,
         };
         let mut reply = self.automation_until(authority.clone(), operation, deadline)?;
-        if let Some(id) = resolved {
-            // Its receipt leaves out the visibility a read of it carries.
-            return self.automation_with_visibility_until(
-                authority,
-                Request::Proposal { id },
-                deadline,
+        if let Some((id, approved)) = resolved {
+            // A request answered before keeps its first answer.
+            let saved = matches!(
+                &reply,
+                Response::Proposal(receipt) if !receipt.state.is_pending()
+                    && receipt.state.approved().is_some() == approved
             );
+            // Its receipt leaves out the visibility a read of it carries.
+            return self
+                .automation_with_visibility_until(authority, Request::Proposal { id }, deadline)
+                .map_err(|error| {
+                    if saved {
+                        ControlError::ReceiptUnread(Box::new(error))
+                    } else {
+                        error
+                    }
+                });
         }
         // A daemon that did not negotiate visibility only supports the
         // historical background behavior.
@@ -397,10 +407,12 @@ mod tests {
         }
     }
 
-    /// A daemon that carries visibility only in some replies answers a
-    /// decision with the same settings the request was read with.
-    #[test]
-    fn a_decided_proposal_keeps_the_visibility_it_was_read_with() {
+    /// Declines a request over a daemon that carries visibility only in some
+    /// replies, and closes unless it `answers` the read of the receipt.
+    /// Returns the receipt beside what the client made of it.
+    fn decline_over_visibility_only(
+        answers: bool,
+    ) -> (crate::automations::Proposal, Result<Response, ControlError>) {
         use crate::{
             automations::{Proposal, ProposalState, builtin},
             terminal_ipc::{
@@ -508,6 +520,9 @@ mod tests {
             };
             let read: AutomationWithVisibility = request.decode_payload().unwrap();
             assert_eq!(read.operation, Request::Proposal { id });
+            if !answers {
+                return;
+            }
             let reply = NamedEnvelope::new(
                 PROTOCOL_VERSION,
                 request.request_id,
@@ -518,7 +533,7 @@ mod tests {
             .unwrap();
             write_frame(&mut daemon, &reply.wire()).unwrap();
         });
-        let response = ControlClient::from_stream(stream)
+        let result = ControlClient::from_stream(stream)
             .unwrap()
             .automation_with_visibility(
                 Authority::default(),
@@ -527,10 +542,29 @@ mod tests {
                     revision: 1,
                     approved: false,
                 },
-            )
-            .unwrap();
-        assert_eq!(response, Response::Proposal(Box::new(receipt)));
+            );
         peer.join().unwrap();
+        (receipt, result)
+    }
+
+    #[test]
+    fn a_decided_proposal_keeps_the_visibility_it_was_read_with() {
+        let (receipt, result) = decline_over_visibility_only(true);
+        assert_eq!(result.unwrap(), Response::Proposal(Box::new(receipt)));
+    }
+
+    #[test]
+    fn a_decision_whose_receipt_is_unread_is_said_to_be_saved() {
+        let (_, result) = decline_over_visibility_only(false);
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, ControlError::ReceiptUnread(cause) if cause.is_connection_closed()),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "Your decision was saved, but its receipt couldn't be read."
+        );
     }
 
     #[test]

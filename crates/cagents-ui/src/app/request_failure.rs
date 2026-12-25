@@ -160,6 +160,12 @@ impl Failure {
     /// connection to a store error the daemon passed on as an invalid
     /// request, says what didn't happen and keeps the raw report beneath it.
     pub(super) fn control(error: ControlError, activity: Activity, scoped: bool) -> Self {
+        if let ControlError::ReceiptUnread(cause) = &error {
+            return Self {
+                message: error.to_string(),
+                details: Some(cause.reason()),
+            };
+        }
         if let Some(refusal) = Self::permission_denied(&error, activity, scoped) {
             return refusal;
         }
@@ -372,6 +378,17 @@ mod tests {
                     .contains("Invalid agent session authority")
             );
         }
+    }
+
+    /// Only the read of its receipt was refused, not the decision.
+    #[test]
+    fn a_decision_that_was_saved_is_not_said_to_have_failed() {
+        let error = ControlError::ReceiptUnread(Box::new(refused()));
+        assert_eq!(
+            message(error, Activity::DecideApproval, true),
+            "Your decision was saved, but its receipt couldn't be read.\n\
+             Invalid agent session authority"
+        );
     }
 
     #[test]

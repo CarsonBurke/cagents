@@ -573,9 +573,9 @@ fn approval_summary(
     });
     let default = "The agent's default";
     let shown = match definition.visibility.unwrap_or_default() {
-        crate::automations::Visibility::Headfull => "",
+        crate::automations::Visibility::Headfull => "Each run in the window",
         crate::automations::Visibility::Headless => {
-            ". A run appears only if it stops to ask you something. Find the others in Run history."
+            "A run appears only if it stops to ask you something. Find the others in Run history."
         }
     };
     let each_run = match (definition.session_mode, definition.reuse_minutes) {
@@ -600,7 +600,8 @@ fn approval_summary(
             "Directory: {}",
             display_path(&definition.agent.target.directory)
         ),
-        format!("View: {}{shown}", placement_description(proposal)),
+        format!("View: {}", placement_description(proposal)),
+        format!("Shown: {shown}"),
         format!(
             "Model: {}",
             definition.agent.model.as_deref().unwrap_or(default)
@@ -2274,12 +2275,15 @@ mod tests {
             summary.contains("Each run: Starts a new chat\n"),
             "{summary}"
         );
-        assert!(!summary.contains("A run appears"), "{summary}");
+        assert!(
+            summary.contains("\nShown: Each run in the window\n"),
+            "{summary}"
+        );
         proposal.definition.visibility = Some(crate::automations::Visibility::Headless);
         let headless = approval_summary(&proposal, None, &calendar).join("\n");
         assert!(
             headless.contains(
-                "View: Channel Releases. A run appears only if it stops to ask you something. \
+                "View: Channel Releases\nShown: A run appears only if it stops to ask you something. \
                  Find the others in Run history.\n"
             ),
             "{headless}"
