@@ -813,6 +813,14 @@ fn saved_chats(
 /// What every hosted agent is doing, by everything the daemon knows of it. A
 /// plain shell is no agent, and has no entry.
 pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
+    evidence(host)
+        .into_iter()
+        .map(|(session, evidence)| (session, evidence.standing()))
+        .collect()
+}
+
+/// What [`standings`] judges each agent by.
+pub(super) fn evidence(host: &SharedHost) -> Vec<(TerminalId, Evidence)> {
     let now = super::now();
     let live = hosted_sessions(host, true);
     let recorded = host
@@ -865,7 +873,7 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
                 requesting: !ended && requests.contains_key(&entry.id),
                 ..evidence
             };
-            Some((entry.id, evidence.standing()))
+            Some((entry.id, evidence))
         })
         .collect()
 }

@@ -2769,7 +2769,7 @@ fn provider_line(member: &Member) -> Option<&'static str> {
         && !member.exited
     {
         return Some(
-            "It asked to save or schedule something, which waits for your approval in the cagents window.",
+            "It asked to save or schedule something, which waits for the person's approval in the cagents window.",
         );
     }
     let run_failed = member
@@ -3136,7 +3136,7 @@ fn asks_lines(
         return requests_lines(agent, requests, handles);
     };
     let saved = printable_lines(&format!(
-        "waits for your approval: {saved}\n  To decide it, choose Review request in its chat, in the cagents window on its computer"
+        "waits for the person's approval: {saved}\n  They decide it with Review request in its chat, in the cagents window on its computer"
     ));
     if requests.is_empty() {
         saved

@@ -218,7 +218,15 @@ impl Cagents {
             // from a fetched range, so the working-tree bookkeeping
             // below (source-control reloads, dirty closes) has
             // nothing to do for it.
-            Some(CardRuntime::PullRequests(pane)) => repository_task(pane.runtime.update(action)),
+            Some(CardRuntime::PullRequests(pane)) => {
+                let updated = repository_task(pane.runtime.update(action));
+                let read = pane
+                    .review
+                    .changes_read(&pane.runtime)
+                    .map(move |action| Message::PullRequestReview { card, action })
+                    .map(cosmic::Action::App);
+                Task::batch([updated, read])
+            }
             _ => Task::none(),
         };
         // Every buffer transition the action caused is recorded on the

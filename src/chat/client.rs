@@ -48,6 +48,8 @@ use retirement::*;
 /// How long the agent's process may miss transcript reads before the reader
 /// shows that it is not responding.
 const UNANSWERED_GRACE: Duration = Duration::from_secs(15);
+/// Longer than the daemon gives a provider to open a saved conversation, so
+/// the reply says what happened; see `OPENING_SAVED` in the daemon's `chat`.
 const CHAT_ATTACH_TIMEOUT: Duration = Duration::from_secs(70);
 const CHAT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often one send asks for its account switch while what the conversation
@@ -957,7 +959,13 @@ fn write_request(
                 request,
             },
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| match error {
+            // Found before any of it was written.
+            ipc::FrameError::InvalidLength { .. } | ipc::FrameError::Allocation { .. } => {
+                super::failure::delivery::OVERSIZED_INPUT.into()
+            }
+            error => error.to_string(),
+        })?;
     if let Some(visible) = visibility {
         *announced = visible;
         if visible {
@@ -3409,7 +3417,7 @@ impl ClientHandle {
         drop(place);
         let result = sent
             .map_err(|error| {
-                if uncertain {
+                if uncertain && error != super::failure::delivery::OVERSIZED_INPUT {
                     super::failure::delivery::LOST_DELIVERY_OUTCOME.into()
                 } else {
                     StartFailure::from(error)

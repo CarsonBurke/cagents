@@ -1,6 +1,9 @@
 //! Immutable consent requests. Activation and the exact approval receipt are
 //! committed together; no pending record participates in scheduler claims.
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Mutex,
+};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
@@ -32,6 +35,36 @@ pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+/// What `read` makes of each row of `query`, whose first column is the
+/// request's ID. A row it can't read is left out, so that one bad request
+/// hides nobody else's; that is said once, as listings ask this often.
+pub(super) fn readable<T>(
+    db: &Connection,
+    query: &str,
+    read: impl Fn(&rusqlite::Row<'_>) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    static TOLD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut query = db
+        .prepare_cached(query)
+        .map_err(|error| error.to_string())?;
+    let mut rows = query.query([]).map_err(|error| error.to_string())?;
+    let mut requests = Vec::new();
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        match read(row) {
+            Ok(request) => requests.push(request),
+            Err(error) => {
+                let id: String = row.get(0).unwrap_or_default();
+                let mut told = TOLD.lock().unwrap_or_else(|p| p.into_inner());
+                if !told.contains(&id) {
+                    tracing::warn!(%id, %error, "a request waiting for the person can't be read");
+                    told.insert(id);
+                }
+            }
+        }
+    }
+    Ok(requests)
 }
 
 fn encode(value: &impl serde::Serialize) -> Result<String, String> {
@@ -121,31 +154,26 @@ impl Registry {
     pub(in crate::host) fn undecided_requests(
         &self,
     ) -> Result<HashMap<TerminalId, String>, String> {
-        let scheduled = self
-            .db
-            .prepare_cached(
-                "SELECT json_extract(record,'$.created_ms'), owner, summary
-                FROM automation_proposals WHERE pending=1 ORDER BY 1, id",
-            )
-            .and_then(|mut query| {
-                query
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .map_err(|error| error.to_string())?;
-        let mut requests = Vec::new();
-        for (created, owner, summary) in scheduled {
-            let owner: Origin = serde_json::from_str(&owner).map_err(|error| error.to_string())?;
-            if let Origin::Child { parent } = owner {
+        let scheduled = readable(
+            &self.db,
+            "SELECT id, json_extract(CASE WHEN json_valid(record) THEN record END,
+                '$.created_ms'), owner, summary
+            FROM automation_proposals WHERE pending=1 ORDER BY id",
+            |row| {
+                let created = row.get::<_, i64>(1).map_err(|error| error.to_string())?;
+                let owner: String = row.get(2).map_err(|error| error.to_string())?;
+                let owner: Origin =
+                    serde_json::from_str(&owner).map_err(|error| error.to_string())?;
+                let summary: String = row.get(3).map_err(|error| error.to_string())?;
                 let proposal: ProposalSummary =
                     serde_json::from_str(&summary).map_err(|error| error.to_string())?;
-                requests.push((created, parent, asks_to_schedule(&proposal)));
+                Ok((created, owner, asks_to_schedule(&proposal)))
+            },
+        )?;
+        let mut requests = Vec::new();
+        for (created, owner, asks) in scheduled {
+            if let Origin::Child { parent } = owner {
+                requests.push((created, parent, asks));
             }
         }
         for (created, proposal) in self.undecided_commands()? {
@@ -597,6 +625,38 @@ mod tests {
             everyone(&registry),
             HashMap::from([(parent.0, save.clone()), (successor, save)])
         );
+        // One that can't be read hides nobody else's.
+        let before = everyone(&registry);
+        let summary = encode(&ProposalSummary::from(&scheduled)).unwrap();
+        for (record, summary) in [
+            ("{}", summary.as_str()),
+            ("not JSON", summary.as_str()),
+            (r#"{"created_ms":102}"#, "{}"),
+        ] {
+            let id = Uuid::new_v4().to_string();
+            let owner = encode(&scheduled.owner).unwrap();
+            registry
+                .db
+                .execute(
+                    "INSERT INTO automation_proposals(id,owner,repository,pending,record,summary) VALUES(?1,?2,'',1,?3,?4)",
+                    params![id, owner, record, summary],
+                )
+                .unwrap();
+            registry
+                .db
+                .execute(
+                    "INSERT INTO command_proposals(id,owner,pending,record,summary) VALUES(?1,?2,1,?3,'{}')",
+                    params![id, parent.to_string(), record],
+                )
+                .unwrap();
+            assert_eq!(everyone(&registry), before, "{record}");
+            for table in ["automation_proposals", "command_proposals"] {
+                registry
+                    .db
+                    .execute(&format!("DELETE FROM {table} WHERE id=?1"), [&id])
+                    .unwrap();
+            }
+        }
         registry
             .db
             .execute("UPDATE command_proposals SET pending=0", [])

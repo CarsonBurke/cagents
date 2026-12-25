@@ -1384,8 +1384,8 @@ fn requests_say_what_each_action_does() {
     // What it asked to save is named with where to decide it, before what can
     // be answered here.
     let saved = Some("Save the command “Release notes”");
-    let decide = "waits for your approval: Save the command “Release notes”\n  \
-        To decide it, choose Review request in its chat, in the cagents window on its computer";
+    let decide = "waits for the person's approval: Save the command “Release notes”\n  \
+        They decide it with Review request in its chat, in the cagents window on its computer";
     assert_eq!(asks_lines(agent, &[], saved, Handles::default()), decide);
     let both = asks_lines(
         agent,
@@ -2334,7 +2334,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
                 ActivityState::Idle,
                 Standing::Approval,
                 Some(
-                    "It asked to save or schedule something, which waits for your approval in the cagents window.",
+                    "It asked to save or schedule something, which waits for the person's approval in the cagents window.",
                 ),
             ),
             (
