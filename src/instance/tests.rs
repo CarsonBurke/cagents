@@ -1108,6 +1108,25 @@ fn update_guard_sees_no_windows_without_mistaking_its_own_fence_for_a_legacy_ui(
 
 #[cfg(target_os = "linux")]
 #[test]
+fn an_update_lets_go_of_the_launch_fence_and_takes_it_back() {
+    let runtime = tempdir().unwrap();
+    let guard = guard_in(runtime.path());
+    let fence = daemon_admission::fence_path_in(runtime.path());
+    let held = || exclusive_lock_is_held(&open_owned_lock(&fence).unwrap()).unwrap();
+
+    let held_meanwhile = guard.while_free(Duration::ZERO, held).unwrap();
+    assert!(!held_meanwhile);
+    assert!(held());
+
+    // Somebody opened a window and hasn't let go yet.
+    let opening = guard.while_free(Duration::ZERO, || {
+        owned_lock(&fence, libc::LOCK_SH | libc::LOCK_NB).unwrap()
+    });
+    assert_eq!(opening.err().unwrap().kind(), io::ErrorKind::WouldBlock);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn desktop_capture_uses_the_two_verified_window_owners() {
     let runtime = LingeringWindow::runtime();
     let mut guard = guard_in(runtime.path());

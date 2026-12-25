@@ -9,8 +9,7 @@
 //! program goes on from what is written down.
 
 use super::*;
-use crate::{companion::Product, instance::WindowDisplays};
-use std::collections::BTreeSet;
+use crate::companion::Product;
 
 /// How long this may take, and so how long another program waits for it.
 pub const PACKAGE_UPGRADE_LIMIT: Duration = Duration::from_secs(10 * 60);

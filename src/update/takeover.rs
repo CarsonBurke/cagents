@@ -20,10 +20,11 @@ use super::*;
 use crate::{
     daemon::{RuntimePaths, lease_handoff::LeaseHandoff, standby::Parked},
     install_guard::CurrentExchange,
-    instance::UiUpdateGuard,
+    instance::{UiUpdateGuard, WindowDisplay, WindowDisplays},
     model::TerminalId,
     pinned_process::PinnedProcess,
 };
+use std::collections::BTreeSet;
 
 mod package;
 
@@ -33,6 +34,9 @@ pub use package::{
 
 /// The oldest release whose service can be killed under what it hosts.
 const OLDEST_REPLACEABLE: Version = Version::new(0, 2, 19);
+/// How long whoever opened a window or began an update may take to let go of
+/// the launch fence.
+const FENCE_WAIT: Duration = Duration::from_secs(60);
 /// How long a killed service may take to be gone.
 const STOP_WAIT: Duration = Duration::from_secs(30);
 /// How long windows that saved themselves may take to close.
@@ -255,10 +259,14 @@ pub(super) fn replace(
         candidate,
         previous,
         service: Service::new(kept)?,
+        opens_on: BTreeSet::new(),
     };
+    if !resumed {
+        takeover.try_window(&mut guard)?;
+    }
     let result = if let Some(reason) = takeover.service.kept.reason() {
         Err(invalid(reason))
-    } else if takeover.serves_candidate() {
+    } else if resumed && takeover.serves_candidate() {
         takeover.confirm(None)
     } else {
         match takeover.prepare(&guard) {
@@ -271,7 +279,7 @@ pub(super) fn replace(
                 return Ok(None);
             }
             prepared => prepared.and_then(|prepared| {
-                takeover.close_windows(&mut guard, &prepared.stamp)?;
+                takeover.close_windows(&mut guard)?;
                 takeover.switch(prepared)
             }),
         }
@@ -430,7 +438,6 @@ impl Service {
 
 /// The new version, started but not yet serving.
 struct Prepared {
-    stamp: installed::Stamp,
     standby: Parked,
     selection: Option<CurrentExchange>,
 }
@@ -441,6 +448,8 @@ struct Takeover<'a> {
     candidate: &'a InstallLayout,
     previous: PathBuf,
     service: Service,
+    /// Where the new version has opened a window.
+    opens_on: BTreeSet<WindowDisplay>,
 }
 
 impl Takeover<'_> {
@@ -458,8 +467,45 @@ impl Takeover<'_> {
         matches!(self.service.running(), Ok(Some(process)) if self.is_candidate(&process))
     }
 
+    /// Has the new version open a window wherever the running one has some.
+    /// That changes nothing yet, so messages go on meanwhile: the running
+    /// version takes none while the launch fence is held.
+    fn try_window(&mut self, guard: &mut UiUpdateGuard) -> Result<(), UpdateError> {
+        guard.capture_window_displays()?;
+        if guard.window_displays().is_some() {
+            let guard = &*guard;
+            guard.while_free(FENCE_WAIT, || self.open_window(guard))??;
+        }
+        Ok(())
+    }
+
+    fn open_window(&mut self, guard: &UiUpdateGuard) -> Result<(), UpdateError> {
+        let root = &self.candidate.version_root;
+        let displays = guard.window_displays();
+        let cancellation = CancellationToken::for_job(self.state, &self.job.id)?;
+        windows::verify_candidate(
+            self.state,
+            self.job,
+            displays.is_some(),
+            &cancellation,
+            || installed::stamp(root)?.open_ui(root),
+            displays,
+        )?;
+        self.opens_on.extend(
+            displays
+                .into_iter()
+                .flat_map(|it| it.slots.values().cloned()),
+        );
+        Ok(())
+    }
+
     /// Everything that can fail while the running service still serves.
     fn prepare(&self, guard: &UiUpdateGuard) -> Result<Prepared, UpdateError> {
+        if self.service.kept.previous()?.is_none()
+            && previous_root(self.candidate).as_ref() != Some(&self.previous)
+        {
+            return Err(invalid("cagents was updated in the meantime"));
+        }
         let root = &self.candidate.version_root;
         let prefix = &self.candidate.prefix;
         let stamp = installed::stamp(root)?;
@@ -473,33 +519,21 @@ impl Takeover<'_> {
         };
         self.service.kept.begin(&self.previous)?;
         self.service.kept.reserve()?;
-        Ok(Prepared {
-            stamp,
-            standby,
-            selection,
-        })
+        Ok(Prepared { standby, selection })
     }
 
     /// Has every window save itself and close. One that can't, as while
     /// something in it isn't saved, ends the update with its reason.
-    fn close_windows(
-        &mut self,
-        guard: &mut UiUpdateGuard,
-        stamp: &installed::Stamp,
-    ) -> Result<(), UpdateError> {
+    fn close_windows(&mut self, guard: &mut UiUpdateGuard) -> Result<(), UpdateError> {
         // An earlier run may have closed some already.
         let closed = windows::slots_to_reopen_in(self.state)?;
         if closed.is_empty() {
             guard.capture_window_displays()?;
-            let cancellation = CancellationToken::for_job(self.state, &self.job.id)?;
-            windows::verify_candidate(
-                self.state,
-                self.job,
-                guard.has_running_windows()?,
-                &cancellation,
-                || stamp.open_ui(&self.candidate.version_root),
-                guard.window_displays(),
-            )?;
+            let elsewhere =
+                |it: &WindowDisplays| it.slots.values().any(|on| !self.opens_on.contains(on));
+            if guard.window_displays().is_some_and(elsewhere) {
+                self.open_window(guard)?;
+            }
         } else {
             windows::restore_displays(guard, self.state, self.job, &closed)?;
         }
