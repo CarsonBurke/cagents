@@ -6,12 +6,16 @@ import sys
 sys.dont_write_bytecode = True
 
 from collections import Counter
+import fcntl
 import json
+import os
 from pathlib import Path
 import random
+import shutil
 import socket
 import sqlite3
 import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -352,12 +356,54 @@ class Strikes(unittest.TestCase):
         self.assertLessEqual(max(hit.values()) - min(hit.values()), 1)
         self.assertTrue(all(0 <= strike.delay <= proof.MOMENTS[strike.moment] for strike in strikes))
 
+    def test_where_nobody_asks_only_processes_tell_the_moment(self):
+        strikes = [proof.Strike.choose(index, random.Random(1), proof.UNASKED_MOMENTS) for index in range(40)]
+        self.assertEqual({strike.moment for strike in strikes}, {"press", "start", "end"})
+        self.assertIn(("keeper",), {strike.victims for strike in strikes if strike.moment == "end"})
+
     def test_the_same_seed_strikes_the_same(self):
         first, second = (
             [proof.Strike.choose(index, rng) for index in range(30)]
             for rng in (random.Random(7), random.Random(7))
         )
         self.assertEqual(first, second)
+
+
+class Families(unittest.TestCase):
+    def test_a_service_and_its_supervisor_are_told_apart_and_seen_to_end(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as version:
+            shell = Path(version, "cagentsd")
+            shutil.copy("/bin/sleep", shell)
+            service = subprocess.Popen(["cagentsd", "30"], executable=shell)
+            try:
+                began = time.monotonic()
+                with proof.Family(service.pid) as family:
+                    service.kill()
+                    service.wait()
+                    time.sleep(0.05)
+                line, = family.summary(began)
+            finally:
+                service.kill()
+            self.assertRegex(line, rf"^{service.pid} service of {version}, child of {os.getpid()}, .*, gone \d+$")
+
+
+class Installers(unittest.TestCase):
+    def test_another_installer_keeps_the_fence_once_it_has_it(self):
+        with tempfile.NamedTemporaryFile(dir="/var/tmp") as fence, patch.object(proof, "INSTALLER_SECONDS", 0.2):
+            begun = threading.Event()
+            with open(fence.name, "r+b") as service, proof.Installer(fence.name, begun, 0.0) as installer:
+                fcntl.flock(service, fcntl.LOCK_EX)
+                begun.set()
+                time.sleep(0.1)
+                freed = time.monotonic()
+                fcntl.flock(service, fcntl.LOCK_UN)
+                time.sleep(0.1)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(service, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            since, until = installer.held
+            self.assertGreaterEqual(since, freed)
+            self.assertAlmostEqual(until - since, 0.2, delta=0.1)
+            fcntl.flock(fence.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 class Service(threading.Thread):
