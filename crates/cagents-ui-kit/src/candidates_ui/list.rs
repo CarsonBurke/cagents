@@ -778,7 +778,7 @@ impl<'a> View<'a> {
 
     /// The latest thing that matters about a row's work: an agent there that
     /// waits for the person or can't go on, what stands in the way of landing
-    /// it, commits left behind, what they left unsent, and otherwise what it is
+    /// it, what they left unsent, commits left behind, and otherwise what it is
     /// about. Work that shares its title with other work says which it is
     /// first.
     fn words(
@@ -822,8 +822,6 @@ impl<'a> View<'a> {
             (halt_words(halt, also.is_none(), calendar).into(), class)
         } else if let Some(trouble) = trouble {
             (trouble.into(), design::destructive_text)
-        } else if entry.unpushed() {
-            (UNPUSHED.into(), design::warning_text)
         } else if let Some(unsent) = unsent {
             let words = if unsent.is_sending() {
                 "Sending your feedback…"
@@ -833,6 +831,9 @@ impl<'a> View<'a> {
                 "You have feedback you haven’t sent"
             };
             (words.into(), design::accent_text)
+        } else if entry.unpushed() {
+            // Its status mark says so beside any of the others.
+            (UNPUSHED.into(), design::warning_text)
         } else {
             let filed = row
                 .filed

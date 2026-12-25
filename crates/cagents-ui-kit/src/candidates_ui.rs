@@ -1019,8 +1019,7 @@ impl State {
         })
     }
 
-    /// What the key and the button that steward a row do now: mark it, or
-    /// take it off the queue where it waits. Nothing once an agent has it.
+    /// What the key that stewards a row does now: mark it, or take it off the queue where it waits. Nothing once an agent has it.
     fn steward_toggle(&self, row: &Row) -> Option<steward_ui::Command> {
         let item = ItemRef::of(self.item_to_steward(row)?);
         steward_ui::toggle(self.steward.as_deref()?, &[item])

@@ -3572,6 +3572,21 @@ fn a_row_says_that_commits_of_its_pull_request_were_not_pushed() {
     assert!(!name(&item).contains(said));
     item.pull_request = Some(pull_request(48, "Keep labels upright"));
     assert!(name(&item).contains(said), "{}", name(&item));
+
+    // Beside feedback the person hasn't sent, its mark still says so.
+    let filed = Candidate {
+        project: "/atlas/.git".into(),
+        branch: "a".into(),
+        ..candidate(1, "Filed", NOW)
+    };
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), vec![filed.clone()]);
+    show(&mut state, filed, Vec::new());
+    write(&mut state, "Split this function");
+    state.update(Action::Back);
+    let both = row_name(&state);
+    let unsent = "You have feedback you haven’t sent";
+    assert!(both.contains(&format!(", {unsent}, {said}, ")), "{both}");
+
     item.head_comparison = Some(work::HeadComparison {
         unpushed: Some(false),
         unpulled: Some(true),
