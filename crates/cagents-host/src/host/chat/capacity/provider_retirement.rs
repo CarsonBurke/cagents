@@ -876,10 +876,17 @@ mod tests {
         OpensLooser,
     }
 
+    /// The thread of this process's one test, which no other test's Codex has:
+    /// a daemon looks through every process for one that still writes to the
+    /// thread it opens again.
     #[cfg(target_os = "linux")]
-    const CODEX_THREAD: &str = "72200000-1111-4111-8111-111111111111";
+    fn codex_thread() -> &'static str {
+        static THREAD: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+        &THREAD
+    }
 
-    /// An idle Codex agent on the fixture server, in [`CODEX_THREAD`], that
+    /// An idle Codex agent on the fixture server, in [`codex_thread`], that
     /// has finished its first run.
     #[cfg(target_os = "linux")]
     fn codex_agent(
@@ -902,7 +909,7 @@ mod tests {
 
         let home = root.join("home/.codex");
         agent_execution::tests::install_codex(root);
-        let thread = CODEX_THREAD;
+        let thread = codex_thread();
         std::fs::write(
             home.join("fixture-turn.json"),
             serde_json::json!({"threadId":thread,"name":"Idle Codex","items":[],"answer":"Done."})
@@ -1039,9 +1046,9 @@ mod tests {
         assert!(!successor.same_actor(&handle));
         assert_eq!(
             successor.confirmed_session_id().as_deref(),
-            Some(CODEX_THREAD)
+            Some(codex_thread())
         );
-        assert_eq!(resumed(), format!("{CODEX_THREAD}\n"));
+        assert_eq!(resumed(), format!("{}\n", codex_thread()));
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
@@ -1192,7 +1199,7 @@ mod tests {
             let registry = agent_execution::registry(&host).unwrap();
             let mut registry = registry.lock().unwrap();
             registry
-                .save_owed_modes(&[(CODEX_THREAD.to_owned(), "yolo".to_owned())].into())
+                .save_owed_modes(&[(codex_thread().to_owned(), "yolo".to_owned())].into())
                 .unwrap();
             host.services().owed_modes().load(&registry).unwrap();
         }
@@ -1321,12 +1328,12 @@ mod tests {
         next.load(&agent_execution::registry(&host).unwrap().lock().unwrap())
             .unwrap();
         assert_eq!(
-            next.get(CODEX_THREAD).as_deref(),
+            next.get(codex_thread()).as_deref(),
             Some("readOnly"),
             "the next process is given the one Codex took last"
         );
         assert!(
-            !next.chose(CODEX_THREAD, |mode| mode == "yolo"),
+            !next.chose(codex_thread(), |mode| mode == "yolo"),
             "the narrower choice ended the one before"
         );
         drop(choosing);
@@ -1361,7 +1368,7 @@ mod tests {
         // It has more than this. A chat goes on without one that allows more.
         agent_execution::continuation::opens(&host, &session, Some("readOnly"));
         assert_eq!(
-            host.services().owed_modes().get(CODEX_THREAD).as_deref(),
+            host.services().owed_modes().get(codex_thread()).as_deref(),
             Some("readOnly")
         );
         host.lock()
@@ -1660,7 +1667,7 @@ mod tests {
             .unwrap();
         }
         let (agent, source, handle) = codex_agent(&host, request, root);
-        let thread = CODEX_THREAD;
+        let thread = codex_thread();
 
         agent_execution::tests::eventually(
             || {
