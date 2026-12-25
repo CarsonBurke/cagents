@@ -205,7 +205,7 @@ cagents daemon stop --confirm
 | --- | --- |
 | `ui [--new-window \| --window NAME]` | Launch the UI, open another window, or open a named window |
 | `daemon start` | Start the background service if it is not already running; one that is still closing is waited for, up to 30 seconds |
-| `daemon status` | Report whether the background service runs, with `cli_version` and `daemon_version` |
+| `daemon status` | Report whether the background service runs, or is about to start again, with `cli_version` and `daemon_version` |
 | `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the background service at boot through a systemd user unit, and optionally resume stopped chats and agents when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
 | `daemon upgrade [--yes] [--wait-for-idle]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
 | `daemon stop` | Stop the background service and wait for exit (see below) |
@@ -594,7 +594,7 @@ lease.
 ### While the daemon is away
 
 A daemon that is replaced is back within a moment, so whoever finds it gone
-asks again for up to 10 seconds instead of failing: a command, an agent's tool
+asks again for up to 15 seconds instead of failing: a command, an agent's tool
 call, a terminal's hook or a bridge whose connection is refused or ends, or that
 is told that the daemon is stopping. What only reads is simply asked again. What
 changes something is sent again only where the daemon had not taken it or

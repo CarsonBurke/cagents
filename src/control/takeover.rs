@@ -9,8 +9,10 @@ use crate::{
     terminal_ipc::named::Asked,
 };
 
-/// How long a client looks for the daemon that takes over.
-pub const TAKEOVER: Duration = Duration::from_secs(10);
+/// How long a client looks for the daemon that takes over. After a second
+/// crash in a row that daemon may be started only seconds later, and then has
+/// to start.
+pub const TAKEOVER: Duration = Duration::from_secs(15);
 /// How many daemons in a row may go away over one request. One that ends
 /// whichever daemon reads it must not go on to end the next.
 const LOST_ANSWERS: usize = 3;
