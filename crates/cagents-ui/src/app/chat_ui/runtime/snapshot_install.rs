@@ -9,6 +9,7 @@ impl Runtime {
         self.refresh_snapshot();
         // They see all of it now, so what comes next comes in sight.
         if self.is_visible()
+            && self.kept_place.is_none()
             && self.reader().is_some_and(|handle| !handle.is_behind())
             && self.shows_publication()
         {
@@ -37,7 +38,10 @@ impl Runtime {
             && self
                 .reader()
                 .and_then(|handle| handle.resident_snapshot_with_clock())
-                .is_some_and(|(snapshot, _)| self.logical_prose.has_projected(&snapshot))
+                .is_some_and(|(snapshot, _)| {
+                    self.logical_prose
+                        .has_projected(self.with_kept_place(&snapshot))
+                })
     }
 
     pub(in crate::app) fn refresh_snapshot(&mut self) {
@@ -101,10 +105,11 @@ impl Runtime {
     /// interaction state. Archived conversations use the same presentation path.
     pub(in crate::app) fn install_snapshot(
         &mut self,
-        mut snapshot: Arc<Snapshot>,
+        snapshot: Arc<Snapshot>,
         source_clock: Option<chat::client::SourceClock>,
     ) {
-        snapshot = self.over_saved_view(snapshot);
+        let snapshot = self.over_saved_view(snapshot);
+        let (mut snapshot, landing) = self.over_kept_place(snapshot);
         // Hidden publications number new children too, so a child keeps the
         // number it first appeared with for as long as it stays listed.
         self.child_ordinals.observe(&snapshot.subagents);
@@ -165,6 +170,12 @@ impl Runtime {
                 .observe(self.session.id, &self.snapshot, &snapshot);
         }
         self.install_presented_snapshot(snapshot, source_clock);
+        if let Some((row, at)) = landing {
+            if self.selected_subagent.is_none() {
+                self.open_fold_holding(&row);
+            }
+            self.scroll_memory.go_to(&row, at);
+        }
         // A subagent that appeared under a resting pointer keeps the row it
         // appeared in until the pointer leaves.
         self.follow_agents_hold();

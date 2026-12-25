@@ -154,6 +154,9 @@ impl Runtime {
             self.forget_local_presentations();
         }
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
+        if !visible {
+            self.drop_kept_place();
+        }
         if changed && !visible {
             self.find_navigation.reader_moved();
         }
@@ -445,6 +448,7 @@ impl Runtime {
 
     pub(in crate::app) fn freeze_resume_source(&mut self) {
         self.resume_source_pinned = true;
+        self.drop_kept_place();
         // The frozen snapshot is already the visible logical projection.
         // Raw parts, complete-read budgets and their subscriptions no longer
         // belong to an actor Resume can retire before its reply arrives.

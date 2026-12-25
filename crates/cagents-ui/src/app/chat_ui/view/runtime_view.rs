@@ -190,6 +190,13 @@ impl Runtime {
         Some(items.iter().map(|item| item.id.clone()).collect())
     }
 
+    /// The row the conversation's item at `index` starts at, if the window of
+    /// `snapshot` holds it.
+    pub(in crate::app::chat_ui) fn window_row(snapshot: &Snapshot, index: u64) -> Option<usize> {
+        let offset = index.checked_sub(snapshot.history.before)?;
+        item_rows(&snapshot.items).nth(usize::try_from(offset).ok()?)
+    }
+
     /// The row each of the window's items starts at; see [`item_rows`].
     pub(in crate::app::chat_ui) fn window_items(&self) -> impl Iterator<Item = usize> + '_ {
         item_rows(&self.snapshot.items)
@@ -681,7 +688,10 @@ impl Runtime {
                 .height(LATEST_JUMP_HEIGHT)
                 .padding([0.0, space::M])
                 .class(crate::ui_controls::floating_control_style())
-                .on_press_maybe(self.can_page().then(|| action(Action::Latest(target)))),
+                .on_press_maybe(
+                    self.reaches_history()
+                        .then(|| action(Action::Latest(target))),
+                ),
             )
             .width(Length::Fill)
             .height(Length::Fill)

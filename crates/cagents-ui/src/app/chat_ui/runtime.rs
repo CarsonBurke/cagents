@@ -1975,6 +1975,8 @@ impl Runtime {
             self.reopening_queue_source = None;
             self.deferred_hold = false;
             self.own_message = None;
+            // The steps toward it are addressed to the old target.
+            self.drop_kept_place();
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
@@ -2276,6 +2278,7 @@ impl Runtime {
             scroll: view::Scroll::default(),
             history_estimate: Default::default(),
             sought: None,
+            kept_place: None,
             own_message: None,
             window_held: false,
             deferred_hold: false,
@@ -2327,6 +2330,7 @@ impl Runtime {
         self.scroll = view::Scroll::default();
         self.history_estimate.take();
         self.sought = None;
+        self.kept_place = None;
         self.own_message = None;
         self.window_held = false;
         self.deferred_hold = false;

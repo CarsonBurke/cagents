@@ -11790,7 +11790,12 @@ fn failed_app() -> (Cagents, CardId) {
 }
 
 /// The reader's scroll at `target` after the current window's layout settles.
-fn scrolled(app: &mut Cagents, target: Target, scroll: view::Scroll, page: Option<view::Page>) {
+pub(super) fn scrolled(
+    app: &mut Cagents,
+    target: Target,
+    scroll: view::Scroll,
+    page: Option<view::Page>,
+) {
     let history_layout = app.chat_runtime(target).map(Runtime::history_layout);
     let scroll = scroll.with_history_layout(history_layout);
     drop(app.handle_chat_ui(Action::Scrolled(target, None, scroll, page)));
