@@ -325,7 +325,7 @@ impl Dice {
 #[test]
 fn whatever_happens_there_is_one_program_for_the_window() {
     for seed in 1..=20_000 {
-        let dice = RefCell::new(Dice(seed * 0x9e37_79b9_7f4a_7c15 | 1));
+        let dice = RefCell::new(Dice(0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed) | 1));
         let roll = |sides| dice.borrow_mut().roll(sides);
         let mut now = Instant::now();
         let mut course = Course::default();

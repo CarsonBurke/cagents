@@ -673,7 +673,7 @@ fn what_the_old_program_copied_can_be_pasted_when_it_is_gone() {
     // Something else is copied: nothing is kept for its own sake.
     stage.event(Message::new(source, ev::wl_data_source::cancelled));
     stage.screen.hear();
-    assert_eq!(stage.screen.all(I::WlDataSource), []);
+    assert!(stage.screen.all(I::WlDataSource).is_empty());
 }
 
 #[test]

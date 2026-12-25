@@ -265,20 +265,11 @@ impl Proxy {
         Ok(id)
     }
 
-    pub fn owner(&self) -> Option<u32> {
-        self.owner
-    }
-
     /// Whether the window is on the screen.
     pub fn stands(&self) -> bool {
         self.window
             .as_ref()
             .is_some_and(|window| window.buffer.is_some())
-    }
-
-    /// Whether a hidden program has a picture to show.
-    pub fn drew(&self, client: u32) -> bool {
-        self.pictures(client) > 0
     }
 
     /// How many pictures of its window a hidden program has drawn.
