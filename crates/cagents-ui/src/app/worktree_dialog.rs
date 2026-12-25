@@ -1984,9 +1984,17 @@ mod tests {
                 ));
                 let active = app.active_workspace.clone();
                 let count = app.sidebar_model.project(project).unwrap().worktrees.len();
+                let load_generation = app
+                    .repository_load
+                    .generations
+                    .get(&project)
+                    .copied()
+                    .unwrap_or(0);
                 let WorktreeCreationOutcome::Created { worktree, warnings } = outcome else {
                     unreachable!();
                 };
+                let created_id = worktree.id;
+                let created_path = worktree.path.clone();
                 drop(app.update(Message::PrWorktreeCreated {
                     origin: Box::new(origin),
                     repository: request.repository,
@@ -1994,9 +2002,22 @@ mod tests {
                     warnings,
                 }));
                 assert_eq!(app.active_workspace, active);
-                assert_eq!(
-                    app.sidebar_model.project(project).unwrap().worktrees.len(),
-                    count
+                let project_row = app.sidebar_model.project(project).unwrap();
+                assert_eq!(project_row.worktrees.len(), count + 1);
+                assert!(
+                    project_row
+                        .worktrees
+                        .iter()
+                        .any(|row| row.id == created_id && row.path == created_path)
+                );
+                assert!(project_row.operations.is_empty());
+                assert!(
+                    app.repository_load
+                        .generations
+                        .get(&project)
+                        .copied()
+                        .unwrap_or(0)
+                        > load_generation
                 );
                 let said = &app.notices.recent().next().unwrap().notice.message;
                 assert!(said.contains("changed while it was being made"), "{said}");
