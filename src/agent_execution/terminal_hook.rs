@@ -36,13 +36,16 @@ pub const HOOK_ARG: &str = "--terminal-hook";
 /// used to route the event, with a separate bound on the wire payload.
 const MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024;
 
-/// How long the hook waits for the daemon, connecting included. It runs
-/// before every model call, so a busy daemon must not slow the agent; the
-/// messages then wait for a later step.
+/// How long the hook waits for the daemon from its start on, connecting
+/// included. It runs before every model call, so a busy daemon must not slow
+/// the agent; the messages then wait for a later step.
 const ANSWER_WAIT: Duration = Duration::from_millis(1500);
 
-/// How long it waits before that for the daemon to say which version it is.
-const VERSION_WAIT: Duration = Duration::from_millis(500);
+/// How much of that it waits for the daemon to say which version it is.
+/// Another version's hook then begins its own wait, and both have to end before
+/// the provider gives up on them (`launch::TIMEOUT_SECS`): the daemon counts
+/// what it handed over by then as delivered.
+const VERSION_WAIT: Duration = Duration::from_millis(300);
 
 /// Set in a cagents terminal's environment, and in no native chat's, whose
 /// messages the courier gives it: where the terminal's provider reports its
@@ -56,6 +59,7 @@ pub fn entry() -> bool {
     if arguments.next().as_deref() != Some(OsStr::new(HOOK_ARG)) {
         return false;
     }
+    let deadline = Instant::now() + ANSWER_WAIT;
     let provider = arguments
         .next()
         .and_then(|name| Provider::from_program(&name.to_string_lossy()));
@@ -83,7 +87,6 @@ pub fn entry() -> bool {
     let Some((provider, event, input)) = input else {
         return true;
     };
-    let deadline = Instant::now() + ANSWER_WAIT;
     if let Some(answer) = answer(provider, &event.to_string_lossy(), &input, |take| {
         let working = match (provider, event.to_str()?) {
             (Provider::Antigravity, "PreInvocation") => Some(true),

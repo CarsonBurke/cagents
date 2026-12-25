@@ -1233,10 +1233,23 @@ where
 }
 
 /// Whether `command` is one the running service answers, rather than one that
-/// starts, ends or replaces it.
+/// starts, ends or replaces it, or that needs none.
 fn asks_the_service(command: &TopCommand) -> bool {
     match command {
-        TopCommand::Daemon { .. } | TopCommand::Ui { .. } => false,
+        TopCommand::Daemon { .. }
+        | TopCommand::Ui { .. }
+        | TopCommand::Provider {
+            command: ProviderCommand::Storage { .. },
+        }
+        | TopCommand::Artifact {
+            command: ArtifactCommand::Remove { .. },
+        }
+        | TopCommand::Chat {
+            command: ChatCommand::ImageAssets { .. },
+        }
+        | TopCommand::Account {
+            command: AccountCommand::LoginHistory { .. } | AccountCommand::Forecasts,
+        } => false,
         TopCommand::Linear(_) => true,
         command => staged_command_requires_daemon(command),
     }

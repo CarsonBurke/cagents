@@ -14,10 +14,15 @@
 //! `tools/call` that nothing came before. The environment is passed on as it
 //! is, since it holds the agent's authority.
 
-use crate::terminal_ipc::{
-    PROTOCOL_VERSION,
-    any_version::{self, Hello},
-    local_daemon_socket_path,
+use crate::{
+    pinned_process::peer_credentials,
+    terminal_ipc::{
+        PROTOCOL_VERSION,
+        any_version::{Ask, HELLO, Hello, ask_on},
+        client_session::connect_until,
+        local_daemon_socket_path,
+    },
+    user_runtime::current_uid,
 };
 use std::{
     ffi::OsStr,
@@ -42,8 +47,15 @@ pub fn cli(wait: Duration) -> Option<PathBuf> {
     if own.parent()?.file_name() != Some(OsStr::new("bin")) {
         return None;
     }
-    let hello =
-        any_version::hello(&local_daemon_socket_path().ok()?, Instant::now() + wait).ok()?;
+    let deadline = Instant::now() + wait;
+    let mut service = connect_until(&local_daemon_socket_path().ok()?, deadline, || false).ok()?;
+    // What it names is run, so it has to be this person's own.
+    if peer_credentials(&service).ok()?.uid != current_uid() {
+        return None;
+    }
+    let hello = ask_on(&mut service, &Ask::new(HELLO), deadline)
+        .ok()?
+        .hello?;
     other_cli(&hello, &own)
 }
 
