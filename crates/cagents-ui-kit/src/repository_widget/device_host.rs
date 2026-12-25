@@ -188,6 +188,7 @@ pub(super) fn read(
                 revision,
                 total,
                 bytes,
+                ..
             } => (source, fingerprint, revision, total, bytes),
         };
         if bytes.len() as u64 > total {
@@ -288,6 +289,7 @@ impl Parts<'_> {
                 revision,
                 total,
                 bytes,
+                ..
             } = reply
             else {
                 return Ok(false);
@@ -527,6 +529,8 @@ pub(super) struct DeviceSave {
     pub unconfirmed: Vec<(FileRevision, blake3::Hash)>,
     /// Explicitly replace the version currently on disk.
     pub overwrite: bool,
+    /// Refuse a file whose permissions let nobody write it.
+    pub ask_if_read_only: bool,
 }
 
 /// What a finished save means for the buffer's earlier saves whose answers
@@ -622,6 +626,7 @@ pub(super) fn save(device: &dyn DeviceFiles, save: DeviceSave) -> DeviceSaved {
                 revision: observed,
                 content_hash: expected_hash.map(|hash| *hash.as_bytes()),
             },
+            unless_read_only: save.ask_if_read_only,
             content: save.text.clone(),
         }) {
             Ok(FileWriteOutcome::SavedObserved {
@@ -636,6 +641,13 @@ pub(super) fn save(device: &dyn DeviceFiles, save: DeviceSave) -> DeviceSaved {
                     result: Ok(saved(durability)),
                     revision,
                     earlier: EarlierSaves::Settled { current: None },
+                };
+            }
+            Ok(FileWriteOutcome::ReadOnly) => {
+                return DeviceSaved {
+                    result: Err(FileIoError::WriteProtected),
+                    revision: None,
+                    earlier: EarlierSaves::Pending,
                 };
             }
             Ok(FileWriteOutcome::Conflict { disk_hash }) => {
@@ -756,6 +768,7 @@ fn current_version(
         revision,
         total,
         bytes,
+        ..
     } = first
     else {
         return Err("The file is no longer one the tab can save.".into());
