@@ -2128,8 +2128,9 @@ the moment an alert is sent can lose or repeat it.
   durability warnings stop autosave and stay visible; autosave never silently
   overwrites external changes. Turn off **Save files automatically** in Settings
   to save manually.
-- Unsaved edits are kept in a private file on this computer while you type. If
-  the app or the computer goes down, opening the file again brings them back
+- Unsaved edits are kept in a private file on this computer while you type, also
+  those of a file on another device. If the app or the computer goes down,
+  opening the file again brings them back
   under **Recovered unsaved edits**. **Keep mine** keeps them, **Reload** takes the
   file on disk, and **Compare** shows how they differ. Copies are deleted
   after 30 days.

@@ -705,6 +705,10 @@ async fn a_pane_opened_for_one_linked_file_edits_what_the_link_leads_to() {
     assert!(matches!(browsing.document, DocumentState::ReadOnly { .. }));
 }
 
+fn on_this_computer(path: &Path) -> crate::editor::unsaved::Place {
+    crate::editor::unsaved::Place::new(None, path.to_owned())
+}
+
 /// Edits a crash left behind come back with their file, and wait for the
 /// reader before they are saved over it.
 #[tokio::test]
@@ -732,7 +736,7 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
         let path = root.path().join("live.txt");
         crate::editor::unsaved::leave_for_test(
             &copies.path().join("unsaved"),
-            &path,
+            &on_this_computer(&path),
             "text",
             "my text",
         );
@@ -743,7 +747,8 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
         assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
         runtime.set_auto_save(true);
         assert_eq!(runtime.editor_text().as_deref(), Some("my text"), "{case}");
-        let left = || crate::editor::unsaved::find(&path).map(|found| found.text);
+        let left =
+            || crate::editor::unsaved::find(&on_this_computer(&path)).map(|found| found.text);
         if case == "already there" {
             assert!(!runtime.is_dirty() && !runtime.has_save_conflict());
             assert_eq!(left(), None);
@@ -846,7 +851,7 @@ async fn recovered_edits_of_an_older_file_stay_a_choice_when_it_comes_back() {
         let path = root.path().join("live.txt");
         crate::editor::unsaved::leave_for_test(
             &copies.path().join("unsaved"),
-            &path,
+            &on_this_computer(&path),
             "first",
             "my text",
         );
@@ -1154,7 +1159,12 @@ async fn text_older_than_the_file_is_always_asked_about() {
         std::fs::write(&path, "v1").unwrap();
         if recovered {
             let directory = copies.path().join("unsaved");
-            crate::editor::unsaved::leave_for_test(&directory, &path, "v0", "mine");
+            crate::editor::unsaved::leave_for_test(
+                &directory,
+                &on_this_computer(&path),
+                "v0",
+                "mine",
+            );
         }
         let (card, mut runtime) = opened(root.path(), "live.txt").await;
         assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));

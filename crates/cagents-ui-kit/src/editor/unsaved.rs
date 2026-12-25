@@ -4,10 +4,10 @@
 //! Autosave writes an edit to its own file once typing pauses. Until then, or
 //! where it is off or paused because the reader has something to decide, the
 //! text is only in memory; this keeps a private copy of it on this computer
-//! until it is saved or given up. Each running process has a directory of its own, held
-//! by a lock, so a copy whose process is gone is one nobody can save any
-//! more: opening its file again brings the text back, as edits the reader
-//! decides about.
+//! until it is saved or given up, wherever the file itself is. Each running
+//! process has a directory of its own, held by a lock, so a copy whose process
+//! is gone is one nobody can save any more: opening its file again brings the
+//! text back, as edits the reader decides about.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -55,25 +55,56 @@ pub fn keep_in(directory: PathBuf) {
     }
 }
 
-/// The newest text a finished process left unsaved for `file`.
-pub(crate) fn find(file: &Path) -> Option<Recovered> {
-    STORE.get()?.find(file)
+/// Which file a copy belongs to. The same path is another file on every
+/// computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    /// The name of the device the file is on, unless it is on this computer.
+    device: Option<String>,
+    path: PathBuf,
+}
+
+impl Place {
+    pub fn new(device: Option<String>, path: PathBuf) -> Self {
+        Self { device, path }
+    }
+
+    /// What the names of every copy of this file start with. The version of
+    /// the file the copy is an edit of comes next.
+    fn copy_prefix(&self) -> String {
+        let mut name = blake3::Hasher::new();
+        if let Some(device) = &self.device {
+            // No path holds a zero byte, so none here reads as one there.
+            name.update(device.as_bytes()).update(&[0]);
+        }
+        name.update(self.path.as_os_str().as_bytes());
+        format!("{}-", name.finalize().to_hex())
+    }
+}
+
+/// The newest text a finished process left unsaved for the file at `place`.
+pub(crate) fn find(place: &Place) -> Option<Recovered> {
+    STORE.get()?.find(place)
+}
+
+/// The newest text a finished process left unsaved for the file at `place`,
+/// unless `text`, which the file holds, is that text.
+pub fn find_other_than(text: &str, place: &Place) -> Option<Recovered> {
+    let found = find(place)?;
+    if found.text == text {
+        remove(&found.copy);
+        return None;
+    }
+    Some(found)
 }
 
 /// Unsaved text found again, and the copy it was read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recovered {
-    pub(crate) text: String,
+    pub text: String,
     /// The version of the file the text was an edit of.
-    pub(crate) base: blake3::Hash,
+    pub base: blake3::Hash,
     copy: PathBuf,
-}
-
-impl Recovered {
-    /// Removes the copy, whose text the file already holds.
-    pub(crate) fn discard(self) {
-        remove(&self.copy);
-    }
 }
 
 struct Store {
@@ -140,8 +171,8 @@ impl Store {
             })
     }
 
-    fn find(&self, file: &Path) -> Option<Recovered> {
-        let prefix = copy_prefix(file);
+    fn find(&self, place: &Place) -> Option<Recovered> {
+        let prefix = place.copy_prefix();
         let mut found: Vec<_> = self
             .abandoned()
             .flat_map(|directory| copies(&directory))
@@ -223,12 +254,6 @@ fn is_unfinished(name: &OsStr) -> bool {
     name.as_bytes().starts_with(UNFINISHED.as_bytes())
 }
 
-/// What the names of every copy of `file` start with. The version of the file
-/// the copy is an edit of comes next.
-fn copy_prefix(file: &Path) -> String {
-    format!("{}-", blake3::hash(file.as_os_str().as_bytes()).to_hex())
-}
-
 fn private_file(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .write(true)
@@ -256,7 +281,35 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Dropping it leaves the copy: a buffer that goes away while it holds edits
 /// nobody saved or gave up went with its process.
 #[derive(Default)]
-pub(crate) struct UnsavedCopy(Arc<Mutex<Copy>>);
+pub struct UnsavedCopy(Arc<Mutex<Copy>>);
+
+/// Text to keep, as its buffer hands it over.
+pub enum Text {
+    /// Put together by whoever writes it.
+    Snapshot(TextSnapshot),
+    Whole(Arc<str>),
+}
+
+impl Text {
+    fn whole(&self) -> Arc<str> {
+        match self {
+            Self::Snapshot(text) => text.text(),
+            Self::Whole(text) => text.clone(),
+        }
+    }
+}
+
+impl From<TextSnapshot> for Text {
+    fn from(text: TextSnapshot) -> Self {
+        Self::Snapshot(text.without_cached_text())
+    }
+}
+
+impl From<String> for Text {
+    fn from(text: String) -> Self {
+        Self::Whole(text.into())
+    }
+}
 
 #[derive(Default)]
 struct Copy {
@@ -264,7 +317,7 @@ struct Copy {
     asked: Option<Asked>,
     /// The text to write next, and what it is a copy of, while a write is
     /// due or running.
-    next: Option<(Asked, TextSnapshot)>,
+    next: Option<(Asked, Text)>,
     writing: bool,
     /// Counts the times the copy was given up, so a write that was running
     /// meanwhile puts nothing back.
@@ -279,7 +332,7 @@ struct Copy {
 /// while the buffer holds it.
 #[derive(Clone, PartialEq, Eq)]
 struct Asked {
-    file: PathBuf,
+    place: Place,
     /// The version of the file the text is an edit of.
     base: blake3::Hash,
     revision: u64,
@@ -287,47 +340,45 @@ struct Asked {
 
 impl UnsavedCopy {
     /// The copy of a buffer whose text was just recovered.
-    pub(crate) fn recovered(from: Recovered) -> Self {
+    pub fn recovered(from: Recovered) -> Self {
         Self(Arc::new(Mutex::new(Copy {
             recovered: Some(from.copy),
             ..Copy::default()
         })))
     }
 
-    /// Keeps `text`, the buffer of `file` at `revision` made from the version
-    /// `base` of it, answering the work that writes it unless some is under
-    /// way already, which then takes this text.
-    pub(crate) fn keep(
+    /// Keeps `text`, the buffer of the file at `place` at `revision` made from
+    /// the version `base` of it, answering the work that writes it unless some
+    /// is under way already, which then takes this text.
+    pub fn keep<T: Into<Text>>(
         &self,
-        file: &Path,
+        place: Place,
         base: blake3::Hash,
         revision: u64,
-        text: impl FnOnce() -> TextSnapshot,
+        text: impl FnOnce() -> T,
     ) -> Option<impl Future<Output = ()> + Send + 'static> {
-        self.keep_with(STORE.get()?, file, base, revision, text)
+        self.keep_with(STORE.get()?, place, base, revision, || text().into())
     }
 
     fn keep_with(
         &self,
         store: &'static Store,
-        file: &Path,
+        place: Place,
         base: blake3::Hash,
         revision: u64,
-        text: impl FnOnce() -> TextSnapshot,
+        text: impl FnOnce() -> Text,
     ) -> Option<impl Future<Output = ()> + Send + 'static> {
-        let mut copy = lock(&self.0);
-        if copy.asked.as_ref().is_some_and(|asked| {
-            asked.revision == revision && asked.base == base && asked.file == file
-        }) {
-            return None;
-        }
         let asked = Asked {
-            file: file.to_owned(),
+            place,
             base,
             revision,
         };
+        let mut copy = lock(&self.0);
+        if copy.asked.as_ref() == Some(&asked) {
+            return None;
+        }
         copy.asked = Some(asked.clone());
-        copy.next = Some((asked, text().without_cached_text()));
+        copy.next = Some((asked, text()));
         if std::mem::replace(&mut copy.writing, true) {
             return None;
         }
@@ -357,7 +408,7 @@ impl UnsavedCopy {
     }
 
     /// Removes the copy: the text is saved, or the reader gave it up.
-    pub(crate) fn clear(&self) {
+    pub fn clear(&self) {
         let mut copy = lock(&self.0);
         copy.asked = None;
         copy.next = None;
@@ -371,16 +422,16 @@ impl UnsavedCopy {
     }
 }
 
-/// Leaves `text`, an edit of `base`, for `file` under `directory` as a process
-/// that is gone would.
-#[cfg(test)]
-pub(crate) fn leave_for_test(directory: &Path, file: &Path, base: &str, text: &str) {
+/// Leaves `text`, an edit of `base`, for the file at `place` under `directory`
+/// as a process that is gone would.
+#[cfg(any(test, feature = "test-support"))]
+pub fn leave_for_test(directory: &Path, place: &Place, base: &str, text: &str) {
     let session = directory.join(uuid::Uuid::new_v4().to_string());
     DirBuilder::new().recursive(true).create(&session).unwrap();
     private_file(&session.join(LOCK)).unwrap();
     let copy = session.join(format!(
         "{}{}-1",
-        copy_prefix(file),
+        place.copy_prefix(),
         blake3::hash(base.as_bytes()).to_hex()
     ));
     private_file(&copy)
@@ -420,10 +471,10 @@ fn write_next(store: &Store, shared: &Mutex<Copy>) -> Turn {
     // Written beside the last copy, which is only removed once this one is
     // whole and has its name: a crash at any point leaves one of them.
     let written = store.session().and_then(|directory| {
-        let unfinished = write_unfinished(&directory, &text.text())?;
+        let unfinished = write_unfinished(&directory, &text.whole())?;
         let path = directory.join(format!(
             "{}{}-{}",
-            copy_prefix(&asked.file),
+            asked.place.copy_prefix(),
             asked.base.to_hex(),
             uuid::Uuid::new_v4()
         ));
@@ -464,8 +515,14 @@ mod tests {
     use super::*;
     use crate::repository_widget::text_editor::Content;
 
-    fn snapshot(text: &str) -> TextSnapshot {
-        Content::<cosmic::Renderer>::with_text(text).text_snapshot()
+    fn snapshot(text: &str) -> Text {
+        Content::<cosmic::Renderer>::with_text(text)
+            .text_snapshot()
+            .into()
+    }
+
+    fn here(path: &str) -> Place {
+        Place::new(None, path.into())
     }
 
     fn store(directory: &Path) -> &'static Store {
@@ -477,8 +534,10 @@ mod tests {
     }
 
     /// Asks for `text` to be kept and writes it, as the timer would.
-    fn keep(copy: &UnsavedCopy, store: &'static Store, file: &Path, revision: u64, text: &str) {
-        let _work = copy.keep_with(store, file, version("base"), revision, || snapshot(text));
+    fn keep(copy: &UnsavedCopy, store: &'static Store, file: &Place, revision: u64, text: &str) {
+        let _work = copy.keep_with(store, file.clone(), version("base"), revision, || {
+            snapshot(text)
+        });
         assert_eq!(write_next(store, &copy.0), Turn::Done);
     }
 
@@ -496,7 +555,7 @@ mod tests {
     fn unsaved_text_comes_back_once_its_process_is_gone() {
         let root = tempfile::tempdir().unwrap();
         let (before, after) = (store(root.path()), store(root.path()));
-        let file = Path::new("/project/notes.txt");
+        let file = &here("/project/notes.txt");
         let copy = UnsavedCopy::default();
         keep(&copy, before, file, 1, "first");
         keep(&copy, before, file, 2, "second");
@@ -511,7 +570,7 @@ mod tests {
         looking.try_lock_shared().unwrap();
         assert_eq!(after.find(file).as_ref(), Some(&found));
         drop(looking);
-        assert_eq!(after.find(Path::new("/project/other.txt")), None);
+        assert_eq!(after.find(&here("/project/other.txt")), None);
         assert_eq!(
             copies(found.copy.parent().unwrap()).len(),
             1,
@@ -540,7 +599,7 @@ mod tests {
     fn a_copy_cut_off_by_a_crash_hides_no_whole_one() {
         let root = tempfile::tempdir().unwrap();
         let (before, after) = (store(root.path()), store(root.path()));
-        let file = Path::new("/project/notes.txt");
+        let file = &here("/project/notes.txt");
         keep(&UnsavedCopy::default(), before, file, 1, "all of it");
         end(before);
         let whole = after.find(file).unwrap();
@@ -551,7 +610,7 @@ mod tests {
         // Newer and under its own name, but cut inside a letter.
         let broken = whole.copy.with_file_name(format!(
             "{}{}-1",
-            copy_prefix(file),
+            file.copy_prefix(),
             version("base").to_hex()
         ));
         fs::write(&broken, [0xc3]).unwrap();
@@ -572,11 +631,13 @@ mod tests {
     fn text_saved_while_its_copy_is_written_leaves_none() {
         let root = tempfile::tempdir().unwrap();
         let (before, after) = (store(root.path()), store(root.path()));
-        let file = Path::new("/project/notes.txt");
+        let file = &here("/project/notes.txt");
         let copy = UnsavedCopy::default();
-        let _work = copy.keep_with(before, file, version("base"), 1, || snapshot("typed"));
+        let _work = copy.keep_with(before, file.clone(), version("base"), 1, || {
+            snapshot("typed")
+        });
         assert!(
-            copy.keep_with(before, file, version("base"), 1, || unreachable!(
+            copy.keep_with(before, file.clone(), version("base"), 1, || unreachable!(
                 "already asked for"
             ))
             .is_none()
@@ -591,11 +652,13 @@ mod tests {
     fn text_that_could_not_be_copied_is_tried_again() {
         let root = tempfile::tempdir().unwrap();
         let (before, after) = (store(root.path()), store(root.path()));
-        let file = Path::new("/project/notes.txt");
+        let file = &here("/project/notes.txt");
         // Something else stands where the copies go.
         fs::write(&before.directory, "").unwrap();
         let copy = UnsavedCopy::default();
-        let _work = copy.keep_with(before, file, version("base"), 1, || snapshot("typed"));
+        let _work = copy.keep_with(before, file.clone(), version("base"), 1, || {
+            snapshot("typed")
+        });
         assert_eq!(write_next(before, &copy.0), Turn::Failed);
         fs::remove_file(&before.directory).unwrap();
         assert_eq!(write_next(before, &copy.0), Turn::Done);
@@ -607,7 +670,7 @@ mod tests {
     fn a_copy_follows_its_file_when_it_moves() {
         let root = tempfile::tempdir().unwrap();
         let (before, after) = (store(root.path()), store(root.path()));
-        let (old, new) = (Path::new("/project/old"), Path::new("/project/new"));
+        let (old, new) = (&here("/project/old"), &here("/project/new"));
         let copy = UnsavedCopy::default();
         keep(&copy, before, old, 1, "typed");
         // Nothing was typed since, and a write may be under way.
@@ -621,7 +684,7 @@ mod tests {
     fn copies_nobody_came_back_for_are_removed() {
         let root = tempfile::tempdir().unwrap();
         let (before, after) = (store(root.path()), store(root.path()));
-        let (old, recent) = (Path::new("/old"), Path::new("/recent"));
+        let (old, recent) = (&here("/old"), &here("/recent"));
         let (first, second) = (UnsavedCopy::default(), UnsavedCopy::default());
         keep(&first, before, old, 1, "old");
         keep(&second, before, recent, 1, "recent");

@@ -3,6 +3,7 @@
 use super::worktree_dialog::{error_note, field};
 use super::*;
 use crate::device_service::{FileSaveFailure, GitOperation, Operation, ReadFailure, Reply, editor};
+use crate::editor::unsaved::{self, UnsavedCopy};
 use crate::fs_safety::FileRevision;
 use cosmic::widget::text_editor;
 use std::cell::Cell;
@@ -18,6 +19,12 @@ pub(super) use types::{MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_rou
 const FILE_LIST_SCROLL: &str = "device.files.scroll";
 /// Shown until the open file is edited again.
 const SAVED_ON_DEVICE: &str = "Saved on device";
+/// Shown over unsaved edits a window that is gone left, where the file isn't
+/// the one they were made to.
+const CHANGED_SINCE_EDITED: &str = "The file changed on the device after these unsaved edits were made. Saving replaces the newer version; discarding them shows it.";
+/// How long the open file is typed in before its text is read out to keep a
+/// copy of it, so a long file isn't read out on every key.
+const COPY_DELAY: Duration = Duration::from_millis(250);
 /// Beside the open file's Save while its text is on its way.
 const SAVING: &str = "Saving…";
 const FILE_ROW_PADDING_Y: f32 = 6.0;
@@ -100,6 +107,12 @@ fn selected_device() -> Option<String> {
     crate::device::selected().map(|device| device.name.clone())
 }
 
+/// Which file `path` on this window's device is, for the copy of its unsaved
+/// text. An editor pane of the same file finds the same copy.
+fn device_place(path: PathBuf) -> unsaved::Place {
+    unsaved::Place::new(selected_device(), path)
+}
+
 pub(super) fn file_editor_id() -> widget::Id {
     widget::Id::new("device-file-editor")
 }
@@ -131,6 +144,14 @@ pub(super) struct State {
     /// Whether `content` currently differs from `original`, maintained on
     /// edits and baseline changes so `dirty()` stays O(1) on every frame.
     content_dirty: bool,
+    /// Counts what `content` and `original` have been.
+    content_revision: u64,
+    /// The copy of the open file's unsaved text on this computer.
+    unsaved_copy: UnsavedCopy,
+    /// The `content_revision` last handed to `unsaved_copy`.
+    copied_revision: u64,
+    /// Whether an [`Action::KeepUnsaved`] is on its way.
+    copy_due: bool,
     #[cfg(test)]
     dirty_recomputes: usize,
     /// The open Markdown file rendered, while it is read rather than edited.
@@ -735,6 +756,10 @@ impl Default for State {
             unconfirmed_save: None,
             content: text_editor::Content::new(),
             content_dirty: false,
+            content_revision: 0,
+            unsaved_copy: UnsavedCopy::default(),
+            copied_revision: 0,
+            copy_due: false,
             #[cfg(test)]
             dirty_recomputes: 0,
             preview: None,
@@ -2533,6 +2558,17 @@ impl Cagents {
     }
 
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
+        if matches!(action, Action::KeepUnsaved) {
+            return self.device_ui.keep_unsaved();
+        }
+        let task = self.handle_device_action(action);
+        match self.device_ui.schedule_unsaved_copy() {
+            Some(copy) => Task::batch([task, copy]),
+            None => task,
+        }
+    }
+
+    fn handle_device_action(&mut self, action: Action) -> Task<Message> {
         if let Action::FilesScrolled { offset, height } = action {
             self.device_ui.file_list.scroll.reported(offset, height);
             return Task::none();
@@ -2716,6 +2752,7 @@ impl Cagents {
             }
             Action::FilesScrolled { .. } => unreachable!("file viewport handled above"),
             Action::RecreationDue { .. } => unreachable!("recreation handled above"),
+            Action::KeepUnsaved => unreachable!("handled by update_device"),
             Action::HeldWindowReported { .. }
             | Action::WindowHeld(_)
             | Action::WindowReleased(_)
@@ -3419,10 +3456,18 @@ impl Cagents {
                 return self.finish_device_save_verification(generation, result);
             }
             loaded @ (Action::Loaded { .. } | Action::EditorLoaded { .. }) => {
+                let mut left_unsaved = None;
                 let (generation, result, file_revision) = match loaded {
                     Action::Loaded { generation, result } => (generation, result, None),
-                    Action::EditorLoaded { generation, result } => match result {
+                    Action::EditorLoaded {
+                        generation,
+                        result,
+                        unsaved,
+                    } => match result {
                         Ok(editor::Reply::Read(loaded)) => {
+                            // A device that takes no saves leaves them for one
+                            // that does.
+                            left_unsaved = unsaved.filter(|_| loaded.revision.is_some());
                             (generation, Ok(Reply::Text(loaded.text)), loaded.revision)
                         }
                         Ok(editor::Reply::Saved(saved)) => {
@@ -3615,8 +3660,14 @@ impl Cagents {
                         // unless a link asked for a place in it, which only
                         // the text can show.
                         self.device_ui.preview = (self.device_ui.markdown() && fragment.is_none())
-                            .then(|| Preview::of(&text, self.settings.syntax_theme()));
+                            .then(|| {
+                                let shown = left_unsaved.as_ref().map_or(&text, |left| &left.text);
+                                Preview::of(shown, self.settings.syntax_theme())
+                            });
                         self.device_ui.load_file_content(text);
+                        if let Some(left) = left_unsaved {
+                            self.device_ui.recover_unsaved(left);
+                        }
                         if let Some(fragment) = fragment {
                             self.device_ui.jump_to_fragment(&fragment);
                         }
@@ -4033,6 +4084,7 @@ impl Cagents {
                         Ok(saved) => Action::EditorLoaded {
                             generation,
                             result: Ok(editor::Reply::Saved(saved)),
+                            unsaved: None,
                         },
                         Err(failure) => Action::SaveFailed {
                             generation,
@@ -4051,22 +4103,42 @@ impl Cagents {
             let read = Task::perform(
                 async move {
                     tokio::task::spawn_blocking(move || {
-                        crate::device_service::request_editor_read(root, path)
-                    })
-                    .await
-                    .unwrap_or_else(|error| Err(error.to_string()))
-                },
-                move |result| {
-                    let action = if checking_save {
-                        Action::SaveVerified { generation, result }
-                    } else {
+                        let place = device_place(root.join(&path));
+                        let read = crate::device_service::request_editor_read(root, path);
+                        if checking_save {
+                            return Action::SaveVerified {
+                                generation,
+                                result: read,
+                            };
+                        }
+                        let unsaved = read
+                            .as_ref()
+                            .ok()
+                            .and_then(|read| unsaved::find_other_than(&read.text, &place));
                         Action::EditorLoaded {
                             generation,
-                            result: result.map(editor::Reply::Read),
+                            result: read.map(editor::Reply::Read),
+                            unsaved,
                         }
-                    };
-                    cosmic::Action::App(Message::Device(action))
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        let error = error.to_string();
+                        if checking_save {
+                            Action::SaveVerified {
+                                generation,
+                                result: Err(error),
+                            }
+                        } else {
+                            Action::EditorLoaded {
+                                generation,
+                                result: Err(error),
+                                unsaved: None,
+                            }
+                        }
+                    })
                 },
+                move |action| cosmic::Action::App(Message::Device(action)),
             );
             return if writing_file {
                 Task::batch([

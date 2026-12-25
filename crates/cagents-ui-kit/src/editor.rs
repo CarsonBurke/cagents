@@ -443,10 +443,12 @@ impl FileRead {
         (self.origin, self.result)
     }
 
-    /// A read a device answered for `worktree`, on that device.
+    /// A read a device answered for `worktree`, on that device, and the text
+    /// a window which is gone never saved there.
     pub(crate) fn from_device(
         worktree: &Path,
         result: Result<(LoadedFile, Option<crate::fs_safety::FileRevision>), FileIoError>,
+        unsaved: Option<unsaved::Recovered>,
     ) -> Self {
         let (result, revision) = match result {
             Ok((file, revision)) => (Ok(file), revision),
@@ -456,13 +458,33 @@ impl FileRead {
             watch_revision: None,
             local_revision: None,
             executable: 0,
-            unsaved: None,
+            unsaved,
             outside: None,
             editorconfig: crate::editor_indent::EditorConfig::default(),
             worktree: worktree.to_owned(),
             origin: ReadOrigin::Device { revision },
             result,
         }
+    }
+}
+
+/// The text a window that is gone never saved for the file `relative`, which
+/// reads as `result`, where `place` says which file a path in the worktree is.
+pub(crate) fn left_unsaved(
+    relative: &Path,
+    result: Result<&LoadedFile, &FileIoError>,
+    place: impl Fn(&Path) -> unsaved::Place,
+) -> Option<unsaved::Recovered> {
+    match result {
+        Ok(LoadedFile {
+            source,
+            content: FileContent::Editable { text, .. },
+        }) => unsaved::find_other_than(text, &place(source)),
+        // A file that can't be read takes nothing back unless it is asked for
+        // by the name its text was kept under. A device doesn't tell one that
+        // is gone from one it refuses.
+        Err(FileIoError::Missing(_) | FileIoError::Device(_)) => unsaved::find(&place(relative)),
+        _ => None,
     }
 }
 
@@ -511,22 +533,9 @@ pub(crate) fn read_file_at(
             .filter(|target| target.is_file()),
         _ => None,
     };
-    // A file that is gone takes nothing back unless it is asked for by the
-    // name its text was kept under.
-    let unsaved = match &result {
-        Ok(LoadedFile {
-            source,
-            content: FileContent::Editable { text, .. },
-        }) => unsaved::find(&worktree.join(source)).and_then(|unsaved| {
-            if unsaved.text == *text {
-                unsaved.discard();
-                return None;
-            }
-            Some(unsaved)
-        }),
-        Err(FileIoError::Missing(_)) => unsaved::find(&worktree.join(relative)),
-        _ => None,
-    };
+    let unsaved = left_unsaved(relative, result.as_ref(), |path| {
+        unsaved::Place::new(None, worktree.join(path))
+    });
     Ok(FileRead {
         watch_revision: None,
         local_revision,

@@ -278,6 +278,51 @@ impl State {
             self.dirty_recomputes += 1;
         }
         self.content_dirty = !content_matches_str(&self.content, &self.original);
+        self.content_revision += 1;
+    }
+
+    /// Puts what a window that is gone left unsaved over the file just
+    /// loaded.
+    pub(super) fn recover_unsaved(&mut self, left: unsaved::Recovered) {
+        if left.base != blake3::hash(self.original.as_bytes()) {
+            self.notice = Some(CHANGED_SINCE_EDITED.into());
+        }
+        self.content = text_editor::Content::with_text(&left.text);
+        self.sync_content_dirty();
+        self.unsaved_copy = UnsavedCopy::recovered(left);
+    }
+
+    /// Has the copy of the open file's unsaved text follow it, and removes it
+    /// once there is none.
+    pub(super) fn schedule_unsaved_copy(&mut self) -> Option<Task<Message>> {
+        if !self.dirty() {
+            self.unsaved_copy.clear();
+            return None;
+        }
+        if self.copy_due || self.copied_revision == self.content_revision {
+            return None;
+        }
+        self.copy_due = true;
+        Some(cosmic::task::future(async {
+            tokio::time::sleep(COPY_DELAY).await;
+            Message::Device(Action::KeepUnsaved)
+        }))
+    }
+
+    pub(super) fn keep_unsaved(&mut self) -> Task<Message> {
+        self.copy_due = false;
+        let Some(file) = self.file.as_ref().filter(|_| self.dirty()) else {
+            return Task::none();
+        };
+        self.copied_revision = self.content_revision;
+        self.unsaved_copy
+            .keep(
+                device_place(self.directory.join(file)),
+                blake3::hash(self.original.as_bytes()),
+                self.content_revision,
+                || self.content.text(),
+            )
+            .map_or_else(Task::none, |writes| Task::future(writes).discard())
     }
 
     pub(super) fn load_file_content(&mut self, text: String) {

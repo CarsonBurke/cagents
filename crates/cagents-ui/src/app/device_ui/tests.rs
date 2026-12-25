@@ -4455,6 +4455,7 @@ fn acknowledge_editor_save(app: &mut Cagents, durability_error: Option<&str>) {
             revision: Some(editor_revision(generation + 10)),
             durability_error: durability_error.map(str::to_owned),
         })),
+        unsaved: None,
     }));
 }
 
@@ -4470,6 +4471,7 @@ fn loaded_file() -> Cagents {
             text: "original".into(),
             revision: Some(editor_revision(1)),
         })),
+        unsaved: None,
     }));
     assert!(!app.device_ui.dirty());
     app.device_ui.replace_content_text("unsaved draft");
@@ -4496,6 +4498,7 @@ fn files_reloads_the_file_a_copy_saved_by_its_whole_path() {
                 text: "notes".into(),
                 revision: Some(editor_revision(1)),
             })),
+            unsaved: None,
         }));
         assert!(!app.device_ui.busy);
 
@@ -5211,6 +5214,7 @@ fn a_file_files_cannot_show_offers_this_computers_app() {
                 text: "notes".into(),
                 revision: Some(editor_revision(1)),
             })),
+            unsaved: None,
         }));
         drop(app.update_device(Action::Read("report.pdf".into())));
         // An editor read reports the daemon's refusal as its message
@@ -5218,6 +5222,7 @@ fn a_file_files_cannot_show_offers_this_computers_app() {
         drop(app.update_device(Action::EditorLoaded {
             generation: app.device_ui.generation,
             result: Err(refusal.message().into()),
+            unsaved: None,
         }));
         let refused = app.device_ui.refused.as_ref().expect("shown as refused");
         assert_eq!(refused.name, Path::new("report.pdf"));
@@ -5265,6 +5270,7 @@ fn a_file_files_cannot_show_offers_this_computers_app() {
                 text: "notes".into(),
                 revision: Some(editor_revision(1)),
             })),
+            unsaved: None,
         }));
         assert!(app.device_ui.refused.is_none());
         assert_eq!(app.device_ui.file.as_deref(), Some(Path::new("notes.txt")));
@@ -5275,6 +5281,7 @@ fn a_file_files_cannot_show_offers_this_computers_app() {
     drop(app.update_device(Action::EditorLoaded {
         generation: app.device_ui.generation,
         result: Err("No such file or directory (os error 2)".into()),
+        unsaved: None,
     }));
     assert!(app.device_ui.refused.is_none());
     assert_eq!(
@@ -5487,6 +5494,7 @@ fn a_legacy_file_keeps_selection_but_cannot_be_edited_until_reopened() {
             text: "legacy text".into(),
             revision: None,
         })),
+        unsaved: None,
     }));
     drop(app.update_device(Action::Edit(text_editor::Action::SelectAll)));
     assert_eq!(
@@ -5508,6 +5516,7 @@ fn a_legacy_file_keeps_selection_but_cannot_be_edited_until_reopened() {
             text: "after upgrade".into(),
             revision: Some(editor_revision(1)),
         })),
+        unsaved: None,
     }));
     drop(app.update_device(Action::Edit(text_editor::Action::SelectAll)));
     drop(app.update_device(Action::Edit(text_editor::Action::Edit(
@@ -7580,6 +7589,7 @@ fn dirty_tracks_edits_undo_save_and_reload_without_recomputing_on_reads() {
             text: "alpha\nbeta".into(),
             revision: Some(editor_revision(1)),
         })),
+        unsaved: None,
     }));
     assert!(!app.device_ui.dirty());
     assert_eq!(app.device_ui.dirty_recomputes, 0);
@@ -7641,6 +7651,7 @@ fn dirty_tracks_edits_undo_save_and_reload_without_recomputing_on_reads() {
             text: "alpha\nbeta?\ngamma".into(),
             revision: Some(editor_revision(3)),
         })),
+        unsaved: None,
     }));
     assert!(!app.device_ui.dirty());
     assert_eq!(app.device_ui.dirty_recomputes, after_save);
@@ -7827,4 +7838,134 @@ fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
         app.status.as_ref().unwrap().message,
         format!("Port {there} on links-test opens as port {here} on this computer.")
     );
+}
+
+/// Opens `file` of `directory`, which holds `text` on the device, as the
+/// worker that reads it answers.
+fn read_in_files(app: &mut Cagents, directory: &std::path::Path, file: &str, text: &str) {
+    app.device_ui.open = true;
+    app.device_ui.directory = directory.to_owned();
+    drop(app.update_device(Action::Read(file.into())));
+    drop(app.update_device(Action::EditorLoaded {
+        generation: app.device_ui.generation,
+        result: Ok(editor::Reply::Read(editor::Loaded {
+            text: text.into(),
+            revision: Some(editor_revision(1)),
+        })),
+        unsaved: unsaved::find_other_than(text, &device_place(directory.join(file))),
+    }));
+}
+
+/// Unsaved edits in Files are there when the file is opened again after the
+/// window was killed, also once another form took the dialog's place and
+/// closed it over them.
+#[test]
+fn unsaved_edits_in_files_survive_a_kill() {
+    const NAME: &str = "app::device_ui::tests::unsaved_edits_in_files_survive_a_kill";
+    const TYPES_IN: &str = "CAGENTS_TEST_UNSAVED_FILES_EDITS";
+    if let Some(copies) = std::env::var_os(TYPES_IN) {
+        unsaved::keep_in(copies.into());
+        type_in_files_behind_a_worktree_form();
+        // SAFETY: a signal to this process, which nothing runs after.
+        unsafe { libc::raise(libc::SIGKILL) };
+        unreachable!("the window was killed");
+    }
+    if crate::repository_widget::test_support::isolated_test(NAME) {
+        return;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    let typed = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([NAME, "--exact", "--nocapture"])
+        .env(TYPES_IN, copies.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&typed.status),
+        Some(libc::SIGKILL),
+        "{}",
+        String::from_utf8_lossy(&typed.stderr)
+    );
+    unsaved::keep_in(copies.path().to_owned());
+
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let project = ListedProject::install(&mut app);
+    let left = || unsaved::find_other_than("", &device_place(project.main.join("notes.txt")));
+    read_in_files(&mut app, &project.main, "notes.txt", "alpha");
+    assert_eq!(app.device_ui.content.text(), "!alpha");
+    assert!(app.device_ui.dirty());
+    assert_eq!(app.device_ui.notice, None);
+    // Saved, they are nobody's edits any more.
+    drop(app.update_device(Action::Save));
+    assert!(left().is_some());
+    acknowledge_editor_save(&mut app, None);
+    assert!(!app.device_ui.dirty());
+    assert_eq!(left(), None);
+}
+
+/// Types into a file in Files, has the worktree form take its place and
+/// close it, and waits until the text is kept.
+fn type_in_files_behind_a_worktree_form() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let project = ListedProject::install(&mut app);
+    read_in_files(&mut app, &project.main, "notes.txt", "alpha");
+    drop(app.update_device(Action::Edit(text_editor::Action::Edit(
+        text_editor::Edit::Insert('!'),
+    ))));
+    drop(app.open_device_branch_worktree(WorktreeSource {
+        project_id: project.id,
+        repository: project.key.clone(),
+        main: project.main.clone(),
+        base: "main".into(),
+        branch: "topic".into(),
+        folder: "topic".into(),
+        recreates: None,
+    }));
+    drop(app.update_device(Action::CreateWorktreeFromBranch));
+    drop(app.update_device(Action::Loaded {
+        generation: app.device_ui.generation,
+        result: Ok(Reply::WorktreeCreated {
+            path: project.main.join(".worktrees/topic"),
+        }),
+    }));
+    assert!(!app.device_ui.open && app.device_ui.dirty());
+    assert!(app.device_ui.copy_due);
+    let kept = app.update_device(Action::KeepUnsaved);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            use iced::futures::StreamExt as _;
+            let mut writes = iced::runtime::task::into_stream(kept).expect("a copy is written");
+            while writes.next().await.is_some() {}
+        });
+}
+
+/// Edits left of an older version of the file say so before they are saved
+/// over the newer one, and discarded ones stay gone.
+#[test]
+fn files_says_that_the_file_changed_since_the_edits_left_of_it() {
+    if crate::repository_widget::test_support::isolated_test(
+        "app::device_ui::tests::files_says_that_the_file_changed_since_the_edits_left_of_it",
+    ) {
+        return;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    unsaved::keep_in(copies.path().to_owned());
+    let directory = std::path::Path::new("/remote/project");
+    let place = device_place(directory.join("notes.md"));
+    unsaved::leave_for_test(copies.path(), &place, "older", "# Mine");
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    read_in_files(&mut app, directory, "notes.md", "newer");
+    assert_eq!(app.device_ui.content.text(), "# Mine");
+    assert!(app.device_ui.dirty() && app.device_ui.preview.is_some());
+    assert_eq!(app.device_ui.notice.as_deref(), Some(CHANGED_SINCE_EDITED));
+
+    drop(app.update_device(Action::DiscardChanges));
+    assert_eq!(app.device_ui.content.text(), "newer");
+    assert!(!app.device_ui.dirty());
+    read_in_files(&mut app, directory, "notes.md", "newer");
+    assert_eq!(app.device_ui.content.text(), "newer");
+    assert_eq!(app.device_ui.notice, None);
 }

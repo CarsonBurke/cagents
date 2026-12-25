@@ -294,7 +294,12 @@ pub enum Action {
     EditorLoaded {
         generation: u64,
         result: Result<editor::Reply, String>,
+        /// What a window that is gone left unsaved of the file read.
+        unsaved: Option<unsaved::Recovered>,
     },
+    /// The open file was typed in for a moment, so its unsaved text is
+    /// copied to this computer's disk.
+    KeepUnsaved,
     SaveFailed {
         generation: u64,
         failure: FileSaveFailure,

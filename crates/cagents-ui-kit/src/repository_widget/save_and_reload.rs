@@ -103,24 +103,25 @@ impl RepositoryRuntime {
         }
     }
 
-    /// Keeps a copy of edits no save is writing yet, on this computer. A
-    /// save waits for typing to pause, so its being due is no reason to go
-    /// without. A device's text never touches this one's disk.
+    /// Keeps a copy of the edits no file holds yet, on this computer, also of
+    /// a device's file. A save waits for typing to pause and can take long
+    /// over a bad connection, or fail, so one that is due or running is no
+    /// reason to go without.
     fn unsaved_copy_task(&self) -> Option<Task<RepositoryAction>> {
         let DocumentState::Editable(document) = &self.document else {
             return None;
         };
-        if !document.dirty || document.active_save.is_some() || !self.host.is_local() {
+        if !document.dirty {
             return None;
         }
+        let place = self
+            .host
+            .place(self.descriptor.worktree.join(&document.source))?;
         document
             .unsaved_copy
-            .keep(
-                &self.descriptor.worktree.join(&document.source),
-                document.edited_version(),
-                document.revision,
-                || document.content.text_snapshot(),
-            )
+            .keep(place, document.edited_version(), document.revision, || {
+                document.content.text_snapshot()
+            })
             .map(|writes| Task::future(writes).discard())
     }
 
@@ -287,9 +288,6 @@ impl RepositoryRuntime {
         if self.has_editor_recovery() {
             return Task::none();
         }
-        if let FileHost::Device(device) = &self.host {
-            return self.request_device_save(card, overwrite, device.clone());
-        }
         if !overwrite
             && let DocumentState::Editable(document) = &mut self.document
             && document.older_than_file() == Some(DiskVersionOrigin::Recovered)
@@ -297,9 +295,15 @@ impl RepositoryRuntime {
         {
             // The edits were made to an older file, so writing them takes a
             // choice, as for a file that changed while it was open.
-            document.error = Some(SAVE_CONFLICT.into());
+            document.error = Some(match &document.disk_problem {
+                Some(DiskProblem::Unreadable { cause }) => cause.clone(),
+                _ => SAVE_CONFLICT.into(),
+            });
             document.error_from_document_watch = false;
             return Task::none();
+        }
+        if let FileHost::Device(device) = &self.host {
+            return self.request_device_save(card, overwrite, device.clone());
         }
         // A file created again replaces nothing, so it needs no attested
         // read of what is there, which a Reload that found nothing can't give.
@@ -522,8 +526,8 @@ impl RepositoryRuntime {
 
     /// Saves a device pane's buffer on its device. The device holds the
     /// save to the file the buffer was read from, as a save here is held to
-    /// this computer's; there is no crash-recovery copy on this computer to
-    /// take custody of, because the bytes never touch its disk.
+    /// this computer's; there is no crash-recovery copy to take custody of,
+    /// because the file it replaces is on the device's disk.
     pub(super) fn request_device_save(
         &mut self,
         card: CardId,

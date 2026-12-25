@@ -477,11 +477,18 @@ impl RepositoryRuntime {
                     });
                     return Task::batch([load, shown]);
                 }
-                // A file that went away before its edits were saved: they are
-                // shown as they would be had it gone while they were open.
-                let gone =
-                    opening && unsaved.is_some() && matches!(&result, Err(FileIoError::Missing(_)));
-                let result = if gone {
+                // A file that went away, or that its device can't read, before
+                // its edits were saved: they are shown as they would be had
+                // that happened while they were open.
+                let problem = match &result {
+                    _ if !opening || unsaved.is_none() => None,
+                    Err(FileIoError::Missing(_)) => Some(DiskProblem::Deleted),
+                    Err(error @ FileIoError::Device(_)) => Some(DiskProblem::Unreadable {
+                        cause: error.to_string(),
+                    }),
+                    _ => None,
+                };
+                let result = if problem.is_some() {
                     Ok(LoadedFile {
                         source: identity.path.clone(),
                         content: FileContent::Editable {
@@ -684,8 +691,8 @@ impl RepositoryRuntime {
                     }
                     if opening && let Some(unsaved) = unsaved {
                         let edits = document.recover_unsaved(unsaved);
-                        if gone {
-                            document.note_disk_problem(DiskProblem::Deleted);
+                        if let Some(problem) = problem {
+                            document.note_disk_problem(problem);
                         }
                         self.push_lsp_edits(edits);
                         self.refresh_find_matches();
