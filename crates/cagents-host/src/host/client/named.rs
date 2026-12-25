@@ -15,13 +15,13 @@ use crate::terminal_ipc::named::{
     ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatOwnWindow,
     ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRunningCommands,
     ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop, ChatStopReply,
-    ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
-    HostedChat, InterruptAgent, LimitWaitChange, LimitWaits, MergePullRequest,
-    MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
-    Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
-    PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
+    ChatTaskStop, ChatTaskStopReply, ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork,
+    ChatWaitingWorkReply, CheckoutChannel, HostedChat, InterruptAgent, LimitWaitChange, LimitWaits,
+    MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2,
+    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
+    PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal,
+    RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
+    RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
     ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
     StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
     UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
@@ -95,6 +95,12 @@ pub(super) fn serve(
         && let Err(error) = taking_up.wait_for(host, needs(&frame, capability))
     {
         return push_error(delivery, host, frame.request_id, error).is_ok();
+    }
+    if capability == Some(ChatTaskStop::CAPABILITY) {
+        return match chats::stop_task(host, client_id, delivery, &frame, &proof) {
+            Ok(()) => true,
+            Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
+        };
     }
     let replay =
         (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
