@@ -889,6 +889,17 @@ impl Ceiling {
         Mode::parse(provider, mode).is_some_and(|mode| self.admits(provider, mode))
     }
 
+    /// Whether the session may have a child of `provider` at work in `mode`,
+    /// as its chat or its launch names it. One with Full approvals may in any,
+    /// also one cagents can't rank.
+    pub fn covers(&self, provider: Provider, mode: &str) -> bool {
+        self.may_approve()
+            || self.may_approve_plan(
+                provider,
+                crate::chat::permission_mode::spec_mode(provider, mode),
+            )
+    }
+
     /// The refusal of an agent approving its child's plan into a mode looser
     /// than its own, naming the approvals it may give, `within`, if any.
     pub fn plan_approval_refusal(&self, mode: &str, within: &[&str]) -> String {

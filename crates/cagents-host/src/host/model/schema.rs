@@ -270,6 +270,8 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            // An older daemon lets no agent widen another's child.
+            72 => super::execution::widening::downgrade(&tx)?,
             // An older daemon knows no steward queue.
             71 => super::steward_queue::downgrade(&tx)?,
             // An older daemon lets no automation's run wait for a sign-in, or

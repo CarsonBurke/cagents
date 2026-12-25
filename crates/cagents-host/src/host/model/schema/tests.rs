@@ -962,6 +962,7 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             ),
             ("agent_runs", ", stop_asked INTEGER NOT NULL DEFAULT 0"),
             ("agent_policies", ", permission_mode TEXT"),
+            ("agent_policies", ", widened TEXT"),
             ("automation_firings", ", previous_firing TEXT"),
             ("automation_firings", ", input TEXT"),
             ("automations", ", builtin TEXT"),

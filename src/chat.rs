@@ -2921,6 +2921,19 @@ pub enum PermissionSettingsUpdate {
     },
 }
 
+impl PermissionSettingsUpdate {
+    /// Whether the conversation may do more unasked by it: one that denies or
+    /// asks about something, or stops allowing it, only takes away. What an
+    /// environment tells the provider to trust or not is its own reading.
+    pub fn may_allow_more(&self) -> bool {
+        match self {
+            Self::AddRule { behavior, .. } => *behavior == PermissionBehavior::Allow,
+            Self::RemoveRule { behavior, .. } => *behavior != PermissionBehavior::Allow,
+            Self::AddEnvironment { .. } | Self::RemoveEnvironment { .. } => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
     User,

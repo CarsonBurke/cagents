@@ -228,7 +228,7 @@ impl Peers {
             .map(|relay| relay.peer)
     }
 
-    fn issue_relay(&mut self, client: ClientId, peer: uuid::Uuid) {
+    pub(in crate::host) fn issue_relay(&mut self, client: ClientId, peer: uuid::Uuid) {
         self.relays.insert(
             client,
             RelayCapability {

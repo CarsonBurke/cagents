@@ -332,13 +332,27 @@ fn terminal_starter_ceiling(
     terminal: TerminalId,
     depth: usize,
 ) -> Result<Option<crate::agent_execution::permission::Ceiling>, String> {
+    let owner = registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .terminal_owner(Lineage(terminal))?;
+    owner
+        .map(|owner| lineage_ceiling(host, owner, depth))
+        .transpose()
+}
+
+/// The ceiling of the live sessions of the lineage `owner`, the strictest where
+/// there are several, and one that allows least where none is known. The caller
+/// holds neither the host's nor the registry's lock.
+fn lineage_ceiling(
+    host: &SharedHost,
+    owner: Lineage,
+    depth: usize,
+) -> Result<crate::agent_execution::permission::Ceiling, String> {
     use crate::agent_execution::permission::Ceiling;
     let sources = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(owner) = registry.terminal_owner(Lineage(terminal))? else {
-            return Ok(None);
-        };
         let mut sessions = registry.lineage_succession(owner)?;
         if !sessions.contains(&owner.0) {
             sessions.push(owner.0);
@@ -363,41 +377,39 @@ fn terminal_starter_ceiling(
             .collect::<Vec<_>>()
     };
     let Some(depth) = depth.checked_sub(1) else {
-        return Ok(Some(Ceiling::unknown()));
+        return Ok(Ceiling::unknown());
     };
-    Ok(Some(
-        sources
-            .into_iter()
-            .map(|(source, foreground)| {
-                let (agents, root_is_agent) = match foreground {
-                    Some((process, is_root)) => {
-                        use crate::model::agent_recovery::{ObservedProgram, observed_program};
-                        match observed_program(process.pid, process.start) {
-                            Some(ObservedProgram::Agent(launch)) => (
-                                vec![crate::agent_execution::PresentedAgent {
-                                    launch,
-                                    process: Some((process.pid, process.start)),
-                                }],
-                                is_root,
-                            ),
-                            Some(ObservedProgram::Other) => (Vec::new(), false),
-                            None => return Ceiling::unknown(),
-                        }
+    Ok(sources
+        .into_iter()
+        .map(|(source, foreground)| {
+            let (agents, root_is_agent) = match foreground {
+                Some((process, is_root)) => {
+                    use crate::model::agent_recovery::{ObservedProgram, observed_program};
+                    match observed_program(process.pid, process.start) {
+                        Some(ObservedProgram::Agent(launch)) => (
+                            vec![crate::agent_execution::PresentedAgent {
+                                launch,
+                                process: Some((process.pid, process.start)),
+                            }],
+                            is_root,
+                        ),
+                        Some(ObservedProgram::Other) => (Vec::new(), false),
+                        None => return Ceiling::unknown(),
                     }
-                    None => (Vec::new(), false),
-                };
-                let presenter = crate::agent_execution::Presenter {
-                    terminal: source.id(),
-                    agents,
-                    root_is_agent,
-                    person: false,
-                };
-                session_ceiling(host, source, Some(&presenter), depth)
-                    .unwrap_or_else(|_| Ceiling::unknown())
-            })
-            .reduce(Ceiling::within)
-            .unwrap_or_else(Ceiling::unknown),
-    ))
+                }
+                None => (Vec::new(), false),
+            };
+            let presenter = crate::agent_execution::Presenter {
+                terminal: source.id(),
+                agents,
+                root_is_agent,
+                person: false,
+            };
+            session_ceiling(host, source, Some(&presenter), depth)
+                .unwrap_or_else(|_| Ceiling::unknown())
+        })
+        .reduce(Ceiling::within)
+        .unwrap_or_else(Ceiling::unknown))
 }
 
 pub(super) fn submit(
@@ -862,6 +874,9 @@ fn accept_with_acknowledgment(
         // can grant a stop. Work may have advanced in the meantime.
         let start = start_with_interrupt(host, &previous, false);
         return Ok((without_slot_taken(&registry, previous), start));
+    }
+    if session.is_some() {
+        ownership::take_back(host, authority, agent)?;
     }
     // One reading of the agent's usage limit both refuses the follow-up and
     // decides how the messages sent before it go.
@@ -2224,6 +2239,19 @@ fn dispatch(
             store.agent_request_attachments(run).map_err(before)?,
         )
     };
+    // One the agent's owner queued before another agent widened it. The gate
+    // held here is also held while an agent is widened.
+    if !resumes
+        && crate::agent_execution::owner_run_session(&request.idempotency_key).is_some()
+        && registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_widening(accepted.agent.id)
+            .map_err(before)?
+            .is_some()
+    {
+        return Err(before(ownership::WIDENED.into()));
+    }
     let (session, handle) = if let Some(HostedSession::Chat(session)) = &accepted.agent.session {
         let ended = registry
             .lock()
@@ -4970,6 +4998,19 @@ fn control(
                 ));
             }
             let caller = caller_ceiling(host, authority)?;
+            // No answer of an owner that may do less: even a refusal tells
+            // the agent what to do next.
+            if caller
+                .as_ref()
+                .is_some_and(|ceiling| !ceiling.may_approve())
+                && registry(host)?
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .agent_widening(id)?
+                    .is_some()
+            {
+                return Err(ownership::WIDENED.into());
+            }
             // What is kept past the child's conversation also holds for the
             // person's own, so no agent decides it, whatever it may do itself.
             if caller.is_some() && answer_outlasts_chat(request, &action) {

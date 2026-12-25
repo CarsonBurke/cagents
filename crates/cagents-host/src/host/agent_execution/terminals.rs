@@ -570,6 +570,19 @@ fn require_external_peer(requires_authority: bool) -> Result<(), ProtocolError> 
     }
 }
 
+/// The lineage `client_id` acts for, or `None` where it is the person's.
+/// Refuses a connection that is neither's to act on.
+pub(super) fn connection_lineage(
+    host: &SharedHost,
+    client_id: ClientId,
+) -> Result<Option<Lineage>, ProtocolError> {
+    let (lineage, requires_authority) = connection_authority(host, client_id)?;
+    if lineage.is_none() {
+        require_external_peer(requires_authority)?;
+    }
+    Ok(lineage)
+}
+
 fn connection_authority(host: &SharedHost, client_id: ClientId) -> Result<Standing, ProtocolError> {
     // A linked computer's connection whose capability lapsed or was revoked
     // is closing; until it has, it may do nothing, not even prove itself.
@@ -1404,9 +1417,14 @@ fn typing_into(
         .get(&terminal)
         .map(|record| record.execution_launch().clone());
     if launch.is_some_and(|launch| super::presenter::opened_by_person(host, terminal, &launch)) {
-        if reach(host, client_id)? != Reach::Full {
+        let why = match reach(host, client_id)? {
+            Reach::Full => None,
+            Reach::Limited => Some("its approvals are limited"),
+            Reach::Peer => Some("it runs on another computer"),
+        };
+        if let Some(why) = why {
             return Err(denied(format!(
-                "Terminal {terminal} is the person's own shell, where what is typed acts as the person. This agent can't type there because its approvals are limited."
+                "Terminal {terminal} is the person's own shell, where what is typed acts as the person. This agent can't type there because {why}. Run commands in a terminal of your own with `cagents terminal spawn`."
             )));
         }
         attribute(lineage, request(), Some(terminal));

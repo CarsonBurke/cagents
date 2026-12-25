@@ -3,6 +3,7 @@
 //! whose approvals are limited relies on a person to give that answer.
 use super::*;
 use crate::chat::failure::delivery;
+use crate::host::model::Widening;
 use crate::host::state::DeliberateClose;
 use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
 use crate::upgrade::handoff::CloseReason;
@@ -33,16 +34,109 @@ pub(in crate::host) enum Operator {
 }
 
 /// Who `client` operates an agent as, from its approvals as they are now, or
-/// why it may operate none. The caller holds neither the host's nor the
+/// why it may operate none: a process cagents runs that hasn't said which
+/// session it is, a connection that relays a linked computer's mail, and
+/// cagents' own work are neither. The caller holds neither the host's nor the
 /// registry's lock.
 pub(in crate::host) fn operator(
     host: &SharedHost,
     client: ClientId,
 ) -> Result<Operator, ProtocolError> {
-    if super::terminals::acting_for(host, client).is_none() {
-        return Ok(Operator::Person);
+    if client == EXECUTION_CLIENT {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            "cagents' own work operates no agent as somebody",
+            false,
+        ));
     }
-    super::terminals::require_full(host, client).map(|()| Operator::Agent)
+    match super::terminals::connection_lineage(host, client)? {
+        None => Ok(Operator::Person),
+        Some(_) => super::terminals::require_full(host, client).map(|()| Operator::Agent),
+    }
+}
+
+/// Why an agent that another agent gave more than its owner may have takes
+/// nothing from that owner.
+pub(super) const WIDENED: &str = "An agent with Full approvals gave this agent wider approvals than yours, so it takes no more prompts or answers from you. Start another with `cagents agent spawn`, or ask the person to choose this one's permission mode in its pane, which lets you go on with it";
+
+/// Gives the agent `id` back to its owner, the agent session `authority` is,
+/// where another agent widened it and the owner now has Full approvals too.
+/// Refuses the owner while it has not. The caller holds neither the host's nor
+/// the registry's lock.
+pub(super) fn take_back(
+    host: &SharedHost,
+    authority: &Authority,
+    id: AgentId,
+) -> Result<(), String> {
+    let registry = registry(host)?;
+    let widened = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_widening(id)?
+        .is_some();
+    if !widened {
+        return Ok(());
+    }
+    if caller_ceiling(host, authority)?.is_some_and(|ceiling| !ceiling.may_approve()) {
+        return Err(WIDENED.into());
+    }
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .set_agent_widening(id, None)
+}
+
+/// What of `agent` is wider than its owner may have once `command` is applied
+/// to its conversation for `operator`, where `before` was. What the person
+/// chooses is theirs to choose, as is what an owner with Full approvals keeps.
+fn widening(
+    host: &SharedHost,
+    agent: &Agent,
+    before: Option<Widening>,
+    operator: Operator,
+    command: &Command,
+) -> Option<Widening> {
+    let Origin::Child { parent } = &agent.origin else {
+        return None;
+    };
+    // An owner whose approvals can't be read counts as limited.
+    let owner = || {
+        lineage_ceiling(host, *parent, crate::agent_execution::MAX_PARENT_DEPTH)
+            .unwrap_or_else(|_| crate::agent_execution::permission::Ceiling::unknown())
+    };
+    match (operator, command) {
+        (Operator::Person, Command::SetPermissionMode { .. }) => None,
+        (Operator::Agent, Command::SetPermissionMode { mode })
+            if before != Some(Widening::Rules) =>
+        {
+            let provider = agent.spec.provider;
+            if owner().covers(provider, mode) {
+                return None;
+            }
+            let current = agent
+                .session
+                .as_ref()
+                .and_then(|session| host.chat_presentation().stream(session.id()))
+                .map(|stream| stream.lock().handle.clone())
+                .and_then(|handle| handle.permission_mode());
+            // One that allows no more than what it had is no widening, though
+            // its owner may have less by now.
+            let narrower = current.is_some_and(|current| {
+                crate::agent_execution::permission::allows_no_more(provider, &current, mode)
+            });
+            if narrower {
+                before
+            } else {
+                Some(Widening::Mode)
+            }
+        }
+        (Operator::Agent, Command::UpdatePermissionSettings { update })
+            if update.may_allow_more() && !owner().may_approve() =>
+        {
+            Some(Widening::Rules)
+        }
+        _ => before,
+    }
 }
 
 #[cfg(test)]
@@ -56,10 +150,10 @@ pub(in crate::host) fn interactive<R: From<ServerResponse>>(
 }
 
 /// Runs `apply`, a `request` of the person or of an agent that may operate the
-/// agent it is for, unless `came_late` says, when nothing else can give the agent work, that
-/// the request was for what is over by now. It is then done, and leaves the
-/// agent, its owner and what waits as they are. `came_late` is told whether a
-/// run waits for its provider to take a prompt.
+/// agent it is for, unless `came_late` says, when nothing else can give the
+/// agent work, that the request was for what is over by now. It is then done,
+/// and leaves the agent, its owner and what waits as they are. `came_late` is
+/// told whether a run waits for its provider to take a prompt.
 ///
 /// A person who directs the agent with it takes the agent over first. An agent
 /// doesn't: see [`Operator`].
@@ -221,6 +315,39 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
             super::continuation::interrupted_by(host, id, who);
             withdraw_undelivered(host, &mut dispatch, None).map_err(unavailable)?;
             return Ok(ServerResponse::Accepted.into());
+        }
+        // Kept before the conversation changes and under the agent's gate, so
+        // no prompt or answer of its owner reaches it wider than its owner.
+        if let ClientRequest::ChatCommand { command, .. }
+        | ClientRequest::ChatDeliver { command, .. } = &request
+        {
+            let operator = if agent_directs {
+                Operator::Agent
+            } else {
+                Operator::Person
+            };
+            let before = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agent_widening(agent.id)
+                .map_err(unavailable)?;
+            let after = widening(host, &agent, before, operator, command);
+            if after != before {
+                let keep = |widening| {
+                    registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set_agent_widening(agent.id, widening)
+                };
+                keep(after).map_err(unavailable)?;
+                let applied = apply(request);
+                if applied.is_err()
+                    && let Err(error) = keep(before)
+                {
+                    tracing::warn!(agent = %agent.id, %error, "cannot take back what a refused change made of an agent");
+                }
+                return applied;
+            }
         }
     }
     apply(request)

@@ -3,11 +3,13 @@
 mod admission;
 pub(super) mod limits;
 pub(super) mod saved_conversation;
+pub(super) mod widening;
 
 pub(in crate::host) use admission::Selection;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
 pub(in crate::host) use limits::{Cause, HeldRun};
+pub(in crate::host) use widening::Widening;
 
 use super::{Registry, repository_key};
 use crate::{

@@ -71,7 +71,7 @@ mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
     AgentRunUpdateRisk, Cause, EARLIER_MESSAGES, Forgone, HeldRun, RESUMED_SIGN_IN_KEY, Selection,
-    UNVERIFIED_BEHIND, UpdateSuspension,
+    UNVERIFIED_BEHIND, UpdateSuspension, Widening,
 };
 pub(in crate::host) use late_sync::LateSync;
 pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
@@ -115,7 +115,7 @@ mod workspace_snapshot_tests;
 mod worktree_repair;
 pub(in crate::host) use worktree_repair::strip_checkout;
 
-const SCHEMA_VERSION: u32 = 71;
+const SCHEMA_VERSION: u32 = 72;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -152,6 +152,9 @@ const AUTOMATION_STEWARD_SCHEMA: u32 = 65;
 const STEWARD_QUEUE_RETIRED_SCHEMA: u32 = 67;
 /// The steward queue came back, for branches and pull requests alike.
 const STEWARD_QUEUE_SCHEMA: u32 = 71;
+/// An agent that another agent gave more than its limited owner may have takes
+/// no more work from that owner.
+const WIDENED_AGENTS_SCHEMA: u32 = 72;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -2318,6 +2321,10 @@ fn migrate_through(
     if version < STEWARD_QUEUE_SCHEMA && target >= STEWARD_QUEUE_SCHEMA {
         steward_queue::migrate(tx)?;
         schema::migration_checkpoint(STEWARD_QUEUE_SCHEMA)?;
+    }
+    if version < WIDENED_AGENTS_SCHEMA && target >= WIDENED_AGENTS_SCHEMA {
+        execution::widening::migrate(tx)?;
+        schema::migration_checkpoint(WIDENED_AGENTS_SCHEMA)?;
     }
     Ok(())
 }
