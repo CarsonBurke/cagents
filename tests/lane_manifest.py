@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 import sys
 import tempfile
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +27,10 @@ class LaneManifestTests(unittest.TestCase):
             self.assertIn(required, lanes)
             self.assertTrue(lanes[required].locked, required)
             self.assertTrue(lanes[required].packages, required)
+
+    def test_the_ui_tests_have_the_main_threads_stack_however_they_run(self):
+        task = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]["test:ui"]
+        self.assertEqual(task["env"], {"RUST_MIN_STACK": str(lane_manifest.WINDOW_STACK)})
 
     def test_sentinel_lanes_are_derived_from_mise_manifest(self):
         sentinel = load_script("main_build_sentinel_manifest", "scripts/main-build-sentinel")

@@ -3,6 +3,7 @@
 pub use cagents::chat::notification::Preview;
 
 use super::{Event, Request, RequestKind, Snapshot};
+use crate::chat::failure::says_mode_set;
 use crate::digest::hex;
 use crate::notifications::{Content, Kind, RequestType, presentation};
 use std::collections::HashSet;
@@ -24,6 +25,15 @@ pub(super) fn observe(preview: &mut Preview, event: &Event, pending: &HashSet<St
     }
 }
 
+/// The error of `state`, unless it only tells of a permission mode, which no
+/// turn failed by.
+fn failure(state: &Snapshot) -> Option<&str> {
+    state
+        .error
+        .as_deref()
+        .filter(|message| !says_mode_set(message))
+}
+
 /// Bounded source metadata captured under the model lock; projection and
 /// formatting run after releasing it, independently of transcript storage.
 pub(crate) struct FrameContext {
@@ -37,7 +47,7 @@ impl FrameContext {
         Self {
             session_id: state.session_id.clone(),
             conversation: presentation::title(state.title.as_deref().unwrap_or_default()),
-            error: bounded(state.error.as_deref().unwrap_or_default(), RETAINED_BYTES),
+            error: bounded(failure(state).unwrap_or_default(), RETAINED_BYTES),
             preview: state.notification_preview.as_ref().clone(),
         }
     }
@@ -94,7 +104,9 @@ impl FrameContext {
                 Event::ProviderTitleCleared { id } if self.session_id.as_ref() == Some(id) => {
                     self.conversation.clear();
                 }
-                Event::Error { message, .. } => self.error = bounded(message, RETAINED_BYTES),
+                Event::Error { message, .. } if !says_mode_set(message) => {
+                    self.error = bounded(message, RETAINED_BYTES);
+                }
                 Event::TurnFinished { outcome, .. } if contexts < CONTEXTS => {
                     pending.push(*outcome);
                     contexts += 1;
@@ -260,9 +272,7 @@ pub(crate) fn notification_content(state: &Snapshot, kind: Kind) -> Content {
         content.preview = preview;
     }
     if content.preview.is_empty() {
-        content.preview = state
-            .notification_preview
-            .response(state.error.as_deref(), kind);
+        content.preview = state.notification_preview.response(failure(state), kind);
     }
     content.preview = presentation::plain_preview(&content.preview);
     content
@@ -329,6 +339,36 @@ mod tests {
             &HashSet::new(),
         );
         assert_eq!(contexts[0].preview, words);
+    }
+
+    #[test]
+    fn a_failure_is_not_told_as_the_permission_mode_that_was_set() {
+        let error = |message: String| Event::Error {
+            message,
+            fatal: false,
+        };
+        let set = format!("{} part of it isn't.", crate::chat::failure::MODE_SET);
+        let state = Snapshot {
+            error: Some(set.clone()),
+            ..Snapshot::default()
+        };
+        let contexts = FrameContext::capture(&state).project(
+            &[
+                error("Actual provider failure".into()),
+                error(set.clone()),
+                Event::TurnFinished {
+                    key: Some("turn".into()),
+                    outcome: Kind::Failed,
+                },
+            ],
+            &HashSet::new(),
+        );
+        assert_eq!(contexts[0].preview, "Actual provider failure");
+        assert!(
+            !notification_content(&state, Kind::Failed)
+                .preview
+                .contains(&set)
+        );
     }
 
     #[test]

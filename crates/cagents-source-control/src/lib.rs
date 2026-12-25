@@ -320,19 +320,19 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
             .map(|(checkout, branch)| (checkout.as_path(), branch.as_str())),
         cancellation,
     );
-    let (remotes, mut availability) = match service.remotes(worktree, cancellation) {
-        Ok(remotes) => (
-            Some(remotes.iter().map(|remote| remote.name.clone()).collect()),
+    let checked_out = branches
+        .iter()
+        .map(|(_, branch)| branch.as_str())
+        .collect::<Vec<_>>();
+    let mut availability = match service.remotes(worktree, cancellation) {
+        Ok(remotes) => {
             github
-                .read_repository(worktree, &remotes, revalidate, cancellation)
-                .availability,
-        ),
-        Err(error) => (
-            None,
-            GitHubAvailability::Failed {
-                detail: error.to_string(),
-            },
-        ),
+                .read_repository(worktree, &remotes, &checked_out, revalidate, cancellation)
+                .availability
+        }
+        Err(error) => GitHubAvailability::Failed {
+            detail: error.to_string(),
+        },
     };
     let sources = branches
         .iter()
@@ -368,7 +368,6 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     GitHubRead {
         availability,
         head_repositories,
-        remotes,
     }
 }
 
@@ -520,6 +519,32 @@ pub fn answer_repository(
         .map_err(|error| error.to_string());
     }
     ask_device(request, cagents::device_service::request_for_reader)
+}
+
+/// Reads a project's GitHub state where the window's worktrees are: on this
+/// computer with its own Git and gh, or in a device window by the device's,
+/// preserving whether a failure was a lost daemon or device connection rather
+/// than the device's answer.
+#[cfg(feature = "ui")]
+pub fn read_device_github(
+    request: RepositoryRequest,
+    cancellation: &CancellationToken,
+) -> Result<GitHubRead, cagents::device_service::ReaderError> {
+    let reply = if !cagents::device::is_remote() {
+        find_tools(&request);
+        run(
+            request,
+            &RepositoryService::system("git").waits_for_hooks(),
+            None,
+            cancellation,
+        )
+        .map_err(|error| cagents::device_service::ReaderError::Other(error.to_string()))?
+    } else {
+        ask_device(request, cagents::device_service::request_for_reader_typed)?
+    };
+    reply
+        .into_github()
+        .map_err(cagents::device_service::ReaderError::Other)
 }
 
 #[cfg(feature = "ui")]

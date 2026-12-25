@@ -1494,6 +1494,11 @@ pub struct RunAccount {
     /// work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instead_of: Option<LeftAccount>,
+    /// Whether each use of the account might be billed when the run went
+    /// there, so that held work goes on by itself only where that is so
+    /// still. `None` where nothing said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed: Option<bool>,
 }
 
 /// An account a run left, or did not start on.

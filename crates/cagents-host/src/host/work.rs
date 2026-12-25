@@ -305,6 +305,10 @@ struct Tracked {
     /// When a scan that re-read every worktree last finished. Most scans
     /// read only what an event moved, so a recent one is not a fresh board.
     last_full_scan: Option<Instant>,
+    /// The latest scan sequence invalidated by a fetch: a full scan whose
+    /// sequence is at most this started before the fetch and must not mark
+    /// `last_full_scan` fresh.
+    fetched_at_scan: u64,
     /// Whether the watcher has reported on this project yet.
     registered: bool,
     /// Whether the watcher covers everything this project asked it to.
@@ -372,6 +376,7 @@ impl Tracked {
             urgent: false,
             last_scan: None,
             last_full_scan: None,
+            fetched_at_scan: 0,
             registered: false,
             covered: false,
             unwatched: None,
@@ -2349,7 +2354,7 @@ impl Handle {
                 if job.change.directories {
                     tracked.directories_scan = job.sequence;
                 }
-                if job.full {
+                if job.full && job.sequence > tracked.fetched_at_scan {
                     tracked.last_full_scan = tracked.last_scan;
                 }
                 changed

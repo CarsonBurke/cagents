@@ -11,7 +11,7 @@ use crate::{
     terminal::RenderStreamFixture,
     terminal_ipc::{
         ServerEnvelope, ServerMessage, TerminalDescriptor,
-        any_version::{Ask, UPDATE, ask_on},
+        any_version::{Ask, PREPARE, UPDATE, ask_on},
     },
 };
 
@@ -70,10 +70,13 @@ fn a_client_of_any_version_learns_who_serves_and_what_runs() {
     assert_eq!(session.state, None);
     assert_eq!(session.directory.as_deref(), Some("/repo".as_ref()));
     // A word this service doesn't answer leaves the connection open for others.
-    for word in ["dance", UPDATE] {
-        let answer = asked(&mut stream, &Ask::new(word));
-        assert_eq!(answer.unsupported.as_deref(), Some(word));
-    }
+    let answer = asked(&mut stream, &Ask::new("dance"));
+    assert_eq!(answer.unsupported.as_deref(), Some("dance"));
+    let nowhere = asked(&mut stream, &Ask::new(UPDATE)).refused.unwrap();
+    assert!(!nowhere.retry, "{nowhere:?}");
+    // Only a version on trial goes because one of its windows crashed.
+    let answer = asked(&mut stream, &Ask::new(WINDOW_FAILED));
+    assert_eq!(answer.window_failed, Some(Accepted { accepted: false }));
     drop(stream);
     service.join().unwrap();
 }
@@ -287,4 +290,62 @@ fn a_chat_that_was_lost_sight_of_counts_as_at_work() {
         Session::LEFT_RUNNING
     );
     assert_eq!(word(ActivityState::Scheduled, Surface::Chat), Session::IDLE);
+}
+
+#[test]
+fn a_version_says_whether_it_answers_the_windows_that_are_open() {
+    let home = tempfile::tempdir().unwrap();
+    // The temporary folder's own name may be a link.
+    let prefix = home.path().canonicalize().unwrap();
+    let ours = u32::from(PROTOCOL_VERSION);
+    let version = |name: &str, speaks: Option<(u32, u32)>| {
+        let root = prefix.join("versions").join(name);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let program = root.join("bin/cagentsd");
+        std::fs::write(&program, "").unwrap();
+        if let Some((oldest, newest)) = speaks {
+            let hash = "0".repeat(64);
+            let list = serde_json::json!({
+                "schema": 1, "product": "cagents", "version": "0.2.21",
+                "target": "x86_64-unknown-linux-gnu", "source_commit": "0123abc",
+                "protocol": newest, "oldest_protocol": oldest,
+                "pieces": {"name": "cagents.pieces", "size": 1, "sha256": hash},
+                "files": [{"path": "bin/cagentsd", "mode": 0o755, "size": 0, "sha256": hash,
+                           "part": "base", "piece": {"offset": 0, "size": 1, "sha256": hash}}],
+            });
+            std::fs::write(
+                root.join(crate::install::LIST_NAME),
+                serde_json::to_vec(&list).unwrap(),
+            )
+            .unwrap();
+        }
+        program
+    };
+    let same = version("same", Some((ours, ours)));
+    let newer = version("newer", Some((ours, ours + 1)));
+    let far = version("far", Some((ours + 1, ours + 2)));
+    let silent = version("silent", None);
+    // Without the marker it is no installation, and nothing is known.
+    assert!(answers_windows(&far));
+    std::fs::write(
+        prefix.join(".cagents-install-root"),
+        "cagents install root\n",
+    )
+    .unwrap();
+    assert!(answers_windows(&same));
+    assert!(answers_windows(&newer));
+    assert!(answers_windows(&silent));
+    assert!(!answers_windows(&far));
+}
+
+/// It holds the launch fence itself until then.
+#[test]
+fn a_service_that_still_starts_says_so_when_an_update_is_asked_for() {
+    let host = test_host();
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tree.path().join("bin")).unwrap();
+    std::fs::write(tree.path().join("bin/cagentsd"), "").unwrap();
+    host.lifecycle().taking_up().begin();
+    let refused = update(&host, Some(tree.path())).unwrap_err();
+    assert!(refused.retry && refused.reason.is_none(), "{refused:?}");
 }

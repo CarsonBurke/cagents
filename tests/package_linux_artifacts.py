@@ -564,8 +564,10 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
         deb = self.dist / f"cagents_{VERSION}_amd64.deb"
         with tarfile.open(deb) as debian:
             self.assertEqual(full["ceditor"], debian.extractfile("./usr/libexec/cagents/ceditor").read())
-            preinst = debian.extractfile("./DEBIAN/preinst").read().decode()
-            self.assertIn("other_package=cagents-browserless\n", preinst)
+            for phase, mode in (("preinst", "upgrade"), ("prerm", "remove")):
+                script = debian.extractfile(f"./DEBIAN/{phase}").read().decode()
+                self.assertIn(f"\nmode={mode}\npackage=cagents\n", script)
+                self.assertNotIn("@", script)
         for product in ("cagents", "cagentsd"):
             self.assertEqual(full[product], editor[product])
         report = (self.dist / f"cagents-{VERSION}-sizes.txt").read_text()

@@ -8919,6 +8919,118 @@ fn the_log_is_synced_with_and_without_anything_in_it() {
 }
 
 #[test]
+fn direct_writers_sync_the_log_and_track_wal_inode_changes() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite3");
+    let wal = sqlite_sidecar_path(&path, "-wal");
+    let store = StateStore::open(&path, boot("sync-direct")).unwrap();
+    assert!(store.synced_wal_inode.lock().unwrap().is_none());
+
+    let operation = PendingOperation {
+        id: OperationId::new(),
+        entity_kind: "worktree_creation".into(),
+        entity_id: "entity-sync".into(),
+        action: "create".into(),
+        base_generation: 1,
+        payload: serde_json::json!({"step": 1}),
+        status: PendingOperationStatus::Pending,
+        created_at_unix_ms: now_unix_ms(),
+        updated_at_unix_ms: now_unix_ms(),
+    };
+    store.begin_operation(&operation).unwrap();
+    let wal_id = {
+        let metadata = fs::symlink_metadata(&wal).unwrap();
+        (metadata.dev(), metadata.ino())
+    };
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    *store.synced_wal_inode.lock().unwrap() = None;
+    let updated_payload = serde_json::json!({"step": 2});
+    store
+        .update_operation(
+            operation.id,
+            &operation.payload,
+            &updated_payload,
+            PendingOperationStatus::NeedsReconciliation,
+        )
+        .unwrap();
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    *store.synced_wal_inode.lock().unwrap() = None;
+    store
+        .resolve_operation(operation.id, PendingOperationStatus::Applied)
+        .unwrap();
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    *store.synced_wal_inode.lock().unwrap() = None;
+    store.release_worktree_creation(operation.id).unwrap();
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    // A rotated WAL inode triggers a fresh parent-directory sync and updates the cache.
+    *store.synced_wal_inode.lock().unwrap() = Some((wal_id.0, wal_id.1.wrapping_add(1)));
+    store.sync_log().unwrap();
+    assert_eq!(*store.synced_wal_inode.lock().unwrap(), Some(wal_id));
+
+    // A symlinked WAL is rejected without recording a synced inode.
+    let symlink_dir = tempdir().unwrap();
+    let symlink_path = symlink_dir.path().join("state.sqlite3");
+    let symlink_wal = sqlite_sidecar_path(&symlink_path, "-wal");
+    let symlink_store = StateStore::open(&symlink_path, boot("sync-symlink")).unwrap();
+    symlink_store.shutdown().unwrap();
+    let _ = fs::remove_file(&symlink_wal);
+    let target = symlink_dir.path().join("target.wal");
+    fs::write(&target, b"target").unwrap();
+    symlink(&target, &symlink_wal).unwrap();
+    *symlink_store.synced_wal_inode.lock().unwrap() = None;
+    assert!(matches!(symlink_store.sync_log(), Err(StoreError::Io(_))));
+    assert!(symlink_store.synced_wal_inode.lock().unwrap().is_none());
+}
+
+#[test]
+fn busy_checkpoint_shutdown_syncs_uncheckpointed_wal() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite3");
+    let wal = sqlite_sidecar_path(&path, "-wal");
+    let boot_id = boot("sync-busy-shutdown");
+    let store = StateStore::open_with_options(
+        &path,
+        boot_id.clone(),
+        StoreOptions {
+            busy_timeout: Duration::from_millis(20),
+        },
+    )
+    .unwrap();
+    SaveLane::default()
+        .save(&store, &workspace_with_terminal(&boot_id))
+        .unwrap();
+    assert!(store.synced_wal_inode.lock().unwrap().is_none());
+
+    // Hold a WAL read snapshot so `PRAGMA wal_checkpoint(TRUNCATE)` returns busy.
+    let reader = Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN DEFERRED").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM workspaces", [], |row| row.get(0))
+        .unwrap();
+
+    store.shutdown().unwrap();
+    let metadata = fs::symlink_metadata(&wal).unwrap();
+    assert_eq!(
+        *store.synced_wal_inode.lock().unwrap(),
+        Some((metadata.dev(), metadata.ino()))
+    );
+
+    reader.execute_batch("ROLLBACK").unwrap();
+    drop(reader);
+    drop(store);
+    let reopened = StateStore::open(&path, boot_id).unwrap();
+    assert!(!reopened.recovery_report().dirty_shutdown);
+}
+
+#[test]
 fn unchanged_cards_are_left_alone_while_changed_cards_advance() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("state.sqlite3");

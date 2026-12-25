@@ -2338,6 +2338,9 @@ fn opening_new_file_and_diff_from_non_active_channel_inspector_files_in_that_cha
         app.pending_panel_open.as_ref().map(|open| open.card),
         Some(b_repo)
     );
+    // The browser reads its files on the runtime.
+    let executor = super::super::tests::current_thread_runtime();
+    let _entered = executor.enter();
     let messages = super::super::tests::ready_app_messages(task);
     assert!(
         !messages.iter().any(|message| matches!(
@@ -2459,6 +2462,9 @@ fn opening_from_secondary_worktree_inspector_in_slots_reuses_and_files_in_its_ch
     let snap = sidebar::test_support::snapshot();
     app.context_sections
         .set_open(context_sections::Section::Workspace, true);
+    // The focused pane's inspector holds source control, which leaves b_id's
+    // the secondary one. Open alone, b_id's would hold it.
+    app.open_pane_inspector_now(a_id);
     app.open_pane_inspector_now(b_id);
     app.sync_pane_inspectors();
     drop(app.rebind_source_control());

@@ -196,12 +196,15 @@ impl Cagents {
 
     /// Whether `card` is a chat whose message input, or the picker search
     /// standing in for it, is in the widget tree: it has a runtime that is
-    /// neither starting, changing session nor waiting for admission.
+    /// neither starting, changing session nor waiting for admission, or that
+    /// takes a draft while its agent connects.
     pub(in crate::app) fn chat_input_drawn(&self, card: CardId) -> bool {
         matches!(
             self.cards.get(&card),
             Some(CardRuntime::Chat(runtime)) if !runtime.awaiting_admission()
-        ) && !self.chat_ui.phases.contains_key(&card)
+        ) && (!self.chat_ui.phases.contains_key(&card)
+            || ((self.chat_opens_to_page(card) || self.chat_rejoins_quietly(card))
+                && !self.chat_composer_read_only(card)))
     }
 
     pub(super) fn chat_settings_unavailable(&self, card: CardId) -> Option<&'static str> {
@@ -2599,6 +2602,7 @@ impl Cagents {
         // pending, so what happened to it during the wait is read from the
         // connection itself.
         let mut pending_before_disconnect = None;
+        let mut restored_waiting = false;
         if let Some(handle) = runtime.handle().cloned() {
             runtime.refresh();
             if !handle.is_connected() {
@@ -2607,7 +2611,7 @@ impl Cagents {
                         runtime,
                         card_activity,
                     );
-                runtime.set_disconnected(true);
+                restored_waiting = runtime.set_disconnected(true);
             }
         }
         let disconnected = runtime.disconnected;
@@ -2640,6 +2644,9 @@ impl Cagents {
                 .note_disconnected(session.id, pending_before_disconnect);
         }
         self.commit_chat_session(card, session);
+        if restored_waiting {
+            self.persist();
+        }
         if disconnected {
             self.observe_agent_activity_for_card(card, None);
         } else {
@@ -2664,6 +2671,15 @@ impl Cagents {
         self.forget_routing_send(card);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             runtime.draft_permission.checking_start = None;
+        }
+        if self.chat_opens_to_page(card) {
+            // Only the message is taken back. The chat goes on connecting.
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+                && let Some(&(Some(attempted), _)) = runtime.idle_resume.as_ref()
+            {
+                runtime.take_idle_resume(attempted);
+            }
+            return Task::none();
         }
         if self
             .chat_ui
@@ -2760,7 +2776,9 @@ impl Cagents {
         let opening = || {
             if self.chat_awaiting_admission(target.card) {
                 Some(SendRefusal::AwaitingAdmission)
-            } else if self.chat_start_refuses_sending(target.card) {
+            } else if self.chat_start_refuses_sending(target.card)
+                && !self.chat_opens_to_page(target.card)
+            {
                 Some(SendRefusal::Starting)
             } else {
                 None
