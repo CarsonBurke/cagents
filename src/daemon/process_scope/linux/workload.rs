@@ -407,9 +407,15 @@ fn open_directory(path: &Path) -> io::Result<fs::File> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
     let mut statfs = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: the open descriptor and correctly sized output remain live.
-    if unsafe { libc::fstatfs(file.as_raw_fd(), statfs.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        // SAFETY: the open descriptor and correctly sized output remain live.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), statfs.as_mut_ptr()) } == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
     // SAFETY: fstatfs initialized the complete statfs above.
     if unsafe { statfs.assume_init() }.f_type != libc::CGROUP2_SUPER_MAGIC {
@@ -512,17 +518,23 @@ fn write_at(directory: &fs::File, name: &str, contents: &str) -> io::Result<()> 
 
 fn open_at(directory: &fs::File, name: &str, flags: i32) -> io::Result<OwnedFd> {
     let name = CString::new(name).map_err(io::Error::other)?;
-    // SAFETY: the directory descriptor and NUL-terminated name remain live.
-    let descriptor = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
+    let descriptor = loop {
+        // SAFETY: the directory descriptor and NUL-terminated name remain live.
+        let descriptor = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if descriptor >= 0 {
+            break descriptor;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     };
-    if descriptor < 0 {
-        return Err(io::Error::last_os_error());
-    }
     // SAFETY: successful openat transferred this new owned descriptor.
     Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
 }
@@ -563,13 +575,21 @@ impl Pidfd {
 
     /// Whether the process has not yet exited.
     fn running(&self) -> bool {
-        let mut descriptor = libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one initialized pollfd and the owned pidfd remain live.
-        unsafe { libc::poll(&mut descriptor, 1, 0) == 0 }
+        loop {
+            let mut descriptor = libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized pollfd and the owned pidfd remain live.
+            let ready = unsafe { libc::poll(&mut descriptor, 1, 0) };
+            if ready >= 0 {
+                return ready == 0;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
     }
 }
 
