@@ -1534,6 +1534,15 @@ impl Cagents {
             .then(|| approval_control_at(state.generation, state.focus))
     }
 
+    /// Whether an agent's change to a saved command is being reviewed.
+    pub(super) fn reviews_command_edit(&self) -> bool {
+        matches!(
+            &self.automation_approval.proposal,
+            Some(Proposal::Command(command))
+                if matches!(command.change, crate::commands::Change::Edit { .. })
+        )
+    }
+
     pub(super) fn automation_approval_open(&self) -> bool {
         self.automation_approval.proposal.is_some()
     }
@@ -1727,11 +1736,6 @@ impl Cagents {
                         .map(|(before, after)| prompt_changes(before, after)),
                     Proposal::Automation(_) => None,
                 };
-                let changes_command = matches!(
-                    &proposal,
-                    Proposal::Command(command)
-                        if matches!(command.change, crate::commands::Change::Edit { .. })
-                );
                 self.automation_approval.proposal = Some(proposal);
                 self.automation_approval.focus = 0;
                 self.automation_approval.error = None;
@@ -1740,7 +1744,7 @@ impl Cagents {
                 Task::batch([
                     approval_focus(self.automation_approval.generation, 0),
                     // Which automations would follow a changed command.
-                    if changes_command {
+                    if self.reviews_command_edit() {
                         self.read_command_users()
                     } else {
                         Task::none()

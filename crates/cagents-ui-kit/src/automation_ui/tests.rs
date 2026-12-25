@@ -4445,6 +4445,31 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
     assert!(!chosen(&state));
 }
 
+/// An enabled automation whose command was changed without it says so on its
+/// page as well as in its row, beside the button that pauses it to be enabled
+/// again. Once paused, only what paused it counts.
+#[test]
+fn an_enabled_automation_that_will_not_start_says_why_on_its_page() {
+    let mut automation = automation();
+    automation.enabled = true;
+    let why = "The saved command was changed since this automation was agreed to.";
+    let mut row = automation.summary(None);
+    row.wont_start = Some(why.into());
+    let mut state = State {
+        rows: vec![row].into(),
+        list_status: ListStatus::Loaded,
+        selected: Some(automation),
+        ..Default::default()
+    };
+    let drawn = Outline::of(&state, 900.0, 700.0);
+    let said = drawn.texts.iter().filter(|(text, _)| text == why).count();
+    assert_eq!(said, 2, "its row and its page");
+    drawn.part("Pause");
+
+    state.selected.as_mut().unwrap().enabled = false;
+    assert_eq!(state.wont_start(), None);
+}
+
 /// Opening a paused automation acknowledges the notice that said why the
 /// system paused it, so its page says why too (#7955). The cause its buttons
 /// go by is read by itself once nothing else is in flight, without holding

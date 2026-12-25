@@ -250,6 +250,21 @@ impl Cagents {
     /// was read before no longer counts: until this answers, nobody knows.
     pub(super) fn read_command_users(&mut self) -> Task<Message> {
         self.commands.users = None;
+        self.reread_command_users()
+    }
+
+    /// An automation changed: who follows a command is read again where a
+    /// person may be about to change one, in the review of an agent's edit or
+    /// with the command open. What is on screen stays until that answers.
+    pub(super) fn command_users_changed(&mut self) -> Task<Message> {
+        if self.reviews_command_edit() || self.commands.pane.open_command().is_some() {
+            self.reread_command_users()
+        } else {
+            Task::none()
+        }
+    }
+
+    fn reread_command_users(&mut self) -> Task<Message> {
         self.commands.users_read += 1;
         let read = self.commands.users_read;
         background(read_users, move |result| Action::Users(read, result))

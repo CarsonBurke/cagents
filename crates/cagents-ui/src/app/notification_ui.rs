@@ -1458,7 +1458,7 @@ impl Cagents {
             }
             Action::AutomationsChanged => {
                 self.automations_changed(true);
-                self.read_steward_queue()
+                Task::batch([self.read_steward_queue(), self.command_users_changed()])
             }
             Action::CandidatesChanged => self.candidates_changed(),
             Action::AutomationsUnwatched => {

@@ -1081,7 +1081,7 @@ mod tests {
             serde_json::to_value(&page).unwrap()["firings"][0]["created_ms"],
             60_000
         );
-        assert_eq!(FiringState::Interrupted.label(), "Outcome uncertain");
+        assert_eq!(FiringState::Interrupted.label(), "Outcome unknown");
         assert_eq!(FiringState::Waiting.label(), "Waiting for input");
 
         // Old stored JSON has no aggregation field and keeps the old output.
@@ -1518,7 +1518,8 @@ mod tests {
             !Request::ResolveProposal {
                 id: id.parse().unwrap(),
                 revision: 1,
-                approved: true
+                approved: true,
+                shown_command: None,
             }
             .allowed_from_hosted_conversation()
         );
