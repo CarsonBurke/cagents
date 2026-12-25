@@ -1717,6 +1717,9 @@ fn final_device_worktree_removal_preserves_a_new_untracked_file() {
     assert!(refusal.contains("hasn't finished"), "{refusal}");
     assert!(!refusal.contains("unlock"), "{refusal}");
     std::fs::remove_file(records.join(id)).unwrap();
+    let refusal = lock(&format!("cagents is deleting this worktree ({id})"));
+    assert!(refusal.contains("cut short"), "{refusal}");
+    assert!(refusal.contains("worktree unlock -- "), "{refusal}");
 
     check_removable_worktree(root, &path).unwrap();
     let command = remove_worktree_command(root, &path);

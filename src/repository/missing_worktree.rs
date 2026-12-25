@@ -5,6 +5,7 @@
 use super::*;
 use crate::{
     process::shell_quote,
+    worktree_cleanup::{Progress, cut_short_advice, underway},
     worktree_content::{Operation, merge_autostash, unfinished_operation},
     worktree_snapshot::{KeptCommits, abandoned},
 };
@@ -283,12 +284,13 @@ impl MissingWorktree {
         })?;
         // Until its deletion or restore ends, its files are only set aside, and
         // the lock is what leads them back.
-        if record
-            .lock
-            .reason
-            .as_deref()
-            .is_some_and(locked_for_removal)
+        if let Some(reason) = record.lock.reason.as_deref()
+            && locked_for_removal(reason)
         {
+            if let Some(Progress::Abandoned(files)) = underway(repository, path, reason) {
+                let advice = cut_short_advice(repository, path, files.as_deref());
+                return Err(format!("{advice} {elsewhere}"));
+            }
             return Err(format!(
                 "cagents is still deleting or restoring the worktree at {place}. Try again in a \
                  moment. If it still says so after a few minutes and the app still lists that \

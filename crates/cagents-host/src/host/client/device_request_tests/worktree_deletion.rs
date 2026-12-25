@@ -700,6 +700,19 @@ fn a_missing_worktree_cagents_can_still_put_back_is_not_to_be_unlocked() {
         let error = refusal();
         assert!(error.contains("cut short"), "{error}");
         assert!(error.contains("worktree unlock -- "), "{error}");
+        assert!(!error.contains(".cagents-deleted-"), "{error}");
+        // Unlocked and removed, nothing would lead back to its files.
+        let hidden = format!(".cagents-deleted-{}", id.replace('-', ""));
+        let aside = fixture.worktree.with_file_name(hidden);
+        std::fs::create_dir(&aside).unwrap();
+        let error = refusal();
+        let quoted = |path: &Path| crate::process::shell_quote(path.to_str().unwrap());
+        let back = format!("`mv -- {} {}`", quoted(&aside), quoted(&fixture.worktree));
+        let unlock = error.find("worktree unlock -- ");
+        assert!(
+            error.find(&back).is_some_and(|at| Some(at) < unlock),
+            "{error}"
+        );
         assert!(fixture.registered());
     });
 }

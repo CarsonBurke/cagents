@@ -1470,7 +1470,7 @@ fn managed_worktree_path(root: &std::path::Path, name: &str) -> Result<PathBuf, 
 /// Why the worktree at `path` stays while it is locked for `reason`.
 #[cfg(feature = "host")]
 fn locked_worktree(root: &std::path::Path, path: &std::path::Path, reason: Option<&str>) -> String {
-    use crate::worktree_cleanup::{Progress, underway};
+    use crate::worktree_cleanup::{Progress, cut_short_advice, underway};
     match reason.and_then(|reason| underway(root, path, reason)) {
         // Unlocked by hand, it could no longer be finished.
         Some(
@@ -1483,7 +1483,8 @@ fn locked_worktree(root: &std::path::Path, path: &std::path::Path, reason: Optio
              moment.",
             path.display()
         ),
-        Some(Progress::Abandoned) | None => crate::repository::worktree_locked(root, path, reason),
+        Some(Progress::Abandoned(files)) => cut_short_advice(root, path, files.as_deref()),
+        None => crate::repository::worktree_locked(root, path, reason),
     }
 }
 

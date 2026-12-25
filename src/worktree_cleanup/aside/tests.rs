@@ -1,6 +1,7 @@
 use super::*;
 use crate::worktree_cleanup::{
-    FencedTarget, WRITTEN_MEANWHILE, remove_fenced_checkout, tests::fixture_git,
+    FencedTarget, Progress, WRITTEN_MEANWHILE, progress::HIDDEN, remove_fenced_checkout,
+    tests::fixture_git, underway,
 };
 
 struct Fixture {
@@ -745,7 +746,15 @@ fn a_lock_is_only_abandoned_once_its_record_is_gone() {
     std::os::unix::fs::symlink("nowhere", &record).unwrap();
     assert_eq!(progress(), unfinished);
     fs::remove_file(&record).unwrap();
-    assert_eq!(progress(), Some(Progress::Abandoned));
+    assert_eq!(progress(), Some(Progress::Abandoned(None)));
+    // A deletion's files are in no snapshot yet.
+    let deleting = format!("{HELD} ({id})");
+    assert_eq!(
+        underway(&fixture.repository, &made, &deleting),
+        Some(Progress::Abandoned(Some(
+            fixture.repository.join(hidden(id))
+        )))
+    );
     assert_eq!(underway(&fixture.repository, &made, "mine"), None);
 }
 

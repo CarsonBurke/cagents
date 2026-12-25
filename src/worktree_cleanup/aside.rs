@@ -32,27 +32,18 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::progress::{DECIDED, HELD, MADE, RECORD_LIMIT, hidden, records};
 use crate::{
     fs_safety::{self, Root},
     git_lock::GitFileLock,
     process::CancellationToken,
 };
 
-/// Below a repository's common directory.
-const RECORDS: &str = "cagents/removals";
-const HIDDEN: &str = ".cagents-deleted-";
-/// What Git says of a worktree that is on its way out.
-const HELD: &str = cagents_repository::git::REMOVAL_LOCK;
-const MADE: &str = cagents_repository::git::RESTORE_LOCK;
 const VERSION: u32 = 1;
-/// Follows the record once its files may go.
-const DECIDED: &[u8] = b"delete\n";
 /// Follows the record of a worktree being made until its folder is out of
 /// sight and known to hold nothing of anyone's. As long as [`DECIDED`], which
 /// is written over it.
 const UNCHECKED: &[u8] = b"unused\n";
-/// No record is near as long.
-const RECORD_LIMIT: u64 = 1024 * 1024;
 
 /// The removals that could not be ended, and when that was last tried.
 static LEFT: Mutex<BTreeMap<uuid::Uuid, Instant>> = Mutex::new(BTreeMap::new());
@@ -177,14 +168,6 @@ pub(super) struct Removal {
     parent: Root,
     name: OsString,
     keep: bool,
-}
-
-fn records(common: &Path) -> PathBuf {
-    common.join(RECORDS)
-}
-
-fn hidden(id: uuid::Uuid) -> OsString {
-    format!("{HIDDEN}{}", id.simple()).into()
 }
 
 fn try_lock(file: &File) -> io::Result<bool> {
@@ -1131,70 +1114,6 @@ pub fn make_whole(
     }
     removal.keep = removal.let_go().is_err();
     Ok(())
-}
-
-/// How far the removal or the making that locked a worktree is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Progress {
-    Running,
-    /// Its record is still there, so [`recover`] has yet to end the removal.
-    /// The worktree's folder may be this one, which only the record knows.
-    Unfinished(PathBuf),
-    /// The same, but it was decided that the files in that folder go.
-    Decided(PathBuf),
-    /// As [`Self::Unfinished`], but the worktree was being made there, and may
-    /// lack files.
-    Unmade(PathBuf),
-    /// Without a record nothing will ever take the lock back.
-    Abandoned,
-}
-
-/// What has become of whatever locked the worktree at `path` for `reason`.
-/// `None` if that was no removal or making of a worktree.
-#[must_use]
-pub fn underway(project: &Path, path: &Path, reason: &str) -> Option<Progress> {
-    let (doing, id) = reason.trim_end().strip_suffix(')')?.rsplit_once(" (")?;
-    if ![HELD, MADE].contains(&doing) {
-        return None;
-    }
-    let id = uuid::Uuid::try_parse(id).ok()?;
-    let folder = path.with_file_name(hidden(id));
-    let being_made = doing == MADE;
-    let unfinished = if being_made {
-        Progress::Unmade(folder.clone())
-    } else {
-        Progress::Unfinished(folder.clone())
-    };
-    let Some(common) = crate::project_location::common_directory(project) else {
-        return Some(unfinished);
-    };
-    let record = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(records(&common).join(id.to_string()))
-    {
-        Ok(record) => record,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Progress::Abandoned),
-        Err(_) => return Some(unfinished),
-    };
-    // Shared, so that two who ask don't take each other for the removal.
-    // SAFETY: the descriptor is open for the whole call.
-    let free = unsafe { libc::flock(record.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0;
-    let running = !free && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock;
-    if running {
-        return Some(Progress::Running);
-    }
-    let mut text = Vec::new();
-    let decided = !being_made
-        && (&record).take(RECORD_LIMIT).read_to_end(&mut text).is_ok()
-        && text
-            .strip_suffix(DECIDED)
-            .is_some_and(|line| line.ends_with(b"\n"));
-    Some(if decided {
-        Progress::Decided(folder)
-    } else {
-        unfinished
-    })
 }
 
 /// Ends the removals in the repository of `project` that a stopped daemon

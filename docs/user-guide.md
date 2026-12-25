@@ -1423,6 +1423,10 @@ deletes the rest. Either happens by itself the next time the daemon looks at the
 project. A finished worktree that was put back this way can still be deleted by
 itself later, and the snapshot taken of it stays.
 
+If cagents' own record of the deletion is lost, it can do neither. The next time
+you delete or restore that worktree, the message names the hidden folder and the
+commands that put it back.
+
 ### Restore what a removal kept
 
 `cagents work restore SNAPSHOT` makes the removed worktree again at the same

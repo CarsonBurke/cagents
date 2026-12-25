@@ -3,6 +3,7 @@
 //! The leases themselves are in [`crate::worktree_protection`].
 #[cfg(feature = "host")]
 mod aside;
+mod progress;
 
 use crate::worktree_protection::acquire;
 #[cfg(any(test, feature = "test-support"))]
@@ -10,13 +11,11 @@ use crate::worktree_protection::acquire;
 pub use crate::worktree_protection::fixture_protection;
 pub use crate::worktree_protection::protect_root_operation;
 #[cfg(feature = "host")]
-pub use aside::{
-    Progress, Survey, forget_missing, make_whole, recover, recover_now, survey, survey_unless,
-    underway,
-};
+pub use aside::{Survey, forget_missing, make_whole, recover, recover_now, survey, survey_unless};
 #[cfg(any(feature = "host", feature = "ui", not(test)))]
 pub(crate) use cagents_repository::worktree_cleanup::protect_operation;
 pub use cagents_repository::worktree_cleanup::{Protection, protect};
+pub use progress::{Progress, cut_short_advice, underway};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
