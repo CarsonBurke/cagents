@@ -1285,7 +1285,9 @@ impl State {
                             self.discussion.expanded.insert(thread);
                         }
                         if self.edit_arrived() {
+                            let opener = self.writing_opener();
                             self.settle_write(true);
+                            self.effects.push(Effect::ReturnKeyboard(opener));
                             self.cache_dirty = true;
                             self.discussion.drafts_saved = false;
                             self.notice = Some(COMMENT_UPDATED.into());

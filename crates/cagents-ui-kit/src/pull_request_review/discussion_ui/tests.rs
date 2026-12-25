@@ -2243,8 +2243,8 @@ fn a_draft_whose_comment_is_not_returned_says_why() {
     assert_eq!(lost(&state), Some(Lost::Unread));
 }
 
-/// Whether a press asks to send the open comment. A press on the box can say
-/// more than that.
+/// Whether a press asks to send the open comment. A press on the box also has
+/// the editor clear its selection.
 fn asks_to_send(pressed: &super::super::Action) -> bool {
     matches!(pressed, super::super::Action::Discussion(Action::Fenced { action, .. })
         if matches!(**action, Action::Save | Action::SaveNow))
@@ -2869,9 +2869,13 @@ fn an_unanswered_edit_settles_when_github_shows_it() {
         assert!(asks(&state));
 
         state.discussion.drafts_saved = true;
+        drop(state.take_effects());
         let mut read = published_comment();
         read.threads[0].comments[0].body = body.into();
         read_discussion(&mut state, read);
+        // The box went from under the keyboard, which goes back to Edit.
+        let back = Effect::ReturnKeyboard(Some(state.edit_id("comment")));
+        assert_eq!(state.take_effects().contains(&back), arrived, "{body}");
         assert_eq!(asks(&state), !arrived, "{body}");
         assert_eq!(draft(&state).is_none(), arrived, "{body}");
         assert_eq!(state.drafts_need_save(), arrived, "{body}");
