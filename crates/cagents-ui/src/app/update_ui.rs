@@ -32,7 +32,7 @@ pub(super) struct State {
     listening_for_progress: Option<String>,
     review_deferred: bool,
     /// Why the update waits for this window, as its notice last said.
-    awaits_window: Option<&'static str>,
+    awaits_window: Option<Cow<'static, str>>,
     /// Whether this window runs from an installation tree, the only place an
     /// install can leave it behind.
     watch_installation: bool,
@@ -1385,7 +1385,7 @@ impl Cagents {
     /// What keeps this window from the update whose review is asked again.
     /// The review would cover the very thing the person has to deal with, so
     /// this window shows it only once that is done.
-    fn renewed_review_awaits_window(&self, job: &UpdateJob) -> Option<&'static str> {
+    fn renewed_review_awaits_window(&self, job: &UpdateJob) -> Option<Cow<'static, str>> {
         job.review_notice()
             .and_then(|_| self.window_update_blocker())
     }
@@ -2070,11 +2070,11 @@ impl Cagents {
 
     /// Says that the update waits for this window because of `reason`, anew
     /// when that changes, or takes it back.
-    fn say_update_awaits_window(&mut self, reason: Option<&'static str>) {
+    fn say_update_awaits_window(&mut self, reason: Option<Cow<'static, str>>) {
         if self.update_ui.awaits_window == reason {
             return;
         }
-        self.update_ui.awaits_window = reason;
+        self.update_ui.awaits_window.clone_from(&reason);
         match reason {
             None => self.resolve_notice(NoticeKey::UpdateAwaitsWindow),
             Some(reason) => {

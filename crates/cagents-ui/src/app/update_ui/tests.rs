@@ -932,16 +932,16 @@ fn a_refused_updates_review_says_why_and_leaves_the_refusing_window_usable() {
 
     // Another blocker takes the first one's place, and gives it back.
     let draft = app.window_update_blocker().unwrap();
-    assert!(waits_for(&app, draft));
+    assert!(waits_for(&app, &draft));
     app.settings_ui
         .pending
         .insert(SettingsField::TerminalFontSize, (0, "18".into()));
     let pending = app.window_update_blocker().unwrap();
     drop(app.update(polled()));
-    assert!(waits_for(&app, pending) && !waits_for(&app, draft));
+    assert!(waits_for(&app, &pending) && !waits_for(&app, &draft));
     app.settings_ui.pending.clear();
     drop(app.update(polled()));
-    assert!(waits_for(&app, draft) && !waits_for(&app, pending));
+    assert!(waits_for(&app, &draft) && !waits_for(&app, &pending));
 
     assert!(app.automation_ui.discard_draft_before_close());
     drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
