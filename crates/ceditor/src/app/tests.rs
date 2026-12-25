@@ -1424,6 +1424,28 @@ fn git_actions_discard_serializes_sibling_tabs_and_refreshes_their_buffers() {
     assert!(offered.discard_undo(&key).is_none());
 }
 
+#[test]
+fn marks_refused_after_their_tab_closed_are_said() {
+    let mut app = editor();
+    let refused = pull_request_review::ViewedOutcome::NotApplied("GitHub refused.".into());
+    drop(app.update(Message::PullRequestReview(
+        CardId::new(),
+        pull_request_review::Action::ViewedApplied {
+            sending: 1,
+            number: 7,
+            results: vec![(
+                cagents::repository::RepoPath::parse("a.rs").unwrap(),
+                true,
+                refused,
+            )],
+        },
+    )));
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("Pull request #7: Could not mark a.rs as viewed. GitHub refused.")
+    );
+}
+
 fn editor() -> Editor {
     Editor {
         core: Core::default(),

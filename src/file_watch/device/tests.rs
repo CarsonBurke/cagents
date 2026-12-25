@@ -292,6 +292,7 @@ fn a_read_that_keeps_losing_the_device_is_tried_less_and_less_often() {
     let mut entry = Entry {
         watch: Weak::new(),
         targets: BTreeSet::new(),
+        refusal: None,
         owed: false,
         missed: None,
         resumes: None,
@@ -300,4 +301,58 @@ fn a_read_that_keeps_losing_the_device_is_tried_less_and_less_often() {
     assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300]);
     let later = now + RETRY_MISSED_LAST * 2;
     assert_eq!(entry.miss(later), RETRY_MISSED);
+}
+
+/// A device refuses the whole request over one path it can't watch, which
+/// would leave every other file of the window unwatched too.
+#[test]
+fn a_path_no_computer_watches_says_so_and_holds_no_file_up() {
+    let device = Arc::new(Device::default());
+    let watches = device.watches();
+    let (indirect, indirect_changed) = watch(&watches);
+    indirect.arm(vec![file("../other/notes.md")]);
+    assert!(indirect.error().unwrap().contains("/project/../other"));
+    indirect_changed.recv_timeout(SOON).unwrap();
+    assert!(!indirect.live());
+
+    let (mixed, mixed_changed) = watch(&watches);
+    mixed.arm(vec![file("plan.md"), file("../plan.md")]);
+    let (notes, _) = watch(&watches);
+    notes.arm(vec![file("notes.md")]);
+    assert!(notes.live() && notes.error().is_none());
+    assert!(!mixed.live() && mixed.error().is_some());
+    device.until(|files| files.holding == 1);
+    for request in &device.files().requests {
+        assert!(Request::decode(&request.encode().unwrap()).is_ok());
+    }
+
+    // The part of it that is watched is still followed.
+    let before = mixed.revision();
+    while mixed_changed.try_recv().is_ok() {}
+    device.edit(&file("plan.md"));
+    mixed_changed.recv_timeout(SOON).unwrap();
+    assert!(mixed.revision() > before && mixed.error().is_some());
+
+    // Shown by a direct path, it is watched as any other file is.
+    indirect.arm(vec![file("notes.md")]);
+    assert!(indirect.live() && indirect.error().is_none());
+}
+
+/// Whoever shows a file reads it again when its watch changes what it says,
+/// and arms it again then: two reasons in turn would never settle.
+#[test]
+fn a_path_no_computer_watches_settles_on_a_device_too_old_to_watch() {
+    let device = Arc::new(Device::default());
+    device.change(|files| files.outdated = true);
+    let watches = device.watches();
+    let (notes, _) = watch(&watches);
+    notes.arm(vec![file("notes.md")]);
+    let (mixed, changed) = watch(&watches);
+    mixed.arm(vec![file("plan.md"), file("../plan.md")]);
+    changed.recv_timeout(SOON).unwrap();
+    for _ in 0..2 {
+        mixed.arm(vec![file("plan.md"), file("../plan.md")]);
+        assert!(mixed.error().unwrap().contains("/project/../plan.md"));
+        assert!(changed.try_recv().is_err());
+    }
 }

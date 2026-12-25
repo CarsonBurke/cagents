@@ -28,6 +28,7 @@ mod adapter;
 mod auto_review;
 mod errors;
 mod events;
+mod goal;
 mod hooks;
 mod images;
 mod outage;
@@ -836,6 +837,7 @@ fn create_inner(
             parent_child: None,
             listed_unloaded: BTreeMap::new(),
             idle_retirement: IdleRetirement::default(),
+            goals: goal::Goals::default(),
             retired_children: VecDeque::new(),
             spawn_calls: std::collections::BTreeSet::new(),
             turn_diffs: BTreeMap::new(),
@@ -967,6 +969,16 @@ enum Pending {
     IdleGoal {
         revision: u64,
     },
+    /// A typed `/goal`, whose answer settles what the composer sent.
+    Goal(goal::Request),
+    /// The pause that goes with an interrupt, or Codex would start the goal's
+    /// next turn.
+    GoalStop {
+        /// The turn that interrupt named.
+        turn: Option<String>,
+        /// The interrupt waits for a `turn/start` to name its turn.
+        held: bool,
+    },
     Attach {
         /// A verified connection may set or clear the name before resume answers.
         renamed: Option<Option<String>>,
@@ -994,6 +1006,9 @@ enum Pending {
         /// Only the reply's turn ID may promote one of these bounded frames.
         early: BTreeMap<String, EarlyNotification>,
         terminal_ids_overflowed: bool,
+        /// It carries a message steered into a turn that had ended, whose
+        /// sender waits for Codex's answer as for any steer's.
+        steered: bool,
     },
     /// Acknowledges the asynchronous start and triggers the existing
     /// history/context refresh. The provider reports the turn separately.
@@ -1244,6 +1259,7 @@ impl IdleRetirement {
 #[derive(Default)]
 struct Codex {
     idle_retirement: IdleRetirement,
+    goals: goal::Goals,
     /// The thread's permission mode, as [`permission_mode`] names it.
     permission_mode: Option<String>,
     /// The total input of the latest usage reading, which tells a new
@@ -1858,6 +1874,29 @@ fn sent_request(step: &Step, method: &str) -> Result<String, String> {
         .and_then(|frame| frame["id"].as_str())
         .map(str::to_owned)
         .ok_or_else(|| format!("Codex did not create the {method} request"))
+}
+/// Makes a refusal one a person can read. Codex's releases answer a method they
+/// don't know as an invalid request, naming every method they do; it becomes
+/// JSON-RPC's own error for that.
+fn plain_refusal(error: &mut Value) {
+    const LONGEST: usize = 1_000;
+    let Some(message) = error["message"].as_str() else {
+        return;
+    };
+    // A method has a slash; a parameter's value that Codex doesn't know hasn't.
+    let method = message
+        .split_once("unknown variant `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map(|(name, _)| name)
+        .filter(|name| name.contains('/'));
+    if let Some(method) = method {
+        let message =
+            format!("This version of Codex doesn't know {method}. Update Codex to use it.");
+        *error = json!({"code":-32601,"message":message});
+    } else if let Some((end, _)) = message.char_indices().nth(LONGEST) {
+        let message = format!("{}…", &message[..end]);
+        error["message"] = json!(message);
+    }
 }
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value[key]

@@ -2114,11 +2114,6 @@ impl SidebarState {
         }
     }
 
-    pub(super) fn revise_commit_draft(&mut self) {
-        self.commit_generation = self.commit_generation.wrapping_add(1);
-        self.commit_draft.revision = self.commit_generation;
-    }
-
     pub(super) fn revise_commit_draft_for(&mut self, key: &ActiveWorktreeKey) {
         self.commit_generation = self.commit_generation.wrapping_add(1);
         let revision = self.commit_generation;
@@ -2127,11 +2122,6 @@ impl SidebarState {
 
     /// Replaces the draft with `message`: its first line the subject, the
     /// rest the description.
-    pub(super) fn fill_commit_draft(&mut self, message: &str) {
-        self.revise_commit_draft();
-        fill_commit_draft_entry(&mut self.commit_draft, message);
-    }
-
     pub(super) fn fill_commit_draft_for(&mut self, key: &ActiveWorktreeKey, message: &str) {
         self.revise_commit_draft_for(key);
         fill_commit_draft_entry(self.commit_draft_mut_for(key), message);
@@ -2140,7 +2130,7 @@ impl SidebarState {
     /// Fills an empty commit draft with the message Git prepared for the
     /// merge, cherry-pick or revert in progress, which is the message
     /// `git commit` would have opened its editor on. Called once a read of
-    /// the bound worktree is in.
+    /// a worktree the panel or an inspector shows is in.
     ///
     /// The message is adopted once per operation: a draft the user emptied
     /// stays empty. A draft still holding exactly the adopted text is
@@ -2148,37 +2138,37 @@ impl SidebarState {
     /// this application, so a finished merge's message is not left behind
     /// for an unrelated commit.
     pub fn adopt_operation_message(&mut self, source: &SourceControlModel) {
-        if !matches!(source.data_state, SidebarDataState::Ready)
-            || self.active_worktree.as_ref() != Some(&source.key)
-        {
+        let key = &source.key;
+        if !matches!(source.data_state, SidebarDataState::Ready) || !self.is_active_worktree(key) {
             return;
         }
         if source.operation.is_some() {
             // Read for an amend, which isn't on offer now. The next commit is
             // the operation's.
-            self.release_amended_message(&source.key);
+            self.release_amended_message(key);
         }
         let prepared = source
             .operation
             .as_ref()
             .and_then(|operation| operation.message.as_deref());
-        let draft = &self.commit_draft;
+        let draft = self.commit_draft_for(key);
         let adopted = draft.adopted.as_ref();
         let untouched = adopted.is_some_and(|(_, revision)| *revision == draft.revision);
         if untouched && adopted.map(|(message, _)| message.as_str()) != prepared {
-            self.commit_draft = CommitDraft::default();
+            *self.commit_draft_mut_for(key) = CommitDraft::default();
         }
-        let draft = &self.commit_draft;
         let Some(prepared) = prepared else {
             return;
         };
+        let draft = self.commit_draft_for(key);
         // Amend is hidden while an operation is stopped, so a tick left
         // from before does not keep the prepared message out.
         if draft.message.is_empty()
             && draft.adopted.as_ref().map(|(message, _)| message.as_str()) != Some(prepared)
         {
-            self.fill_commit_draft(prepared);
-            self.commit_draft.adopted = Some((prepared.to_owned(), self.commit_draft.revision));
+            self.fill_commit_draft_for(key, prepared);
+            let draft = self.commit_draft_mut_for(key);
+            draft.adopted = Some((prepared.to_owned(), draft.revision));
         }
     }
 
