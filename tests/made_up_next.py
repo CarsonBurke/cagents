@@ -59,7 +59,7 @@ class MadeUpNext(unittest.TestCase):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(result.stdout.splitlines()), len(script.CHANGES) + 2)
-        self.assertEqual(self.protocol(), protocol + 1)
+        self.assertEqual(self.protocol(), 334 if protocol == 332 else protocol + 1)  # 333 is withdrawn
         self.assertEqual((self.root / script.SOURCES).read_text().count(f"        protocol: {protocol},\n"), 1)
         # Edits only ever add lines, but for the numbers they raise.
         removed = re.findall(r"^-(?!--)(.*)$", git(self.root, "diff", "-U0", text=True), re.MULTILINE)
