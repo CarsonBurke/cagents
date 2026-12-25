@@ -1061,9 +1061,10 @@ enum SelectionRouting {
 }
 
 /// Keep motion in the same layout coordinates as the initial press. Containers
-/// may translate the cursor while preserving the raw window-space event.
+/// may translate the cursor while preserving the raw window-space event. A
+/// scrollable that the pointer has left levitates the cursor it translates.
 fn drag_position(cursor: mouse::Cursor, raw: Point) -> Point {
-    cursor.position().unwrap_or(raw)
+    cursor.land().position().unwrap_or(raw)
 }
 
 /// How often the view moves while a selection is dragged past its edge.
@@ -3416,6 +3417,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 let button = map_iced_button(*button);
                 state.release_button(button);
                 if let Some(position) = cursor
+                    .land()
                     .position()
                     .map(|position| geometry.nearest_position(position))
                     .or(state.last_cursor)

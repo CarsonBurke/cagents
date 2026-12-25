@@ -616,6 +616,11 @@ fn drag_uses_translated_cursor_coordinates_and_clamps_outside_the_grid() {
         )),
         (0, 2)
     );
+    // A scrollable that the pointer has left still translates the cursor.
+    assert_eq!(
+        drag_position(mouse::Cursor::Levitating(translated), raw),
+        translated
+    );
     assert_eq!(drag_position(mouse::Cursor::Unavailable, raw), raw);
 }
 
