@@ -644,6 +644,19 @@ struct Lines {
     backlog: Arc<Backlog>,
 }
 
+#[cfg(test)]
+impl Lines {
+    /// Takes the next line as a phone that keeps up does. One only taken from
+    /// `outgoing` still counts as unwritten, and holds publications back.
+    fn next(&self, within: std::time::Duration) -> Result<Outgoing, mpsc::RecvTimeoutError> {
+        let line = self.outgoing.recv_timeout(within)?;
+        if !matches!(line, Outgoing::Exit) {
+            self.backlog.written();
+        }
+        Ok(line)
+    }
+}
+
 /// Write each line to the phone in order until an exit, the phone going
 /// away, or every sender being gone.
 fn write_lines(lines: Lines, mut output: impl Write) {
@@ -664,8 +677,7 @@ fn write_lines(lines: Lines, mut output: impl Write) {
             bytes.push(b'\n');
             output.write_all(&bytes).and_then(|()| output.flush())
         });
-        *lines.backlog.count.lock().unwrap() -= 1;
-        lines.backlog.room.notify_all();
+        lines.backlog.written();
         match written {
             Ok(Ok(())) => {}
             // The phone is gone; nothing more can reach it.
@@ -682,6 +694,14 @@ fn write_lines(lines: Lines, mut output: impl Write) {
 struct Backlog {
     count: Mutex<usize>,
     room: Condvar,
+}
+
+impl Backlog {
+    /// A line left for the phone.
+    fn written(&self) {
+        *self.count.lock().unwrap() -= 1;
+        self.room.notify_all();
+    }
 }
 
 /// Where every thread's messages to the phone go, in order.

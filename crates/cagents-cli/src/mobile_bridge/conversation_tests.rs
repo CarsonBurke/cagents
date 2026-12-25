@@ -456,11 +456,7 @@ fn a_paused_conversation_resumed_elsewhere_under_its_own_identity_stays_followed
 }
 
 fn next_line(lines: &Lines) -> api::ServerLine {
-    match lines
-        .outgoing
-        .recv_timeout(WAIT)
-        .expect("a line for the phone")
-    {
+    match lines.next(WAIT).expect("a line for the phone") {
         Outgoing::Line(line) => *line,
         Outgoing::Exit => panic!("the bridge exited"),
         Outgoing::TerminalScreen(_) => panic!("unexpected terminal screen"),
