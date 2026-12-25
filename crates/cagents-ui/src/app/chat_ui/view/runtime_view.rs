@@ -2796,13 +2796,27 @@ impl Runtime {
             );
         }
         // The bar's field names the row the list is at, so the list says
-        // first how many it has room for.
+        // first how many it has room for. Both sit in one above-transcript
+        // block so the dropdown shares the bar's margins and keeps its field
+        // at the same tree slot as the list opens and closes.
         let find_list = self.find_list_view(pane_height, content_width);
-        content.extend(self.find_bar(content_width));
-        let covered = find_list.map_or(0.0, |(list, height)| {
-            content.push(list);
-            height + space::S
-        });
+        let covered = if let Some(bar) = self.find_bar(content_width) {
+            let mut find = Vec::with_capacity(2);
+            find.push(bar);
+            let covered = find_list.map_or(0.0, |(list, height)| {
+                find.push(list);
+                height + space::S
+            });
+            content.push(
+                widget::column::with_children(find)
+                    .spacing(space::S)
+                    .width(Length::Fill)
+                    .into(),
+            );
+            covered
+        } else {
+            0.0
+        };
         // The scroll viewport spans the pane, so its scrollbar follows the
         // pane edge, while the rows keep the reading column the composer
         // shares and its leading inset. The trailing side keeps extra
