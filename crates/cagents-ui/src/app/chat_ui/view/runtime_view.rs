@@ -573,7 +573,8 @@ impl Runtime {
     /// of its own, the work under way: a thought still streaming, or a step
     /// still running. The transcript shows one activity indicator, and it
     /// belongs there; otherwise the closing line carries it. A coordination
-    /// card states its own runs in words, so the closing line spins for it.
+    /// card states its own runs in words, so the closing line spins for it, as
+    /// it does for a command being written that has no row yet.
     pub(super) fn work_shown(&self, selected: Option<&chat::Subagent>) -> bool {
         match selected {
             Some(agent) => agent
@@ -585,6 +586,7 @@ impl Runtime {
                 snapshot.busy
                     && !snapshot.has_later
                     && !self.says_sending()
+                    && !self.turns.last().is_some_and(|turn| turn.writing)
                     && snapshot
                         .items
                         .last()
@@ -1294,7 +1296,7 @@ impl Runtime {
             // Where Stop also ends background work, say so: that is the
             // difference that makes Send now worth choosing.
             let stop = if self.snapshot.capabilities.interrupt_stops_background {
-                " Stop cancels the turn and its background work."
+                " Stop ends the turn and its background work."
             } else {
                 ""
             };
@@ -1501,7 +1503,6 @@ impl Runtime {
                 severity,
                 body.into(),
                 notice_actions,
-                false,
             ))
             .max_width(super::super::layout::READING_COLUMN)
             .into(),
@@ -1745,6 +1746,7 @@ impl Runtime {
             job,
             key,
             copy: None,
+            primary: None,
         });
         let previous = document.built.as_ref().map(|(_, catalog)| catalog.clone());
         let source = self.selection_source();
@@ -1766,25 +1768,34 @@ impl Runtime {
         purpose: selection::Purpose,
     ) -> Task<Message> {
         // Notes that the document changed, where it has since it was shown.
-        drop(self.ready_selection_catalog());
-        let document = self.find_navigation.document_epoch();
+        self.observe_selection_document();
         let bookmark = *self.selection_bookmark().borrow();
-        if bookmark.unverified_in(document) {
-            return Task::none();
-        }
-        selection::CopyRequest::of(bookmark, document, purpose)
-            .map_or_else(Task::none, |request| self.request_selection_copy(request))
+        selection::CopyRequest::of(
+            bookmark,
+            self.selected_subagent.clone(),
+            self.find_navigation.document_epoch(),
+            purpose,
+        )
+        .map_or_else(Task::none, |request| self.request_selection_copy(request))
     }
 
+    /// Copies what `request` was made for. A chunk of a streaming answer may
+    /// have arrived since, so the text is checked against the document of now
+    /// rather than refused because that moved on.
     pub(in crate::app::chat_ui) fn request_selection_copy(
         &self,
         request: selection::CopyRequest,
     ) -> Task<Message> {
         let catalog = self.ready_selection_catalog();
-        if request.document != self.find_navigation.document_epoch() || !request.intent.is_current()
-        {
+        let Some(request) = request
+            .still_for(
+                self.selected_subagent.as_deref(),
+                self.find_navigation.document_epoch(),
+            )
+            .filter(|request| request.intent.is_current())
+        else {
             return Task::none();
-        }
+        };
         if let Some(catalog) = catalog {
             return request.copy(self.target, move || catalog);
         }
@@ -1794,7 +1805,11 @@ impl Runtime {
         let mut document = self.selection_document.borrow_mut();
         let build = document.building.as_mut().expect("cold catalog worker");
         if build.key == key {
-            build.copy = Some(request);
+            let slot = match request.purpose {
+                selection::Purpose::Copy | selection::Purpose::Quote => &mut build.copy,
+                selection::Purpose::Primary => &mut build.primary,
+            };
+            *slot = Some(request);
             return task;
         }
 
@@ -1822,9 +1837,11 @@ impl Runtime {
         if self.visible.load(Ordering::Relaxed) && build.key == key {
             document.built = Some((build.key, catalog.clone()));
         }
-        Some(build.copy.map_or_else(Task::none, |request| {
+        let waiting = [build.copy, build.primary].into_iter().flatten();
+        Some(Task::batch(waiting.map(|request| {
+            let catalog = catalog.clone();
             request.copy(self.target, move || catalog)
-        }))
+        })))
     }
 
     #[cfg(test)]
@@ -2009,6 +2026,7 @@ impl Runtime {
             {
                 return;
             }
+            self.select_delivery_heading(builder, item);
             literal.catalog(builder, item, self.row_expanded(item));
             return;
         }
@@ -2033,6 +2051,7 @@ impl Runtime {
             {
                 let _ = body; // Literal Notice is indexed only from its exact accepted DTO above.
             } else {
+                self.select_delivery_heading(builder, item);
                 builder.markdown(&item.id, &[0], cached.markdown.snapshot_items());
             }
         }
@@ -2053,8 +2072,8 @@ impl Runtime {
                     Some(open) => open[place],
                     None => self.row_expanded(item),
                 };
-                for content in step.contents() {
-                    if shown {
+                for (content, drawn) in step.drawn_contents(item, card.is_some()) {
+                    if shown && drawn {
                         builder.markdown(&item.id, &[1, index as u32], content.snapshot_items());
                     }
                     index += 1;
@@ -2089,7 +2108,10 @@ impl Runtime {
             None => self.row_expanded(item),
         };
         if detail && raw {
-            if let Some(input) = &cached.tool_input {
+            let drawn = step::drawn_call(&item.content, cached);
+            if drawn.input
+                && let Some(input) = &cached.tool_input
+            {
                 builder.indexed(
                     &item.id,
                     &[4],
@@ -2097,7 +2119,8 @@ impl Runtime {
                     input.reader_source.prefixes(),
                 );
             }
-            if let Some(output) = &cached.tool_output
+            if drawn.output == step::DrawnOutput::Text
+                && let Some(output) = &cached.tool_output
                 && !output.text.is_empty()
             {
                 builder.indexed(
@@ -2157,7 +2180,7 @@ impl Runtime {
                 cached.image_source.is_some(),
                 cached.image_wait.is_some(),
                 cached.image_unavailable,
-                cached.image_unreadable,
+                (cached.image_unreadable, cached.image_passing),
                 self.preview_requested(item),
             )
                 .hash(&mut revision);
@@ -3083,7 +3106,7 @@ impl Runtime {
         if let Some((url, instructions)) = &snapshot.open_url {
             content.push(
                 widget::column::with_children(vec![
-                    body(instructions.as_str()),
+                    body(crate::chat::subject::spelled_out(instructions)),
                     widget::button::custom(design::body("Open authorization page"))
                         .class(crate::ui_controls::control_style(false, None))
                         .on_press(action(Action::OpenUrl(url.clone())))
@@ -3112,12 +3135,12 @@ impl Runtime {
         // one, so taking the composer away from a reader who could still be
         // typing would cost more than the question being missable.
         if !snapshot.requests.is_empty() {
-            content.push(self.requests_view(
+            content.push(self.with_keys_resting(self.requests_view(
                 available,
                 content_width,
                 pane_height,
                 prompt_answering.as_ref(),
-            ));
+            )));
         }
         // The agent's requests of the application wait in the same place as
         // its provider's: between the conversation and the composer, and
@@ -3133,20 +3156,21 @@ impl Runtime {
             }
             request_rows.extend(app_requests);
             content.push(
-                widget::container(crate::interaction::overflow_fade_y(
-                    widget::scrollable(
-                        widget::column::with_children(request_rows)
-                            .spacing(step::GAP_M)
-                            .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-                    )
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
+                self.with_keys_resting(
+                    widget::container(crate::interaction::overflow_fade_y(
+                        widget::scrollable(
+                            widget::column::with_children(request_rows)
+                                .spacing(step::GAP_M)
+                                .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                        )
+                        .direction(iced::widget::scrollable::Direction::Vertical(
+                            design::scrollbar(),
+                        ))
+                        .height(Length::Shrink),
+                        design::base,
                     ))
-                    .height(Length::Shrink),
-                    design::base,
-                ))
-                .max_height(REQUEST_CEILING)
-                .into(),
+                    .max_height(REQUEST_CEILING),
+                ),
             );
         }
         // The draft is copied out only where its text is shown or searched:
@@ -3450,6 +3474,7 @@ impl Runtime {
             design::raised
         };
         let read_only = self.composer_read_only(transitioning);
+        let menu_open = self.has_open_menu();
         let editor = crate::ui_controls::field::editor("Message", &self.composer)
             .id(card_control_id(target.card, "chat-composer"))
             .placeholder(placeholder)
@@ -3501,6 +3526,11 @@ impl Runtime {
                             Action::CancelAutomaticSend(target.card),
                         )));
                     }
+                    // A list or menu over the box has these keys: see
+                    // `Cagents::chat_menu_key`.
+                    if menu_open && MenuKey::of(&press.key, press.modifiers).is_some() {
+                        return None;
+                    }
                     // Enter says at the composer why the draft can't go yet,
                     // as it does in a box that takes typing.
                     if let Some(mode) =
@@ -3535,7 +3565,7 @@ impl Runtime {
             // A press while one is already on its way back is still about
             // the queue, and is not left to fall through to that walk.
             let take_back =
-                !recall_newer && (self.newest_take_back().is_some() || !self.recalling.is_empty());
+                !recall_newer && (self.newest_take_back().is_some() || self.awaits_recall());
             let take_back_all = self.take_back_all_answers();
             let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
@@ -3626,6 +3656,12 @@ impl Runtime {
                         return self
                             .composer_history(target, redo)
                             .map(text_editor::Binding::Custom);
+                    }
+                    // A list or menu open over the box has these keys, however
+                    // it was opened, and none of them sends the draft from
+                    // under it: see `Cagents::chat_menu_key`.
+                    if menu_open && MenuKey::of(&press.key, press.modifiers).is_some() {
+                        return None;
                     }
                     if (press.modifiers.is_empty() || own_message_modifiers(press.modifiers))
                         && matches!(
@@ -3777,6 +3813,7 @@ impl Runtime {
                 })
                 .into()
         };
+        let editor = self.with_field_menu(editor, target, read_only);
         // Commands are reached by typing `/`, which is how every agent surface
         // a user arrives from works and what the composer already answers to.
         // A dropdown listing them duplicated that path in a control that was
@@ -3853,7 +3890,11 @@ impl Runtime {
         let mut row: Vec<Element<'_, Message>> = Vec::new();
         row.extend(plus.map(control));
         row.push(editor);
-        row.extend(trailing_controls.into_iter().map(control));
+        row.extend(
+            trailing_controls
+                .into_iter()
+                .map(|shown| control(self.with_keys_resting(shown))),
+        );
         // The editor and its controls are one object: a single raised
         // surface, so the composer reads as one place to type rather than a
         // field with a toolbar bolted under it. The `+` menu opens above it,
@@ -3865,7 +3906,7 @@ impl Runtime {
         // subagent and back never moves the draft's tree.
         let subagent_bar: Element<'_, Message> = match self.subagent_bar(available) {
             Some(bar) => widget::column![
-                widget::container(bar)
+                widget::container(self.with_keys_resting(bar))
                     .padding([step::GAP_XS, step::GAP_S])
                     .width(Length::Fill),
                 queue_hairline(),
@@ -3880,6 +3921,7 @@ impl Runtime {
                     subagent_bar,
                     widget::column::with_children(
                         self.queue_view(transitioning, content_width)
+                            .map(|queue| self.with_keys_resting(queue))
                             .into_iter()
                             .chain(self.restored_waiting_notice())
                             .chain(self.dictation_view())
@@ -4240,11 +4282,16 @@ impl Runtime {
             card_control_id(target.card, "chat-composer"),
             transcript_slot_id,
             // The key that took the control away, pressed twice, sends no
-            // draft. Here rather than in what each control does, so that
-            // none that goes is left out.
+            // draft, nor does one meant for a control that left by itself.
+            // Here rather than in what each control does, so that none that
+            // goes is left out.
+            move |by_itself| self.rest_composer_after(by_itself),
+            // By now another key may have been pressed, such as the Escape
+            // after an Enter: that one isn't to rest, and counts.
             move || {
-                self.rest_composer_keys();
-                self.composer_keys_rest()
+                self.composer_rests
+                    .get()
+                    .is_some()
                     .then(|| action(Action::ComposerRests))
             },
         );

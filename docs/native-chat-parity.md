@@ -42,9 +42,10 @@ semver retain local follow-up delivery after the current turn: each
 follow-up is its own queue entry, and they are sent together as one prompt.
 
 Codex retains additional typed APIs without corresponding native UI controls:
-queue reordering, review, plan/collaboration modes, goals and background terminal
-management. Arbitrary TUI slash commands have no equivalent app-server
-dispatcher. OMP's extension-specific terminal interfaces and full session tree
+queue reordering, review, plan/collaboration modes and background terminal
+management. `/goal` maps to `thread/goal/set`, `get` and `clear`; an interrupt
+also pauses an active goal, which Codex would otherwise go on with. Other TUI
+slash commands have no equivalent app-server dispatcher. OMP's extension-specific terminal interfaces and full session tree
 also remain provider-specific surfaces. These distinctions are not represented
 as working native buttons.
 

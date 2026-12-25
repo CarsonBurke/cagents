@@ -19,6 +19,8 @@ default = []
 cagents = { path = "../..", default-features = false, features = ["ui"] }
 cagents-terminal-client = { path = "../cagents-terminal-client", features = ["ui"] }
 iced_accessibility.workspace = true
+# Whether a Mac's Option key is Alt is known to the native shell.
+iced_winit.workspace = true
 libcosmic = { workspace = true, features = ["a11y", "autosize", "highlighter", "markdown", "multi-window", "surface-message", "tokio", "wgpu", "winit", "xdg-portal"] }
 tracing.workspace = true
 unicode-segmentation.workspace = true

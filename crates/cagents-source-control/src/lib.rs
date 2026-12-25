@@ -11,6 +11,7 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+mod replaced_folders;
 mod stash;
 pub mod upstream;
 
@@ -26,7 +27,9 @@ mod scale_support;
 #[cfg(feature = "ui")]
 pub use commit_all::{CommitAll, commit_all};
 #[cfg(feature = "ui")]
-pub use device_review::{DeviceReview, device_polling_scope, review_outdated, window_review};
+pub use device_review::{
+    DeviceReview, device_polling_scope, review_outdated, window_picture, window_review,
+};
 pub use history_mutations::HistoryMutations;
 pub use index::Index;
 
@@ -128,6 +131,9 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::DiscardUndoably(request) => {
             RepositoryReply::Discarded(index.discard_in(&request, checkout, cancellation)?)
         }
+        RepositoryRequest::ResolveConflict(request) => RepositoryReply::Discarded(
+            index.resolve_conflict_in(&request, checkout, cancellation)?,
+        ),
         RepositoryRequest::RestoreDiscarded { worktree, recovery } => RepositoryReply::Discarded(
             index.restore_discarded(&worktree, checkout, &recovery, cancellation)?,
         ),

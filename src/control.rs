@@ -65,8 +65,11 @@ const ANSWER_CONFIRMATION: Duration = Duration::from_secs(15);
 /// A complete paged inventory shares this budget, even while every page advances.
 const TERMINAL_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the daemon lets a provider binary download while it keeps moving.
+pub const RELEASE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Maintenance can download and verify a full provider binary before replying.
-const PROVIDER_MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const PROVIDER_MAINTENANCE_TIMEOUT: Duration =
+    RELEASE_DOWNLOAD_TIMEOUT.saturating_add(Duration::from_secs(5 * 60));
 // Match the window's attachment budget, which gives the daemon time to
 // publish and acknowledge a newly started holder.
 const TERMINAL_SPAWN_REPLY_TIMEOUT: Duration =
@@ -85,6 +88,9 @@ const AGENT_SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 // A prompt or message for an agent whose process stopped first reopens its
 // conversation, which waits for the provider to confirm it, then submits.
 const AGENT_RESUME_TIMEOUT: Duration = Duration::from_secs(90);
+// A page of a conversation's transcript can need its whole file read, which for
+// one of hundreds of megabytes takes longer than an ordinary reply.
+const TRANSCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 // Close is acknowledged only after interruption and process teardown. Allow
 // those grace periods plus time to schedule the worker and deliver its reply.
 const CHAT_CLOSE_TIMEOUT: Duration = crate::chat::INTERRUPT_TIMEOUT
@@ -265,7 +271,7 @@ impl<E> ChatCloseError<E> {
 
 /// Whether a refusal is a stopping daemon's, which refuses nearly everything
 /// until its chats and terminals have closed.
-pub(crate) fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool {
+pub fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool {
     code == ProtocolErrorCode::TerminalUnavailable
         && message.starts_with(crate::terminal_ipc::DAEMON_STOPPING)
 }
@@ -305,6 +311,23 @@ impl ControlError {
                     | io::ErrorKind::UnexpectedEof
             ),
             _ => false,
+        }
+    }
+
+    /// Whether one daemon is taking over from another: the one this connection
+    /// reached is stopping or gone, or is the next and has yet to finish. What
+    /// was asked can be asked again of the one that takes over.
+    pub fn is_daemon_changing(&self) -> bool {
+        match self {
+            Self::Connect(_) => true,
+            Self::NotSent(error) => error.is_daemon_changing(),
+            Self::Remote { code, message, .. } | Self::ConnectionRejected { code, message, .. } => {
+                *code == ProtocolErrorCode::DaemonShutdownCommitted
+                    || is_daemon_stopping(*code, message)
+                    || *code == ProtocolErrorCode::TerminalUnavailable
+                        && message == crate::terminal_ipc::DAEMON_TAKING_OVER
+            }
+            _ => self.is_connection_closed(),
         }
     }
 
@@ -587,6 +610,10 @@ pub struct ControlClient {
     /// A socket the next request carries in a descriptor frame right after
     /// its own frame: see [`Self::browser_relay`].
     attachment: Option<std::os::fd::OwnedFd>,
+    /// What closes this connection from here. Once cancelled, its end says
+    /// nothing about the daemon's health.
+    #[cfg(feature = "ui")]
+    given_up: Option<crate::process::CancellationToken>,
 }
 
 /// Sends a `SignDeviceChallenge` to this computer's daemon.
@@ -640,6 +667,26 @@ pub const DEVICE_OPERATION_DEADLINE: Duration = Duration::from_secs(120);
 /// The same for archiving an account, which copies all of its saved chats and
 /// goes on once it has begun, whoever waits.
 const ACCOUNT_ARCHIVE_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
+/// The same for the first part of a file, which the device sends only once it
+/// has read the whole file for its digest. A slow disk holding a video or a
+/// disk image needs far more than [`DEVICE_OPERATION_DEADLINE`], and a retry
+/// would start over. A device that is gone still ends the wait sooner: its
+/// connection closes.
+const FILE_DIGEST_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
+/// How long to wait for the device to answer `operation`.
+fn device_operation_patience(operation: &crate::device_service::Operation) -> Duration {
+    use crate::account::remote::Operation as Account;
+    use crate::device_service::Operation;
+    match operation {
+        Operation::AccountLifecycle {
+            operation: Account::Archive { .. },
+        } => ACCOUNT_ARCHIVE_DEADLINE,
+        Operation::ReadFilePart(part) if part.offset == 0 => FILE_DIGEST_DEADLINE,
+        _ => DEVICE_OPERATION_DEADLINE,
+    }
+}
 
 /// What [`ControlClient::resident_terminals`] reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -980,6 +1027,19 @@ impl ControlClient {
             .try_clone()
             .map(Hangup)
             .map_err(ControlError::Configure)
+    }
+
+    /// Closes this connection when `cancel` is cancelled, for as long as the
+    /// answer is held: the wait here ends, and the daemon learns that nobody
+    /// waits any more.
+    #[cfg(feature = "ui")]
+    pub(crate) fn hang_up_on<'token>(
+        &mut self,
+        cancel: &'token crate::process::CancellationToken,
+    ) -> Result<crate::process::CancellationWaker<'token>, ControlError> {
+        let connection = self.stream.try_clone().map_err(ControlError::Configure)?;
+        self.given_up = Some(cancel.clone());
+        Ok(cancel.hang_up(connection))
     }
 
     /// Subscribes this connection to the device's load and returns the latest
@@ -2121,7 +2181,7 @@ impl ControlClient {
 
     /// Capture a listed chat's transcript immediately before acting on it.
     /// This can recover source history, so it must never be used for polling.
-    pub(crate) fn capture_chat_snapshot(
+    pub fn capture_chat_snapshot(
         &mut self,
         session: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, ControlError> {
@@ -3692,6 +3752,11 @@ impl ControlClient {
             ServerResponse::DeviceProof { peer, claim, proof } => (peer, claim, proof),
             response => return Err(unexpected_response("a device proof", &response)),
         };
+        // This computer may have linked the name to another one while this
+        // connection stood. Checked once signed, since a link is made only
+        // after its device is saved, so no later link's proof goes out here.
+        crate::device::verify_selected()
+            .map_err(|error| ControlError::DeviceAccess(error.to_string()))?;
         match self
             .device_proof_request(
                 ClientRequest::PeerAuthenticate { peer, claim, proof },
@@ -3780,13 +3845,7 @@ impl ControlClient {
         &mut self,
         operation: crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, ControlError> {
-        use crate::account::remote::Operation as Account;
-        let patience = match &operation {
-            crate::device_service::Operation::AccountLifecycle {
-                operation: Account::Archive { .. },
-            } => ACCOUNT_ARCHIVE_DEADLINE,
-            _ => DEVICE_OPERATION_DEADLINE,
-        };
+        let patience = device_operation_patience(&operation);
         self.device_operation_by(
             operation,
             RequestDeadline::Request(Instant::now() + patience),
@@ -3796,7 +3855,7 @@ impl ControlClient {
     /// [`Self::device_operation`] answered by `deadline`, or failed with a
     /// timeout.
     #[cfg(feature = "ui")]
-    pub(crate) fn device_operation_until(
+    pub fn device_operation_until(
         &mut self,
         operation: crate::device_service::Operation,
         deadline: Instant,
@@ -3872,7 +3931,8 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
     }
 
-    #[cfg(feature = "ui")]
+    /// Where the computer that runs `terminal` keeps its output, or `None` from
+    /// a service too old to say.
     pub fn prepare_terminal_transcript(
         &mut self,
         terminal: TerminalId,
@@ -4070,7 +4130,12 @@ impl ControlClient {
                 error
             });
         #[cfg(feature = "ui")]
-        if !matches!(result, Err(ControlError::DeviceReadTimeout)) {
+        if !matches!(result, Err(ControlError::DeviceReadTimeout))
+            && !self
+                .given_up
+                .as_ref()
+                .is_some_and(crate::process::CancellationToken::is_cancelled)
+        {
             crate::daemon_health::request(&self.stream, &result, health_request);
         }
         result

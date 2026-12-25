@@ -736,7 +736,7 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
 
 #[test]
 fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
-    const UNSAVED: &str = "Return to terminal is not saved";
+    const UNSAVED: &str = "A chat's move to a terminal is not saved";
     let flush_failed = || Message::TerminalHandoffsCommitted {
         result: Err("session flush: refused".into()),
     };
@@ -1745,6 +1745,16 @@ fn an_update_waits_for_automation_and_command_drafts() {
         answer.contains("automation has unsaved changes"),
         "{answer}"
     );
+    // The update asks twice a second; the window says it once.
+    let answer = prepare(&mut app).expect("the update hears it again");
+    assert!(answer.starts_with("error:"), "{answer}");
+    let waiting = app
+        .notices
+        .recent()
+        .filter(|entry| entry.notice.key == Some(NoticeKey::UpdateWaiting))
+        .map(|entry| entry.repeats)
+        .collect::<Vec<_>>();
+    assert_eq!(waiting, [1]);
     assert!(app.automation_ui.discard_draft_before_close());
 
     let pane = |action| Message::Commands(command_ui::Action::Pane(action));
@@ -2119,6 +2129,19 @@ impl KeyPress {
             text: None,
             repeat: self.repeat,
         }
+    }
+
+    /// The press of a character key with the text it types.
+    pub(in crate::app) fn typing_event(self) -> keyboard::Event {
+        let typed = match &self.modified_key {
+            keyboard::Key::Character(character) => Some(character.clone()),
+            _ => None,
+        };
+        let mut event = self.event();
+        if let keyboard::Event::KeyPressed { text, .. } = &mut event {
+            *text = typed;
+        }
+        event
     }
 
     pub(in crate::app) fn message(self, captured: bool) -> Message {
@@ -3221,6 +3244,45 @@ fn a_restored_snapshot_keeps_one_settings_pane() {
     assert!(state.cards[0].existence.is_open());
     assert!(!state.cards[1].existence.is_open());
     assert_eq!(state.focused, Some(first));
+}
+
+/// Only a change the person made is reported as saved, until they turn to
+/// another page.
+#[test]
+fn settings_report_a_save_after_a_change_and_not_before() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    writable_settings(&mut app, directory.path());
+    let task = app.save_settings_task(false);
+    settle_settings_task(&mut app, task);
+    assert!(app.settings_ui.feedback.is_none(), "window state was saved");
+
+    let task = app.apply_setting_input(SettingsField::TerminalFontSize, "18".into());
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Pending)
+    ));
+    settle_settings_task(&mut app, task);
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Saved)
+    ));
+
+    drop(app.update(Message::SelectSettingsCategory(
+        SettingsCategory::Appearance,
+    )));
+    assert!(app.settings_ui.feedback.is_none());
+
+    // An answer about a project is a change like any other.
+    let task = app.update(Message::TrustProject {
+        project: "/cagents-fixture/project".into(),
+        trusted: true,
+    });
+    settle_settings_task(&mut app, task);
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Saved)
+    ));
 }
 
 #[test]
@@ -4389,15 +4451,6 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
         app.settings_ui.save_error.as_deref(),
         Some("Couldn't find where to keep your settings, so changes won't be saved.")
     );
-
-    let mut app = context_inspector_test_app(false);
-    drop(app.update(Message::NewWindowOpened {
-        saved: Err(String::new()),
-        result: Err(raw.to_owned()),
-    }));
-    let notice = latest_notice(&app);
-    assert_eq!(notice.message, "Couldn't open a new window. Try again.");
-    assert_eq!(notice.details.as_deref(), Some(raw));
 }
 
 /// Opening a worktree that removal holds says so; any other failure to hold
@@ -5797,19 +5850,20 @@ fn submitted_pull_request(app: &mut Cagents) -> PullRequestDialog {
 }
 
 /// The current submission of `dialog` completing with `result`.
-fn pull_request_completion(
+pub(super) fn pull_request_completion(
     app: &Cagents,
     dialog: &PullRequestDialog,
     result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
 ) -> Message {
     Message::PullRequestCreated {
         dialog: Box::new(dialog.clone()),
+        submission: uuid::Uuid::new_v4(),
         generation: app.dialogs.pull_request_generation,
         result,
     }
 }
 
-fn pull_request_test_dialog() -> PullRequestDialog {
+pub(super) fn pull_request_test_dialog() -> PullRequestDialog {
     PullRequestDialog {
         project_id: ProjectId::new(),
         repository: GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
@@ -5826,7 +5880,7 @@ fn pull_request_test_dialog() -> PullRequestDialog {
     }
 }
 
-fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
+pub(super) fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
     app.repository_load.github_availability.insert(
         dialog.project_id,
         GitHubAvailability::Ready {
@@ -5959,6 +6013,162 @@ fn pull_request_local_rejection_preserves_authored_draft() {
     assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
 }
 
+/// GitHub couldn't be read while the form was open. That says nothing against
+/// the repository it was opened for, so its pull request can still be created
+/// there, and only there.
+#[test]
+fn a_failed_github_read_leaves_the_pull_request_form_creating() {
+    for unread in [
+        GitHubAvailability::Failed {
+            detail: "error connecting to api.github.com".into(),
+        },
+        GitHubAvailability::RateLimited {
+            limit: crate::github::polling::RateLimit::secondary(1),
+        },
+    ] {
+        let mut app = context_inspector_test_app(false);
+        let dialog = pull_request_test_dialog();
+        authorize_pull_request_test(&mut app, &dialog);
+        app.repository_load
+            .review_repositories
+            .insert(dialog.project_id, dialog.repository.clone());
+        app.dialogs.pull_request = Some(dialog.clone());
+        app.repository_load
+            .github_availability
+            .insert(dialog.project_id, unread);
+        assert!(app.pull_request_submission_allowed());
+
+        // The project's remotes name another repository since.
+        app.repository_load.review_repositories.insert(
+            dialog.project_id,
+            GitHubRepoKey::new("github.com", None, "owner", "fork").unwrap(),
+        );
+        assert!(!app.pull_request_submission_allowed());
+        drop(app.update(Message::SubmitPullRequest));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+
+        app.repository_load
+            .review_repositories
+            .insert(dialog.project_id, dialog.repository.clone());
+        drop(app.update(Message::SubmitPullRequest));
+        assert!(app.dialogs.pull_request.is_none(), "it is being created");
+    }
+}
+
+/// What still refuses a pull request is said beside Create, and reading
+/// GitHub again, by the button or by coming back to the window, lets it be
+/// created with everything as it was typed.
+#[test]
+fn a_pull_request_form_that_cannot_create_says_why_and_reads_github_again() {
+    fn words(app: &Cagents) -> Vec<String> {
+        chat_ui::tests::texts(app.dialog().unwrap(), iced::Size::new(900.0, 900.0))
+    }
+    let window = window::Id::RESERVED;
+    let ways_back = [
+        Message::PullRequestReadAgain,
+        Message::RefreshUi(refresh_ui::Action::Focused(window, true)),
+    ];
+    for read_again in ways_back {
+        let mut app = context_inspector_test_app(false);
+        app.core.set_main_window_id(Some(window));
+        let dialog = pull_request_test_dialog();
+        let project = dialog.project_id;
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "repo".into(),
+            PathBuf::from("/unaccessed"),
+            Vec::new(),
+            Vec::new(),
+        ));
+        authorize_pull_request_test(&mut app, &dialog);
+        app.dialogs.pull_request = Some(dialog.clone());
+        let retry = |words: &[String]| words.iter().any(|text| text == "Try again");
+        assert!(!retry(&words(&app)));
+
+        let signed_out = GitHubAvailability::Unauthenticated;
+        let why = signed_out.label();
+        app.repository_load
+            .github_availability
+            .insert(project, signed_out);
+        assert!(!app.pull_request_submission_allowed());
+        let shown = words(&app);
+        assert!(shown.iter().any(|text| text == why), "{shown:?}");
+        assert!(retry(&shown), "{shown:?}");
+
+        drop(app.update(read_again));
+        assert!(app.sidebar_model.project(project).unwrap().reloading);
+        assert!(app.repository_load.generations.contains_key(&project));
+        assert!(!retry(&words(&app)), "it is being read");
+
+        authorize_pull_request_test(&mut app, &dialog);
+        assert!(app.pull_request_submission_allowed());
+        assert!(!words(&app).iter().any(|text| text == why));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+
+        // Reading again can't help once the project is another repository.
+        app.repository_load.github_availability.insert(
+            project,
+            GitHubAvailability::Ready {
+                repository_key: GitHubRepoKey::new("github.com", None, "owner", "fork").unwrap(),
+                pull_requests: Vec::new(),
+                read: None,
+            },
+        );
+        assert!(!app.pull_request_submission_allowed());
+        let shown = words(&app);
+        assert!(
+            shown.iter().any(|text| text.contains("owner/fork")),
+            "{shown:?}"
+        );
+        assert!(!retry(&shown), "{shown:?}");
+    }
+}
+
+/// Someone can sign in to GitHub from a terminal beside the window, which then
+/// stays in view. Coming back reads GitHub once, and only for a form that
+/// can't create without it.
+#[test]
+fn coming_back_from_a_terminal_beside_the_window_reads_github_for_the_form() {
+    let window = window::Id::RESERVED;
+    let mut app = context_inspector_test_app(false);
+    app.core.set_main_window_id(Some(window));
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(
+        window, false,
+    ))));
+    let dialog = pull_request_test_dialog();
+    let project = dialog.project_id;
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "repo".into(),
+        PathBuf::from("/unaccessed"),
+        Vec::new(),
+        Vec::new(),
+    ));
+    authorize_pull_request_test(&mut app, &dialog);
+    app.dialogs.pull_request = Some(dialog);
+    let leave_and_return = |app: &mut Cagents| {
+        for focused in [false, true] {
+            drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
+                window, focused,
+            ))));
+        }
+    };
+    let before = app.repository_load.sequence;
+    leave_and_return(&mut app);
+    assert_eq!(app.repository_load.sequence, before, "it can create");
+
+    app.repository_load
+        .github_availability
+        .insert(project, GitHubAvailability::Unauthenticated);
+    leave_and_return(&mut app);
+    assert!(app.sidebar_model.project(project).unwrap().reloading);
+    assert_eq!(app.repository_load.sequence, before + 1);
+    leave_and_return(&mut app);
+    assert_eq!(app.repository_load.sequence, before + 1, "it is being read");
+}
+
 /// What a person wrote for a pull request is saved as they write it, comes
 /// back when they create one from the same branch, and goes once it exists.
 #[test]
@@ -6057,6 +6267,41 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     drop(app.update(Message::PullRequestTitleChanged("Again".into())));
     drop(app.update(Message::PullRequestTitleChanged(String::new())));
     assert!(app.unsent_text().is_empty());
+}
+
+/// Escape, Cancel and a click outside all leave what was written for the
+/// next time.
+#[test]
+fn a_pull_request_form_closed_any_way_comes_back_as_it_was() {
+    let ways_out: [fn(&mut Cagents); 3] = [
+        |app| Keyboard::new(app).press(keyboard::key::Named::Escape),
+        |app| drop(app.update(Message::CancelDialog)),
+        |app| {
+            click_at(app, iced::Point::new(60.0, 600.0));
+        },
+    ];
+    for (way, close) in ways_out.into_iter().enumerate() {
+        let mut app = context_inspector_test_app(false);
+        let blank = PullRequestDialog {
+            title: String::new(),
+            body: String::new().into(),
+            ..pull_request_test_dialog()
+        };
+        drop(app.open_pull_request_dialog(blank.clone()));
+        drop(app.update(Message::PullRequestTitleChanged("Fix startup".into())));
+        drop(app.update(Message::PullRequestBodyChanged(
+            iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+                Arc::new("Why.\n\nHow.".into()),
+            )),
+        )));
+        let written = app.dialogs.pull_request.clone().unwrap();
+        close(&mut app);
+        assert!(app.dialogs.pull_request.is_none(), "way {way}");
+        drop(app.open_pull_request_dialog(blank));
+        let back = app.dialogs.pull_request.as_ref().unwrap();
+        assert_eq!(back.title, "Fix startup", "way {way}");
+        assert_eq!(back.body, written.body, "way {way}");
+    }
 }
 
 #[test]
@@ -6798,6 +7043,70 @@ fn pull_request_success_does_not_reopen_submitted_draft() {
     assert!(app.dialogs.pull_request.is_none());
 }
 
+/// The dialog is gone while GitHub answers, so a notice says what goes on
+/// until each creation has its own answer, whatever that is.
+#[test]
+fn creating_a_pull_request_shows_until_its_own_answer() {
+    let running = |app: &Cagents| {
+        app.notices
+            .recent()
+            .filter_map(|entry| match &entry.notice.key {
+                Some(NoticeKey::PullRequestCreation(submission)) => {
+                    assert_eq!(entry.notice.severity, NoticeSeverity::Progress);
+                    assert_eq!(entry.notice.message, "Creating the pull request…");
+                    Some(*submission)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let outcomes: [fn() -> Result<PullRequestCreationOutcome, PullRequestNotSent>; 4] = [
+        || {
+            Ok(PullRequestCreationOutcome::Created {
+                key: crate::github::PullRequestKey::new(
+                    GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
+                    7,
+                )
+                .unwrap(),
+                url: Url::parse("https://github.com/owner/repo/pull/7").unwrap(),
+                pull_request: None,
+                normalization_warning: None,
+            })
+        },
+        not_created,
+        || {
+            Ok(PullRequestCreationOutcome::OutcomeUnknown {
+                failure: pull_request_test_failure(1),
+            })
+        },
+        || Err(PullRequestNotSent::Refused("refused".into())),
+    ];
+    for outcome in outcomes {
+        let mut app = context_inspector_test_app(false);
+        let first_dialog = submitted_pull_request(&mut app);
+        let [first] = running(&app)[..] else {
+            panic!("one is being created");
+        };
+        let second_dialog = submitted_pull_request(&mut app);
+        let submissions = running(&app);
+        assert_eq!(submissions.len(), 2);
+        let second = *submissions.iter().find(|id| **id != first).unwrap();
+        let generation = app.dialogs.pull_request_generation;
+        for (dialog, submission, left) in [
+            (second_dialog, second, vec![first]),
+            (first_dialog, first, Vec::new()),
+        ] {
+            let _ = app.update(Message::PullRequestCreated {
+                dialog: Box::new(dialog),
+                submission,
+                generation,
+                result: outcome(),
+            });
+            assert_eq!(running(&app), left);
+        }
+    }
+}
+
 #[test]
 fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let mut app = context_inspector_test_app(false);
@@ -6828,6 +7137,7 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let newer = app.dialogs.pull_request.clone().unwrap();
     let failure = Message::PullRequestCreated {
         dialog: Box::new(dialog),
+        submission: uuid::Uuid::new_v4(),
         generation,
         result: not_created(),
     };
@@ -7652,6 +7962,58 @@ fn a_terminal_whose_connection_ended_raises_no_visibility_notice() {
         "{:?}",
         app.status.as_ref().map(|notice| &notice.message)
     );
+}
+
+/// Hiding the panes for another strip hides every terminal still shown,
+/// whether or not the strip counts it as on screen, as the switcher's preview
+/// isn't, and leaves one already hidden as it was. Showing the strip
+/// again shows only its own pane.
+#[test]
+fn hiding_for_another_strip_hides_every_terminal_still_shown() {
+    use crate::terminal_ipc::TerminalVisibility;
+
+    let (mut app, on_screen, directory) = live_agent_app("sh");
+    let mut others = Vec::new();
+    for _ in 0..2 {
+        let state = terminal_card_state();
+        let card = state.id;
+        let CardKind::Terminal(session) = &state.kind else {
+            unreachable!();
+        };
+        app.cards.insert(
+            card,
+            CardRuntime::Terminal(unconnected_surface(directory.path(), session.id)),
+        );
+        Arc::make_mut(&mut app.durable).cards.push(state);
+        others.push(card);
+    }
+    app.index_cards();
+    app.register_presence(on_screen, Exposure::Visible, Residency::Hot);
+    let [previewed, hidden] = others[..] else {
+        unreachable!();
+    };
+    let Some(CardRuntime::Terminal(surface)) = app.cards.get(&hidden) else {
+        unreachable!();
+    };
+    surface.hide().unwrap();
+    for card in [on_screen, previewed] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Visible);
+    }
+
+    app.apply_workspace_surface_visibility(false);
+    for card in [on_screen, previewed, hidden] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Hidden);
+    }
+    assert!(app.status.is_none());
+
+    app.apply_workspace_surface_visibility(true);
+    assert_eq!(
+        surface_visibility(&app, on_screen),
+        TerminalVisibility::Visible
+    );
+    for card in [previewed, hidden] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Hidden);
+    }
 }
 
 /// A visibility failure names the same pane however the runtimes happen
@@ -10274,6 +10636,56 @@ fn a_focused_terminal_keeps_shell_keys_as_the_setting_says() {
     }
 }
 
+/// A shell that ends takes its chords with it only a moment later or once
+/// something is pressed: Ctrl+W typed for it closes no pane, and Ctrl+P opens
+/// no saved commands for the Enter that follows to run.
+#[test]
+fn a_terminal_that_has_just_ended_keeps_the_keys_its_shell_had() {
+    use keyboard::{Modifiers, key::Named};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.set_residency(card, Residency::Hot);
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(unconnected_surface(directory.path(), TerminalId::new())),
+    );
+    let press = |app: &mut Cagents, key: KeyPress| drop(app.update(key.message(false)));
+    let control = |character| KeyPress::character(character).modifiers(Modifiers::CTRL);
+    press(&mut app, KeyPress::named(Named::Shift));
+    assert!(!app.shell_just_ended());
+
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!("a terminal");
+    };
+    session.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    press(&mut app, KeyPress::named(Named::Shift));
+    assert!(app.shell_just_ended());
+    let until = app.ended_shell_until();
+    for character in ["w", "p"] {
+        press(&mut app, control(character));
+        assert!(!app.pane_close_owned(card), "Ctrl+{character}");
+        assert!(!app.palette.is_open(), "Ctrl+{character}");
+    }
+    assert_eq!(
+        app.ended_shell_until(),
+        until,
+        "pressing again doesn't put off the close"
+    );
+
+    drop(app.update(Message::Landing(keyboard_focus::LandingEvent::Pressed)));
+    assert!(!app.shell_just_ended());
+    press(&mut app, control("p"));
+    assert!(app.palette.is_open(), "it is the window's again");
+}
+
 #[test]
 fn find_in_pane_opens_the_focused_work_boards_card_filter() {
     let mut app = context_inspector_test_app(true);
@@ -11101,6 +11513,50 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
         assert_eq!(position(&app, card), "2 of 3 unstaged");
+
+        // Back is still in that list, and so is a commit `HEAD` has left.
+        let task = app.travel(repository_widget::Travel::Back);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "current.txt", &committed);
+        assert_eq!(position(&app, card), "Committed · 3 unstaged");
+        git(&fixture, &["checkout", "-q", "--detach", "HEAD~1"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        assert_shows(&app, card, "current.txt", &committed);
+        assert_eq!(position(&app, card), "Not on this branch · 3 unstaged");
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
+    }
+
+    /// A new file an agent commits is still among the new ones, also when it is
+    /// gone back to.
+    #[tokio::test]
+    async fn back_to_a_new_file_an_agent_committed_goes_on_through_the_new_files() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        for name in ["new-a.txt", "new-b.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = open_change(&mut app, &key, "new-a.txt", ChangeArea::Untracked);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        git(&fixture, &["add", "new-a.txt"]);
+        git(&fixture, &["commit", "-qm", "an agent's"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        assert_eq!(position(&app, card), "Committed · 1 untracked");
+
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "new-b.txt", &DiffBasis::IndexToWorktree);
+        let task = app.travel(repository_widget::Travel::Back);
+        settle(&mut app, task).await;
+        assert_eq!(
+            runtime(&app, card).selected_path(),
+            Some(Path::new("new-a.txt"))
+        );
+        assert_eq!(position(&app, card), "Committed · 1 untracked");
     }
 
     /// A file of the branch goes on to the branch's new commits, on its line.
@@ -15003,6 +15459,7 @@ fn undoing_a_discard_waits_for_a_fetch_or_pull_and_nothing_waits_behind_it() {
         crate::repository::SavedDiscard {
             recovery: "discard-1".into(),
             paths: vec![RepoPath::parse("a.rs").unwrap()],
+            conflict: false,
         },
     );
     let press = |app: &mut Cagents, action| drop(app.update(Message::Sidebar(action)));
@@ -15927,6 +16384,19 @@ impl<'a> Keyboard<'a> {
         self.deliver_event(KeyPress::named(key).event())
     }
 
+    /// As [`Self::press`], for any key press.
+    pub(super) fn press_key(&mut self, key: KeyPress) {
+        let (messages, heard) = self.deliver_event(key.event());
+        for message in messages.into_iter().chain([heard]) {
+            self.update(message);
+        }
+    }
+
+    /// Types `letter`, and answers what the control that took it published.
+    pub(super) fn deliver_letter(&mut self, letter: &str) -> (Vec<Message>, Message) {
+        self.deliver_event(KeyPress::character(letter).typing_event())
+    }
+
     /// As [`Self::deliver`], for any key press.
     pub(super) fn deliver_event(&mut self, event: keyboard::Event) -> (Vec<Message>, Message) {
         let (messages, mut heard) = self.deliver_together(vec![event]);
@@ -15952,16 +16422,53 @@ impl<'a> Keyboard<'a> {
         (messages, heard)
     }
 
-    /// Clicks `control`.
-    pub(super) fn click(&mut self, control: &widget::Id) {
-        use cosmic::iced::mouse;
+    fn center_of(&mut self, control: &widget::Id) -> iced::Point {
         let mut bounds = FocusableBounds(HashMap::new());
         self.window(|ui, renderer| ui.operate(renderer, &mut bounds));
-        let at = bounds
+        bounds
             .0
             .get(&control.to_string())
             .unwrap_or_else(|| panic!("{control} is in the window"))
-            .center();
+            .center()
+    }
+
+    /// Drags `control` right by `by`, doing `held` before letting go.
+    pub(super) fn drag(&mut self, control: &widget::Id, by: f32, held: impl FnOnce(&mut Self)) {
+        use cosmic::iced::mouse;
+        let at = self.center_of(control);
+        let to = iced::Point::new(at.x + by, at.y);
+        for (event, at) in [
+            (mouse::Event::CursorMoved { position: at }, at),
+            (mouse::Event::ButtonPressed(mouse::Button::Left), at),
+            (mouse::Event::CursorMoved { position: to }, to),
+        ] {
+            self.point(event, at);
+        }
+        held(self);
+        self.point(mouse::Event::ButtonReleased(mouse::Button::Left), to);
+    }
+
+    /// Delivers `event` with the pointer at `at`, and applies what comes of it.
+    fn point(&mut self, event: iced::mouse::Event, at: iced::Point) {
+        let (messages, _) = self.events(
+            &[iced::Event::Mouse(event)],
+            iced::mouse::Cursor::Available(at),
+        );
+        for message in messages {
+            self.update(message);
+        }
+    }
+
+    /// Clicks `control`.
+    pub(super) fn click(&mut self, control: &widget::Id) {
+        let at = self.center_of(control);
+        self.click_at(at);
+    }
+
+    /// Clicks whatever is at `at`.
+    pub(super) fn click_at(&mut self, at: iced::Point) {
+        use cosmic::iced::mouse;
+        let landing = self.app.has_landing();
         let (messages, _) = self.events(
             &[
                 iced::Event::Mouse(mouse::Event::CursorMoved { position: at }),
@@ -15970,7 +16477,9 @@ impl<'a> Keyboard<'a> {
             ],
             mouse::Cursor::Available(at),
         );
-        for message in messages {
+        // The window hears of a press as well while the keyboard waits.
+        let heard = landing.then_some(Message::Landing(keyboard_focus::LandingEvent::Pressed));
+        for message in messages.into_iter().chain(heard) {
             self.update(message);
         }
     }
@@ -15993,6 +16502,16 @@ impl<'a> Keyboard<'a> {
     /// Runs what `task` does at once to the window, and applies what it
     /// answers at once. What it waits for is left out.
     pub(super) fn run(&mut self, task: Task<Message>) {
+        self.run_task(task, true);
+    }
+
+    /// As [`Self::run`], without applying what the task answers, which may
+    /// start a session or a page.
+    pub(super) fn run_operations(&mut self, task: Task<Message>) {
+        self.run_task(task, false);
+    }
+
+    fn run_task(&mut self, task: Task<Message>, answers: bool) {
         use cosmic::iced::advanced::widget::operation::Outcome;
         use cosmic::iced::futures::FutureExt;
         use cosmic::iced::runtime::Action;
@@ -16017,7 +16536,7 @@ impl<'a> Keyboard<'a> {
                         }
                     }
                 }),
-                Action::Output(cosmic::Action::App(message)) => self.update(message),
+                Action::Output(cosmic::Action::App(message)) if answers => self.update(message),
                 _ => {}
             }
         }
@@ -17340,6 +17859,35 @@ fn pane_attention_tracks_semantic_events_and_a_hover_never_reads_a_pane() {
     });
     assert_eq!(app.workspace.focused(), Some(first));
     assert!(app.sidebar_state.has_card_update(third_id));
+}
+
+/// The frame around a pane says its agent needs the person. News of a
+/// finished run is unread all the same, and only its tab and row say so.
+#[test]
+fn only_a_pane_that_waits_for_you_or_failed_is_framed() {
+    use crate::agent::{Activity, ActivityState, Provider, standing::Failure};
+    let (mut app, ids) = four_terminals();
+    let activity = |state| Some(Activity::new(Provider::Omp, state));
+
+    app.observe_agent_activity_for_card(ids[1], activity(ActivityState::Working));
+    assert!(!app.pane_needs_you(ids[1], false));
+    app.observe_agent_activity_for_card(ids[1], activity(ActivityState::Idle));
+    assert!(app.sidebar_state.has_card_update(ids[1]));
+    assert!(!app.pane_needs_you(ids[1], false), "a finished run is news");
+
+    app.observe_agent_activity_for_card(ids[2], activity(ActivityState::Waiting));
+    assert!(app.pane_needs_you(ids[2], false));
+    assert!(
+        !app.pane_needs_you(ids[2], true),
+        "the chosen pane does not mark itself"
+    );
+
+    app.sidebar_state
+        .set_failures(std::collections::BTreeMap::from([(
+            ids[3],
+            Failure::Failed,
+        )]));
+    assert!(app.pane_needs_you(ids[3], false));
 }
 
 /// Focusing a pane is enough to read it, by any choice: a press, typing in
@@ -19785,6 +20333,7 @@ fn closing_a_chain_of_pages_steps_back_to_where_it_began() {
             drop(app.update(Message::CommitClose(page)));
             assert!(!app.card_state(page).unwrap().existence.is_open());
             assert_eq!(app.workspace.focused(), Some(back));
+            assert!(!app.has_landing(), "the next chord closes the next one");
         }
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), ids);
     }
@@ -20237,7 +20786,9 @@ fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
             app.source_control_mutations
                 .get(worktree)
                 .map(|mutation| mutation.kind),
-            app.status.is_some(),
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message.contains("isn’t in an open project")),
         )
     };
     let hunk = |card, runtime: &RepositoryRuntime| RepositoryAction::StageHunk {
@@ -20250,6 +20801,54 @@ fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
     assert_eq!(staged(&file, sibling), (Some(MutationKind::Stage), false));
     // No open project lists this one, and the press is answered.
     assert_eq!(staged(&hunk, Path::new("/gone")), (None, true));
+}
+
+#[test]
+fn a_conflict_is_resolved_in_its_own_worktree_and_offers_undo() {
+    let mut app = context_inspector_test_app(true);
+    let shown = install_panel(&mut app);
+    let sibling = app
+        .sidebar_model
+        .worktree_at(Path::new("/repo/fix-sidebar"))
+        .unwrap();
+    let card = app.workspace.focused().unwrap();
+    let (mut runtime, conflict) = RepositoryRuntime::shown_conflict_fixture(card);
+    runtime.descriptor.worktree = sibling.canonical_path.clone();
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    drop(
+        app.update(Message::Repository(RepositoryAction::ResolveConflict {
+            card,
+            shown: Box::new(conflict),
+            keep: crate::repository::ConflictSide::Theirs,
+        })),
+    );
+    assert!(
+        !app.source_control_mutations
+            .contains_key(&shown.canonical_path)
+    );
+    let mutation = &app.source_control_mutations[&sibling.canonical_path];
+    assert_eq!(mutation.kind, MutationKind::ResolveConflict);
+    let operation = mutation.id;
+    drop(app.update(Message::SourceControlDiscarded {
+        key: sibling.clone(),
+        operation,
+        report: None,
+        undo: Ok(Some(crate::repository::SavedDiscard {
+            recovery: "1".into(),
+            paths: vec![RepoPath::parse("notes.txt").unwrap()],
+            conflict: true,
+        })),
+    }));
+    assert!(app.sidebar_state.discard_undo(&sibling).is_some());
+    assert_eq!(
+        latest_notice(&app).message,
+        "Resolved notes.txt. You can undo it in Changes."
+    );
+    assert!(
+        !app.source_control_mutations
+            .contains_key(&sibling.canonical_path)
+    );
 }
 
 #[test]
@@ -21478,6 +22077,7 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         undo: Ok(Some(crate::repository::SavedDiscard {
             recovery: "discard-1".into(),
             paths: vec![RepoPath::parse("a.rs").unwrap()],
+            conflict: false,
         })),
     }));
     assert!(app.sidebar_state.discard_undo(&key).is_some());
@@ -21505,7 +22105,7 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         if failed {
             assert_eq!(
                 latest_notice(&app).message,
-                format!("Couldn't restore the discarded files in {shown}.")
+                format!("Couldn't put the files back in {shown}.")
             );
         }
     }
@@ -21581,6 +22181,30 @@ fn a_folder_another_user_owns_says_how_to_trust_it() {
         "Another user owns /srv/their app, so Git won't read it. If you trust it, run git config --global --add safe.directory '/srv/their app' in a terminal, then try again."
     );
     assert!(error.cause.unwrap().contains(diagnostic));
+}
+
+#[test]
+fn a_trust_command_is_offered_for_exactly_one_folder() {
+    for folder in ["/srv/*", "/srv/a*b"] {
+        let error = repository_load::discover_checkout_error(
+            Path::new(folder),
+            crate::project_location::DiscoverError::GitDiscoveryFailed {
+                directory: PathBuf::from(folder),
+                diagnostic: format!(
+                    "fatal: detected dubious ownership in repository at '{folder}'\n\
+                     To add an exception for this directory, call:\n\n\
+                     \tgit config --global --add safe.directory '{folder}'"
+                ),
+            },
+        );
+        assert_eq!(
+            error.summary,
+            format!(
+                "Another user owns {folder}, so Git won't read it. Open a copy that you own instead."
+            )
+        );
+        assert_eq!(error.cause, None);
+    }
 }
 
 /// Whoever owns the folder chose its name, which Git repeats.

@@ -174,6 +174,14 @@ impl Observations {
         self.0.get(&(reader, key(url)?)).map(Arc::as_ref)
     }
 
+    /// Whether any reader last saw the pull request merged, which it stays.
+    pub fn has_merged(&self, pull_request: &PullRequestKey) -> bool {
+        let pull_request = PullRequestKeyOrd::from(pull_request);
+        self.0.iter().any(|((_, key), seen)| {
+            seen.newest.state == PullRequestState::Merged && *key == pull_request
+        })
+    }
+
     /// When GitHub last confirmed the pull request at `url` under the same
     /// credentials as `read`: the later of `read` itself and the newest
     /// observation under `read.reader`.

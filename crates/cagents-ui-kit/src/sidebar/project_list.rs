@@ -376,12 +376,20 @@ pub(super) fn view_inner<'a>(
     ));
     content = content.width(Length::Fill).height(Length::Fill);
 
+    // The search field answers its own Escape. From any other control here,
+    // one that nothing else wants closes the field as well.
+    let search_open = !compact && !modal_open && state.nav.controls_expanded;
     design::docked_primary_layer(
         crate::interaction::layer(
-            widget::container(content)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
+            crate::interaction::focused_unclaimed_key(
+                widget::container(content)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                move |event| {
+                    (search_open && crate::interaction::is_plain_escape(event))
+                        .then_some(SidebarAction::ToggleControls)
+                },
+            ),
             // The pane's fill sets it apart from the content, as the
             // inspector's does, so its edge draws no rule at rest.
             widget::container(resize_handle(
@@ -2680,9 +2688,11 @@ pub(super) fn worktree_group_row(
 }
 
 /// Whether the project's checkouts sit behind a "Worktrees" disclosure. The
-/// Attention list lists no checkout rows, so it has none to fold away.
+/// Attention list lists no checkout rows, so it has none to fold away, and a
+/// search shows every checkout it finds.
 fn has_worktree_group(project: &SidebarProject, nav: &NavigationListState) -> bool {
     nav.filter != SidebarFilter::Attention
+        && !nav.has_search_query()
         && nav.worktree_display(project.id) == crate::settings::SidebarWorktrees::Grouped
         && project
             .worktrees
@@ -2891,7 +2901,9 @@ pub(super) fn project_view<'a>(
         },
     );
 
-    let disclosure: Element<'static, SidebarAction> = if has_children {
+    // A search shows what it finds whether or not the project is folded, so
+    // folding would do nothing but surprise the person once it ends.
+    let disclosure: Element<'static, SidebarAction> = if has_children && !nav.has_search_query() {
         icon_action(
             if expanded {
                 Icon::ChevronDown
@@ -3966,7 +3978,7 @@ fn status_of<Message: Clone + 'static>(
                 let tip = match failure {
                     _ if !alone => Cow::Owned(summary.description()),
                     Some(failure) => Cow::Borrowed(failure.label()),
-                    None => Cow::Borrowed(state.look().label),
+                    None => Cow::Borrowed(summary.label(state)),
                 };
                 crate::interaction::tooltip(indicator, tip)
             }
@@ -4581,7 +4593,7 @@ pub(super) fn in_progress_section(
     let count = rows.len();
     // A channel can have more than one agent at work, so the header counts
     // agents, as its accessible name does, rather than the rows below it.
-    let agents: usize = rows.iter().map(|row| row.attention().working).sum();
+    let agents: usize = rows.iter().map(|row| row.attention().in_progress()).sum();
     let name = format!(
         "{} Working, {agents} agent{} working",
         if collapsed { "Expand" } else { "Collapse" },

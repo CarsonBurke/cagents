@@ -380,6 +380,7 @@ impl Cagents {
             return false;
         }
         let seen = &self.pull_request_observations;
+        let forgot = self.merge_pull_request.forget_merged(seen);
         for project in &mut self.sidebar_model.projects {
             project.show_newest_pull_requests(seen);
         }
@@ -400,6 +401,10 @@ impl Cagents {
                 }
                 _ => {}
             }
+        }
+        // Else a restart would bring back the edit of one that has merged.
+        if forgot {
+            self.save_snapshot();
         }
         true
     }
@@ -889,12 +894,27 @@ impl Cagents {
     /// Scrolls `card`'s inspector to its source control, with the keyboard
     /// on its header when the keyboard asked.
     fn reveal_source_control(&self, card: CardId) -> Task<Message> {
-        crate::ui_controls::reveal_at_top(
-            context_sections::section_header_id(card, context_sections::Section::Workspace),
-            super::pane_inspector::card_sections_id(card),
-            !crate::interaction::pointer_pressed_last(),
-        )
-        .map(cosmic::Action::App)
+        let header =
+            context_sections::section_header_id(card, context_sections::Section::Workspace);
+        let list = super::pane_inspector::card_sections_id(card);
+        let focus = !crate::interaction::pointer_pressed_last();
+        if self.workspace_heads(card) {
+            // Its header stays above the list, which its changes start.
+            let start = iced::widget::scrollable::scroll_to(
+                list,
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(0.0),
+                },
+            )
+            .map(cosmic::Action::App);
+            if !focus {
+                return start;
+            }
+            let focus = iced::widget::operation::focus(header).map(cosmic::Action::App);
+            return Task::batch([start, focus]);
+        }
+        crate::ui_controls::reveal_at_top(header, list, focus).map(cosmic::Action::App)
     }
 
     /// The conversation a chat pane holds.

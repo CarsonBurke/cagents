@@ -58,10 +58,33 @@ pub(super) fn remove_worktree(
         // Launch ownership authorizes the close. A reported working
         // directory can be stale or supplied by terminal output, so it only
         // contributes to the refusal checks below.
+        //
+        // What closing these won't end refuses the removal, so it does before
+        // any of them closes. macOS can't tell an outside program from what
+        // these run, so there only the check after they close refuses it.
+        reservation.ensure_no_visitors(host).map_err(refusal)?;
+        reservation.ensure_unclaimed(host).map_err(refusal)?;
+        reservation
+            .ensure_no_outside_processes(&[])
+            .map_err(refusal)?;
+        // The windows that ask this way never showed these to the person.
+        if let Some(agent) = stopped_agents(host, client_id, &scope)
+            .map_err(refusal)?
+            .first()
+        {
+            let agent = match &agent.name {
+                Some(name) => format!("The stopped agent \u{201c}{name}\u{201d}"),
+                None => "A stopped agent".into(),
+            };
+            return Err(refusal(format!(
+                "{agent} still belongs to this worktree. Close it, then try again; nothing was closed."
+            )));
+        }
         close_owned(host, client_id, None, &scope, || {
             check_close_open(host, deadline)?;
             removal.ensure_directories_current().map_err(refusal)
         })?;
+        reservation.await_automations(host).map_err(refusal)?;
     }
     reservation.ensure_unoccupied(host).map_err(refusal)?;
     removal
@@ -224,8 +247,15 @@ pub(super) fn close(
             ownership,
             only_if_closed,
         } => {
-            let closure =
-                project_closure(host, &repository, kind, roots, ownership, saved_windows)?;
+            let closure = project_closure(
+                host,
+                client_id,
+                &repository,
+                kind,
+                roots,
+                ownership,
+                saved_windows,
+            )?;
             // Ensure the success reply can be sent before closing anything.
             if !postcard::experimental::serialized_size(&closure)
                 .is_ok_and(|size| size < crate::terminal_ipc::MAX_FRAME_BYTES - 4096)
@@ -260,6 +290,7 @@ pub(super) fn close(
 
 fn project_closure(
     host: &SharedHost,
+    client_id: ClientId,
     repository: &Path,
     kind: ProjectKind,
     mut roots: Vec<PathBuf>,
@@ -292,7 +323,7 @@ fn project_closure(
         roots.sort();
         roots.dedup();
     }
-    let scope =
+    let mut scope =
         shared_project_session_scope(&roots, repository, &projects, worktrees).map_err(refusal)?;
     add_saved_owners(&mut ownership, repository, saved_windows(), |id| {
         registry
@@ -301,6 +332,25 @@ fn project_closure(
             .channel_was_deleted(id)
     })
     .map_err(refusal)?;
+    let running = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        chat::chat_list_inventory(&state)
+            .into_iter()
+            .map(|chat| chat.launch.recipe.working_directory)
+            .chain(
+                state
+                    .list(client_id)
+                    .into_iter()
+                    .map(|terminal| terminal.session.launch.working_directory),
+            )
+            .collect::<Vec<_>>()
+    };
+    scope.protect_worktrees_of_missing(
+        running
+            .iter()
+            .chain(ownership.directories.values().flatten())
+            .map(PathBuf::as_path),
+    );
     Ok(ProjectSessionClosure { scope, ownership })
 }
 
@@ -401,10 +451,7 @@ fn close_owned(
             }
             // A conversation closed with its project takes its schedule and
             // lines with it.
-            _ => {
-                super::super::schedules::closed(host, session.id);
-                continuation::closed_for_good(host, session.id);
-            }
+            _ => continuation::closed_for_good(host, session.id),
         }
     }
     // Closing native actors can retire their PTYs. Inventory them after the
