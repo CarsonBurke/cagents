@@ -414,6 +414,11 @@ for the desktop's version and protocol. The Mac downloads the signed release
 and uses its own updater, keeping its app bundle and login item. If it needs
 the installer first, `--check` gives the command to run on the Mac.
 
+If the device's cagents is too old to be updated from here, the window says to
+stop its background service and update cagents on the device itself. The window
+doesn't start that service again by itself. Starting or reconnecting a chat or
+terminal in it still does, and so does opening the device again.
+
 Both paths use the device's update review. Terminals keep their processes.
 Other work can wait until idle or require a decision. Run the command in a
 terminal to review it, or pass `--yes` to accept it; active turns are then

@@ -161,6 +161,17 @@ fn a_usable_device_on_an_older_release_is_offered_its_update_once() {
     bind(&mut app, "new");
     assert_eq!(need(&app), Some(Need::Behind("0.0.1".into())));
 
+    // Updated from here, the window's own device is reached at once, started
+    // if need be; another device, or one the window can use, is left alone.
+    assert!(!app.updated_device_awaits_start("build-host"));
+    app.daemon_health_ui.health = crate::daemon_health::State::Incompatible {
+        since: std::time::SystemTime::UNIX_EPOCH,
+        actual: 1,
+    };
+    assert!(app.updated_device_awaits_start("build-host"));
+    assert!(!app.updated_device_awaits_start("other-host"));
+    app.daemon_health_ui.health = crate::daemon_health::State::Responsive;
+
     let _ = app.update_device_update(Action::Dismiss);
     let _ = app.update_device_update(Action::Behind("0.0.1".into()));
     assert_eq!(need(&app), None);
