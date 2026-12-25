@@ -940,7 +940,7 @@ impl Editor {
         // the note is about to close.
         let text = self.untitled_text(note.card);
         if text != note.text
-            && let Err(error) = std::fs::write(&note.path, &text)
+            && let Err(error) = note.write_since(&text)
         {
             self.push_notice(format!("{}: {error}", note.path.display()));
             return Task::none();

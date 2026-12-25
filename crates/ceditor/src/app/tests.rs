@@ -8793,6 +8793,26 @@ fn a_note_saved_as_keeps_what_was_typed_while_its_file_opened() {
     assert!(!app.tab_is_untitled(&app.tabs[0]));
 }
 
+#[test]
+fn a_note_saved_as_leaves_what_something_else_wrote_there_since() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    drop(app.update(Message::NewTab));
+    let id = app.active.unwrap();
+    load_selected(&mut app, id);
+    paste(&mut app, id, "first\n");
+    drop(app.save_as(id));
+    let destination = directory.path().join("later.txt");
+    let saved = app.finish_save_as(id, Ok(Some(destination.clone())));
+    paste(&mut app, id, "second\n");
+    std::fs::write(&destination, "agent\n").unwrap();
+    run_tasks(&mut app, saved);
+
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "agent\n");
+    assert_eq!(app.untitled_text(id), "first\nsecond\n");
+    assert!(app.notice.as_deref().unwrap().contains("later.txt"));
+}
+
 fn paste(app: &mut Editor, id: CardId, text: &str) {
     drop(
         app.update(Message::Repository(RepositoryAction::EditorAction {
