@@ -443,6 +443,15 @@ impl Tree {
         self.list.as_ref().map(|list| list.protocol)
     }
 
+    /// Whether its service answers a program that speaks `protocol`; not
+    /// known of a version without a list.
+    pub fn serves(&self, protocol: u32) -> Option<bool> {
+        self.list.as_ref().map(|list| {
+            let oldest = list.oldest_protocol.unwrap_or(list.protocol);
+            (oldest..=list.protocol).contains(&protocol)
+        })
+    }
+
     pub fn list(&self) -> Option<&FileList> {
         self.list.as_ref()
     }
@@ -603,6 +612,10 @@ pub(crate) mod tests {
         assert_eq!(install.prefix(), fixture.install.prefix());
         assert_eq!(tree.version(), "0.2.21");
         assert_eq!(tree.protocol(), Some(332));
+        assert_eq!(
+            [330, 331, 332, 333].map(|protocol| tree.serves(protocol)),
+            [Some(false), Some(true), Some(true), Some(false)]
+        );
         assert_ne!(tree.name(), tree.version());
         // Through the link a person's shell uses, too.
         let through = fixture.install.prefix().join("current/bin/cagents");
@@ -623,6 +636,7 @@ pub(crate) mod tests {
         let tree = fixture.install.tree("0.2.19").unwrap();
         assert_eq!(tree.version(), "0.2.19");
         assert_eq!(tree.protocol(), None);
+        assert_eq!(tree.serves(331), None);
         tree.complete().unwrap();
         fixture.install.select(&fixture.lock(), &tree).unwrap();
         assert_eq!(fixture.install.current().unwrap().name(), "0.2.19");

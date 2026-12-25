@@ -39,6 +39,7 @@ use crate::chat::{
     PromptMode, Request, RequestKind, Role, SkillReach, SlashCommand, ToolStatus,
 };
 use crate::notifications::Kind;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -170,7 +171,7 @@ pub struct Profile {
 
 /// The ACP server's command line, and the settings to apply once its
 /// session is open.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Startup {
     pub program: String,
     pub arguments: Vec<String>,
@@ -178,11 +179,20 @@ pub struct Startup {
     pub bypass: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub model: Option<String>,
     pub reasoning: Option<String>,
     pub mode: Option<String>,
+}
+
+/// What preparing a conversation decided beyond its launch, from which
+/// [`create_prepared`] makes the same adapter again.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Prepared {
+    startup: Startup,
+    policy: Option<antigravity::StartupPermissionPolicy>,
+    prefer_loaded_model: bool,
 }
 
 /// What a conversation that approves every tool request is in, by its
@@ -249,6 +259,34 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
     prepare_startup(profile, launch, startup, records)
 }
 
+/// Makes the adapter another process prepared for `launch`. It decides
+/// nothing again: the mode saved for the conversation and the account's
+/// settings may have changed since.
+pub(crate) fn create_prepared(
+    launch: &Launch,
+    prepared: Prepared,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    use crate::agent::Provider;
+    let Prepared {
+        startup,
+        policy,
+        prefer_loaded_model,
+    } = prepared;
+    match launch.provider {
+        Provider::Antigravity => {
+            let policy = policy
+                .filter(|policy| startup.bypass || policy.preserves_tool_rules())
+                .ok_or(
+                    "Antigravity's chosen permission rules are missing. The conversation was not started.",
+                )?;
+            let records = antigravity_records::Records::for_launch(&launch.recipe);
+            create_antigravity(launch, startup, records, Some(&policy))
+        }
+        Provider::Muse => muse::create_prepared(launch, startup, prefer_loaded_model),
+        provider => Err(format!("{} has no ACP server to start", provider.label())),
+    }
+}
+
 pub(super) fn create_antigravity_for_start(
     launch: &Launch,
     restore_confirmed: bool,
@@ -270,6 +308,15 @@ pub(super) fn create_antigravity_with_policy(
         restore_confirmed,
         follows_choice,
     )?;
+    create_antigravity(launch, startup, records, previous)
+}
+
+fn create_antigravity(
+    launch: &Launch,
+    startup: Startup,
+    records: Option<antigravity_records::Records>,
+    previous: Option<&antigravity::StartupPermissionPolicy>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     let mode = if startup.bypass {
         BYPASS
     } else {
@@ -285,17 +332,15 @@ pub(super) fn create_antigravity_with_policy(
             "Antigravity's prepared mode differs from the stopped conversation's policy".into(),
         );
     }
-    let (mut spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
+    let (spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
     if adapter.bypass {
         adapter.bypass_restrictions = antigravity::bypass_restrictions(launch, &spec.arguments);
     } else {
-        let start = spec.arguments.len();
-        adapter.permission_settings = Some(antigravity::pin_permission_settings(
+        adapter.permission_settings = Some(antigravity::permission_settings(
             launch,
-            &mut spec.arguments,
+            &spec.arguments,
             previous.and_then(|policy| policy.pinned.as_deref()),
         )?);
-        adapter.permission_arguments = spec.arguments[start..].to_vec();
         adapter.asking_settings = adapter
             .permission_settings
             .as_ref()
@@ -342,6 +387,7 @@ fn prepare_startup(
             profile.label
         ));
     }
+    let prepared = startup.clone();
     let mut spec = ProcessSpec::from(&launch.recipe);
     spec.program = startup.program;
     spec.arguments = startup.arguments;
@@ -403,6 +449,7 @@ fn prepare_startup(
             antigravity_launch: (launch.provider == crate::agent::Provider::Antigravity)
                 .then(|| launch.clone()),
             permission_arguments,
+            startup: Some(prepared),
             settings: [selection, mode.map(Setting::Mode)]
                 .into_iter()
                 .flatten()
@@ -732,8 +779,11 @@ struct Acp {
     /// The conversation's launch, kept to start Antigravity again with or
     /// without its bypass switch, which lasts as long as the process.
     antigravity_launch: Option<Launch>,
+    /// What this process was prepared to start with, for [`Prepared`].
+    startup: Option<Startup>,
     /// What this process's command line carries for its permission policy:
-    /// the bypass switch, or the private settings directory pinning Ask.
+    /// the bypass switch, or the private settings directory pinning Ask,
+    /// once that is placed.
     permission_arguments: Vec<String>,
     /// The mode, by its meaning, the reader chose last, so a saved receipt
     /// of it says it was their choice rather than the agent's own change.
@@ -836,6 +886,7 @@ impl Acp {
             antigravity_authorized_mode: None,
             bypass: false,
             antigravity_launch: None,
+            startup: None,
             permission_arguments: Vec::new(),
             chosen_mode: None,
             restart_to: None,
@@ -1152,7 +1203,6 @@ impl Acp {
             reasoning: self.config.current_reasoning().map(str::to_owned),
             mode: (!bypass).then(|| self.profile.own_mode(target).to_owned()),
         };
-        let base = startup.arguments.clone();
         let (fresh_spec, mut fresh) = prepare_startup(
             self.profile,
             &launch,
@@ -1164,16 +1214,16 @@ impl Acp {
             fresh.bypass_restrictions =
                 antigravity::bypass_restrictions(&launch, &fresh_spec.arguments);
         } else {
-            let mut arguments = base;
-            let start = arguments.len();
-            let settings = antigravity::pin_permission_settings(
+            let mut settings = antigravity::permission_settings(
                 &launch,
-                &mut arguments,
+                &fresh_spec.arguments,
                 self.asking_settings.as_deref(),
             )?;
+            // Placed before the running process ends, which goes on should
+            // this fail.
+            fresh.permission_arguments = settings.place()?;
             fresh.asking_settings = Some(settings.document.clone());
             fresh.permission_settings = Some(settings);
-            fresh.permission_arguments = arguments.split_off(start);
         }
         fresh.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
             mode: target.to_owned(),

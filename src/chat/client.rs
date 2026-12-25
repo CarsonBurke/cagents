@@ -1926,8 +1926,7 @@ impl ClientHandle {
         {
             return Err("Only an exact explicit history start can be retried".into());
         }
-        let retained_resume = session.native_continuity.is_retained_actor()
-            && session.launch.provider == crate::agent::Provider::Claude;
+        let retained_resume = session.native_continuity.is_retained_actor();
         let direct_acp_resume = session.launch.provider.speaks_acp() && session.terminal.is_none();
         if intent == Intent::Resume
             && (source.is_some()
@@ -2095,7 +2094,7 @@ impl ClientHandle {
                     wake.as_ref(),
                 )?
             } else {
-                resume_retained_claude(
+                resume_retained(
                     &mut stream,
                     &mut codec,
                     &mut attach_request,
