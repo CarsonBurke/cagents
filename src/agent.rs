@@ -18,7 +18,7 @@ pub use claude::transcript_exists as claude_transcript_exists;
 pub use claude::{
     TranscriptError as ClaudeTranscriptError, transcript_for_start as claude_transcript_for_start,
 };
-mod codex;
+pub mod codex;
 #[cfg(feature = "host")]
 pub use codex::archived_rollout as codex_archived_rollout;
 #[cfg(any(feature = "ui", feature = "host"))]
@@ -338,6 +338,9 @@ struct ProviderAdapter {
     /// Other executable names that run this provider, such as the launcher a
     /// wrapper script named `executable` execs.
     aliases: &'static [&'static str],
+    /// Whether this path is where a package keeps the provider's executable
+    /// under a name too general to go by alone.
+    packaged_program: fn(&Path) -> bool,
     label: &'static str,
     recognizes_script: fn(&Path) -> bool,
     /// Whether a launch whose first argument is this runs something other
@@ -588,13 +591,23 @@ impl Provider {
         std::iter::once(adapter.executable).chain(adapter.aliases.iter().copied())
     }
 
-    /// Recognize an exact executable basename, not a shell command or JS wrapper.
+    /// Recognize an exact executable basename or a package's own executable,
+    /// not a shell command or JS wrapper.
     pub fn from_program(program: &str) -> Option<Self> {
-        let name = Path::new(program).file_name()?.to_str()?;
+        Self::from_executable(Path::new(program))
+    }
+
+    /// [`Self::from_program`] for a path the kernel names, which need not be
+    /// UTF-8 beyond its last part.
+    pub(crate) fn from_executable(path: &Path) -> Option<Self> {
+        let name = path.file_name()?.to_str()?;
         ADAPTERS
             .iter()
+            .find(|adapter| {
+                adapter.provider.programs().any(|program| program == name)
+                    || (adapter.packaged_program)(path)
+            })
             .map(|adapter| adapter.provider)
-            .find(|provider| provider.programs().any(|program| program == name))
     }
 
     /// The executable that runs one of this provider's subcommands, such as
@@ -1407,12 +1420,25 @@ mod tests {
             launch("omp", &["__omp_worker"]),
             launch("codex", &["exec"]),
             launch("claude", &["auth", "login"]),
+            launch("claude.exe", &[]),
+            launch("/opt/claude-code/bin/claude.exe", &[]),
+            launch(
+                "/opt/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+                &["auth", "login"],
+            ),
             launch("codex", &["login"]),
             launch("/usr/bin/codex", &["logout"]),
         ] {
             assert_eq!(Provider::recognize_launch(&recipe), None);
         }
         for (recipe, provider) in [
+            (
+                launch(
+                    "/opt/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+                    &["--resume", "id"],
+                ),
+                Provider::Claude,
+            ),
             (launch("agy", &[]), Provider::Antigravity),
             (
                 launch("/usr/local/bin/agy", &["--model", "x"]),

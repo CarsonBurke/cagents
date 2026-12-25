@@ -125,6 +125,7 @@ impl SourceControlModel {
             head_oid: None,
             unborn: false,
             upstream: None,
+            upstream_oid: None,
             up_to_date: false,
             tracking: TrackingState::NoUpstream,
             remotes: Vec::new(),
@@ -137,6 +138,7 @@ impl SourceControlModel {
             operation: None,
             untracked_overflow: false,
             upstream_replaced: 0,
+            upstream_others: None,
             files: Vec::new(),
             ignored_directory_errors: BTreeMap::new(),
             groups: Vec::new(),
@@ -242,6 +244,7 @@ impl SourceControlModel {
             head_oid,
             unborn,
             upstream: upstream_push_target(snapshot),
+            upstream_oid: upstream_oid(snapshot),
             up_to_date: matches!(
                 snapshot.status.tracking,
                 TrackingState::Compared { ahead: 0, .. }
@@ -257,6 +260,7 @@ impl SourceControlModel {
             operation: snapshot.operation.clone(),
             untracked_overflow: snapshot.status.untracked_overflow,
             upstream_replaced: snapshot.upstream_replaced,
+            upstream_others: snapshot.upstream_others.clone(),
             files,
             ignored_directory_errors: snapshot.files.ignored_directory_errors.clone(),
             groups,

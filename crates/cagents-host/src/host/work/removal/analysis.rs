@@ -9,7 +9,7 @@ use crate::{
     },
     repository::{MAX_FILE_INVENTORY_OUTPUT_BYTES, git_read},
     worktree_content::{
-        Blocker, IgnoredEntry, Inspection, Operation, Request, SNAPSHOT_REFS, Snapshot, Verdict,
+        Blocker, IgnoredEntry, Inspection, OPERATIONS, Request, SNAPSHOT_REFS, Snapshot, Verdict,
     },
 };
 use sha2::{Digest, Sha256};
@@ -73,35 +73,6 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 const SCRATCH_PREFIX: &str = "cagents-content-";
 /// A crashed inspection's scratch directory is removed by a later one.
 const SCRATCH_RETENTION: Duration = Duration::from_secs(60 * 60);
-const OPERATIONS: [(&str, Operation); 7] = [
-    ("MERGE_HEAD", Operation::Merge),
-    ("rebase-merge", Operation::Rebase),
-    ("rebase-apply", Operation::Rebase),
-    ("CHERRY_PICK_HEAD", Operation::CherryPick),
-    ("REVERT_HEAD", Operation::Revert),
-    ("BISECT_LOG", Operation::Bisect),
-    ("sequencer", Operation::Sequencer),
-];
-/// Inherited variables that would change what Git reads, ignores, merges or
-/// fetches. The daemon's environment is not the user's repository config.
-const SCRUBBED: [&str; 16] = [
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_ATTR_SOURCE",
-    "GIT_SHALLOW_FILE",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_QUARANTINE_PATH",
-    "GIT_LITERAL_PATHSPECS",
-    "GIT_GLOB_PATHSPECS",
-    "GIT_NOGLOB_PATHSPECS",
-    "GIT_ICASE_PATHSPECS",
-    "GIT_TEST_SPLIT_INDEX",
-    "GIT_LFS_SKIP_SMUDGE",
-];
 const IDENTITY: [(&str, &str); 4] = [
     ("GIT_AUTHOR_NAME", "cagents"),
     ("GIT_AUTHOR_EMAIL", "cagents@localhost"),
@@ -216,7 +187,7 @@ impl Git<'_> {
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             // A partial clone must not fetch while it is judged.
             .env("GIT_NO_LAZY_FETCH", "1");
-        for name in SCRUBBED {
+        for name in git_read::INHERITED_OVERRIDES {
             command = command.env_remove(name);
         }
         if let Some(index) = self.index {
@@ -1077,86 +1048,6 @@ pub(super) fn token(parts: &[&[u8]]) -> String {
         hasher.update(part);
     }
     hex(&hasher.finalize())
-}
-
-/// What retiring the record of a worktree whose folder is gone would lose:
-/// Git keeps a worktree's index, unfinished operation, private refs and
-/// submodule repositories in `admin`, not in the folder.
-pub(super) fn record_loss(
-    admin: &Path,
-    cancellation: &CancellationToken,
-) -> Result<Option<String>, ContentError> {
-    for (name, operation) in OPERATIONS {
-        if admin.join(name).symlink_metadata().is_ok() {
-            return Ok(Some(format!("an unfinished {operation}")));
-        }
-    }
-    let git = Git {
-        worktree: admin,
-        index: None,
-        quarantine: None,
-        cancellation,
-    };
-    let mut directory = OsString::from("--git-dir=");
-    directory.push(admin);
-    let own_ref = git.read([
-        directory.as_os_str(),
-        OsStr::new("for-each-ref"),
-        OsStr::new("--count=1"),
-        OsStr::new("--format=%(refname)"),
-        OsStr::new("refs/worktree/"),
-        OsStr::new("refs/bisect/"),
-        OsStr::new("refs/rewritten/"),
-    ])?;
-    if !own_ref.is_empty() {
-        return Ok(Some(format!("the ref {}", oid(own_ref))));
-    }
-    match std::fs::read_dir(admin.join("modules")) {
-        Ok(mut modules) => {
-            if modules.next().is_some() {
-                return Ok(Some("the repositories of its submodules".into()));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    // `git worktree add --no-checkout` leaves no index, so nothing staged.
-    let index = admin.join("index").try_exists()?;
-    let has_commit = git
-        .answer([
-            directory.as_os_str(),
-            OsStr::new("rev-parse"),
-            OsStr::new("--verify"),
-            OsStr::new("--quiet"),
-            OsStr::new("HEAD"),
-        ])?
-        .is_some();
-    // Without a commit to compare with, everything in the index is staged.
-    if index && !has_commit {
-        let staged = git.read([
-            directory.as_os_str(),
-            OsStr::new("ls-files"),
-            OsStr::new("--cached"),
-        ])?;
-        return Ok((!staged.is_empty()).then(|| "staged changes".into()));
-    }
-    let [no_ext_diff, no_textconv] = git_read::PLAIN_DIFF;
-    if index
-        && git
-            .answer([
-                directory.as_os_str(),
-                OsStr::new("diff-index"),
-                OsStr::new(no_ext_diff),
-                OsStr::new(no_textconv),
-                OsStr::new("--cached"),
-                OsStr::new("--quiet"),
-                OsStr::new("HEAD"),
-            ])?
-            .is_none()
-    {
-        return Ok(Some("staged changes".into()));
-    }
-    Ok(None)
 }
 
 fn analyze(

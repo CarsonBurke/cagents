@@ -1526,7 +1526,11 @@ impl Cagents {
                     }
                     self.status = Some(notice);
                 }
-                self.refresh_settings_feedback();
+                // Window state is saved with the settings, which is not a
+                // change the person made to report on.
+                if self.settings_ui.feedback.is_some() || self.settings_ui.save_error.is_some() {
+                    self.refresh_settings_feedback();
+                }
                 let trust = self.project_trust_saved(generation, saved);
                 Task::batch([effects, trust])
             }
@@ -1547,6 +1551,14 @@ impl Cagents {
                     }
                     if let Some(reason) = self.window_update_blocker() {
                         let _ = request.response.send(format!("error: {reason}"));
+                        return Task::none();
+                    }
+                    // Asked before anything stops: from here on the background
+                    // service goes too, which holds up a change made just now.
+                    if let Some(lost) = self.unsent_changes_lost_by(LeavingBy::Update) {
+                        let _ = request.response.send(format!(
+                            "error: {lost} To update without that, close the window it was done in."
+                        ));
                         return Task::none();
                     }
                     // The update restarts every window from what is on disk.
@@ -1702,14 +1714,37 @@ impl Cagents {
                 self.request_window_close(window)
             }
             Message::WindowCloseSaved { attempt, result } => {
-                self.window_close_saved(attempt, result);
-                Task::none()
+                self.window_close_saved(attempt, result)
             }
             // A session manager can end the process regardless of any close
             // question. Persist through the usual exit while it can finish.
             Message::TerminationRequested => self.commit_application_exit(None),
+            Message::CloseWithoutSaving => {
+                let Some(window) = self
+                    .dialogs
+                    .transient_work_close
+                    .filter(|_| self.dialogs.close_save_error.is_some())
+                else {
+                    return Task::none();
+                };
+                // Saving can take a while, and what was begun meanwhile has a
+                // question of its own.
+                if self.window_close_transient_blocker().is_some()
+                    || self.unsent_changes_at_close().is_some()
+                    || self.dirty_window_editors().next().is_some()
+                {
+                    return self.request_window_close(window);
+                }
+                self.dialogs.transient_work_close = None;
+                self.dialogs.close_save_error = None;
+                self.close_application(None)
+            }
             Message::CancelTransientWorkClose => {
                 self.dialogs.transient_work_close = None;
+                self.dialogs.update_losing_changes = None;
+                if self.dialogs.close_save_error.take().is_some() {
+                    return self.focus_after_dialog();
+                }
                 let target = if self.automation_ui.draft_dialog_open() {
                     crate::automation_ui::draft_dialog_focus_id()
                 } else if self.automation_ui.draft_close_blocker().is_some() {
@@ -1803,6 +1838,25 @@ impl Cagents {
                 }
                 self.dialogs.transient_work_close = None;
                 cosmic::task::message(Message::WindowCloseRequested(window))
+            }
+            Message::DiscardUnsentChangesAndClose(generation) => {
+                if generation != self.dialogs.automation_close_generation {
+                    return Task::none();
+                }
+                let Some(window) = self.dialogs.transient_work_close.take() else {
+                    return Task::none();
+                };
+                let Some(update) = self.dialogs.update_losing_changes.take() else {
+                    self.give_up_unsent_changes(LeavingBy::Close);
+                    return cosmic::task::message(Message::WindowCloseRequested(window));
+                };
+                // Something may have begun since the question was asked.
+                if let Some(reason) = self.window_update_blocker() {
+                    self.status = Some(TransientNotice::warning(Raised::Asked, reason));
+                    return Task::none();
+                }
+                self.give_up_unsent_changes(LeavingBy::Update);
+                self.update_update_ui(update)
             }
             Message::ReturnToDeviceBeforeClose => {
                 if self.dialogs.transient_work_close.is_none() || !self.device_ui.dirty() {
@@ -3028,6 +3082,7 @@ impl Cagents {
                 self.settings_ui.search.clear();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.category = category;
+                self.settings_ui.dismiss_saved();
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsSearchChanged(query) => {
@@ -3046,7 +3101,9 @@ impl Cagents {
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
             Message::TrustProject { project, trusted } => {
                 self.settings.project_trust.insert(project, trusted);
-                self.save_settings_task(false)
+                let save = self.save_settings_task(false);
+                self.refresh_settings_feedback();
+                save
             }
             Message::SettingsDraftChanged { field, value } => {
                 self.queue_setting_input(field, value)

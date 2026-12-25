@@ -25,12 +25,16 @@ import os
 import pwd
 import socket
 import stat
+import time
 import uuid
 
 FAKE_TOKEN = "cagents-fixture-only"
 ORGANIZATION = "00000000-0000-4000-8000-000000000001"
 EXPIRY = "2030-01-01T00:00:00Z"
-RESET_AT = "2027-01-01T12:00:00Z"
+# Always ahead, since what has reset can't be used: noon, three days from now.
+RESET_AT_SECONDS = (int(time.time()) // 86_400 + 3) * 86_400 + 43_200
+RESET_AT = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(RESET_AT_SECONDS))
+RESET_AT_TEXT = time.strftime("%b %-d, 12pm (UTC)", time.gmtime(RESET_AT_SECONDS))
 # Max tier IDs mirror cached Claude Code metadata. Ultra mirrors a read-only
 # profile response; only Horizon's tier/type IDs are deliberately invented.
 PLAN_VARIANTS = {
@@ -136,9 +140,9 @@ def codex_seed():
             "limits": {"ordinaryUsageAllowed": False,
                        "rateLimits": {"limitId": "codex", "planType": "plus",
                                       "primary": {"usedPercent": 90, "windowDurationMins": 300,
-                                                  "resetsAt": 1798804800},
+                                                  "resetsAt": RESET_AT_SECONDS},
                                       "secondary": {"usedPercent": 100, "windowDurationMins": 10080,
-                                                    "resetsAt": 1798804800}},
+                                                    "resetsAt": RESET_AT_SECONDS}},
                        "rateLimitResetCredits": {"availableCount": 2, "credits": [
                            {"id": f"00000000-0000-4000-8000-00000000000{number}",
                             "grantedAt": 1794000000, "expiresAt": 1893456000,
@@ -193,16 +197,16 @@ def write_claude_frames(home, state):
                  if model["display_name"] == "Fable")
     limited = fable >= 100
     windows = {key: {"utilization": limits[key]["utilization"] / 100,
-                     "resetsAt": 1798804800} for key in ("five_hour", "seven_day")}
-    windows["seven_day_overage_included"] = {"utilization": fable / 100, "resetsAt": 1798804800}
+                     "resetsAt": RESET_AT_SECONDS} for key in ("five_hour", "seven_day")}
+    windows["seven_day_overage_included"] = {"utilization": fable / 100, "resetsAt": RESET_AT_SECONDS}
     frames = [{"type": "rate_limit_event", "rate_limit_info": {
         "status": "rejected" if limited else "allowed",
-        "rateLimitType": "seven_day_overage_included", "resetsAt": 1798804800,
+        "rateLimitType": "seven_day_overage_included", "resetsAt": RESET_AT_SECONDS,
         "utilization": fable / 100, "unifiedWindows": windows}}]
     result = {"type": "result", "subtype": "error_during_execution" if limited else "success",
               "is_error": limited}
     if limited:
-        result["errors"] = ["You've hit your Fable limit · resets Jan 1, 12pm (UTC)"]
+        result["errors"] = [f"You've hit your Fable limit · resets {RESET_AT_TEXT}"]
     else:
         frames.append({"type": "assistant", "uuid": "fixture-reset-answer-@TURN@",
                        "message": {"id": "fixture-reset-answer-@TURN@", "role": "assistant",

@@ -45,7 +45,7 @@ use std::collections::VecDeque;
 /// while the conversation still reports the one before it. A provider
 /// confirms a choice in a later report than its answer to the command; one
 /// that never does has not made the change.
-const CHOICE_PATIENCE: Duration = Duration::from_secs(5);
+pub(super) const CHOICE_PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long a message the provider took may go without its turn beginning
 /// before what the conversation shows is taken as final: a conversation
@@ -821,7 +821,7 @@ pub(super) enum Standing {
 /// A message the provider may or may not have taken.
 pub(super) struct Unconfirmed {
     pub(super) outgoing: Outgoing,
-    command: Command,
+    pub(super) command: Command,
     doubt: Doubt,
 }
 
@@ -1067,6 +1067,17 @@ impl Commands {
             && self.settling.iter().any(|settling| {
                 matches!(&settling.effect, Effect::Outgoing(outgoing)
                     if outgoing.in_transcript() && snapshot.turn_generation == outgoing.turns)
+            })
+    }
+
+    /// Whether a permission mode chosen here has yet to reach the provider,
+    /// or was taken so lately that its report may still be on its way.
+    pub(super) fn permission_mode_coming(&self) -> bool {
+        self.iter()
+            .any(|pending| matches!(pending.choice, Some(Choice::PermissionMode(_))))
+            || self.settling.iter().any(|settling| {
+                matches!(settling.effect, Effect::Choice(Choice::PermissionMode(_)))
+                    && settling.accepted.elapsed() < CHOICE_PATIENCE
             })
     }
 
@@ -2284,6 +2295,22 @@ mod tests {
         }
 
         #[test]
+        fn a_message_a_stop_kept_from_oh_my_pi_returns_without_a_chat_error() {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card =
+                live_chat_for_provider(&mut app, crate::agent::Provider::Omp, Some(KNOWN_THREAD));
+            sending(&mut app, card, "Check the docs");
+            let stopped = chat::failure::OMP_PROMPT_STOPPED;
+            settle(&mut app, card, Err(stopped.into()));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text(), "Check the docs");
+            assert!(runtime.commands.in_flight().is_none());
+            assert_eq!(runtime.composer_note(), Some(stopped));
+            assert_eq!(runtime.error, None);
+            assert!(runtime.failures.is_empty());
+        }
+
+        #[test]
         fn returning_the_provider_queue_keeps_edits_to_the_refused_prompt() {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let card =
@@ -3003,6 +3030,40 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.unconfirmed().is_empty());
         assert!(runtime.composer.text().trim().is_empty());
+    }
+
+    /// Send again pressed as the connection ends, before the chat has heard
+    /// that it did, sends nothing: the message stays where it was and the
+    /// chat says so.
+    #[test]
+    fn a_message_that_cannot_go_again_stays_not_confirmed() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let target = sending(&mut app, card, "Only once");
+        settle(
+            &mut app,
+            card,
+            Err(chat::failure::delivery::UNACKNOWLEDGED_INPUT.into()),
+        );
+        nobody_knows(&mut app, card);
+        let runtime = chat_runtime(&app, card);
+        let [unconfirmed] = runtime.commands.unconfirmed() else {
+            panic!("it is not confirmed");
+        };
+        assert!(runtime.can_retry(unconfirmed));
+        let key = unconfirmed.outgoing.delivery;
+        runtime.handle().unwrap().disconnect_for_test();
+        drop(app.update(Message::ChatUi(Action::RetryUnconfirmed(target, key))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.commands.find_unconfirmed(key).is_some());
+        assert!(
+            runtime
+                .composer_note()
+                .is_some_and(|note| note.contains("nothing was sent")),
+            "{:?}",
+            runtime.composer_note()
+        );
     }
 
     /// Answers for the daemon, asked about `card`'s messages not confirmed,

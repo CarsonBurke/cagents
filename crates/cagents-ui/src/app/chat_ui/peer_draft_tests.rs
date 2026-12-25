@@ -347,6 +347,15 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
             unreachable!("the stopped chat attached");
         };
         runtime.replace_attachments(vec![Attachment::file(FILE)]);
+        runtime.restore_answers(vec![crate::model::UnsentAnswer {
+            chat: stopped.id,
+            request: "1".into(),
+            field: "report".into(),
+            asked: String::new(),
+            values: vec!["second".into()],
+            typed: None,
+            sent: false,
+        }]);
         let refused = moving.then(|| {
             let target = peer.app.chat_ui.next_target(peer.card);
             peer.app.chat_ui.phases.insert(
@@ -428,6 +437,11 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
                 .chat_pane_keeps_draft(peer.card, &ancestor, &resumed),
             proven
         );
+        if proven {
+            let answers = &peer.app.chat_ui.unsent_answers;
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].chat, resumed.id);
+        }
         let attached = attempt_target(&peer);
         if let Some(refused) = refused {
             assert_ne!(attached, refused, "the chat that goes on is attached");
@@ -623,7 +637,14 @@ fn a_peers_switch_to_the_terminal_and_back_keeps_this_windows_unsent_draft() {
                 unreachable!()
             };
             runtime.replace_attachments(vec![Attachment::file(FILE)]);
+            let image =
+                clipboard_image::Image::try_from((b"image".to_vec(), "image/png".to_owned()))
+                    .unwrap();
+            runtime
+                .attachment_inserts
+                .leave_unsent_for_test(image, PathBuf::from("/fixture/notes.txt"));
         }
+        let unreceived = !matches!(here, Here::Connecting);
 
         let CardKind::Terminal(mut terminal) = crate::app::tests::terminal_card_state().kind else {
             unreachable!()
@@ -647,6 +668,13 @@ fn a_peers_switch_to_the_terminal_and_back_keeps_this_windows_unsent_draft() {
             .app
             .terminal_return_draft(source, Some(&open))
             .expect("the note is kept with its conversation");
+        let notices = &peer.app.notices;
+        let said = notices
+            .recent()
+            .map(|entry| &entry.notice.message)
+            .find(|said| said.contains("switched to its terminal in another window"))
+            .expect("the switch is reported");
+        assert_eq!(said.contains("until this window closes"), unreceived);
         assert!(!peer.app.shared_chat_has_local_work(peer.card));
 
         let mut back = open.clone();
@@ -679,10 +707,12 @@ fn a_peers_switch_to_the_terminal_and_back_keeps_this_windows_unsent_draft() {
         if same {
             assert_eq!(runtime.composer.text(), "Keep this unsent note");
             assert_eq!(runtime.attachments, vec![Attachment::file(FILE)]);
+            assert_eq!(runtime.attachment_inserts.unsent.is_some(), unreceived);
             assert!(!peer.app.durable.kept_chat_drafts.contains_key(&origin));
         } else {
             assert_eq!(runtime.composer.text(), "");
             assert!(runtime.attachments.is_empty());
+            assert!(runtime.attachment_inserts.unsent.is_none());
             assert_eq!(
                 peer.app.durable.kept_chat_drafts[&origin].text,
                 "Keep this unsent note"

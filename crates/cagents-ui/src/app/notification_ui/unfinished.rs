@@ -300,8 +300,9 @@ impl Cagents {
             })
     }
 
-    /// Keeps the sidebar's marks for the chats that could not start and are
-    /// not on screen, where each says why itself. Whether they changed.
+    /// Keeps the sidebar's marks for the chats that could not start or send
+    /// their message and are not on screen, where each says why itself.
+    /// Whether they changed.
     pub(in crate::app) fn note_refused_starts(&mut self) -> bool {
         let refused: BTreeMap<_, _> = self
             .cards
@@ -309,15 +310,20 @@ impl Cagents {
             .copied()
             // Read after every message: what rules out nearly every pane
             // comes first.
-            .filter_map(|card| Some((card, self.refused_start_reason(card)?)))
+            .filter_map(|card| Some((card, self.refused_send_reason(card)?)))
             .filter(|(card, _)| {
                 self.workspace.visibility(*card) != Some(VisibilityClass::Visible)
                     && self.card_index(*card).is_some()
             })
-            .map(|(card, detail)| {
+            .map(|(card, (starts, detail))| {
                 let fact = Fact {
                     kind: crate::chat::unfinished::START_REFUSED.into(),
-                    words: "couldn’t start".into(),
+                    words: if starts {
+                        "couldn’t start"
+                    } else {
+                        "couldn’t send"
+                    }
+                    .into(),
                     unfinished: true,
                     at_ms: None,
                     detail: Some(detail),
@@ -336,7 +342,7 @@ impl Cagents {
     }
 
     /// What this window itself knows of its open chats, by pane: those whose
-    /// accounts have no usage left, and those that could not start.
+    /// accounts have no usage left, and those that could not start or send.
     pub(in crate::app) fn window_facts(&self) -> BTreeMap<CardId, Fact> {
         // A later one stands for a pane an earlier one names too.
         self.waiting_facts()

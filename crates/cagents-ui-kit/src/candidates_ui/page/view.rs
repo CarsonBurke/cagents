@@ -196,6 +196,7 @@ impl Page {
                     .into(),
             );
         }
+        lines.extend(self.failure(context));
         if let Some(error) = self.read.error() {
             lines.push(crate::live_read::stale_notice(
                 "this candidate",
@@ -216,6 +217,52 @@ impl Page {
             })
             .width(Length::Fill)
             .into()
+    }
+
+    /// Feedback that failed, and what can be done about it. It is in the
+    /// header as a review is sent from Files changed, where the composer
+    /// isn't shown.
+    fn failure<'a>(&'a self, context: Context<'a>) -> Option<Element<'a, Action>> {
+        let (outgoing, error) = self.failed.as_ref()?;
+        let trouble = if error == UNHEARD {
+            format!("This may have been sent: {UNHEARD}")
+        } else {
+            // The answer can be what was lost, once it had arrived.
+            format!(
+                "This may not have arrived: {}",
+                design::failure_cause(error)
+            )
+        };
+        let mut row = vec![
+            design::caption(trouble)
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .width(Length::Fill)
+                .into(),
+            crate::ui_controls::button::secondary("Try again")
+                .on_press_maybe(self.gated(context, Action::Retry))
+                .into(),
+        ];
+        // A stopped author cannot take it; a new session in its worktree
+        // can.
+        if matches!(outgoing.destination, FeedbackDestination::Author) {
+            row.push(
+                crate::ui_controls::button::primary("Send to a new chat")
+                    .on_press_maybe(self.gated(context, Action::SendElsewhere))
+                    .into(),
+            );
+        }
+        row.push(
+            icon_button(Icon::Close, "Dismiss this error")
+                .compact()
+                .on_press_maybe(self.gated(context, Action::DismissFailure))
+                .into(),
+        );
+        Some(
+            widget::row::with_children(row)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+        )
     }
 
     /// Who filed the candidate, in which channel, and when, each a way
@@ -333,7 +380,7 @@ impl Page {
         if let Some((queue, item)) = context.steward {
             actions.push(self.steward_menu(queue, item, context));
         }
-        if Tab::admits_open(&candidate.state) {
+        if crate::candidates_ui::rows::is_open(&candidate.state) {
             actions.push(self.dismiss_menu(candidate, context));
         }
         widget::row::with_children(actions)
@@ -440,7 +487,7 @@ impl Page {
 
     fn tabs<'a>(&'a self, context: Context<'a>) -> Element<'a, Action> {
         let events = self.events.len();
-        let commits = self.commits.ready().map(Vec::len);
+        let commits = self.commits.ready().map(|log| log.commits.len());
         let files = self
             .comparison
             .ready()
@@ -976,7 +1023,7 @@ impl Page {
             send,
             crate::interaction::RichTip::new("Send").shortcut(SEND_CHORD),
         ));
-        let mut rows = vec![
+        let rows = vec![
             editor.into(),
             widget::row::with_children(footer)
                 .spacing(space::S)
@@ -984,43 +1031,6 @@ impl Page {
                 .wrap()
                 .into(),
         ];
-        if let Some((outgoing, error)) = &self.failed {
-            let trouble = if error == UNHEARD {
-                format!("This may have been sent: {UNHEARD}")
-            } else {
-                format!("Not sent: {}", design::failure_cause(error))
-            };
-            let mut row = vec![
-                design::caption(trouble)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .width(Length::Fill)
-                    .into(),
-                crate::ui_controls::button::secondary("Try again")
-                    .on_press_maybe(self.gated(context, Action::Retry))
-                    .into(),
-            ];
-            // A stopped author cannot take it; a new session in its
-            // worktree can.
-            if matches!(outgoing.destination, FeedbackDestination::Author) {
-                row.push(
-                    crate::ui_controls::button::primary("Send to a new chat")
-                        .on_press_maybe(self.gated(context, Action::SendElsewhere))
-                        .into(),
-                );
-            }
-            row.push(
-                icon_button(Icon::Close, "Dismiss this error")
-                    .compact()
-                    .on_press_maybe(self.gated(context, Action::DismissFailure))
-                    .into(),
-            );
-            rows.push(
-                widget::row::with_children(row)
-                    .spacing(space::S)
-                    .align_y(Alignment::Center)
-                    .into(),
-            );
-        }
         // The menu opens above the composer, over the timeline, as the
         // conversation's own composer menu does, rather than over the text
         // being written.
@@ -1170,7 +1180,7 @@ impl Page {
                     )
                     .into();
             }
-            Load::Ready(commits) => commits,
+            Load::Ready(log) => &log.commits,
         };
         if commits.is_empty() {
             return placeholder("No commits yet")
@@ -1699,15 +1709,6 @@ enum Entry<'a> {
     Description,
     Earlier,
     Event(&'a Event),
-}
-
-/// Whether a candidate in this state can still be dismissed.
-struct Tab;
-
-impl Tab {
-    fn admits_open(state: &CandidateState) -> bool {
-        crate::candidates_ui::rows::is_open(state)
-    }
 }
 
 fn loading<'a>(label: &'a str) -> Element<'a, Action> {
