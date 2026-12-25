@@ -90,14 +90,14 @@ impl Prompt {
 /// What `prompt` tells an agent to do, without the values that end it, to
 /// show a reader first. `None` when it ends in none, or tells nothing else.
 ///
-/// Only [`Prompt`]'s own notice marks where the values start. A value is
-/// written on one line, so none can hold a second notice.
+/// The last notice is [`Prompt`]'s own. A value is written on one line, so
+/// none can hold another after it, though the instructions may quote one.
 pub fn instructions(prompt: &str) -> Option<&str> {
     if !prompt.ends_with(DATA_END) {
         return None;
     }
     let (at, _) = prompt
-        .match_indices(NOTICE)
+        .rmatch_indices(NOTICE)
         .find(|(at, _)| prompt[..*at].ends_with("\n\n"))?;
     let told = prompt[..at].trim_end();
     let told = told.strip_suffix(NAMES).map_or(told, str::trim_end);
@@ -255,6 +255,10 @@ mod tests {
             instructions(&two.finish()),
             Some("Look at both.\n\nThen say which.")
         );
+        let quoting = format!("Explain this:\n\n{NOTICE}\n\nThen say why.");
+        let mut quoted = Prompt::new(quoting.clone());
+        quoted.data([("title", "One".into())]);
+        assert_eq!(instructions(&quoted.finish()), Some(&*quoting));
         let mut untold = Prompt::new("");
         untold.data([("title", "One".into())]);
         assert_eq!(instructions(&untold.finish()), None);

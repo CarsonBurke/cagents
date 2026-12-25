@@ -2054,8 +2054,8 @@ with its own model, reasoning effort and permissions. The instructions can be
 plain words: the agent is also given the pull request or issue it runs on and
 what you typed for it. To place those yourself, as a slash command needs,
 write a name such as `{{pr.url}}` or `{{input}}`; the editor lists the ones a
-command can use. The agent's chat opens on your instructions; **Show more**
-under them shows what it was given with them. **Automatic**
+command can use. The agent's chat opens on your instructions; what cagents
+read for them, such as the pull request, is under **Show more**. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead.
 A command's page lists its recent runs; press one to open its agent.
