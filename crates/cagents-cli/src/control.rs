@@ -1096,6 +1096,7 @@ where
                 start_work,
                 pair,
                 multiplex,
+                carry,
             },
     } = cli.command
     {
@@ -1117,9 +1118,12 @@ where
             })
         } else if multiplex {
             // Before anything that can wait on the daemon, so the computer
-            // that started this knows SSH got this far.
-            cagents::device::report_bridge_started();
-            cagents::device::serve_multiplexed()
+            // that started this knows SSH got this far. It knows already of a
+            // session that another version served until now.
+            if carry.is_none() {
+                cagents::device::report_bridge_started();
+            }
+            cagents::device::serve_multiplexed(carry)
         } else {
             // Before anything that can wait on the daemon, so the computer
             // that started this knows SSH got this far.
