@@ -25908,6 +25908,88 @@ fn an_open_conversation_reconnecting_gets_back_what_its_lost_provider_held() {
     }
 }
 
+/// The daemon keeps what a crashed Codex had queued until a window has saved
+/// it, and also tells the window that has it in its draft already.
+#[test]
+fn what_a_crashed_codex_had_queued_returns_to_the_draft_once() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    republish(&handle, |snapshot| {
+        snapshot.queued_messages = saved_queue();
+        snapshot.exited = true;
+    });
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(runtime.session.owned_codex_listener.is_some());
+    runtime.replace_draft(text_editor::Content::with_text("typed after"));
+    runtime.refresh();
+    let source = runtime.session.clone();
+    drop(app.start_chat(card, source, chat::Intent::Resume, None, false));
+    let target = chat_runtime_attempt(&app, card);
+    let session = app.chat_ui.attempt(card).unwrap().session.clone();
+    let resumed = Snapshot {
+        ready: true,
+        session_id: Some(KNOWN_THREAD.into()),
+        ..Snapshot::default()
+    };
+    answer_start(
+        &mut app,
+        target,
+        Ok(Arc::new(ClientHandle::fixture(session, resumed))),
+    );
+    let expected = "Then run the tests\nAnd summarize\ntyped after";
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim(), expected);
+    let source = runtime.session.clone();
+
+    drop(app.handle_chat_ui(Action::Wake(
+        target,
+        Wake::CompletedQueue {
+            source: Box::new(source),
+            messages: saved_queue(),
+            current: false,
+        },
+    )));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim(), expected);
+    assert_eq!(
+        runtime.attachments,
+        [Attachment::file("/project/notes.txt")]
+    );
+}
+
+/// A copy was saved, but Codex kept its queue. It is offered once Codex no
+/// longer has the messages.
+#[test]
+fn a_kept_queue_that_codex_still_has_stays_out_of_the_draft() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.queued_messages = saved_queue();
+    });
+    let source = chat_runtime(&app, card).session.clone();
+    let offer = |app: &mut Cagents| {
+        drop(app.handle_chat_ui(Action::Wake(
+            target,
+            Wake::CompletedQueue {
+                source: Box::new(source.clone()),
+                messages: saved_queue(),
+                current: false,
+            },
+        )));
+    };
+    offer(&mut app);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim(), "");
+    assert!(!runtime.queue_taken_back("queued-1"));
+
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.queued_messages.clear();
+    });
+    offer(&mut app);
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim(),
+        "Then run the tests\nAnd summarize"
+    );
+}
+
 /// Every state a stopped or disconnected card can be in names its action
 /// on a labeled button, and none offers one that would only attach the
 /// same stopped actor again.
@@ -34294,8 +34376,22 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
             let _ = app.update(receipt);
             assert_eq!(app.chat_ui.attempt(card).unwrap().target, next);
             assert!(!app.chat_ui.attempt(card).unwrap().upgrade_committed);
-            assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(source));
-            assert!(!app.cards.contains_key(&card));
+            assert_eq!(
+                app.card_state(card).unwrap().kind,
+                CardKind::Chat(source.clone())
+            );
+            // The newer start's agent hasn't answered, so the chat may show a
+            // page meanwhile, of the conversation the card still names. A
+            // chat paired with a terminal has none.
+            if legacy_paired {
+                assert!(!app.cards.contains_key(&card));
+            } else {
+                assert!(app.page_awaits_connection(card));
+                let page = chat_runtime(&app, card);
+                assert_eq!(page.session, source);
+                assert!(page.handle().is_none());
+                assert!(page.snapshot.items.is_empty());
+            }
         } else {
             let _ = app.update(receipt);
             assert!(!app.chat_start_pending(card));
@@ -41365,8 +41461,22 @@ fn retained_live_model_upgrade_leaves_an_unstarted_source_to_an_ordinary_attachm
                 && attempt.intent == chat::Intent::Restore
                 && attempt.shared_attachment.is_none()
     ));
-    assert_eq!(f.app.chat_ui.drafts.get(&f.card), Some(&f.draft));
     assert!(f.app.chat_ui.retiring.is_empty());
+    // The page that waits for the attachment has the draft in its message
+    // box, where nothing sends it.
+    assert!(f.app.page_awaits_connection(f.card));
+    let page = chat_runtime(&f.app, f.card);
+    assert_eq!(page.session, f.canonical);
+    assert_eq!(page.composer.text(), f.draft);
+    assert_eq!(page.persistent_draft().0, f.draft);
+    assert!(page.queued.is_none());
+    assert!(page.followups.is_empty());
+    // The other window may have sent the same text, so it is still to be
+    // checked against the conversation's first message.
+    assert!(matches!(
+        page.draft_echo,
+        Some((revision, DraftEcho::First)) if revision == page.revision
+    ));
 }
 
 #[test]
@@ -46589,30 +46699,46 @@ fn a_permission_choice_racing_a_codex_turn_explains_the_wait() {
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.ready = true;
     snapshot.busy = true;
-    snapshot.capabilities.permission_modes = vec!["workspaceWrite".into(), "readOnly".into()];
+    snapshot.capabilities.permission_modes =
+        vec!["yolo".into(), "workspaceWrite".into(), "readOnly".into()];
     snapshot.permission_mode = Some("workspaceWrite".into());
     runtime.permission_picker = true;
 
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "yolo".into())));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
         runtime.composer_note(),
-        Some(runtime.permission_change_turn_refusal().as_str())
+        Some(
+            "YOLO allows more than this turn does. Choose it once the turn ends, or stop the turn first."
+        )
     );
     assert!(runtime.commands.is_idle());
     assert!(!runtime.permission_picker);
     assert_eq!(runtime.chosen_permission_mode(), Some("workspaceWrite"));
+
+    // One that allows less is taken, for the next turn.
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into())));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.commands.is_idle());
+    assert_eq!(runtime.permission_mode_from_next_turn(), Some("readOnly"));
 }
 
-/// The picker opens during a Codex turn, to say when the mode can change.
+/// During a Codex turn the picker offers what allows less, and says of the
+/// others when they can be chosen. One already chosen can be taken back.
 #[test]
-fn a_codex_turn_opens_the_permission_picker_without_its_modes() {
+fn a_codex_turn_opens_the_permission_picker_with_the_modes_it_takes() {
     let (mut app, card, target) = live_app_for(Provider::Codex, Some("choices"));
     let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
     snapshot.ready = true;
     snapshot.busy = true;
-    snapshot.capabilities.permission_modes = vec!["workspaceWrite".into(), "readOnly".into()];
+    snapshot.capabilities.permission_modes =
+        vec!["yolo".into(), "workspaceWrite".into(), "readOnly".into()];
     snapshot.permission_mode = Some("workspaceWrite".into());
+    let limits = |app: &Cagents| {
+        let snapshot = &chat_runtime(app, card).snapshot;
+        chat::permission_mode::turn_limits(Provider::Codex, snapshot)
+    };
+    let mode = |mode: &str| card_control_id(card, &format!("chat-permission-mode-{mode}"));
 
     drop(app.open_chat_control(crate::workspace_widget::GlobalShortcut::ChatPermissions));
     let runtime = chat_runtime(&app, card);
@@ -46620,15 +46746,57 @@ fn a_codex_turn_opens_the_permission_picker_without_its_modes() {
     assert_eq!(runtime.composer_note(), None);
     assert_eq!(
         runtime.permission_controls(true),
-        [card_control_id(card, "chat-permission-close")],
-        "no mode takes the keyboard during the turn"
+        [
+            card_control_id(card, "chat-permission-close"),
+            mode("readOnly")
+        ]
+    );
+    assert_eq!(
+        limits(&app).as_deref(),
+        Some("Permissions that allow more can be chosen once this turn ends.")
     );
 
-    Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).busy = false;
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.next_permission_mode = Some("readOnly".into());
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.permission_mode_from_next_turn(), Some("readOnly"));
+    assert_eq!(
+        runtime.permission_controls(true),
+        [
+            card_control_id(card, "chat-permission-close"),
+            card_control_id(card, permissions::STOP_TURN_CONTROL),
+            mode("workspaceWrite"),
+            mode("readOnly")
+        ]
+    );
+    // Enter keeps the choice, rather than taking it back.
+    drop(app.enter_chat_picker(target));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.permission_controls(true)[runtime.picker_focus],
+        mode("readOnly")
+    );
+    assert_eq!(
+        chat::permission_mode::from_the_next_turn(
+            Provider::Codex,
+            Some("workspaceWrite"),
+            "readOnly"
+        ),
+        "This turn keeps Workspace write. Read only starts with the next one."
+    );
+
+    // Nothing allows more than this.
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.permission_mode = Some("yolo".into());
+    assert_eq!(limits(&app), None);
+
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.next_permission_mode = None;
+    snapshot.busy = false;
     assert_eq!(
         chat_runtime(&app, card).permission_controls(true).len(),
-        3,
-        "the modes are offered once the turn ends"
+        4,
+        "every mode is offered once the turn ends"
     );
 }
 

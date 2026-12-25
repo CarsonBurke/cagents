@@ -343,6 +343,23 @@ class Others(unittest.TestCase):
         self.assertEqual(run.failures, [("chat_did_not_start", "agy-2: no")])
 
 
+class Modes(unittest.TestCase):
+    def test_only_an_accepted_prompt_can_be_stuck(self):
+        failures = []
+        run = SimpleNamespace(
+            modes={"chat-1": "plan", "chat-2": "plan", "chat-3": "plan"}, idle={"chat-2"},
+            options=SimpleNamespace(hold=4.0),
+            send_all=lambda kind, work, kill_index: {"chat-1": "t1", "chat-2": "t2"},
+            started_in=lambda tokens, seconds: {"chat-1": "plan"},
+            record_failure=lambda kind, category, message, kill_index=None: failures.append((kind, message)),
+        )
+        self.assertEqual(proof.Proof.verify_modes(run, 1), 1)
+        self.assertEqual(failures, [("prompt_stuck", "chat-2, idle during the switch and changed to plan: "
+                                     "its next prompt wasn't done after 64.0 s"),
+                                    ("mode_unchecked", "chat-3, at work during the switch: "
+                                     "its next prompt wasn't accepted")])
+
+
 class Strikes(unittest.TestCase):
     def test_every_victim_there_is_is_hit_at_every_moment(self):
         rng = random.Random(1)

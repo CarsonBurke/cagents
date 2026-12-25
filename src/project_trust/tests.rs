@@ -624,7 +624,7 @@ fn a_no_reaches_the_worktrees_of_every_repository_in_its_folder() {
         assert!(is_off_around(&chat, None, &settings));
         assert_eq!(
             listed(&chat, &projects, None, &settings),
-            (false, Some(named))
+            (Some(false), Some(named))
         );
     }
 }
@@ -744,7 +744,45 @@ fn a_yes_holds_in_a_folder_that_is_off_for_exactly_the_project_it_is_for() {
             &settings(answers),
         );
         let expected = shown.1.map(|folder| fixture.path(folder));
-        assert_eq!((trusted, off_with), (shown.0, expected), "{answers:?}");
+        assert_eq!(
+            (trusted, off_with),
+            (Some(shown.0), expected),
+            "{answers:?}"
+        );
+    }
+}
+
+/// Off and unanswered differ: what a provider doesn't hold back runs only in
+/// a project without an answer.
+#[test]
+fn the_settings_tell_a_project_without_an_answer_from_one_that_is_off() {
+    let mut fixture = Fixture::new();
+    let worktree = ModelProject {
+        repository: fixture.path("worktree"),
+        name: "worktree".into(),
+        kind: ProjectKind::Folder,
+        ordinal: 1,
+    };
+    fixture.projects.push(worktree);
+    for (answers, folder, shown) in [
+        (&[][..], "project/.git", None),
+        (&[("project/.git", false)][..], "project/.git", Some(false)),
+        (&[("project/.git", true)][..], "project/.git", Some(true)),
+        (&[][..], "worktree", None),
+        // A yes for the project it is a checkout of counts for it.
+        (&[("project/.git", true)][..], "worktree", Some(true)),
+        // One that is gone or out of reach may be off.
+        (&[][..], "gone", Some(false)),
+    ] {
+        let mut settings = asking();
+        for (name, answer) in answers {
+            let folder = fixture.path(name).to_string_lossy().into_owned();
+            settings.project_trust.insert(folder, *answer);
+        }
+        let home = fixture.path("home");
+        let folder = fixture.path(folder);
+        let (trusted, _) = listed(&folder, &fixture.projects, Some(&home), &settings);
+        assert_eq!(trusted, shown, "{answers:?} for {}", folder.display());
     }
 }
 

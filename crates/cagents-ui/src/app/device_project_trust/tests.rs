@@ -50,7 +50,7 @@ fn answers(automatic: bool, trusted: bool) -> Result<Reply, Unanswered> {
         projects: [(
             SAME.to_owned(),
             InForce {
-                trusted,
+                trusted: Some(trusted),
                 off_with: None,
             },
         )]
@@ -60,7 +60,7 @@ fn answers(automatic: bool, trusted: bool) -> Result<Reply, Unanswered> {
 
 /// The master switch, whether each listed project is trusted, and whether the
 /// switches wait. `None` where the pane shows none.
-fn switches(app: &Cagents) -> Option<(bool, Vec<(String, bool)>, bool)> {
+fn switches(app: &Cagents) -> Option<(bool, Vec<(String, Option<bool>)>, bool)> {
     match app.project_trust() {
         Trust::Device {
             device: "amd",
@@ -88,8 +88,8 @@ fn shown(
     automatic: bool,
     trusted: bool,
     saving: bool,
-) -> Option<(bool, Vec<(String, bool)>, bool)> {
-    Some((automatic, vec![(SAME.into(), trusted)], saving))
+) -> Option<(bool, Vec<(String, Option<bool>)>, bool)> {
+    Some((automatic, vec![(SAME.into(), Some(trusted))], saving))
 }
 
 /// What is said beside the projects of the last change to one.
@@ -196,8 +196,8 @@ fn a_project_off_with_a_folder_on_the_device_says_so_and_can_be_turned_on() {
         _ => panic!("the answers aren't known"),
     };
     // This computer trusts the project at this path.
-    answer(&mut app, reply(false, Some("/work")));
-    assert_eq!(row(&app), (false, Some("/work".to_owned())));
+    answer(&mut app, reply(Some(false), Some("/work")));
+    assert_eq!(row(&app), (Some(false), Some("/work".to_owned())));
 
     turn_project(&mut app, true);
     let request = Request::SetProject {
@@ -205,8 +205,29 @@ fn a_project_off_with_a_folder_on_the_device_says_so_and_can_be_turned_on() {
         trusted: true,
     };
     assert_eq!(asked(&app), Some(&request));
-    answer(&mut app, reply(true, None));
-    assert_eq!(row(&app), (true, None));
+    answer(&mut app, reply(Some(true), None));
+    assert_eq!(row(&app), (Some(true), None));
+}
+
+#[test]
+fn a_project_without_an_answer_on_the_device_is_neither_on_nor_off() {
+    let (mut app, _directory) = device_window();
+    // This computer trusts the project at this path.
+    let unanswered = InForce {
+        trusted: None,
+        off_with: None,
+    };
+    let reply = Reply::Answers(Answers {
+        automatic: false,
+        projects: [(SAME.to_owned(), unanswered)].into(),
+    });
+    answer(&mut app, Ok(reply));
+    let unanswered = |saving| Some((false, vec![(SAME.to_owned(), None)], saving));
+    assert_eq!(switches(&app), unanswered(false));
+    turn_project(&mut app, false);
+    assert_eq!(switches(&app), unanswered(true), "until the device says so");
+    answer(&mut app, answers(false, false));
+    assert_eq!(switches(&app), shown(false, false, false));
 }
 
 #[test]

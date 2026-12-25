@@ -208,9 +208,10 @@ pub(super) fn spawn_provider(
 /// An owner's decision about the work its provider detached. Until it
 /// decides, each teardown keeps what it did before decisions existed: a
 /// direct provider's leaves that work running unless the provider was
-/// force-stopped, and a native holder stops it with the provider.
+/// force-stopped, and a native holder stops it with the provider, unless the
+/// provider hung up by itself.
 #[derive(Default)]
-pub(super) struct DetachedDecision(std::sync::atomic::AtomicU8, AtomicBool);
+pub(super) struct DetachedDecision(std::sync::atomic::AtomicU8, AtomicBool, AtomicBool);
 
 impl DetachedDecision {
     /// Something outside cagents killed the provider, such as the system
@@ -221,6 +222,12 @@ impl DetachedDecision {
 
     pub(super) fn was_force_stopped(&self) -> bool {
         self.1.load(Ordering::Acquire)
+    }
+
+    /// The server closed its connection unasked. Its commands run on as after
+    /// its own end, as nobody chose to stop them.
+    pub(super) fn hung_up(&self) {
+        self.2.store(true, Ordering::Release);
     }
 
     const STOP: u8 = 1;
@@ -295,6 +302,9 @@ impl DetachedDecision {
     }
 
     pub(super) fn holder(&self) -> DetachedWork {
+        if self.2.load(Ordering::Acquire) {
+            return self.after_exit();
+        }
         self.get().unwrap_or(DetachedWork::Stop)
     }
 }

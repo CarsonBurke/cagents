@@ -52,7 +52,8 @@ fn a_footer_picker_opened_with_enter_takes_the_keyboard_and_gives_it_back() {
 
 /// The permission menu keeps the arrows and Tab to itself, so they reach its
 /// Make default too, between the last mode and Close, and Enter presses it.
-/// During a turn, which no mode can be chosen in, it is there all the same.
+/// During a turn, which only takes a mode that allows less, the arrows go
+/// through that one to it.
 #[test]
 fn the_arrows_reach_make_default_in_the_permission_menu() {
     for busy in [false, true] {
@@ -76,6 +77,13 @@ fn the_arrows_reach_make_default_in_the_permission_menu() {
             card_control_id(card, "chat-permission-mode-workspaceWrite")
         };
         assert_eq!(keyboard.focused(), Some(entered), "busy: {busy}");
+        if busy {
+            keyboard.press(Named::ArrowDown);
+            assert_eq!(
+                keyboard.focused(),
+                Some(card_control_id(card, "chat-permission-mode-readOnly")),
+            );
+        }
         keyboard.press(Named::ArrowDown);
         assert_eq!(keyboard.focused(), Some(make_default.clone()));
         let (pressed, _) = keyboard.deliver(Named::Enter);

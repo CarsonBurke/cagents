@@ -2264,6 +2264,15 @@ fn answer_wire_request(
         ensure_request_open(host, &request)?;
         ensure_startup_recovery_request(host, &request)
     })?;
+    if let ClientRequest::ChatCommand { chat_id, command }
+    | ClientRequest::ChatDeliver {
+        chat_id, command, ..
+    } = &request
+        && (command.gives_work() || matches!(command, crate::chat::Command::SendQueuedNow))
+    {
+        // Before the gate, so that no other chat waits for one that starts.
+        super::agent_execution::continuation::started(host, *chat_id);
+    }
     let gate = control_gate(host);
     if let ClientRequest::DeviceOperation {
         operation: crate::device_service::Operation::RemoveMergedWorktree { .. },

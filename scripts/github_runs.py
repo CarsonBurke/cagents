@@ -37,10 +37,15 @@ A Rust run's lanes end up to half an hour apart, so `under_way` has, by ID, thos
 that go on, with what their failed jobs `said` so far. That stands beside what
 WORKFLOWS last said until the run or a later one is judged, and clears nothing.
 
+GitHub starts some workflows by itself each day, or leaves one out without a word.
+`read` starts one that is an hour late. `daily` has the last time each was due that
+its run `came` for, and when starting one was last `tried`.
+
 One request lists every workflow's runs, conditionally, so that an unchanged
 answer costs no quota. Only a failed run is asked for its jobs and their logs,
 and a Rust run that goes on for its jobs, as conditionally.
 """
+import calendar
 import collections
 import contextlib
 import json
@@ -91,6 +96,11 @@ LIMITED = 10 * 60
 LONGEST_WAIT = 2 * 60 * 60
 # How long nothing may be known of main before that is itself reported.
 QUIET = 4 * 60 * 60
+# When GitHub is to start a workflow each day, in UTC, as the workflow has it.
+DAILY = re.compile(r'^ *- cron: "(\d+) (\d+) \* \* \*"$', re.MULTILINE)
+DAY = 24 * 60 * 60
+# How late GitHub may be with it, and how long to wait before trying again to start it.
+LATE = 60 * 60
 TIMEOUT = 60
 COMMITS_SHOWN = 30
 SUSPECTS_SHOWN = 5
@@ -704,6 +714,47 @@ def standing(known, noted):
     return stands
 
 
+def created_since(repository, runs, path, moment):
+    """Whether one of RUNS is of main's own workflow at PATH, and from MOMENT or later."""
+    return any(calendar.timegm(time.strptime(run["created_at"], "%Y-%m-%dT%H:%M:%SZ")) >= moment for run in on_main(repository, runs, path))
+
+
+def start_missed(checkout, repository, runs, daily, keep):
+    """Starts each of main's daily workflows that GitHub hasn't LATE after its time, calling KEEP
+    before it asks for anything. DAILY is what is known of their runs, and RUNS main's newest ones."""
+    now = int(time.time())
+    for path in [path for path, events in EVENTS.items() if "schedule" in events]:
+        workflow = subprocess.run(["git", "-C", str(checkout), "show", f"origin/main:{path}"],
+                                  capture_output=True, text=True, errors="replace").stdout
+        if not (at := DAILY.search(workflow)):
+            continue
+        # The last time it was due, unless that is less than LATE ago.
+        due_at = now - LATE - (now - LATE - (int(at[2]) * 60 + int(at[1])) * 60) % DAY
+        said = daily.setdefault(path, {})
+        # Not one due earlier or later: a clock that was ahead may have saved a time that has yet to come.
+        if said.get("came") == due_at:
+            continue
+        if not created_since(repository, runs, path, due_at):
+            if now < said.get("tried", 0) + LATE <= now + LONGEST_WAIT:
+                continue
+            said["tried"] = now
+            keep()
+            workflow = f"repos/{repository}/actions/workflows/{path.rpartition('/')[2]}"
+            try:
+                # Its last run may have left the list of main's newest.
+                if not created_since(repository, fetch(f"{workflow}/runs?branch=main&per_page=20")["workflow_runs"], path, due_at):
+                    status, _, body = ask(f"{workflow}/dispatches", "--method", "POST", "-f", "ref=main")
+                    if status != 204:
+                        raise Refused(f"HTTP {status} {body[:LINE_CHARACTERS]}")
+                    print(f"main-build-sentinel: {WORKFLOWS[path]} started, as GitHub had not", file=sys.stderr, flush=True)
+            except Refused as error:
+                if error.retry_at:
+                    raise
+                print(f"main-build-sentinel: {WORKFLOWS[path]} could not be started: {error}", file=sys.stderr, flush=True)
+                continue
+        said["came"] = due_at
+
+
 def quiet(checkout, directory):
     """What has gone unsaid of main for QUIET, or None: GitHub did not answer, or
     no Rust run has ended since main went on."""
@@ -756,6 +807,7 @@ def read(checkout, directory, repository, not_before=0):
     # Saved first, so that it also bounds restarts.
     state["again"] = now + INTERVAL
     keep()
+    runs = []
     try:
         status, headers, body = ask(f"repos/{repository}/actions/runs?branch=main&per_page=100",
                                     *unless_still(state.get("etag")))
@@ -788,6 +840,8 @@ def read(checkout, directory, repository, not_before=0):
         state.pop("error", None)
         keep()
         read_under_way(checkout, repository, known, under_way, keep)
+        start_missed(checkout, repository, runs, state.setdefault("daily", {}), keep)
+        keep()
     except Refused as error:
         state["again"] = max(state["again"], error.retry_at)
         state.setdefault("error", str(error))

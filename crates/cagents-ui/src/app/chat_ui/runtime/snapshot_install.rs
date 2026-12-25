@@ -781,6 +781,39 @@ impl Runtime {
             self.unplaced_failures.retain(|notice| notice != previous);
         }
         if snapshot.error != self.snapshot.error
+            && let Some(previous) = &self.snapshot.error
+        {
+            // That the permission mode is still to come is true only while the
+            // chat says so, so its note keeps only what the provider reported.
+            let reported = chat::failure::without_mode_notice(previous);
+            let waited = reported != Some(previous.as_str());
+            // As it begins to wait, one note says both.
+            let begins = !waited
+                && snapshot.error.as_deref().is_some_and(|error| {
+                    error != previous && chat::failure::without_mode_notice(error) == reported
+                });
+            if waited || begins {
+                let stays = reported.filter(|_| waited);
+                if let Some(index) = self
+                    .failures
+                    .iter()
+                    .rposition(|note| note.text == *previous)
+                {
+                    match stays {
+                        Some(reported) => self.failures[index].text = reported.to_owned(),
+                        None => drop(self.failures.remove(index)),
+                    }
+                }
+                let mut unplaced = self.unplaced_failures.iter();
+                if let Some(index) = unplaced.position(|notice| notice == previous) {
+                    match stays {
+                        Some(reported) => self.unplaced_failures[index] = reported.to_owned(),
+                        None => drop(self.unplaced_failures.remove(index)),
+                    }
+                }
+            }
+        }
+        if snapshot.error != self.snapshot.error
             && let Some(error) = &snapshot.error
         {
             if snapshot.has_later {

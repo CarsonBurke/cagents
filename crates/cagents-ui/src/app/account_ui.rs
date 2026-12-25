@@ -2356,7 +2356,7 @@ pub enum Action {
         program: Result<(PathBuf, Option<std::ffi::OsString>), String>,
     },
     /// The registry was read again, as another window may have changed it.
-    RegistryLoaded(Result<Registry, String>),
+    RegistryLoaded(Result<Box<Registry>, String>),
     /// A change this window made to the registry was written, or was not.
     Saved {
         origin: RegistrySaveOrigin,

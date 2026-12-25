@@ -33,10 +33,12 @@ account has no name and no plan limits. With
 CODEX_HOME/fixture-rollouts present, starting the thread writes a minimal
 rollout for it under CODEX_HOME/sessions, as Codex keeps one; a peer asked to
 resume a thread it doesn't know adopts it when its own home has that rollout,
-as after an account switch copied it there. The home that played the thread
-also keeps its last finished turn beside the rollout, which the peer that next
-resumes the thread there replays, as Codex replays a rollout: a conversation
-whose server died with its daemon comes back with what it had said. With
+as after an account switch copied it there. Without one the thread was never
+used, and the resume, a read and its goal are refused in Codex's own words. The
+home that played the thread also keeps its last finished turn beside the
+rollout, which the peer that next resumes the thread there replays, as Codex
+replays a rollout: a conversation whose server died with its daemon comes back
+with what it had said. With
 CODEX_HOME/fixture-thread-history also present, it keeps and serves the
 thread's every finished turn, newest first, rather than only the last. Each
 finished turn is also appended to that rollout as Codex records it: the
@@ -84,7 +86,23 @@ agent mid-task, such as a test run still going.
 CODEX_HOME/fixture-permissions.json may hold the "approvalPolicy" and
 "sandbox" a started or resumed thread reports, such as on-request with
 {"type": "dangerFullAccess"}, instead of on-request in a read-only sandbox.
-A choice made since with thread/settings/update is reported instead of either.
+A choice made since with thread/settings/update, or named by a resume, is
+reported instead of either, by later servers too with
+CODEX_HOME/fixture-rollouts, unless the file's "forgetsPermissions" is true:
+only the server that took the choice has it then. A resume that names an
+approvalPolicy or sandbox gets that, unless the file's "ignoresResume" is true.
+A workspace-write sandbox takes what it allows from the resume's
+config.sandbox_workspace_write, and what that leaves out from the file's own
+"sandbox_workspace_write", as from the account's config.toml. As Codex does, a
+resume that has any of those settings but names no sandbox gives up the one the
+thread was saved with for the one config.toml names, or read-only. With
+CODEX_HOME/fixture-forgets-sandbox present, every resume that names none does,
+as in Codex 0.157.1.
+A mode set with thread/settings/update that names "permissions" instead of a
+sandbox puts the thread in that profile, a workspace-write sandbox with the
+account's own rules. Either setting may also be set alone, and the other stays.
+CODEX_HOME/fixture-mode-updates may say that the server leaves each of those
+"unanswered", or that it has them "refused". Neither changes the mode.
 Optional "tokenUsage" publishes the turn's prompt and context counts in the
 app-server's thread/tokenUsage/updated notification.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
@@ -118,6 +136,15 @@ thread/goal/set, get and clear, as Codex does; without it those calls are
 unknown, as to an older Codex. A thread idle with an active goal starts its
 next turn by itself, after an interrupt too, and GOAL_TURNS finished turns
 complete the goal. Resuming the thread reports the goal, or that there is none.
+A new server answers these calls for a saved thread before it is resumed, and
+starts no turn for its goal until then.
+With CODEX_HOME/fixture-goal-audit present, each thread/goal/set, thread/resume
+and thread/settings/update appends its name there, with the status, sandbox or
+profile that it asks for.
+With CODEX_HOME/fixture-queue.json present, an array, thread/queue/add and
+delete change it and thread/queue/list reads it. As Codex does, a server that
+resumes a thread runs what is still queued: that is moved to
+CODEX_HOME/fixture-queue-ran.json.
 A thread/settings/update of the model and effort alone is taken for the turns
 after the running one, and reported when it changes them; null keeps what is set.
 """
@@ -158,6 +185,9 @@ _spec.loader.exec_module(transport)
 PAUSE = float(os.environ.get("CAGENTS_TOOL_ROWS_PAUSE", "6"))
 # The turns a goal takes, few enough that no scene is left running.
 GOAL_TURNS = 2
+# Codex's sandboxes, as a configuration spells them and as its app server does.
+SANDBOXES = {"read-only": "readOnly", "workspace-write": "workspaceWrite",
+             "danger-full-access": "dangerFullAccess"}
 # Codex refuses a method it doesn't know by naming each one it does, some
 # kilobytes of them.
 KNOWN_METHODS = ", ".join(f"`fixture/method/{index}`" for index in range(200))
@@ -452,6 +482,28 @@ def fail_handoff_on_close(codex_home, thread):
         history.write('{"fixture_conflict":true}\n')
 
 
+def workspace_sandbox(allowed):
+    """The sandbox Codex reports for `allowed`, a sandbox_workspace_write table."""
+    return {"type": "workspaceWrite", "writableRoots": allowed.get("writable_roots", []),
+            "networkAccess": allowed.get("network_access", False),
+            "excludeTmpdirEnvVar": allowed.get("exclude_tmpdir_env_var", False),
+            "excludeSlashTmp": allowed.get("exclude_slash_tmp", False)}
+
+
+def resumed_sandbox(params, configured):
+    """The sandbox a thread/resume names, with what its config leaves out from
+    `configured`, the account's own table."""
+    kind = SANDBOXES[params["sandbox"]]
+    if kind != "workspaceWrite":
+        return {"type": kind}
+    return workspace_sandbox({**configured, **params.get("config", {}).get("sandbox_workspace_write", {})})
+
+
+def forgets_permissions(codex_home):
+    path = Path(codex_home) / "fixture-permissions.json"
+    return path.is_file() and json.loads(path.read_text()).get("forgetsPermissions", False)
+
+
 def saved_state_path(codex_home, thread):
     path = rollout(codex_home, thread)
     return path and path.with_name(f"turn-{thread}.json")
@@ -481,6 +533,8 @@ def saved_state(codex_home, thread):
         if state.get(turn) and state[turn]["status"] == "inProgress":
             state[turn]["status"] = "interrupted"
     state["interrupting"] = []
+    if forgets_permissions(codex_home):
+        state["permissions"] = {}
     return state
 
 
@@ -527,6 +581,8 @@ class Scenario:
         # has finished and the one it began last.
         self.goal = None
         self.goal_turns = 0
+        # A saved thread whose goal was asked for before the thread is resumed.
+        self.unresumed = False
         self.goal_turn = None
         self._generation = 0
         self._generations = {}
@@ -1032,7 +1088,14 @@ class Scenario:
         ) if large_listing else None
         settled = (Path(codex_home) / "fixture-many-settled-children").is_file()
         settled_reply = self._many_settled(method, params) if settled else None
+        goal_audit = Path(codex_home) / "fixture-goal-audit"
+        if method in ("thread/goal/set", "thread/resume", "thread/settings/update") and goal_audit.is_file():
+            asked = params.get("status") or params.get("permissions") \
+                or params.get("sandboxPolicy", {}).get("type", "")
+            with open_fixture_write("CODEX_HOME", goal_audit, "a") as audit:
+                audit.write(f"{method} {asked}".strip() + "\n")
         idle_goal = Path(codex_home) / "fixture-idle-goal.json"
+        queue = Path(codex_home) / "fixture-queue.json"
         if method == "initialize":
             user_agent = "cagents-offline-tool-rows"
             if (Path(codex_home) / "fixture-command-pid").is_file():
@@ -1071,7 +1134,9 @@ class Scenario:
                     self.thread, self.latest, self.earlier = thread, None, []
             nested = thread == self.grandchild and (Path(codex_home) / "fixture-nested-child").is_file()
             if thread not in self._threads() and not nested:
-                return [{"id": identifier, "error": {"code": -32602, "message": "Unknown fixture thread"}}]
+                # As Codex answers for a thread that never got a message.
+                return [{"id": identifier, "error": {"code": -32600, "message":
+                         f"no rollout found for thread id {thread}"}}]
             parent = self._metadata(thread)["parentThreadId"]
             if parent == self.child and parent not in self.loaded:
                 return [{"id": identifier, "error": {"code": -32600, "message":
@@ -1112,15 +1177,43 @@ class Scenario:
                 chosen = json.loads(permissions.read_text())
                 result["approvalPolicy"] = chosen["approvalPolicy"]
                 result["sandbox"] = chosen["sandbox"]
+            else:
+                chosen = {}
             result.update(copy.deepcopy(self.permissions))
+            if method == "thread/resume" and not chosen.get("ignoresResume"):
+                named = {setting: params[setting] for setting in ("approvalPolicy", "approvalsReviewer")
+                         if setting in params}
+                sandbox = params.get("sandbox")
+                if sandbox is None and (
+                        (Path(codex_home) / "fixture-forgets-sandbox").is_file()
+                        or any(key.split(".")[0] == "sandbox_workspace_write"
+                               for key in params.get("config") or {})):
+                    sandbox = self.config(codex_home).get("sandbox_mode", "read-only")
+                if sandbox is not None:
+                    named["sandbox"] = resumed_sandbox({**params, "sandbox": sandbox},
+                                                       chosen.get("sandbox_workspace_write", {}))
+                    named["activePermissionProfile"] = None
+                if "permissions" in params:
+                    # A profile brings its own sandbox, here the workspace's.
+                    named["activePermissionProfile"] = {"id": params["permissions"], "extends": ":workspace"}
+                    named["sandbox"] = workspace_sandbox({})
+                result.update(copy.deepcopy(named))
+                if thread == self.thread:
+                    self.permissions.update(named)
             resume_audit = Path(codex_home) / "fixture-resume-audit"
             if method == "thread/resume" and resume_audit.is_file():
                 with open_fixture_write("CODEX_HOME", resume_audit, "a") as audit:
                     audit.write(thread + "\n")
+            if method == "thread/resume" and queue.is_file() and json.loads(queue.read_text()):
+                with atomic_fixture_write("CODEX_HOME", queue.with_name("fixture-queue-ran.json")) as output:
+                    output.write(queue.read_text())
+                with atomic_fixture_write("CODEX_HOME", queue) as output:
+                    output.write("[]")
             if method == "thread/start" and (Path(codex_home) / "fixture-rollouts").is_file():
                 write_rollout(codex_home, self.thread, params.get("cwd"))
             if method == "thread/resume" and thread == self.thread \
                     and (Path(codex_home) / "fixture-goals").is_file():
+                self.unresumed = False
                 after.append(self._goal_report())
         elif method in ("thread/goal/set", "thread/goal/get", "thread/goal/clear") \
                 and (Path(codex_home) / "fixture-goals").is_file():
@@ -1135,27 +1228,64 @@ class Scenario:
                     "threadId": self.thread,
                     "threadSettings": {"model": self.model, "effort": self.reasoning}}}]
         elif method == "thread/settings/update" \
-                and params.keys() == {"threadId", "approvalPolicy", "sandboxPolicy"}:
-            self.permissions = {"approvalPolicy": params["approvalPolicy"],
-                                "sandbox": params["sandboxPolicy"]}
+                and ({"threadId"} < params.keys() <= {"threadId", "approvalPolicy", "sandboxPolicy"}
+                     or params.keys() == {"threadId", "approvalPolicy", "permissions"}):
+            updates = Path(codex_home) / "fixture-mode-updates"
+            fault = updates.read_text().strip() if updates.is_file() else ""
+            if fault == "unanswered":
+                return []
+            if fault == "refused":
+                return [{"id": identifier, "error": {
+                    "code": -32600, "message": "Fixture Codex refuses this permission mode"}}]
+            if fault:
+                raise ValueError('fixture-mode-updates must be "unanswered" or "refused"')
+            # Either may be set alone, and the other stays.
+            if "approvalPolicy" in params:
+                self.permissions["approvalPolicy"] = params["approvalPolicy"]
+            if "permissions" in params:
+                self.permissions["sandbox"] = workspace_sandbox({})
+                self.permissions["activePermissionProfile"] = {"id": params["permissions"]}
+            elif "sandboxPolicy" in params:
+                sandbox = params["sandboxPolicy"]
+                if sandbox["type"] == "workspaceWrite":
+                    sandbox = {**workspace_sandbox({}), **sandbox}
+                self.permissions["sandbox"] = sandbox
+                self.permissions["activePermissionProfile"] = None
+            if (Path(codex_home) / "fixture-rollouts").is_file():
+                save_state(codex_home, self.state())
+            permissions = Path(codex_home) / "fixture-permissions.json"
+            current = {"approvalPolicy": "on-request", "sandbox": {"type": "readOnly"},
+                       **(json.loads(permissions.read_text()) if permissions.is_file() else {}),
+                       **copy.deepcopy(self.permissions)}
             result = {}
             after = [{"method": "thread/settings/updated", "params": {
                 "threadId": params["threadId"], "threadSettings": {
-                    "approvalPolicy": params["approvalPolicy"], "sandboxPolicy": params["sandboxPolicy"],
+                    "approvalPolicy": current["approvalPolicy"], "sandboxPolicy": current["sandbox"],
+                    "activePermissionProfile": current.get("activePermissionProfile"),
                     "model": self.model, "effort": self.reasoning}}}]
         elif method == "thread/goal/get" and idle_goal.is_file():
-            if params.get("threadId") != self.thread:
-                return [{"id": identifier, "error": {"code": -32602, "message": "Unknown fixture thread"}}]
+            # Codex also answers for a saved thread that it hasn't loaded.
+            asked = params.get("threadId")
+            if asked != self.thread and (asked is None or rollout(codex_home, asked) is None):
+                return [{"id": identifier, "error": {"code": -32600, "message": f"thread not found: {asked}"}}]
             result = {"goal": json.loads(idle_goal.read_text())}
         elif method == "thread/read":
-            result = {"thread": self.metadata(params["threadId"])}
+            thread = params["threadId"]
+            if thread not in (*self._threads(), self.grandchild) and rollout(codex_home, thread) is None:
+                return [{"id": identifier, "error": {"code": -32600, "message": f"thread not loaded: {thread}"}}]
+            result = {"thread": self.metadata(thread)}
         elif method == "model/list":
             result = self.models(codex_home)
         elif method == "config/read":
             # Like Codex: the configured model and effort, which model/list's
             # isDefault ignores.
             config = self.config(codex_home)
-            result = {"config": {key: config.get(key) for key in ("model", "model_reasoning_effort")}}
+            read = {key: config.get(key)
+                    for key in ("model", "model_reasoning_effort", "default_permissions")}
+            result = {"config": read}
+            if params.get("includeLayers"):
+                # The home's config.toml is the only layer here.
+                result["layers"] = [{"config": config, "disabledReason": None}]
         elif method == "thread/list" and self.v2:
             # Newest first, each once its turn has started.
             result = {"data": [self._metadata(thread) for thread in (self.second, self.child)
@@ -1186,6 +1316,20 @@ class Scenario:
             after = [{"method": "thread/prediction/updated", "params": {
                 "threadId": params["threadId"], "sourceTurnId": params["sourceTurnId"],
                 "result": {"type": "completed", "text": None}}}]
+        elif method in ("thread/queue/add", "thread/queue/delete", "thread/queue/list") and queue.is_file():
+            queued = json.loads(queue.read_text())
+            if method == "thread/queue/list":
+                result = {"data": queued, "nextCursor": None}
+            else:
+                if method == "thread/queue/add":
+                    entry = {"id": str(uuid.uuid4()), "input": params["input"],
+                             "clientUserMessageId": params.get("clientUserMessageId")}
+                    result, left = {"queuedSubmission": entry}, [*queued, entry]
+                else:
+                    left = [entry for entry in queued if entry["id"] != params["queuedSubmissionId"]]
+                    result = {"deleted": len(left) < len(queued)}
+                with atomic_fixture_write("CODEX_HOME", queue) as output:
+                    output.write(json.dumps(left))
         elif method in ("skills/list", "thread/queue/list"):
             result = {"data": [], "nextCursor": None}
         elif method == "account/read":
@@ -1362,7 +1506,7 @@ class Scenario:
                                  "params": {"threadId": thread, "requestId": self.asking[0]}})
                 self.asking = None
             result = {}
-        elif method == "thread/unsubscribe":
+        elif method in ("thread/unsubscribe", "thread/archive", "thread/unarchive"):
             result = {}
         else:
             return [{"id": identifier, "error": {"code": -32600, "message": (
@@ -1382,7 +1526,11 @@ class Scenario:
         def refused(message):
             return [{"id": identifier, "error": {"code": -32600, "message": message}}]
         if params.get("threadId") != self.thread:
-            return refused("Unknown fixture thread")
+            saved = saved_state(self.home, params.get("threadId"))
+            if saved is None:
+                return refused("Unknown fixture thread")
+            self._restore(saved)
+            self.unresumed = True
         before = self.goal
         if method == "thread/goal/get":
             return [{"id": identifier, "result": {"goal": copy.deepcopy(before)}}]
@@ -1416,7 +1564,7 @@ class Scenario:
         starts one whatever ended the turn before it."""
         with self._changed:
             active = self.goal is not None and self.goal["status"] == "active"
-            if not active or self.latest and self.latest["status"] == "inProgress":
+            if not active or self.unresumed or self.latest and self.latest["status"] == "inProgress":
                 return []
             if self.goal_turn is not None and self.latest["id"] == self.goal_turn:
                 ended = self.latest["status"]

@@ -258,9 +258,10 @@ Acceptance and its dispatch claim commit to the daemon's SQLite registry with `s
 
 An agent that was cut off in the middle of a turn, because the daemon or the
 computer stopped, goes on by itself once cagents runs again, as the same run.
-cagents reopens its conversation with the permission mode it had, tells it that
-it was cut off, and asks it to find out what it had already done before it does
-anything again. Prompts queued behind the run still follow it.
+cagents reopens its conversation with the permission mode it had, or a narrower
+one you chose since, even if the provider hadn't confirmed it. It tells the
+agent that it was cut off, and asks it to find out what it had already done
+before it does anything again. Prompts queued behind the run still follow it.
 
 cagents never prompts an idle or finished agent, or a chat of your own, by
 itself. Only a run that was handed over with `cagents agent` or an automation

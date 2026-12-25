@@ -239,6 +239,7 @@ impl Cagents {
             .as_ref()
             .map(|close| close.card);
         let holds_keyboard = self.card_holds_keyboard(card);
+        let measures = action.measures_comments();
         let task = match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => runtime
                 .update(action)
@@ -262,10 +263,10 @@ impl Cagents {
                     .map(cosmic::Action::App);
                 // Someone typing in another pane, a web page included, goes
                 // on there.
-                if holds_keyboard {
-                    Task::batch([updated, read])
-                } else {
-                    updated
+                match (holds_keyboard, measures) {
+                    (true, true) => updated.chain(read),
+                    (true, false) => Task::batch([updated, read]),
+                    (false, _) => updated,
                 }
             }
             _ => Task::none(),

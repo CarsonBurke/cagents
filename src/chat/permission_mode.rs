@@ -2,6 +2,7 @@
 //! every client says it: the desktop's pickers and the phone's.
 
 use crate::agent::Provider;
+use crate::agent_execution::permission::allows_no_more;
 
 /// The mode that has the agent explore and plan before it changes anything.
 pub const PLAN: &str = "plan";
@@ -113,18 +114,81 @@ pub fn spec_takes(provider: Provider, mode: &str) -> bool {
         .is_ok()
 }
 
-/// Whether `provider` takes a change of permission mode only between turns:
-/// Codex applies one to an idle thread alone.
+/// Whether a turn of `provider` keeps the permission mode it began in, so that
+/// one chosen meanwhile counts from the next.
 pub fn changes_between_turns(provider: Provider) -> bool {
     provider == Provider::Codex
 }
 
-/// Why a permission mode chosen during a turn waits, for a provider that
-/// [`changes_between_turns`].
-pub fn between_turns_refusal(provider: Provider) -> String {
+/// Why `mode` can't be chosen during the turn `snapshot` shows. A provider that
+/// [`changes_between_turns`] takes one for the next turn only where that allows
+/// less, and none while it compacts.
+pub fn turn_refusal(provider: Provider, mode: &str, snapshot: &super::Snapshot) -> Option<String> {
+    if !changes_between_turns(provider) {
+        return None;
+    }
+    let now = snapshot.permission_mode.as_deref();
+    let Some(now) = now.filter(|_| !snapshot.compacting) else {
+        return Some(between_turns(provider));
+    };
+    let label = label(provider, mode);
+    if mode == now {
+        // It can be chosen again in place of the one that was to follow.
+        return snapshot
+            .next_permission_mode
+            .is_none()
+            .then(|| format!("This turn already has {label}."));
+    }
+    allows_no_more(provider, mode, now).then(|| {
+        format!(
+            "{label} allows more than this turn does. Choose it once the turn ends, or stop the turn first."
+        )
+    })
+}
+
+/// What the modes that `snapshot`'s turn doesn't take have in common, where
+/// there are any among those offered.
+pub fn turn_limits(provider: Provider, snapshot: &super::Snapshot) -> Option<String> {
+    let now = snapshot.permission_mode.as_deref();
+    let mut refused = snapshot
+        .capabilities
+        .permission_modes
+        .iter()
+        .filter(|mode| Some(mode.as_str()) != now)
+        .filter_map(|mode| turn_refusal(provider, mode, snapshot));
+    let refused = refused.next()?;
+    Some(if now.is_none() || snapshot.compacting {
+        refused
+    } else {
+        "Permissions that allow more can be chosen once this turn ends.".into()
+    })
+}
+
+fn between_turns(provider: Provider) -> String {
     format!(
         "{} takes a permission change between turns. Choose it once this turn ends, or stop the turn first.",
         provider.label()
+    )
+}
+
+/// What a list of modes says of the one a turn keeps while another follows.
+pub const UNTIL_TURN_ENDS: &str = "In force until this turn ends";
+
+/// Says that the turn under way goes on in `now`.
+pub fn this_turn_keeps(provider: Provider, now: Option<&str>) -> String {
+    let now = now.map_or_else(
+        || own(provider).into(),
+        |now| std::borrow::Cow::Borrowed(label(provider, now)),
+    );
+    format!("This turn keeps {now}.")
+}
+
+/// Says that `next` counts only once the turn that runs in `now` is over.
+pub fn from_the_next_turn(provider: Provider, now: Option<&str>, next: &str) -> String {
+    format!(
+        "{} {} starts with the next one.",
+        this_turn_keeps(provider, now),
+        label(provider, next)
     )
 }
 

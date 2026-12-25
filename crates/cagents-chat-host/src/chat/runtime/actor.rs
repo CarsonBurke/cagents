@@ -1028,6 +1028,9 @@ impl Actor {
         while let Ok(request) = self.incoming.try_recv() {
             match request {
                 CommandRequest::Actor(command, reply) => {
+                    if command.chooses_mode() {
+                        self.mode_refused.store(true, Ordering::Release);
+                    }
                     let _effects = InputEffects(match &command {
                         ActorCommand::RetainedProvider { effects, .. } => Some(effects.clone()),
                         _ => None,
@@ -1179,6 +1182,9 @@ impl Actor {
             let effects = InputEffects(effects);
             let refuse = |error| reply.send(Err(Rejection::Refused(error)));
             if closing || self.stop.load(Ordering::Acquire) {
+                if command.chooses_mode() {
+                    self.mode_refused.store(true, Ordering::Release);
+                }
                 let _ = refuse("Chat is closing".into());
                 continue;
             }
@@ -1719,6 +1725,11 @@ impl Actor {
             // composer, not the conversation's error.
             let side_question = matches!(command, Command::SideQuestion(_));
             let was_selecting_first_model = self.adapter.first_model_pending();
+            if matches!(command, Command::SetPermissionMode { .. }) {
+                // Whoever asks reads only the answer to this.
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.refused_permission_mode = None;
+            }
             let prepared = if scoped_interrupt {
                 self.adapter.interrupt_interactive_turn()
             } else if let Some(subagents) = owner_interrupt {
@@ -2248,7 +2259,10 @@ impl Actor {
                  resumes from disk without its running turn"
             );
         }
+        // The holder keeps one conversation for good. One that was never used
+        // gets its thread, and with it another ID, only once it starts.
         if let Some(Some(thread)) = &identity
+            && self.adapter.thread_loaded()
             && let Some(holder) = &mut self.native_holder
             && let Some(identity) = self.adapter.server_identity()
             && let Some(version) = super::super::native_holder::codex_version(&identity.user_agent)
@@ -3419,6 +3433,16 @@ impl Actor {
                 .clone_from(&state.background_commands);
             state.background_commands.clone()
         });
+        let left_changed = state.left_to_do != self.published_left;
+        if left_changed {
+            self.published_left.clone_from(&state.left_to_do);
+        }
+        let fork = if state.fork_made == self.published_fork {
+            None
+        } else {
+            self.published_fork.clone_from(&state.fork_made);
+            state.fork_made.clone()
+        };
         let latest = state
             .observe_latest(observed_at())
             .then(|| state.latest.clone());
@@ -3454,6 +3478,12 @@ impl Actor {
         }
         if let Some(commands) = commands {
             (self.notify)(Update::BackgroundCommands(commands));
+        }
+        if left_changed {
+            (self.notify)(Update::LeftToDo);
+        }
+        if let Some(fork) = fork {
+            (self.notify)(Update::ForkMade(fork));
         }
         if let Some(latest) = latest {
             self.resident_dirty = true;

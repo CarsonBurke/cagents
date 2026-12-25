@@ -271,6 +271,10 @@ pub struct PreparedIdentity {
     resumed: bool,
     #[serde(default)]
     settings: ResumeSettings,
+    /// What the original adapter was [restricted](super::Adapter::restrict) to.
+    /// The helper builds its own adapter, which knows of it from here only.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    limits: serde_json::Map<String, Value>,
 }
 impl PreparedIdentity {
     fn resuming(launch: &Launch, settings: ResumeSettings) -> Result<Self, super::SetupError> {
@@ -282,6 +286,7 @@ impl PreparedIdentity {
             session_id,
             resumed: true,
             settings,
+            limits: serde_json::Map::new(),
         })
     }
     fn validate(&self, launch: &Launch) -> Result<(), String> {
@@ -312,6 +317,16 @@ pub struct ResumeSettings {
 impl ResumeSettings {
     pub(crate) fn is_empty(&self) -> bool {
         self.model.is_none() && self.permission_mode.is_none() && self.flags.is_empty()
+    }
+
+    pub fn permission_mode(&self) -> Option<&str> {
+        self.permission_mode.as_deref()
+    }
+
+    /// These with `mode` as the permission mode the next process opens in.
+    pub fn in_permission_mode(mut self, mode: String) -> Self {
+        self.permission_mode = Some(mode);
+        self
     }
 
     /// These with `limits` added to the lists they replace, which would
@@ -414,10 +429,14 @@ pub fn create_with_resume_settings(
 
 pub(crate) fn create_prepared(
     launch: &Launch,
-    identity: PreparedIdentity,
+    mut identity: PreparedIdentity,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     identity.validate(launch)?;
-    create_inner(launch, Some(identity), false, Reading::Whole).map_err(|error| error.to_string())
+    let limits = std::mem::take(&mut identity.limits);
+    let (spec, mut adapter) = create_inner(launch, Some(identity), false, Reading::Whole)
+        .map_err(|error| error.to_string())?;
+    adapter.restrict(&limits);
+    Ok((spec, adapter))
 }
 
 fn create_inner(
@@ -465,6 +484,7 @@ fn create_inner(
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         resumed: launch.session_id.is_some(),
         settings: ResumeSettings::default(),
+        limits: serde_json::Map::new(),
     });
     let session_id = identity.session_id.clone();
     let transcripts = match &transcript {

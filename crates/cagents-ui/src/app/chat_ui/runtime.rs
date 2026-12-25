@@ -3609,13 +3609,12 @@ impl Runtime {
         })
     }
 
-    pub(in crate::app) fn permission_change_waits_for_turn(&self) -> bool {
-        chat::permission_mode::changes_between_turns(self.session.launch.provider)
-            && self.turn_under_way()
-    }
-
-    pub(in crate::app) fn permission_change_turn_refusal(&self) -> String {
-        chat::permission_mode::between_turns_refusal(self.session.launch.provider)
+    /// Why the turn under way keeps `mode` from being chosen.
+    pub(in crate::app) fn permission_mode_refusal(&self, mode: &str) -> Option<String> {
+        let provider = self.session.launch.provider;
+        self.turn_under_way()
+            .then(|| chat::permission_mode::turn_refusal(provider, mode, &self.snapshot))
+            .flatten()
     }
 
     pub(in crate::app) fn draft_start_refusal(&self) -> Option<(SendRefusal, &'static str)> {

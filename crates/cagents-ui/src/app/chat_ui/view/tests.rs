@@ -8594,6 +8594,34 @@ fn a_draft_shows_one_send_in_place_of_stop() {
     );
 }
 
+/// A mode that waits for the turn under way never reads as the one that turn
+/// runs in.
+#[test]
+fn a_permission_mode_for_the_next_turn_says_so_in_the_footer() {
+    let (mut runtime, _handle) = furnished_runtime();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.next_permission_mode = Some("default".into());
+    // A narrow footer cuts off the end, so what it leaves says it too.
+    for width in [900.0, 320.0] {
+        let laid = lay_out(&runtime, width, None, &["chat-permission-picker"]);
+        let text = laid.footer_text.join(" | ");
+        assert!(text.contains("Next turn: Ask before edits"), "{text}");
+        let names = laid.footer_names.join(" | ");
+        assert!(
+            names.contains("Choose permissions, now Auto-accept edits, next turn Ask before edits"),
+            "{names}"
+        );
+    }
+
+    // With no turn left to wait for, it is the one that counts.
+    Arc::make_mut(&mut runtime.snapshot).busy = false;
+    let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
+    let text = laid.footer_text.join(" | ");
+    assert!(text.contains("Ask before edits"), "{text}");
+    assert!(!text.contains("Next turn"), "{text}");
+}
+
 #[test]
 fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
     let roles = ["chat-model-picker", "chat-permission-picker"];
@@ -18985,6 +19013,125 @@ fn the_effort_control_selects_a_level() {
     assert!(rows.windows(2).all(|pair| pair[0] == pair[1]), "{rows:?}");
     assert_eq!(effort_segment_label("xhigh"), "XHigh");
     assert_eq!(effort_segment_label("medium"), "Med");
+}
+
+/// An ACP catalog with a dozen reasoning levels, or a long provider-defined
+/// label, switches from narrow segments to full-width scrollable rows inside
+/// the picker width so every level stays readable and selectable.
+#[test]
+fn large_or_long_reasoning_catalog_uses_full_width_rows() {
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+
+    // 12 levels + Default (13 choices), including a long provider-defined label.
+    let levels: Vec<String> = (1..=11)
+        .map(|index| format!("Budget {index}"))
+        .chain([String::from("Extended deep analysis (32k budget)")])
+        .collect();
+    let dozen = chat::Model {
+        id: "acp-model".into(),
+        label: "ACP Model".into(),
+        reasoning: levels,
+    };
+    let mut control: Element<'_, Message> = widget::container(reasoning_control(
+        target,
+        &dozen,
+        Some("Budget 3"),
+        Some("Budget 2"),
+    ))
+    .width(design::MODEL_POPUP_WIDTH)
+    .into();
+    let target_id = card_control_id(target.card, "chat-reasoning-choice-1");
+    let (laid, messages) = PickerLayout::with_messages(&mut control, Some(&target_id));
+    assert_eq!(laid.description("Budget 2"), Some("Selected"));
+    assert_eq!(laid.description("Default (Budget 3)"), None);
+    assert!(
+        laid.names
+            .iter()
+            .any(|(name, _)| name == "Extended deep analysis (32k budget)"),
+        "{:?}",
+        laid.names
+    );
+    assert!(
+        messages.iter().any(|message| matches!(message,
+            Message::ChatUi(Action::Reasoning(actual, id, Some(effort)))
+                if *actual == target && id == "acp-model" && effort == "Budget 2")),
+        "{messages:?}"
+    );
+    // Every choice gets a full-width row on its own vertical slot (never < 22 px).
+    let choice_bounds: Vec<_> = std::iter::once(card_control_id(
+        target.card,
+        "chat-reasoning-choice-default",
+    ))
+    .chain(
+        (0..12)
+            .map(|index| card_control_id(target.card, &format!("chat-reasoning-choice-{index}"))),
+    )
+    .map(|id| {
+        laid.controls
+            .iter()
+            .find(|(found, _)| *found == id)
+            .unwrap_or_else(|| panic!("missing reasoning choice {id:?}"))
+            .1
+    })
+    .collect();
+    assert!(
+        choice_bounds.iter().all(|bounds| bounds.width >= 200.0),
+        "expected full-width rows, got {choice_bounds:?}"
+    );
+    assert!(
+        choice_bounds.windows(2).all(|pair| pair[1].y > pair[0].y),
+        "expected stacked rows, got {choice_bounds:?}"
+    );
+
+    // Even a small catalog switches to full-width rows when a label is too long
+    // for a horizontal segment.
+    let long_label = chat::Model {
+        id: "acp-long".into(),
+        label: "ACP Long".into(),
+        reasoning: ["Fast", "Extended reasoning budget"]
+            .map(str::to_owned)
+            .into(),
+    };
+    let mut control: Element<'_, Message> = widget::container(reasoning_control(
+        target,
+        &long_label,
+        None,
+        Some("Extended reasoning budget"),
+    ))
+    .width(design::MODEL_POPUP_WIDTH)
+    .into();
+    let long_id = card_control_id(target.card, "chat-reasoning-choice-1");
+    let (laid, messages) = PickerLayout::with_messages(&mut control, Some(&long_id));
+    assert_eq!(
+        laid.description("Extended reasoning budget"),
+        Some("Selected")
+    );
+    assert!(
+        messages.iter().any(|message| matches!(message,
+            Message::ChatUi(Action::Reasoning(actual, id, Some(effort)))
+                if *actual == target && id == "acp-long" && effort == "Extended reasoning budget")),
+        "{messages:?}"
+    );
+    let default_bounds = laid
+        .controls
+        .iter()
+        .find(|(found, _)| *found == card_control_id(target.card, "chat-reasoning-choice-default"))
+        .unwrap()
+        .1;
+    let long_bounds = laid
+        .controls
+        .iter()
+        .find(|(found, _)| *found == long_id)
+        .unwrap()
+        .1;
+    assert!(long_bounds.width >= 200.0, "{long_bounds:?}");
+    assert!(
+        long_bounds.y > default_bounds.y,
+        "{default_bounds:?} vs {long_bounds:?}"
+    );
 }
 
 /// The rail keeps the providers' own order whichever one the conversation

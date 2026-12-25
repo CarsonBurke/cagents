@@ -350,6 +350,9 @@ fn dispatch(
         Some(crate::device_service::project_trust::Request::CAPABILITY) => {
             project_trust::answer(host, client_id, frame, proof)
         }
+        Some(crate::device_service::project_trust::v1::Request::CAPABILITY) => {
+            project_trust::answer_v1(host, client_id, frame, proof)
+        }
         Some(PhoneWatching::CAPABILITY) => device::phone_watching(host, client_id, frame, proof),
         Some(PresentNotices::CAPABILITY) => {
             let offer = payload::<PresentNotices>(frame)?;

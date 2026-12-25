@@ -32,7 +32,10 @@ use std::{
 
 mod antigravity;
 mod json_lines;
+mod last_mode;
 mod muse;
+
+pub(super) use last_mode::last_mode;
 
 /// Provider history pages read for one reply before it stops with a cursor.
 const MAX_PAGES: usize = 4_096;
@@ -1070,6 +1073,32 @@ fn unidentified(provider: Provider) -> String {
     )
 }
 
+/// The file the provider of `launch` saves its conversation in.
+fn saved_path(launch: &Launch) -> Result<PathBuf, String> {
+    let id = launch.session_id.as_deref().unwrap_or_default();
+    let root = launch
+        .provider
+        .session_root(&launch.recipe)
+        .ok_or("Cannot locate the provider's history")?;
+    match launch.provider {
+        Provider::Claude => {
+            let cwd = launch
+                .recipe
+                .working_directory
+                .canonicalize()
+                .unwrap_or_else(|_| launch.recipe.working_directory.clone());
+            crate::agent::claude_transcript(&root, &cwd, id)
+        }
+        // An archived thread keeps its rollout outside the dated tree.
+        Provider::Codex => crate::agent::codex_rollout(&root, id)
+            .or_else(|error| crate::agent::codex_archived_rollout(&root, id).map_err(|_| error)),
+        Provider::Omp => Err("Reading an Omp conversation is not supported yet".into()),
+        Provider::Antigravity | Provider::Muse => {
+            Err("This provider's history is read from its event log".into())
+        }
+    }
+}
+
 impl Source {
     /// Heads the conversation as that of the agent just seen running it. The
     /// listing goes by the agent last observed, and one may have started since.
@@ -1081,31 +1110,7 @@ impl Source {
     }
 
     fn path(&self) -> Result<PathBuf, String> {
-        let id = self.launch.session_id.as_deref().unwrap_or_default();
-        let root = self
-            .launch
-            .provider
-            .session_root(&self.launch.recipe)
-            .ok_or("Cannot locate the provider's history")?;
-        match self.launch.provider {
-            Provider::Claude => {
-                let cwd = self
-                    .launch
-                    .recipe
-                    .working_directory
-                    .canonicalize()
-                    .unwrap_or_else(|_| self.launch.recipe.working_directory.clone());
-                crate::agent::claude_transcript(&root, &cwd, id)
-            }
-            // An archived thread keeps its rollout outside the dated tree.
-            Provider::Codex => crate::agent::codex_rollout(&root, id).or_else(|error| {
-                crate::agent::codex_archived_rollout(&root, id).map_err(|_| error)
-            }),
-            Provider::Omp => Err("Reading an Omp conversation is not supported yet".into()),
-            Provider::Antigravity | Provider::Muse => {
-                Err("This provider's history is read from its event log".into())
-            }
-        }
+        saved_path(&self.launch)
     }
 
     /// See [`turn`].

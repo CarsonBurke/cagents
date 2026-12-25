@@ -1480,7 +1480,7 @@ impl Cagents {
             }
             Action::Wake(target, wake) => return self.handle_chat_wake(target, wake),
             Action::SavedViewOpened(view, ready) => return self.saved_view_opened(view, &ready),
-            Action::PageWaited(start) => self.page_waited(start),
+            Action::PageWaited(start) => return self.page_waited(start),
             Action::SignIn(target, account) => return self.sign_in_chat(target, account),
             Action::ResumeAfterSignIn(target) => {
                 return self.resume_after_sign_in(target);
@@ -2174,18 +2174,34 @@ impl Cagents {
                 }
             }
             Action::Find(target, query) => return self.find_typed(target, query),
+            Action::FindInput(target, query) => return self.find_input(target, query),
+            Action::FindDebounced(target, epoch) => return self.find_debounced(target, epoch),
             // Pressing the Previous or Next button blurs the search field;
             // the keyboard goes back to it, so Enter keeps stepping through
             // matches instead of reaching the composer and sending the draft.
             Action::FindNext(target, back) => {
-                return Task::batch([
-                    self.find_step(target, back),
+                let focus =
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
-                        .map(cosmic::Action::App),
-                ]);
+                        .map(cosmic::Action::App);
+                if let Some(flushed) = self.flush_find_debounce(target) {
+                    return if back {
+                        Task::batch([flushed, self.find_step(target, true), focus])
+                    } else {
+                        Task::batch([flushed, focus])
+                    };
+                }
+                return Task::batch([self.find_step(target, back), focus]);
             }
-            Action::FindArrow(target, forward) => return self.find_arrow(target, forward),
-            Action::FindEnter(target) => return self.find_enter(target),
+            Action::FindArrow(target, forward) => {
+                let flushed = self.flush_find_debounce(target).unwrap_or_else(Task::none);
+                return Task::batch([flushed, self.find_arrow(target, forward)]);
+            }
+            Action::FindEnter(target) => {
+                if let Some(flushed) = self.flush_find_for_enter(target) {
+                    return flushed;
+                }
+                return self.find_enter(target);
+            }
             // The list is pressed with the pointer, and the keyboard stays in
             // the field for the same reason.
             Action::FindChoose(target, item) => {
@@ -2196,7 +2212,9 @@ impl Cagents {
                 ]);
             }
             Action::FindSteps(target) => {
+                let flushed = self.flush_find_debounce(target).unwrap_or_else(Task::none);
                 return Task::batch([
+                    flushed,
                     self.find_steps(target),
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
                         .map(cosmic::Action::App),
@@ -2214,15 +2232,21 @@ impl Cagents {
             // The button goes while it searches again, and the keyboard goes
             // to the field, as from the other buttons beside it.
             Action::FindRetry(target) => {
+                let search = self
+                    .flush_find_debounce(target)
+                    .unwrap_or_else(|| self.retry_find(target));
                 return Task::batch([
-                    self.retry_find(target),
+                    search,
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
                         .map(cosmic::Action::App),
                 ]);
             }
             Action::FindTryAgain(target) => {
+                let search = self
+                    .flush_find_debounce(target)
+                    .unwrap_or_else(|| self.try_whole_find_again(target));
                 return Task::batch([
-                    self.try_whole_find_again(target),
+                    search,
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
                         .map(cosmic::Action::App),
                 ]);

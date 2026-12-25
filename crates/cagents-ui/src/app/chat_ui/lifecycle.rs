@@ -1478,7 +1478,7 @@ impl Cagents {
             };
         let opening = self.open_chat(card, session, intent);
         if intent == chat::Intent::Start {
-            self.show_page_while_starting(card);
+            self.show_page_while_starting(card, saved_view::Connect::Asked);
         }
         opening
     }
@@ -3858,7 +3858,7 @@ impl Cagents {
         };
         let mode = snapshot
             .as_deref()
-            .and_then(|snapshot| snapshot.permission_mode.as_deref());
+            .and_then(|snapshot| snapshot.permission_mode_ahead());
         let launch = match local_return_launch(&session, mode) {
             Ok(launch) => launch,
             Err(error) => {

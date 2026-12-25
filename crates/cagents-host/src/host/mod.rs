@@ -3274,6 +3274,10 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             state.has_committed_upgrade(),
         )
     };
+    // The next daemon opens each with the permission mode it has now.
+    for (session, _, _) in &chats {
+        agent_execution::continuation::last_look(host, session.id);
+    }
     agent_execution::continuation::owe_ended_modes(host, &chats);
     if !upgrading && let Some(registry) = host.services().execution_registry() {
         registry
