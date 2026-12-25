@@ -127,6 +127,7 @@ fn add_no_builtin(db: &Connection, now_ms: u64) -> rusqlite::Result<()> {
 }
 
 /// Ends every run that isn't over, and what would have one go on.
+/// The permission mode a chat is still to get back stays: it has nothing go on.
 fn end_runs(tx: &Transaction<'_>, now_ms: u64) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE agent_runs SET state = 'interrupted', revision = revision + 1,
@@ -142,7 +143,6 @@ fn end_runs(tx: &Transaction<'_>, now_ms: u64) -> rusqlite::Result<()> {
          DELETE FROM agent_run_update_suspensions;
          DELETE FROM agent_run_update_forgone;
          DELETE FROM chat_limit_waits;
-         DELETE FROM chat_owed_modes;
          DELETE FROM chat_accounts_left;",
     )
 }
