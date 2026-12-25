@@ -308,6 +308,7 @@ impl LocalHandle {
             super::super::protocol::StoppedContinuity::default(),
         ));
         let stopped_mode_settled = Arc::new(AtomicBool::new(false));
+        let mode_refused = Arc::new(AtomicBool::new(false));
         let unanswered_mode = Arc::new(Mutex::new(None));
         let may_begin = Arc::new(AtomicBool::new(false));
         let server_gone = Arc::new(AtomicBool::new(false));
@@ -376,6 +377,7 @@ impl LocalHandle {
             exited_recovery_queue: exited_recovery_queue.clone(),
             stopped_continuity: stopped_continuity.clone(),
             stopped_mode_settled: stopped_mode_settled.clone(),
+            mode_refused: mode_refused.clone(),
             unanswered_mode: unanswered_mode.clone(),
             may_begin: may_begin.clone(),
             server_gone: server_gone.clone(),
@@ -425,6 +427,7 @@ impl LocalHandle {
             .spawn(move || {
                 let _owned_socket = owned_socket;
                 let mut actor = Actor {
+                    mode_refused,
                     restart: None,
                     launch_context: spec.execution.clone(),
                     launch_account_scope,
@@ -598,7 +601,7 @@ impl LocalHandle {
                 draining.store(true, Ordering::Release);
                 // Those it never took up certainly did nothing, so they are
                 // refused too: their senders may give them again.
-                let mode_refused = actor.refuse_queued(if cancelled {
+                actor.refuse_queued(if cancelled {
                     "Chat is closing"
                 } else {
                     PROCESS_ENDED
@@ -912,10 +915,8 @@ impl LocalHandle {
                 ) {
                     *stopped_continuity.lock().unwrap_or_else(|p| p.into_inner()) = continuity;
                 }
-                stopped_mode_settled.store(
-                    !mode_refused && actor.adapter.permission_mode_settled(),
-                    Ordering::Release,
-                );
+                stopped_mode_settled
+                    .store(actor.adapter.permission_mode_settled(), Ordering::Release);
                 *unanswered_mode.lock().unwrap_or_else(|p| p.into_inner()) =
                     actor.adapter.unanswered_permission_mode();
                 completed.store(native_closed && direct_closed, Ordering::Release);
@@ -1236,24 +1237,34 @@ impl LocalHandle {
         &self,
         command: ActorCommand,
     ) -> Result<delivery::Reply, Rejection> {
+        let chooses_mode = command.chooses_mode();
+        let refused = |reason: Rejection| {
+            if chooses_mode {
+                self.0.mode_refused.store(true, Ordering::Release);
+            }
+            reason
+        };
         if self.is_completed() || self.0.draining.load(Ordering::Acquire) {
-            return Err(Rejection::Refused(PROCESS_ENDED.into()));
+            return Err(refused(Rejection::Refused(PROCESS_ENDED.into())));
         }
         if self.0.stop.load(Ordering::Acquire) {
-            return Err(Rejection::Refused("Chat is closing".into()));
+            return Err(refused(Rejection::Refused("Chat is closing".into())));
         }
         let (reply, response) = crossbeam_channel::bounded(1);
         self.0
             .commands
             .try_send(CommandRequest::Actor(command, reply))
             .map_err(|error| {
-                let refusal = if error.is_full() {
-                    QueueRefusal::Full
+                if error.is_full() {
+                    Rejection::Refused(QueueRefusal::Full.into())
                 } else {
-                    QueueRefusal::Closed
-                };
-                Rejection::Refused(refusal.into())
+                    refused(Rejection::Refused(QueueRefusal::Closed.into()))
+                }
             })?;
+        // The worker may have emptied its queue just before this one came.
+        if chooses_mode && self.0.draining.load(Ordering::Acquire) {
+            self.0.mode_refused.store(true, Ordering::Release);
+        }
         self.wake();
         Ok(response)
     }
@@ -2113,7 +2124,11 @@ impl LocalHandle {
     }
 
     pub(super) fn stopped_mode_settled(&self) -> bool {
-        self.is_completed() && self.0.stopped_mode_settled.load(Ordering::Acquire)
+        // Read last, and here rather than as the actor ends: a mode can be
+        // refused until the chat is started again.
+        self.is_completed()
+            && self.0.stopped_mode_settled.load(Ordering::Acquire)
+            && !self.0.mode_refused.load(Ordering::Acquire)
     }
 
     pub(super) fn unanswered_permission_mode(&self) -> Option<String> {
