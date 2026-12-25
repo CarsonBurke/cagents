@@ -159,6 +159,9 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     /** What is being sent to each conversation, outliving its screens. Made before moves are followed, which it follows too. */
     internal val outgoing = OutgoingMessages()
 
+    /** What is being written to each conversation, one for all the screens that show it. */
+    internal val chatDrafts = OpenChatDrafts(viewModelScope) { computer, session, scope -> ChatDraft(outgoing, graph.drafts, computer, session, scope) }
+
     /** The messages that weren't sent or may not have been, also from before the app last ended. */
     internal val unconfirmed = UnconfirmedMessages(
         graph.sends,
@@ -742,6 +745,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             onStarted = ::followStart,
             keep = keep,
             onUsed = { agent, offered -> startedWith.write(settings.value.computerId, lastStart().then(agent, offered).encode()) },
+            about = target.about,
         )
     }
 
