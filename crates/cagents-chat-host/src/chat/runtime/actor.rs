@@ -2440,7 +2440,11 @@ impl Actor {
         }
         let step = self.adapter.prepare_queued_turn()?;
         self.pending_scheduled_turn = false;
-        self.project_queued_turn(step)
+        if matches!(step.held_prompt, Some(HeldPrompt::Turn(_))) {
+            self.project_queued_turn(step)
+        } else {
+            self.apply_step(step, None)
+        }
     }
 
     /// Starts a turn with messages from an adapter-held queue. Their transcript

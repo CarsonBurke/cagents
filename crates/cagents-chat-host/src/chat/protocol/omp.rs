@@ -1396,6 +1396,25 @@ impl Omp {
         step.events.push(self.queue_listing());
     }
 
+    fn capabilities(&self) -> chat::Capabilities {
+        chat::Capabilities {
+            steer: true,
+            queue: true,
+            queue_remove: true,
+            queue_start: true,
+            queue_holds: true,
+            attachments: true,
+            compact: true,
+            model_selection: true,
+            reasoning_selection: true,
+            permission_modes: Vec::new(),
+            skill_reach: chat::SkillReach::First,
+            interrupt_modes: vec!["immediate".into(), "wait".into()],
+            branch: true,
+            ..chat::Capabilities::default()
+        }
+    }
+
     fn reserve_queued_turn(&mut self) {
         self.queued_turn_reserved = true;
         self.activity.set_reserved(true);

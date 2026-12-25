@@ -67,13 +67,20 @@ impl Adapter for Omp {
             return Err("OMP has no reserved queued turn to prepare".into());
         }
         self.queued_turn_reserved = false;
-        if let Err(error) = self.fence_previous_outcome() {
+        let mut step = Step::default();
+        if let Err(message) = self.fence_previous_outcome() {
             self.activity.set_reserved(false);
             self.queue_held = true;
-            return Err(error);
+            step.events.push(Event::Error {
+                message,
+                fatal: false,
+            });
+            step.events.push(Event::Capabilities(self.capabilities()));
+            step.events.push(self.queue_listing());
+            step.events.push(self.activity_status());
+            return Ok(step);
         }
         let queued = self.queued.pop_front().expect("checked non-empty");
-        let mut step = Step::default();
         self.begin_held_queued_turn(queued, &mut step);
         Ok(step)
     }
@@ -1131,22 +1138,7 @@ impl Adapter for Omp {
                                 detail: "Loading conversation".into(),
                             }
                         });
-                        step.events.push(Event::Capabilities(chat::Capabilities {
-                            steer: true,
-                            queue: true,
-                            queue_remove: true,
-                            queue_start: true,
-                            queue_holds: true,
-                            attachments: true,
-                            compact: true,
-                            model_selection: true,
-                            reasoning_selection: true,
-                            permission_modes: Vec::new(),
-                            skill_reach: chat::SkillReach::First,
-                            interrupt_modes: vec!["immediate".into(), "wait".into()],
-                            branch: true,
-                            ..chat::Capabilities::default()
-                        }));
+                        step.events.push(Event::Capabilities(self.capabilities()));
                         self.active_model = model_id(&data["model"]).map(|id| chat::ActiveModel {
                             label: data["model"]["name"].as_str().unwrap_or(&id).to_owned(),
                             id,

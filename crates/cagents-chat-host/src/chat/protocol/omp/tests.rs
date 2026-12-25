@@ -11105,3 +11105,79 @@ fn omp_prompt_queued_while_pre_start_direct_prompt_stops_stays_held_on_resolutio
         } if detail == "Ready"
     )));
 }
+
+#[test]
+fn prepare_queued_turn_holds_queue_and_keeps_chat_open_when_outcome_fence_fails() {
+    const SESSION: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let root = directory.path().join("outcomes");
+    std::fs::write(&root, b"not a directory").unwrap();
+
+    let mut adapter = Omp {
+        ready: true,
+        started: true,
+        session_id: Some(SESSION.into()),
+        saved_outcome: Some(saved_outcome::SavedOutcome::new(root.clone(), false)),
+        ..Omp::default()
+    };
+    adapter.receive(json!({"type": "agent_start"})).unwrap();
+    let queued = queue_prompt(&mut adapter, "Follow up after save failure");
+    assert!(queued.writes.is_empty() && queued.prompt_queued);
+
+    let message = json!({
+        "role": "assistant",
+        "timestamp": 1,
+        "content": [{"type": "text", "text": "Done."}],
+        "stopReason": "stop"
+    });
+    adapter
+        .receive(json!({"type": "message_end", "message": message}))
+        .unwrap();
+    adapter
+        .receive(json!({"type": "agent_end", "isTerminal": true, "messages": [message]}))
+        .unwrap();
+    assert!(adapter.queued_turn_pending());
+    assert!(!adapter.queue_held);
+
+    let held = adapter.prepare_queued_turn().unwrap();
+    assert!(held.held_prompt.is_none());
+    assert!(held.writes.is_empty());
+    assert!(adapter.queue_held);
+    assert!(!adapter.queued_turn_pending());
+    assert!(!adapter.activity.is_busy());
+    assert_eq!(adapter.queued.len(), 1);
+    assert_eq!(
+        adapter.queued[0].input.preview.text,
+        "Follow up after save failure"
+    );
+    assert!(held.events.iter().any(|event| matches!(
+        event,
+        Event::Error { message, fatal: false }
+            if message.contains("Could not save the previous Oh My Pi turn state")
+    )));
+    assert!(held.events.iter().any(|event| matches!(
+        event,
+        Event::Capabilities(caps) if caps.queue_holds && caps.queue_start && caps.queue_remove
+    )));
+    assert!(held.events.iter().any(|event| matches!(
+        event,
+        Event::QueueChanged(messages)
+            if messages.len() == 1 && messages[0].text == "Follow up after save failure"
+    )));
+    assert!(held.events.iter().any(|event| matches!(
+        event,
+        Event::Status {
+            busy: false,
+            detail
+        } if detail == "Ready"
+    )));
+
+    std::fs::remove_file(&root).unwrap();
+    let sent = adapter.command(Command::SendQueuedNow).unwrap();
+    assert!(!adapter.queue_held);
+    assert!(adapter.queued.is_empty());
+    assert!(matches!(sent.held_prompt, Some(HeldPrompt::Turn(_))));
+    assert_eq!(sent.writes.len(), 1);
+    assert_eq!(sent.writes[0]["type"], "prompt");
+    assert_eq!(sent.writes[0]["message"], "Follow up after save failure");
+}
