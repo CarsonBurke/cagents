@@ -12184,6 +12184,60 @@ mod repository_clone_navigation {
         assert!(app.inspector_sources.entries[&key].cancel.is_some());
     }
 
+    /// The panel, back on a worktree read meanwhile for another one's view,
+    /// reads what it draws open there and that read left out.
+    #[tokio::test]
+    async fn the_panel_reads_what_its_restored_view_opens() {
+        let target = || RepoPath::parse("target").unwrap();
+        for open in [true, false] {
+            let fixture = Fixture::new().await;
+            let (mut app, first) = fixture.app(false, false).await;
+            app.workspace.resize_viewport(2400.0);
+            std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+            let key = bind_sidebar(&mut app, &fixture, first);
+            let model = || {
+                let mut snapshot = snapshot(&fixture);
+                snapshot.files.ignored_directories = vec![target()];
+                SourceControlModel::ready(key.clone(), &snapshot)
+            };
+            app.sidebar_model.source_control = Some(model());
+            let task = open_change(&mut app, &key, "other.txt", ChangeArea::Unstaged);
+            settle(&mut app, task).await;
+            if open {
+                drop(app.update(Message::Sidebar(SidebarAction::ToggleDirectory {
+                    key: key.clone(),
+                    path: target(),
+                })));
+            }
+            app.cancel_source_read();
+            app.refresh_ui.source_reload = Default::default();
+            app.refresh_ui.source_missed = false;
+
+            let elsewhere = PathBuf::from("/fixture/elsewhere");
+            app.sidebar_model.projects[0]
+                .worktrees
+                .push(SidebarWorktree::from_durable(
+                    WorktreeId::new(),
+                    elsewhere.clone(),
+                    None,
+                ));
+            app.active_workspace = Some(elsewhere);
+            drop(app.rebind_source_control());
+            assert!(!app.source_control_is_bound(&key));
+            // An agent's edit there has it read again, for the panel's view.
+            drop(app.secondary_source_snapshot_task(key.clone()));
+            let request = app.inspector_sources.entries[&key].generation;
+            let read = SourceControlRead::Changed(Box::new(model()));
+            drop(app.secondary_source_control_loaded(key.clone(), request, Ok(read)));
+
+            app.active_workspace = Some(fixture.root.clone());
+            drop(app.rebind_source_control());
+            assert!(app.source_control_is_bound(&key));
+            assert_eq!(app.sidebar_state.directory_is_expanded(&target()), open);
+            assert_eq!(app.refresh_ui.source_cancel.is_some(), open);
+        }
+    }
+
     /// The files of a commit are stepped through once the panel has gone back
     /// to the history, too.
     #[tokio::test]

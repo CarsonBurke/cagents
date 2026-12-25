@@ -67,6 +67,7 @@ impl Cagents {
         let Some(key) = key else {
             return self.sync_inspector_sources();
         };
+        let lacks_view = self.secondary_read_lacks_view(&key);
         let primary_task =
             if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
                 show_mutation_in(
@@ -76,7 +77,7 @@ impl Cagents {
                 let snapshot = promoted.source_snapshot().cloned();
                 self.sidebar_model.source_control = Some(promoted);
                 match snapshot {
-                    _ if needs_reload => self.source_control_snapshot_task(key),
+                    _ if needs_reload || lacks_view => self.source_control_snapshot_task(key),
                     Some(snapshot) => {
                         let settled = self.settle_bound_source(&key, &snapshot);
                         Task::batch([settled, self.load_pending_history()])
@@ -596,6 +597,7 @@ impl Cagents {
             entry.cancel = Some(cancellation.clone());
             entry.dirty = false;
         }
+        self.note_secondary_read_view(&key);
         if self.folder_scope(&key) {
             let expanded = self
                 .sidebar_state
