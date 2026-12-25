@@ -6,7 +6,7 @@ use crate::agent::Provider;
 use crate::model::LaunchRecipe;
 use serde_json::Value;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) const CODEX_REQUIREMENTS: &str = "/etc/codex/requirements.toml";
 
@@ -18,15 +18,44 @@ pub(super) fn claude_managed_directory() -> &'static Path {
     }
 }
 
+/// Where the policy for every account on this computer is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyFiles {
+    /// The directory of Claude's managed settings.
+    pub claude: PathBuf,
+    /// Codex's requirements.
+    pub codex: PathBuf,
+}
+
+impl PolicyFiles {
+    /// Those the providers read.
+    pub fn installed() -> Self {
+        Self {
+            claude: claude_managed_directory().into(),
+            codex: CODEX_REQUIREMENTS.into(),
+        }
+    }
+}
+
 /// Whether the provider's on-disk policy forbids a mode in a new draft.
 /// The provider still checks the actual launch, including organization policy
 /// it can only obtain after signing in.
 pub fn forbids_mode(recipe: &LaunchRecipe, provider: Provider, mode: &str) -> bool {
+    forbids_mode_under(&PolicyFiles::installed(), recipe, provider, mode)
+}
+
+/// [`forbids_mode`] by the policy in `files`.
+pub fn forbids_mode_under(
+    files: &PolicyFiles,
+    recipe: &LaunchRecipe,
+    provider: Provider,
+    mode: &str,
+) -> bool {
     match provider {
         Provider::Claude if matches!(mode, "auto" | "bypassPermissions") => {
-            ClaudeManagedPermissions::read(claude_managed_directory()).forbids(recipe, mode)
+            ClaudeManagedPermissions::read(&files.claude).forbids(recipe, mode)
         }
-        Provider::Codex => codex_forbids_mode(Path::new(CODEX_REQUIREMENTS), mode),
+        Provider::Codex => codex_forbids_mode(&files.codex, mode),
         Provider::Claude | Provider::Antigravity | Provider::Muse | Provider::Omp => false,
     }
 }
@@ -154,13 +183,14 @@ pub(super) fn claude_policy_file(path: &Path) -> Option<Value> {
     read_policy(path).and_then(|bytes| serde_json::from_slice(&bytes).ok())
 }
 
-/// The mode Claude's managed policy starts `recipe` in: its managed default,
-/// else `fallback`'s, and manual when the policy forbids that one.
+/// The mode Claude's policy in `managed` starts `recipe` in: its managed
+/// default, else `fallback`'s, and manual when the policy forbids that one.
 pub fn claude_configured_mode(
+    managed: &Path,
     recipe: &LaunchRecipe,
     fallback: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
-    ClaudeManagedPermissions::read(claude_managed_directory()).configured(recipe, fallback)
+    ClaudeManagedPermissions::read(managed).configured(recipe, fallback)
 }
 
 fn codex_forbids_mode(requirements: &Path, mode: &str) -> bool {

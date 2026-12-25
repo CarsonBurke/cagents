@@ -100,7 +100,7 @@ pub use session_launch::{antigravity_account_settings, managed_claude_attributio
 #[cfg(any(feature = "host", feature = "ui"))]
 pub use session_launch::{
     antigravity_configured_bypass, antigravity_names_permissions, claude_configured_default_mode,
-    fresh_draft_session, fresh_session,
+    claude_configured_default_mode_under, fresh_draft_session, fresh_session,
 };
 mod work_hold;
 pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};

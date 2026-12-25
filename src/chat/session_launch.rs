@@ -178,12 +178,21 @@ pub fn antigravity_account_settings(
 
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn claude_configured_default_mode(recipe: &LaunchRecipe) -> Option<String> {
+    claude_configured_default_mode_under(managed_permission::claude_managed_directory(), recipe)
+}
+
+/// [`claude_configured_default_mode`] by the managed settings in `managed`.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub fn claude_configured_default_mode_under(
+    managed: &std::path::Path,
+    recipe: &LaunchRecipe,
+) -> Option<String> {
     if crate::device::is_remote()
         || launch_variable(recipe, "CLAUDE_CODE_PERMISSION_MODE").is_some()
     {
         return None;
     }
-    managed_permission::claude_configured_mode(recipe, || {
+    managed_permission::claude_configured_mode(managed, recipe, || {
         let homes = crate::account::home::Homes::installation();
         let system_home = crate::account::Account::system(Provider::Claude).resolved_home();
         claude_configured_default_mode_in(recipe, homes.as_ref(), system_home.as_deref())
@@ -201,7 +210,8 @@ pub(crate) fn claude_settings_default_mode(recipe: &LaunchRecipe) -> Option<Stri
     {
         return None;
     }
-    super::managed_permission::claude_configured_mode(recipe, || {
+    let managed = managed_permission::claude_managed_directory();
+    managed_permission::claude_configured_mode(managed, recipe, || {
         claude_default_mode_in(recipe, None, None, true)
     })
 }
