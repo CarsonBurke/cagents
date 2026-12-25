@@ -496,57 +496,60 @@ impl SctkEvent {
             } => {
                 match variant {
                     KeyboardEventVariant::Leave(surface) => {
-                        if let Some(e) = surface_ids
+                        if let Some((id, e)) = surface_ids
                             .get(&surface.id())
-                            .and_then(|id| match id {
-                                SurfaceIdWrapper::LayerSurface(_id) => Some(
-                                    iced_runtime::core::Event::PlatformSpecific(
-                                        PlatformSpecific::Wayland(
-                                            wayland::Event::Layer(
-                                                LayerEvent::Unfocused,
-                                                surface.clone(),
-                                                id.inner(),
-                                            ),
-                                        ),
-                                    ),
-                                ),
-                                SurfaceIdWrapper::Window(id) => {
-                                    Some(iced_runtime::core::Event::Window(
-                                        window::Event::Unfocused,
-                                    ))
-                                }
-                                SurfaceIdWrapper::Popup(_id) => Some(
-                                    iced_runtime::core::Event::PlatformSpecific(
-                                        PlatformSpecific::Wayland(
-                                            wayland::Event::Popup(
-                                                PopupEvent::Unfocused,
-                                                surface.clone(),
-                                                id.inner(),
-                                            ),
-                                        ),
-                                    ),
-                                ),
-                                SurfaceIdWrapper::SessionLock(_) => Some(
-                                    iced_runtime::core::Event::PlatformSpecific(
-                                        PlatformSpecific::Wayland(
-                                            wayland::Event::SessionLock(
-                                                SessionLockEvent::Unfocused(
+                            .and_then(|wrapper| {
+                                let e = match wrapper {
+                                    SurfaceIdWrapper::LayerSurface(_id) => Some(
+                                        iced_runtime::core::Event::PlatformSpecific(
+                                            PlatformSpecific::Wayland(
+                                                wayland::Event::Layer(
+                                                    LayerEvent::Unfocused,
                                                     surface.clone(),
-                                                    id.inner(),
+                                                    wrapper.inner(),
                                                 ),
                                             ),
                                         ),
                                     ),
-                                ),
-                                SurfaceIdWrapper::Subsurface(id) => None,
+                                    SurfaceIdWrapper::Window(_id) => {
+                                        Some(iced_runtime::core::Event::Window(
+                                            window::Event::Unfocused,
+                                        ))
+                                    }
+                                    SurfaceIdWrapper::Popup(_id) => Some(
+                                        iced_runtime::core::Event::PlatformSpecific(
+                                            PlatformSpecific::Wayland(
+                                                wayland::Event::Popup(
+                                                    PopupEvent::Unfocused,
+                                                    surface.clone(),
+                                                    wrapper.inner(),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                    SurfaceIdWrapper::SessionLock(_) => Some(
+                                        iced_runtime::core::Event::PlatformSpecific(
+                                            PlatformSpecific::Wayland(
+                                                wayland::Event::SessionLock(
+                                                    SessionLockEvent::Unfocused(
+                                                        surface.clone(),
+                                                        wrapper.inner(),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                    SurfaceIdWrapper::Subsurface(_id) => None,
+                                }?;
+                                let id = keyboard_focus_surface(
+                                    *wrapper,
+                                    false,
+                                    control_sender,
+                                )?;
+                                Some((id, e))
                             })
                         {
-                            events.push((
-                                surface_ids
-                                    .get(&surface.id())
-                                    .map(|id| id.inner()),
-                                e,
-                            ));
+                            events.push((Some(id), e));
                         }
 
                         events.push((
@@ -562,42 +565,61 @@ impl SctkEvent {
                         ))
                     }
                     KeyboardEventVariant::Enter(surface) => {
-                        if let Some(e) = surface_ids.get(&surface.id()).and_then(|id| {
-                        match id {
-                            SurfaceIdWrapper::LayerSurface(_id) => {
-                                Some(iced_runtime::core::Event::PlatformSpecific(
-                                    PlatformSpecific::Wayland(wayland::Event::Layer(
-                                        LayerEvent::Focused,
-                                        surface.clone(),
-                                        id.inner(),
-                                    )),
-                                ))
-                            }
-                            SurfaceIdWrapper::Window(id) => {
-                                Some(iced_runtime::core::Event::Window(window::Event::Focused))
-                            }
-                            SurfaceIdWrapper::Popup(_id) => {
-                                Some(iced_runtime::core::Event::PlatformSpecific(
-                                    PlatformSpecific::Wayland(wayland::Event::Popup(
-                                        PopupEvent::Focused,
-                                        surface.clone(),
-                                        id.inner(),
-                                    )),
-                                ))
-                            }
-                            SurfaceIdWrapper::SessionLock(_) => {
-                                Some(iced_runtime::core::Event::PlatformSpecific(
-                                    PlatformSpecific::Wayland(wayland::Event::SessionLock(
-                                        SessionLockEvent::Focused(surface.clone(), id.inner()),
-                                    )),
-                                ))
-                            }
-                            SurfaceIdWrapper::Subsurface(_) => None,
+                        if let Some((id, e)) = surface_ids
+                            .get(&surface.id())
+                            .and_then(|wrapper| {
+                                let e = match wrapper {
+                                    SurfaceIdWrapper::LayerSurface(_id) => Some(
+                                        iced_runtime::core::Event::PlatformSpecific(
+                                            PlatformSpecific::Wayland(
+                                                wayland::Event::Layer(
+                                                    LayerEvent::Focused,
+                                                    surface.clone(),
+                                                    wrapper.inner(),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                    SurfaceIdWrapper::Window(_id) => Some(
+                                        iced_runtime::core::Event::Window(
+                                            window::Event::Focused,
+                                        ),
+                                    ),
+                                    SurfaceIdWrapper::Popup(_id) => Some(
+                                        iced_runtime::core::Event::PlatformSpecific(
+                                            PlatformSpecific::Wayland(
+                                                wayland::Event::Popup(
+                                                    PopupEvent::Focused,
+                                                    surface.clone(),
+                                                    wrapper.inner(),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                    SurfaceIdWrapper::SessionLock(_) => Some(
+                                        iced_runtime::core::Event::PlatformSpecific(
+                                            PlatformSpecific::Wayland(
+                                                wayland::Event::SessionLock(
+                                                    SessionLockEvent::Focused(
+                                                        surface.clone(),
+                                                        wrapper.inner(),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                    SurfaceIdWrapper::Subsurface(_) => None,
+                                }?;
+                                let id = keyboard_focus_surface(
+                                    *wrapper,
+                                    true,
+                                    control_sender,
+                                )?;
+                                Some((id, e))
+                            })
+                        {
+                            events.push((Some(id), e));
                         }
-                        .map(|e| (Some(id.inner()), e))
-                    }) {
-                        events.push(e);
-                    }
 
                         events.push((
                             surface_ids.get(&surface.id()).map(|id| id.inner()),
@@ -1836,6 +1858,39 @@ fn route_accessibility(
     }
 }
 
+/// Reports an SCTK surface's keyboard enter or leave to
+/// [`crate::a11y::HostFocus`] without emitting a general window focus event to
+/// the application. Subsurfaces do not hold independent keyboard focus.
+fn keyboard_focus_surface(
+    surface: SurfaceIdWrapper,
+    focused: bool,
+    control_sender: &mut mpsc::UnboundedSender<Control>,
+) -> Option<window::Id> {
+    if matches!(surface, SurfaceIdWrapper::Subsurface(_)) {
+        return None;
+    }
+    let id = surface.inner();
+    keyboard_accessibility(control_sender, id, focused);
+    Some(id)
+}
+
+/// Tells [`crate::a11y::HostFocus`] that the platform gave an SCTK surface the
+/// keyboard or took it.
+fn keyboard_accessibility(
+    control_sender: &mut mpsc::UnboundedSender<Control>,
+    id: window::Id,
+    focused: bool,
+) {
+    #[cfg(feature = "a11y")]
+    {
+        _ = control_sender.start_send(Control::KeyboardFocus(id, focused));
+    }
+    #[cfg(not(feature = "a11y"))]
+    {
+        _ = (control_sender, id, focused);
+    }
+}
+
 /// Has `popup` take the keys `toplevel_id`'s surface receives: see
 /// [`KeyboardGrabs`].
 fn take_keyboard<P, C>(
@@ -1927,5 +1982,79 @@ mod tests {
             sctk_physical_key(240),
             key::Physical::Unidentified(key::NativeCode::Unidentified),
         );
+    }
+
+    #[cfg(feature = "a11y")]
+    #[test]
+    fn popup_keyboard_leave_clears_host_focus_without_window_unfocused_event() {
+        use super::{keyboard_focus_surface, window};
+        use crate::Control;
+        use crate::a11y::HostFocus;
+        use crate::platform_specific::SurfaceIdWrapper;
+        use iced_futures::futures::channel::mpsc;
+
+        let (mut sender, mut receiver) = mpsc::unbounded();
+        let toplevel = window::Id::unique();
+        let popup = window::Id::unique();
+        let stand_in = window::Id::unique();
+        let subsurface = window::Id::unique();
+        let all = [toplevel, popup, stand_in];
+
+        let mut host = HostFocus::default();
+        host.add(toplevel, None);
+        host.add(popup, Some(toplevel));
+        host.add(stand_in, Some(toplevel));
+        host.keyboard(toplevel, true);
+        host.routes(popup);
+        host.claims(stand_in, true);
+        assert_eq!(host.changes(all), vec![(stand_in, true)]);
+
+        // Compositor moves keyboard focus from the toplevel to the grabbing popup.
+        host.keyboard(toplevel, false);
+        assert_eq!(
+            keyboard_focus_surface(
+                SurfaceIdWrapper::Popup(popup),
+                true,
+                &mut sender,
+            ),
+            Some(popup)
+        );
+        // Subsurfaces do not report independent keyboard focus.
+        assert_eq!(
+            keyboard_focus_surface(
+                SurfaceIdWrapper::Subsurface(subsurface),
+                true,
+                &mut sender,
+            ),
+            None
+        );
+        // Keyboard leaves the popup (leaves the app).
+        assert_eq!(
+            keyboard_focus_surface(
+                SurfaceIdWrapper::Popup(popup),
+                false,
+                &mut sender,
+            ),
+            Some(popup)
+        );
+
+        // Only Control::KeyboardFocus messages are emitted — never a general
+        // Control::Winit WindowEvent::Focused(false) to the application.
+        let enter = receiver.try_next().unwrap().expect("enter control");
+        let Control::KeyboardFocus(id, true) = enter else {
+            panic!("expected Control::KeyboardFocus(_, true)");
+        };
+        assert_eq!(id, popup);
+        host.keyboard(id, true);
+        assert_eq!(host.changes(all), vec![]);
+
+        let leave = receiver.try_next().unwrap().expect("leave control");
+        let Control::KeyboardFocus(id, false) = leave else {
+            panic!("expected Control::KeyboardFocus(_, false)");
+        };
+        assert_eq!(id, popup);
+        host.keyboard(id, false);
+        assert_eq!(host.changes(all), vec![(stand_in, false)]);
+        assert!(receiver.try_next().is_err());
     }
 }

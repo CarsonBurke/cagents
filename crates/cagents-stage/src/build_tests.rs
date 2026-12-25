@@ -5,7 +5,7 @@ use crate::{
     only_one,
 };
 use cagents_install::{
-    FileList, Wanted,
+    FileList, State, Wanted,
     signature::{Purpose, sign_for_test},
 };
 use serde_json::{Value, json};
