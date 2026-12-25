@@ -1992,7 +1992,11 @@ impl Cagents {
         if self.palette_is_picker() {
             return None;
         }
-        let (label, detail, message) = self.palette_line_result(self.palette.query.as_deref()?)?;
+        let query = self.palette.query.as_deref()?;
+        let (label, detail, message) = match palette_query(query) {
+            (Some(':'), line) => self.palette_line_result(&format!(":{line}")),
+            _ => self.palette_line_result(query),
+        }?;
         Some((label, detail.into(), message))
     }
 
