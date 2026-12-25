@@ -1385,7 +1385,7 @@ fn a_folder_is_waited_for_until_its_stopped_conversation_no_longer_goes_on() {
     };
     let chat = Limited::waiting();
     let project = chat.root.join("project").canonicalize().unwrap();
-    assert_eq!(folders(&chat), [project.clone()]);
+    assert_eq!(folders(&chat), std::slice::from_ref(&project));
     let chat = chat.over_a_reboot(&[]);
     assert_eq!(folders(&chat), [project]);
     chat.reset_passed(Duration::from_secs(25 * 60 * 60));
