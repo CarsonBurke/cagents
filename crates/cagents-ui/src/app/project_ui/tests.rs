@@ -3479,17 +3479,19 @@ fn deletion_records_its_tombstone_without_waiting_for_the_catalog() {
 
 /// A card filed under the worktree without running in it, such as a
 /// provider sign-in started from its strip, outlives the deletion and
-/// moves to the repository instead of under a row that is gone.
+/// moves to the main checkout, whose strip shows it.
 #[test]
-fn a_card_filed_under_a_deleted_worktree_moves_to_its_repository() {
-    let repository = PathBuf::from("/repo");
+fn a_card_filed_under_a_deleted_worktree_moves_to_the_main_checkout() {
+    // As every listing has it, the key is the Git directory.
+    let repository = PathBuf::from("/repo/.git");
+    let main = PathBuf::from("/repo");
     let linked = SidebarWorktree::from_durable(
         WorktreeId::new(),
-        repository.join("worktrees/feature"),
+        main.join("worktrees/feature"),
         Some("feature".into()),
     );
     let primary =
-        SidebarWorktree::from_durable(WorktreeId::new(), repository.clone(), Some("main".into()));
+        SidebarWorktree::from_durable(WorktreeId::new(), main.clone(), Some("main".into()));
     let id = linked.id;
     let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
     let open = |app: &mut Cagents, directory: &str| {
@@ -3518,7 +3520,7 @@ fn a_card_filed_under_a_deleted_worktree_moves_to_its_repository() {
     });
 
     assert!(app.card_state(sign_in).unwrap().existence.is_open());
-    assert_eq!(app.durable.card_scopes.get(&sign_in), Some(&repository));
+    assert_eq!(app.durable.card_scopes.get(&sign_in), Some(&main));
     assert!(!app.card_state(inside).unwrap().existence.is_open());
     assert!(!app.durable.card_scopes.contains_key(&inside));
 }

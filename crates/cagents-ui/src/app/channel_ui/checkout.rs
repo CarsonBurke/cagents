@@ -269,10 +269,10 @@ impl Cagents {
                 super::super::worktree_ui::project_main_checkout(project)
             }
         };
-        // Panes from before the main checkout was found name the key instead.
-        let is_main = |project: &SidebarProject, main: &Path| {
-            main == root || (project.is_relocated() && project.repository == root)
-        };
+        // Panes from before the main checkout was found, or once refiled out
+        // of a deleted worktree, name the key instead.
+        let is_main =
+            |project: &SidebarProject, main: &Path| main == root || project.repository == root;
         let (project, main) = if let Some(expected) = expected_project {
             let project = self.sidebar_model.project(expected)?;
             let main = main_checkout(project);
@@ -1820,6 +1820,35 @@ mod tests {
             unreachable!();
         };
         assert_eq!(session.launch.working_directory, key, "left as saved");
+    }
+
+    /// A pane once refiled under the repository's Git directory, when the
+    /// worktree holding it was deleted, still finds the main checkout.
+    #[test]
+    fn a_strip_pane_filed_under_the_git_directory_joins_the_main_checkout() {
+        let mut fixture = fixture();
+        let key = fixture.main.path().canonicalize().unwrap().join(".git");
+        fixture.app.sidebar_model.projects[0]
+            .repository
+            .clone_from(&key);
+        let pane = strip_pane(Path::new("/elsewhere"));
+        let durable = Arc::make_mut(&mut fixture.app.durable);
+        durable.cards = vec![pane.clone()].into();
+        durable.card_scopes.insert(pane.id, key.clone());
+        drop(fixture.app.refresh_sidebar_worktree_panes());
+        assert_eq!(
+            fixture.app.checkout_at(&key, Some(fixture.project)),
+            Some((fixture.project, None))
+        );
+        fixture.connect();
+
+        fixture.app.adopt_strip_cards();
+
+        let [channel] = &fixture.app.durable.channels[..] else {
+            panic!("one channel");
+        };
+        assert_eq!(channel.checkout, None);
+        assert_eq!(channel.cards, vec![pane.id]);
     }
 
     /// An automation's unnamed channel in the main checkout, such as the

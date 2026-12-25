@@ -1619,6 +1619,15 @@ impl Cagents {
         cosmic::task::future(async move { Message::ProjectUi(Action::Finished(opened.await)) })
     }
 
+    /// Where a window and its panes go when `target` is deleted. A strip is
+    /// known by its checkout's folder, not by the project's Git directory.
+    fn main_checkout_of(&self, target: &Target) -> PathBuf {
+        self.sidebar_model.project(target.project).map_or_else(
+            || target.repository.clone(),
+            super::worktree_ui::project_main_checkout,
+        )
+    }
+
     fn project_target(&self, project: ProjectId, worktree: Option<WorktreeId>) -> Option<Target> {
         let row = self
             .sidebar_model
@@ -2410,9 +2419,10 @@ impl Cagents {
                         // A card filed under the worktree without running in it -
                         // an adopted terminal or a provider sign-in, whose
                         // directories no worktree owns - outlives the deletion,
-                        // so it moves to the repository rather than stay filed
+                        // so it moves to the main checkout rather than stay filed
                         // under a row that no longer exists, where no strip would
                         // show it again.
+                        let home = self.main_checkout_of(&target);
                         let durable = Arc::make_mut(&mut self.durable);
                         for id in &ids {
                             durable.card_scopes.remove(id);
@@ -2423,7 +2433,7 @@ impl Cagents {
                                 && Some(&*scope) == owner.scope.as_ref()
                                 && scope.starts_with(&target.path)
                             {
-                                *scope = target.repository.clone();
+                                scope.clone_from(&home);
                             }
                         }
                         let emptied = self.close_emptied_channels(&ids);
@@ -2471,7 +2481,7 @@ impl Cagents {
                                 (None, None) => Task::none(),
                                 (None, Some(active)) => {
                                     let scope = if active.starts_with(&target.path) {
-                                        target.repository.clone()
+                                        home
                                     } else {
                                         active
                                     };
@@ -2625,7 +2635,7 @@ impl Cagents {
             .as_deref()
             .is_some_and(|active| active.starts_with(&target.path))
         {
-            self.select_worktree(target.repository.clone(), false)
+            self.select_worktree(self.main_checkout_of(&target), false)
         } else {
             Task::none()
         };
