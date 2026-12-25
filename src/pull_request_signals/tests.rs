@@ -1,4 +1,5 @@
 use super::*;
+use crate::process::shell_quote;
 
 fn key(owner: &str, name: &str, number: u64) -> Reference {
     Reference::PullRequest(PullRequestKeyOrd {

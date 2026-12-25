@@ -449,12 +449,12 @@ encoding, not meaning, and not JSON carried as text inside a message.
 A full upgrade replaces the daemon without ending its terminals: each one is
 carried across, processes, screen and scrollback intact. Native chats, and
 terminals a chat owns, are resumed in new processes. The in-app **Update** action coordinates saving and closing windows
-automatically. From the command line, close the application windows and run the
-verified installer with `--restart-daemon` (see
-[Updating](installation.md#updating)).
+automatically, and `cagents daemon upgrade` does the same from the command line
+(see [Updating](installation.md#updating)). The verified installer's
+`--restart-daemon` replaces the daemon at once, without that review.
 
-Before switching any executable, the installer checks that the old installed
-CLI advertises `daemon prepare-upgrade`, calls it with
+Given that option, the installer first checks, before switching any executable,
+that the old installed CLI advertises `daemon prepare-upgrade`, calls it with
 `--json daemon prepare-upgrade --yes`, and waits for the old daemon to report
 that it has stopped. Preparation is daemon-owned: it validates recovery
 authority, freezes mutations, durably checkpoints supported sessions, and only
@@ -467,8 +467,8 @@ an ordinary `daemon stop`.
 `--yes` it refuses before contacting the daemon. Its JSON success command is
 `daemon.prepare_upgrade`, with `terminals` and `chats` checkpoint counts.
 Success means the checkpoint was persisted and shutdown requested, so callers
-must still wait for `daemon status` to report stopped. Prefer the installer's
-`--restart-daemon` flow when replacing an installed release.
+must still wait for `daemon status` to report stopped. Prefer `cagents daemon upgrade`
+when replacing an installed release.
 
 A terminal is carried by handing it to its holder process, which keeps its
 processes running and waits for the next daemon to adopt it. Carried terminals
@@ -789,6 +789,21 @@ descriptor reaches the provider launch through the holder. After recovery,
 read-only attachment and cancellation remain available if that path changed,
 while new work and approvals still require the saved directory identity.
 
+### Switching between terminal and chat
+
+The handoff keeps the source process's provider account, environment, and trust
+store paths. If credentials or provider settings cannot be transferred safely,
+the switch refuses before stopping the terminal; it never substitutes the
+daemon's account. GUI-only credentials and authenticated proxy settings travel
+through an execution-only channel, not the saved session descriptor, and stay
+in daemon memory when you switch to the terminal and back. A full daemon upgrade
+refuses before shutdown if its recovery path cannot reproduce the same
+execution environment; it never serializes credentials into the upgrade
+checkpoint or silently chooses another account. A completed stop-and-resume
+handoff keeps a lightweight replay receipt until the terminal replacement is
+durably saved, including across restarts; unresolved handoffs block a full
+upgrade.
+
 ## Recovering after a daemon change
 
 When the daemon incarnation changes, cagents authenticates the replacement and
@@ -884,3 +899,12 @@ reviewed handoff before starting the replacement. Unlocked stale lease records
 do not block startup. Public staged-owner routing and explicit reviewed update
 handoffs keep their existing ownership checks; admission does not stop windows
 or hosted terminals automatically.
+
+## Explicit daemon endpoints
+
+Resolve the device at the start of an operation and pass its
+`DeviceEndpoint` into the worker. The status-bar stats subscription gets its
+endpoint from `device::registry().primary()`. Every reconnect uses that same
+endpoint's `existing_socket_path()` so the watch can wait for the daemon
+without starting it. As channels gain device assignments, resolve the channel's
+device at the same boundary and carry that endpoint through each request.

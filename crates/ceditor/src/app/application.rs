@@ -83,12 +83,13 @@ impl Application for Editor {
                     add_notice(&mut notice, error);
                     false
                 });
-        let shortcuts =
-            crate::preferences::load_shortcuts(&flags.settings_path).unwrap_or_else(|error| {
-                add_notice(&mut notice, error);
-                crate::preferences::EditorShortcuts::default()
-            });
+        let (shortcuts, shortcut_notice) = crate::preferences::load_shortcuts(&flags.settings_path)
+            .unwrap_or_else(|error| (crate::preferences::EditorShortcuts::default(), Some(error)));
+        if let Some(shortcut_notice) = shortcut_notice {
+            add_notice(&mut notice, shortcut_notice);
+        }
         let shortcut_draft = shortcuts.clone();
+        let shortcuts_base = shortcuts.clone();
         let mut targets = flags.targets;
         let mut startup_paths = saved_session.startup_paths(targets.is_empty());
         if startup_paths.is_empty() && targets.is_empty() {
@@ -201,6 +202,8 @@ impl Application for Editor {
                 applied: [0; PreferenceFile::COUNT],
                 settings_base: settings,
                 resets_written: 0,
+                shortcuts_base,
+                shortcut_resets_written: 0,
             })),
             preference_generation: 0,
             settings_resets: 0,
@@ -825,6 +828,17 @@ impl Application for Editor {
                             *close = true;
                             return Task::none();
                         }
+                        if self.exiting
+                            && let Some(tab) = self.tab_mut(id)
+                            && tab.mutation.is_none()
+                            && (tab.runtime.can_abandon_unsaved_changes()
+                                || (untitled && !tab.runtime.blocks_navigation()))
+                        {
+                            tab.discard_on_exit = true;
+                            self.closing = None;
+                            self.close_confirmed = false;
+                            return self.continue_exit();
+                        }
                         if untitled {
                             if let Some(tab) = self.tab_mut(id)
                                 && tab.mutation.is_none()
@@ -901,15 +915,21 @@ impl Application for Editor {
                     // A deleted file's edits are saved only where the reader
                     // chooses, never by recreating the file they deleted, and
                     // a file being renamed or deleted isn't written meanwhile.
+                    // Edits the reader chose to discard aren't written while
+                    // the window's other tabs still ask about theirs.
+                    let discarding = self
+                        .tab(action.card())
+                        .is_some_and(|tab| tab.discard_on_exit);
                     let held = self.saves_held(action.card());
                     let deleted = self.tab(action.card()).is_some_and(|tab| tab.deleted);
-                    if (held
-                        && match &action {
-                            RepositoryAction::AutoSaveDue { .. } => true,
-                            // Asks where, below.
-                            RepositoryAction::Save { .. } => !deleted,
-                            _ => false,
-                        })
+                    if (discarding && matches!(&action, RepositoryAction::AutoSaveDue { .. }))
+                        || (held
+                            && match &action {
+                                RepositoryAction::AutoSaveDue { .. } => true,
+                                // Asks where, below.
+                                RepositoryAction::Save { .. } => !deleted,
+                                _ => false,
+                            })
                         || (!held
                             && matches!(
                                 &action,
@@ -927,6 +947,9 @@ impl Application for Editor {
                         {
                             tab.runtime
                                 .retire_auto_save_due(identity, *revision, *ticket);
+                        }
+                        if discarding {
+                            return Task::none();
                         }
                         return self.settle_awaited_save(action.card(), true);
                     }
@@ -1214,7 +1237,12 @@ impl Application for Editor {
                     let root_settled = accepted_file_list
                         && (loaded || file_list_unchanged)
                         && !tab.runtime.file_list_loading();
-                    let mut tasks = vec![task];
+                    let read = tab
+                        .review
+                        .changes_read(&tab.runtime)
+                        .map(move |action| Message::PullRequestReview(id, action))
+                        .map(cosmic::Action::App);
+                    let mut tasks = vec![task, read];
                     if focus_loaded {
                         tasks.push(tab.apply_pending_view(id));
                     }
@@ -1311,6 +1339,9 @@ impl Application for Editor {
                             false,
                             loaded_root_failed,
                         ));
+                    }
+                    if accepted_file_list {
+                        tasks.push(self.fill_quick_open(id));
                     }
                     tasks.push(self.drain(id));
                     if let Some(character) = typed {
@@ -2102,6 +2133,7 @@ impl Application for Editor {
                     self.settings_reset_confirm = false;
                     self.set_ui_scale(AppSettings::default().ui_scale);
                     self.settings = AppSettings::default();
+                    self.line_height_draft = self.settings.terminal_line_height.to_string();
                     self.shortcuts = crate::preferences::EditorShortcuts::default();
                     self.shortcut_draft = self.shortcuts.clone();
                     self.set_notice(NoticeSource::Shortcut, None);
@@ -2132,13 +2164,12 @@ impl Application for Editor {
                             ])
                         })
                         .collect::<Vec<_>>();
-                    let shortcuts =
-                        self.capture_preference(PreferenceWrite::Shortcuts(self.shortcuts.clone()));
                     Task::batch([
                         self.set_language_server_assistance(false),
                         self.appearance(),
                         self.save_settings(true),
-                        preference_task(shortcuts),
+                        // After the settings, whose capture counts the reset.
+                        self.save_shortcuts(),
                         Task::batch(runtime_tasks),
                     ])
                 }
@@ -2149,10 +2180,7 @@ impl Application for Editor {
                             self.set_notice(NoticeSource::Shortcut, None);
                             self.shortcuts = self.shortcut_draft.clone();
                             if self.settings_writable {
-                                let shortcuts = self.shortcuts.clone();
-                                return preference_task(
-                                    self.capture_preference(PreferenceWrite::Shortcuts(shortcuts)),
-                                );
+                                return self.save_shortcuts();
                             }
                         }
                         Err(error) => self.set_notice(NoticeSource::Shortcut, Some(error)),
@@ -2740,6 +2768,17 @@ impl Application for Editor {
                 )
                 .map(Message::Repository),
             );
+            // The review's own list says so while it is on screen.
+            let listed = self.sidebar_mounted()
+                && tab.git
+                && self.sidebar_panel == WorktreePanel::PullRequests;
+            if !listed
+                && let Some(left) = tab
+                    .review
+                    .left_draft_notice(self.modal_open(), tab.review.draft_room(&tab.runtime))
+            {
+                editor.push(left.map(move |action| Message::PullRequestReview(tab.id, action)));
+            }
             let locations = language::location_rows(tab);
             // A file with no problems gives the panel no room; one that has
             // had some keeps it until the file closes.
@@ -2859,8 +2898,13 @@ impl Application for Editor {
                         self.modal_open(),
                         panel,
                         tab.git,
-                        review_panel(&tab.review, self.modal_open(), &self.shortcuts.chords())
-                            .map(move |action| Message::PullRequestReview(id, action)),
+                        review_panel(
+                            &tab.review,
+                            self.modal_open(),
+                            tab.review.draft_room(&tab.runtime),
+                            &self.shortcuts.chords(),
+                        )
+                        .map(move |action| Message::PullRequestReview(id, action)),
                         self.settings_footer(),
                         Message::Sidebar,
                     )
