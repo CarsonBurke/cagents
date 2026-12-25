@@ -1071,6 +1071,8 @@ impl State {
                     return ActionTask::none();
                 }
                 self.discussion.loading = false;
+                // As after the review itself.
+                self.last_refresh = Some(Instant::now());
                 match result {
                     Ok(conversation) => {
                         self.force_conversation = false;

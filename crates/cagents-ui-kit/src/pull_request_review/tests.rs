@@ -3151,6 +3151,7 @@ fn reading(host: &str, files: &[&str]) -> (State, Loaded) {
 
 /// Reads the review again as the timer does, and has GitHub answer `answer`.
 fn read_when_due(state: &mut State, answer: Loaded) {
+    finish_discussion(state);
     let due = state.last_refresh.unwrap() + REVIEW_REFRESH_INTERVAL;
     let load = state.load_generation;
     drop(state.update(Action::RefreshIfDue(due)));
@@ -3200,8 +3201,37 @@ fn a_slow_read_is_not_followed_by_another_at_once() {
     assert!(state.is_reading());
     finish_load(&mut state, answer);
     assert!(!state.is_reading());
+    finish_discussion(&mut state);
     assert!(!state.review_refresh_due(Instant::now()));
     assert!(state.review_refresh_due(Instant::now() + REVIEW_REFRESH_INTERVAL));
+}
+
+/// A read replaces the discussion still on its way, so one that takes longer
+/// than the time between reads would never arrive.
+#[test]
+fn a_discussion_that_takes_a_while_is_waited_for() {
+    let (mut state, answer) = reading("slow-discussion.invalid", &["a.rs"]);
+    finish_load(&mut state, answer);
+    assert!(state.discussion.loading);
+    let asked = state.last_refresh.unwrap();
+    let load = state.load_generation;
+    let wall_now = crate::github::polling::now();
+    let given_up = asked + REVIEW_LOAD_LIMIT;
+    assert_eq!(state.next_refresh_at(asked, wall_now), Some(given_up));
+    drop(state.update(Action::RefreshIfDue(asked + 2 * REVIEW_REFRESH_INTERVAL)));
+    assert_eq!(state.load_generation, load, "it would never arrive");
+    finish_discussion(&mut state);
+    assert!(state.discussion.has_conversation());
+    let read = state.last_refresh.unwrap();
+    assert_eq!(
+        state.next_refresh_at(read, wall_now),
+        Some(read + REVIEW_REFRESH_INTERVAL)
+    );
+
+    // One that never comes is given up.
+    state.discussion.loading = true;
+    drop(state.update(Action::RefreshIfDue(read + REVIEW_LOAD_LIMIT)));
+    assert_eq!(state.load_generation, load + 1);
 }
 
 /// Why a press failed goes once what it asked for is so all the same, and a

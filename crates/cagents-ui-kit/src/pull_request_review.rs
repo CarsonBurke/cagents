@@ -1466,6 +1466,7 @@ impl State {
             } else {
                 self.last_refresh.map(|last| last + REVIEW_REFRESH_INTERVAL)
             }?;
+            let base = (self.discussion_waited_for()).map_or(base, |until| base.max(until));
             return Some(host_ready.map_or(base, |ready| base.max(ready)));
         }
         let source = self.source.as_ref()?;
@@ -3123,7 +3124,8 @@ impl State {
         // The previous read's reread of hidden marks goes first.
         let rereading_hidden =
             self.pages.error.is_none() && self.hidden_revalidation_origin().is_some();
-        !(self.refreshing || rereading_hidden || self.discussion_is_busy())
+        let reading_discussion = (self.discussion_waited_for()).is_some_and(|until| now < until);
+        !(self.refreshing || rereading_hidden || reading_discussion || self.discussion_is_busy())
             && self.target.as_ref().is_some_and(|target| {
                 self.api
                     .polling_ready(&target.repository.authority(), false)
@@ -3133,6 +3135,18 @@ impl State {
                 || self.last_refresh.is_some_and(|last| {
                     now.saturating_duration_since(last) >= REVIEW_REFRESH_INTERVAL
                 }))
+    }
+
+    /// How long the next automatic read waits for the discussion the last one
+    /// is still bringing, which it would replace: a long discussion would
+    /// never arrive. After a wake or reconnect it may well be lost.
+    fn discussion_waited_for(&self) -> Option<Instant> {
+        let limit = if self.review_catch_up_owed {
+            crate::live_read::ABANDON_AFTER
+        } else {
+            REVIEW_LOAD_LIMIT
+        };
+        (self.last_refresh.filter(|_| self.discussion.loading)).map(|asked| asked + limit)
     }
 
     /// Reads the review again after a press, behind a notice saying it
@@ -6113,6 +6127,19 @@ pub mod test_support {
             load: state.load_generation,
             result: Ok(Arc::new(loaded)),
         }));
+    }
+
+    /// Answers the discussion that load went on to read, if it did.
+    pub fn finish_discussion(state: &mut State) {
+        if state.discussion.loading {
+            drop(
+                state.update_inner(Action::Discussion(discussion_ui::Action::Loaded {
+                    generation: state.generation,
+                    load: state.load_generation,
+                    result: Ok(Arc::default()),
+                })),
+            );
+        }
     }
 
     pub fn browser_reply(

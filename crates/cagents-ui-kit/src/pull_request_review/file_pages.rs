@@ -418,7 +418,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{
-        entry, finish_load, loaded, remote_file, state, target, viewed_answer,
+        entry, finish_discussion, finish_load, loaded, remote_file, state, target, viewed_answer,
     };
     use super::*;
     use crate::repository::ChangeKind;
@@ -957,6 +957,7 @@ mod tests {
             )
         };
         let timed_read = |state: &mut State| {
+            finish_discussion(state);
             let due = state.last_refresh.unwrap() + REVIEW_REFRESH_INTERVAL;
             let load = state.load_generation;
             drop(state.update(Action::RefreshIfDue(due)));
@@ -986,6 +987,7 @@ mod tests {
         assert!(!visible(&state, 205));
 
         let host = state.target.as_ref().unwrap().repository.authority();
+        finish_discussion(&mut state);
         crate::github::polling::with_scope("hidden-review-mark-refresh-test", || {
             let due = state.last_refresh.unwrap() + REVIEW_REFRESH_INTERVAL;
             drop(state.update(Action::RefreshIfDue(due)));
