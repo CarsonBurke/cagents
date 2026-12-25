@@ -167,7 +167,7 @@ impl Handle {
                 continue;
             }
             if let Err(error) = settle(&project.repository, cancellation) {
-                // The next look, an hour later, would say it again.
+                // Every look would say it again.
                 tracing::debug!(
                     project = %project.repository.display(),
                     %error,
