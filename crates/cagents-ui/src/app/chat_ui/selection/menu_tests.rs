@@ -305,6 +305,10 @@ fn a_right_click_on_a_link_offers_that_link() {
 fn a_right_click_on_a_link_keeps_what_is_selected() {
     let mut chat = Conversation::of_links();
     let at = chat.with(|ui, renderer| tab_to(ui, renderer, DOCS));
+    let selection = |chat: &Conversation| {
+        let bookmark = chat.bookmark.borrow();
+        bookmark.anchor.zip(bookmark.end)
+    };
     for (words, offered) in [
         ("Nothing to follow", OF_LINK.to_vec()),
         ("See ", [OF_LINK, OF_TEXT].concat()),
@@ -315,12 +319,12 @@ fn a_right_click_on_a_link_keeps_what_is_selected() {
         assert_eq!(chat.entries(), OF_TEXT, "{words}");
         chat.with(|ui, renderer| press(ui, renderer, key(Named::Escape, Code::Escape)));
         assert!(chat.entries().is_empty(), "{words}");
-        let selected = chat.bookmark.borrow().range();
-        assert!(selected.is_some(), "{words}");
+        assert!(chat.bookmark.borrow().range().is_some(), "{words}");
+        let selected = selection(&chat);
 
         chat.right_click(at);
         assert_eq!(chat.entries(), offered, "{words}");
-        assert!(chat.bookmark.borrow().range() == selected, "{words}");
+        assert_eq!(selection(&chat), selected, "{words}");
         chat.with(|ui, renderer| press(ui, renderer, key(Named::Escape, Code::Escape)));
     }
 }
