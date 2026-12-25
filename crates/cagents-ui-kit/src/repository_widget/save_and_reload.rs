@@ -107,12 +107,13 @@ impl RepositoryRuntime {
     /// Keeps a copy of the edits no file holds yet, on this computer, also of
     /// a device's file. A save waits for typing to pause and can take long
     /// over a bad connection, or fail, so one that is due or running is no
-    /// reason to go without.
+    /// reason to go without. A saved text the disk didn't confirm is kept as
+    /// well.
     fn unsaved_copy_task(&self) -> Option<Task<RepositoryAction>> {
         let DocumentState::Editable(document) = &self.document else {
             return None;
         };
-        if !document.dirty {
+        if !document.dirty && document.durability_warning().is_none() {
             return None;
         }
         let place = self

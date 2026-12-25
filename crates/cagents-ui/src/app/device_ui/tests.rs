@@ -7969,9 +7969,9 @@ fn unsaved_edits_in_files_survive_a_kill() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     let project = ListedProject::install(&mut app);
     let path = project.main.join("notes.txt");
-    let left = || unsaved::find_other_than("", &device_place(path.clone()));
+    let left = || unsaved::find_other_than("", None, &device_place(path.clone()));
     assert_eq!(
-        unsaved::find_other_than("", &unsaved::Place::new(None, path.clone())),
+        unsaved::find_other_than("", None, &unsaved::Place::new(None, path.clone())),
         None,
         "this computer's file of that path isn't the one edited"
     );
