@@ -1325,6 +1325,32 @@ fn a_run_asked_to_stop_is_cancelled_when_its_provider_exits_instead() {
     assert_eq!(registry.agent_run(run).unwrap().state, State::Failed);
 }
 
+/// A stop that found no provider to ask isn't why it exited. The run still
+/// doesn't go on after a cut, and a stop the provider was asked for counts.
+#[test]
+fn a_run_whose_stop_reached_nothing_ends_as_its_provider_did() {
+    for (asked, expected) in [(false, State::Failed), (true, State::Cancelled)] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        if asked {
+            let chat = chat(&registry, run);
+            registry.ask_agent_to_stop(chat, true).unwrap();
+        }
+        registry.stop_did_not_reach(run).unwrap();
+        report(&mut registry, run, State::Failed, crashed(), 6);
+        let ended = registry.agent_run(run).unwrap();
+        assert_eq!(ended.state, expected);
+        assert_eq!(ended.result, crashed());
+    }
+
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    registry.stop_did_not_reach(run).unwrap();
+    registry.interrupt_unproven_agent_runs(6).unwrap();
+    assert!(!registry.agent_run_was_cut_off(run).unwrap());
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Interrupted);
+}
+
 /// Nor does a crash keep the turn an update stopped from going on after it.
 #[test]
 fn a_run_an_update_stopped_goes_on_though_its_provider_exits() {

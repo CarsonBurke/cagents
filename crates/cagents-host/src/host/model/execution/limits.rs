@@ -232,8 +232,9 @@ pub(in crate::host::model) fn downgrade(tx: &Transaction<'_>) -> Result<(), Stri
 }
 
 /// What `agent_runs.stop_asked` says of a run that was under way when stops
-/// began to be kept: someone may have asked it to stop. It is 1 where someone
-/// did, and 0 where nobody has.
+/// began to be kept: someone may have asked it to stop. It says the same of one
+/// that someone did ask, but whose provider [never heard](Registry::stop_did_not_reach).
+/// It is 1 where someone asked its provider, and 0 where nobody has.
 const STOP_NOT_KNOWN: u8 = 2;
 
 /// A run can be cut off rather than stopped at a limit, unless it was asked to
@@ -1388,6 +1389,21 @@ impl Registry {
                  WHERE state IN ('running', 'waiting') AND stop_asked != ?2
                    AND agent IN (SELECT id FROM agents WHERE session_id = ?1)",
                 params![chat.to_string(), asked],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Someone asked that `run` stop while nothing could reach its provider. It
+    /// doesn't go on by itself if its process turns out to be gone, but how
+    /// that process ends is not the stop's doing. A stop its provider was
+    /// asked for stays as it is.
+    pub(in crate::host) fn stop_did_not_reach(&mut self, run: RunId) -> Result<(), String> {
+        self.db
+            .execute(
+                "UPDATE agent_runs SET stop_asked = ?2
+                 WHERE id = ?1 AND state IN ('running', 'waiting') AND stop_asked = 0",
+                params![run.to_string(), STOP_NOT_KNOWN],
             )
             .map(drop)
             .map_err(|error| error.to_string())

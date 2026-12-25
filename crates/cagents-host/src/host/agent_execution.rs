@@ -4872,8 +4872,12 @@ fn control(
                         let handle = handle.as_ref().ok_or_else(|| {
                             // Its process just ended, or can't be reached: once
                             // it is found gone, the run doesn't go on.
-                            if let Some(chat) = chat {
-                                super::unfinished::ask_agent_to_stop(host, chat, true);
+                            let kept = registry
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .stop_did_not_reach(active);
+                            if let Err(error) = kept {
+                                tracing::warn!(run = %active, %error, "cannot save that a run was to stop");
                             }
                             stopped(unreachable.unwrap_or_else(|| NO_LIVE_PROVIDER.into()))
                         })?;

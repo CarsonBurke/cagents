@@ -5770,6 +5770,73 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
     drop(courier);
 }
 
+/// An interrupt that can't reach a held agent stops nothing, so a crash of its
+/// provider afterwards is still one.
+#[test]
+fn a_crash_after_an_interrupt_that_reached_nothing_fails_the_run() {
+    use crate::host::state::HeldAgent;
+    if isolated("a_crash_after_an_interrupt_that_reached_nothing_fails_the_run").is_some() {
+        return;
+    }
+    let (host, mut request, _path) = fixture();
+    let owner = Authority::default();
+    request.prompt = "ASK_PERMISSION before running".into();
+    let accepted = submit(&host, &owner, request).unwrap();
+    let (agent, id) = (accepted.agent.id, accepted.run.id);
+    pending_requests(&host, agent);
+    let registry = registry(&host).unwrap();
+    let run = || registry.lock().unwrap().agent_run(id).unwrap();
+    eventually(|| run().state == State::Waiting, "the run never waited");
+    let saved = registry.lock().unwrap().agent(agent).unwrap();
+    let Some(HostedSession::Chat(session)) = saved.session else {
+        unreachable!()
+    };
+    let _attached = {
+        let mut state = host.lock().unwrap();
+        state.hold_agent(
+            session.id,
+            HeldAgent {
+                agent: Some(agent),
+                title: None,
+                reason: "the console did not start".into(),
+                helper: crate::daemon::holder_registry::Process::read(std::process::id() as i32)
+                    .unwrap(),
+                sources: vec![session.clone()],
+                runs: None,
+            },
+        );
+        state.chats.remove(&session.id).unwrap()
+    };
+    let refused = process(
+        &host,
+        owner,
+        Operation::Control {
+            agent,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(refused.contains("the console did not start"), "{refused}");
+
+    let waiting = run();
+    assert_eq!(waiting.state, State::Waiting, "{waiting:?}");
+    let crashed = Update::Finished {
+        state: State::Failed,
+        result: crate::agent_execution::ResultSummary {
+            diagnostic: Some(crate::agent_execution::ProviderExit::Status(3).diagnostic()),
+            ..Default::default()
+        },
+    };
+    let ended = registry
+        .lock()
+        .unwrap()
+        .report_agent_run(id, waiting.revision, crashed, now())
+        .unwrap();
+    assert_eq!(ended.state, State::Failed, "{ended:?}");
+}
+
 #[test]
 fn only_an_agents_owner_controls_it_and_only_the_person_also_reads_its_requests() {
     if isolated("only_an_agents_owner_controls_it_and_only_the_person_also_reads_its_requests")
