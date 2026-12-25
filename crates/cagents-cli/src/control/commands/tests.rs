@@ -233,7 +233,7 @@ fn a_run_a_link_took_to_another_project_names_both() {
                 .iter()
                 .flat_map(|path| ["--project", path.to_str().unwrap()]),
         );
-        let mut accepted = accepted(Uuid::from_u128(1), State::Queued).summary;
+        let mut accepted = accepted(Uuid::from_u128(1), State::Accepted).summary;
         accepted.project = used.to_path_buf();
         execute_with(
             arguments(&args),
