@@ -14630,9 +14630,30 @@ fn window_close_protects_attachments_and_request_answers() {
                 .attachments
                 .push(malformed_image("/workspace/draft.png")),
             _ => {
+                Arc::make_mut(&mut runtime.snapshot).requests = vec![chat::Request {
+                    kind: chat::RequestKind::Question,
+                    id: "request".into(),
+                    title: "Questions".into(),
+                    description: String::new(),
+                    fields: vec![chat::Field {
+                        id: "question".into(),
+                        label: "Question".into(),
+                        description: String::new(),
+                        choices: Vec::new(),
+                        multiple: false,
+                        secret: false,
+                        initial: String::new(),
+                        choices_only: false,
+                    }],
+                    actions: Vec::new(),
+                    subject: None,
+                }];
                 runtime.answers.insert(
                     ("request".into(), "question".into()),
-                    vec!["partial answer".into()],
+                    FieldValue {
+                        chosen: Vec::new(),
+                        typed: "partial answer".into(),
+                    },
                 );
             }
         }
@@ -16436,8 +16457,8 @@ fn clipboard_png() -> clipboard_image::Image {
     clipboard_image::Image::try_from((bytes, "image/png".to_owned())).unwrap()
 }
 
-/// A pasted image on its way to a device, with a Send waiting for it.
-fn waiting_device_paste(
+/// A pasted image on its way to a device.
+fn loading_device_paste(
     app: &mut Cagents,
     target: Target,
 ) -> attachment_inserts::Work<draft_input::Image> {
@@ -16447,6 +16468,15 @@ fn waiting_device_paste(
         .attachment_inserts
         .keep_source(job.id(), attachment_inserts::Source::Image(clipboard_png()));
     let _ = app.handle_chat_ui(Action::AttachmentProgress(job.id(), 0, 4 << 20));
+    job
+}
+
+/// A pasted image on its way to a device, with a Send waiting for it.
+fn waiting_device_paste(
+    app: &mut Cagents,
+    target: Target,
+) -> attachment_inserts::Work<draft_input::Image> {
+    let job = loading_device_paste(app, target);
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(
         runtime
@@ -16581,6 +16611,53 @@ fn cancelling_a_stuck_device_transfer_keeps_the_draft_and_its_image() {
     assert!(runtime.attachment_inserts.unsent.is_none());
     assert_eq!(runtime.composer.text(), "Look at this ");
     assert_eq!(runtime.attachment_loading_caption(), None);
+}
+
+/// A dictated message waits for its last words before it waits for its image.
+/// Stopped or failed by then, the transfer keeps the Send for Retry too.
+#[test]
+fn a_dictated_send_goes_with_the_image_a_device_is_sent_again() {
+    use dictation::tests::{SESSION, final_text, hear, listen_in, stopped};
+
+    if !on_fixture_device("a_dictated_send_goes_with_the_image_a_device_is_sent_again") {
+        return;
+    }
+    let _admission = attachment_draft::test_admission();
+    for cancelled in [true, false] {
+        let (mut app, card, target) = draft_app();
+        listen_in(&mut app, card, SESSION, "Look at", 7);
+        let job = loading_device_paste(&mut app, target);
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert!(chat_runtime(&app, card).has_deferred_dictation_send());
+        drop(app.update(Message::ChatUi(if cancelled {
+            Action::CancelAttachmentTransfers(target)
+        } else {
+            Action::ImageSaved(
+                job,
+                Err(clipboard_image::StagingError::Failed(
+                    "fixture stopped responding while the image was sent.".into(),
+                )),
+            )
+        })));
+        hear(&mut app, final_text("this"));
+        hear(&mut app, stopped(SESSION));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "nothing goes without the image");
+        assert_eq!(runtime.composer.text().trim_end(), "Look at this");
+        let unsent = runtime.attachment_inserts.unsent.as_ref().unwrap();
+        assert_eq!(unsent.send, Some(PromptMode::Send));
+        assert!(
+            unsent
+                .caption()
+                .ends_with("The image wasn't sent, so neither was your message.")
+        );
+
+        drop(app.update(Message::ChatUi(Action::RetryUnsentAttachments(target))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachment_inserts.count(), 1);
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
+        drop(app.update(Message::ChatUi(Action::CancelAttachmentTransfers(target))));
+    }
 }
 
 /// One image can fail while another is still on its way. Both are said, and
@@ -42464,7 +42541,7 @@ fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_
         chat_runtime(app, card)
             .answers
             .get(&("deploy".to_owned(), field.to_owned()))
-            .cloned()
+            .map(|value| value.saved().0)
             .unwrap_or_default()
     };
     assert_eq!(answer(&app, "target"), ["staging"]);
@@ -42499,6 +42576,62 @@ fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_
         ["staging"],
         "a field with a box to empty keeps its one choice"
     );
+}
+
+/// A form an agent filled in beforehand is nobody's work until it is changed:
+/// left as it came, it holds up neither the terminal nor an update.
+#[test]
+fn only_an_answer_the_person_gave_holds_up_leaving_a_chat() {
+    let (mut app, card, target) = live_app(Some("preset-form"));
+    let field = |id: &str, choices: &[&str], secret: bool, initial: &str| chat::Field {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+        choices: choices
+            .iter()
+            .map(|id| chat::Choice {
+                id: (*id).into(),
+                label: (*id).into(),
+                description: String::new(),
+            })
+            .collect(),
+        multiple: false,
+        secret,
+        initial: initial.into(),
+        choices_only: false,
+    };
+    let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+    snapshot.generation += 1;
+    snapshot.requests = vec![chat::Request {
+        kind: chat::RequestKind::Question,
+        id: "form".into(),
+        title: "Deploy".into(),
+        description: String::new(),
+        fields: vec![
+            field("target", &["staging", "production"], false, "staging"),
+            field("branch", &[], false, "main"),
+            field("token", &[], true, "preset"),
+        ],
+        actions: Vec::new(),
+        subject: None,
+    }];
+    show_chat_snapshot_for_test(&mut app, card, snapshot);
+    assert_eq!(chat_runtime(&app, card).transition_blocker(), None);
+    assert!(!app.shared_chat_has_local_work(card));
+
+    let blocked = |app: &mut Cagents, action: Action| {
+        drop(app.update(Message::ChatUi(action)));
+        chat_runtime(app, card).transition_blocker().is_some()
+    };
+    let choose =
+        |choice: &str| Action::Choice(target, "form".into(), "target".into(), choice.into());
+    let write =
+        |field: &str, text: &str| Action::Field(target, "form".into(), field.into(), text.into());
+    assert!(blocked(&mut app, choose("production")));
+    assert!(!blocked(&mut app, choose("staging")), "as it came");
+    assert!(blocked(&mut app, write("branch", "release")));
+    assert!(!blocked(&mut app, write("branch", "")), "cleared");
+    assert!(blocked(&mut app, write("token", "hunter2")));
 }
 
 /// A note for a refusal is written in a box opened for it and goes only with

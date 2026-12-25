@@ -2636,13 +2636,27 @@ fn terminal_output(
                     environment: BTreeMap::new(),
                 }
             };
+            let id = TerminalId::new();
+            // As in a window, the output is kept so that it is still there after
+            // the computer restarts, except for a sign-in, whose screen can
+            // carry an authorization code. A terminal is worth starting without.
+            let transcript_path = if cagents::account::login::is_sign_in(&recipe) {
+                None
+            } else {
+                match client.prepare_terminal_transcript(id, None) {
+                    Ok(path) => path,
+                    Err(ControlError::Remote { .. }) => None,
+                    // Its late answer would be taken for the next request's.
+                    Err(error) => return Err(protocol_error(error)),
+                }
+            };
             let session = TerminalSession {
                 owned_codex_listener: None,
                 recovery_origin: None,
                 predecessor: None,
-                id: TerminalId::new(),
+                id,
                 launch: recipe.clone(),
-                transcript_path: None,
+                transcript_path,
                 resume_hint: None,
                 continuity: TerminalContinuity::RelaunchAvailable {
                     recipe,

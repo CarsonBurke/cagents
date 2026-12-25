@@ -550,12 +550,14 @@ pub(super) fn wait(
 
 /// [`wait`], holding new turns from the moment the person confirms until
 /// the caller drops the returned [`Drain`]: hold it until the launch fence
-/// holds them instead. Optionally carries a reason why a previously confirmed
-/// review was reopened so both the status message and the user see what changed.
+/// holds them instead. The review opens under `policy`. Optionally carries a
+/// reason why a previously confirmed review was reopened so both the status
+/// message and the user see what changed.
 pub(super) fn wait_draining_with_notice(
     state: &Path,
     job: &mut UpdateJob,
     terminal: bool,
+    policy: impact::Policy,
     review_notice: Option<String>,
     observe: impl FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>,
 ) -> Result<(impact::Preview, Drain), UpdateError> {
@@ -563,7 +565,7 @@ pub(super) fn wait_draining_with_notice(
         state,
         job,
         terminal,
-        Opening::Review(DEFAULT_POLICY),
+        Opening::Review(policy),
         review_notice,
         CONFIRMATION_LIFETIME,
         DRAIN_LIMIT,
