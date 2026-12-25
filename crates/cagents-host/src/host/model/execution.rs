@@ -3755,6 +3755,11 @@ impl Registry {
                         } else {
                             None
                         };
+                    // One that waited to go on was stopped by the update alone,
+                    // whoever ended the wait.
+                    let on_request = suspended == Some(UpdateSuspension::Stopped)
+                        && continuation_forgone(&tx, run.id)?
+                        && !(run.state == State::Accepted && resumes_after_update(&tx, run.id)?);
                     // Teardown was confirmed, so this is a deliberate stop, not
                     // lost evidence (`Interrupted`). Cancelled leaves the agent
                     // free to take new work; nothing resends this prompt.
@@ -3782,9 +3787,7 @@ impl Registry {
                     {
                         changed = true;
                         run.result.diagnostic = Some(
-                            if suspension == UpdateSuspension::Stopped
-                                && continuation_forgone(&tx, run.id)?
-                            {
+                            if on_request {
                                 STOPPED_ON_REQUEST_AT_UPDATE_UNCONFIRMED
                             } else {
                                 suspension.unconfirmed()

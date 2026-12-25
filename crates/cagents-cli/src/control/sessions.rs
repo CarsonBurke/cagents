@@ -826,13 +826,16 @@ fn omitted_line(omitted: &[&Member]) -> Option<String> {
 
 /// A listed session as `--json` reports it: its directory entry, with its
 /// usage limit and account, and its prompt cache where a message would find
-/// it cold. Its `state` reads `Limited` while a usage limit stops it, unless
-/// its provider reports that it waits for the person.
+/// it cold. Its `state` is its provider's, except that a wait for the
+/// person that only cagents knows of comes first, as in a listing, and then
+/// `Limited` while a usage limit stops it.
 pub(super) fn session_json(member: &Member, now: u64) -> Value {
     let mut value = json!(member.session);
     value["lineage_channel"] = json!(member.session.lineage_channel);
-    if member.limit.is_some() && (member.exited || !member.session.state.waits_on_user()) {
-        value["state"] = json!("Limited");
+    match member.shown() {
+        Some(Shown::Limited) if member.limit.is_some() => value["state"] = json!("Limited"),
+        Some(Shown::Reported(state)) if state.waits_on_user() => value["state"] = json!(state),
+        _ => {}
     }
     value["limit"] = json!(member.limit);
     value["account"] = json!(member.account);

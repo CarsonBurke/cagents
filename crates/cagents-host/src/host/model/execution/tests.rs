@@ -6579,6 +6579,41 @@ fn forgoing_a_claimed_or_lost_continuation_keeps_the_queue_going() {
     assert!(registry.agent_run_is_queued(queued).unwrap());
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
 
+    // Its process stopping under another update, as it waits to go on or in
+    // the turn the update stopped: only the latter ended because of the stop.
+    for waiting in [true, false] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (head, queued, source) = turn_an_update_stopped(&mut registry, &spawn);
+        if waiting {
+            registry.interrupt_unproven_agent_runs(5).unwrap();
+            let claim = Accepted {
+                agent: registry.agent(head.agent.id).unwrap(),
+                run: registry.agent_run(head.run.id).unwrap(),
+                created: true,
+            };
+            assert!(registry.claim_agent_dispatch(&claim, 6).unwrap());
+            assert_eq!(
+                registry.mark_update_suspension(head.agent.id, 7).unwrap(),
+                Some(head.run.id)
+            );
+        }
+        registry
+            .forgo_update_continuations(head.agent.id, 8)
+            .unwrap();
+        assert!(registry.stop_agent_process(&source, 9).unwrap());
+        let ended = registry.agent_run(head.run.id).unwrap();
+        assert_eq!(ended.state, State::Cancelled, "{ended:?}");
+        assert_eq!(
+            ended.result.diagnostic.as_deref(),
+            Some(if waiting {
+                STOPPED_FOR_UPDATE_UNCONFIRMED
+            } else {
+                STOPPED_ON_REQUEST_AT_UPDATE_UNCONFIRMED
+            })
+        );
+        assert!(registry.agent_run_is_queued(queued).unwrap());
+    }
+
     // Closing the agent promises nothing of what was queued.
     let (mut registry, _directory, spawn) = fixture();
     let (head, _queued, _source) = turn_an_update_stopped(&mut registry, &spawn);

@@ -984,6 +984,13 @@ fn a_limited_session_reads_limited_with_its_reset_and_account() {
     assert!(row.contains(" waiting  work "), "{row}");
     assert!(row.contains("stopped, resets in 2 hr"), "{row}");
 
+    // As it does where only cagents knows what it asks.
+    member.session.state = ActivityState::Idle;
+    member.standing = Some(Standing::Approval);
+    assert_eq!(session_json(&member, 0)["state"], "Approval");
+    member.session.state = ActivityState::Waiting;
+    member.standing = None;
+
     // Without a dated reading, the provider's own words date the reset.
     member.limit.as_mut().unwrap().resets_at = None;
     assert_eq!(

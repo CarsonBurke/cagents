@@ -22409,7 +22409,7 @@ fn a_refused_close_stays_on_its_pane_and_ends_what_holds_it() {
     refused_once(&mut app, card);
     let _ = app.begin_chat_close(card);
     let close = app.chat_ui.phases[&card].target();
-    let reason = "Codex is still running for this chat, but the Cagents helper that controlled it is gone, so the chat was kept rather than leave Codex running unseen.";
+    let reason = "Codex is still running for this chat, but the cagents helper that controlled it is gone, so the chat was kept rather than leave Codex running unseen.";
     let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
         close,
         Box::new(source.clone()),
