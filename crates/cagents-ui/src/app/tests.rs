@@ -16238,8 +16238,13 @@ impl<'a> Keyboard<'a> {
 
     /// Clicks `control`.
     pub(super) fn click(&mut self, control: &widget::Id) {
-        use cosmic::iced::mouse;
         let at = self.center_of(control);
+        self.click_at(at);
+    }
+
+    /// Clicks whatever is at `at`.
+    pub(super) fn click_at(&mut self, at: iced::Point) {
+        use cosmic::iced::mouse;
         let landing = self.app.has_landing();
         let (messages, _) = self.events(
             &[
@@ -20558,7 +20563,9 @@ fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
             app.source_control_mutations
                 .get(worktree)
                 .map(|mutation| mutation.kind),
-            app.status.is_some(),
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message.contains("isn’t in an open project")),
         )
     };
     let hunk = |card, runtime: &RepositoryRuntime| RepositoryAction::StageHunk {
