@@ -1557,6 +1557,8 @@ pub(in crate::host) struct ChoosingMode {
     /// The agent whose conversation it is, and what it takes the place of
     /// there.
     agent: Option<(AgentId, Option<String>)>,
+    /// The conversation it is noted as picked for, and what was before.
+    picked: Option<(String, Option<unfinished::Pick>)>,
 }
 
 /// From when a permission mode the person chose counts.
@@ -1664,6 +1666,7 @@ pub(in crate::host) fn choosing_mode(
         held,
         kept: None,
         agent: None,
+        picked: None,
     };
     let saved = match host.services().execution_registry() {
         Some(registry) => choosing.save(&mut registry.lock().unwrap_or_else(|p| p.into_inner())),
@@ -1673,6 +1676,10 @@ pub(in crate::host) fn choosing_mode(
         tracing::warn!(%chat, %error, "cannot save the permission mode the person chose");
         choosing.undone(host);
         return Err(MODE_NOT_SAVED.into());
+    }
+    if let Some(chats) = host.services().unfinished() {
+        let before = chats.pick_mode(&conversation, mode);
+        choosing.picked = Some((conversation, before));
     }
     Ok(choosing)
 }
@@ -1765,6 +1772,11 @@ impl ChoosingMode {
 
     /// Its process was never told, or never takes it.
     pub(in crate::host) fn undone(self, host: &SharedHost) {
+        if let Some((conversation, before)) = self.picked
+            && let Some(chats) = host.services().unfinished()
+        {
+            chats.unpick_mode(&conversation, before);
+        }
         self.held.note_choice(self.chosen);
         if self.counts != Counts::OnceShown {
             self.held.confirms_again(self.confirmed);

@@ -703,6 +703,7 @@ impl Continuations {
         }
         if every {
             keep_modes(host);
+            see_picked_modes(host);
         }
         next
     }
@@ -2489,8 +2490,8 @@ impl<'a> Attempt<'a> {
     /// What the next process of the conversation, `session`, is given of
     /// `kept`. A project that is off may leave less of a permission mode that
     /// was only read from the last process, unless the launch names one
-    /// somebody asked for. One the person chose for when the conversation goes
-    /// on stands.
+    /// somebody asked for or somebody picked it. One the person chose for when
+    /// the conversation goes on stands.
     fn given_back(&self, kept: &Kept, session: &chat::Session) -> Kept {
         let mut given = kept.clone();
         given.permission_mode = given
@@ -4410,9 +4411,16 @@ pub(in crate::host) fn goes_on_as(host: &SharedHost, ended: &chat::Session, next
     let conversation = conversation_of(next);
     if modes.row(&conversation).is_none()
         && let Some(mode) = modes.kept(&ended.id.to_string())
-        && let Err(error) = owed_modes::owe(host, &conversation, Some(&mode))
     {
-        tracing::warn!(chat = %next.id, %error, "cannot save which permission mode a conversation is owed");
+        // It is still picked, where somebody did that.
+        if is_picked(host, ended, &mode)
+            && let Some(chats) = host.services().unfinished()
+        {
+            chats.pick_mode(&conversation, &mode);
+        }
+        if let Err(error) = owed_modes::owe(host, &conversation, Some(&mode)) {
+            tracing::warn!(chat = %next.id, %error, "cannot save which permission mode a conversation is owed");
+        }
     }
 }
 
@@ -4868,8 +4876,9 @@ fn follow_mode(
 }
 
 /// The process of `chat` was sent the permission mode the person
-/// [chose](choosing_mode). A wider one counts once the process has it. The
-/// caller holds neither the host nor the registry.
+/// [chose](choosing_mode). A wider one counts once the process has it, and
+/// only then is the conversation known to be in the one that was picked.
+/// The caller holds neither the host nor the registry.
 pub(in crate::host) fn mode_chosen(
     host: &SharedHost,
     chat: TerminalId,
@@ -4884,6 +4893,7 @@ pub(in crate::host) fn mode_chosen(
         let arrived = waits::mode_arrived(host, chat, handle, &mode, later);
         if arrived {
             settle_earlier_mode(host, chat);
+            see_picked_mode(host, chat, &mode);
         }
         arrived
     });
@@ -5227,6 +5237,72 @@ fn goes_on_with_less(host: &SharedHost, place: &Place, handle: &runtime::Handle)
         &let_go,
         &shown,
     ))
+}
+
+/// Looks which chats are still in the permission mode somebody picked for them.
+fn see_picked_modes(host: &SharedHost) {
+    let Some(chats) = host.services().unfinished() else {
+        return;
+    };
+    let open: Vec<_> = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let sessions = state
+            .chats
+            .values()
+            .map(|record| (record, record.current_session()))
+            .filter(|(_, session)| chats.has_pick(session));
+        sessions
+            .map(|(record, session)| (session, record.handle(), record.execution_instance()))
+            .collect()
+    };
+    let modes = host.services().owed_modes();
+    for (session, handle, instance) in open {
+        // One that is still owed a mode, or goes on without it, is in whichever
+        // its process started in.
+        let conversation = conversation_of(&session);
+        if !handle.is_completed()
+            && modes.get(&conversation).is_none()
+            && modes.let_go(&conversation).is_none()
+            && let Some(mode) = mode_had(&handle, &mut None)
+        {
+            // Some modes come only once the conversation is at rest, so until
+            // then their provider hasn't refused them.
+            if chats.awaits_pick(&session, &mode)
+                && (handle.turn_state().running || handle.mode_wait().is_some())
+            {
+                continue;
+            }
+            chats.mode_seen(&session, instance, &mode);
+        }
+    }
+}
+
+/// The process of `chat` has `mode`, which somebody picked.
+fn see_picked_mode(host: &SharedHost, chat: TerminalId, mode: &str) {
+    let Some(chats) = host.services().unfinished() else {
+        return;
+    };
+    let process = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let record = state.chats.get(&chat);
+        record.map(|record| (record.current_session(), record.execution_instance()))
+    };
+    if let Some((session, instance)) = process {
+        chats.mode_seen(&session, instance, mode);
+    }
+}
+
+/// Whether somebody picked `mode` for the conversation of `session`.
+pub(in crate::host) fn is_picked(host: &SharedHost, session: &chat::Session, mode: &str) -> bool {
+    let Some(chats) = host.services().unfinished() else {
+        return false;
+    };
+    let current = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let record = state.chats.get(&session.id);
+        record.map(|record| record.current_session())
+    };
+    chats.is_picked(session, mode) || current.is_some_and(|current| chats.is_picked(&current, mode))
 }
 
 /// Owes the conversation of `agent`, opened again by a daemon that never saw

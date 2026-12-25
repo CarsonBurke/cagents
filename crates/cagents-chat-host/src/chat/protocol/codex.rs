@@ -1293,6 +1293,20 @@ fn looser(modes: &[&str], limit: &str, current: &Value) -> bool {
 /// Codex's setting for what the workspace-write sandbox gives beyond its name.
 const WORKSPACE_WRITE: &str = "sandbox_workspace_write";
 
+/// Whether a thread with `approval` and `sandbox` does more than `limit`, its
+/// sandbox or approval policy by the names of `thread/start`.
+fn allows_more(setting: &str, limit: &str, approval: &Value, sandbox: &Value) -> bool {
+    if setting == "sandbox" {
+        let mut kinds = SANDBOXES.iter();
+        return kinds
+            .find(|(spelled, _)| *spelled == limit)
+            .is_some_and(|(_, kind)| looser(&SANDBOXES.map(|(_, kind)| kind), kind, sandbox));
+    }
+    // An agent that may not ask can't leave its sandbox either.
+    let kept = approval == "never" && sandbox != "dangerFullAccess";
+    !kept && looser(&APPROVALS, limit, approval)
+}
+
 /// The limits of `trust`, those of a project that is off, that a thread with
 /// `approval` and `sandbox` does more than, as Codex's settings.
 fn beyond_limits(
@@ -1303,16 +1317,14 @@ fn beyond_limits(
     let limits = trust.limits.iter().filter_map(|(setting, limit)| {
         if *setting == "sandbox" {
             let (_, wanted) = SANDBOXES.iter().find(|(spelled, _)| spelled == limit)?;
-            let looser = looser(&SANDBOXES.map(|(_, kind)| kind), wanted, sandbox);
+            let looser = allows_more(setting, limit, approval, sandbox);
             return looser.then(|| ("sandboxPolicy".into(), json!({"type":wanted})));
         }
         let looser = if trust.resumed.contains_key(setting) {
             // Nothing else says what the project forbids.
             approval != limit
         } else {
-            // An agent that may not ask can't leave its sandbox either.
-            let kept = approval == "never" && sandbox != "dangerFullAccess";
-            !kept && looser(&APPROVALS, limit, approval)
+            allows_more(setting, limit, approval, sandbox)
         };
         looser.then(|| ((*setting).into(), json!(limit)))
     });
@@ -1377,9 +1389,21 @@ fn kept_from_project(
     limits: &serde_json::Map<String, Value>,
 ) -> Option<Item> {
     let saved = trust.saved.as_ref()?;
-    let held = limits.contains_key("sandboxPolicy");
-    let profile =
-        configured_profile(reply).filter(|profile| !held && !saved.profiles.contains(*profile));
+    let held = limits.get("sandboxPolicy");
+    let profile = configured_profile(reply)
+        .filter(|profile| held.is_none() && !saved.profiles.contains(*profile));
+    let sandbox = &held.unwrap_or(&reply["sandbox"])["type"];
+    let approval = limits
+        .get("approvalPolicy")
+        .unwrap_or(&reply["approvalPolicy"]);
+    // What nobody is known to have picked. A profile says more than its mode.
+    let mode = profile.is_none()
+        && sandbox.is_string()
+        && approval.is_string()
+        && saved
+            .known
+            .iter()
+            .any(|(setting, known)| allows_more(setting, known, approval, sandbox));
     let own = reply["cwd"].as_str().map(std::path::Path::new);
     let roots = reply["runtimeWorkspaceRoots"].as_array();
     // They stay with the thread in every mode, also one that only reads now.
@@ -1398,7 +1422,7 @@ fn kept_from_project(
                     .any(|allowed| real.starts_with(allowed))
         })
         .collect();
-    crate::project_trust::kept_from_project(profile, &folders)
+    crate::project_trust::kept_from_project(mode, profile, &folders)
 }
 
 /// `mode` with the limits of `trust` in place of what does more than those, or

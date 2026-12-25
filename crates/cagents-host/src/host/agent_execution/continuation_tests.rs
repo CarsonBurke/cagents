@@ -105,6 +105,8 @@ struct Limited {
     conversation: OnceLock<String>,
     /// Dropped first, so no move outlives its host.
     courier: Option<Courier>,
+    /// Keeps the modes somebody picked, where the daemon does.
+    picks: Option<unfinished::Writer>,
 }
 
 /// Whether a limit stopped the turn. The failure is on record before the turn
@@ -250,6 +252,7 @@ impl Limited {
             chat,
             conversation: OnceLock::new(),
             courier,
+            picks: None,
         }
     }
 
@@ -594,6 +597,15 @@ impl Limited {
         std::fs::write(path, rows).unwrap();
     }
 
+    /// The daemon keeps the modes somebody picks from now on, as an installed
+    /// one does.
+    fn keep_picks(&mut self) {
+        let record = self.root.join("chats.sqlite3");
+        let (chats, writer) = unfinished::Handle::at(&record).unwrap();
+        self.host.services().set_unfinished(Some(chats));
+        self.picks = Some(writer);
+    }
+
     /// The daemon ends, and the next one starts after the computer has.
     fn reboot(&mut self) {
         self.reboot_into("a-later-boot");
@@ -621,6 +633,9 @@ impl Limited {
             .unwrap();
         next.lock().unwrap().register_client(WINDOW);
         self.host = next;
+        if self.picks.take().is_some() {
+            self.keep_picks();
+        }
         self.courier = Some(Courier::start(&self.host).unwrap());
     }
 
@@ -3449,13 +3464,50 @@ fn a_mode_the_person_takes_along_stays_within_a_project_that_is_off() {
     assert!(!again, "{modes:?}");
 }
 
+/// One somebody picked for the conversation comes along whole, whoever moves it.
+#[test]
+fn a_picked_mode_comes_along_in_a_project_that_is_off() {
+    if isolated("host::agent_execution::continuation::tests::a_picked_mode_comes_along_in_a_project_that_is_off").is_some() {
+        return;
+    }
+    let mut chat = Limited::new();
+    chat.keep_picks();
+    chat.choose_mode(chat.chat.id, "acceptEdits");
+    chat.turn_off_project_in_plan_mode();
+    chat.run_out();
+    let successor = chat.assert_moved();
+    eventually("the conversation being asked to go on", || {
+        chat.prompts().len() == 2
+    });
+    let mode = chat.handle(successor).permission_mode();
+    assert_eq!(mode.as_deref(), Some("acceptEdits"));
+}
+
+#[test]
+fn a_picked_mode_the_person_takes_along_stands_in_a_project_that_is_off() {
+    if isolated("host::agent_execution::continuation::tests::a_picked_mode_the_person_takes_along_stands_in_a_project_that_is_off").is_some() {
+        return;
+    }
+    let mut chat = Limited::new();
+    chat.keep_picks();
+    chat.choose_mode(chat.chat.id, "acceptEdits");
+    chat.turn_off_project_in_plan_mode();
+    chat.hold(true);
+    chat.run_out();
+    let successor = chat.switch().unwrap();
+    let mode = chat.handle(successor).permission_mode();
+    assert_eq!(mode.as_deref(), Some("acceptEdits"));
+}
+
 /// One they chose for when the conversation goes on is their word for it.
 #[test]
 fn a_mode_chosen_for_later_is_taken_along_in_a_project_that_is_off() {
     if isolated("host::agent_execution::continuation::tests::a_mode_chosen_for_later_is_taken_along_in_a_project_that_is_off").is_some() {
         return;
     }
-    let chat = Limited::waiting_for_either(false);
+    let mut chat = Limited::waiting_for_either(false);
+    // The switch can end the wait before it is asked what they chose.
+    chat.keep_picks();
     chat.turn_off_project_in_plan_mode();
     chat.choose_mode(chat.chat.id, "acceptEdits");
     // It allows more, so it counts only once the process was seen to have it.
@@ -3538,6 +3590,21 @@ fn a_process_opens_in_no_more_than_the_mode_it_is_to_have() {
         .expect("nobody else has the mode");
     assert_eq!(opens_in(Some(full), full), full);
     assert_eq!(opens_in(None, full), "plan");
+}
+
+/// One somebody picked isn't lost by opening the conversation there, so it has
+/// that once the project is on again too.
+#[test]
+fn a_picked_mode_stays_kept_once_opened_in_a_project_that_is_off() {
+    if isolated("host::agent_execution::continuation::tests::a_picked_mode_stays_kept_once_opened_in_a_project_that_is_off").is_some() {
+        return;
+    }
+    let mut chat = Limited::new();
+    chat.keep_picks();
+    chat.choose_mode(chat.chat.id, "acceptEdits");
+    chat.turn_off_project_in_plan_mode();
+    let kept = chat.kept_once_opened("acceptEdits");
+    assert_eq!(kept.as_deref(), Some("acceptEdits"));
 }
 
 /// But the person's word for when the conversation goes on counts there.
@@ -3726,6 +3793,25 @@ fn a_refused_mode_leaves_the_one_that_was_kept() {
     // Its process was never told this one.
     choose("dontAsk").unwrap().undone(&chat.host);
     assert_eq!(kept(), (Some("plan".into()), true));
+}
+
+/// Nor does it count as picked, and the one picked before it does again.
+#[test]
+fn a_refused_mode_was_not_picked() {
+    if isolated("host::agent_execution::continuation::tests::a_refused_mode_was_not_picked")
+        .is_some()
+    {
+        return;
+    }
+    let mut chat = Limited::waiting();
+    chat.keep_picks();
+    let choose = |mode| choosing_mode(&chat.host, chat.chat.id, mode).unwrap();
+    let picked = |mode| is_picked(&chat.host, &chat.chat, mode);
+    drop(choose("acceptEdits"));
+    let refused = choose("auto");
+    assert!(picked("auto") && !picked("acceptEdits"));
+    refused.refused(&chat.host);
+    assert!(!picked("auto") && picked("acceptEdits"));
 }
 
 /// One that waits must not go on later in a mode the person took back.
@@ -4174,6 +4260,7 @@ impl LimitedAgent {
             chat,
             conversation: OnceLock::new(),
             courier,
+            picks: None,
         };
         let history = chat.history(&chat.accounts.default);
         std::fs::create_dir_all(history.parent().unwrap()).unwrap();
@@ -4667,6 +4754,7 @@ impl LimitedAgent {
             chat,
             conversation: OnceLock::new(),
             courier,
+            picks: None,
         };
         chat.choose_mode_unadmitted("workspaceWrite");
         let mut opens: serde_json::Value = serde_json::from_str(CODEX_FULL_ACCESS_CONFIG).unwrap();
@@ -4870,6 +4958,69 @@ fn a_run_cut_off_that_the_person_stops_as_it_is_sent_does_not_go_on() {
     assert_eq!(super::super::ownership::stop_cut_run(host, chat), Ok(true));
     *gate.lock().unwrap() = None;
     assert_eq!(run_ended(host, run).state, RunState::Cancelled);
+}
+
+/// Where somebody picked that mode, it has it in a project that is off by then.
+#[test]
+fn an_agent_cut_off_by_a_reboot_keeps_a_picked_mode_in_a_project_that_is_off() {
+    if isolated("host::agent_execution::continuation::tests::an_agent_cut_off_by_a_reboot_keeps_a_picked_mode_in_a_project_that_is_off").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let accounts = &agent.chat.accounts;
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    agent.chat.keep_picks();
+    agent.chat.choose_mode_unadmitted("acceptEdits");
+    agent.chat.turn_off_project_in_plan_mode();
+    let run = agent.at_work();
+    agent.chat.save_pane(agent.chat.session(agent.chat.chat.id));
+    keep_modes(&agent.chat.host);
+    see_picked_modes(&agent.chat.host);
+    // The next look must not find it before the daemon is gone.
+    agent.chat.courier = None;
+    cut_off_at_exit(&agent.chat.host);
+    agent.chat.reboot();
+
+    agent.assert_reports_all(run);
+    let opened = agent.chat.handle(session(&agent.chat.host, agent.agent));
+    assert_eq!(opened.permission_mode().as_deref(), Some("acceptEdits"));
+}
+
+/// A mode that comes only once the turn ends stays picked however long that is.
+#[test]
+fn a_mode_picked_during_a_long_turn_stays_picked() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_mode_picked_during_a_long_turn_stays_picked",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let accounts = &agent.chat.accounts;
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    agent.chat.keep_picks();
+    agent.at_work();
+    // Only the looks made here count.
+    agent.chat.courier = None;
+    let host = &agent.chat.host;
+    let session = agent.chat.session(agent.chat.chat.id);
+    let handle = agent.chat.handle(session.id);
+    let shown = handle.permission_mode();
+    assert!(shown.is_some_and(|mode| mode != "bypassPermissions"));
+    assert!(handle.turn_state().running);
+    let chats = host.services().unfinished().unwrap();
+    chats.pick_mode(&conversation_of(&session), "bypassPermissions");
+    for _ in 0..3 {
+        see_picked_modes(host);
+    }
+    assert!(chats.is_picked(&session, "bypassPermissions"));
+    // The process that has it is another one.
+    chats.mode_seen(&session, uuid::Uuid::new_v4(), "bypassPermissions");
+    assert_eq!(
+        chats.picked_mode(&session).as_deref(),
+        Some("bypassPermissions")
+    );
 }
 
 /// Its owner still learns what it had done where its conversation can't be

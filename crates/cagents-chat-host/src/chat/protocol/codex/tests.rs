@@ -16058,6 +16058,7 @@ fn a_resumed_thread_loses_what_a_project_that_is_off_allowed_its_sandbox() {
             workspace: BTreeMap::from([("networkAccess", false), ("excludeSlashTmp", true)]),
             profiles: BTreeSet::from(["mine".to_owned()]),
             folders: BTreeSet::from([PathBuf::from("/own")]),
+            ..Default::default()
         }),
         settings: settings.as_object().unwrap().clone(),
         ..Default::default()
@@ -16164,7 +16165,7 @@ fn a_resumed_thread_loses_what_a_project_that_is_off_allowed_its_sandbox() {
             &online,
             &folders[..1],
             None,
-            kept_from_project(Some("theirs"), &[]),
+            kept_from_project(false, Some("theirs"), &[]),
         ),
         (
             json!({"id": ":workspace"}),
@@ -16178,7 +16179,7 @@ fn a_resumed_thread_loses_what_a_project_that_is_off_allowed_its_sandbox() {
             &online,
             &folders[..],
             Some(&held),
-            kept_from_project(None, &["/theirs"]),
+            kept_from_project(false, None, &["/theirs"]),
         ),
         // More than the launch named, the profile doesn't stay.
         (
@@ -16194,14 +16195,14 @@ fn a_resumed_thread_loses_what_a_project_that_is_off_allowed_its_sandbox() {
             &reads,
             &folders[..],
             None,
-            kept_from_project(None, &["/theirs"]),
+            kept_from_project(false, None, &["/theirs"]),
         ),
         (
             Value::Null,
             &anything,
             &folders[..],
             Some(&written),
-            kept_from_project(None, &["/theirs"]),
+            kept_from_project(false, None, &["/theirs"]),
         ),
     ] {
         let mut chat = chat(Some("thread-exact"), &trust);
@@ -16267,7 +16268,112 @@ fn a_resumed_thread_loses_what_a_project_that_is_off_allowed_its_sandbox() {
         assert!(ready(&step));
         let says = step.events.contains(&Event::Item(reads_until_chosen()));
         assert_eq!(says, goes_on, "{answers:?}");
-        assert_eq!(kept(&step), kept_from_project(None, &["/theirs"]));
+        assert_eq!(kept(&step), kept_from_project(false, None, &["/theirs"]));
+    }
+}
+
+/// A mode somebody picked is permitted, never set: the thread can have been made
+/// stricter since where cagents didn't see it, as in the person's own terminal.
+/// One nobody is known to have picked stays, and the chat says so.
+#[test]
+fn a_resumed_thread_is_never_given_the_mode_somebody_picked() {
+    use crate::project_trust::{CodexTrust, SavedSandbox, kept_from_project, reads_until_chosen};
+    let settings = json!({"sandbox_workspace_write": {"network_access": false}});
+    let known = BTreeMap::from([
+        ("approvalPolicy", "on-request"),
+        ("sandbox", "workspace-write"),
+    ]);
+    let trust = CodexTrust {
+        projects: json!({}),
+        saved: Some(SavedSandbox {
+            known,
+            ..Default::default()
+        }),
+        settings: settings.as_object().unwrap().clone(),
+        ..Default::default()
+    };
+    let sent = |step: &Step, method: &str| {
+        let mut writes = step.writes.iter();
+        writes.find(|frame| frame["method"] == method).cloned()
+    };
+    let attached = |trust: &CodexTrust| {
+        let mut chat = adapter();
+        chat.thread = Some("thread-exact".into());
+        chat.attached = false;
+        chat.ready = false;
+        chat.trust = Some(trust.clone());
+        let mut step = Step::default();
+        chat.attach(None, &mut step).unwrap();
+        (chat, step)
+    };
+    let opened = |chat: &mut Codex, resume: &Value, approval: &str, sandbox: &str| {
+        let result = json!({
+            "thread": {"id": "thread-exact", "status": {"type": "idle"}},
+            "approvalPolicy": approval,
+            "sandbox": {"type": sandbox},
+        });
+        let step = chat
+            .receive(json!({"id": resume["id"], "result": result}))
+            .unwrap();
+        assert_eq!(sent(&step, "thread/settings/update"), None);
+        assert!(step.events.contains(&Event::Ready(true)));
+        step.events.into_iter().find_map(|event| match event {
+            Event::Item(item) if item.id.starts_with("cagents-project-") => Some(item),
+            _ => None,
+        })
+    };
+
+    // Resumes the thread after the answers to whether anything sets it going.
+    let resumed = |trust: &CodexTrust, goal: Value| {
+        let (mut chat, step) = attached(trust);
+        let goals = sent(&step, "thread/goal/get").unwrap();
+        let mut step = chat
+            .receive(json!({"id": goals["id"], "result": {"goal": goal}}))
+            .unwrap();
+        if let Some(queue) = sent(&step, "thread/queue/list") {
+            step = chat
+                .receive(json!({"id": queue["id"], "result": {"data": []}}))
+                .unwrap();
+        }
+        let resume = sent(&step, "thread/resume").unwrap();
+        assert_eq!(resume["params"]["approvalPolicy"], Value::Null);
+        assert_eq!(resume["params"]["config"], json!({"projects": {}}));
+        (chat, resume)
+    };
+
+    // Full access was picked, which nothing limits.
+    let picked = CodexTrust {
+        saved: Some(SavedSandbox::default()),
+        ..trust.clone()
+    };
+    for (approval, sandbox, shown) in [
+        ("never", "dangerFullAccess", "yolo"),
+        ("on-request", "readOnly", "readOnly"),
+    ] {
+        let (mut chat, resume) = resumed(&picked, Value::Null);
+        assert_eq!(resume["params"]["sandbox"], Value::Null);
+        assert_eq!(opened(&mut chat, &resume, approval, sandbox), None);
+        assert_eq!(chat.permission_mode.as_deref(), Some(shown));
+    }
+    // Nor does a goal go on in it.
+    let (mut chat, resume) = resumed(&picked, json!({"status": "active"}));
+    assert_eq!(resume["params"]["sandbox"], "read-only");
+    let row = opened(&mut chat, &resume, "on-request", "readOnly");
+    assert_eq!(row, Some(reads_until_chosen()));
+    assert_eq!(chat.permission_mode.as_deref(), Some("readOnly"));
+
+    for (approval, sandbox, unpicked) in [
+        ("never", "dangerFullAccess", true),
+        ("on-request", "dangerFullAccess", true),
+        ("on-request", "workspaceWrite", false),
+        // It can't leave its sandbox.
+        ("never", "workspaceWrite", false),
+        ("untrusted", "readOnly", false),
+    ] {
+        let (mut chat, resume) = resumed(&trust, Value::Null);
+        assert_eq!(resume["params"]["sandbox"], Value::Null);
+        let row = kept_from_project(unpicked, None, &[]);
+        assert_eq!(opened(&mut chat, &resume, approval, sandbox), row);
     }
 }
 

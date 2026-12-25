@@ -137,6 +137,7 @@ fn a_holder_ends_with_its_server_and_with_nothing_else() {
                 "server-ends-after-its-connection",
                 "server-ends-with-a-choice-unanswered",
                 "server-ends-with-its-project-off",
+                "server-ends-with-a-picked-mode",
                 "server-ends-with-its-mode-unknown",
                 "server-hangs-up",
                 "server-hangs-up-idle",
@@ -209,6 +210,7 @@ fn codex_server_fixture(mode: &str) {
         "server-ends-after-its-connection" => Some(("CAGENTS_UPGRADE_DROP_SOCKET", "working")),
         "server-ends-with-a-choice-unanswered"
         | "server-ends-with-its-project-off"
+        | "server-ends-with-a-picked-mode"
         | "server-hangs-up"
         | "server-hangs-up-and-ends" => Some(("CAGENTS_UPGRADE_NAMES_MODE", "dangerFullAccess")),
         "server-cannot-be-checked" => Some(("CAGENTS_UPGRADE_DROP_SOCKET", "1")),
@@ -245,6 +247,13 @@ fn codex_server_fixture(mode: &str) {
     let handle = host.lock().unwrap().chats[&chat_id].handle();
     wait_durable(&handle);
     let permission_mode = handle.permission_mode().expect("the server named its mode");
+    let _picks = (mode == "server-ends-with-a-picked-mode").then(|| {
+        let record = root.join("chats.sqlite3");
+        let (chats, writer) = crate::host::unfinished::Handle::at(&record).unwrap();
+        chats.pick_mode(THREAD, "yolo");
+        host.services().set_unfinished(Some(chats));
+        writer
+    });
     let directory = registry::directory(Kind::Native).unwrap();
     let socket = registry::socket(&directory, chat_id);
     let record = registry::evidence(&socket, Kind::Native).unwrap().unwrap();
@@ -458,8 +467,9 @@ fn codex_server_fixture(mode: &str) {
             );
             return;
         }
-        // The project's own file can have set the mode while it was on.
-        "server-ends-with-its-project-off" => {
+        // The project's own file can have set the mode while it was on, unless
+        // somebody picked it.
+        "server-ends-with-its-project-off" | "server-ends-with-a-picked-mode" => {
             assert_eq!(permission_mode, "yolo");
             let project = root.join("project").canonicalize().unwrap();
             fs::create_dir(project.join(".codex")).unwrap();
@@ -689,7 +699,12 @@ fn codex_server_fixture(mode: &str) {
             .unwrap()
             .owed_modes()
             .unwrap();
-        assert_eq!(owed.get(THREAD).map(String::as_str), Some("readOnly"));
+        let left = if mode == "server-ends-with-a-picked-mode" {
+            "yolo"
+        } else {
+            "readOnly"
+        };
+        assert_eq!(owed.get(THREAD).map(String::as_str), Some(left));
     }
     let launches = fs::read_to_string(root.join("provider-launches")).unwrap();
     assert_eq!(launches.lines().count(), 1, "the server was started again");
