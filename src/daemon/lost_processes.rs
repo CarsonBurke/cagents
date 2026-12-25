@@ -37,7 +37,7 @@
 //! process on Linux. Darwin opens the recorded epoch with a kqueue pin and
 //! has the check-to-signal interval documented by `PinnedProcess`. A process
 //! found since is shown before anything ends it.
-use crate::{daemon::holder_registry::Process, pinned_process::PinnedProcess};
+use crate::{agent::Provider, daemon::holder_registry::Process, pinned_process::PinnedProcess};
 use std::{
     io,
     os::fd::AsRawFd,
@@ -74,9 +74,29 @@ mod platform;
 pub use platform::listener_providers;
 pub use platform::{census, listener_census, provider_given};
 
-/// What a process started with `authority` has in its environment.
-fn environment_entry(authority: &str) -> String {
-    format!("{}={authority}", crate::agent_execution::AUTHORITY_ENV)
+/// Whether a process with this `environment` is the `provider` that a daemon
+/// started with `authority`. What the provider starts has the authority too,
+/// and beside it what the provider sets for its tools.
+fn is_provider_given<'a>(
+    environment: impl IntoIterator<Item = &'a [u8]>,
+    provider: Provider,
+    authority: &str,
+) -> bool {
+    let mut given = false;
+    for entry in environment {
+        let Some(at) = entry.iter().position(|byte| *byte == b'=') else {
+            continue;
+        };
+        let Ok(name) = std::str::from_utf8(&entry[..at]) else {
+            continue;
+        };
+        if provider.sets_for_its_tools(name) {
+            return false;
+        }
+        given |= name == crate::agent_execution::AUTHORITY_ENV
+            && &entry[at + 1..] == authority.as_bytes();
+    }
+    given
 }
 
 /// Trim the command line to what can be shown in the close dialog.

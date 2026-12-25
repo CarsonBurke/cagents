@@ -1,4 +1,4 @@
-use super::{PinnedProcess, Process, Survivor, command_for_display};
+use super::{PinnedProcess, Process, Provider, Survivor, command_for_display};
 use crate::process::table::{self, Record};
 use std::{io, os::unix::ffi::OsStrExt, path::Path};
 
@@ -122,14 +122,13 @@ pub fn listener_providers(
     Ok(candidates)
 }
 
-/// Whether the provider that a daemon started with `authority` still runs; see
-/// the Linux scan. The kernel shows an environment it hides as an empty one,
-/// which it does only for the system's own programs.
-pub fn provider_given(authority: &str) -> Result<bool, String> {
+/// Whether the `provider` that a daemon started with `authority` still runs;
+/// see the Linux scan. The kernel shows an environment it hides as an empty
+/// one, which it does only for the system's own programs.
+pub fn provider_given(provider: Provider, authority: &str) -> Result<bool, String> {
     use crate::process::inspect;
 
     let uid = crate::daemon::current_uid();
-    let given = super::environment_entry(authority);
     let providers = scan(|record| {
         let pid = record.bsd.pbsi_pid;
         if record.bsd.pbsi_status == libc::SZOMB
@@ -152,13 +151,20 @@ pub fn provider_given(authority: &str) -> Result<bool, String> {
                 };
             }
         };
-        let carries = inspect::parse_arguments(&arguments).is_some_and(|invocation| {
-            invocation
-                .environment
-                .iter()
-                .any(|entry| entry.as_slice() == given.as_bytes())
-        });
-        Ok(carries.then(|| survivor(record, true)))
+        let invocation =
+            inspect::parse_arguments(&arguments).filter(|invocation| !invocation.rewritten);
+        let Some(invocation) = invocation else {
+            // It wrote over what it was started with. One that lost its
+            // parent, as a provider does with its daemon, may be this one.
+            return if record.bsd.pbsi_ppid == 1 {
+                Err(format!("Process {pid} hides what it was started with"))
+            } else {
+                Ok(None)
+            };
+        };
+        let environment = invocation.environment.iter().map(Vec::as_slice);
+        Ok(super::is_provider_given(environment, provider, authority)
+            .then(|| survivor(record, true)))
     })?;
     Ok(!providers.is_empty())
 }

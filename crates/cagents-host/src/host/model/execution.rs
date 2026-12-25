@@ -2452,6 +2452,20 @@ impl Registry {
         Ok(same.then(|| Authority::session(token)))
     }
 
+    /// The provider that an earlier daemon ran `session` in has ended. It is
+    /// kept here because the next start replaces what told, even one that
+    /// fails, and the session then still names that daemon.
+    pub(in crate::host) fn provider_ended(&mut self, session: &crate::chat::Session) {
+        if let Some(proof) = &session.proof {
+            self.ended_providers.insert(session.id, proof.clone());
+        }
+    }
+
+    /// Whether [`Self::provider_ended`] was told of `session`'s provider.
+    pub(in crate::host) fn has_provider_ended(&self, session: &crate::chat::Session) -> bool {
+        session.proof.is_some() && self.ended_providers.get(&session.id) == session.proof.as_ref()
+    }
+
     /// Retirement is exact-source fenced: a late close from the old daemon
     /// incarnation cannot revoke the authority of its authenticated successor.
     pub(crate) fn retire_agent_authority(&mut self, source: &HostedSession) -> Result<(), String> {

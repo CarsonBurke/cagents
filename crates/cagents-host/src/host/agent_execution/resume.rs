@@ -801,7 +801,7 @@ pub(in crate::host) fn send_refused_prompt_once_signed_in(host: &SharedHost, sta
 /// Whether the provider that an earlier daemon ran `source` in itself, without
 /// a helper, has ended. It ends by itself soon after a daemon that was killed,
 /// which held the other end of its pipes. False where nothing tells.
-fn earlier_provider_ended(
+pub(super) fn earlier_provider_ended(
     registry: &super::SharedRegistry,
     source: &Session,
 ) -> Result<bool, String> {
@@ -814,18 +814,25 @@ fn earlier_provider_ended(
     {
         return Ok(false);
     }
-    let given = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .authority_given_to(source)?;
+    let registry = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let given = {
+        let registry = registry();
+        if registry.has_provider_ended(source) {
+            return Ok(true);
+        }
+        registry.authority_given_to(source)?
+    };
     let Some(given) = given.as_ref().and_then(Authority::token) else {
         return Ok(false);
     };
     let until = Instant::now() + ENDS;
     loop {
-        let runs = crate::daemon::lost_processes::provider_given(given);
+        let runs = crate::daemon::lost_processes::provider_given(source.launch.provider, given);
         match runs {
-            Ok(false) => return Ok(true),
+            Ok(false) => {
+                registry().provider_ended(source);
+                return Ok(true);
+            }
             _ if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
             Ok(true) => return Ok(false),
             Err(error) => {

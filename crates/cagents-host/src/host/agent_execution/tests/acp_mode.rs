@@ -1087,6 +1087,10 @@ done
 /// A daemon that was killed leaves no word of how its agents ended. One that
 /// it ran itself ends with it, and then takes its next prompt.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the fixture ends as the system's Python, whose environment Darwin hides"
+)]
 fn a_prompt_reopens_a_chat_once_the_killed_daemons_provider_has_ended() {
     const NAME: &str = "host::agent_execution::tests::acp_mode::a_prompt_reopens_a_chat_once_the_killed_daemons_provider_has_ended";
     if isolated(NAME).is_some() {
@@ -1138,6 +1142,21 @@ fn a_prompt_reopens_a_chat_once_the_killed_daemons_provider_has_ended() {
     assert!(why.contains("Once it has ended"), "{why}");
 
     crate::host::finish_chat_shutdown(&killed).unwrap();
+    // A start that fails has given the chat's authority to what it tried to
+    // start. That the provider before it ended is still known.
+    let source = super::resume::session_of(&next, accepted.agent.id);
+    let store = registry(&next).unwrap();
+    let ended =
+        || crate::host::agent_execution::resume::earlier_provider_ended(&store, &source).unwrap();
+    assert!(ended());
+    let mut tried = source.clone();
+    tried.proof = Some(next.lock().unwrap().proof().clone());
+    store
+        .lock()
+        .unwrap()
+        .fresh_agent_authority(&HostedSession::Chat(tried))
+        .unwrap();
+    assert!(ended());
     let answered = ask("once-it-ended");
     assert_eq!(answered.state, State::Succeeded, "{answered:?}");
     crate::host::finish_chat_shutdown(&next).unwrap();

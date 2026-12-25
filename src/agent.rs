@@ -589,6 +589,13 @@ impl Provider {
         }
     }
 
+    /// Whether this provider sets `name` for the processes its sessions start.
+    /// It never has such a variable itself: what starts it drops them (see
+    /// [`is_session_variable`]).
+    pub fn sets_for_its_tools(self, name: &str) -> bool {
+        (self.adapter().session_environment)(name)
+    }
+
     /// Every executable name this provider is recognised by, its own first.
     pub fn programs(self) -> impl Iterator<Item = &'static str> {
         let adapter = self.adapter();

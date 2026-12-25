@@ -378,6 +378,9 @@ pub(crate) struct Registry {
     /// Whether the daemon is closing its providers to exit, which is why a
     /// turn cancelled from then on ended.
     stopping: bool,
+    /// The chats whose provider this daemon saw to have ended, each with the
+    /// daemon that ran it.
+    ended_providers: HashMap<crate::model::TerminalId, crate::model::HostSessionProof>,
 }
 
 /// An edit's precondition refusal survives the transaction boundary, while
@@ -536,6 +539,7 @@ impl Registry {
             path: path.to_owned(),
             reserved_terminal_ids: Default::default(),
             stopping: false,
+            ended_providers: Default::default(),
             provisional_channels: Default::default(),
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
                 crate::agent_execution::concurrency::DEFAULT_TOTAL,
