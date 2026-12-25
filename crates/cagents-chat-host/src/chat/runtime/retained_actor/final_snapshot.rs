@@ -37,6 +37,7 @@ pub enum RetirementInspection {
 pub struct VerifiedRetirement {
     receipt: Box<RetirementReceipt>,
     claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
+    antigravity_settings: Option<Box<crate::chat::protocol::acp::antigravity::ResumeSettings>>,
     queued_messages: Option<Vec<chat::QueuedMessage>>,
     queue_digest: Option<[u8; 32]>,
     queue_confirmed: bool,
@@ -48,6 +49,12 @@ impl VerifiedRetirement {
 
     pub fn claude_settings(&self) -> Option<&crate::chat::protocol::claude::ResumeSettings> {
         self.claude_settings.as_ref()
+    }
+
+    pub fn antigravity_settings(
+        &self,
+    ) -> Option<&crate::chat::protocol::acp::antigravity::ResumeSettings> {
+        self.antigravity_settings.as_deref()
     }
 
     /// The immutable final queue is replayable only by an exact issued
@@ -217,6 +224,8 @@ struct Receipt {
     newest: Option<Newest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    antigravity_settings: Option<crate::chat::protocol::acp::antigravity::ResumeSettings>,
     #[cfg(target_os = "macos")]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     detached_cleanup_proved: bool,
@@ -276,6 +285,7 @@ pub(super) fn save(
     queue_digest: Option<[u8; 32]>,
     queue_confirmed: bool,
     claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
+    antigravity_settings: Option<crate::chat::protocol::acp::antigravity::ResumeSettings>,
     #[cfg(target_os = "macos")] detached_cleanup_proved: bool,
 ) -> Result<Option<Newest>, String> {
     let mut receipt = Receipt {
@@ -290,6 +300,7 @@ pub(super) fn save(
         snapshot: snapshot.clone(),
         newest,
         claude_settings,
+        antigravity_settings,
         #[cfg(target_os = "macos")]
         detached_cleanup_proved,
         compacted: false,
@@ -711,6 +722,7 @@ fn inspect_retirement_with_proof(
     Ok(RetirementInspection::Verified(VerifiedRetirement {
         receipt: Box::new(saved.receipt),
         claude_settings: final_receipt.claude_settings.take(),
+        antigravity_settings: final_receipt.antigravity_settings.take().map(Box::new),
         queue_digest: final_receipt.queue_digest,
         queue_confirmed: final_receipt.queue_confirmed,
         queued_messages: final_receipt.final_queue(),
@@ -1059,6 +1071,7 @@ pub mod fixture {
             None,
             false,
             None,
+            None,
             #[cfg(target_os = "macos")]
             true,
         )
@@ -1179,6 +1192,7 @@ mod tests {
             queue_confirmed: false,
             newest: None,
             claude_settings: None,
+            antigravity_settings: None,
         };
         assert!(validate_publication(&live, &identity, &proof, &source).is_err());
         identity.record.root = reaped_process();
@@ -1300,6 +1314,7 @@ mod tests {
             queue_confirmed: false,
             newest: None,
             claude_settings: None,
+            antigravity_settings: None,
         };
         let make = || RetirementReceipt {
             #[cfg(target_os = "macos")]
@@ -1399,6 +1414,7 @@ mod tests {
             queue_confirmed: false,
             newest: None,
             claude_settings: None,
+            antigravity_settings: None,
         };
         let retired = RetirementReceipt {
             #[cfg(target_os = "macos")]
@@ -1668,6 +1684,7 @@ os.waitpid(pid,0)
                 None,
                 false,
                 None,
+                None,
                 false,
             )
             .unwrap();
@@ -1690,6 +1707,7 @@ os.waitpid(pid,0)
             None,
             Some(recovery_digest),
             false,
+            None,
             None,
             #[cfg(target_os = "macos")]
             true,
@@ -1944,6 +1962,7 @@ os.waitpid(pid,0)
             None,
             false,
             None,
+            None,
             #[cfg(target_os = "macos")]
             true,
         )
@@ -2022,6 +2041,7 @@ os.waitpid(pid,0)
             queue_confirmed: false,
             newest: None,
             claude_settings: None,
+            antigravity_settings: None,
         };
         save_at(&path, &serde_json::to_vec(&receipt).unwrap()).unwrap();
         assert_eq!(

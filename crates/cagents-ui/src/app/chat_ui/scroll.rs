@@ -1,9 +1,11 @@
 //! Layout-time anchoring around iced's native scrollable. Its own state remains
 //! authoritative for wheel, thumb, keyboard and touch input.
 mod block;
+mod spot;
 pub(super) mod ticks;
 mod viewport;
 pub(super) use block::{block, block_source};
+pub(in crate::app) use spot::Spot;
 pub(super) use viewport::{minimum_width, viewport};
 
 use super::view::Scroll;
@@ -54,6 +56,7 @@ pub(super) struct Memory(
     Rc<std::cell::RefCell<Anchor>>,
     Rc<std::cell::RefCell<block::Positions>>,
     Rc<std::cell::RefCell<ticks::Ticks>>,
+    Rc<std::cell::RefCell<Option<spot::Watch>>>,
 );
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Edge {
@@ -683,6 +686,12 @@ impl Memory {
     /// A reader left `context` with `rows` stacked in its viewport.
     #[cfg(test)]
     pub(super) fn save_window(&self, context: Option<&str>, rows: &[&str]) {
+        self.save_window_down(context, rows, 0.0);
+    }
+
+    /// The same, `top` down the transcript.
+    #[cfg(test)]
+    pub(super) fn save_window_down(&self, context: Option<&str>, rows: &[&str], top: f32) {
         const HEIGHT: f32 = 100.0;
         let mut anchor = self.0.borrow_mut();
         anchor.revision = anchor.revision.wrapping_add(1);
@@ -692,7 +701,7 @@ impl Memory {
             viewport: Size::new(720.0, HEIGHT * rows.len() as f32),
             content: Size::new(720.0, HEIGHT * (rows.len() + 10) as f32),
         });
-        saved.top = Some(0.0);
+        saved.top = Some(top);
         saved.read = true;
         saved.rows = rows
             .iter()
@@ -700,7 +709,7 @@ impl Memory {
             .map(|(index, id)| Row {
                 id: (*id).to_owned(),
                 bounds: Rectangle::new(
-                    iced::Point::new(0.0, HEIGHT * index as f32),
+                    iced::Point::new(0.0, top + HEIGHT * index as f32),
                     Size::new(720.0, HEIGHT),
                 ),
                 placeholder: false,
@@ -3942,6 +3951,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             theme,
             layout.bounds(),
         );
+        state.memory.drawn();
     }
 
     fn mouse_interaction(

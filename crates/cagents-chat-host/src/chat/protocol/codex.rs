@@ -1083,15 +1083,18 @@ enum Pending {
     },
     /// The person's message for Codex's queue, whose answer says whether the
     /// queue took it.
-    QueueAdd,
+    QueueAdd(std::time::Instant),
     /// Starting the turn of a message the queue already holds.
-    QueueStart,
+    QueueStart(std::time::Instant),
     /// The effective configuration, for where the conversation compacts.
     Config,
     /// Removing the named entry, whose answer says whether it left the queue
     /// undelivered.
-    QueueDelete(String),
-    QueueList,
+    QueueDelete {
+        id: String,
+        since: std::time::Instant,
+    },
+    QueueList(std::time::Instant),
     /// The commands still running past their turns.
     Terminals,
     ChildResume(String),
@@ -1122,6 +1125,23 @@ enum Pending {
     },
     Prediction,
     Fork,
+}
+
+/// How long an unanswered queue request holds update readiness. Local queue
+/// RPCs answer in milliseconds; a silent server must not keep updates or idle
+/// closes unready forever.
+const QUEUE_PENDING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl Pending {
+    fn queue_since(&self) -> Option<std::time::Instant> {
+        match self {
+            Self::QueueAdd(since)
+            | Self::QueueStart(since)
+            | Self::QueueDelete { since, .. }
+            | Self::QueueList(since) => Some(*since),
+            _ => None,
+        }
+    }
 }
 
 /// The permission modes a thread offers by name: the draft's, each an

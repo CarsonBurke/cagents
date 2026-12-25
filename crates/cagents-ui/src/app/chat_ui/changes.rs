@@ -1287,7 +1287,7 @@ impl Runtime {
             conversation: self.session.launch.session_id.clone(),
             subagent: self.selected_subagent.clone(),
             place: self.reading_place(),
-            moves: (self.target, self.find_navigation.moves_in_chat()),
+            moves: (self.target, self.find_navigation.moves_in_sight()),
         }
     }
 
@@ -1303,7 +1303,7 @@ impl Runtime {
     /// comparison may have hidden the chat meanwhile.
     pub(in crate::app) fn is_still_at(&self, edit: &OpenedEdit) -> bool {
         self.shows_transcript_of(edit)
-            && edit.moves == (self.target, self.find_navigation.moves_in_chat())
+            && edit.moves == (self.target, self.find_navigation.moves_in_sight())
     }
 
     /// Where the reader is, for [`Cagents::return_to_edit`] to bring them back
@@ -1521,7 +1521,7 @@ impl Cagents {
     /// Whether the changes of `key` or its branch's are being read, and if so,
     /// whether for the first time.
     fn reads_changes(&self, key: &ActiveWorktreeKey) -> Option<bool> {
-        if self.branch_ui.is_comparing(key) {
+        if self.branch_ui.is_pending(key) {
             return Some(true);
         }
         let reading = if self.source_control_is_bound(key) {

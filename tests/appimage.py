@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise AppRun against a disposable installed tree."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -73,6 +74,17 @@ fi
 printf 'open existing %s\\n' "$1" >>"$CALLS"
 printf '%s %s\\n' window "${{CAGENTS_FROM_MENU-unmarked}}" >>"$CALLS.menu"
 ''')
+
+    def prepared_by_the_service(self, version, folder, window=True):
+        """An installation whose current is a version that Cagents prepared itself."""
+        self.installed(version)
+        tree = (self.prefix / "versions" / version).rename(self.prefix / "versions" / folder)
+        (tree / ".cagents-files.json").write_text(json.dumps(
+            {"schema": 1, "product": "cagents", "version": version, "files": []}, separators=(",", ":")))
+        if window:
+            self.executable(tree / "bin/cagents-ui", "#!/bin/sh\n")
+        (self.prefix / "current").unlink()
+        (self.prefix / "current").symlink_to(f"versions/{folder}")
 
     def prepare(self, version):
         (self.appdir / "VERSION").write_text(version + "\n")
@@ -236,6 +248,27 @@ printf '%s %s\\n' window "${{CAGENTS_FROM_MENU-unmarked}}" >>"$CALLS.menu"
         self.assertEqual(self.log.read_text().splitlines(), [
             "open existing ui", "stage 9.10.0 from versions/9.9.10",
         ])
+
+    def test_a_version_cagents_prepared_itself_is_compared_by_its_version(self):
+        folder = "9.10.0-0123456789ab"
+        self.prepared_by_the_service("9.10.0", folder)
+        for version in ("9.9.10", "9.10.0"):
+            result = self.launch(version)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.launch("9.10.1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), [
+            "open existing ui", "open existing ui",
+            "open existing ui", f"stage 9.10.1 from versions/{folder}",
+        ])
+
+    def test_an_installation_without_a_window_says_how_to_add_it(self):
+        self.prepared_by_the_service("9.10.0", "9.10.0-0123456789ab-base", window=False)
+        for version in ("9.10.0", "9.10.1"):
+            result = self.launch(version)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cagents 9.10.0 is installed here without its window", result.stderr)
+        self.assertFalse(self.log.exists())
 
     def assert_staging_refused(self, result, installed):
         self.assertNotEqual(result.returncode, 0)

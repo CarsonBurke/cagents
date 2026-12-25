@@ -1604,6 +1604,7 @@ impl Cagents {
         }
         if !captured
             && !self.workspace_inputs_blocked()
+            && !self.input_focus.input_trace.keyboard(&event).in_field()
             && workspace_widget::global_shortcut(
                 &event,
                 &self.settings.keyboard_shortcuts,
@@ -1874,6 +1875,22 @@ impl Cagents {
                 Projection::Full,
             );
         }
+        #[cfg(target_os = "linux")]
+        if !captured
+            && is_escape_press(&event)
+            && let Some(card) = self.workspace.focused()
+            && !self.pane_content_inputs_blocked(card)
+            && matches!(
+                self.cards.get(&card),
+                Some(CardRuntime::Browser(browser))
+                    if browser.dialog.is_none() && browser.find.is_some()
+            )
+        {
+            return (
+                self.update_browser_view(card, browser_view::Action::CloseFind),
+                Projection::Full,
+            );
+        }
         // A comparison of the open buffer has no editor to take Undo and
         // Redo, so they step the buffer from here, ahead of the workspace's
         // actions on the same chords. The Find field keeps its own.
@@ -1912,6 +1929,7 @@ impl Cagents {
         }
         #[cfg(target_os = "linux")]
         if !captured
+            && !self.input_focus.input_trace.keyboard(&event).in_field()
             && let Some(card) = self.workspace.focused()
             && !self.pane_content_inputs_blocked(card)
             && matches!(self.cards.get(&card), Some(CardRuntime::Browser(_)))

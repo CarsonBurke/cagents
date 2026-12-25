@@ -9,6 +9,14 @@ cagents::refuse_filtered_test_run!();
 // daemon install both (see `instance::install_panic_hook`) because their
 // spawners redirect those descriptors to /dev/null.
 fn main() -> std::process::ExitCode {
+    // The process a window belongs to, in its program's environment.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|mode| mode == "keep-window")
+    {
+        return keep_window();
+    }
     #[cfg(target_os = "linux")]
     restore_terminal_runtime();
     // A provider's hook waits on this; it neither starts nor routes anything.
@@ -26,6 +34,34 @@ fn main() -> std::process::ExitCode {
         cagents::agent::detach_session_environment();
     }
     cagents_cli::run_from(std::env::args_os())
+}
+
+/// `cagents keep-window PROGRAM ARGUMENTS…`: what `cagents-ui` turns into, so that its window
+/// outlives it. Where that can't be, the program goes on by itself.
+#[cfg(target_os = "linux")]
+fn keep_window() -> std::process::ExitCode {
+    // Nobody may be there to read it, and the window opens all the same.
+    let say = |what: std::fmt::Arguments<'_>| {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{what}");
+    };
+    let mut arguments = std::env::args_os().skip(2);
+    let Some(program) = arguments.next() else {
+        say(format_args!("keep-window is for cagents-ui to use"));
+        return std::process::ExitCode::from(2);
+    };
+    let arguments: Vec<_> = arguments.collect();
+    let once = &cagents::instance::UI_LAUNCH_ENVIRONMENT;
+    // SAFETY: this is the first thing the process does.
+    match unsafe { cagents_window_keeper::run(program.clone(), arguments.clone(), once) } {
+        Ok(status) => std::process::ExitCode::from(status as u8),
+        Err(error) => {
+            say(format_args!("cagents window keeper: {error}"));
+            let error = cagents_window_keeper::step_aside(program, arguments);
+            say(format_args!("cagents window keeper: {error}"));
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 /// Provider tool shells can drop XDG variables while keeping the terminal's

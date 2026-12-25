@@ -39,11 +39,16 @@ pub(crate) type Reply = crossbeam_channel::Receiver<Outcome>;
 
 const KEPT_PER_CHAT: i64 = 64;
 const KEPT_TOTAL: i64 = 16_384;
+const MAX_REFUSED_PER_CHAT: i64 = 16;
+const MAX_REFUSED_TOTAL: i64 = 4_096;
 const MAX_ERROR_BYTES: usize = 1024;
 const SCHEMA_VERSION: u32 = 1;
+const STATE_PENDING: i64 = 0;
+const STATE_SETTLED: i64 = 1;
+const STATE_REFUSED: i64 = 2;
 const CROWDED: &str = "Too many messages are awaiting confirmation, so this was not sent.";
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy)]
 struct Key(TerminalId, DeliveryKey);
 
 impl Key {
@@ -59,6 +64,11 @@ enum Pending {
     Settled(Outcome),
 }
 
+struct PendingEntry {
+    chat: TerminalId,
+    state: Pending,
+}
+
 /// What this daemon knows of a key it is no longer working on.
 enum Known {
     /// Taken, or possibly taken. A refusal is not kept: its key may be sent
@@ -70,15 +80,17 @@ enum Known {
 
 #[derive(Default)]
 struct Claims {
-    pending: HashMap<Key, Pending>,
     /// By the key alone, which names one message whichever chat it was for:
-    /// a chat can join another's lineage between a send and the question.
+    /// a chat can join another's lineage while a send is in flight or before
+    /// the question arrives.
+    pending: HashMap<DeliveryKey, PendingEntry>,
     known: HashMap<DeliveryKey, Known>,
 }
 
 struct Ledger {
     db: Connection,
     _lock: Option<OwnedLock>,
+    persistent: bool,
 }
 
 pub struct Deliveries {
@@ -148,10 +160,13 @@ impl Drop for Unanswered {
         if let Some(settled) = settled {
             settled(true);
         }
-        self.deliveries
-            .claims()
-            .pending
-            .insert(self.key, Pending::Waiting(reply, self.unknown));
+        self.deliveries.claims().pending.insert(
+            self.key.1,
+            PendingEntry {
+                chat: self.key.0,
+                state: Pending::Waiting(reply, self.unknown),
+            },
+        );
     }
 }
 
@@ -167,7 +182,11 @@ impl Deliveries {
     pub fn in_memory() -> Result<Self, String> {
         let db = Connection::open_in_memory().map_err(|error| error.to_string())?;
         initialize(&db).map_err(|error| error.to_string())?;
-        Ok(Self::new(Ledger { db, _lock: None }))
+        Ok(Self::new(Ledger {
+            db,
+            _lock: None,
+            persistent: false,
+        }))
     }
 
     fn new(ledger: Ledger) -> Self {
@@ -230,15 +249,18 @@ impl Deliveries {
         let earlier = {
             let mut claims = self.claims();
             let Claims { pending, known } = &mut *claims;
-            match pending.entry(key) {
-                Entry::Occupied(mut entry) => match entry.get() {
+            match pending.entry(key.1) {
+                Entry::Occupied(mut entry) => match &entry.get().state {
                     Pending::Sending => return Delivery::Settled(Err(unknown())),
                     Pending::Saving | Pending::Settled(_) => {
                         return Delivery::Settled(Err(history_unavailable()));
                     }
                     Pending::Waiting(reply, _) => {
                         let reply = reply.clone();
-                        entry.insert(Pending::Sending);
+                        entry.insert(PendingEntry {
+                            chat: key.0,
+                            state: Pending::Sending,
+                        });
                         Some(reply)
                     }
                 },
@@ -254,7 +276,10 @@ impl Deliveries {
                         }
                         None => {}
                     }
-                    entry.insert(Pending::Sending);
+                    entry.insert(PendingEntry {
+                        chat: key.0,
+                        state: Pending::Sending,
+                    });
                     None
                 }
             }
@@ -310,17 +335,7 @@ impl Deliveries {
         // The ledger is only ever locked inside the claims here, so a send
         // under this key either is seen or finds it closed.
         let mut claims = self.claims();
-        // Under two chats, the one still under way speaks for both.
-        let pending = claims
-            .pending
-            .iter()
-            .filter_map(|(pending, state)| (pending.1 == key).then_some(state))
-            .min_by_key(|state| match state {
-                Pending::Sending | Pending::Waiting(..) | Pending::Saving => 0,
-                Pending::Settled(Err(Rejection::Unacknowledged(_))) => 1,
-                Pending::Settled(Ok(())) => 2,
-                Pending::Settled(Err(Rejection::Refused(_))) => 3,
-            });
+        let pending = claims.pending.get(&key).map(|entry| &entry.state);
         match pending {
             Some(Pending::Settled(Ok(()))) => return Became::Taken,
             Some(Pending::Settled(Err(Rejection::Unacknowledged(_)))) => return Became::Unknown,
@@ -341,14 +356,14 @@ impl Deliveries {
             None => {}
         }
         if !refused {
-            let recorded = self
-                .ledger
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .recorded(key);
+            let (persistent, recorded) = {
+                let ledger = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+                (ledger.is_persistent(), ledger.recorded(key))
+            };
             match recorded {
-                Ok(None) if sent_here => {}
                 Ok(Some(Ok(()))) => return Became::Taken,
+                Ok(Some(Err(Rejection::Refused(_)))) if sent_here || persistent => {}
+                Ok(None) if sent_here => {}
                 Ok(_) => return Became::Unknown,
                 Err(error) => {
                     tracing::error!(%error, "cannot read what became of a message");
@@ -386,11 +401,17 @@ impl Deliveries {
         }
         let pending = &mut claims.pending;
         if retry_settlement {
-            // The old attempt was refused. Release its existing reservation
-            // once the ledger can be written again.
-            pending.insert(key, Pending::Settled(result.clone()));
+            // The old attempt was refused. Record STATE_REFUSED for its
+            // existing reservation once the ledger can be written again.
+            pending.insert(
+                key.1,
+                PendingEntry {
+                    chat: key.0,
+                    state: Pending::Settled(result.clone()),
+                },
+            );
         } else {
-            pending.remove(&key);
+            pending.remove(&key.1);
         }
         Some(result)
     }
@@ -401,7 +422,9 @@ impl Deliveries {
             .claims()
             .pending
             .iter_mut()
-            .filter_map(|(&key, pending)| {
+            .filter_map(|(&delivery, entry)| {
+                let chat = entry.chat;
+                let pending = &mut entry.state;
                 let result = match pending {
                     Pending::Waiting(reply, unknown) => match reply.try_recv() {
                         Ok(result) => result,
@@ -418,7 +441,7 @@ impl Deliveries {
                     Pending::Sending | Pending::Saving => return None,
                 };
                 *pending = Pending::Saving;
-                Some((key, result))
+                Some((Key(chat, delivery), result))
             })
             .collect();
         for (key, result) in ready {
@@ -431,11 +454,11 @@ impl Deliveries {
             .ledger
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .save_outcome(key, &result);
+            .save_outcome(key.1, &result);
         let mut claims = self.claims();
         match saved {
             Ok(prior) => {
-                claims.pending.remove(&key);
+                claims.pending.remove(&key.1);
                 let outcome = prior.unwrap_or(result);
                 if !matches!(outcome, Err(Rejection::Refused(_))) {
                     claims.known.insert(key.1, Known::Settled(outcome.clone()));
@@ -444,13 +467,57 @@ impl Deliveries {
             }
             Err(error) => {
                 // Retry on the next request. The reservation prevents replay.
-                claims.pending.insert(key, Pending::Settled(result));
+                claims.pending.insert(
+                    key.1,
+                    PendingEntry {
+                        chat: key.0,
+                        state: Pending::Settled(result),
+                    },
+                );
                 drop(claims);
                 tracing::error!(chat = %key.0, %error, "cannot save a message acknowledgement");
                 Err(history_unavailable())
             }
         }
     }
+}
+
+fn unrepaired(path: &Path, connect: Connect) -> Result<Connection, String> {
+    connect(path)
+}
+
+/// Opens the copy of a ledger at `path` as a start does, but repairs nothing.
+pub fn try_out(path: &Path) -> Result<(), String> {
+    Ledger::at(path, unrepaired).map(drop)
+}
+
+/// Writes to the copy of a ledger at `path` as sending does. It deletes only
+/// what was refused.
+pub fn try_writing(path: &Path) -> Result<(), String> {
+    let failed = |error: rusqlite::Error| error.to_string();
+    let mut ledger = Ledger::at(path, unrepaired)?;
+    let (chat, other) = (TerminalId::new(), TerminalId::new());
+    let keys = [chat, chat, other].map(|chat| Key(chat, DeliveryKey::new_v4()));
+    let refused = Rejection::Refused(DELIVERY_NOT_SENT.into());
+    for outcome in [Err(refused), Ok(())] {
+        for key in keys {
+            if !matches!(
+                ledger.reserve(key, false).map_err(failed)?,
+                Reservation::New
+            ) {
+                return Err("a message isn't recorded".into());
+            }
+        }
+        for key in keys {
+            ledger.save_outcome(key.1, &outcome).map_err(failed)?;
+        }
+    }
+    for key in keys {
+        if !matches!(ledger.recorded(key.1).map_err(failed)?, Some(Ok(()))) {
+            return Err("what became of a message isn't recorded".into());
+        }
+    }
+    Ok(())
 }
 
 fn initialize(db: &Connection) -> rusqlite::Result<()> {
@@ -476,6 +543,51 @@ fn history_unavailable() -> Rejection {
 
 fn stored_outcome(error: Option<String>) -> Outcome {
     error.map_or(Ok(()), |error| Err(Rejection::Unacknowledged(error)))
+}
+
+fn state_rank(settled: i64, error: Option<&str>) -> u8 {
+    match settled {
+        STATE_SETTLED if error.is_none() => 0,
+        STATE_PENDING => 2,
+        STATE_REFUSED => 3,
+        _ => 1,
+    }
+}
+
+fn prune_refused(db: &Connection, keep: Option<&str>) -> rusqlite::Result<()> {
+    db.execute(
+        "DELETE FROM chat_deliveries WHERE ordinal IN (
+            SELECT ordinal FROM (
+                SELECT ordinal, row_number() OVER (
+                    PARTITION BY chat
+                    ORDER BY CASE WHEN key=?3 THEN 0 ELSE 1 END, ordinal DESC
+                ) AS position FROM chat_deliveries WHERE settled=?1
+            ) WHERE position > ?2
+         )",
+        params![STATE_REFUSED, MAX_REFUSED_PER_CHAT, keep],
+    )?;
+    db.execute(
+        "DELETE FROM chat_deliveries WHERE ordinal IN (
+            SELECT ordinal FROM chat_deliveries
+            WHERE settled=?1
+            ORDER BY CASE WHEN key=?3 THEN 0 ELSE 1 END, ordinal DESC
+            LIMIT -1 OFFSET ?2
+         )",
+        params![STATE_REFUSED, MAX_REFUSED_TOTAL, keep],
+    )?;
+    Ok(())
+}
+
+fn settled_outcome(db: &Connection, delivery: &str) -> rusqlite::Result<Option<Outcome>> {
+    db.query_row(
+        "SELECT error FROM chat_deliveries WHERE key=?1 AND settled=?2
+         ORDER BY (error IS NOT NULL), ordinal DESC
+         LIMIT 1",
+        params![delivery, STATE_SETTLED],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(|error| error.map(stored_outcome))
 }
 
 /// Opens the ledger, which another daemon may have open.
@@ -530,8 +642,8 @@ fn connect(path: &Path) -> Result<Connection, String> {
 fn connect_as_owner(path: &Path) -> Result<Connection, String> {
     let db = connect(path)?;
     db.execute(
-        "UPDATE chat_deliveries SET settled=1, error=?1 WHERE settled=0",
-        [LOST_DELIVERY_OUTCOME],
+        "UPDATE chat_deliveries SET settled=?1, error=?2 WHERE settled=?3",
+        params![STATE_SETTLED, LOST_DELIVERY_OUTCOME, STATE_PENDING],
     )
     .map_err(|error| error.to_string())?;
     Ok(db)
@@ -544,6 +656,10 @@ enum Reservation {
 }
 
 impl Ledger {
+    fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
     fn at(path: &Path, open_or_repair: OpenOrRepair) -> Result<Self, String> {
         crate::secure_file::prepare_private_directory(path.parent().expect("ledger directory"))
             .map_err(|error| error.to_string())?;
@@ -566,77 +682,156 @@ impl Ledger {
         } else {
             connect(path)?
         };
-        Ok(Self { db, _lock: lock })
+        Ok(Self {
+            db,
+            _lock: lock,
+            persistent: true,
+        })
     }
 
     fn import(&mut self, fallback: &Self) -> rusqlite::Result<()> {
         let mut read = fallback
             .db
             .prepare("SELECT chat, key, settled, error FROM chat_deliveries ORDER BY ordinal")?;
-        let tx = self.db.transaction()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
-            let mut write = tx.prepare(
-                "INSERT INTO chat_deliveries(chat, key, settled, error) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(chat, key) DO UPDATE SET ordinal=excluded.ordinal, error=CASE
-                     WHEN excluded.settled=1 AND excluded.error IS NULL THEN NULL
-                     ELSE chat_deliveries.error END",
+            let mut existing = tx.prepare(
+                "SELECT settled, error FROM chat_deliveries
+                 WHERE key=?1
+                 ORDER BY CASE
+                     WHEN settled = 1 AND error IS NULL THEN 0
+                     WHEN settled = 1 THEN 1
+                     WHEN settled = 0 THEN 2
+                     WHEN settled = 2 THEN 3
+                     ELSE 1
+                 END, ordinal DESC
+                 LIMIT 1",
+            )?;
+            let mut remove = tx.prepare("DELETE FROM chat_deliveries WHERE key=?1")?;
+            let mut insert = tx.prepare(
+                "INSERT INTO chat_deliveries(chat, key, settled, error) VALUES (?1, ?2, ?3, ?4)",
             )?;
             // A key used during the outage may already have a disk outcome.
-            // A later uncertain send cannot erase that history.
+            // A later uncertain send or refusal cannot erase that history.
             let mut rows = read.query([])?;
             while let Some(row) = rows.next()? {
-                write.execute(params![
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ])?;
+                let chat: String = row.get(0)?;
+                let delivery: String = row.get(1)?;
+                let settled: i64 = row.get(2)?;
+                let error: Option<String> = row.get(3)?;
+                let error = if settled == STATE_REFUSED && error.is_none() {
+                    Some(DELIVERY_NOT_SENT.to_string())
+                } else {
+                    error
+                };
+                if let Some((disk_settled, disk_error)) = existing
+                    .query_row([&delivery], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+                    })
+                    .optional()?
+                {
+                    if disk_settled == STATE_PENDING && settled == STATE_PENDING {
+                        // Two live daemons hold separate in-flight sends for
+                        // this key. Mark it settled-unacknowledged so neither
+                        // daemon's refusal can write STATE_REFUSED or allow a
+                        // third attempt, while a later Ok(()) can still upgrade
+                        // the receipt.
+                        remove.execute([&delivery])?;
+                        insert.execute(params![
+                            chat,
+                            delivery,
+                            STATE_SETTLED,
+                            LOST_DELIVERY_OUTCOME
+                        ])?;
+                        continue;
+                    }
+                    if state_rank(settled, error.as_deref())
+                        >= state_rank(disk_settled, disk_error.as_deref())
+                    {
+                        continue;
+                    }
+                    remove.execute([&delivery])?;
+                }
+                insert.execute(params![chat, delivery, settled, error])?;
             }
         }
+        // Cap retained refusals so rolling back to an older daemon that only
+        // evicts settled=1 rows cannot fill a chat or the global table.
+        prune_refused(&tx, None)?;
         // Apply the normal bounds to the combined history, keeping every
-        // outstanding reservation ahead of settled rows when pruning.
+        // outstanding reservation ahead of settled rows and evicting refusals
+        // before settled outcomes when pruning.
         tx.execute(
-            "DELETE FROM chat_deliveries WHERE ordinal IN (
-                SELECT ordinal FROM (
-                    SELECT ordinal, row_number() OVER (
-                        PARTITION BY chat ORDER BY settled, ordinal DESC
-                    ) AS position FROM chat_deliveries
-                ) WHERE position > ?1
-             )",
-            [KEPT_PER_CHAT],
+            "DELETE FROM chat_deliveries
+             WHERE settled IN (?2, ?3)
+               AND ordinal IN (
+                   SELECT ordinal FROM (
+                       SELECT ordinal, row_number() OVER (
+                           PARTITION BY chat ORDER BY settled ASC, ordinal DESC
+                       ) AS position FROM chat_deliveries
+                   ) WHERE position > ?1
+               )",
+            params![KEPT_PER_CHAT, STATE_SETTLED, STATE_REFUSED],
         )?;
         tx.execute(
-            "DELETE FROM chat_deliveries WHERE ordinal IN (
-                SELECT ordinal FROM chat_deliveries
-                ORDER BY settled, ordinal DESC LIMIT -1 OFFSET ?1
-             )",
-            [KEPT_TOTAL],
+            "DELETE FROM chat_deliveries
+             WHERE settled IN (?2, ?3)
+               AND ordinal IN (
+                   SELECT ordinal FROM chat_deliveries
+                   ORDER BY settled ASC, ordinal DESC LIMIT -1 OFFSET ?1
+               )",
+            params![KEPT_TOTAL, STATE_SETTLED, STATE_REFUSED],
         )?;
         tx.commit()
     }
 
     fn reserve(&mut self, key: Key, retry: bool) -> rusqlite::Result<Reservation> {
+        enum Existing {
+            Known(Reservation),
+            Refused,
+        }
+
         let (chat, delivery) = key.sql();
-        let known = |db: &Connection| {
-            db.query_row(
-                "SELECT settled, error FROM chat_deliveries WHERE chat=?1 AND key=?2",
-                params![chat, delivery],
-                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
-            )
-            .optional()
-            .map(|row| {
-                row.map(|(settled, error)| match (settled, error) {
-                    (true, error) => Reservation::Known(stored_outcome(error)),
-                    (false, _) if retry => Reservation::New,
-                    // A reservation outlives a failed attempt to write its outcome.
-                    (false, _) => Reservation::Known(Err(Rejection::Unacknowledged(
-                        LOST_DELIVERY_OUTCOME.into(),
-                    ))),
-                })
-            })
+        let lookup = |db: &Connection| -> rusqlite::Result<Option<Existing>> {
+            let Some((settled, error)) = db
+                .query_row(
+                    "SELECT settled, error FROM chat_deliveries
+                     WHERE key=?1
+                     ORDER BY CASE
+                         WHEN settled = 1 AND error IS NULL THEN 0
+                         WHEN settled = 1 THEN 1
+                         WHEN settled = 0 THEN 2
+                         WHEN settled = 2 THEN 3
+                         ELSE 1
+                     END, ordinal DESC
+                     LIMIT 1",
+                    [&delivery],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let reservation = match settled {
+                STATE_SETTLED => Reservation::Known(stored_outcome(error)),
+                STATE_PENDING if retry => Reservation::New,
+                // A reservation outlives a failed attempt to write its outcome.
+                STATE_PENDING => {
+                    Reservation::Known(Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into())))
+                }
+                // A prior refusal proves the earlier attempt was not taken, so
+                // retrying the same key may reserve it afresh.
+                STATE_REFUSED => return Ok(Some(Existing::Refused)),
+                _ => Reservation::Known(Err(Rejection::Unacknowledged(
+                    error.unwrap_or_else(|| LOST_DELIVERY_OUTCOME.into()),
+                ))),
+            };
+            Ok(Some(Existing::Known(reservation)))
         };
         // A known key is answered even while the file can't be written.
-        if let Some(known) = known(&self.db)? {
+        if let Some(Existing::Known(known)) = lookup(&self.db)? {
             return Ok(known);
         }
 
@@ -645,8 +840,15 @@ impl Ledger {
         let transaction = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(known) = known(&transaction)? {
-            return Ok(known);
+        match lookup(&transaction)? {
+            Some(Existing::Known(known)) => return Ok(known),
+            Some(Existing::Refused) => {
+                transaction.execute(
+                    "DELETE FROM chat_deliveries WHERE key=?1 AND settled=?2",
+                    params![delivery, STATE_REFUSED],
+                )?;
+            }
+            None => {}
         }
         let in_chat: i64 = transaction.query_row(
             "SELECT count(*) FROM chat_deliveries WHERE chat=?1",
@@ -656,10 +858,11 @@ impl Ledger {
         if in_chat >= KEPT_PER_CHAT
             && transaction.execute(
                 "DELETE FROM chat_deliveries WHERE ordinal=(
-                    SELECT ordinal FROM chat_deliveries WHERE chat=?1 AND settled=1
-                    ORDER BY ordinal LIMIT 1
+                    SELECT ordinal FROM chat_deliveries
+                    WHERE chat=?1 AND settled IN (?2, ?3)
+                    ORDER BY settled DESC, ordinal ASC LIMIT 1
                  )",
-                [&chat],
+                params![chat, STATE_SETTLED, STATE_REFUSED],
             )? == 0
         {
             return Ok(Reservation::Full);
@@ -669,16 +872,18 @@ impl Ledger {
         if total >= KEPT_TOTAL
             && transaction.execute(
                 "DELETE FROM chat_deliveries WHERE ordinal=(
-                    SELECT ordinal FROM chat_deliveries WHERE settled=1 ORDER BY ordinal LIMIT 1
+                    SELECT ordinal FROM chat_deliveries
+                    WHERE settled IN (?1, ?2)
+                    ORDER BY settled DESC, ordinal ASC LIMIT 1
                  )",
-                [],
+                params![STATE_SETTLED, STATE_REFUSED],
             )? == 0
         {
             return Ok(Reservation::Full);
         }
         transaction.execute(
-            "INSERT INTO chat_deliveries(chat, key, settled) VALUES (?1, ?2, 0)",
-            params![chat, delivery],
+            "INSERT INTO chat_deliveries(chat, key, settled) VALUES (?1, ?2, ?3)",
+            params![chat, delivery, STATE_PENDING],
         )?;
         transaction.commit()?;
         Ok(Reservation::New)
@@ -689,55 +894,101 @@ impl Ledger {
     fn recorded(&self, key: DeliveryKey) -> rusqlite::Result<Option<Outcome>> {
         self.db
             .query_row(
-                "SELECT settled, error FROM chat_deliveries WHERE key=?1",
+                "SELECT settled, error FROM chat_deliveries
+                 WHERE key=?1
+                 ORDER BY CASE
+                     WHEN settled = 1 AND error IS NULL THEN 0
+                     WHEN settled = 1 THEN 1
+                     WHEN settled = 0 THEN 2
+                     WHEN settled = 2 THEN 3
+                     ELSE 1
+                 END, ordinal DESC
+                 LIMIT 1",
                 [key.to_string()],
-                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
             )
             .optional()
             .map(|row| {
-                row.map(|(settled, error)| {
-                    if settled {
-                        stored_outcome(error)
-                    } else {
-                        Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into()))
-                    }
+                row.map(|(settled, error)| match settled {
+                    STATE_SETTLED => stored_outcome(error),
+                    STATE_REFUSED => Err(Rejection::Refused(
+                        error.unwrap_or_else(|| DELIVERY_NOT_SENT.into()),
+                    )),
+                    STATE_PENDING => Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into())),
+                    _ => Err(Rejection::Unacknowledged(
+                        error.unwrap_or_else(|| LOST_DELIVERY_OUTCOME.into()),
+                    )),
                 })
             })
     }
 
-    fn save_outcome(&self, key: Key, result: &Outcome) -> rusqlite::Result<Option<Outcome>> {
-        let (chat, delivery) = key.sql();
-        let error = match result {
-            Ok(()) => None,
+    fn save_outcome(
+        &mut self,
+        key: DeliveryKey,
+        result: &Outcome,
+    ) -> rusqlite::Result<Option<Outcome>> {
+        let delivery = key.to_string();
+        let updated = match result {
+            Ok(()) => self.db.execute(
+                "UPDATE chat_deliveries SET settled=?2, error=NULL WHERE key=?1
+                   AND (settled IN (?3, ?4) OR (settled=?2 AND error IS NOT NULL))",
+                params![delivery, STATE_SETTLED, STATE_PENDING, STATE_REFUSED],
+            )?,
             Err(Rejection::Unacknowledged(error)) => {
-                Some(&error[..error.floor_char_boundary(MAX_ERROR_BYTES)])
+                let bounded = &error[..error.floor_char_boundary(MAX_ERROR_BYTES)];
+                self.db.execute(
+                    "UPDATE chat_deliveries SET settled=?2, error=?3 WHERE key=?1
+                       AND settled IN (?4, ?5)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM chat_deliveries
+                           WHERE key=?1 AND settled=?2 AND error IS NULL
+                       )",
+                    params![
+                        delivery,
+                        STATE_SETTLED,
+                        bounded,
+                        STATE_PENDING,
+                        STATE_REFUSED
+                    ],
+                )?
             }
-            Err(Rejection::Refused(_)) => None,
-        };
-        let updated = if matches!(result, Err(Rejection::Refused(_))) {
-            self.db.execute(
-                "DELETE FROM chat_deliveries WHERE chat=?1 AND key=?2 AND settled=0",
-                params![chat, delivery],
-            )?
-        } else {
-            self.db.execute(
-                "UPDATE chat_deliveries SET settled=1, error=?3 WHERE chat=?1 AND key=?2
-                   AND (settled=0 OR (error IS NOT NULL AND ?3 IS NULL))",
-                params![chat, delivery, error],
-            )?
+            Err(Rejection::Refused(error)) => {
+                let bounded = if error.is_empty() {
+                    DELIVERY_NOT_SENT
+                } else {
+                    &error[..error.floor_char_boundary(MAX_ERROR_BYTES)]
+                };
+                let tx = self
+                    .db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let updated = tx.execute(
+                    "UPDATE chat_deliveries SET settled=?2, error=?3 WHERE key=?1
+                       AND settled=?4
+                       AND NOT EXISTS (
+                           SELECT 1 FROM chat_deliveries
+                           WHERE key=?1 AND settled=?5
+                       )",
+                    params![
+                        delivery,
+                        STATE_REFUSED,
+                        bounded,
+                        STATE_PENDING,
+                        STATE_SETTLED
+                    ],
+                )?;
+                if updated > 0 {
+                    prune_refused(&tx, Some(&delivery))?;
+                    tx.commit()?;
+                    return Ok(None);
+                }
+                return settled_outcome(&tx, &delivery);
+            }
         };
         // A settled row from disk outranks a fallback refusal or uncertainty.
         if updated > 0 {
             return Ok(None);
         }
-        self.db
-            .query_row(
-                "SELECT error FROM chat_deliveries WHERE chat=?1 AND key=?2 AND settled=1",
-                params![chat, delivery],
-                |row| row.get(0),
-            )
-            .optional()
-            .map(|error| error.map(stored_outcome))
+        settled_outcome(&self.db, &delivery)
     }
 }
 
@@ -1370,12 +1621,756 @@ mod tests {
             deliveries.deliver(chat, refused, WAIT, unknown, admit),
             Ok(())
         );
-        // Each conversation has its own delivery keys.
+        // A delivery key still names the same message under another lineage.
+        assert_eq!(
+            deliveries.deliver(TerminalId::new(), accepted, WAIT, unknown, do_not_send),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_delivery_key_survives_a_lineage_change_across_daemon_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deliveries.sqlite3");
+        let chat_a = TerminalId::new();
+        let chat_b = TerminalId::new();
+        let in_flight = DeliveryKey::new_v4();
+        let accepted = DeliveryKey::new_v4();
+        let unanswered = DeliveryKey::new_v4();
+        {
+            let deliveries = Arc::new(open(&path).unwrap());
+
+            // While pending, retrying under a joined lineage reuses the
+            // original send instead of admitting a duplicate.
+            let (acknowledge, admit) = admitted();
+            assert_eq!(
+                deliveries.deliver(chat_a, in_flight, Duration::ZERO, unknown, admit),
+                Err(unknown()),
+            );
+            let do_not_replay = || -> Result<Reply, Rejection> {
+                panic!("replayed pending send under another lineage")
+            };
+            assert_eq!(
+                deliveries.deliver(chat_b, in_flight, Duration::ZERO, unknown, do_not_replay),
+                Err(unknown()),
+            );
+            acknowledge.send(Ok(())).unwrap();
+            assert_eq!(
+                deliveries.deliver(chat_b, in_flight, WAIT, unknown, do_not_replay),
+                Ok(()),
+            );
+
+            // Settle one key and leave another reserved when the daemon stops.
+            let (acknowledge, admit) = admitted();
+            acknowledge.send(Ok(())).unwrap();
+            assert_eq!(
+                deliveries.deliver(chat_a, accepted, WAIT, unknown, admit),
+                Ok(()),
+            );
+            let (_acknowledge, admit) = admitted();
+            assert_eq!(
+                deliveries.deliver(chat_a, unanswered, Duration::ZERO, unknown, admit),
+                Err(unknown()),
+            );
+        }
+
+        let deliveries = Arc::new(open(&path).unwrap());
+        let do_not_send = || -> Result<Reply, Rejection> {
+            panic!("replayed across lineage change after restart")
+        };
+        assert_eq!(
+            deliveries.deliver(chat_b, accepted, WAIT, unknown, do_not_send),
+            Ok(()),
+        );
+        assert_eq!(
+            deliveries.deliver(chat_b, unanswered, WAIT, unknown, do_not_send),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into())),
+        );
+        assert_eq!(
+            deliveries.deliver(chat_b, in_flight, WAIT, unknown, do_not_send),
+            Ok(()),
+        );
+    }
+
+    #[test]
+    fn a_refused_delivery_reports_not_sent_after_daemon_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deliveries.sqlite3");
+        let chat = TerminalId::new();
+        let asked = DeliveryKey::new_v4();
+        let empty_reason = DeliveryKey::new_v4();
+        let retried = DeliveryKey::new_v4();
+        {
+            let deliveries = Arc::new(open(&path).unwrap());
+            assert_eq!(
+                deliveries.deliver(chat, asked, WAIT, unknown, || {
+                    Err(Rejection::Refused("busy".into()))
+                }),
+                Err(Rejection::Refused("busy".into())),
+            );
+            assert_eq!(
+                deliveries.deliver(chat, empty_reason, WAIT, unknown, || {
+                    Err(Rejection::Refused(String::new()))
+                }),
+                Err(Rejection::Refused(String::new())),
+            );
+            assert_eq!(
+                deliveries.deliver(chat, retried, WAIT, unknown, || {
+                    Err(Rejection::Refused("busy".into()))
+                }),
+                Err(Rejection::Refused("busy".into())),
+            );
+
+            // On disk, a refusal uses STATE_REFUSED with a non-null error so
+            // an older reader treating settled != 0 as settled never sees Ok(()).
+            let ledger = deliveries.ledger.lock().unwrap();
+            for (key, expected_error) in [(asked, "busy"), (empty_reason, DELIVERY_NOT_SENT)] {
+                let (state, as_bool, error): (i64, bool, Option<String>) = ledger
+                    .db
+                    .query_row(
+                        "SELECT settled, settled, error FROM chat_deliveries WHERE key=?1",
+                        [key.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .unwrap();
+                assert_eq!(state, STATE_REFUSED);
+                assert!(as_bool);
+                assert_eq!(error.as_deref(), Some(expected_error));
+                assert!(stored_outcome(error).is_err());
+            }
+        }
+
+        let deliveries = Arc::new(open(&path).unwrap());
+        assert_eq!(deliveries.became(asked, false), Became::NotSent);
+        assert_eq!(deliveries.became(empty_reason, false), Became::NotSent);
+        let late = || -> Result<Reply, Rejection> { panic!("closed key must not be admitted") };
+        assert_eq!(
+            deliveries.deliver(chat, asked, WAIT, unknown, late),
+            Err(Rejection::Refused(DELIVERY_NOT_SENT.into())),
+        );
+
+        // Before became() closes the key, retrying after a refusal still admits
+        // a fresh attempt, even across restart and lineage change.
         let (acknowledge, admit) = admitted();
         acknowledge.send(Ok(())).unwrap();
         assert_eq!(
-            deliveries.deliver(TerminalId::new(), accepted, WAIT, unknown, admit),
-            Ok(())
+            deliveries.deliver(TerminalId::new(), retried, WAIT, unknown, admit),
+            Ok(()),
+        );
+        assert_eq!(deliveries.became(retried, false), Became::Taken);
+    }
+
+    #[test]
+    fn refused_deliveries_evict_before_settled_deliveries() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deliveries.sqlite3");
+        let chat = TerminalId::new();
+        let first_settled = DeliveryKey::new_v4();
+        let refused = DeliveryKey::new_v4();
+        {
+            let deliveries = Arc::new(open(&path).unwrap());
+            let (acknowledge, admit) = admitted();
+            acknowledge.send(Ok(())).unwrap();
+            assert_eq!(
+                deliveries.deliver(chat, first_settled, WAIT, unknown, admit),
+                Ok(()),
+            );
+            assert_eq!(
+                deliveries.deliver(chat, refused, WAIT, unknown, || {
+                    Err(Rejection::Refused("busy".into()))
+                }),
+                Err(Rejection::Refused("busy".into())),
+            );
+            for _ in 0..KEPT_PER_CHAT - 2 {
+                let (acknowledge, admit) = admitted();
+                acknowledge.send(Ok(())).unwrap();
+                assert_eq!(
+                    deliveries.deliver(chat, DeliveryKey::new_v4(), WAIT, unknown, admit),
+                    Ok(()),
+                );
+            }
+            // One more send fills past KEPT_PER_CHAT and must evict the refusal
+            // ahead of the older settled receipt.
+            let (acknowledge, admit) = admitted();
+            acknowledge.send(Ok(())).unwrap();
+            assert_eq!(
+                deliveries.deliver(chat, DeliveryKey::new_v4(), WAIT, unknown, admit),
+                Ok(()),
+            );
+        }
+
+        let deliveries = open(&path).unwrap();
+        assert_eq!(deliveries.became(first_settled, false), Became::Taken);
+        assert_eq!(deliveries.became(refused, false), Became::Unknown);
+    }
+
+    #[test]
+    fn fallback_refusal_does_not_override_disk_receipt_or_poison_known() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deliveries.sqlite3");
+        let chat_a = TerminalId::new();
+        let chat_b = TerminalId::new();
+        let key = DeliveryKey::new_v4();
+        {
+            let disk = Arc::new(open(&path).unwrap());
+            let (acknowledge, admit) = admitted();
+            acknowledge.send(Ok(())).unwrap();
+            assert_eq!(disk.deliver(chat_a, key, WAIT, unknown, admit), Ok(()));
+        }
+
+        let fallback = Arc::new(Deliveries::in_memory().unwrap());
+        assert_eq!(
+            fallback.deliver(chat_b, key, WAIT, unknown, || {
+                Err(Rejection::Refused("busy".into()))
+            }),
+            Err(Rejection::Refused("busy".into())),
+        );
+        // Before disk history is restored, an in-memory refusal cannot speak
+        // for a key sent to an earlier daemon or poison claims.known.
+        assert_eq!(fallback.became(key, false), Became::Unknown);
+
+        fallback.restore_persistence(&path, as_is).unwrap();
+        assert_eq!(fallback.became(key, false), Became::Taken);
+        let do_not_send = || -> Result<Reply, Rejection> { panic!("disk receipt was lost") };
+        assert_eq!(
+            fallback.deliver(chat_b, key, WAIT, unknown, do_not_send),
+            Ok(()),
+        );
+
+        // A refusal sent to this fallback daemon itself still answers NotSent
+        // when sent_here is true.
+        let local_fallback = Arc::new(Deliveries::in_memory().unwrap());
+        let local_key = DeliveryKey::new_v4();
+        assert_eq!(
+            local_fallback.deliver(chat_a, local_key, WAIT, unknown, || {
+                Err(Rejection::Refused("busy".into()))
+            }),
+            Err(Rejection::Refused("busy".into())),
+        );
+        assert_eq!(local_fallback.became(local_key, false), Became::Unknown);
+        assert_eq!(local_fallback.became(local_key, true), Became::NotSent);
+    }
+
+    #[test]
+    fn a_crashed_retry_of_a_refused_delivery_is_unacknowledged_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deliveries.sqlite3");
+        let chat = TerminalId::new();
+        let key = DeliveryKey::new_v4();
+        {
+            let deliveries = Arc::new(open(&path).unwrap());
+            assert_eq!(
+                deliveries.deliver(chat, key, WAIT, unknown, || {
+                    Err(Rejection::Refused("busy".into()))
+                }),
+                Err(Rejection::Refused("busy".into())),
+            );
+            // Retrying replaces STATE_REFUSED with STATE_PENDING; dropping the
+            // daemon before the retry settles simulates a crash in flight.
+            let (_acknowledge, admit) = admitted();
+            assert_eq!(
+                deliveries.deliver(chat, key, Duration::ZERO, unknown, admit),
+                Err(unknown()),
+            );
+        }
+
+        let deliveries = Arc::new(open(&path).unwrap());
+        assert_eq!(deliveries.became(key, false), Became::Unknown);
+        let do_not_send = || -> Result<Reply, Rejection> {
+            panic!("crashed retry may have reached the provider")
+        };
+        assert_eq!(
+            deliveries.deliver(chat, key, WAIT, unknown, do_not_send),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into())),
+        );
+    }
+
+    #[test]
+    fn import_merges_cross_lineage_states_and_prunes_refusals_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deliveries.sqlite3");
+        let chat_a = TerminalId::new();
+        let chat_b = TerminalId::new();
+        let pruned_chat = TerminalId::new();
+        let upgraded_taken = DeliveryKey::new_v4();
+        let upgraded_pending = DeliveryKey::new_v4();
+        let preserved_taken = DeliveryKey::new_v4();
+        let oldest_disk_settled = DeliveryKey::new_v4();
+        let disk_refused = [
+            DeliveryKey::new_v4(),
+            DeliveryKey::new_v4(),
+            DeliveryKey::new_v4(),
+        ];
+        {
+            let disk = Arc::new(open(&path).unwrap());
+            for key in [upgraded_taken, upgraded_pending] {
+                assert_eq!(
+                    disk.deliver(chat_a, key, WAIT, unknown, || {
+                        Err(Rejection::Refused("busy".into()))
+                    }),
+                    Err(Rejection::Refused("busy".into())),
+                );
+            }
+            let (acknowledge, admit) = admitted();
+            acknowledge.send(Ok(())).unwrap();
+            assert_eq!(
+                disk.deliver(chat_a, preserved_taken, WAIT, unknown, admit),
+                Ok(()),
+            );
+
+            // Fill pruned_chat on disk to KEPT_PER_CHAT: 61 settled + 3 refused.
+            let (acknowledge, admit) = admitted();
+            acknowledge.send(Ok(())).unwrap();
+            assert_eq!(
+                disk.deliver(pruned_chat, oldest_disk_settled, WAIT, unknown, admit),
+                Ok(()),
+            );
+            for _ in 0..KEPT_PER_CHAT - 4 {
+                let (acknowledge, admit) = admitted();
+                acknowledge.send(Ok(())).unwrap();
+                assert_eq!(
+                    disk.deliver(pruned_chat, DeliveryKey::new_v4(), WAIT, unknown, admit),
+                    Ok(()),
+                );
+            }
+            for key in disk_refused {
+                assert_eq!(
+                    disk.deliver(pruned_chat, key, WAIT, unknown, || {
+                        Err(Rejection::Refused("busy".into()))
+                    }),
+                    Err(Rejection::Refused("busy".into())),
+                );
+            }
+        }
+
+        let fallback = Arc::new(Deliveries::in_memory().unwrap());
+        let (acknowledge, admit) = admitted();
+        acknowledge.send(Ok(())).unwrap();
+        assert_eq!(
+            fallback.deliver(chat_b, upgraded_taken, WAIT, unknown, admit),
+            Ok(()),
+        );
+        let (ack_pending, admit) = admitted();
+        assert_eq!(
+            fallback.deliver(chat_b, upgraded_pending, Duration::ZERO, unknown, admit),
+            Err(unknown()),
+        );
+        assert_eq!(
+            fallback.deliver(chat_b, preserved_taken, WAIT, unknown, || {
+                Err(Rejection::Refused("busy".into()))
+            }),
+            Err(Rejection::Refused("busy".into())),
+        );
+
+        // Add 1 pending + 2 settled + 2 refused for pruned_chat so combined
+        // non-refused rows equal KEPT_PER_CHAT and all 5 refusals must evict.
+        let fb_pending = DeliveryKey::new_v4();
+        let (ack_fb_pending, admit) = admitted();
+        assert_eq!(
+            fallback.deliver(pruned_chat, fb_pending, Duration::ZERO, unknown, admit),
+            Err(unknown()),
+        );
+        for _ in 0..2 {
+            let (acknowledge, admit) = admitted();
+            acknowledge.send(Ok(())).unwrap();
+            assert_eq!(
+                fallback.deliver(pruned_chat, DeliveryKey::new_v4(), WAIT, unknown, admit),
+                Ok(()),
+            );
+        }
+        let fb_refused = [DeliveryKey::new_v4(), DeliveryKey::new_v4()];
+        for key in fb_refused {
+            assert_eq!(
+                fallback.deliver(pruned_chat, key, WAIT, unknown, || {
+                    Err(Rejection::Refused("busy".into()))
+                }),
+                Err(Rejection::Refused("busy".into())),
+            );
+        }
+
+        fallback.restore_persistence(&path, as_is).unwrap();
+        let do_not_send = || -> Result<Reply, Rejection> { panic!("should not replay") };
+        assert_eq!(fallback.became(upgraded_taken, false), Became::Taken);
+        assert_eq!(fallback.became(preserved_taken, false), Became::Taken);
+        assert_eq!(
+            fallback.deliver(chat_b, preserved_taken, WAIT, unknown, do_not_send),
+            Ok(()),
+        );
+        assert_eq!(fallback.became(upgraded_pending, false), Became::Pending);
+        ack_pending.send(Ok(())).unwrap();
+        assert_eq!(
+            fallback.deliver(chat_b, upgraded_pending, WAIT, unknown, do_not_send),
+            Ok(()),
+        );
+        assert_eq!(fallback.became(fb_pending, false), Became::Pending);
+        ack_fb_pending.send(Ok(())).unwrap();
+        assert_eq!(
+            fallback.deliver(pruned_chat, fb_pending, WAIT, unknown, do_not_send),
+            Ok(()),
+        );
+
+        {
+            let ledger = fallback.ledger.lock().unwrap();
+            for key in [upgraded_taken, upgraded_pending, preserved_taken] {
+                let count: i64 = ledger
+                    .db
+                    .query_row(
+                        "SELECT count(*) FROM chat_deliveries WHERE key=?1",
+                        [key.to_string()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 1);
+            }
+        }
+        drop(fallback);
+
+        let reopened = open(&path).unwrap();
+        assert_eq!(reopened.became(upgraded_taken, false), Became::Taken);
+        assert_eq!(reopened.became(upgraded_pending, false), Became::Taken);
+        assert_eq!(reopened.became(preserved_taken, false), Became::Taken);
+        assert_eq!(reopened.became(fb_pending, false), Became::Taken);
+        assert_eq!(reopened.became(oldest_disk_settled, false), Became::Taken);
+        for key in disk_refused.into_iter().chain(fb_refused) {
+            assert_eq!(reopened.became(key, false), Became::Unknown);
+        }
+    }
+
+    #[test]
+    fn concurrent_deliveries_across_lineages_never_admit_twice() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let deliveries = Arc::new(Deliveries::in_memory().unwrap());
+        let chat_a = TerminalId::new();
+        let chat_b = TerminalId::new();
+        let key = DeliveryKey::new_v4();
+        let admitted_count = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+
+        let worker_deliveries = Arc::clone(&deliveries);
+        let worker_count = Arc::clone(&admitted_count);
+        let worker = std::thread::spawn(move || {
+            worker_deliveries
+                .begin(chat_a, key, Duration::from_secs(5), unknown, false, || {
+                    worker_count.fetch_add(1, Ordering::SeqCst);
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    let (acknowledge, reply) = crossbeam_channel::bounded(1);
+                    acknowledge.send(Ok(())).unwrap();
+                    (Ok(reply), |_| {})
+                })
+                .settle()
+        });
+
+        entered_rx.recv().unwrap();
+        let second = deliveries.begin(chat_b, key, WAIT, unknown, false, || {
+            admitted_count.fetch_add(1, Ordering::SeqCst);
+            (Err(Rejection::Refused("sent twice".into())), |_| {})
+        });
+        assert!(matches!(second, Delivery::Settled(Err(error)) if error == unknown()));
+
+        release_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), Ok(()));
+        assert_eq!(admitted_count.load(Ordering::SeqCst), 1);
+        let do_not_send = || -> Result<Reply, Rejection> { panic!("sent twice") };
+        assert_eq!(
+            deliveries.deliver(chat_b, key, WAIT, unknown, do_not_send),
+            Ok(()),
+        );
+    }
+
+    #[test]
+    fn cross_chat_retry_rollback_on_full_and_refused_cap() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deliveries.sqlite3");
+        let chat_a = TerminalId::new();
+        let chat_b = TerminalId::new();
+        let chat_c = TerminalId::new();
+        let chat_d = TerminalId::new();
+        let refused = DeliveryKey::new_v4();
+        let mut capped_keys = Vec::new();
+        let slow_refused = DeliveryKey::new_v4();
+        {
+            let deliveries = Arc::new(open(&path).unwrap());
+            assert_eq!(
+                deliveries.deliver(chat_a, refused, WAIT, unknown, || {
+                    Err(Rejection::Refused("busy".into()))
+                }),
+                Err(Rejection::Refused("busy".into())),
+            );
+            let mut pending_acks = Vec::new();
+            for _ in 0..KEPT_PER_CHAT {
+                let (acknowledge, admit) = admitted();
+                assert_eq!(
+                    deliveries.deliver(
+                        chat_b,
+                        DeliveryKey::new_v4(),
+                        Duration::ZERO,
+                        unknown,
+                        admit,
+                    ),
+                    Err(unknown()),
+                );
+                pending_acks.push(acknowledge);
+            }
+            // Retrying refused under a full chat must roll back the deletion
+            // of chat_a's STATE_REFUSED row.
+            let do_not_admit =
+                || -> Result<Reply, Rejection> { panic!("full chat must not admit retry") };
+            assert_eq!(
+                deliveries.deliver(chat_b, refused, WAIT, unknown, do_not_admit),
+                Err(Rejection::Refused(CROWDED.into())),
+            );
+
+            // Refusals per chat are capped at MAX_REFUSED_PER_CHAT so an older
+            // daemon that only evicts settled=1 rows never wedges at CROWDED.
+            for _ in 0..MAX_REFUSED_PER_CHAT + 5 {
+                let key = DeliveryKey::new_v4();
+                assert_eq!(
+                    deliveries.deliver(chat_c, key, WAIT, unknown, || {
+                        Err(Rejection::Refused("busy".into()))
+                    }),
+                    Err(Rejection::Refused("busy".into())),
+                );
+                capped_keys.push(key);
+            }
+
+            // An older pending reservation that refuses later must not be
+            // pruned by its own save_outcome even when MAX_REFUSED_PER_CHAT
+            // newer refusals already exist.
+            let (ack_slow, admit) = admitted();
+            assert_eq!(
+                deliveries.deliver(chat_d, slow_refused, Duration::ZERO, unknown, admit),
+                Err(unknown()),
+            );
+            for _ in 0..MAX_REFUSED_PER_CHAT {
+                assert_eq!(
+                    deliveries.deliver(chat_d, DeliveryKey::new_v4(), WAIT, unknown, || {
+                        Err(Rejection::Refused("busy".into()))
+                    }),
+                    Err(Rejection::Refused("busy".into())),
+                );
+            }
+            ack_slow
+                .send(Err(Rejection::Refused("late busy".into())))
+                .unwrap();
+            deliveries.collect_replies();
+
+            {
+                let ledger = deliveries.ledger.lock().unwrap();
+                for chat in [chat_c, chat_d] {
+                    let count: i64 = ledger
+                        .db
+                        .query_row(
+                            "SELECT count(*) FROM chat_deliveries WHERE chat=?1 AND settled=?2",
+                            params![chat.to_string(), STATE_REFUSED],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(count, MAX_REFUSED_PER_CHAT);
+                }
+            }
+            drop(pending_acks);
+        }
+
+        let deliveries = open(&path).unwrap();
+        assert_eq!(deliveries.became(refused, false), Became::NotSent);
+        assert_eq!(deliveries.became(slow_refused, false), Became::NotSent);
+        for key in &capped_keys[..5] {
+            assert_eq!(deliveries.became(*key, false), Became::Unknown);
+        }
+        for key in &capped_keys[5..] {
+            assert_eq!(deliveries.became(*key, false), Became::NotSent);
+        }
+    }
+
+    /// A shared non-owner daemon still has a persistent ledger, so it reports
+    /// refusals written by the owner as not sent and deduplicates across lineages.
+    #[test]
+    fn a_shared_non_owner_daemon_reports_refusals_and_deduplicates_across_lineages() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deliveries.sqlite3");
+        let chat_a = TerminalId::new();
+        let chat_b = TerminalId::new();
+        let [taken, pending, refused, retried] = std::array::from_fn(|_| DeliveryKey::new_v4());
+        let do_not_send = || -> Result<Reply, Rejection> { panic!("the owner already sent it") };
+
+        let owner = Arc::new(open(&path).unwrap());
+        let (acknowledge, admit) = admitted();
+        acknowledge.send(Ok(())).unwrap();
+        assert_eq!(owner.deliver(chat_a, taken, WAIT, unknown, admit), Ok(()));
+        let (_pending_ack, admit) = admitted();
+        assert_eq!(
+            owner.deliver(chat_a, pending, Duration::ZERO, unknown, admit),
+            Err(unknown()),
+        );
+        for key in [refused, retried] {
+            assert_eq!(
+                owner.deliver(chat_a, key, WAIT, unknown, || {
+                    Err(Rejection::Refused("busy".into()))
+                }),
+                Err(Rejection::Refused("busy".into())),
+            );
+        }
+
+        fn repair(_: &Path, _: Connect) -> Result<Connection, String> {
+            panic!("another daemon holds the lock")
+        }
+        let shared = Arc::new(Deliveries::open(&path, repair).unwrap());
+        {
+            let ledger = shared.ledger.lock().unwrap();
+            assert!(ledger._lock.is_none());
+            assert!(ledger.is_persistent());
+        }
+
+        // The shared daemon sees the owner's refusal as persistent, not an
+        // in-memory fallback, so it reports NotSent and closes the key.
+        assert_eq!(shared.became(refused, false), Became::NotSent);
+        assert_eq!(
+            shared.deliver(chat_b, refused, WAIT, unknown, do_not_send),
+            Err(Rejection::Refused(DELIVERY_NOT_SENT.into())),
+        );
+
+        // Cross-lineage retries on the shared daemon reuse the owner's
+        // delivery receipts and reservations instead of admitting twice.
+        assert_eq!(
+            shared.deliver(chat_b, taken, WAIT, unknown, do_not_send),
+            Ok(()),
+        );
+        assert_eq!(
+            shared.deliver(chat_b, pending, WAIT, unknown, do_not_send),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into())),
+        );
+        assert_eq!(shared.became(taken, false), Became::Taken);
+        assert_eq!(shared.became(pending, false), Became::Unknown);
+
+        // Before became() closes a refused key, the shared daemon can retry it
+        // under another lineage and the owner sees the resulting receipt.
+        let (acknowledge, admit) = admitted();
+        acknowledge.send(Ok(())).unwrap();
+        assert_eq!(
+            shared.deliver(chat_b, retried, WAIT, unknown, admit),
+            Ok(()),
+        );
+        assert_eq!(owner.became(retried, false), Became::Taken);
+    }
+
+    /// A concurrent retry of a refused key by another daemon must not let this
+    /// daemon admit a duplicate or misreport the key as refused.
+    #[test]
+    fn concurrent_cross_daemon_retry_of_a_refused_key_is_unacknowledged() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deliveries.sqlite3");
+        let chat_a = TerminalId::new();
+        let chat_b = TerminalId::new();
+        let deliveries = Arc::new(open(&path).unwrap());
+
+        for retry_chat in [chat_a, chat_b] {
+            let key = DeliveryKey::new_v4();
+            assert_eq!(
+                deliveries.deliver(chat_a, key, WAIT, unknown, || {
+                    Err(Rejection::Refused("busy".into()))
+                }),
+                Err(Rejection::Refused("busy".into())),
+            );
+
+            let other = connect(&path).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            other
+                .execute(
+                    "DELETE FROM chat_deliveries WHERE key=?1 AND settled=?2",
+                    params![key.to_string(), STATE_REFUSED],
+                )
+                .unwrap();
+            other
+                .execute(
+                    "INSERT INTO chat_deliveries(chat, key, settled) VALUES (?1, ?2, ?3)",
+                    params![chat_a.to_string(), key.to_string(), STATE_PENDING],
+                )
+                .unwrap();
+            // The refusal is still what this daemon sees before the write lock.
+            let committed = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                other.execute_batch("COMMIT").unwrap();
+            });
+            assert_eq!(
+                deliveries.deliver(retry_chat, key, WAIT, unknown, || {
+                    panic!("the other daemon already reserved the retry")
+                }),
+                Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into())),
+            );
+            committed.join().unwrap();
+        }
+    }
+
+    /// When an owner daemon and an in-memory fallback both have an in-flight
+    /// send for the same key, restoring persistence must not let the fallback's
+    /// refusal turn the key into STATE_REFUSED or erase the owner's receipt.
+    #[test]
+    fn colliding_pending_import_prevents_fallback_refusal_from_losing_owner_receipt() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deliveries.sqlite3");
+        let chat_a = TerminalId::new();
+        let chat_b = TerminalId::new();
+        let key = DeliveryKey::new_v4();
+        let do_not_send = || -> Result<Reply, Rejection> { panic!("must not replay") };
+
+        let owner = Arc::new(open(&path).unwrap());
+        let (owner_ack, owner_admit) = admitted();
+        assert_eq!(
+            owner.deliver(chat_a, key, Duration::ZERO, unknown, owner_admit),
+            Err(unknown()),
+        );
+
+        let fallback = Arc::new(Deliveries::in_memory().unwrap());
+        let (fallback_ack, fallback_admit) = admitted();
+        assert_eq!(
+            fallback.deliver(chat_b, key, Duration::ZERO, unknown, fallback_admit),
+            Err(unknown()),
+        );
+
+        fallback.restore_persistence(&path, as_is).unwrap();
+
+        // The colliding pending reservation was promoted to settled-unacknowledged,
+        // so the fallback's refusal cannot overwrite it with STATE_REFUSED,
+        // report NotSent, or permit a replay.
+        fallback_ack
+            .send(Err(Rejection::Refused("busy".into())))
+            .unwrap();
+        assert_eq!(fallback.became(key, false), Became::Unknown);
+        assert_eq!(
+            fallback.deliver(chat_b, key, WAIT, unknown, do_not_send),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into())),
+        );
+        {
+            let ledger = fallback.ledger.lock().unwrap();
+            let (state, error): (i64, Option<String>) = ledger
+                .db
+                .query_row(
+                    "SELECT settled, error FROM chat_deliveries WHERE key=?1",
+                    [key.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(state, STATE_SETTLED);
+            assert_eq!(error.as_deref(), Some(LOST_DELIVERY_OUTCOME));
+        }
+
+        // The owner's later acknowledgement still upgrades the receipt to
+        // Taken and survives restart.
+        owner_ack.send(Ok(())).unwrap();
+        assert_eq!(
+            owner.deliver(chat_a, key, WAIT, unknown, do_not_send),
+            Ok(()),
+        );
+        drop((owner, fallback));
+
+        let reopened = Arc::new(open(&path).unwrap());
+        assert_eq!(reopened.became(key, false), Became::Taken);
+        assert_eq!(
+            reopened.deliver(chat_b, key, WAIT, unknown, do_not_send),
+            Ok(()),
         );
     }
 }

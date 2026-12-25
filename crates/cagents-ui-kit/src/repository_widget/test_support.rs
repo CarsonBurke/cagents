@@ -79,6 +79,10 @@ pub fn finish_comparison(runtime: &mut RepositoryRuntime, before: &str, after: &
         new_label: "Head".into(),
     };
     runtime.set_diff_state(runtime.diff_basis.clone(), DiffState::ready(comparison));
+    if runtime.editable_working_diff() {
+        runtime.working_diff.applied = runtime.wanted_working_diff();
+        runtime.working_diff.error = None;
+    }
 }
 
 /// Puts `runtime` on the comparison of a commit it followed a change to, with

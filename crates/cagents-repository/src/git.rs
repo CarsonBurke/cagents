@@ -16,6 +16,24 @@ pub struct RemoteRecord {
     pub gh_resolved: Option<String>,
 }
 
+/// The remote to suggest when a repository has no commits yet: `origin` when
+/// configured, otherwise the first configured remote.
+pub fn preferred_remote(remotes: &[RemoteRecord]) -> Option<&str> {
+    preferred_remote_name(remotes.iter().map(|remote| remote.name.as_str()))
+}
+
+/// [`preferred_remote`] over remote names in Git configuration order.
+pub fn preferred_remote_name<'a>(remotes: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let mut first = None;
+    for remote in remotes {
+        if remote == "origin" {
+            return Some(remote);
+        }
+        first.get_or_insert(remote);
+    }
+    first
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 pub enum ValidationError {
     #[error("branch name is invalid: {0}")]
@@ -139,5 +157,37 @@ impl TryFrom<String> for ValidatedBranchName {
 impl From<ValidatedBranchName> for String {
     fn from(value: ValidatedBranchName) -> Self {
         value.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remote(name: &str) -> RemoteRecord {
+        RemoteRecord {
+            name: name.into(),
+            fetch_url: None,
+            push_url: None,
+            gh_resolved: None,
+        }
+    }
+
+    #[test]
+    fn preferred_remote_chooses_origin_before_first_configured_remote() {
+        assert_eq!(preferred_remote(&[]), None);
+        assert_eq!(preferred_remote(&[remote("upstream")]), Some("upstream"));
+        assert_eq!(
+            preferred_remote(&[remote("upstream"), remote("origin")]),
+            Some("origin")
+        );
+        assert_eq!(
+            preferred_remote(&[remote("upstream"), remote("fork")]),
+            Some("upstream")
+        );
+        assert_eq!(
+            preferred_remote_name(["upstream", "origin"]),
+            Some("origin")
+        );
     }
 }

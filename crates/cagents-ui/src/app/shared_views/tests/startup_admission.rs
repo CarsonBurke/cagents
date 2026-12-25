@@ -950,16 +950,14 @@ fn stale_agent(pane: &Pane, channel: ChannelId) -> crate::agent_execution::Agent
 
 /// A cached chat in the shown channel whose managed agent reports a later
 /// boot than the pane's saved proof, admitted so the pane is fenced.
-fn fenced_managed_chat(
+fn fenced_managed_chat_app(
     text: &str,
 ) -> (
-    ScriptedDaemon,
     Cagents,
     ChannelId,
     Pane,
     crate::workspace_model::WorkspaceModel,
 ) {
-    let daemon = ScriptedDaemon::start();
     let (mut app, active, hidden, pane, identity) = cached_chat();
     Arc::make_mut(&mut app.durable).active_channel = Some(hidden);
     app.workspace = Cagents::rebuild_workspace(&app.durable);
@@ -973,7 +971,78 @@ fn fenced_managed_chat(
     model.agents = vec![agent];
     admit(&mut app, active, hidden, model.clone());
     assert!(app.shared_views.quarantined.contains(&pane.id));
+    (app, hidden, pane, model)
+}
+
+fn fenced_managed_chat(
+    text: &str,
+) -> (
+    ScriptedDaemon,
+    Cagents,
+    ChannelId,
+    Pane,
+    crate::workspace_model::WorkspaceModel,
+) {
+    let daemon = ScriptedDaemon::start();
+    let (app, hidden, pane, model) = fenced_managed_chat_app(text);
     (daemon, app, hidden, pane, model)
+}
+
+/// Closes a fenced managed chat while its agent stays open without a pane,
+/// then begins resuming its saved conversation so the new pane attaches to
+/// that agent with `Intent::Restore`.
+fn resume_agent_left_without_pane(
+    text: &str,
+) -> (
+    tempfile::TempDir,
+    Cagents,
+    ChannelId,
+    CardId,
+    CardId,
+    Session,
+    Session,
+) {
+    let (mut app, hidden, pane, mut model) = fenced_managed_chat_app(text);
+    let (publisher, _requests) = super::test_model_channel();
+    app.workspace_model_tx = publisher;
+    let task = app.update(Message::CloseCard(pane.id));
+    settle(&mut app, task);
+    let checkout = tempfile::tempdir().unwrap();
+    let CardKind::Chat(mut source) = pane.kind.clone() else {
+        unreachable!()
+    };
+    source.launch.recipe.working_directory = checkout.path().to_path_buf();
+    let entry = crate::persistence::SavedConversation {
+        card: pane.id,
+        title: pane.title.clone(),
+        session: source.clone(),
+        open: false,
+        updated_at_unix_ms: 1,
+    };
+    let Some(crate::agent_execution::HostedSession::Chat(running)) = &mut model.agents[0].session
+    else {
+        unreachable!()
+    };
+    running.launch.recipe.working_directory = checkout.path().to_path_buf();
+    let running = running.clone();
+    for view in &mut model.views {
+        if view.panes.iter().any(|held| held.id == pane.id) {
+            view.panes.clear();
+            view.retired.push(pane.id);
+            view.revision += 1;
+        }
+    }
+    model.sequence += 1;
+    let read = app
+        .apply_workspace_model_update(crate::app::workspace_model_sync::ModelUpdate::Read(model));
+    settle(&mut app, read);
+    drop(app.resume_saved_conversation(entry));
+    let resumed = app.workspace.focused().unwrap();
+    assert_eq!(
+        app.chat_start_intent_for_test(resumed),
+        Some(crate::chat::Intent::Restore)
+    );
+    (checkout, app, hidden, pane.id, resumed, source, running)
 }
 
 #[test]
@@ -1074,6 +1143,493 @@ fn fenced_managed_chat_keeps_its_text_and_closes_without_stopping_a_session() {
         Some(crate::chat::Intent::Restore)
     );
     assert_eq!(app.draft_to_keep(resumed, None).text, text);
+}
+
+#[test]
+fn resuming_agent_whose_chat_is_gone_from_same_service_falls_back_to_ordinary_resume() {
+    if isolated("resuming_agent_whose_chat_is_gone_from_same_service_falls_back_to_ordinary_resume")
+    {
+        return;
+    }
+    let daemon = ScriptedDaemon::start();
+    let text = "Unsent text beside a gone agent chat";
+
+    // Both refusals the same background service returns when nothing hosts
+    // the open agent's chat fall back once to resuming the saved conversation
+    // the ordinary way, keeping the draft and never looping.
+    for missing_message in [
+        "Exact native chat not found; only saved read-only history can be reattached without a resident actor",
+        "The actor belongs to a managed agent; use its supported owned-agent close operation",
+    ] {
+        let (_checkout, mut app, hidden, fenced, attached, source, running) =
+            resume_agent_left_without_pane(text);
+        let refusal = crate::chat::StartFailure {
+            message: missing_message.into(),
+            recovery: crate::chat::Recovery::Blocked,
+        };
+        let reply = chat_ui::failed_chat_start_message(&app, attached, refusal.clone());
+        drop(app.update(reply));
+
+        let fallback = app.workspace.focused().unwrap();
+        assert_ne!(fallback, attached);
+        assert_ne!(fallback, fenced);
+        assert!(!app.card_state(attached).unwrap().existence.is_open());
+        assert!(!app.workspace.order().any(|id| id == attached));
+        assert!(
+            !app.recently_closed
+                .iter()
+                .any(|(card, _)| card.id == attached),
+            "the replaced attach attempt must not appear in recently closed"
+        );
+        assert!(
+            app.durable
+                .channels
+                .iter()
+                .any(|channel| channel.id == hidden && channel.cards.contains(&fallback)),
+            "fallback stays in the pane's channel without emptying it"
+        );
+        let CardKind::Chat(session) = &app.card_state(fallback).unwrap().kind else {
+            panic!("fallback opens in a chat pane");
+        };
+        assert_ne!(session.id, running.id);
+        assert_eq!(session.proof, None);
+        assert_eq!(session.launch, source.launch);
+        assert_eq!(
+            app.chat_start_intent_for_test(fallback),
+            Some(crate::chat::Intent::Start)
+        );
+        assert!(app.blocked_failure(fallback).is_none());
+        assert_eq!(app.draft_to_keep(fallback, None).text, text);
+
+        // A second refusal on the ordinary resume must not loop.
+        let again = chat_ui::failed_chat_start_message(&app, fallback, refusal);
+        drop(app.update(again));
+        assert_eq!(app.workspace.focused(), Some(fallback));
+        assert!(app.card_state(fallback).unwrap().existence.is_open());
+        assert!(app.blocked_failure(fallback).is_some());
+    }
+
+    // A refusal for an explicit close tombstone / live cleanup attachment on
+    // the same service must NOT fall back to starting another process.
+    let (_checkout, mut app, _hidden, _fenced, attached, _source, _running) =
+        resume_agent_left_without_pane(text);
+    let cleanup_refusal = crate::chat::StartFailure {
+        message: "This conversation is not a running recoverable cleanup attachment".into(),
+        recovery: crate::chat::Recovery::Blocked,
+    };
+    let reply = chat_ui::failed_chat_start_message(&app, attached, cleanup_refusal);
+    drop(app.update(reply));
+    assert_eq!(app.workspace.focused(), Some(attached));
+    assert!(app.card_state(attached).unwrap().existence.is_open());
+    assert!(app.blocked_failure(attached).is_some());
+    assert!(daemon.requests().is_empty());
+}
+
+#[test]
+fn retained_agent_attach_fallback_preserves_draft_and_queue_across_preparation() {
+    if isolated("retained_agent_attach_fallback_preserves_draft_and_queue_across_preparation") {
+        return;
+    }
+    let _daemon = ScriptedDaemon::start();
+    let text = "Unsent retained draft";
+    let (mut app, active, hidden, mut pane, identity) = cached_chat();
+    let pane_session_id = {
+        let CardKind::Chat(session) = &mut pane.kind else {
+            unreachable!()
+        };
+        session.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor {
+            protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
+        session.id
+    };
+    app.card_state_mut(pane.id).unwrap().kind = pane.kind.clone();
+    Arc::make_mut(&mut app.durable).active_channel = Some(hidden);
+    let queue_key: crate::model::ExitedQueueKey = (pane_session_id, [7; 32]);
+    Arc::make_mut(&mut app.durable)
+        .returned_chat_queues
+        .entry(pane.id)
+        .or_default()
+        .insert(queue_key, Some(pane.id));
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    app.chat_ui = chat_ui::State::with_drafts(HashMap::from([(pane.id, text.into())]))
+        .with_waiting_messages(HashMap::from([(
+            pane.id,
+            crate::model::SavedQueue {
+                messages: vec![crate::chat::QueuedMessage {
+                    id: "queued-1".into(),
+                    text: "Queued follow-up".into(),
+                    editable: true,
+                    delivery: Default::default(),
+                    attachments: Vec::new(),
+                }],
+                stopped: true,
+                ..crate::model::SavedQueue::default()
+            },
+        )]));
+    let startup = app.initialize_runtimes();
+    settle(&mut app, startup);
+
+    let agent = stale_agent(&pane, hidden);
+    let mut view = View::empty(hidden);
+    view.panes.push(pane.clone());
+    let mut model = model(identity, active, hidden, view);
+    model.agents = vec![agent];
+    admit(&mut app, active, hidden, model.clone());
+
+    let (publisher, _requests) = super::test_model_channel();
+    app.workspace_model_tx = publisher;
+    let close = app.update(Message::CloseCard(pane.id));
+    settle(&mut app, close);
+
+    let checkout = tempfile::tempdir().unwrap();
+    let CardKind::Chat(mut source) = pane.kind.clone() else {
+        unreachable!()
+    };
+    source.launch.recipe.working_directory = checkout.path().to_path_buf();
+    let entry = crate::persistence::SavedConversation {
+        card: pane.id,
+        title: pane.title.clone(),
+        session: source.clone(),
+        open: false,
+        updated_at_unix_ms: 1,
+    };
+    let Some(crate::agent_execution::HostedSession::Chat(running)) = &mut model.agents[0].session
+    else {
+        unreachable!()
+    };
+    running.launch.recipe.working_directory = checkout.path().to_path_buf();
+    for view in &mut model.views {
+        if view.panes.iter().any(|held| held.id == pane.id) {
+            view.panes.clear();
+            view.retired.push(pane.id);
+            view.revision += 1;
+        }
+    }
+    model.sequence += 1;
+    let read = app
+        .apply_workspace_model_update(crate::app::workspace_model_sync::ModelUpdate::Read(model));
+    settle(&mut app, read);
+
+    drop(app.resume_saved_conversation(entry));
+    let attached = app.workspace.focused().unwrap();
+    assert_eq!(
+        app.chat_start_intent_for_test(attached),
+        Some(crate::chat::Intent::Restore)
+    );
+    assert_eq!(
+        app.durable
+            .returned_chat_queues
+            .get(&pane.id)
+            .and_then(|queues| queues.get(&queue_key)),
+        Some(&Some(attached))
+    );
+
+    let refusal = crate::chat::StartFailure {
+        message: "Exact native chat not found; only saved read-only history can be reattached without a resident actor".into(),
+        recovery: crate::chat::Recovery::Blocked,
+    };
+    let reply = chat_ui::failed_chat_start_message(&app, attached, refusal);
+    drop(app.update(reply));
+
+    let fallback = app.workspace.focused().unwrap();
+    assert_ne!(fallback, attached);
+    assert_ne!(fallback, pane.id);
+    assert!(app.reopen_pending(fallback));
+    assert!(!app.card_state(attached).unwrap().existence.is_open());
+
+    // While preparation is in flight, the unsaved reopening card is absent
+    // from persistent_workspace(), so draft, waiting queue, and
+    // returned_chat_queues stay persisted at pane.id on disk.
+    let saved = app.persistent_workspace();
+    assert!(!saved.cards.iter().any(|card| card.id == fallback));
+    assert!(!saved.kept_chat_drafts.contains_key(&attached));
+    let kept = saved
+        .kept_chat_drafts
+        .get(&pane.id)
+        .expect("draft and queue must stay saved at origin while preparing");
+    assert_eq!(kept.text, text);
+    assert_eq!(kept.waiting.len(), 1);
+    assert_eq!(kept.waiting[0].text, "Queued follow-up");
+    assert_eq!(
+        saved
+            .returned_chat_queues
+            .get(&pane.id)
+            .and_then(|queues| queues.get(&queue_key)),
+        Some(&Some(pane.id))
+    );
+
+    // Once preparation answers, start_reopened delivers draft, waiting queue,
+    // and returned_chat_queues to the fallback card.
+    let mut prepared = source;
+    prepared.id = TerminalId::new();
+    prepared.proof = None;
+    prepared.terminal = None;
+    prepared.owned_codex_listener = None;
+    prepared.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+    drop(app.answer_reopening(fallback, Ok(Some(Box::new(prepared)))));
+
+    assert!(!app.reopen_pending(fallback));
+    assert_eq!(
+        app.chat_start_intent_for_test(fallback),
+        Some(crate::chat::Intent::Start)
+    );
+    let kept_now = app.draft_to_keep(fallback, None);
+    assert_eq!(kept_now.text, text);
+    assert_eq!(kept_now.waiting.len(), 1);
+    assert_eq!(kept_now.waiting[0].text, "Queued follow-up");
+    let saved_after = app.persistent_workspace();
+    assert_eq!(
+        saved_after.chat_drafts.get(&fallback).map(String::as_str),
+        Some(text)
+    );
+    assert_eq!(
+        saved_after
+            .chat_waiting_messages
+            .get(&fallback)
+            .map(|queue| queue.messages.len()),
+        Some(1)
+    );
+    assert_eq!(
+        saved_after
+            .returned_chat_queues
+            .get(&pane.id)
+            .and_then(|queues| queues.get(&queue_key)),
+        Some(&Some(fallback))
+    );
+}
+
+#[test]
+fn missing_agent_attach_fallback_preserves_other_pane_focus_and_active_channel() {
+    if isolated("missing_agent_attach_fallback_preserves_other_pane_focus_and_active_channel") {
+        return;
+    }
+    let _daemon = ScriptedDaemon::start();
+    let text = "Unsent text kept without stealing focus";
+    let refusal = crate::chat::StartFailure {
+        message: "Exact native chat not found; only saved read-only history can be reattached without a resident actor".into(),
+        recovery: crate::chat::Recovery::Blocked,
+    };
+
+    // Same strip: user focused another pane while Intent::Restore was in flight.
+    {
+        let (checkout, mut app, hidden, _fenced, attached, _source, _running) =
+            resume_agent_left_without_pane(text);
+        let other_session = app
+            .new_draft_session(
+                crate::agent::Provider::Claude,
+                checkout.path().to_path_buf(),
+            )
+            .unwrap();
+        let (other, open_other) =
+            app.insert_resumed_chat_card(other_session, None, None, None, None, false);
+        drop(open_other);
+        assert_eq!(app.workspace.focused(), Some(other));
+        assert_eq!(app.durable.focused, Some(other));
+
+        let reply = chat_ui::failed_chat_start_message(&app, attached, refusal.clone());
+        drop(app.update(reply));
+
+        assert!(!app.card_state(attached).unwrap().existence.is_open());
+        let fallback = app.workspace.order().find(|&id| id != other).unwrap();
+        assert_ne!(fallback, attached);
+        assert_eq!(app.workspace.focused(), Some(other));
+        assert_eq!(app.durable.focused, Some(other));
+        assert_eq!(app.durable.active_channel, Some(hidden));
+        assert_eq!(
+            app.chat_start_intent_for_test(fallback),
+            Some(crate::chat::Intent::Start)
+        );
+        assert_eq!(app.draft_to_keep(fallback, None).text, text);
+    }
+
+    // Different channel: user switched away while Intent::Restore was in flight.
+    {
+        let (_checkout, mut app, hidden, fenced, attached, _source, _running) =
+            resume_agent_left_without_pane(text);
+        let active = app
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id != hidden)
+            .unwrap()
+            .id;
+        drop(app.navigate_to_channel(active));
+        assert_eq!(app.durable.active_channel, Some(active));
+        assert!(!app.workspace.order().any(|id| id == attached));
+
+        let reply = chat_ui::failed_chat_start_message(&app, attached, refusal);
+        drop(app.update(reply));
+
+        assert_eq!(app.durable.active_channel, Some(active));
+        assert!(!app.card_state(attached).unwrap().existence.is_open());
+        let hidden_channel = app
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == hidden)
+            .unwrap();
+        let fallback = *hidden_channel
+            .cards
+            .iter()
+            .find(|&&id| id != attached && id != fenced)
+            .unwrap();
+        assert_eq!(hidden_channel.focused, Some(fallback));
+        assert!(!app.workspace.order().any(|id| id == fallback));
+        assert_eq!(
+            app.chat_start_intent_for_test(fallback),
+            Some(crate::chat::Intent::Start)
+        );
+        assert_eq!(app.draft_to_keep(fallback, None).text, text);
+    }
+}
+
+#[test]
+fn missing_agent_attach_fallback_bails_quietly_when_card_closing_or_unremovable() {
+    if isolated("missing_agent_attach_fallback_bails_quietly_when_card_closing_or_unremovable") {
+        return;
+    }
+    let _daemon = ScriptedDaemon::start();
+    let text = "Unsent text on guarded attach";
+    let refusal = crate::chat::StartFailure {
+        message: "Exact native chat not found; only saved read-only history can be reattached without a resident actor".into(),
+        recovery: crate::chat::Recovery::Blocked,
+    };
+
+    // Card itself is already pending_close: must not spawn a replacement.
+    {
+        let (_checkout, mut app, hidden, _fenced, attached, _source, _running) =
+            resume_agent_left_without_pane(text);
+        app.workspace.request_close(attached).unwrap();
+        assert!(
+            app.workspace
+                .pending_close()
+                .is_some_and(|pending| pending.unmounting == attached)
+        );
+        let cards_before = app
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == hidden)
+            .unwrap()
+            .cards
+            .clone();
+        let reply = chat_ui::failed_chat_start_message(&app, attached, refusal.clone());
+        drop(app.update(reply));
+        assert!(app.card_state(attached).unwrap().existence.is_open());
+        assert!(app.blocked_failure(attached).is_some());
+        assert_eq!(
+            app.durable
+                .channels
+                .iter()
+                .find(|channel| channel.id == hidden)
+                .unwrap()
+                .cards,
+            cards_before
+        );
+    }
+
+    // Shared removal unavailable: quiet bail-out leaves no close-refused notice
+    // and leaks no removals or detached_closes state.
+    {
+        let (_checkout, mut app, _hidden, _fenced, attached, _source, _running) =
+            resume_agent_left_without_pane(text);
+        app.shared_views.pending.clear();
+        app.shared_views.attached.insert(attached);
+        app.status = None;
+        assert!(!app.try_prepare_shared_removal_quietly(attached));
+        assert!(app.status.is_none());
+        assert!(!app.shared_views.removals.contains_key(&attached));
+        assert!(!app.shared_views.detached_closes.contains_key(&attached));
+
+        let reply = chat_ui::failed_chat_start_message(&app, attached, refusal);
+        drop(app.update(reply));
+        assert!(app.card_state(attached).unwrap().existence.is_open());
+        assert!(app.blocked_failure(attached).is_some());
+        assert!(!app.shared_views.removals.contains_key(&attached));
+        assert!(!app.shared_views.detached_closes.contains_key(&attached));
+        assert!(
+            app.status
+                .as_ref()
+                .is_none_or(|notice| !notice.message.contains("couldn't be closed")),
+            "bail-out must not report a close refusal: {:?}",
+            app.status.as_ref().map(|notice| &notice.message)
+        );
+    }
+}
+
+#[test]
+fn closing_local_copy_of_fenced_pane_stays_local_until_canonical_proof_matches() {
+    if isolated("closing_local_copy_of_fenced_pane_stays_local_until_canonical_proof_matches") {
+        return;
+    }
+    let (mut app, active, hidden, mut canonical, identity) = cached_chat();
+    let alias = canonical.id;
+    Arc::make_mut(&mut app.durable).active_channel = Some(hidden);
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    let text = "Unsent text on a local copy";
+    app.chat_ui = chat_ui::State::with_drafts(HashMap::from([(alias, text.into())]));
+    canonical.id = CardId::new();
+    let live = current_owner(&mut canonical);
+    let live_id = live.id;
+    let daemon = ScriptedDaemon::with_owner(live.clone());
+    let startup = app.initialize_runtimes();
+    settle(&mut app, startup);
+
+    let mut view = View::empty(hidden);
+    view.panes.push(canonical.clone());
+    let mut model = model(identity, active, hidden, view);
+    model.agents = vec![stale_agent(&canonical, hidden)];
+    admit(&mut app, active, hidden, model.clone());
+
+    assert!(app.shared_views.quarantined.contains(&canonical.id));
+    assert!(app.shared_views.quarantined.contains(&alias));
+    assert!(app.card_state(alias).unwrap().existence.is_open());
+    assert!(app.card_state(canonical.id).is_none());
+    assert!(daemon.requests().is_empty());
+
+    // Closing the local copy closes only that copy and publishes no shared
+    // removal for the canonical pane.
+    let (publisher, _requests) = super::test_model_channel();
+    app.workspace_model_tx = publisher;
+    let close = app.update(Message::CloseCard(alias));
+    settle(&mut app, close);
+    assert!(!app.card_state(alias).unwrap().existence.is_open());
+    assert!(!app.workspace.order().any(|id| id == alias));
+    assert!(
+        !app.shared_views
+            .pending
+            .iter()
+            .any(|(_, _, change)| matches!(change, Change::RemoveSource { .. })),
+        "closing a local copy of an unconfirmed pane is not shared"
+    );
+    assert!(daemon.requests().is_empty());
+
+    // Once the canonical pane's proof matches its agent, the real pane appears,
+    // attaches, and closes normally.
+    model.agents[0].session = Some(crate::agent_execution::HostedSession::Chat(live.clone()));
+    model.sequence += 1;
+    let read = app
+        .apply_workspace_model_update(crate::app::workspace_model_sync::ModelUpdate::Read(model));
+    settle(&mut app, read);
+    assert!(app.shared_views.quarantined.is_empty());
+    assert!(app.card_state(canonical.id).unwrap().existence.is_open());
+    assert!(app.workspace.order().any(|id| id == canonical.id));
+    assert!(!app.chat_awaiting_admission(canonical.id));
+    assert_eq!(daemon.requests(), vec![live]);
+
+    drop(app.update(Message::CloseCard(canonical.id)));
+    assert!(!app.card_state(canonical.id).unwrap().existence.is_open());
+    assert!(!app.workspace.order().any(|id| id == canonical.id));
+    assert!(app.shared_views.pending.iter().any(|(_, scope, change)| {
+        *scope == Scope::Channel(hidden)
+            && matches!(change, Change::RemoveSource { before, .. } if before == &canonical)
+    }));
+    assert!(
+        app.durable
+            .stopping_chats
+            .iter()
+            .any(|stopping| stopping.session.id == live_id)
+    );
 }
 
 /// The occurrence recorded on #1922: after an unclean restart one managed
