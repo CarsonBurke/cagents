@@ -6934,6 +6934,33 @@ fn two_windows_keep_each_others_shortcut_changes() {
 }
 
 #[test]
+fn two_windows_cannot_give_two_actions_one_shortcut() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut first = loaded(&directory);
+    let mut second = loaded(&directory);
+    let saved = |app: &Editor| {
+        crate::preferences::load_shortcuts(&app.settings_path)
+            .unwrap()
+            .0
+    };
+    change_shortcut(&mut first, EditorShortcut::GoToLine, "Alt+G");
+    change_shortcut(&mut second, EditorShortcut::QuickOpen, "alt+g");
+    assert_eq!(saved(&first).go_to_line, "Alt+G");
+    assert_eq!(saved(&first).quick_open, "Ctrl+P");
+    let told = second.notices_text().unwrap();
+    assert!(
+        told.contains("quick open") && told.contains("go to line"),
+        "{told}"
+    );
+
+    // Another one is saved, and there is nothing left to tell.
+    change_shortcut(&mut second, EditorShortcut::QuickOpen, "Alt+P");
+    assert_eq!(saved(&first).go_to_line, "Alt+G");
+    assert_eq!(saved(&first).quick_open, "Alt+P");
+    assert_eq!(second.notices_text(), None);
+}
+
+#[test]
 fn a_shortcut_changed_right_after_a_reset_carries_the_reset() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = loaded(&directory);

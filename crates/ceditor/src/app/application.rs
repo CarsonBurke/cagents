@@ -2326,6 +2326,13 @@ impl Application for Editor {
                     }
                     Task::none()
                 }
+                Message::ShortcutsSaved(result) => {
+                    // Taken back by the next shortcut that is accepted.
+                    if let Err(error) = result {
+                        self.set_notice(NoticeSource::Shortcut, Some(error));
+                    }
+                    Task::none()
+                }
                 Message::ClipboardReadFailed => {
                     self.clipboard_read_failed = true;
                     Task::none()
