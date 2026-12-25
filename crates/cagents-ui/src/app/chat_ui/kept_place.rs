@@ -1,21 +1,27 @@
 //! A reader far back in a conversation stays there while its background
-//! service is replaced.
+//! service is replaced, or while a chat they read from its saved page connects.
 //!
-//! A new daemon begins at the conversation's newest page, and Codex hands
-//! older ones over a few at a time, so what the reader had on screen isn't
-//! loaded any more. Their rows stay, under the new connection's status,
-//! approvals and queue, until the window that holds their place has loaded.
-//! The daemon is asked for that place a [`PAUSE`] apart, which also has it
-//! fetch what comes before. Scrolling among the kept rows changes what is
-//! asked for. Going to the end, sending or going anywhere else lets go of
+//! A new connection begins at the conversation's newest page, and Codex and
+//! Claude hand older ones over a few at a time, so what the reader had on
+//! screen isn't loaded any more. Their rows stay, under the new connection's
+//! status, approvals and queue, until the window that holds their place has
+//! loaded. The daemon is asked for that place a [`PAUSE`] apart, which also
+//! has it fetch what comes before. Scrolling among the kept rows changes what
+//! is asked for. Going to the end, sending or going anywhere else lets go of
 //! them, and so does a place that can't be found: then the newest page shows,
 //! and the composer says that it isn't where they were.
 //! Going to a message of one's own that isn't among them waits for the place,
 //! and goes on from there.
 //!
-//! This is for Codex alone. An agent spoken to over ACP has its items counted
-//! anew when a conversation is read back, so another one could be taken for
-//! the reader's.
+//! This is for Codex and Claude. An agent spoken to over ACP has its items
+//! counted anew when a conversation is read back, and Oh My Pi its notices, so
+//! another one could be taken for the reader's.
+//!
+//! Claude's transcript names its messages and calls, so an ID says all there
+//! is to know. What it doesn't name, as a notice of the connection that ended,
+//! is found nowhere, and so is a message that is gone. The place is then the
+//! nearest kept item that is left, once no more of the conversation can be
+//! looked through.
 //!
 //! Older Codex threads number a turn's items anew when they are read back,
 //! and what was cut off is gone, but the turn keeps its name. The place is
@@ -55,6 +61,8 @@ pub(super) struct KeptPlace {
     from: Start,
     /// Where the place was last said to be.
     told: Option<Told>,
+    /// The items the conversation turned out not to have.
+    gone: HashSet<String>,
     /// The window was sent there, so the daemon holds it.
     held: bool,
     until: Instant,
@@ -66,6 +74,21 @@ impl KeptPlace {
     /// The search has come further, and may go on for as long again.
     fn has_come_further(&mut self, now: Instant) {
         self.until = (now + PATIENCE).min(self.limit);
+    }
+
+    /// The kept item to look for: the first of `seen` that may still be there,
+    /// else the one nearest to them. What was delivered to the chat can be read
+    /// back under another ID, so it comes after what else they saw.
+    fn nearest_left(&self, seen: &[Seen]) -> Option<usize> {
+        let left = |item: &chat::Item| !self.gone.contains(canonical(&item.id));
+        let delivered = |item: &chat::Item| matches!(item.content, ItemContent::Delivery { .. });
+        seen.iter()
+            .map(|seen| seen.item)
+            .find(|index| {
+                let item = &self.page.items[*index];
+                left(item) && !delivered(item)
+            })
+            .or_else(|| nearest(&self.page.items, seen.first()?.item, |_, item| left(item)))
     }
 }
 
@@ -179,14 +202,26 @@ fn turn_words<'a>(items: &'a [Arc<chat::Item>], from: usize, turn: &str) -> Opti
 }
 
 impl Runtime {
-    /// The rows to keep while the chat goes over to a new connection to
-    /// `session`: those of a reader who is away from the end.
+    /// Whether an item's ID starts with its turn's, within which items can be
+    /// numbered anew. Claude's IDs stay with what they name.
+    fn numbers_items_by_turn(&self) -> bool {
+        self.session.launch.provider == Provider::Codex
+    }
+
+    /// Whether `new`, under the ID of `old`, is what that was.
+    fn is_still(&self, old: &chat::Item, new: &chat::Item) -> bool {
+        !self.numbers_items_by_turn() || same_item(old, new)
+    }
+
+    /// The rows to keep while the chat shown as `session` goes over to a new
+    /// connection: those of a reader who is away from the end.
     pub(super) fn place_to_keep(&self, session: TerminalId) -> Option<KeptPlace> {
         let page = self
             .logical_prose
             .raw()
             .unwrap_or_else(|| self.snapshot.clone());
-        let reads = self.session.launch.provider == Provider::Codex
+        let provider = self.session.launch.provider;
+        let reads = matches!(provider, Provider::Codex | Provider::Claude)
             && self.session.id == session
             && self.is_visible()
             && !self.presentation_evicted
@@ -204,6 +239,7 @@ impl Runtime {
             asked: None,
             from: Start::Newest,
             told: None,
+            gone: HashSet::new(),
             held: false,
             until: opens,
             limit: opens + LIMIT,
@@ -357,7 +393,7 @@ impl Runtime {
             else {
                 continue;
             };
-            if same_item(old, &read.items[item]) {
+            if self.is_still(old, &read.items[item]) {
                 return Some(Landing {
                     item,
                     at: seen.at,
@@ -368,6 +404,18 @@ impl Runtime {
         }
 
         let first = seen.first()?;
+        if !self.numbers_items_by_turn() {
+            // Another item stands in for the rows they saw only where the
+            // daemon has it and doesn't have those.
+            let sought = canonical(&page.items[kept.nearest_left(&seen)?].id);
+            let told = kept.told.as_ref()?.item.as_deref();
+            let item = (told == Some(sought)).then(|| places.get(sought))?;
+            return item.map(|item| Landing {
+                item: *item,
+                at: first.at,
+                row: None,
+            });
+        }
         // The daemon has the row itself, so this isn't the window it is in:
         // earlier messages arrived before the window moved. Only one that has
         // another item under its ID can't be waited for.
@@ -417,7 +465,7 @@ impl Runtime {
             seen.iter().rev().find_map(|seen| {
                 let old = &kept.page.items[seen.item];
                 (read.items.iter()).rposition(|item| {
-                    canonical(&item.id) == canonical(&old.id) && same_item(old, item)
+                    canonical(&item.id) == canonical(&old.id) && self.is_still(old, item)
                 })
             })
         })
@@ -426,12 +474,19 @@ impl Runtime {
 
     /// What to look for, from where the reader is in the kept rows now.
     fn sought_place(&self) -> Option<Sought> {
-        let page = &self.kept_place.as_ref()?.page;
+        let kept = self.kept_place.as_ref()?;
+        let page = &kept.page;
         let seen = self.seen_of_kept(page);
-        let first = seen.first()?.item;
+        let first = if self.numbers_items_by_turn() {
+            seen.first()?.item
+        } else {
+            kept.nearest_left(&seen)?
+        };
         let item = canonical(&page.items[first].id).to_owned();
-        let turn =
-            nearest_of_a_turn(&page.items, first).and_then(|known| turn_of(&page.items[known].id));
+        let turn = (self.numbers_items_by_turn())
+            .then(|| nearest_of_a_turn(&page.items, first))
+            .flatten()
+            .and_then(|known| turn_of(&page.items[known].id));
         let words = turn
             .and_then(|turn| turn_words(&page.items, first, turn))
             .unwrap_or(&item)
@@ -441,6 +496,23 @@ impl Runtime {
             words,
             item,
         })
+    }
+
+    /// Has the search go on to the next nearest item, as the conversation
+    /// doesn't have the one that was asked for. Says whether there is one. A
+    /// Codex item's turn was looked for with it, so none is nearer.
+    fn passes_over_missing(&mut self) -> bool {
+        if self.numbers_items_by_turn() {
+            return false;
+        }
+        let Some(kept) = &mut self.kept_place else {
+            return false;
+        };
+        let Some(asked) = &kept.asked else {
+            return false;
+        };
+        kept.gone.insert(asked.item.clone());
+        self.sought_place().is_some()
     }
 
     /// Forgets the kept rows, which stay until the next page is installed.
@@ -547,6 +619,8 @@ impl Cagents {
             return match found.earlier {
                 _ if !found.done => self.ask_for_kept_place(target),
                 Earlier::Loading => Self::await_kept_place(target),
+                // What couldn't be loaded may still hold it.
+                Earlier::None if runtime.passes_over_missing() => self.ask_for_kept_place(target),
                 Earlier::None | Earlier::Failed | Earlier::NeedsResume => {
                     self.kept_place_is_gone(target)
                 }
@@ -610,7 +684,11 @@ impl Cagents {
         if first {
             kept.has_come_further(Instant::now());
         }
-        if (kept.asked.as_ref()).is_none_or(|asked| asked.words != sought.words) {
+        // An item is known by its ID wherever the search has come to. Only a
+        // turn's words have to be looked for from the start.
+        if (kept.asked.as_ref())
+            .is_none_or(|asked| sought.turn.is_some() && asked.words != sought.words)
+        {
             kept.from = Start::Newest;
         }
         let request = Request {
@@ -674,10 +752,19 @@ mod tests {
         format!("turn-{}/item-{index}", index / 4)
     }
 
-    fn items(range: std::ops::Range<u64>) -> Vec<Arc<chat::Item>> {
+    /// An item by the ID of its message, as Claude names them.
+    fn message(index: u64) -> String {
+        format!("msg_{index}:0")
+    }
+
+    fn named(range: std::ops::Range<u64>, name: fn(u64) -> String) -> Vec<Arc<chat::Item>> {
         range
-            .map(|index| presentation_text(&id(index), &body(index / 4, &index.to_string())))
+            .map(|index| presentation_text(&name(index), &body(index / 4, &index.to_string())))
             .collect()
+    }
+
+    fn items(range: std::ops::Range<u64>) -> Vec<Arc<chat::Item>> {
+        named(range, id)
     }
 
     fn show(snapshot: &mut Snapshot, before: u64, items: Vec<Arc<chat::Item>>) {
@@ -690,10 +777,10 @@ mod tests {
 
     /// An open chat holding items 200 to 327, read at 205 and 206.
     fn reading() -> (Cagents, CardId) {
-        reading_with(Provider::Codex)
+        reading_with(Provider::Codex, id)
     }
 
-    fn reading_with(provider: Provider) -> (Cagents, CardId) {
+    fn reading_with(provider: Provider, name: fn(u64) -> String) -> (Cagents, CardId) {
         let (mut app, card, target, handle) = history_app_for(provider);
         // No pane is on screen until the window has a size.
         drop(app.update(Message::Viewport {
@@ -705,9 +792,9 @@ mod tests {
             Some(VisibilityClass::Visible)
         );
         publish(&mut app, target, &handle, |snapshot| {
-            show(snapshot, 200, items(200..328));
+            show(snapshot, 200, named(200..328, name));
         });
-        read_at(&app, card, &[&id(205), &id(206)]);
+        read_at(&app, card, &[&name(205), &name(206)]);
         (app, card)
     }
 
@@ -739,6 +826,16 @@ mod tests {
         let (mut app, card) = reading();
         let (target, handle) = reconnect(&mut app, card, |snapshot| {
             show(snapshot, 0, items(500..520));
+        });
+        assert!(keeps(&app, card));
+        (app, card, target, handle)
+    }
+
+    /// [`reconnected`] for a Claude chat.
+    fn claude_reconnected() -> (Cagents, CardId, Target, Arc<ClientHandle>) {
+        let (mut app, card) = reading_with(Provider::Claude, message);
+        let (target, handle) = reconnect(&mut app, card, |snapshot| {
+            show(snapshot, 0, named(500..520, message));
         });
         assert!(keeps(&app, card));
         (app, card, target, handle)
@@ -1017,17 +1114,177 @@ mod tests {
         assert_eq!(chat_runtime(&app, card).own_message_side(), None);
     }
 
-    /// Over ACP an item's ID can name another one after a restart.
+    /// Over ACP, and in Oh My Pi, an item's ID can name another one after a
+    /// restart.
     #[test]
-    fn only_a_codex_chat_keeps_rows() {
-        for provider in [Provider::Antigravity, Provider::Muse, Provider::Claude] {
-            let (mut app, card) = reading_with(provider);
+    fn a_chat_that_counts_its_items_anew_keeps_no_rows() {
+        for provider in [Provider::Antigravity, Provider::Muse, Provider::Omp] {
+            let (mut app, card) = reading_with(provider, id);
             reconnect(&mut app, card, |snapshot| {
                 show(snapshot, 0, items(500..520));
             });
             assert!(!keeps(&app, card), "{provider:?}");
             assert_eq!(first_row(&app, card), id(500), "{provider:?}");
         }
+    }
+
+    #[test]
+    fn a_reconnected_claude_reader_keeps_their_rows_until_the_place_is_loaded() {
+        let (mut app, card, target, handle) = claude_reconnected();
+        step(&mut app, target, None);
+        let sought = asked(&app, card).unwrap();
+        assert_eq!(sought.item, message(205));
+        assert_eq!(sought.turn, None, "nothing is read into its ID");
+        step(&mut app, target, answer(None, Earlier::Loading));
+        assert_eq!(first_row(&app, card), message(200));
+
+        step(&mut app, target, answer(Some(205), Earlier::Loading));
+        assert!(seeks(&app, card, 205));
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, target, &handle, |snapshot| {
+            show(snapshot, 150, named(150..278, message));
+            snapshot.has_later = true;
+        });
+        assert!(!keeps(&app, card));
+        assert_eq!(first_row(&app, card), message(150));
+        assert_eq!(
+            chat_runtime(&app, card).scroll_memory.reading_rows(None),
+            HashSet::from([message(205), message(206)]),
+            "their own rows hold the place"
+        );
+        assert_eq!(note(&app, card), None);
+    }
+
+    /// Claude's ID names the same message, whatever has become of its words.
+    #[test]
+    fn a_claude_message_that_reads_otherwise_is_still_the_place() {
+        let (mut app, card) = reading_with(Provider::Claude, message);
+        read_at(&app, card, &[&message(205)]);
+        reconnect(&mut app, card, |snapshot| {
+            let mut read = named(190..240, message);
+            read[15] = presentation_text(&message(205), "Said otherwise");
+            show(snapshot, 190, read);
+        });
+        assert!(!keeps(&app, card));
+        assert!(!brought_to(&app, card, &message(205)));
+    }
+
+    /// Claude's process had ended, so the conversation goes on in a new chat
+    /// that takes the place of the one they read.
+    #[test]
+    fn a_claude_chat_that_goes_on_under_a_new_id_keeps_the_place() {
+        let (mut app, card) = reading_with(Provider::Claude, message);
+        let mut source = chat_runtime(&app, card).session.clone();
+        source.launch.session_id = Some(KNOWN_THREAD.into());
+        source.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.session = source.clone();
+        runtime.set_disconnected(true);
+        drop(app.start_chat(card, source.clone(), chat::Intent::Restore, None, false));
+        // The store has the new chat already.
+        let Some(Phase::Starting(attempt)) = app.chat_ui.phases.get_mut(&card) else {
+            panic!("the chat is starting");
+        };
+        attempt.resume_committed = true;
+        let target = attempt.target;
+
+        let mut successor = source.clone();
+        successor.id = TerminalId::new();
+        let mut read = Snapshot {
+            ready: true,
+            session_id: successor.launch.session_id.clone(),
+            native_continuity: successor.native_continuity.clone(),
+            ..Snapshot::default()
+        };
+        show(&mut read, 0, named(500..520, message));
+        let handle = ClientHandle::fixture_resumed(source, successor.clone(), read);
+        answer_start(&mut app, target, Ok(Arc::new(handle)));
+
+        assert_eq!(chat_runtime(&app, card).session.id, successor.id);
+        assert!(keeps(&app, card));
+        assert_eq!(first_row(&app, card), message(200));
+        step(&mut app, target, None);
+        assert_eq!(asked(&app, card).unwrap().item, message(205));
+    }
+
+    /// A message that couldn't be loaded isn't gone, so nothing stands in for
+    /// it unsaid.
+    #[test]
+    fn a_claude_message_that_could_not_be_loaded_is_not_passed_over() {
+        for earlier in [Earlier::Failed, Earlier::NeedsResume] {
+            let (mut app, card, target, _handle) = claude_reconnected();
+            step(&mut app, target, None);
+            step(&mut app, target, answer(None, earlier));
+            assert!(!keeps(&app, card));
+            assert_eq!(note(&app, card), Some(NOT_FOUND));
+        }
+    }
+
+    /// What was delivered to a chat can have another ID when it is read back.
+    #[test]
+    fn a_claude_place_is_looked_for_by_a_message_before_a_delivery() {
+        let (mut app, card) = reading_with(Provider::Claude, message);
+        let target = chat_runtime(&app, card).target;
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        publish(&mut app, target, &handle, |snapshot| {
+            let item = Arc::make_mut(&mut snapshot.items[5]);
+            item.content = ItemContent::Delivery {
+                kind: chat::DeliveryKind::Notice,
+                from: String::new(),
+                sender: String::new(),
+                summary: "The build finished".into(),
+                body: String::new(),
+            };
+        });
+        read_at(&app, card, &[&message(205), &message(206)]);
+        let (target, _handle) = reconnect(&mut app, card, |snapshot| {
+            show(snapshot, 0, named(500..520, message));
+        });
+        step(&mut app, target, None);
+        assert_eq!(asked(&app, card).unwrap().item, message(206));
+    }
+
+    /// The nearest message that is left stands in for one that is gone, but
+    /// not before the whole conversation was looked through.
+    #[test]
+    fn a_claude_message_that_is_gone_gives_way_to_the_nearest_left() {
+        let (mut app, card, target, handle) = claude_reconnected();
+        read_at(&app, card, &[&message(205)]);
+        step(&mut app, target, None);
+        step(&mut app, target, answer(None, Earlier::Loading));
+        assert_eq!(asked(&app, card).unwrap().item, message(205));
+        for next in [204, 206] {
+            step(&mut app, target, answer(None, Earlier::None));
+            assert_eq!(asked(&app, card).unwrap().item, message(next));
+        }
+        step(&mut app, target, answer(Some(204), Earlier::None));
+        assert!(seeks(&app, card, 204));
+        settle(&mut app, card, Ok(()));
+
+        publish(&mut app, target, &handle, |snapshot| {
+            let mut read = named(150..204, message);
+            read.extend(named(206..240, message));
+            show(snapshot, 150, read);
+            snapshot.has_later = true;
+        });
+        assert!(!keeps(&app, card));
+        assert!(brought_to(&app, card, &message(206)));
+        assert_eq!(note(&app, card), None);
+    }
+
+    #[test]
+    fn a_claude_chat_that_has_none_of_the_kept_rows_shows_the_newest_page() {
+        let (mut app, card, target, _handle) = claude_reconnected();
+        step(&mut app, target, None);
+        for _ in 200..328 {
+            assert!(keeps(&app, card));
+            step(&mut app, target, answer(None, Earlier::None));
+        }
+        assert!(!keeps(&app, card));
+        assert_eq!(first_row(&app, card), message(500));
+        assert_eq!(note(&app, card), Some(NOT_FOUND));
     }
 
     #[test]
