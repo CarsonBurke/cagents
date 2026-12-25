@@ -153,8 +153,8 @@ const AUTOMATION_STEWARD_SCHEMA: u32 = 65;
 const STEWARD_QUEUE_RETIRED_SCHEMA: u32 = 67;
 /// The steward queue came back, for branches and pull requests alike.
 const STEWARD_QUEUE_SCHEMA: u32 = 71;
-/// An agent that another agent gave more than its limited owner may have takes
-/// no more work from that owner.
+/// An agent that another agent gave more than its owner is known to be allowed
+/// takes no more work from that owner.
 const WIDENED_AGENTS_SCHEMA: u32 = 72;
 pub(in crate::host) use execution::live_agent_source;
 

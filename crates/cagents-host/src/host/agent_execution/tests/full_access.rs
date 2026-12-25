@@ -6,7 +6,7 @@
 use super::*;
 use crate::{
     agent_execution::directory,
-    host::client::process_request,
+    host::{client::process_request, model::Widening},
     model::{
         CardId, CardKind, ChannelId, LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession,
     },
@@ -785,6 +785,153 @@ fn a_full_agents_interrupt_withdraws_a_prompt_its_provider_has_not_taken() {
     std::fs::write(root.join("initialize-release"), "").unwrap();
 }
 
+/// Starts an agent in `mode` with `prompt`, as `request` says otherwise.
+fn started(
+    host: &SharedHost,
+    request: &Submit,
+    authority: &Authority,
+    key: &str,
+    mode: &str,
+    prompt: &str,
+) -> Accepted {
+    let mut request = request.clone();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = Some(mode.into());
+    request.prompt = prompt.into();
+    request.idempotency_key = key.into();
+    submit(host, authority, request).unwrap()
+}
+
+/// Starts an agent in `mode` that is done with its task, to act as.
+fn at_rest(host: &SharedHost, request: &Submit, key: &str, mode: &str) -> Accepted {
+    let accepted = started(host, request, &Authority::default(), key, mode, "At rest");
+    assert_eq!(settled(host, accepted.run.id).state, State::Succeeded);
+    accepted
+}
+
+/// Connects the person, and an agent with Full approvals that owns nothing.
+/// Returns that agent's own authority.
+fn connect_a_full_agent(host: &SharedHost, request: &Submit) -> Authority {
+    for client in [USER, FULL] {
+        host.lock().unwrap().register_client(client);
+    }
+    let widener = at_rest(host, request, "widener", "bypassPermissions");
+    let authority = agent_authority(host, widener.agent.id);
+    process_request(
+        host,
+        FULL,
+        ClientRequest::Authenticate {
+            authority: authority.clone(),
+        },
+    )
+    .unwrap();
+    authority
+}
+
+fn follow_up(
+    host: &SharedHost,
+    authority: &Authority,
+    agent: AgentId,
+    key: &str,
+) -> Result<Accepted, crate::agent_execution::AcceptanceError> {
+    submit(
+        host,
+        authority,
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: "Go on".into(),
+            idempotency_key: key.into(),
+        },
+    )
+}
+
+fn agent_chat(host: &SharedHost, agent: AgentId) -> crate::chat::Session {
+    let session = registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(agent)
+        .unwrap()
+        .session;
+    let Some(HostedSession::Chat(session)) = session else {
+        panic!("expected the agent's chat");
+    };
+    session
+}
+
+/// `client` gives the conversation of `agent` `command`, which the
+/// conversation answers with `answer`.
+fn change(
+    host: &SharedHost,
+    client: u64,
+    agent: AgentId,
+    command: crate::chat::Command,
+    answer: Result<(), &str>,
+) {
+    let session = agent_chat(host, agent);
+    let chat_id = session.id;
+    crate::host::chat::process(host, client, ClientRequest::ChatAttach { session }).unwrap();
+    let refused = answer.is_err();
+    let answered = crate::host::agent_execution::interactive(
+        host,
+        client,
+        ClientRequest::ChatCommand { chat_id, command },
+        |_| {
+            answer.map(|()| ServerResponse::Accepted).map_err(|why| {
+                ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, why, true)
+            })
+        },
+    );
+    assert_eq!(answered.is_err(), refused, "{answered:?}");
+}
+
+fn choose_mode(host: &SharedHost, client: u64, agent: AgentId, mode: &str) {
+    let mode = crate::chat::Command::SetPermissionMode { mode: mode.into() };
+    change(host, client, agent, mode, Ok(()));
+}
+
+fn widening_of(host: &SharedHost, agent: AgentId) -> Option<Widening> {
+    registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent_widening(agent)
+        .unwrap()
+}
+
+fn answer(host: &SharedHost, authority: &Authority, agent: AgentId, id: &str, action: &str) {
+    process(
+        host,
+        authority.clone(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: id.into(),
+                action: action.into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+}
+
+/// Ends the turn `child` asked something in, as the person, and returns its
+/// owner's prompt `waiting` behind it once that has come to an end too.
+fn after_the_turn(host: &SharedHost, child: &Accepted, asked: &str, waiting: &Accepted) -> Run {
+    answer(host, &Authority::default(), child.agent.id, asked, "deny");
+    assert_eq!(settled(host, child.run.id).state, State::Succeeded);
+    settled(host, waiting.run.id)
+}
+
+fn assert_ended_unsent(run: Run) {
+    assert_eq!(run.state, State::Failed);
+    let why = run.result.diagnostic.unwrap_or_default();
+    assert!(why.contains("no more prompts or answers"), "{why}");
+}
+
 /// A session that may do less than an agent of its own does nothing through
 /// it: once an agent with Full approvals widens it, its owner's waiting prompt,
 /// its next one and its answers are refused, until the person chooses its mode.
@@ -796,87 +943,17 @@ fn a_limited_owner_directs_no_agent_that_another_agent_widened() {
     }
     let (host, request, _path) = fixture();
     let spawn = |authority: &Authority, key: &str, mode: &str, prompt: &str| {
-        let mut request = request.clone();
-        let Destination::New(spec) = &mut request.destination else {
-            unreachable!()
-        };
-        spec.permission_mode = Some(mode.into());
-        request.prompt = prompt.into();
-        request.idempotency_key = key.into();
-        submit(&host, authority, request).unwrap()
+        started(&host, &request, authority, key, mode, prompt)
     };
-    let follow_up = |authority: &Authority, agent: AgentId, key: &str| {
-        submit(
-            &host,
-            authority,
-            Submit {
-                name: None,
-                destination: Destination::Existing(agent),
-                prompt: "Go on".into(),
-                idempotency_key: key.into(),
-            },
-        )
-    };
-    let owner = |key: &str, mode: &str| {
-        let owner = spawn(&Authority::default(), key, mode, "owner");
-        assert_eq!(settled(&host, owner.run.id).state, State::Succeeded);
-        agent_authority(&host, owner.agent.id)
-    };
+    let follow_up =
+        |authority: &Authority, agent, key: &str| follow_up(&host, authority, agent, key);
+    let owner =
+        |key: &str, mode| agent_authority(&host, at_rest(&host, &request, key, mode).agent.id);
     let limited = owner("limited", "default");
     let full = owner("full", "bypassPermissions");
-
-    // The agent that widens, on its own connection.
-    for client in [USER, FULL] {
-        host.lock().unwrap().register_client(client);
-    }
-    let widener = spawn(
-        &Authority::default(),
-        "widener",
-        "bypassPermissions",
-        "widener",
-    );
-    assert_eq!(settled(&host, widener.run.id).state, State::Succeeded);
-    process_request(
-        &host,
-        FULL,
-        ClientRequest::Authenticate {
-            authority: agent_authority(&host, widener.agent.id),
-        },
-    )
-    .unwrap();
-    let choose = |client: u64, agent: AgentId, mode: &str| {
-        let session = registry(&host)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .agent(agent)
-            .unwrap()
-            .session;
-        let Some(HostedSession::Chat(session)) = session else {
-            panic!("expected the agent's chat");
-        };
-        let chat_id = session.id;
-        crate::host::chat::process(&host, client, ClientRequest::ChatAttach { session }).unwrap();
-        crate::host::agent_execution::interactive(
-            &host,
-            client,
-            ClientRequest::ChatCommand {
-                chat_id,
-                command: crate::chat::Command::SetPermissionMode { mode: mode.into() },
-            },
-            |_| Ok(ServerResponse::Accepted),
-        )
-        .unwrap();
-    };
-    let widened = |agent: AgentId| {
-        registry(&host)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .agent_widening(agent)
-            .unwrap()
-            .is_some()
-    };
+    let lead = connect_a_full_agent(&host, &request);
+    let choose = |client, agent, mode: &str| choose_mode(&host, client, agent, mode);
+    let widened = |agent| widening_of(&host, agent).is_some();
 
     let child = spawn(&limited, "child", "default", "ASK_PERMISSION");
     let agent = child.agent.id;
@@ -932,7 +1009,6 @@ fn a_limited_owner_directs_no_agent_that_another_agent_widened() {
 
     // An approved plan leaves the agent in the mode it was approved into, so
     // that answer widens it as choosing the mode does.
-    let lead = agent_authority(&host, widener.agent.id);
     for (action, widens) in [("approve:manual", false), ("approve:acceptEdits", true)] {
         let planning = spawn(&limited, action, "default", "ASK_PLAN");
         let agent = planning.agent.id;
@@ -969,6 +1045,248 @@ fn a_limited_owner_directs_no_agent_that_another_agent_widened() {
     assert!(!widened(kept.agent.id));
     let next = follow_up(&full, kept.agent.id, "kept again").unwrap();
     assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+}
+
+/// An answer that lasts as long as the conversation, and a rule added to it,
+/// widen a limited owner's agent whatever mode it is given later. One that
+/// ends with its request, or takes away, does not.
+#[test]
+fn a_lasting_answer_or_rule_from_another_agent_widens_a_limited_owners_child() {
+    use crate::chat::{Command, PermissionBehavior, PermissionSettingsUpdate};
+    if isolated("host::agent_execution::tests::full_access::a_lasting_answer_or_rule_from_another_agent_widens_a_limited_owners_child").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    let limited = agent_authority(
+        &host,
+        at_rest(&host, &request, "limited", "default").agent.id,
+    );
+    let lead = connect_a_full_agent(&host, &request);
+    let directed_by_its_owner = |agent: AgentId, widened: bool| {
+        // The rules stay where another mode is chosen, so what they allow does.
+        choose_mode(&host, FULL, agent, "default");
+        let rules = widened.then_some(Widening::Rules);
+        assert_eq!(widening_of(&host, agent), rules);
+        let next = follow_up(&host, &limited, agent, &format!("next for {agent}"));
+        match next {
+            Ok(next) => {
+                assert!(!widened);
+                assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+            }
+            Err(error) => {
+                assert!(widened, "{error:?}");
+                let error = format!("{error:?}");
+                assert!(error.contains("no more prompts or answers"), "{error}");
+            }
+        }
+    };
+
+    for (action, widens) in [("allow", false), ("deny", false), ("allow_session", true)] {
+        let child = started(
+            &host,
+            &request,
+            &limited,
+            action,
+            "default",
+            "ASK_LASTING_PERMISSION",
+        );
+        let agent = child.agent.id;
+        let asked = pending(&host, &limited, agent).remove(0);
+        answer(&host, &lead, agent, &asked.id, action);
+        assert_eq!(
+            widening_of(&host, agent),
+            widens.then_some(Widening::Rules),
+            "{action}"
+        );
+        assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+        directed_by_its_owner(agent, widens);
+    }
+
+    for (behavior, widens) in [
+        (PermissionBehavior::Deny, false),
+        (PermissionBehavior::Allow, true),
+    ] {
+        let key = format!("rule {behavior:?}");
+        let child = started(&host, &request, &limited, &key, "default", "Ruled");
+        assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+        let agent = child.agent.id;
+        let update = PermissionSettingsUpdate::AddRule {
+            behavior,
+            rule: "Bash(true)".into(),
+        };
+        let command = Command::UpdatePermissionSettings { update };
+        change(&host, FULL, agent, command, Ok(()));
+        assert_eq!(widening_of(&host, agent).is_some(), widens, "{key}");
+        directed_by_its_owner(agent, widens);
+    }
+}
+
+/// An owner whose idle provider was stopped has the approvals its
+/// conversation goes on in: its waiting prompt goes to the agent another one
+/// widened where those are Full, and ends unsent where they are limited.
+#[test]
+fn an_owner_whose_provider_was_stopped_keeps_its_approvals_over_its_agent() {
+    if isolated("host::agent_execution::tests::full_access::an_owner_whose_provider_was_stopped_keeps_its_approvals_over_its_agent").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    connect_a_full_agent(&host, &request);
+    for mode in ["bypassPermissions", "default"] {
+        let owner = at_rest(&host, &request, mode, mode);
+        let authority = agent_authority(&host, owner.agent.id);
+        let key = format!("child of {mode}");
+        let child = started(
+            &host,
+            &request,
+            &authority,
+            &key,
+            "default",
+            "ASK_PERMISSION",
+        );
+        let agent = child.agent.id;
+        let asked = pending(&host, &authority, agent).remove(0);
+        let key = format!("waiting of {mode}");
+        let waiting = follow_up(&host, &authority, agent, &key).unwrap();
+
+        let session = agent_chat(&host, owner.agent.id).id;
+        let handle = host.lock().unwrap().chats[&session].handle();
+        eventually(
+            || {
+                handle
+                    .try_retire_idle_provider(
+                        handle.resident_generation(),
+                        crate::daemon::owned_children::DetachedWork::Spare,
+                    )
+                    .unwrap()
+            },
+            "the owner's idle provider did not stop",
+        );
+        eventually(
+            || !host.lock().unwrap().is_live(&session),
+            "the owner still counts as running",
+        );
+
+        choose_mode(&host, FULL, agent, "bypassPermissions");
+        let full = mode == "bypassPermissions";
+        assert_eq!(widening_of(&host, agent).is_none(), full, "{mode}");
+        let waited = after_the_turn(&host, &child, &asked.id, &waiting);
+        if full {
+            assert_eq!(waited.state, State::Succeeded, "{waited:?}");
+        } else {
+            assert_ended_unsent(waited);
+        }
+    }
+}
+
+/// What a linked computer's session may do is known here only while it is
+/// connected. The prompt it left waiting for an agent another one widened
+/// stays waiting until its next request says so, which then sends it, or ends
+/// it with that request.
+#[test]
+fn a_waiting_prompt_stays_until_its_owners_approvals_are_known() {
+    use crate::agent_execution::permission::Ceiling;
+    if isolated("host::agent_execution::tests::full_access::a_waiting_prompt_stays_until_its_owners_approvals_are_known").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    connect_a_full_agent(&host, &request);
+    host.lock().unwrap().register_client(LINKED);
+    let peer = uuid::Uuid::new_v4();
+    for mode in ["bypassPermissions", "default"] {
+        let lineage = crate::agent_execution::Lineage(TerminalId::new());
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .note_peer_lineage(peer, lineage, lineage, now())
+            .unwrap();
+        let connect = || {
+            let ceiling = Ceiling::confirmed(crate::agent::Provider::Claude, Some(mode));
+            Authority::session(host.peers().issue(LINKED, peer, lineage, ceiling))
+        };
+        let owner = connect();
+        let key = format!("child of {mode}");
+        let child = started(&host, &request, &owner, &key, "default", "ASK_PERMISSION");
+        let agent = child.agent.id;
+        let asked = pending(&host, &Authority::default(), agent).remove(0);
+        let key = format!("waiting of {mode}");
+        let waiting = follow_up(&host, &owner, agent, &key).unwrap();
+        host.peers().lapse_now(LINKED);
+
+        choose_mode(&host, FULL, agent, "bypassPermissions");
+        assert!(widening_of(&host, agent).is_some());
+        answer(&host, &Authority::default(), agent, &asked.id, "deny");
+        assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+        let chat = agent_chat(&host, agent);
+        eventually(
+            || {
+                host.chat_presentation()
+                    .live_chat_handle(&chat)
+                    .is_some_and(|handle| handle.is_idle())
+            },
+            "the agent's turn never ended",
+        );
+        // Whoever starts what waits leaves it, however often.
+        for _ in 0..2 {
+            let start = crate::host::agent_execution::start(&host, &waiting).unwrap();
+            assert!(matches!(start, Start::Queued { behind: None }), "{mode}");
+        }
+        assert!(
+            registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .agent_run_is_queued(waiting.run.id)
+                .unwrap()
+        );
+
+        let owner = connect();
+        let next = follow_up(&host, &owner, agent, &format!("next of {mode}"));
+        let waited = settled(&host, waiting.run.id);
+        if mode == "bypassPermissions" {
+            assert_eq!(waited.state, State::Succeeded, "{waited:?}");
+            let next = settled(&host, next.unwrap().run.id);
+            assert_eq!(next.state, State::Succeeded, "{next:?}");
+            assert_eq!(widening_of(&host, agent), None);
+        } else {
+            let error = format!("{:?}", next.unwrap_err());
+            assert!(error.contains("no more prompts or answers"), "{error}");
+            assert_ended_unsent(waited);
+            assert!(widening_of(&host, agent).is_some());
+        }
+    }
+}
+
+/// A change its conversation refused leaves an agent as its owner had it. One
+/// that gave no answer may have been made, so what it gave counts, and what it
+/// would have taken away counts too.
+#[test]
+fn a_change_that_gave_no_answer_counts_as_made_where_that_gives_more() {
+    use crate::chat::failure::COMMAND_UNACKNOWLEDGED;
+    if isolated("host::agent_execution::tests::full_access::a_change_that_gave_no_answer_counts_as_made_where_that_gives_more").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    let limited = agent_authority(
+        &host,
+        at_rest(&host, &request, "limited", "default").agent.id,
+    );
+    connect_a_full_agent(&host, &request);
+    let child = started(&host, &request, &limited, "child", "default", "Child");
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let agent = child.agent.id;
+    let bypass = || Some(Widening::Mode("bypassPermissions".into()));
+    for (mode, answer, kept) in [
+        ("bypassPermissions", Err("The provider refused it"), None),
+        ("bypassPermissions", Err(COMMAND_UNACKNOWLEDGED), bypass()),
+        ("default", Err("The provider refused it"), bypass()),
+        ("default", Err(COMMAND_UNACKNOWLEDGED), bypass()),
+        ("default", Ok(()), None),
+    ] {
+        let command = crate::chat::Command::SetPermissionMode { mode: mode.into() };
+        change(&host, FULL, agent, command, answer);
+        assert_eq!(widening_of(&host, agent), kept, "{mode} {answer:?}");
+    }
 }
 
 /// Only a connection that is the person's or an agent's operates an agent as

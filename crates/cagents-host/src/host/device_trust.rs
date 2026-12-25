@@ -187,6 +187,18 @@ impl Peers {
         self.live(token).map(|capability| capability.lineage)
     }
 
+    /// What the linked computer's session `lineage` may do, as its live
+    /// connections vouch for it, the strictest where there are several.
+    /// `None` while it has none: what it could do then isn't kept.
+    pub(in crate::host) fn lineage_ceiling(&self, lineage: Lineage) -> Option<Ceiling> {
+        let now = Instant::now();
+        self.connections
+            .values()
+            .filter(|capability| capability.lineage == lineage && capability.live(now))
+            .map(|capability| capability.ceiling.clone())
+            .reduce(Ceiling::within)
+    }
+
     /// Whether `token` is the live capability `client`'s proof was issued.
     pub(in crate::host) fn issued_to(&self, token: &str, client: ClientId) -> bool {
         self.connections
