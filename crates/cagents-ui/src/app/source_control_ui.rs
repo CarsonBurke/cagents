@@ -405,8 +405,9 @@ impl Cagents {
     }
 
     /// Returning to a device window catches up immediately. Actions in
-    /// Changes restore the normal interval, without delaying a sooner read
-    /// or interrupting one in flight.
+    /// Changes, and a change found in another worktree on screen, restore the
+    /// normal interval, without delaying a sooner read or interrupting one in
+    /// flight.
     pub(super) fn device_source_activity(&mut self, regained_focus: bool) {
         if !crate::device::is_remote() || !self.any_source_on_screen() {
             return;
@@ -870,6 +871,10 @@ impl Cagents {
         }
         entry.cancel = None;
         let dirty_during_read = entry.dirty;
+        self.refresh_ui.source_reload.read_finished(
+            Instant::now(),
+            !matches!(result, Ok(SourceControlRead::Unchanged { .. })),
+        );
         let moved = checkout_moved(Some(&entry.model), &result);
         let found = result.is_ok().then_some(moved);
         let status = match result {
@@ -899,8 +904,10 @@ impl Cagents {
         }
         let panes = self.device_checkout_read(&key, moved);
         let amended = self.load_amended_message(&key);
-        // Otherwise the bound worktree's reads set the pace.
-        if !self.source_control_on_screen() {
+        if found == Some(true) {
+            self.device_source_activity(false);
+        } else if !self.source_control_on_screen() {
+            // Otherwise the bound worktree's reads set the pace.
             self.refresh_ui.device_source_poll.finished(found);
         }
         if dirty_during_read {
@@ -929,6 +936,9 @@ impl Cagents {
         }
         entry.cancel = None;
         let dirty_during_read = entry.dirty;
+        self.refresh_ui
+            .source_reload
+            .read_finished(Instant::now(), !matches!(result, Ok(None)));
         match result {
             Ok(None) => entry.model.read_unchanged(None),
             Ok(Some(source)) => entry.model = *source,

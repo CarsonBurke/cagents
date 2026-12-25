@@ -2316,6 +2316,23 @@ mod tests {
         app.inspector_sources.entries.get_mut(&other).unwrap().dirty = false;
         drop(app.update_refresh(Action::SourceReload(after_reopen)));
         assert!(app.inspector_sources.entries[&other].cancel.is_some());
+
+        // A change found there restores the pace of an idle panel.
+        for _ in 0..4 {
+            finish_with(&mut app, newer);
+            let due = app.refresh_ui.source_reload.due().unwrap();
+            drop(app.update_refresh(Action::SourceReload(due)));
+        }
+        finish_with(&mut app, newer);
+        let idle = app.refresh_ui.source_reload.due().unwrap();
+        assert!(idle > Instant::now() + Duration::from_secs(10));
+        let request = app.inspector_sources.entries[&other].generation;
+        let read = SourceControlRead::Unchanged {
+            digest: Some(newer),
+        };
+        drop(app.secondary_source_control_loaded(other, request, Ok(read)));
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now() + Duration::from_secs(3));
     }
 
     /// A path written over and over that no read finds anything new in, such
