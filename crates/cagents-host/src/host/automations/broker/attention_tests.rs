@@ -548,6 +548,7 @@ fn receipt_ownership_is_bounded_and_later_source_pages_make_progress() {
                 500,
             )
             .unwrap();
+        registry.reconcile_automation_run(finished.id, 501).unwrap();
         let agent = registry.agent(finished.agent).unwrap();
         assert!(
             registry

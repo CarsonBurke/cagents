@@ -747,6 +747,13 @@ impl RepositoryRuntime {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn post_persist_failure_fixture(card: CardId) -> (Self, RepositoryAction) {
+        Self::unconfirmed_save_fixture(card, "A\n")
+    }
+
+    /// An editor holding `text`, and the end of its save of `B`, which may not
+    /// have reached the disk.
+    #[cfg(any(test, feature = "test-support"))]
+    fn unconfirmed_save_fixture(card: CardId, text: &str) -> (Self, RepositoryAction) {
         let path = PathBuf::from("notes.txt");
         let descriptor = RepositoryView {
             selected_file: None,
@@ -777,7 +784,7 @@ impl RepositoryRuntime {
         };
         let mut document =
             EditorDocument::unlinked(path, "A\n".into(), blake3::hash(b"A\n"), false);
-        document.content = text_editor::Content::with_text("A\n");
+        document.content = text_editor::Content::with_text(text);
         document.dirty = false;
         document.revision = 2;
         document.active_save = Some(SaveTicket {
@@ -813,6 +820,14 @@ impl RepositoryRuntime {
     #[cfg(any(test, feature = "test-support"))]
     pub fn post_persist_warning_fixture(card: CardId) -> Self {
         let (mut runtime, completion) = Self::post_persist_failure_fixture(card);
+        let _ = runtime.update(completion);
+        runtime
+    }
+
+    /// As [`Self::post_persist_warning_fixture`], with no edit since the save.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clean_post_persist_warning_fixture(card: CardId) -> Self {
+        let (mut runtime, completion) = Self::unconfirmed_save_fixture(card, "B\n");
         let _ = runtime.update(completion);
         runtime
     }

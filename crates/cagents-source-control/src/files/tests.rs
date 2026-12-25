@@ -30,6 +30,7 @@ fn write_request(worktree: &Path, path: &str, expected: SaveExpectation) -> File
         worktree: worktree.to_path_buf(),
         path: PathBuf::from(path),
         expected,
+        unless_read_only: false,
         content: "after\n".into(),
     }
 }
@@ -178,6 +179,37 @@ fn a_version_that_arrives_as_the_save_lands_is_a_conflict_and_stays() {
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "newer\n");
     assert_eq!(std::fs::read_dir(worktree.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_read_only_file_is_replaced_only_when_the_save_doesnt_ask() {
+    let worktree = tempfile::tempdir().unwrap();
+    let file = worktree.path().join("notes.md");
+    std::fs::write(&file, "before\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(matches!(
+        read(&read_request(worktree.path(), "notes.md", 0)).unwrap(),
+        FileReadReply::Part {
+            read_only: true,
+            ..
+        }
+    ));
+    let mut request = write_request(worktree.path(), "notes.md", SaveExpectation::Any);
+    request.unless_read_only = true;
+    assert_eq!(
+        write(&request, None, no_sync).unwrap(),
+        FileWriteOutcome::ReadOnly
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+
+    request.unless_read_only = false;
+    assert_eq!(
+        write(&request, None, no_sync).unwrap(),
+        FileWriteOutcome::Saved
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+    let metadata = std::fs::metadata(&file).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o444);
 }
 
 #[test]

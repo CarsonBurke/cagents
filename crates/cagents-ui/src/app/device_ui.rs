@@ -279,11 +279,6 @@ impl State {
     }
 }
 
-/// The notice a project's read raises when it loses the connection.
-fn lost_read_notice(project: &str, reason: &str) -> String {
-    format!("Couldn’t read project {project}: {reason}")
-}
-
 /// The first wait before a project that lost the connection is read again;
 /// each later wait is twice as long.
 const LOST_PROBE_FIRST: Duration = Duration::from_secs(2);
@@ -1042,19 +1037,17 @@ impl Cagents {
         if !self.sidebar_model.projects.iter().any(newly) {
             return;
         }
+        let mut waiting = Vec::new();
         for project in self.sidebar_model.projects.iter_mut() {
             if newly(project) {
-                // A notice the read raised before the banner came says what
-                // the banner and the row now say.
-                if let Some(reason) = &project.unreachable
-                    && self.status.as_ref().is_some_and(|notice| {
-                        notice.message == lost_read_notice(&project.name, reason)
-                    })
-                {
-                    self.status = None;
-                }
                 project.awaiting = Some(device.clone());
+                waiting.push(project.id);
             }
+        }
+        // A notice the read raised before the banner came says what the
+        // banner and the row now say.
+        for project in waiting {
+            self.resolve_notice(NoticeKey::ProjectLost(project));
         }
     }
 
@@ -1134,9 +1127,10 @@ impl Cagents {
                         ((newly && !out_of_reach) || project.reloading).then(|| {
                             TransientNotice::warning(
                                 Raised::Background,
-                                lost_read_notice(&project.name, &reason),
+                                format!("Couldn’t read project {}: {reason}", project.name),
                             )
                             .with_details(detail.clone())
+                            .with_key(NoticeKey::ProjectLost(project_id))
                         })
                     }
                     ReadFailure::Failed(_) => {
@@ -1918,6 +1912,16 @@ impl Cagents {
         })
     }
 
+    /// What [`Action::SwitchAnyway`] lets go of.
+    fn changes_lost_by_switch(&self) -> Option<String> {
+        self.unsent_changes_lost_by(LeavingBy::SwitchDevice)
+    }
+
+    /// Whether the opened window has to wait beside this one.
+    fn device_switch_waits(&self) -> bool {
+        self.device_switch_blocker().is_some() || self.changes_lost_by_switch().is_some()
+    }
+
     pub(super) fn switch_activation_token(
         window: Option<window::Id>,
     ) -> iced::Task<Option<String>> {
@@ -1959,7 +1963,7 @@ impl Cagents {
 
     /// Says why this window can't leave for another device yet, where the
     /// person who just asked it to sees it.
-    fn refuse_device_switch(&mut self, reason: &'static str) -> Task<Message> {
+    fn refuse_device_switch(&mut self, reason: impl Into<String>) -> Task<Message> {
         self.status = Some(
             TransientNotice::warning(Raised::Asked, "This window can't switch devices yet")
                 .with_details(reason),
@@ -1974,6 +1978,9 @@ impl Cagents {
         };
         if let Some(reason) = self.device_switch_blocker() {
             return self.refuse_device_switch(reason);
+        }
+        if let Some(lost) = self.changes_lost_by_switch() {
+            return self.refuse_device_switch(lost);
         }
         let slot = opened.slot.clone();
         let window = self.core.main_window_id();
@@ -2054,7 +2061,10 @@ impl Cagents {
         if self.device_ui.busy
             && matches!(
                 action,
-                Action::Device(_) | Action::OpenDeviceWindow(_) | Action::FinishSwitch
+                Action::Device(_)
+                    | Action::OpenDeviceWindow(_)
+                    | Action::FinishSwitch
+                    | Action::SwitchAnyway
             )
         {
             let reason = "Wait for the current device operation to finish, then try again.";
@@ -2136,6 +2146,12 @@ impl Cagents {
             }
             Action::FilesScrolled { .. } => unreachable!("file viewport handled above"),
             Action::FinishSwitch => return self.finish_device_switch(),
+            Action::SwitchAnyway => {
+                if self.device_ui.ready_switch.is_some() && self.device_switch_blocker().is_none() {
+                    self.give_up_unsent_changes(LeavingBy::SwitchDevice);
+                }
+                return self.finish_device_switch();
+            }
             Action::KeepBothWindows => {
                 self.device_ui.ready_switch = None;
                 return Task::none();
@@ -2155,7 +2171,7 @@ impl Cagents {
                 self.device_ui.busy = false;
                 match result {
                     Ok(true) => {
-                        if self.device_switch_blocker().is_some() {
+                        if self.device_switch_waits() {
                             // The banner says what it waits for.
                             self.device_ui.ready_switch = Some(opened);
                             return self.return_to_switch_source(source_token);
@@ -2290,7 +2306,7 @@ impl Cagents {
                 }
                 match result {
                     Ok(Some(opened)) => {
-                        if self.device_switch_blocker().is_some() {
+                        if self.device_switch_waits() {
                             // The banner says what it waits for.
                             self.device_ui.ready_switch = Some(opened);
                             return self.return_to_switch_source(source_token);
@@ -3752,15 +3768,23 @@ impl Cagents {
         } else {
             self.device_switch_blocker()
         };
+        let lost = blocker
+            .is_none()
+            .then(|| self.changes_lost_by_switch())
+            .flatten();
         let description = widget::column::with_children(vec![
             design::heading(format!(
                 "{} is open in another window",
                 device_label(&opened.device)
             ))
             .into(),
-            design::body(blocker.unwrap_or("Finish switching to close this window."))
-                .wrapping(iced::widget::text::Wrapping::Word)
-                .into(),
+            design::body(match (blocker, &lost) {
+                (Some(blocker), _) => Cow::Borrowed(blocker),
+                (None, Some(lost)) => Cow::Owned(lost.clone()),
+                (None, None) => Cow::Borrowed("Finish switching to close this window."),
+            })
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
         ])
         .spacing(space::XXS)
         .width(Length::Fill);
@@ -3768,11 +3792,18 @@ impl Cagents {
             crate::ui_controls::button::secondary("Keep both windows")
                 .on_press_maybe(enabled.then_some(Message::Device(Action::KeepBothWindows)))
                 .into(),
-            crate::ui_controls::button::primary("Finish switching")
-                .on_press_maybe(
-                    (enabled && blocker.is_none()).then_some(Message::Device(Action::FinishSwitch)),
-                )
-                .into(),
+            if lost.is_some() {
+                crate::ui_controls::button::destructive("Switch anyway")
+                    .on_press_maybe(enabled.then_some(Message::Device(Action::SwitchAnyway)))
+                    .into()
+            } else {
+                crate::ui_controls::button::primary("Finish switching")
+                    .on_press_maybe(
+                        (enabled && blocker.is_none())
+                            .then_some(Message::Device(Action::FinishSwitch)),
+                    )
+                    .into()
+            },
         ])
         .spacing(space::S)
         .align_y(Alignment::Center);

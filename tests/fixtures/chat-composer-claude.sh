@@ -153,18 +153,27 @@ fi
 mkdir -p "$(dirname "$history")"
 parent=null
 turn=0
-records='[]'
 if [ -f "$history" ]; then
     # As Claude Code does, skip a line that isn't a record, such as one a
-    # crash cut short, rather than refusing the whole transcript.
-    records=$(jq -cnR '[inputs | fromjson? | objects]' "$history")
-    parent=$(printf '%s' "$records" | jq -r 'last.uuid // null')
-    # Count the prompts handled, not assistant records: a failed turn
-    # writes none and a delivered one writes two.
-    turn=$(printf '%s' "$records" | jq '[.[] | select(.type == "user" and (.origin.kind // "") != "task-notification"
-        and (.isMeta // .isCompactSummary // .repeatsCompactSummary // false) != true
-        and ((.message.content | type) == "string" or ((.message.content | type) == "array"
-            and any(.message.content[]; .type != "tool_result"))))] | length')
+    # crash cut short, rather than refusing the whole transcript. Read as a
+    # stream, since a long transcript is over a hundred megabytes.
+    #
+    # The next record follows the last one of the conversation; a title or a
+    # queue entry, which has no UUID, is none. Count the prompts handled, not
+    # assistant records: a failed turn writes none and a delivered one writes
+    # two.
+    { read -r parent && read -r turn; } < <(jq -nrR '
+        reduce (inputs | fromjson? | objects) as $record ({parent: null, turn: 0};
+            .parent = ($record.uuid // .parent)
+            | if $record | .type == "user" and (.origin.kind // "") != "task-notification"
+                and (.isMeta // .isCompactSummary // .repeatsCompactSummary // false) != true
+                and ((.message.content | type) == "string" or ((.message.content | type) == "array"
+                    and any(.message.content[]; .type != "tool_result")))
+              then .turn += 1 else . end)
+        | .parent, .turn' "$history") || {
+        printf '%s\n' 'fixture: could not read the saved conversation' >&2
+        exit 2
+    }
     # A line cut short has no newline, and the next record must not join it.
     # Counted in bytes: a crash can leave NULs, which a shell string drops.
     # A fixture with a separate writer can leave the line for it to finish.
@@ -178,7 +187,9 @@ fi
 # later generated record IDs remain distinct on every branch.
 if [ "$probe" = false ] && [ -n "$resumed" ] && [ -f "$config/fixture-resume-parent" ]; then
     resume_parent=$(cat "$config/fixture-resume-parent")
-    if ! printf '%s' "$records" | jq -e --arg uuid "$resume_parent"         'any(.[]; .uuid == $uuid and (.isSidechain // false) != true and (.teamName // "") == "")' >/dev/null; then
+    if ! jq -enR --arg uuid "$resume_parent" \
+        'any(inputs | fromjson? | objects; .uuid == $uuid and (.isSidechain // false) != true and (.teamName // "") == "")' \
+        "$history" >/dev/null; then
         printf '%s\n' 'Invalid fixture-resume-parent: expected an existing main record UUID' >&2
         exit 2
     fi
@@ -349,6 +360,7 @@ subagents_turn() {
     started planner 'Plan a retry that fits the time limit'
     jq -cn --arg turn "$turn" '{type:"stream_event",parent_tool_use_id:("planner-"+$turn),event:{type:"error",error:{type:"rate_limit_error",message:"Waiting for the rate limit to reset"}}}'
     agent builder '{"name":"Builder","subagent_type":"general-purpose","description":"Rebuild the submission archive"}'
+    emit_record "$(jq -cn --arg turn "$turn" '{type:"assistant",uuid:("fixture-builder-answer-"+$turn),parent_tool_use_id:("builder-"+$turn),message:{id:("fixture-builder-answer-"+$turn),role:"assistant",content:[{type:"text",text:"Packing the submission archive."}]}}')"
     settle builder 'The archive step failed: disk quota exceeded.' true
     agent explore-history '{"subagent_type":"Explore","description":"Compare with the last successful version"}'
     settle explore-history 'The last good run used a smaller model.' false

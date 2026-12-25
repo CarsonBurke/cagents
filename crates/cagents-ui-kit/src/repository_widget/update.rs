@@ -698,6 +698,10 @@ impl RepositoryRuntime {
                 if !self.accepts_selected(&identity) {
                     return Task::none();
                 }
+                match &result {
+                    Ok(_) => crate::ui_trace::arrived("file shown"),
+                    Err(_) => crate::ui_trace::forget("file shown"),
+                }
                 if let Some(input) = self.reload_input.take() {
                     self.last_editor_input = input;
                 }
@@ -1505,6 +1509,7 @@ impl RepositoryRuntime {
                 device_revision,
                 earlier,
             } => {
+                let mut write_protected = false;
                 if let DocumentState::Editable(document) = &mut self.document
                     && document.active_save.as_ref().is_some_and(|active| {
                         active.id == ticket
@@ -1513,6 +1518,7 @@ impl RepositoryRuntime {
                             && active.snapshot == saved_text
                     })
                 {
+                    write_protected = matches!(result, Err(FileIoError::WriteProtected));
                     match earlier {
                         EarlierSaves::Pending => {}
                         EarlierSaves::Settled { current } => document.settle_unconfirmed(current),
@@ -1530,13 +1536,17 @@ impl RepositoryRuntime {
                         document.device_revision = device_revision;
                     }
                 }
-                self.update_inner(RepositoryAction::SaveFinished {
+                let task = self.update_inner(RepositoryAction::SaveFinished {
                     identity,
                     ticket,
                     revision,
                     saved_text,
                     result,
-                })
+                });
+                if write_protected && let DocumentState::Editable(document) = &mut self.document {
+                    document.write_protection = WriteProtection::Refused;
+                }
+                task
             }
             RepositoryAction::SaveFinished {
                 identity,
