@@ -39,7 +39,8 @@ fn reported(printed: &[u8]) -> Option<bool> {
 
 /// Asks logind, in a form that doesn't change with the language, whether the
 /// account lingers and how it is signed in. The marker sets the answer apart
-/// from what the account's shell printed.
+/// from what the account's shell printed. A session that ends meanwhile is
+/// left out.
 const SIGN_INS: &str = r#"export LC_ALL=C
 uid=$(id -u) || exit
 user=$(loginctl show-user "$uid" -p Linger -p Sessions) || exit
@@ -47,7 +48,7 @@ echo cagents-sign-ins
 printf '%s\n' "$user"
 for session in $(printf '%s\n' "$user" | sed -n 's/^Sessions=//p'); do
     echo
-    loginctl show-session "$session" -p Remote -p Class -p State
+    loginctl show-session "$session" -p Remote -p Class -p State || :
 done
 "#;
 
@@ -61,7 +62,8 @@ pub enum AfterDisconnect {
     /// itself, so it ends.
     Stopped,
     /// Nothing says that it would end. Someone may be signed in at the device
-    /// for now, or it can't tell.
+    /// for now, an earlier sign-in may have left a program running, or it
+    /// can't tell.
     Unclear,
 }
 
@@ -97,16 +99,18 @@ fn read_sign_ins(printed: &str) -> AfterDisconnect {
     // systemd lists its own user manager as a session too. Without a sign-in
     // of ours, SSH there doesn't tell logind of one, nor of its end.
     let sign_ins: Vec<&str> = parts
-        .filter(|session| {
-            session.lines().any(|line| line.starts_with("Class=user"))
-                && !session.lines().any(|line| line == "State=closing")
-        })
+        .filter(|session| session.lines().any(|line| line.starts_with("Class=user")))
         .collect();
     if lingers("Linger=no")
         && !sign_ins.is_empty()
         && sign_ins
             .iter()
             .all(|session| session.lines().any(|line| line == "Remote=yes"))
+        // One that was signed out of stays, with the user manager, for as
+        // long as a program it started runs, such as tmux.
+        && !sign_ins
+            .iter()
+            .any(|session| session.lines().any(|line| line == "State=closing"))
     {
         AfterDisconnect::Stopped
     } else {
@@ -170,8 +174,9 @@ pub fn keep_programs(name: &str) -> Result<(), String> {
 
 fn refusal(name: &str, host: &str, exit: Option<i32>, stderr: &[u8]) -> String {
     let said = String::from_utf8_lossy(stderr);
-    // SSH's own failure, before anything ran there.
-    if exit == Some(255) {
+    // SSH's own failure, or its end by a signal or for taking too long, says
+    // nothing of what the device would do.
+    if matches!(exit, None | Some(255)) {
         let reason =
             ssh_diagnostics::ssh_reason(&said).unwrap_or_else(|| "the SSH connection ended".into());
         return format!(
@@ -248,8 +253,11 @@ mod tests {
         // Someone sits at the device, signed in as the account.
         let screen = "Remote=no\nClass=user\nState=online";
         assert_eq!(answer("no", &[ours, screen]), AfterDisconnect::Unclear);
-        let leaving = "Remote=no\nClass=user\nState=closing";
-        assert_eq!(answer("no", &[ours, leaving]), AfterDisconnect::Stopped);
+        // An earlier sign-in's tmux keeps the user manager, and all in it.
+        let left = "Remote=yes\nClass=user\nState=closing";
+        assert_eq!(answer("no", &[ours, left]), AfterDisconnect::Unclear);
+        // A session that ended while it was asked about.
+        assert_eq!(answer("no", &["", ours]), AfterDisconnect::Stopped);
         // SSH there doesn't tell logind who signs in.
         assert_eq!(answer("no", &[manager]), AfterDisconnect::Unclear);
         assert_eq!(read_sign_ins("Linger=no\n"), AfterDisconnect::Unclear);
@@ -271,6 +279,35 @@ mod tests {
         assert_eq!(answered(false, Some(255), b""), None);
         // It was stopped for taking too long.
         assert_eq!(answered(false, None, b""), None);
+    }
+
+    /// Runs the question with a stand-in for `loginctl`, whose session 1 ends
+    /// before it is asked about.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_ends_meanwhile_leaves_the_answer_clear() {
+        for sessions in ["1 2", "2 1"] {
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "loginctl() {{\ncase \"$1 $2\" in\n\
+                     'show-session 1') return 1 ;;\n\
+                     'show-session 2') printf 'Remote=yes\\nClass=user\\nState=active\\n' ;;\n\
+                     *) printf 'Linger=no\\nSessions={sessions}\\n' ;;\n\
+                     esac\n}}\n{SIGN_INS}"
+                ))
+                .output()
+                .unwrap();
+            assert_eq!(
+                answered(
+                    output.status.success(),
+                    output.status.code(),
+                    &output.stdout
+                ),
+                Some(AfterDisconnect::Stopped),
+                "{sessions}"
+            );
+        }
     }
 
     /// Runs what the button does with a stand-in for `loginctl`.
@@ -342,6 +379,11 @@ mod tests {
         assert!(
             lost.contains("No route to host") && !lost.contains("sudo"),
             "{lost}"
+        );
+        let ended = refusal("studio", "me@studio", None, b"");
+        assert!(
+            ended.starts_with("Couldn't reach studio") && !ended.contains("sudo"),
+            "{ended}"
         );
     }
 }
