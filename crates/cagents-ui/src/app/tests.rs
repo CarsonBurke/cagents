@@ -3237,6 +3237,45 @@ fn a_restored_snapshot_keeps_one_settings_pane() {
     assert_eq!(state.focused, Some(first));
 }
 
+/// Only a change the person made is reported as saved, until they turn to
+/// another page.
+#[test]
+fn settings_report_a_save_after_a_change_and_not_before() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    writable_settings(&mut app, directory.path());
+    let task = app.save_settings_task(false);
+    settle_settings_task(&mut app, task);
+    assert!(app.settings_ui.feedback.is_none(), "window state was saved");
+
+    let task = app.apply_setting_input(SettingsField::TerminalFontSize, "18".into());
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Pending)
+    ));
+    settle_settings_task(&mut app, task);
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Saved)
+    ));
+
+    drop(app.update(Message::SelectSettingsCategory(
+        SettingsCategory::Appearance,
+    )));
+    assert!(app.settings_ui.feedback.is_none());
+
+    // An answer about a project is a change like any other.
+    let task = app.update(Message::TrustProject {
+        project: "/cagents-fixture/project".into(),
+        trusted: true,
+    });
+    settle_settings_task(&mut app, task);
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Saved)
+    ));
+}
+
 #[test]
 fn restored_settings_pane_is_live_without_a_lifecycle_slot() {
     let mut app = context_inspector_test_app(false);
