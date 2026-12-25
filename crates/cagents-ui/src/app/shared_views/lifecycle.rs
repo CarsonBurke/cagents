@@ -962,7 +962,7 @@ impl Cagents {
                                     pane.id, &runtime.session, canonical,
                                 ))
                             {
-                                self.stash_unsent_chat(pane.id);
+                                self.stash_for_successor(pane.id);
                             } else if let CardKind::Terminal(terminal) = &pane.kind
                                 && (matches!(&*saved, CardKind::Chat(_))
                                     || matches!(

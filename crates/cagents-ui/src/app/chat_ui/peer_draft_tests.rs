@@ -468,6 +468,111 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
     }
 }
 
+/// A message on its way back as its chat goes on in another session, an account
+/// change say, comes back there once, and says that the agent may have it where
+/// nothing told. One that the other session still holds stays queued.
+#[test]
+fn a_message_on_its_way_back_follows_its_chat_to_a_successor() {
+    use super::tests::{chat_runtime, publish, republish};
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Last {
+        /// The connection went before the provider's answer.
+        Unanswered,
+        /// It let go of the message, which nothing here had looked at yet.
+        LetGo,
+        /// It ended with the message in its queue.
+        Ended,
+    }
+    let queued = || chat::QueuedMessage::new("queued".into(), "still waiting".into());
+    for (last, still_queued, text, doubted) in [
+        (Last::Unanswered, false, "still waiting\ndraft", true),
+        (Last::Unanswered, true, "draft", false),
+        (Last::LetGo, false, "still waiting\ndraft", false),
+        (Last::Ended, false, "still waiting\ndraft", true),
+    ] {
+        let case = format!("{last:?} still_queued={still_queued}");
+        let mut peer = peer();
+        let mut open = started(&peer.draft);
+        open.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        let shown = Snapshot {
+            session_id: open.launch.session_id.clone(),
+            ready: true,
+            ..Snapshot::default()
+        };
+        let handle = Arc::new(ClientHandle::fixture(open.clone(), shown.clone()));
+        open.proof = handle.proof();
+        drop(project(
+            &mut peer.app,
+            peer.channel,
+            peer.card,
+            CardKind::Chat(open.clone()),
+        ));
+        let target = attempt_target(&peer);
+        drop(peer.app.handle_chat_ui(Action::Ready(
+            target,
+            Ready(Arc::new(Mutex::new(Some(Ok(handle.clone()))))),
+        )));
+        publish(&mut peer.app, target, &handle, |snapshot| {
+            snapshot.capabilities.queue_remove = true;
+            snapshot.queued_messages = vec![queued()];
+        });
+        write(&mut peer.app, peer.card, "draft");
+        drop(
+            peer.app
+                .handle_chat_ui(Action::TakeBackQueued(target, None)),
+        );
+        assert!(chat_runtime(&peer.app, peer.card).is_recalling("queued"));
+        match last {
+            Last::Unanswered => {}
+            Last::LetGo => republish(&handle, |snapshot| {
+                snapshot.queued_messages.clear();
+                snapshot.queue_removals.push(chat::QueueRemoval {
+                    id: "queued".into(),
+                    removed: true,
+                });
+            }),
+            Last::Ended => republish(&handle, |snapshot| snapshot.exited = true),
+        }
+        handle.disconnect_for_test();
+
+        let mut successor = open.clone();
+        successor.id = TerminalId::new();
+        peer.app.workspace_model.views[0]
+            .chat_pane_successions
+            .push(crate::workspace_model::views::ChatPaneSuccession {
+                pane: peer.card,
+                previous: open.id,
+                current: successor.id,
+            });
+        drop(project(
+            &mut peer.app,
+            peer.channel,
+            peer.card,
+            CardKind::Chat(successor.clone()),
+        ));
+        let attach = attempt_target(&peer);
+        let mut reopened = shown;
+        if still_queued {
+            reopened.queued_messages = vec![queued()];
+        }
+        let handle = ClientHandle::fixture(successor.clone(), reopened);
+        drop(peer.app.handle_chat_ui(Action::Ready(
+            attach,
+            Ready(Arc::new(Mutex::new(Some(Ok(Arc::new(handle)))))),
+        )));
+        let runtime = chat_runtime(&peer.app, peer.card);
+        assert_eq!(runtime.session.id, successor.id, "{case}");
+        assert_eq!(runtime.composer.text().trim(), text, "{case}");
+        assert_eq!(
+            runtime
+                .restored_waiting
+                .map(|notice| (notice.count, notice.delivery)),
+            doubted.then_some((1, RecoveredDelivery::Uncertain)),
+            "{case}"
+        );
+    }
+}
+
 /// The daemon saves an agent's pane with its new process before it answers the
 /// account change that a send asked for. The message still goes, and one whose
 /// answer was lost stays with the conversation.

@@ -1259,7 +1259,7 @@ impl Cagents {
                     .extend(held);
             }
         }
-        self.stash_unsent_chat(card);
+        self.stash_for_successor(card);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
             // They follow the conversation to the session that goes on with it.
             for answer in &mut self.chat_ui.unsent_answers {

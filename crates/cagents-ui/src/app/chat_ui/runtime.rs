@@ -1320,6 +1320,16 @@ impl Runtime {
         }
     }
 
+    /// The messages asked back whose text has not returned, neither on an
+    /// answer nor with the queue of a provider that ended.
+    pub(super) fn unanswered_take_backs(&self) -> Vec<chat::QueuedMessage> {
+        self.recalling
+            .iter()
+            .filter(|recall| recall.returns && !self.queue_taken_back(&recall.message.id))
+            .map(|recall| recall.message.clone())
+            .collect()
+    }
+
     /// Nothing more will be said of these: the queue they wait in ended, and
     /// `last` is all its provider said of them.
     pub(super) fn end_recalls(&mut self, last: &Snapshot) {

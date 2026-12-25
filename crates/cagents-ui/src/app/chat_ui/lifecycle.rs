@@ -2244,6 +2244,26 @@ impl Cagents {
             })
     }
 
+    /// [`Self::stash_unsent_chat`] for a chat that goes on in another session,
+    /// which can't say what became of a message still on its way back here.
+    /// Its text waits with the saved queue, and comes back once the session
+    /// that goes on shows that it neither holds nor received the message.
+    pub(in crate::app) fn stash_for_successor(&mut self, card: CardId) {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            let last = runtime.latest_snapshot();
+            runtime.settle_recalls(&last);
+        }
+        self.stash_unsent_chat(card);
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
+            let returning = runtime.unanswered_take_backs();
+            if !returning.is_empty() {
+                let queue = self.chat_ui.waiting.entry(card).or_default();
+                queue.stopped = true;
+                queue.messages.extend(returning);
+            }
+        }
+    }
+
     /// Captures the unsent text and attachments of `card`'s chat runtime, which is
     /// about to be dropped while the card lives on, so whatever runtime the
     /// card builds next opens with them rather than losing them.
