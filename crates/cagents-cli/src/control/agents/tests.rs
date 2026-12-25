@@ -1769,7 +1769,7 @@ fn an_interrupt_says_what_it_left_running_once_the_turn_has_ended() {
     let said = |samples: Vec<Member>, timeout| {
         let mut reads = 0;
         let member = once_interrupted(
-            || {
+            |_| {
                 let member = samples.get(reads).or(samples.last()).cloned();
                 reads += 1;
                 member
@@ -1814,6 +1814,15 @@ fn an_interrupt_says_what_it_left_running_once_the_turn_has_ended() {
     assert_eq!(human, format!("Interrupted agent 1234\n{says}"));
     assert_eq!(data, json!({"background": says}));
 
+    // A saved request is named ahead of the turn that was told to stop.
+    let hidden = || working(Some(Standing::Approval));
+    let (human, _, reads) = said(
+        vec![hidden(), hidden(), left(Some(Standing::Background))],
+        long,
+    );
+    assert_eq!(human, format!("Interrupted agent 1234\n{says}"));
+    assert_eq!(reads, 3);
+
     // Nothing left, other work under way, or an agent that can't be read.
     for (samples, count) in [
         (vec![idle()], 2),
@@ -1832,6 +1841,98 @@ fn an_interrupt_says_what_it_left_running_once_the_turn_has_ended() {
         "Interrupted agent 1234\nIt was told to stop, and its turn hasn't ended yet."
     );
     assert_eq!(data["standing"], Standing::Stopping.name());
+
+    // Once it can't be read any more, what was read last is told.
+    let mut samples = [stopping()].into_iter();
+    let last = once_interrupted(|_| samples.next(), Duration::ZERO, long);
+    assert_eq!(last, Some(stopping()));
+}
+
+/// A service that stops answering, at either of the two reads, holds up an
+/// interrupt that worked no longer than its look-again may take. It isn't
+/// asked again, and no other is started for it.
+#[test]
+fn an_interrupt_waits_only_briefly_for_a_service_that_stopped_answering() {
+    use cagents::{
+        agent::{
+            ActivityState,
+            background::{Background, Task, Tasks},
+        },
+        agent_execution::directory::Sessions,
+        terminal::ipc::capabilities::Capabilities,
+    };
+    use std::io::Read as _;
+
+    let mut entry = super::super::sessions::tests::entry();
+    entry.state = ActivityState::LeftRunning;
+    let agent = entry.delegation.as_ref().unwrap().agent;
+    let mut member = super::super::sessions::tests::live(entry);
+    member.background = Some(Background {
+        tasks: Tasks::new([Task::new(None, "npm run dev", true)]),
+        ..Default::default()
+    });
+    for listed in [None, Some(member)] {
+        let (client, mut stream) = UnixStream::pair().unwrap();
+        let sessions = listed.clone();
+        let service = thread::spawn(move || {
+            let hello: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+            let welcome = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.request_id),
+                proof: proof(),
+                message: ServerMessage::Response {
+                    response: connected(),
+                },
+            };
+            let offer = Capabilities::only(Capability::AgentStandings);
+            write_frame(&mut stream, &offer.with_frame(welcome)).unwrap();
+            if let Some(member) = sessions {
+                answer(
+                    &mut stream,
+                    |request| {
+                        matches!(
+                            request,
+                            ClientRequest::Agent {
+                                operation: Operation::Sessions(Scope::All),
+                                ..
+                            }
+                        )
+                    },
+                    ServerResponse::Agent(Reply::Sessions(Sessions {
+                        caller: None,
+                        scope: Scope::All,
+                        sessions: vec![member],
+                    })),
+                );
+            }
+            // The next request gets no answer, and then the caller is gone.
+            let mut unanswered = Vec::new();
+            stream.read_to_end(&mut unanswered).unwrap();
+            assert!(!unanswered.is_empty());
+        });
+
+        let mut session = Session::new(&ServiceRequestContext::capture());
+        session.connection = Some(ControlClient::from_stream(client).unwrap());
+        let started = Instant::now();
+        let mut reads = 0;
+        let last = once_interrupted(
+            |deadline| {
+                reads += 1;
+                session.members_before(&[agent], Some(deadline)).pop()
+            },
+            Duration::ZERO,
+            Duration::from_millis(300),
+        );
+        assert!(started.elapsed() < IO_TIMEOUT, "{:?}", started.elapsed());
+        assert_eq!(reads, 1);
+        // What the first read said is still told.
+        assert_eq!(last, listed);
+        assert!(session.connection.is_none());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        assert!(session.members_before(&[agent], Some(deadline)).is_empty());
+        assert!(session.connection.is_none(), "it started none");
+        service.join().unwrap();
+    }
 }
 
 #[test]
