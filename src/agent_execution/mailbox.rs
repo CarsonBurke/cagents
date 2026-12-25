@@ -1220,18 +1220,8 @@ impl Recognizer {
         open_recorded(text, &lengths)
     }
 
-    /// A user prompt the daemon sealed, as the delivery a window shows.
-    /// Whether it was one.
-    pub fn recognize(&self, item: &mut crate::chat::Item) -> bool {
-        if let Some(content) = self.recognized_content(item) {
-            item.content = content;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// A recognized delivery from a borrowed transcript item.
+    /// A user prompt the daemon sealed, as the delivery a window shows, or
+    /// `None` for any other item.
     pub fn recognized(&self, item: &crate::chat::Item) -> Option<crate::chat::Item> {
         let content = self.recognized_content(item)?;
         Some(with_content(item, content))
@@ -1977,16 +1967,17 @@ mod tests {
             started_at: None,
             at: None,
         };
-        let mut prompt = item(Role::User, &text);
-        seal.recognizer().recognize(&mut prompt);
+        let prompt = seal
+            .recognizer()
+            .recognized(&item(Role::User, &text))
+            .unwrap();
         assert!(matches!(
             prompt.content,
             ItemContent::Delivery { kind: DeliveryKind::Message, ref from, .. } if from == "Fix login bug"
         ));
         // The agent quoting a message is not the message arriving again.
-        let mut quoted = item(Role::Assistant, &text);
-        seal.recognizer().recognize(&mut quoted);
-        assert!(matches!(quoted.content, ItemContent::Text { .. }));
+        let quoted = item(Role::Assistant, &text);
+        assert!(seal.recognizer().recognized(&quoted).is_none());
     }
 
     #[cfg(feature = "host")]
@@ -2047,7 +2038,7 @@ mod tests {
         assert!(recognizer.open_all(&format!("Look:\n\n{sealed}")).is_none());
         assert!(Seal::new([6; 32]).recognizer().open_all(&sealed).is_none());
 
-        let mut item = Item {
+        let item = Item {
             id: "item".into(),
             role: Role::User,
             content: ItemContent::Text {
@@ -2058,7 +2049,7 @@ mod tests {
             started_at: None,
             at: None,
         };
-        assert!(recognizer.recognize(&mut item));
+        let item = recognizer.recognized(&item).unwrap();
         let ItemContent::Delivery {
             kind: DeliveryKind::Message,
             from,

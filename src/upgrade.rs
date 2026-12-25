@@ -543,7 +543,7 @@ fn provider_running<'a>(
         {
             Some(Provider::Claude)
         }
-        name => Provider::from_program(name),
+        name => Provider::from_executable(&executable.with_file_name(name)),
     }
 }
 

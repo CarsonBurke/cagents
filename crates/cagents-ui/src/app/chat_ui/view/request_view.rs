@@ -660,9 +660,7 @@ impl<'a> RequestCard<'a> {
         let typed = self
             .answers
             .get(&(request.id.clone(), field.id.clone()))
-            .and_then(|values| values.first())
-            .map(String::as_str)
-            .unwrap_or("");
+            .map_or("", |note| note.typed.as_str());
         let (request_id, field_id) = (request.id.clone(), field.id.clone());
         let refuse = noted_refusal(request)
             .filter(|_| self.answerable() && denial_noted(request, self.answers))
