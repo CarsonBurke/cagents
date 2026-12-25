@@ -224,7 +224,7 @@ pub struct Writable {
     pub(crate) hold: Arc<std::fs::File>,
 }
 
-fn folder(copy: &Path) -> &Path {
+pub(super) fn folder(copy: &Path) -> &Path {
     copy.parent().unwrap_or(copy)
 }
 
@@ -555,11 +555,11 @@ fn fetch_device_version(
     record: &Record,
     cancel: &CancellationToken,
 ) -> Result<(PathBuf, Base), String> {
-    use crate::device_service::{copy_edits::Observed, file_download, request_observed};
+    use crate::device_service::{copy_edits::Observed, file_download, request_observed_unless};
     let fetched = file_download::fetch(&record.root, &record.path, cancel, |_, _| {})?;
     let base = match (
         Content::read(&fetched),
-        request_observed(&record.root, &record.path),
+        request_observed_unless(&record.root, &record.path, cancel),
     ) {
         (
             Ok(held),

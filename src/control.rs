@@ -587,6 +587,10 @@ pub struct ControlClient {
     /// A socket the next request carries in a descriptor frame right after
     /// its own frame: see [`Self::browser_relay`].
     attachment: Option<std::os::fd::OwnedFd>,
+    /// What closes this connection from here. Once cancelled, its end says
+    /// nothing about the daemon's health.
+    #[cfg(feature = "ui")]
+    given_up: Option<crate::process::CancellationToken>,
 }
 
 /// Sends a `SignDeviceChallenge` to this computer's daemon.
@@ -1007,10 +1011,11 @@ impl ControlClient {
     /// waits any more.
     #[cfg(feature = "ui")]
     pub(crate) fn hang_up_on<'token>(
-        &self,
+        &mut self,
         cancel: &'token crate::process::CancellationToken,
     ) -> Result<crate::process::CancellationWaker<'token>, ControlError> {
         let connection = self.stream.try_clone().map_err(ControlError::Configure)?;
+        self.given_up = Some(cancel.clone());
         Ok(cancel.hang_up(connection))
     }
 
@@ -4096,7 +4101,12 @@ impl ControlClient {
                 error
             });
         #[cfg(feature = "ui")]
-        if !matches!(result, Err(ControlError::DeviceReadTimeout)) {
+        if !matches!(result, Err(ControlError::DeviceReadTimeout))
+            && !self
+                .given_up
+                .as_ref()
+                .is_some_and(crate::process::CancellationToken::is_cancelled)
+        {
             crate::daemon_health::request(&self.stream, &result, health_request);
         }
         result

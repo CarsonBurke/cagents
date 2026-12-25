@@ -4657,6 +4657,30 @@ fn a_copy_ends_with_the_pane_that_asked_and_with_the_window() {
     assert!(refresh.is_cancelled());
 }
 
+/// A copy whose pane closes just as it arrives has nobody to open it, so it
+/// doesn't stay in the cache.
+#[tokio::test]
+async fn a_copy_that_arrives_after_its_pane_closed_is_removed() {
+    use cosmic::iced::futures::StreamExt as _;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let cache = tempfile::tempdir().unwrap();
+    let folder = cache.path().join("copy");
+    std::fs::create_dir(&folder).unwrap();
+    let copy = folder.join("video.mkv");
+    std::fs::write(&copy, "video").unwrap();
+    let task = app.device_file_fetched(
+        uuid::Uuid::new_v4(),
+        Ok(Box::new(super::file_ui::Fetched {
+            copy,
+            save_back: None,
+        })),
+    );
+    let mut stream = iced::runtime::task::into_stream(task).expect("the copy is removed");
+    while stream.next().await.is_some() {}
+    assert!(!folder.exists());
+    assert!(cache.path().exists());
+}
+
 fn fail_device_save(app: &mut Cagents, message: &str, outcome_unknown: bool) {
     drop(app.update_device(Action::SaveFailed {
         generation: app.device_ui.generation,

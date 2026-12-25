@@ -873,7 +873,7 @@ fn fetch_with(
 /// read-only copy in this computer's cache, for the system's opener, and
 /// answers the copy's path, or why there is none in words for the person
 /// opening it. `received` hears the bytes held of how many after each part.
-/// `cancel` ends the wait for a part, however long the device needs for it.
+/// `cancel` ends the wait for the device or a part, however long it takes.
 #[cfg(feature = "ui")]
 pub fn fetch(
     root: &std::path::Path,
@@ -883,7 +883,7 @@ pub fn fetch(
 ) -> Result<PathBuf, String> {
     let name = display_name(path);
     let directory = local_directory()?;
-    let connection = super::ReadConnection::open(
+    let (connection, _hang_up) = super::ReadConnection::open_unless(
         crate::terminal_ipc::FILE_DOWNLOAD_PROTOCOL,
         |device| {
             let (device, command) = match device {
@@ -894,9 +894,10 @@ pub fn fetch(
                 "{device} runs an older version of cagents that can't send its files to this computer. Update it from the device banner{command}, then open {name} again."
             )
         },
+        cancel,
     )
     .map_err(|failure| fetch_failure(failure, &name))?;
-    fetch_over(connection, &directory, root, path, cancel, received)
+    fetch_over(connection, &directory, root, path, received)
 }
 
 /// [`fetch`] over an open `connection`, into `directory`.
@@ -906,13 +907,9 @@ pub(super) fn fetch_over(
     directory: &std::path::Path,
     root: &std::path::Path,
     path: &std::path::Path,
-    cancel: &crate::process::CancellationToken,
     received: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
     let name = display_name(path);
-    let _hang_up = connection
-        .hang_up_on(cancel)
-        .map_err(|failure| fetch_failure(failure, &name))?;
     fetch_with(directory, root, path, received, |operation| {
         connection
             .request(operation)

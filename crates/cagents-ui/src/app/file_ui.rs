@@ -148,6 +148,16 @@ pub struct Fetched {
     pub(crate) save_back: Option<Result<super::device_copy::Writable, ReadOnly>>,
 }
 
+impl Fetched {
+    /// Removes a copy nobody opens any more, with the folder made for it.
+    fn discard(self) {
+        let folder = super::device_copy::folder(&self.copy);
+        if let Err(error) = std::fs::remove_dir_all(folder) {
+            tracing::warn!(%error, "could not remove an unwanted copy of a device file");
+        }
+    }
+}
+
 pub(crate) use crate::device_service::copy_edits::ReadOnly;
 
 /// Why the copy is read-only, for the person who opened it.
@@ -593,7 +603,16 @@ impl Cagents {
                                 let _ = sender.try_send((received, total));
                             },
                         )?;
-                        Ok(source.fetched(copy, &device, crate::device_service::request_observed))
+                        let fetched = source.fetched(copy, &device, |root, path| {
+                            crate::device_service::request_observed_unless(root, path, &cancel)
+                        });
+                        // Whoever asked has gone, and maybe the window too, so
+                        // nothing would take the copy.
+                        if cancel.is_cancelled() {
+                            fetched.discard();
+                            return Err("Nobody waits for the file any more".to_owned());
+                        }
+                        Ok(fetched)
                     })
                     .await
                     .unwrap_or_else(|error| Err(format!("The file copy stopped: {error}")));
@@ -657,7 +676,16 @@ impl Cagents {
         fetched: Result<Box<Fetched>, String>,
     ) -> Task<Message> {
         let Some(open) = self.external_opens.device_file_opens.remove(&id) else {
-            return Task::none();
+            // Its pane closed as the copy arrived.
+            return fetched.map_or_else(
+                |_| Task::none(),
+                |unwanted| {
+                    iced::Task::future(async move {
+                        let _ = tokio::task::spawn_blocking(move || unwanted.discard()).await;
+                    })
+                    .discard()
+                },
+            );
         };
         let in_dialog = open.dialog.is_some();
         match fetched {
