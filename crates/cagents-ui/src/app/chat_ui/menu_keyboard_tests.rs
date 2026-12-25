@@ -68,6 +68,70 @@ fn a_footer_picker_opened_with_a_click_leaves_the_keyboard_alone() {
     }
 }
 
+/// The keyboard stays in the message after that click, so the next Enter is
+/// pressed there: it goes to the list, and sends nothing from under it.
+#[test]
+fn an_enter_after_a_click_opened_a_footer_picker_sends_no_draft() {
+    use crate::app::tests::KeyPress;
+    let (mut app, card) = draft(Provider::Codex);
+    app.settings.chat_enter_sends = true;
+    super::tests::chat_runtime_mut(&mut app, card)
+        .replace_draft(text_editor::Content::with_text("Half a message"));
+    let composer = card_control_id(card, "chat-composer");
+    let mut window = Keyboard::new(&mut app);
+    for control in [ACCOUNT_PICKER_CONTROL, PERMISSION_PICKER_CONTROL] {
+        for modifiers in [
+            keyboard::Modifiers::empty(),
+            keyboard::Modifiers::CTRL | keyboard::Modifiers::COMMAND,
+        ] {
+            window.focus(&composer);
+            window.click(&card_control_id(card, control));
+            assert_eq!(window.focused(), Some(composer.clone()));
+            window.press_key(KeyPress::named(Named::Enter).modifiers(modifiers));
+            let runtime = chat_runtime(window.app, card);
+            assert_eq!(runtime.composer.text().trim_end(), "Half a message");
+            assert!(runtime.queued.is_none() && !window.app.chat_start_pending(card));
+            assert!(runtime.account_picker || runtime.permission_picker);
+            assert!(window.app.chat_picker_owns_keyboard());
+            assert_ne!(window.focused(), Some(composer.clone()));
+
+            window.press(Named::Escape);
+            assert!(!window.app.chat_picker_is_open());
+            assert_eq!(window.focused(), Some(composer.clone()));
+            chat_runtime(window.app, card).composer_rests.set(None);
+        }
+    }
+}
+
+/// Nor from under a menu whose own search had the keyboard, once the message
+/// has it back.
+#[test]
+fn an_enter_under_an_open_menu_goes_to_the_menu() {
+    let (mut app, card) = draft(Provider::Claude);
+    app.settings.chat_enter_sends = true;
+    let runtime = super::tests::chat_runtime_mut(&mut app, card);
+    runtime.replace_draft(text_editor::Content::with_text("Half a message"));
+    let target = runtime.target;
+    let composer = card_control_id(card, "chat-composer");
+    let mut window = Keyboard::new(&mut app);
+    for (menu, search) in [
+        (
+            Action::ComposerActions as fn(Target, bool) -> Action,
+            COMPOSER_SEARCH,
+        ),
+        (Action::ModelPicker, SearchPicker::Model.search_control()),
+    ] {
+        window.update(Message::ChatUi(menu(target, true)));
+        window.focus(&composer);
+        window.press(Named::Enter);
+        let runtime = chat_runtime(window.app, card);
+        assert!(runtime.has_open_menu());
+        assert!(runtime.queued.is_none() && !window.app.chat_start_pending(card));
+        assert_eq!(window.focused(), Some(card_control_id(card, search)));
+        assert!(window.app.dismiss_chat_picker());
+    }
+}
+
 /// A pairing's popover doesn't open by itself over a picker the pointer
 /// opened, which holds no keyboard but is what the reader is choosing in.
 #[test]

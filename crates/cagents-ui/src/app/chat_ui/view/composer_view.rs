@@ -819,7 +819,10 @@ impl Runtime {
             } else {
                 self.composer_menu_view(transitioning, waiting_for_workspace)
             };
-            widget::container(content).width(COMPOSER_MENU_WIDTH).into()
+            widget::container(content)
+                .id(card_control_id(target.card, COMPOSER_MENU))
+                .width(COMPOSER_MENU_WIDTH)
+                .into()
         });
         Some((anchor.into(), popup))
     }

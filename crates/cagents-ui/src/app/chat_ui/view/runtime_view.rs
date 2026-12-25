@@ -3449,6 +3449,7 @@ impl Runtime {
             design::raised
         };
         let read_only = self.composer_read_only(transitioning);
+        let menu_open = self.has_open_menu();
         let editor = crate::ui_controls::field::editor("Message", &self.composer)
             .id(card_control_id(target.card, "chat-composer"))
             .placeholder(placeholder)
@@ -3499,6 +3500,11 @@ impl Runtime {
                         return Some(text_editor::Binding::Custom(action(
                             Action::CancelAutomaticSend(target.card),
                         )));
+                    }
+                    // A list or menu over the box has these keys: see
+                    // `Cagents::chat_menu_key`.
+                    if menu_open && MenuKey::of(&press.key, press.modifiers).is_some() {
+                        return None;
                     }
                     // Enter says at the composer why the draft can't go yet,
                     // as it does in a box that takes typing.
@@ -3625,6 +3631,12 @@ impl Runtime {
                         return self
                             .composer_history(target, redo)
                             .map(text_editor::Binding::Custom);
+                    }
+                    // A list or menu open over the box has these keys, however
+                    // it was opened, and none of them sends the draft from
+                    // under it: see `Cagents::chat_menu_key`.
+                    if menu_open && MenuKey::of(&press.key, press.modifiers).is_some() {
+                        return None;
                     }
                     if (press.modifiers.is_empty() || own_message_modifiers(press.modifiers))
                         && matches!(

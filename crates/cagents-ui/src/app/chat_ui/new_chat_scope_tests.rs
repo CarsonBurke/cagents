@@ -242,6 +242,71 @@ fn a_key_that_chooses_a_project_twice_starts_no_chat() {
     }
 }
 
+/// The project list opened with a click leaves the keyboard in the message,
+/// where the next Enter used to send it from under the list.
+#[test]
+fn keys_after_a_click_on_the_project_are_the_lists() {
+    use crate::app::tests::Keyboard;
+    use keyboard::key::Named;
+    let Fixture { mut app, card, .. } = new_chat();
+    app.settings.chat_enter_sends = true;
+    drop(app.workspace.resize_viewport(1600.0));
+    write(&mut app, card, "Fix the checkout");
+    let composer = card_control_id(card, "chat-composer");
+    let project = card_control_id(card, PROJECT_CONTROL);
+    let mut window = Keyboard::new(&mut app);
+    window.focus(&composer);
+    window.click(&project);
+    let runtime = chat_runtime(window.app, card);
+    assert!(runtime.scope_picker.is_some());
+    let ring = window.app.scope_ring(runtime);
+    let [first, second, .., last] = ring.as_slice() else {
+        panic!("two projects and the row that adds one: {ring:?}");
+    };
+    let unsent = |window: &Keyboard| {
+        let runtime = chat_runtime(window.app, card);
+        assert!(runtime.is_draft() && runtime.queued.is_none());
+        assert!(!window.app.chat_start_pending(card));
+    };
+
+    // Nothing is ringed for the pointer, and a letter is still the draft's.
+    assert_eq!(window.focused(), Some(composer.clone()));
+    let (messages, heard) = window.deliver_letter("x");
+    for message in messages.into_iter().chain([heard]) {
+        window.update(message);
+    }
+    let written = chat_runtime(window.app, card).composer.text();
+    assert_eq!(written.trim_end().len(), "Fix the checkout".len() + 1);
+    assert!(chat_runtime(window.app, card).scope_picker.is_some());
+
+    // Enter goes to the project in use, and Down on from it.
+    window.press(Named::Enter);
+    unsent(&window);
+    assert!(chat_runtime(window.app, card).scope_picker.is_some());
+    assert_eq!(window.focused().as_ref(), Some(first));
+    window.press(Named::End);
+    assert_eq!(window.focused().as_ref(), Some(last));
+    window.press(Named::Home);
+    assert_eq!(window.focused().as_ref(), Some(first));
+
+    // Escape closes the list and goes back to the message.
+    window.press(Named::Escape);
+    assert!(chat_runtime(window.app, card).scope_picker.is_none());
+    assert_eq!(window.focused(), Some(composer));
+    unsent(&window);
+
+    // Down first, then Enter, chooses the next project.
+    chat_runtime(window.app, card).composer_rests.set(None);
+    window.click(&project);
+    window.press(Named::ArrowDown);
+    assert_eq!(window.focused().as_ref(), Some(second));
+    unsent(&window);
+    window.press(Named::Enter);
+    let moved = drafts(window.app)[0];
+    assert_ne!(moved.target.card, card, "it moved to the project chosen");
+    assert!(moved.queued.is_none());
+}
+
 /// A device's window can fail to open, or the chat be kept here after all.
 #[test]
 fn a_key_that_chooses_a_device_or_keeps_the_chat_here_starts_no_chat() {

@@ -940,7 +940,7 @@ impl Cagents {
             ) => return Some((self.open_chat_control(control), Projection::Full)),
             _ => {}
         }
-        if let Some(task) = self.chat_picker_key(event) {
+        if let Some(task) = self.chat_menu_key(event, captured) {
             return Some((task, Projection::Full));
         }
         if let Some(answer) = self.pane_image_key(event, captured) {
