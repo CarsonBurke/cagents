@@ -1394,19 +1394,34 @@ fn only_a_young_conversation_can_be_lost_with_the_power() {
     let now = crate::chat::now_ms().unwrap();
     for (case, lost) in [
         ("killed soon", true),
+        ("killed soon, from the history", false),
         ("killed later", false),
         ("power", true),
         ("power, found later", true),
         ("power in a later run", false),
         ("shutdown", false),
     ] {
-        let (mut registry, _directory, spawn) = fixture();
+        let (mut registry, _directory, mut spawn) = fixture();
+        if case == "killed soon, from the history" {
+            let Destination::New(mut spec) = spawn.destination else {
+                unreachable!()
+            };
+            spec.account = Some(crate::account::Account::system(spec.provider).id());
+            let saved = crate::agent_execution::Saved {
+                conversation: "last-months".into(),
+                transcript: "/fixture/last-months.jsonl".into(),
+                title: None,
+            };
+            spawn.destination = Destination::Saved(spec, saved);
+        }
         let (run, queued) = at_work(&mut registry, &spawn);
         let agent = registry.agent_run(run).unwrap().agent;
         let at_risk = |registry: &Registry| registry.agent_conversation_at_risk(agent, now);
         assert!(!at_risk(&registry).unwrap(), "{case}: it still runs");
         match case {
-            "killed soon" => registry.interrupt_unproven_agent_runs(5).unwrap(),
+            "killed soon" | "killed soon, from the history" => {
+                registry.interrupt_unproven_agent_runs(5).unwrap()
+            }
             "killed later" => registry.interrupt_unproven_agent_runs(long).unwrap(),
             "power" => registry.lose_power(5).unwrap(),
             "power, found later" => registry.lose_power(long).unwrap(),

@@ -108,6 +108,37 @@ struct Limited {
     courier: Option<Courier>,
     /// Keeps the modes somebody picked, where the daemon does.
     picks: Option<unfinished::Writer>,
+    daemon: Option<Daemon>,
+}
+
+/// What a daemon has while it runs, which must outlast the conversations it
+/// runs in helpers: its lease, and through what their runs learn how a turn
+/// ended.
+struct Daemon {
+    _notifications: crate::host::notifications::Broker,
+    _lease: crate::daemon::HostLease,
+}
+
+impl Daemon {
+    /// That of `host`, where a test runs conversations [as
+    /// installed](isolated_retained).
+    fn of(host: &SharedHost) -> Option<Self> {
+        std::env::var_os("CAGENTS_RETAINED_ACTOR_FIXTURE")?;
+        let proof = host.lock().unwrap().proof().clone();
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        let notifications = crate::host::notifications::Broker::start(
+            host,
+            crate::notifications::Application::Cagents,
+        )
+        .unwrap();
+        host.services()
+            .set_notifications(Some(notifications.handle()));
+        Some(Self {
+            _notifications: notifications,
+            _lease: lease,
+        })
+    }
 }
 
 /// Whether a limit stopped the turn. The failure is on record before the turn
@@ -271,6 +302,7 @@ impl Limited {
             conversation: OnceLock::new(),
             courier,
             picks: None,
+            daemon: None,
         }
     }
 
@@ -542,6 +574,7 @@ impl Limited {
             conversation: OnceLock::new(),
             courier: None,
             picks: None,
+            daemon: None,
         };
         chat.save_pane(chat.chat.clone());
         let wait = LimitWait::new(
@@ -818,6 +851,7 @@ impl Limited {
     fn reboot_after(&mut self, boot: &str, between: impl FnOnce()) {
         self.courier = None;
         crate::host::finish_chat_shutdown(&self.host).unwrap();
+        self.daemon = None;
         between();
         let (next, _, path) = match self.chat.launch.provider {
             Provider::Codex => fixture(),
@@ -830,6 +864,7 @@ impl Limited {
             .interrupt_unproven_agent_runs(now())
             .unwrap();
         next.lock().unwrap().register_client(WINDOW);
+        self.daemon = Daemon::of(&next);
         self.host = next;
         if self.picks.take().is_some() {
             self.keep_picks();
@@ -2314,24 +2349,11 @@ fn a_paused_wait_on_a_removed_account_moves_to_one_with_room() {
     assert_eq!(chat.starts(&chat.accounts.default), starts);
 }
 
-/// What a daemon has while it runs, which must outlast its conversations.
-type Daemon = (crate::host::notifications::Broker, crate::daemon::HostLease);
-
-/// A paused agent whose account was removed, and its daemon.
-fn paused_on_a_removed_account() -> (Daemon, Limited, Begin, AgentId) {
+/// A paused agent whose account was removed.
+fn paused_on_a_removed_account() -> (Limited, Begin, AgentId) {
     let (host, request, root, accounts) = Limited::installation();
     accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
-    let proof = host.lock().unwrap().proof().clone();
-    let paths = crate::daemon::RuntimePaths::discover().unwrap();
-    let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
-    // How a helper's turn ended reaches its run through this.
-    let notifications = crate::host::notifications::Broker::start(
-        &host,
-        crate::notifications::Application::Cagents,
-    )
-    .unwrap();
-    host.services()
-        .set_notifications(Some(notifications.handle()));
+    let daemon = Daemon::of(&host);
     let run = submitted(&host, request);
     assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
     let id = session(&host, run.agent);
@@ -2345,6 +2367,7 @@ fn paused_on_a_removed_account() -> (Daemon, Limited, Begin, AgentId) {
         conversation: OnceLock::new(),
         courier,
         picks: None,
+        daemon,
     };
     let history = chat.history(&chat.accounts.default);
     std::fs::create_dir_all(history.parent().unwrap()).unwrap();
@@ -2371,7 +2394,7 @@ fn paused_on_a_removed_account() -> (Daemon, Limited, Begin, AgentId) {
         pick: None,
         saved: true,
     };
-    ((notifications, lease), chat, begin, run.agent)
+    (chat, begin, run.agent)
 }
 
 /// A process with a helper of its own leaves that when it is paused, which
@@ -2381,7 +2404,7 @@ fn a_paused_agent_whose_account_was_removed_opens_under_another() {
     if isolated_retained() {
         return;
     }
-    let (_daemon, chat, begin, agent) = paused_on_a_removed_account();
+    let (chat, begin, agent) = paused_on_a_removed_account();
     let courier = chat.continuations();
     let source = &begin.wait.session;
     let replacement = replacement(&chat, source);
@@ -2402,7 +2425,7 @@ fn a_conversation_is_not_opened_under_an_account_that_has_begun_to_bill() {
     if isolated_retained() {
         return;
     }
-    let (_daemon, chat, mut begin, agent) = paused_on_a_removed_account();
+    let (chat, mut begin, agent) = paused_on_a_removed_account();
     // Whether what stopped it was carried on isn't what this is about.
     begin.pressed = true;
     begin.saved = false;
@@ -5288,9 +5311,11 @@ impl LimitedAgent {
         // Out only once the agent is under way there.
         accounts.keep(&accounts.default, UsageStatus::Ok, 0.9);
         prepare(&accounts, &mut request);
+        let daemon = Daemon::of(&host);
         let courier = Some(Courier::start(&host).unwrap());
         let run = submitted(&host, request);
-        assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
+        let ended = run_ended(&host, run.id);
+        assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
         let agent = run.agent;
         let id = session(&host, agent);
         let chat = {
@@ -5309,6 +5334,7 @@ impl LimitedAgent {
             conversation: OnceLock::new(),
             courier,
             picks: None,
+            daemon,
         };
         let history = chat.history(&chat.accounts.default);
         std::fs::create_dir_all(history.parent().unwrap()).unwrap();
@@ -5973,6 +5999,7 @@ impl LimitedAgent {
             conversation: OnceLock::new(),
             courier,
             picks: None,
+            daemon: None,
         };
         chat.choose_mode_unadmitted("workspaceWrite");
         let mut opens: serde_json::Value = serde_json::from_str(CODEX_FULL_ACCESS_CONFIG).unwrap();

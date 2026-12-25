@@ -1134,7 +1134,10 @@ fn a_conversation_that_is_gone_begins_anew_under_its_name() {
             .cloned()
             .collect::<Vec<_>>()
     };
-    assert_eq!(named(&spec.arguments), [session_argument(false, SESSION)]);
+    assert_eq!(
+        named(&spec.arguments),
+        [restart::session_argument(false, SESSION)]
+    );
 
     // The helper makes its own adapter of what this one prepared.
     let metadata = adapter.provider_metadata();

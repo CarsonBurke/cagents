@@ -1765,17 +1765,26 @@ impl Registry {
     /// Whether nothing of the conversation of `agent` may have been written out
     /// before the computer went down: a run is yet to go on whose prompt is [at
     /// risk](Self::agent_run_prompt_at_risk), and the conversation isn't known to
-    /// have been there for longer than that takes.
+    /// have been there for longer than that takes, as one from its provider's
+    /// history is.
     pub(in crate::host) fn agent_conversation_at_risk(
         &self,
         agent: AgentId,
         now_ms: u64,
     ) -> Result<bool, String> {
+        if self.agent_saved_conversation(agent)?.is_some() {
+            return Ok(false);
+        }
         let runs = self
             .db
             .prepare(
-                "SELECT id FROM agent_runs
-                 WHERE agent = ?1 AND json_extract(record, '$.started_ms') IS NOT NULL",
+                // An agent can have hundreds, and seldom one that is to go on.
+                "WITH started(id, state) AS (
+                     SELECT id, state FROM agent_runs
+                     WHERE agent = ?1 AND json_extract(record, '$.started_ms') IS NOT NULL
+                 )
+                 SELECT id FROM started
+                 WHERE EXISTS(SELECT 1 FROM started WHERE state = 'accepted')",
             )
             .and_then(|mut query| {
                 query

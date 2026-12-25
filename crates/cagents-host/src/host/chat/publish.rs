@@ -957,8 +957,8 @@ fn start_publishing_inner(
     } else if process_launch.provider == Provider::Claude
         && !process_launch.needs_read_only_history()
         && restart_launch.is_none()
-        && chat::protocol::claude::history_is_gone(&process_launch)
         && lost_with_power(host, requested_source.id)
+        && chat::protocol::claude::history_is_gone(&process_launch)
     {
         tracing::warn!(chat = %requested_source.id, "a conversation was lost with the power; it begins anew");
         chat::protocol::create_claude_anew(&process_launch, claude_settings)
@@ -2327,9 +2327,9 @@ fn recorded_agent_model_settings_for_resume(
     Some((agent.spec.model, agent.spec.reasoning_effort))
 }
 
-/// Whether the conversation of the agent of `session_id`, of which nothing is
-/// saved, may have been lost as the computer went down, rather than moved or
-/// deleted since.
+/// Whether the conversation of the agent of `session_id` may have been lost as
+/// the computer went down. Where nothing is saved of any other, it was moved or
+/// deleted.
 fn lost_with_power(host: &SharedHost, session_id: TerminalId) -> bool {
     let Ok(registry) = super::super::agent_execution::registry(host) else {
         return false;
