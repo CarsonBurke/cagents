@@ -49,6 +49,13 @@ pub fn git_directories(checkout: &Path) -> Option<GitDirectories> {
     Some(GitDirectories { private, common })
 }
 
+/// Whether Git has written the files of the linked worktree at `checkout`. It
+/// names a new worktree's branch before them, and writes its index after them
+/// and before it runs the hook that may set the worktree up.
+pub fn files_written(checkout: &Path) -> bool {
+    git_directories(checkout).is_some_and(|directories| directories.private.join("index").is_file())
+}
+
 /// The `.git` directly inside `folder`, when that is the whole of its
 /// repository's metadata: not a linked worktree's, a submodule's, a separate
 /// Git directory's or an enclosing repository's.

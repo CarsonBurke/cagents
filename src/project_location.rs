@@ -16,8 +16,8 @@ use crate::{
 use cagents_repository::git_read;
 pub(crate) use cagents_repository::project_location::GIT_REPOSITORY_ENVIRONMENT;
 pub use cagents_repository::project_location::{
-    GitDirectories, claimed_repository, common_directory, find_common_directory, git_directories,
-    own_git_directory, recorded_repository,
+    GitDirectories, claimed_repository, common_directory, files_written, find_common_directory,
+    git_directories, own_git_directory, recorded_repository,
 };
 
 #[derive(Debug, PartialEq, Eq)]

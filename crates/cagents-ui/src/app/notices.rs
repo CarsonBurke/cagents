@@ -159,6 +159,9 @@ pub(super) enum NoticeKey {
     /// Saved panes that still need attention after the window opens.
     StartupPaneRecovery,
     ClipboardRead,
+    /// Copying something that took a moment to prepare. The next such copy
+    /// replaces this, or withdraws it.
+    ClipboardWrite,
     /// A slot the workspace has no room for, past Panes side by side.
     SlotLimit,
     WindowCloseSave,
@@ -806,7 +809,7 @@ pub(super) fn device_layouts_restore_notice(unread: usize) -> Option<TransientNo
 }
 
 pub(super) fn chat_return_unsaved_notice(card: CardId) -> TransientNotice {
-    TransientNotice::error(Raised::Background, "Return to terminal is not saved")
+    TransientNotice::error(Raised::Background, "A chat's move to a terminal is not saved")
         .with_details(
             "The terminal keeps running in this pane, but the change is not saved. If saving does not recover, close the pane: that ends the terminal and clears this notice.",
         )
