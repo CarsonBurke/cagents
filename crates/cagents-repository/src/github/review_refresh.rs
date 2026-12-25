@@ -25,6 +25,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         key.validate()?;
         let query = "query($owner:String!,$name:String!,$number:Int!){viewer{login} repository(owner:$owner,name:$name){...MergesWith pullRequest(number:$number){id number title body state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt url reviewDecision viewerDidAuthor reviews(first:10,states:[PENDING]){nodes{id author{login} commit{oid} comments{totalCount}} pageInfo{hasNextPage endCursor}} files(first:100){nodes{path additions deletions changeType viewerViewedState} pageInfo{hasNextPage endCursor}} ...Reviewed ...Mergeable}}}";
         let query = format!("{query} {} {}", objections::FRAGMENT, merging::fragments());
+        let started_at = polling::now();
         let data = self.graphql(
             &key.repository,
             &query,
@@ -67,7 +68,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .transpose()?;
         let metadata: PullRequest = decode_value(pr)?;
         validate_pull_request(&metadata, &key.repository)?;
-        super::record_discovered_pull_requests(&key.repository, [&metadata], cancellation);
+        super::record_discovered_pull_requests(
+            &key.repository,
+            [&metadata],
+            started_at,
+            cancellation,
+        );
         let objections = self.standing_objections(key, pr, cancellation).ok();
         Ok(ReviewRefresh {
             merging: merging::Standing::read(
