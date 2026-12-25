@@ -3939,6 +3939,12 @@ mod tests {
         assert_eq!(app.stop_notices().len(), 1);
         drop(app.handle_chat_ui(Action::KeepRunningParkedStop(source.id)));
         assert!(app.chat_ui.background_closes[&target].parked);
+        let told = app.status.take().expect("the person hears why");
+        assert!(
+            told.message.ends_with("is already being stopped."),
+            "{}",
+            told.message
+        );
         drop(app.handle_chat_ui(Action::DismissParkedStop(source.id)));
         assert!(app.chat_ui.background_closes[&target].parked);
         assert_eq!(saved(&app), receipt);
@@ -4688,87 +4694,109 @@ mod tests {
     /// A closed pane its view kept, whose chat stopped on another computer,
     /// waits out of sight at launch until that computer is connected and says
     /// whether the chat runs again. A try that can't reach it settles nothing
-    /// either, and no stop is sent again.
+    /// either, and no stop is sent again. This one doesn't run, so the pane
+    /// goes.
     #[test]
-    fn a_kept_closed_pane_waits_for_its_computer_to_say_whether_it_runs() {
-        in_own_process(
-            "app::chat_ui::background_close::tests::a_kept_closed_pane_waits_for_its_computer_to_say_whether_it_runs",
-            |root| {
-                use crate::daemon_health::State;
-                let (closed, _, session, device) = parked_on_this_computer(root);
-                let open = |app: &Cagents, card: CardId| {
-                    app.card_state(card)
-                        .is_some_and(|state| state.existence.is_open())
-                };
-                let launch = || {
-                    let mut app = crate::app::tests::context_inspector_test_app(false);
-                    let card = CardId::new();
-                    let durable = Arc::make_mut(&mut app.durable);
-                    durable.cards.push(CardState {
-                        id: card,
-                        generation: 0,
-                        title: "Fix sign-in".into(),
-                        kind: CardKind::Chat(session.clone()),
-                        width_fraction: 0.5,
-                        existence: Existence::Open,
-                    });
-                    let mut stopping = closed.durable.stopping_chats[0].clone();
-                    assert_eq!(stopping.device_key(), device);
-                    stopping.card = card;
-                    stopping.stopped = true;
-                    durable.stopping_chats.push(stopping);
-                    app.workspace = Cagents::rebuild_workspace(&app.durable);
-                    drop(app.resume_stopping_chats());
-                    let target = app.background_close_for_test(card).expect("it waits");
-                    (app, card, target)
-                };
-                let waits = |app: &Cagents, card: CardId, target: Target| {
-                    assert!(app.chat_ui.background_closes[&target].parked);
-                    assert!(open(app, card) && app.returned_close_is_hidden(card));
-                    assert!(app.durable.stopping_chats[0].stopped, "saved for the next");
-                    assert_eq!(saved_receipt(app, &session), None);
-                    assert!(app.stop_notices().is_empty());
-                };
-                let windows = [
-                    (RunsAgain::No, launch()),
-                    (RunsAgain::Yes(None), launch()),
-                    (RunsAgain::Yes(Some(Box::new(session.clone()))), launch()),
-                ];
-                for (_, (app, card, target)) in &windows {
-                    waits(app, *card, *target);
-                }
-
-                // Its computer connects, and is asked then.
-                cagents::device::test_support::record_local_device_id(device_id(device));
-                for (answer, (mut app, card, target)) in windows {
-                    drop(app.device_health_changed(Arc::new(
-                        [(device, State::Responsive)].into_iter().collect(),
-                    )));
-                    let closing = &app.chat_ui.background_closes[&target];
-                    assert!(!closing.parked && closing.checking, "asked: {answer:?}");
-                    assert_eq!(closing.receipt, None, "no stop is sent");
-                    assert!(open(&app, card));
-
-                    // It couldn't be reached after all, and is asked again.
-                    let unanswered = RunsAgain::Unanswered("connection refused".into());
-                    drop(app.earlier_stop_checked(target, unanswered));
-                    waits(&app, card, target);
-                    let due = app.chat_ui.background_closes[&target].retry.generation;
-                    drop(app.retry_parked_stop(target, due));
-                    let closing = &app.chat_ui.background_closes[&target];
-                    assert!(!closing.parked && closing.receipt.is_none());
-
-                    let stays = matches!(answer, RunsAgain::Yes(_));
-                    drop(app.earlier_stop_checked(target, answer));
-                    assert!(app.background_close_for_test(card).is_none());
-                    let in_sight = open(&app, card) && !app.returned_close_is_hidden(card);
-                    assert_eq!(in_sight, stays);
-                    if stays {
-                        assert!(app.durable.stopping_chats.is_empty());
-                    }
-                }
-            },
+    fn a_kept_closed_pane_goes_once_its_computer_says_it_stopped() {
+        kept_closed_pane_waits_for(
+            "app::chat_ui::background_close::tests::a_kept_closed_pane_goes_once_its_computer_says_it_stopped",
+            |_| RunsAgain::No,
+            false,
         );
+    }
+
+    /// As above, but the chat runs again, so the pane comes back.
+    #[test]
+    fn a_kept_closed_pane_returns_once_its_computer_says_it_runs() {
+        kept_closed_pane_waits_for(
+            "app::chat_ui::background_close::tests::a_kept_closed_pane_returns_once_its_computer_says_it_runs",
+            |session| RunsAgain::Yes(Some(Box::new(session))),
+            true,
+        );
+    }
+
+    /// As above, where what runs can't be shown as a chat.
+    #[test]
+    fn a_kept_closed_pane_returns_for_a_chat_without_a_console() {
+        kept_closed_pane_waits_for(
+            "app::chat_ui::background_close::tests::a_kept_closed_pane_returns_for_a_chat_without_a_console",
+            |_| RunsAgain::Yes(None),
+            true,
+        );
+    }
+
+    /// One answer per process: a window is large, and a test's stack holds
+    /// few of them.
+    fn kept_closed_pane_waits_for(name: &str, answer: fn(chat::Session) -> RunsAgain, stays: bool) {
+        in_own_process(name, |root| {
+            use crate::daemon_health::State;
+            let (session, device, mut stopping) = stop_parked_on_this_computer(root);
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = CardId::new();
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.cards.push(CardState {
+                id: card,
+                generation: 0,
+                title: "Fix sign-in".into(),
+                kind: CardKind::Chat(session.clone()),
+                width_fraction: 0.5,
+                existence: Existence::Open,
+            });
+            assert_eq!(stopping.device_key(), device);
+            stopping.card = card;
+            stopping.stopped = true;
+            durable.stopping_chats.push(stopping);
+            app.workspace = Cagents::rebuild_workspace(&app.durable);
+            drop(app.resume_stopping_chats());
+            let target = app.background_close_for_test(card).expect("it waits");
+            let open = |app: &Cagents| {
+                app.card_state(card)
+                    .is_some_and(|state| state.existence.is_open())
+            };
+            let waits = |app: &Cagents| {
+                assert!(app.chat_ui.background_closes[&target].parked);
+                assert!(open(app) && app.returned_close_is_hidden(card));
+                assert!(app.durable.stopping_chats[0].stopped, "saved for the next");
+                assert_eq!(saved_receipt(app, &session), None);
+                assert!(app.stop_notices().is_empty());
+            };
+            waits(&app);
+
+            // Its computer connects, and is asked then.
+            cagents::device::test_support::record_local_device_id(device_id(device));
+            drop(app.device_health_changed(Arc::new(
+                [(device, State::Responsive)].into_iter().collect(),
+            )));
+            let closing = &app.chat_ui.background_closes[&target];
+            assert!(!closing.parked && closing.checking, "it is asked");
+            assert_eq!(closing.receipt, None, "no stop is sent");
+            assert!(open(&app));
+
+            // It couldn't be reached after all, and is asked again.
+            let unanswered = RunsAgain::Unanswered("connection refused".into());
+            drop(app.earlier_stop_checked(target, unanswered));
+            waits(&app);
+            let due = app.chat_ui.background_closes[&target].retry.generation;
+            drop(app.retry_parked_stop(target, due));
+            let closing = &app.chat_ui.background_closes[&target];
+            assert!(!closing.parked && closing.receipt.is_none());
+
+            drop(app.earlier_stop_checked(target, answer(session.clone())));
+            assert!(app.background_close_for_test(card).is_none());
+            let in_sight = open(&app) && !app.returned_close_is_hidden(card);
+            assert_eq!(in_sight, stays);
+            if stays {
+                assert!(app.durable.stopping_chats.is_empty());
+            }
+        });
+    }
+
+    /// What `parked_on_this_computer` leaves saved. Its window is gone when
+    /// this returns.
+    #[inline(never)]
+    fn stop_parked_on_this_computer(root: &Path) -> (chat::Session, DeviceKey, StoppingChat) {
+        let (app, _, session, device) = parked_on_this_computer(root);
+        (session, device, app.durable.stopping_chats[0].clone())
     }
 
     /// A device already connected that stops answering is waited for like
