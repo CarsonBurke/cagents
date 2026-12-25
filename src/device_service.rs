@@ -1419,14 +1419,22 @@ fn recreate_worktree_command(
             elsewhere.path.display()
         ));
     }
-    // Before the record goes, which nothing would replace if this refused.
-    let add = checking_out(command.clone(), deadline)?;
+    let kept = if replaces_missing {
+        Some(keep_missing(service, &root, repository, path)?)
+    } else {
+        None
+    };
+    // Before the record goes, which nothing would replace if this refused, and
+    // after what it held was saved, which may have used up the time.
+    let add = checking_out(command.clone(), deadline).map_err(|error| match &kept {
+        Some(kept) => kept.after_failure(error),
+        None => error,
+    })?;
     // The worktree's own missing record goes first, so the add needs no
     // --force, which would also pass over Git's own checks of the branch,
     // such as another worktree rebasing it. Without --force, Git keeps a
     // folder that has appeared there since.
-    if replaces_missing {
-        let kept = keep_missing(service, &root, repository, path)?;
+    if let Some(kept) = kept {
         let mut remove = command.args(["worktree", "remove", "--"]).arg(path);
         remove.stdout_limit = MAX_TEXT_BYTES as usize;
         let output = SystemProcessExecutor
