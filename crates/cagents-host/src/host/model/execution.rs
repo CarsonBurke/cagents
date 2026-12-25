@@ -15,7 +15,7 @@ use crate::{
     agent::Provider,
     agent_execution::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement,
-        ResultSummary, Run, State, Submit, Update, WAITS_FOR_SLOT,
+        ProviderExit, ResultSummary, Run, State, Submit, Update, WAITS_FOR_SLOT,
     },
     model::{AgentId, CardKind, ChannelId, RunId, TerminalId},
 };
@@ -638,6 +638,21 @@ fn continues_after_update(db: &Connection, run: &Run) -> Result<bool, ExecutionE
         [agent.id.to_string()],
         |row| row.get(0),
     )?)
+}
+
+/// How `run` ends whose provider's process failed under it: as whatever had
+/// set out to stop it, where something had. The turn an update stopped goes on
+/// after the update however its process ended.
+fn state_after_exit(db: &Connection, run: RunId) -> Result<State, ExecutionError> {
+    Ok(
+        if update_suspension(db, run)? == Some(UpdateSuspension::Stopped) {
+            State::Interrupted
+        } else if limits::stop_asked(db, run)? {
+            State::Cancelled
+        } else {
+            State::Failed
+        },
+    )
 }
 
 /// Takes `run`, whose turn a confirmed update stopped, back into its agent's
@@ -4663,6 +4678,17 @@ fn apply_run_update(
         Update::Finished { state, mut result } => {
             // One that waited for an agent slot starts no more.
             result.diagnostic.take_if(|said| said == WAITS_FOR_SLOT);
+            let state = if matches!(settler, Settler::Provider { .. })
+                && state == State::Failed
+                && result
+                    .diagnostic
+                    .as_deref()
+                    .is_some_and(|said| ProviderExit::said_in(said).is_some())
+            {
+                state_after_exit(tx, id)?
+            } else {
+                state
+            };
             // The turn a usage limit stopped may go on under another account.
             if matches!(settler, Settler::Provider { .. })
                 && state == State::Failed

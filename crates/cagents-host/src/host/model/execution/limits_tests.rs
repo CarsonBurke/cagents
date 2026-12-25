@@ -1070,6 +1070,64 @@ fn a_run_asked_to_stop_does_not_go_on_after_a_cut() {
     }
 }
 
+fn crashed() -> ResultSummary {
+    ResultSummary {
+        diagnostic: Some(crate::agent_execution::ProviderExit::Status(3).diagnostic()),
+        ..said("Half of it.", 1, 1)
+    }
+}
+
+/// A provider that ends with a failure instead of confirming a stop did what
+/// it was asked. One that refused to stop, or nobody asked to, failed.
+#[test]
+fn a_run_asked_to_stop_is_cancelled_when_its_provider_exits_instead() {
+    for (asked, refused, expected) in [
+        (true, false, State::Cancelled),
+        (true, true, State::Failed),
+        (false, false, State::Failed),
+    ] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        let chat = chat(&registry, run);
+        if asked {
+            registry.ask_agent_to_stop(chat, true).unwrap();
+        }
+        if refused {
+            registry.ask_agent_to_stop(chat, false).unwrap();
+        }
+        report(&mut registry, run, State::Failed, crashed(), 6);
+        let ended = registry.agent_run(run).unwrap();
+        assert_eq!(ended.state, expected);
+        // How the process ended stays known either way.
+        assert_eq!(ended.result, crashed());
+    }
+
+    // A failure the provider reports itself is no exit.
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    registry
+        .ask_agent_to_stop(chat(&registry, run), true)
+        .unwrap();
+    let result = ResultSummary {
+        diagnostic: Some("API Error: Connection error.".into()),
+        ..crashed()
+    };
+    report(&mut registry, run, State::Failed, result, 6);
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Failed);
+}
+
+/// Nor does a crash keep the turn an update stopped from going on after it.
+#[test]
+fn a_run_an_update_stopped_goes_on_though_its_provider_exits() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    let agent = registry.agent_run(run).unwrap().agent;
+    registry.mark_update_suspension(agent, 5).unwrap();
+    report(&mut registry, run, State::Failed, crashed(), 6);
+    assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
+    assert!(registry.agent_run_resumes_after_update(run).unwrap());
+}
+
 /// An older daemon would send a cut off run on as one a limit stopped.
 #[test]
 fn downgrading_interrupts_a_cut_off_run_and_keeps_a_held_one() {
