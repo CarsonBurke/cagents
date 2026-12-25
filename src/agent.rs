@@ -25,6 +25,7 @@ pub use codex::rollout as codex_rollout;
 pub use codex::{
     HistoryBase as CodexHistoryBase, RolloutHead as CodexRolloutHead,
     archived_rollout as codex_archived_rollout, base_rollout as codex_base_rollout,
+    rollout_files as codex_rollout_files,
 };
 pub mod antigravity;
 #[cfg(feature = "host")]

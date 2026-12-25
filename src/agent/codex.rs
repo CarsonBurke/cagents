@@ -316,7 +316,7 @@ pub fn archived_rollout(home: &std::path::Path, id: &str) -> Result<PathBuf, Str
 pub struct RolloutHead {
     /// The thread, which stays the same in every rollout of it.
     pub id: Option<String>,
-    history_mode: Option<String>,
+    pub(crate) history_mode: Option<String>,
     pub(crate) history_base: Option<HistoryBase>,
     subagent_history_start_ordinal: Option<u64>,
 }
@@ -329,7 +329,7 @@ pub struct HistoryBase {
     /// Codex's name for it is older than rollouts with an ID of their own.
     #[serde(rename = "thread_id")]
     pub rollout: String,
-    end_ordinal_exclusive: u64,
+    pub(crate) end_ordinal_exclusive: u64,
     pub end_byte_offset: u64,
 }
 
@@ -338,6 +338,12 @@ impl RolloutHead {
     /// Reads it from the start of a rollout. One that says nothing, as an
     /// empty file does, leaves everything out.
     pub fn read(rollout: impl std::io::Read) -> Self {
+        Self::try_read(rollout).unwrap_or_default()
+    }
+
+    /// Like [`Self::read`], for what may only go on from a rollout that says
+    /// what it is.
+    pub(crate) fn try_read(rollout: impl std::io::Read) -> Result<Self, String> {
         use std::io::BufRead as _;
         const BYTES: u64 = 1024 * 1024;
         #[derive(serde::Deserialize)]
@@ -345,13 +351,20 @@ impl RolloutHead {
         enum Record {
             SessionMeta(RolloutHead),
         }
+        let mut reader = std::io::BufReader::new(rollout.take(BYTES));
         let mut line = Vec::new();
-        std::io::BufReader::new(rollout.take(BYTES))
-            .read_until(b'\n', &mut line)
-            .ok()
-            .and_then(|_| serde_json::from_slice::<Record>(&line).ok())
-            .map(|Record::SessionMeta(head)| head)
-            .unwrap_or_default()
+        while line.trim_ascii().is_empty() {
+            line.clear();
+            let length = reader
+                .read_until(b'\n', &mut line)
+                .map_err(|error| error.to_string())?;
+            if length == 0 {
+                return Err("The rollout is missing bounded session metadata.".into());
+            }
+        }
+        let Record::SessionMeta(head) = serde_json::from_slice(&line)
+            .map_err(|_| "The rollout starts with unsupported session metadata.")?;
+        Ok(head)
     }
 
     /// Whether Codex records everything said in it as items, whose messages
@@ -474,6 +487,47 @@ pub(crate) fn thread_index(home: &std::path::Path) -> Result<Option<rusqlite::Co
     Ok(Some(index))
 }
 
+/// Every rollout file under a Codex home, live and archived, relative to it.
+/// Unlike [`rollout`] this includes compressed ones and those a thread that
+/// went back to an earlier message has besides. The archive itself may be a
+/// link, as to another disk, and one that can't be read counts as empty: few
+/// threads need it. Other links inside the home aren't followed.
+#[cfg(feature = "host")]
+pub fn rollout_files(home: &std::path::Path) -> Result<Vec<PathBuf>, String> {
+    let home = match home.canonicalize() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        result => result.map_err(|error| format!("The Codex history is unavailable: {error}"))?,
+    };
+    let mut budget = ROLLOUT_SCAN;
+    let mut live = Vec::new();
+    let listed = |name: &str| {
+        name.strip_suffix(".zst")
+            .unwrap_or(name)
+            .strip_suffix(".jsonl")
+            .and_then(rollout_ids)
+            .is_some()
+    };
+    find_files(&home.join("sessions"), 4, &listed, &mut budget, &mut live)?;
+    let mut archived = Vec::new();
+    if let Ok(archive) = home.join("archived_sessions").canonicalize()
+        && let Err(error) = find_files(&archive, 1, &listed, &mut budget, &mut archived)
+    {
+        if budget == 0 {
+            return Err(error);
+        }
+        tracing::warn!(%error, "cannot read the Codex archive");
+    }
+    let live = live
+        .iter()
+        .filter_map(|file| file.strip_prefix(&home).ok())
+        .map(PathBuf::from);
+    let archived = archived
+        .iter()
+        .filter_map(|file| file.file_name())
+        .map(|name| std::path::Path::new("archived_sessions").join(name));
+    Ok(live.chain(archived).collect())
+}
+
 /// The Codex home with its links resolved, or a missing history when there
 /// is none.
 #[cfg(any(feature = "ui", feature = "host"))]
@@ -534,11 +588,30 @@ fn creation_days(id: &str) -> Vec<String> {
         .collect()
 }
 
+/// Finds the rollouts whose IDs `named` accepts. Compressed ones, which only
+/// Codex reads, are left out.
 #[cfg(any(feature = "ui", feature = "host"))]
 fn find_rollouts(
     root: &std::path::Path,
     depth: usize,
     named: &dyn Fn(&str, Option<&str>) -> bool,
+    budget: &mut usize,
+    found: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let wanted = |name: &str| {
+        name.strip_suffix(".jsonl")
+            .and_then(rollout_ids)
+            .is_some_and(|(thread, rollout)| named(thread, rollout))
+    };
+    find_files(root, depth, &wanted, budget, found)
+}
+
+/// Finds the files whose names `wanted` accepts, `depth` directories deep.
+#[cfg(any(feature = "ui", feature = "host"))]
+fn find_files(
+    root: &std::path::Path,
+    depth: usize,
+    wanted: &dyn Fn(&str) -> bool,
     budget: &mut usize,
     found: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
@@ -557,14 +630,9 @@ fn find_rollouts(
         *budget -= 1;
         let entry = entry.map_err(|error| error.to_string())?;
         let kind = entry.file_type().map_err(|error| error.to_string())?;
-        let name = entry.file_name();
         if kind.is_dir() {
-            find_rollouts(&entry.path(), depth - 1, named, budget, found)?;
-        } else if kind.is_file()
-            && let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".jsonl"))
-            && let Some((thread, rollout)) = rollout_ids(stem)
-            && named(thread, rollout)
-        {
+            find_files(&entry.path(), depth - 1, wanted, budget, found)?;
+        } else if kind.is_file() && entry.file_name().to_str().is_some_and(wanted) {
             found.push(entry.path());
         }
     }
@@ -588,6 +656,14 @@ mod tests {
         std::fs::write(day.join("rollout-2026-11-06T10-00-00-other.jsonl"), "").unwrap();
         assert_eq!(rollout(&home, id).unwrap(), path);
         assert!(rollout(&home, "../sessions").unwrap_err().contains("UUID"));
+
+        // Only Codex reads one it compressed, but it is there.
+        let compressed = path.with_extension("jsonl.zst");
+        std::fs::rename(&path, &compressed).unwrap();
+        assert!(rollout(&home, id).unwrap_err().contains("missing"));
+        let listed = rollout_files(&home).unwrap();
+        assert!(listed.contains(&compressed.strip_prefix(&home).unwrap().to_owned()));
+        std::fs::rename(&compressed, &path).unwrap();
 
         let later = home.join("sessions/2026/11/07");
         std::fs::create_dir_all(&later).unwrap();
