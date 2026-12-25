@@ -3208,11 +3208,12 @@ mod tests {
         let app = &on_strip.fixture.app;
         assert_eq!(app.durable.cards.len(), 3);
         assert_eq!(on_strip.fixture.cards(on_strip.channel), [on_strip.own]);
-        let notice = app.status.as_ref().expect("it says why");
         assert!(
-            notice.message.contains("background service"),
-            "{}",
-            notice.message
+            app.notices
+                .entries
+                .iter()
+                .any(|entry| entry.notice.message.contains("background service")),
+            "it says why"
         );
     }
 
