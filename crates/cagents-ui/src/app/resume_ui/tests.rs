@@ -5676,22 +5676,34 @@ fn an_unsent_message_thrown_away_is_not_used_by_opening_its_chat() {
     let gone = root.path().join("gone");
     let here = root.path().join("here");
     std::fs::create_dir(&here).unwrap();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let closed = saved(&gone);
-    closed_with(&mut app, &closed, "Text from the removed folder");
-    app.active_workspace = Some(here.clone());
-    list_kept(&mut app);
-    assert!(app.offers_unsent_work(&closed));
-    drop(app.update_resume(Action::Discard(closed.card)));
-    assert!(!app.offers_unsent_work(&closed));
-    drop(app.update_resume(Action::UndoDiscard));
-    assert!(app.offers_unsent_work(&closed));
-    drop(app.update_resume(Action::Discard(closed.card)));
-    drop(app.update_resume(Action::Resume(closed.card)));
-    assert!(app.workspace.order().all(|card| {
-        app.chat_composer_text(card)
-            .is_none_or(|text| !text.contains("removed folder"))
-    }));
+    // Claude's opens as history without its folder; another agent's can't.
+    for provider in [Provider::Claude, Provider::Codex] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let mut closed = saved(&gone);
+        let account = crate::account::Account::system(provider);
+        let mut session =
+            chat::fresh_session(provider, TerminalId::new(), gone.clone(), &account).unwrap();
+        session.launch.session_id = closed.session.launch.session_id.take();
+        session.proof = closed.session.proof.take();
+        closed.session = session;
+        closed_with(&mut app, &closed, "Text from the removed folder");
+        app.active_workspace = Some(here.clone());
+        list_kept(&mut app);
+        assert!(app.offers_unsent_work(&closed));
+        drop(app.update_resume(Action::Discard(closed.card)));
+        assert!(!app.offers_unsent_work(&closed));
+        drop(app.update_resume(Action::UndoDiscard));
+        assert!(app.offers_unsent_work(&closed));
+        drop(app.update_resume(Action::Discard(closed.card)));
+        drop(app.update_resume(Action::Resume(closed.card)));
+        assert!(
+            app.workspace.order().all(|card| {
+                app.chat_composer_text(card)
+                    .is_none_or(|text| !text.contains("removed folder"))
+            }),
+            "{provider:?}"
+        );
+    }
 
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let earlier = saved(&here);

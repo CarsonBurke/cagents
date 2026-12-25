@@ -3283,7 +3283,7 @@ impl Cagents {
             return self.place_resumed_conversation(entry, reader, None, true).1;
         }
         if self.directory_gone(&session.launch.recipe.working_directory) {
-            if self.kept_chat_entry(entry.card).is_some() {
+            if self.kept_chat_entry(entry.card).is_some() && !self.is_discarded(entry.card) {
                 return self.recover_kept_chat_in_active_workspace(entry);
             }
             self.resume_error(&missing_directory(session));
