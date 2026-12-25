@@ -51,8 +51,12 @@ pub mod file_replace;
 pub mod file_upload;
 pub mod image_upload;
 pub mod repository_change;
+#[cfg(feature = "ui")]
+mod steps;
 pub mod stored_image;
 pub mod worktree_removal;
+#[cfg(feature = "ui")]
+pub use steps::Steps;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
     Home,
@@ -3040,30 +3044,7 @@ pub(crate) fn request_named<R: crate::terminal_ipc::named::Operation>(
     cancel: &crate::process::CancellationToken,
     cannot: &str,
 ) -> Result<R::Reply, Unanswered> {
-    let mut client = connect_described(
-        crate::agent_execution::Authority::from_environment(),
-        crate::control::daemon_autostart_disabled(),
-        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-        ready_client,
-        read_failure,
-    )
-    .map_err(|error| Unanswered::Unreached(error.to_string()))?;
-    // Preparing a checkout asks through here, so the pane knows whether it can
-    // offer to cancel one by the time it offers one.
-    repository_change::learn(&client);
-    match client.request_named_unless(request, std::time::Instant::now() + within, cancel) {
-        Ok(Some(reply)) => Ok(reply),
-        Ok(None) => Err(Unanswered::Outdated(device_outdated(
-            crate::device::selected().map(|device| device.name.as_str()),
-            cannot,
-        ))),
-        Err(crate::control::ControlError::Remote {
-            code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
-            message,
-            ..
-        }) => Err(Unanswered::Refused(message)),
-        Err(error) => Err(Unanswered::Unreached(read_failure(error).to_string())),
-    }
+    Steps::default().request_named(request, within, cancel, cannot)
 }
 
 /// [`request_for_reader`] for an operation appended at protocol `since`. An

@@ -1129,13 +1129,16 @@ impl Cagents {
                 };
                 let worktree = key.canonical_path.clone();
                 self.mutation_work(key, operation, MutationOperation::Commit, move |cancellation| {
+                    let mut steps = crate::device_service::Steps::default();
                     match commit_all(
                         worktree,
                         message,
                         selection,
                         Some(shown),
                         cancellation,
-                        cagents_source_control::answer_repository,
+                        |request, cancellation| {
+                            cagents_source_control::answer_step(&mut steps, request, cancellation)
+                        },
                     ) {
                         CommitAll::Refused(reason) => commit_report(Err(reason)),
                         CommitAll::NotStaged(staged) => {

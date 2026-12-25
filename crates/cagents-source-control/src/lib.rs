@@ -34,7 +34,7 @@ pub use history_mutations::HistoryMutations;
 pub use index::Index;
 
 #[cfg(feature = "ui")]
-use cagents::device_service::repository_change;
+use cagents::device_service::{Steps, repository_change};
 use cagents::github::{
     BranchHead, BranchPullRequest, GitHubAvailability, GitHubRepoKey, GitHubService, PullRequest,
 };
@@ -507,13 +507,8 @@ pub fn answer_repository(
             answer => fetched_for_review(answer),
         };
     }
-    if request.stoppable() {
-        return change_device(&request, |encoded| {
-            repository_change::change(encoded, cancellation)
-        });
-    }
-    if changes_whole(&request) {
-        return change_device(&request, repository_change::change_whole);
+    if request.stoppable() || changes_whole(&request) {
+        return change_on_device(&request, cancellation, &mut Steps::default());
     }
     ask_device(request, cagents::device_service::request_for_reader)
 }
@@ -531,6 +526,24 @@ pub fn answer_repository_read(
     ask_device(request, cagents::device_service::request_read)
 }
 
+/// As [`answer_repository`], for requests made one right after another: a
+/// device is asked over the connection `steps` holds, so that only the first
+/// waits for connecting.
+#[cfg(feature = "ui")]
+pub fn answer_step(
+    steps: &mut Steps,
+    request: RepositoryRequest,
+    cancellation: &CancellationToken,
+) -> Result<RepositoryReply, String> {
+    if !cagents::device::is_remote() {
+        return answer_here(request, cancellation);
+    }
+    if request.stoppable() || changes_whole(&request) {
+        return change_on_device(&request, cancellation, steps);
+    }
+    ask_device(request, |operation| steps.request_for_reader(operation))
+}
+
 #[cfg(feature = "ui")]
 fn answer_here(
     request: RepositoryRequest,
@@ -544,6 +557,23 @@ fn answer_here(
         cancellation,
     )
     .map_err(|error| error.to_string())
+}
+
+/// Has the device make a change that is [`RepositoryRequest::stoppable`] or
+/// that it [makes whole](changes_whole).
+#[cfg(feature = "ui")]
+fn change_on_device(
+    request: &RepositoryRequest,
+    cancellation: &CancellationToken,
+    steps: &mut Steps,
+) -> Result<RepositoryReply, String> {
+    change_device(request, |encoded| {
+        if request.stoppable() {
+            repository_change::change(encoded, cancellation, steps)
+        } else {
+            repository_change::change_whole(encoded, steps)
+        }
+    })
 }
 
 /// Whether a device makes this change of its checkout to the end, whatever
