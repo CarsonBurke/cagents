@@ -650,6 +650,48 @@ pub(crate) fn installer_command(version: Option<&str>) -> String {
     }
 }
 
+/// What installs a release on a Linux computer that this one can't send its
+/// own cagents to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinuxInstaller {
+    /// `install.sh`. With `running`, the background service there is then
+    /// brought to the release too, which the installer leaves to its owner.
+    Script { running: bool },
+    /// The Debian package.
+    Package,
+}
+
+impl LinuxInstaller {
+    /// The command to type there, which reads the same in sh and in fish.
+    pub(crate) fn command(self, version: &str) -> String {
+        let release = format!("{}/download/v{version}", feed::PUBLIC_FEED);
+        match self {
+            Self::Script { running } => format!(
+                "curl -fsSL {release}/install.sh | sh -s -- --version {version}{}",
+                if running {
+                    " && ~/.local/bin/cagents daemon upgrade"
+                } else {
+                    ""
+                }
+            ),
+            // Kept out of /tmp, where another account could swap what root
+            // then installs.
+            Self::Package => {
+                let package = format!("cagents_{version}_amd64.deb");
+                format!(
+                    "curl -fsSL {release}/{package} -o ~/{package} && sudo apt install ~/{package}"
+                )
+            }
+        }
+    }
+}
+
+/// Whether an installed CLI at `path` on a Linux computer is the Debian
+/// package's.
+pub(crate) fn from_debian_package(path: &str) -> bool {
+    Path::new(path).starts_with(DEBIAN_PACKAGE_PROGRAMS)
+}
+
 /// A newer release can be offered unless its installed tree needs the local
 /// update path. Darwin's signed staging path can reuse an identical tree
 /// left by an earlier attempt or rollback.
@@ -1066,6 +1108,20 @@ pub(crate) fn macos_device_release(version: &str) -> Result<(String, String), Up
             &CancellationToken::for_terminal(),
         )?;
     Ok((version, crate::digest::hex(&release.metadata)))
+}
+
+/// The published Linux release a device can take in place of this computer's
+/// `version`: one that speaks the same protocol.
+pub(crate) fn linux_device_release(version: &str) -> Result<String, UpdateError> {
+    let version = installed_version(version)?.to_string();
+    feed::Feed::configured()
+        .map_err(invalid)?
+        .linux_for_protocol(
+            &version,
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            &CancellationToken::for_terminal(),
+        )?;
+    Ok(version)
 }
 
 pub fn upgrade_release(

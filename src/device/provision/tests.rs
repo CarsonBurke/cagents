@@ -4,14 +4,15 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 struct Fake {
     version: &'static str,
     glibc: Option<Vec<u32>>,
+    unsendable: Option<&'static str>,
 }
 
 impl Build for Fake {
     fn version(&self) -> &str {
         self.version
     }
-    fn can_send_linux(&self) -> bool {
-        true
+    fn unsendable(&self) -> Option<&str> {
+        self.unsendable
     }
 
     fn required_glibc(&self) -> io::Result<Option<(Vec<u32>, String)>> {
@@ -22,6 +23,7 @@ impl Build for Fake {
     }
 
     fn unpacked_kib(&self) -> io::Result<u64> {
+        assert_eq!(self.unsendable, None, "there is no build to measure");
         Ok(200 * 1024)
     }
 }
@@ -29,6 +31,7 @@ impl Build for Fake {
 const OURS: Fake = Fake {
     version: "0.2.4+local.new",
     glibc: None,
+    unsendable: None,
 };
 
 fn device(executable: &str) -> Device {
@@ -89,6 +92,7 @@ fn apple_silicon_uses_the_verified_release_route_or_the_installer() {
     let desired = Fake {
         version: "0.2.4",
         glibc: Some(vec![2, 41]),
+        unsendable: None,
     };
     let plan_mac = |remote: &Remote, state: &Daemon<Option<String>>| {
         plan(&device("cagents"), &desired, remote, state)
@@ -464,6 +468,103 @@ fn a_device_without_cagents_that_cannot_get_it_from_here_says_why() {
     assert_eq!(install_refused(&arm, &planned), None);
 }
 
+/// A device that a published release runs on is told how to get one, whatever
+/// keeps this computer from sending its own build.
+#[test]
+fn a_device_this_computer_has_no_build_for_is_told_what_to_run() {
+    let nothing_to_send = Fake {
+        unsendable: Some("It can't be sent."),
+        ..OURS
+    };
+    let too_new = Fake {
+        glibc: Some(vec![2, 44]),
+        ..OURS
+    };
+    let instead = |local: &Fake, remote: &Remote, daemon: &Daemon<Option<String>>| match plan(
+        &device("cagents"),
+        local,
+        remote,
+        daemon,
+    )
+    .map(|plan| plan.action)
+    {
+        Ok(Action::LinuxInstaller { reason, installer }) => (reason, installer),
+        other => panic!("{other:?}"),
+    };
+    let script = |running| LinuxInstaller::Script { running };
+    let updated = installed("0.2.4+local.old");
+    for (local, why) in [
+        (&nothing_to_send, "It can't be sent."),
+        (
+            &too_new,
+            "needs glibc 2.44 (cagents-ui), but build-host has glibc 2.41",
+        ),
+    ] {
+        let (reason, installer) = instead(local, &bare("uid=1000"), &Daemon::Stopped);
+        assert!(reason.contains(why), "{reason}");
+        assert_eq!(installer, script(false));
+        // The background service there is brought along when it runs.
+        assert_eq!(instead(local, &updated, &older()).1, script(true));
+        assert_eq!(instead(local, &updated, &Daemon::Stopped).1, script(false));
+    }
+
+    let mut package = installed("0.2.4+local.old");
+    package.resolved = Some("/usr/libexec/cagents/cagents".into());
+    package.installation = None;
+    for local in [&OURS, &nothing_to_send, &too_new] {
+        let (reason, installer) = instead(local, &package, &older());
+        assert!(reason.contains("the Debian package"), "{reason}");
+        assert_eq!(installer, LinuxInstaller::Package);
+    }
+
+    // The installer would refuse these, or put a second cagents beside theirs.
+    let refused = |remote: &Remote| refusal(&nothing_to_send, remote, &Daemon::Stopped);
+    assert!(refused(&bare("uid=0")).contains("as root"));
+    let mut old_system = bare("uid=1000");
+    old_system.glibc = Some(vec![2, 31]);
+    assert!(refused(&old_system).contains("glibc 2.35 or newer"));
+    let mut elsewhere = installed("0.2.4+local.old");
+    elsewhere.installation.as_mut().unwrap().prefix = "/opt/cagents".into();
+    let itself = refusal(&nothing_to_send, &elsewhere, &older());
+    assert!(itself.contains("on build-host itself"), "{itself}");
+    // The space this computer's build takes isn't what a release takes, and
+    // the installer asks for its own.
+    instead(
+        &nothing_to_send,
+        &bare("uid=1000\nfree_kib=1"),
+        &Daemon::Stopped,
+    );
+}
+
+#[test]
+fn a_command_is_given_only_for_a_release_that_was_found() {
+    let blocked = |installer, release| linux_installer("box", "Not from here.", installer, release);
+    let script = |running| LinuxInstaller::Script { running };
+    let first = blocked(script(false), Ok("0.2.4".into()));
+    assert_eq!(first.reason, "Not from here. Run this on box instead:");
+    assert_eq!(
+        first.command.as_deref(),
+        Some(
+            "curl -fsSL https://github.com/CarsonBurke/cagents/releases/download/v0.2.4/install.sh | sh -s -- --version 0.2.4"
+        )
+    );
+    let update = blocked(script(true), Ok("0.2.4".into())).command.unwrap();
+    assert!(
+        update.ends_with("--version 0.2.4 && ~/.local/bin/cagents daemon upgrade"),
+        "{update}"
+    );
+    let package = blocked(LinuxInstaller::Package, Ok("0.2.4".into()));
+    assert_eq!(
+        package.command.as_deref(),
+        Some(
+            "curl -fsSL https://github.com/CarsonBurke/cagents/releases/download/v0.2.4/cagents_0.2.4_amd64.deb -o ~/cagents_0.2.4_amd64.deb && sudo apt install ~/cagents_0.2.4_amd64.deb"
+        )
+    );
+    let none = blocked(script(false), Err(UpdateError::NoPublishedRelease));
+    assert!(none.reason.starts_with("Not from here. "), "{none}");
+    assert_eq!(none.command, None);
+}
+
 /// What stops an update is found by a check that worked, with a command to run
 /// there or without.
 #[test]
@@ -553,11 +654,14 @@ fn what_the_device_cannot_run_or_should_not_get_is_refused_before_sending() {
         glibc: Some(vec![2, 44]),
         ..OURS
     };
-    let glibc = refusal(&needs, &installed("0.2.4+local.old"), &older());
+    let mut old_system = installed("0.2.4+local.old");
+    old_system.glibc = Some(vec![2, 31]);
+    let glibc = refusal(&needs, &old_system, &older());
     assert!(
-        glibc.contains("needs glibc 2.44 (cagents-ui), but build-host has glibc 2.41"),
+        glibc.contains("needs glibc 2.44 (cagents-ui), but build-host has glibc 2.31"),
         "{glibc}"
     );
+    assert!(glibc.contains("Upgrade the system"), "{glibc}");
     let mut musl = installed("0.2.4+local.old");
     musl.glibc = None;
     assert!(refusal(&OURS, &musl, &older()).contains("GNU C library"));
@@ -979,7 +1083,7 @@ fn glibc_requirements_include_the_browser_runtime() {
     fs::write(root.path().join("bin/cagents"), "#!/bin/sh\n").unwrap();
     let local = Local {
         version: "0.2.4".into(),
-        root: root.path().to_owned(),
+        root: Ok(root.path().to_owned()),
     };
     assert_eq!(local.required_glibc().unwrap(), None);
     fs::hard_link(&executable, browser.join("libcef.so")).unwrap();
@@ -1617,7 +1721,7 @@ fn local_build(root: &Path) -> Local {
     fs::write(build.join("bin/cagents"), noise).unwrap();
     Local {
         version: OURS.version.into(),
-        root: build,
+        root: Ok(build),
     }
 }
 

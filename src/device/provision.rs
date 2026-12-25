@@ -25,7 +25,7 @@ use super::{
 use crate::{
     control::{ControlClient, ControlError},
     terminal_ipc::PROTOCOL_VERSION,
-    update::{UpdateError, UpdateJob, UpdatePhase},
+    update::{LinuxInstaller, UpdateError, UpdateJob, UpdatePhase},
 };
 
 /// The installer of this very build, which knows its own archive layout.
@@ -433,7 +433,7 @@ pub fn check(device: &Device) -> io::Result<(Check, Option<String>)> {
         return Ok((Check::UpdateWhenStopped { protocol }, None));
     }
     let planned = plan(device, &local, &remote, &daemon).and_then(|plan| {
-        verify_mac_release(device, &local.version, &plan.action)?;
+        verify_release(device, &local.version, &plan.action)?;
         Ok(plan)
     });
     if let Some(version) = usable_older(&local.version, &remote, &daemon) {
@@ -474,7 +474,9 @@ pub fn check(device: &Device) -> io::Result<(Check, Option<String>)> {
                 blocked: None,
             }
         }
-        Action::MacInstaller => unreachable!("Installer requirement was reported by verification"),
+        Action::MacInstaller | Action::LinuxInstaller { .. } => {
+            unreachable!("Installer requirement was reported by verification")
+        }
     };
     Ok((check, plan.note))
 }
@@ -547,7 +549,7 @@ fn update_unless_cancelled(
     let daemon = daemon_state(super::existing_socket_path())?;
     control.check()?;
     let plan = plan(device, &local, &remote, &daemon)?;
-    let mac_release = verify_mac_release(device, &local.version, &plan.action)?;
+    let mac_release = verify_release(device, &local.version, &plan.action)?;
     if let Some(note) = &plan.note {
         progress(Step::Note(note));
     }
@@ -587,7 +589,9 @@ fn update_unless_cancelled(
             });
         }
         Action::Upgrade { .. } | Action::MacRelease { .. } => None,
-        Action::MacInstaller => unreachable!("Installer requirement was reported by verification"),
+        Action::MacInstaller | Action::LinuxInstaller { .. } => {
+            unreachable!("Installer requirement was reported by verification")
+        }
         Action::Install { prefix, upgrade } => {
             // A first install is in use as soon as it is unpacked.
             let selects = !upgrade;
@@ -611,7 +615,9 @@ fn update_unless_cancelled(
             format!("{prefix}/versions/{}/bin/cagents", local.version)
         }
         Action::Upgrade { cli } | Action::MacRelease { cli } => cli,
-        Action::Nothing | Action::MacInstaller => unreachable!("returned above"),
+        Action::Nothing | Action::MacInstaller | Action::LinuxInstaller { .. } => {
+            unreachable!("returned above")
+        }
     };
     let release = mac_release
         .as_ref()
@@ -876,11 +882,21 @@ fn verify_selected_installation(
     )))
 }
 
-fn verify_mac_release(
+/// The published release that `action` depends on, which is looked up here so
+/// that a command is only given when it leads to one this computer can use.
+/// An action that is a command to run on the device is refused with it.
+fn verify_release(
     device: &Device,
     version: &str,
     action: &Action,
 ) -> io::Result<Option<(String, String)>> {
+    if let Action::LinuxInstaller { reason, installer } = action {
+        let release = crate::update::linux_device_release(version);
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            linux_installer(&device.name, reason, *installer, release),
+        ));
+    }
     if !matches!(action, Action::MacRelease { .. } | Action::MacInstaller) {
         return Ok(None);
     }
@@ -905,31 +921,56 @@ fn verify_mac_release(
     Ok(Some((version, digest)))
 }
 
-/// The installed build this executable belongs to.
+/// Why this computer can't send its cagents to the Linux device `name`, for
+/// `reason`, and what installs `release` there instead, when there is one.
+fn linux_installer(
+    name: &str,
+    reason: &str,
+    installer: LinuxInstaller,
+    release: Result<String, UpdateError>,
+) -> Blocked {
+    match release {
+        Ok(version) => Blocked {
+            reason: format!("{reason} Run this on {name} instead:"),
+            command: Some(installer.command(&version)),
+        },
+        Err(error) => Blocked {
+            reason: format!(
+                "{reason} Couldn't find a release to install on {name} instead: {error}"
+            ),
+            command: None,
+        },
+    }
+}
+
+/// The build this executable belongs to.
 struct Local {
     version: String,
-    root: PathBuf,
+    /// Where it is installed, or why it can't be sent to a Linux device.
+    root: Result<PathBuf, String>,
 }
 
 impl Local {
     fn current() -> io::Result<Self> {
-        if !(LINUX_BUILD || cfg!(all(target_os = "macos", target_arch = "aarch64"))) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Device updates need an installed cagents build for x86-64 Linux or Apple Silicon macOS",
-            ));
+        let version = crate::version().to_owned();
+        if !LINUX_BUILD {
+            return Ok(Self {
+                version,
+                root: Err(
+                    "This computer's cagents can't run on Linux, so it can't be sent there.".into(),
+                ),
+            });
         }
         let executable = crate::process::current_executable()?;
-        let layout = crate::update::locate(&executable).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "This cagents ({}) is not an installed build, so it has nothing to send to a device. Install cagents for this computer, then run its installed CLI.",
+        let Ok(layout) = crate::update::locate(&executable) else {
+            return Ok(Self {
+                version,
+                root: Err(format!(
+                    "This computer's cagents ({}) wasn't installed with install.sh, so it can't be sent to other computers.",
                     executable.display()
-                ),
-            )
-        })?;
-        let version = crate::version().to_owned();
+                )),
+            });
+        };
         // A build copied into another version's tree must not pass for it.
         if layout.version_root.file_name() != Some(version.as_ref()) {
             return Err(io::Error::other(format!(
@@ -939,15 +980,21 @@ impl Local {
         }
         Ok(Self {
             version,
-            root: layout.version_root,
+            root: Ok(layout.version_root),
         })
+    }
+
+    fn root(&self) -> io::Result<&Path> {
+        self.root
+            .as_deref()
+            .map_err(|reason| io::Error::new(io::ErrorKind::Unsupported, reason.clone()))
     }
 
     /// The newest glibc symbol version any executable or library in this
     /// build needs, with the file that needs it: the browser host's runtime
     /// in `bin/browser/` included.
     fn required_glibc(&self) -> io::Result<Option<(Vec<u32>, String)>> {
-        let bin = self.root.join("bin");
+        let bin = self.root()?.join("bin");
         let mut newest: Option<(Vec<u32>, String)> = None;
         let mut directories = vec![bin.clone()];
         while let Some(directory) = directories.pop() {
@@ -1320,6 +1367,12 @@ enum Action {
     },
     /// This Mac needs the supported manual installer entry point.
     MacInstaller,
+    /// This Linux device can't be sent the build, for `reason`, and takes a
+    /// release with `installer` instead.
+    LinuxInstaller {
+        reason: String,
+        installer: LinuxInstaller,
+    },
     /// Send the build, stage it under `prefix`, then hand the daemon over
     /// unless there was no installation to hand over from.
     Install {
@@ -1338,7 +1391,8 @@ struct Plan {
 /// from the files it reads to learn them.
 trait Build {
     fn version(&self) -> &str;
-    fn can_send_linux(&self) -> bool;
+    /// Why it can't be sent to a Linux device, when it can't.
+    fn unsendable(&self) -> Option<&str>;
     fn required_glibc(&self) -> io::Result<Option<(Vec<u32>, String)>>;
     /// The space its files take once they are unpacked.
     fn unpacked_kib(&self) -> io::Result<u64>;
@@ -1348,8 +1402,8 @@ impl Build for Local {
     fn version(&self) -> &str {
         &self.version
     }
-    fn can_send_linux(&self) -> bool {
-        LINUX_BUILD
+    fn unsendable(&self) -> Option<&str> {
+        self.root.as_ref().err().map(String::as_str)
     }
 
     fn required_glibc(&self) -> io::Result<Option<(Vec<u32>, String)>> {
@@ -1357,7 +1411,7 @@ impl Build for Local {
     }
 
     fn unpacked_kib(&self) -> io::Result<u64> {
-        unpacked_kib(&self.root)
+        unpacked_kib(self.root()?)
     }
 }
 
@@ -1458,34 +1512,72 @@ fn plan(
     }
     if remote.os != "Linux" || remote.arch != "x86_64" {
         return refuse(format!(
-            "{name} is a {} {} computer. Device updates support x86-64 Linux with glibc and Apple Silicon macOS.",
+            "{name} is a {} {} computer, and there is no cagents for it. cagents runs on x86-64 Linux with glibc and on Apple Silicon Macs.",
             remote.os, remote.arch
         ));
     }
-    if !local.can_send_linux() {
-        return refuse(
-            "Updating a Linux device needs an installed x86-64 Linux build on this computer".into(),
-        );
-    }
     let Some(theirs) = &remote.glibc else {
         return refuse(format!(
-            "{name} did not report a GNU C library version; this computer's build needs glibc. Install cagents there for its own system."
+            "{name} did not report a GNU C library version, and cagents needs glibc {} or newer. It can't run on a system without it, such as Alpine.",
+            display_version(RELEASE_GLIBC)
         ));
     };
-    if let Some((needed, executable)) = local.required_glibc()?
-        && needed > *theirs
-    {
-        return refuse(format!(
-            "This computer's build needs glibc {} ({executable}), but {name} has glibc {}. Install a build made for {name}'s system there, or build this one on an older system.",
-            display_version(&needed),
-            display_version(theirs)
-        ));
-    }
+    let runs = matches!(daemon, Daemon::Speaks(_));
     let installed_link = format!("{}/.local/bin/cagents", remote.home);
     let path_note = remote
         .off_path
         .then(|| unreachable_note(device, &installed_link));
-    let Some(resolved) = &remote.resolved else {
+    // What to run there when this computer's own build can't be sent.
+    let instead = |reason: String| {
+        if theirs.as_slice() < RELEASE_GLIBC {
+            return refuse(format!(
+                "{reason} cagents needs glibc {} or newer, and {name} has {}. Upgrade the system on {name} first.",
+                display_version(RELEASE_GLIBC),
+                display_version(theirs)
+            ));
+        }
+        let Some(installer) = linux_installer_for(remote, runs) else {
+            return refuse(format!("{reason} Update cagents on {name} itself."));
+        };
+        refuse_doomed_install(device, local, remote, runs)?;
+        Ok(Plan {
+            action: Action::LinuxInstaller { reason, installer },
+            note: path_note.clone(),
+        })
+    };
+    if let Some(resolved) = &remote.resolved
+        && !remote
+            .installation
+            .as_ref()
+            .is_some_and(|found| found.marked)
+    {
+        return if crate::update::from_debian_package(resolved) {
+            instead(format!(
+                "cagents on {name} is the Debian package, which can't be updated from here."
+            ))
+        } else {
+            refuse(format!(
+                "cagents on {name} ({resolved}) was not installed with install.sh, so this computer cannot update it. Update it on {name}, or replace it with an install.sh installation."
+            ))
+        };
+    }
+    if let Some(reason) = local.unsendable() {
+        return instead(reason.to_owned());
+    }
+    if let Some((needed, executable)) = local.required_glibc()?
+        && needed > *theirs
+    {
+        return instead(format!(
+            "This computer's build needs glibc {} ({executable}), but {name} has glibc {}.",
+            display_version(&needed),
+            display_version(theirs)
+        ));
+    }
+    let Some(installation) = remote
+        .installation
+        .as_ref()
+        .filter(|_| remote.resolved.is_some())
+    else {
         // Nothing to hand over from: an ordinary first install.
         refuse_doomed_install(device, local, remote, false)?;
         return Ok(Plan {
@@ -1496,11 +1588,6 @@ fn plan(
             note: (!leads_to(device, &installed_link))
                 .then(|| unreachable_note(device, &installed_link)),
         });
-    };
-    let Some(installation) = remote.installation.as_ref().filter(|found| found.marked) else {
-        return refuse(format!(
-            "cagents on {name} ({resolved}) was not installed with install.sh, so this computer cannot update it. Update it on {name}, or replace it with an install.sh installation."
-        ));
     };
     let prefix = &installation.prefix;
     let action = if installation.current.as_deref() == Some(version) {
@@ -1518,7 +1605,7 @@ fn plan(
             cli: format!("{prefix}/versions/{version}/bin/cagents"),
         }
     } else {
-        refuse_doomed_install(device, local, remote, matches!(daemon, Daemon::Speaks(_)))?;
+        refuse_doomed_install(device, local, remote, runs)?;
         Action::Install {
             prefix: prefix.clone(),
             upgrade: true,
@@ -1528,6 +1615,28 @@ fn plan(
         action,
         note: path_note,
     })
+}
+
+/// The oldest glibc that published Linux releases run on, as install.sh asks.
+const RELEASE_GLIBC: &[u32] = &[2, 35];
+
+/// What installs a release on the Linux device in place of an update from
+/// here, unless its cagents came from somewhere a release would not replace.
+/// `runs` is whether its background service has to be brought along.
+fn linux_installer_for(remote: &Remote, runs: bool) -> Option<LinuxInstaller> {
+    match (&remote.resolved, &remote.installation) {
+        (None, _) => Some(LinuxInstaller::Script { running: false }),
+        (Some(resolved), _) if crate::update::from_debian_package(resolved) => {
+            Some(LinuxInstaller::Package)
+        }
+        // The installer would put it beside one in a folder of its own.
+        (Some(_), Some(installation))
+            if installation.marked && installation.prefix == remote.default_prefix =>
+        {
+            Some(LinuxInstaller::Script { running: runs })
+        }
+        _ => None,
+    }
 }
 
 /// Refuses to send a build that the device's installer would turn down, or
@@ -1574,7 +1683,10 @@ fn refuse_doomed_install(
             )
         };
     }
-    if let Some(free) = remote.free_kib {
+    // What this computer's build takes says nothing of another's.
+    if let Some(free) = remote.free_kib
+        && local.unsendable().is_none()
+    {
         let needed = local.unpacked_kib()?;
         if free < needed {
             return refuse(
@@ -1993,7 +2105,8 @@ impl Session {
         let version = &local.version;
         let archive_name = format!("cagents-{version}-{TARGET}.tar.gz");
         let archive = format!("{staging}/{archive_name}");
-        let total = tree_size(&local.root)?;
+        let root = local.root()?;
+        let total = tree_size(root)?;
         let mut digest = None;
         let mut sent = 0;
         self.upload(&archive, |stdin| {
@@ -2003,16 +2116,11 @@ impl Session {
                 bytes: 0,
             };
             let mut reported = Reported::default();
-            pack(
-                &local.root,
-                &format!("cagents-{version}"),
-                &mut out,
-                &mut |read| {
-                    if reported.due(read, total) {
-                        progress(Step::Sending { read, total });
-                    }
-                },
-            )?;
+            pack(root, &format!("cagents-{version}"), &mut out, &mut |read| {
+                if reported.due(read, total) {
+                    progress(Step::Sending { read, total });
+                }
+            })?;
             sent = out.bytes;
             digest = Some(out.hasher.finalize());
             Ok(())

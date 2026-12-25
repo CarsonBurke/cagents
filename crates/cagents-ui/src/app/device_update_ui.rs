@@ -349,6 +349,15 @@ struct Subject<'a> {
     offer: bool,
 }
 
+impl Subject<'_> {
+    /// Whether what stands in the way is put right on the device, and it is
+    /// then asked again. A device window's own daemon is watched anyway, so it
+    /// is asked only about what the watching doesn't see.
+    fn asks_again(&self) -> bool {
+        self.blocked.is_some() || self.offer && matches!(self.need, Need::UpdateWhenStopped(_))
+    }
+}
+
 impl Cagents {
     pub(super) fn device_window_opened(&mut self, device: &str) {
         if let Some(offer) = self
@@ -499,7 +508,7 @@ impl Cagents {
             || self.device_update_ui.checking.is_some()
             || !self
                 .device_update_subject()
-                .is_some_and(|subject| subject.device == device && subject.blocked.is_some())
+                .is_some_and(|subject| subject.device == device && subject.asks_again())
         {
             return Task::none();
         }
@@ -749,7 +758,7 @@ impl Cagents {
                         .then(|| Message::DeviceUpdate(Action::StartWhenIdle(device.to_owned())))
                 }),
                 beneath: false,
-                again: subject.blocked.is_some().then(|| {
+                again: subject.asks_again().then(|| {
                     if checking == Some(device) {
                         Again::Asked
                     } else {
@@ -884,7 +893,9 @@ pub(super) fn strip<'a, M: Clone + 'static>(
             format!(
                 "{device} runs an older cagents (protocol {actual}) than this computer (protocol {ours})"
             ),
-            Some(crate::device::offline_update_instructions(device)),
+            Some(format!(
+                "Its chats and terminals can't be carried over to this version. Save your work, and close every chat, terminal and window there. Then run this on {device}, and update it from here:"
+            )),
         ),
         (None, Need::Newer(actual)) => (
             format!(
@@ -895,6 +906,11 @@ pub(super) fn strip<'a, M: Clone + 'static>(
     };
     // What stops this computer sending its cagents replaces the advice to.
     let (detail, command) = match (status, blocked) {
+        // It refuses while there is work left that stopping would end.
+        (None, _) if matches!(need, Need::UpdateWhenStopped(_)) => (
+            detail,
+            Some("cagents daemon stop --require-empty".to_owned()),
+        ),
         // One pressed before this was known fails for the same reason.
         (
             None
@@ -1003,10 +1019,7 @@ pub(super) fn strip<'a, M: Clone + 'static>(
                 .into(),
         );
     }
-    if !running
-        && blocked.is_some()
-        && let Some(again) = again
-    {
+    if !running && let Some(again) = again {
         let (press, asked) = match again {
             Again::Offered(press) => (press, false),
             Again::Asked => (None, true),

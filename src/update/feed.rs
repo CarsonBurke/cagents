@@ -49,12 +49,13 @@ const APPLE_SILICON: Platform = Platform {
     installer: "install-macos.sh",
     checksums: "SHA256SUMS-macos",
 };
-#[cfg(not(target_os = "macos"))]
-const NATIVE: Platform = Platform {
+const LINUX: Platform = Platform {
     target: "x86_64-unknown-linux-gnu",
     installer: "install.sh",
     checksums: "SHA256SUMS",
 };
+#[cfg(not(target_os = "macos"))]
+const NATIVE: Platform = LINUX;
 #[cfg(target_os = "macos")]
 const NATIVE: Platform = APPLE_SILICON;
 
@@ -173,6 +174,15 @@ impl Feed {
         cancellation: &CancellationToken,
     ) -> Result<Release, UpdateError> {
         self.release_for(version, APPLE_SILICON, Some(protocol), cancellation)
+    }
+
+    pub(super) fn linux_for_protocol(
+        &self,
+        version: &str,
+        protocol: u16,
+        cancellation: &CancellationToken,
+    ) -> Result<Release, UpdateError> {
+        self.release_for(version, LINUX, Some(protocol), cancellation)
     }
 
     fn release_for(
@@ -705,6 +715,20 @@ mod tests {
                 .to_string()
                 .contains("install-macos.sh")
         );
+    }
+
+    #[test]
+    fn a_linux_device_release_requires_the_signed_desktop_protocol() {
+        let parse = |protocol| {
+            feed().parse_for(
+                &serde_json::to_vec(&metadata("0.2.0")).unwrap(),
+                LINUX,
+                Some(protocol),
+            )
+        };
+        assert_eq!(parse(195).unwrap().installer.name, "install.sh");
+        let other = parse(196).unwrap_err().to_string();
+        assert!(other.contains("protocol 195"), "{other}");
     }
 
     #[test]

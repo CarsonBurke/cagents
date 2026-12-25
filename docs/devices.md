@@ -282,10 +282,14 @@ window says which side is older and offers **Update NAME** (or **Install on
 NAME**), which runs `cagents device update NAME --yes` with its progress shown
 and reconnects when it finishes. A device window shows this in place of its
 connection banner; a switch or new window that failed shows it in the window you
-started from, one device at a time. When this computer cannot update the
-device, such as one whose cagents was not installed with `install.sh`, the
-banner says why instead of offering to. Once you have put that right,
-**Try again** checks the device again.
+started from, one device at a time. When this computer cannot install or update
+cagents there, the banner says why instead, with a command to run on the device
+when one helps: cagents' own installer when this computer is a Mac, runs a
+cagents that `install.sh` didn't install or one built for a newer glibc, and the
+Debian package for a device that uses it. Once you have put that right,
+**Try again** checks the device again. The command installs the published
+release of this computer's version, so it is given only when there is one that
+speaks the same protocol.
 
 Before anything is sent, the device is asked whether cagents can run there. It
 is refused when SSH signs in as root, when the account has no folder for running
@@ -383,8 +387,8 @@ unpack, the update can't be cancelled, and goes on if you close the window.
 
 Above the workspace the window offers **Update now** and **Update when idle**,
 as does the screen shown when the window can't reconnect. Where this computer
-can't update the device, both say why instead, with the command to run on a Mac
-that needs the installer first. **Update when idle** is `--wait-for-idle`: the
+can't update the device, both say why instead, with a command to run there when
+one helps. **Update when idle** is `--wait-for-idle`: the
 device installs the update once its chats finish their turns, and holds new
 messages to them until then. It can't be cancelled from this computer once the
 device has taken over. The device does the waiting, so it goes on when the
@@ -413,8 +417,10 @@ offers that update above the workspace, and works without it. If the device runs
 update the desktop before reconnecting. Updating needs an installed cagents on
 this computer: x86-64 Linux to update a Linux device, or either that or an
 Apple Silicon Mac to update an Apple Silicon Mac. A cagents already on a Linux
-device must have been installed with `install.sh`. Linux on other processors
-and Intel Macs can't be updated from here. A profile using the default `cagents`
+device must have been installed with `install.sh`. For a Linux device that can't
+be updated from here for one of these reasons, `--check` and the window give a
+command to run there when a release fits it. cagents doesn't run on other
+processors, on Linux without glibc 2.35 or newer, or on Intel Macs. A profile using the default `cagents`
 command looks on the device's SSH PATH first, then tries
 `~/.local/bin/cagents`. Set an explicit path to use a particular installation.
 

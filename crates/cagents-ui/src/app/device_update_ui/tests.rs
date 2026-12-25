@@ -232,6 +232,19 @@ fn a_device_on_a_retired_protocol_does_not_offer_live_update() {
     offer(&mut app, "fixture", need);
     let _ = app.update_device_update(Action::Start("fixture".into()));
     assert!(app.device_update_ui.run.is_none());
+    // Once its service was stopped there, it is asked again and updated.
+    let _ = app.update_device_update(Action::CheckAgain("fixture".into()));
+    assert_eq!(app.device_update_ui.checking.as_deref(), Some("fixture"));
+    let _ = app.update_device_update(Action::CheckedAgain(
+        "fixture".into(),
+        Ok(Checked {
+            need: Some(Need::Update(Some(263))),
+            blocked: None,
+            note: None,
+        }),
+    ));
+    let _ = app.update_device_update(Action::Start("fixture".into()));
+    assert!(app.device_update_ui.run.is_some());
 }
 
 #[test]
