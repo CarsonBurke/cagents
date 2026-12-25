@@ -19,6 +19,20 @@ pub(super) enum TabMark {
     Own,
 }
 
+/// The mark `status` puts in the place of a tab's own. A page can ask
+/// something before it has loaded, and goes no further until it is answered,
+/// so on a shrunk tab, which has room for one mark, what it asks comes before
+/// a spinner.
+fn status_mark(
+    status: Option<&TabStatus>,
+    marked: sidebar::AttentionSummary,
+    compact: bool,
+) -> Option<TabMark> {
+    status
+        .map(|status| status.mark)
+        .filter(|mark| !(compact && marked.pages != 0 && *mark == TabMark::Spinner))
+}
+
 mod notice_visibility;
 
 /// What a tab spends beside its title at its natural width: its frame and
@@ -3278,7 +3292,7 @@ impl Cagents {
         // its title: only a failure beside something it asks for keeps a
         // mark there, since neither hides the other. The tab's tip says it.
         let mut trailing_attention = sidebar::attention_indicator(marked);
-        let mark: Element<'_, Message> = match status.as_ref().map(|status| status.mark) {
+        let mark: Element<'_, Message> = match status_mark(status.as_ref(), marked, compact) {
             Some(TabMark::Spinner) => crate::ui_controls::activity_spinner(
                 design::TAB_STATUS_ICON_SIZE as f32,
                 design::accent_color,
