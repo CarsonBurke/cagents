@@ -12115,10 +12115,11 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
     };
     let mut state = Snapshot::default();
     state.capabilities.queue = true;
-    let goes = |state: &Snapshot, text: &str, mode| match meets_turn(state, false, command(text, mode)) {
-        Command::Prompt { mode, .. } => mode,
-        other => panic!("{other:?}"),
-    };
+    let goes =
+        |state: &Snapshot, text: &str, mode| match meets_turn(state, false, command(text, mode)) {
+            Command::Prompt { mode, .. } => mode,
+            other => panic!("{other:?}"),
+        };
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
     state.busy = true;
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Queue);

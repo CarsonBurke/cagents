@@ -3070,14 +3070,46 @@ fn a_message_queued_after_a_goal_is_stopped_between_turns_starts_the_queue() {
     assert_eq!(started.as_deref(), Some("older"));
 }
 
+/// The stop may have come before this connection.
+#[test]
+fn a_message_queued_after_reopening_a_stopped_chat_starts_its_queue() {
+    for (status, starts) in [("interrupted", true), ("completed", false)] {
+        let mut adapter = adapter();
+        adapter.pending.insert(
+            json!("attach").to_string(),
+            Pending::Attach {
+                renamed: None,
+                source_order: 1,
+            },
+        );
+        adapter
+            .receive(json!({"id":"attach","result":{"thread":{"id":"thread-exact","status":{"type":"idle"},"canAcceptDirectInput":true},
+                "initialTurnsPage":{"data":[{"id":"last","status":status,"items":[]}],"nextCursor":null}}}))
+            .unwrap();
+        adapter
+            .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
+            .unwrap();
+        let older = json!({"id":"older","clientUserMessageId":"older",
+            "input":[{"type":"text","text":"older"}]});
+        // Opening it starts nothing.
+        assert!(queue_started(&mut adapter, &[&older]).is_none());
+        let (request, since) = queue_message(&mut adapter, "since");
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        let started = queue_started(&mut adapter, &[&older, &since]);
+        assert_eq!(started.as_deref(), starts.then_some("older"), "{status}");
+    }
+}
+
 /// Stops a goal between two of its turns, and sends "since" in `mode` before
 /// Codex answers. Returns the ID of the stop's request, and the message as
 /// Codex's queue lists it.
 fn message_right_after_a_goal_stop(mode: PromptMode) -> (Codex, Value, Value) {
     let mut adapter = adapter();
     adapter
-        .receive(json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
-            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":"active"}}}))
+        .receive(
+            json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":"active"}}}),
+        )
         .unwrap();
     queue_turn(&mut adapter, "first", "inProgress");
     queue_turn(&mut adapter, "first", "completed");
@@ -3101,7 +3133,12 @@ fn message_right_after_a_goal_stop(mode: PromptMode) -> (Codex, Value, Value) {
     let answered = adapter
         .receive(json!({"id":sent.writes[0]["id"],"result":{}}))
         .unwrap();
-    assert!(answered.writes.iter().all(|write| write["method"] != "turn/start"));
+    assert!(
+        answered
+            .writes
+            .iter()
+            .all(|write| write["method"] != "turn/start")
+    );
     assert!(queue_started(&mut adapter, &[&since]).is_none());
     (adapter, stop.writes[0]["id"].clone(), since)
 }
@@ -3158,8 +3195,10 @@ fn a_message_right_after_a_goal_stop_goes_however_codex_answers_it() {
 fn a_message_after_a_goal_stop_goes_when_the_turn_ended_first() {
     let mut adapter = adapter();
     adapter
-        .receive(json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
-            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":"active"}}}))
+        .receive(
+            json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":"active"}}}),
+        )
         .unwrap();
     queue_turn(&mut adapter, "first", "inProgress");
     let stop = adapter.interrupt_by_reader().unwrap();
@@ -3193,7 +3232,9 @@ fn what_starts_a_turn_is_refused_until_codex_answers_a_goal_stop() {
     }
     assert_eq!(adapter.pending.len(), pending);
     adapter
-        .receive(json!({"id":stop,"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .receive(
+            json!({"id":stop,"result":{"goal":{"objective":"Fix the build","status":"paused"}}}),
+        )
         .unwrap();
     assert!(adapter.command(start()).is_ok());
 }
@@ -3213,36 +3254,6 @@ fn a_message_does_not_wait_for_a_goal_that_is_only_read() {
     };
     assert_eq!(sent("/goal").writes[0]["method"], "thread/goal/get");
     assert_eq!(sent("next").writes[0]["method"], "turn/start");
-}
-
-/// The stop may have come before this connection.
-#[test]
-fn a_message_queued_after_reopening_a_stopped_chat_starts_its_queue() {
-    for (status, starts) in [("interrupted", true), ("completed", false)] {
-        let mut adapter = adapter();
-        adapter.pending.insert(
-            json!("attach").to_string(),
-            Pending::Attach {
-                renamed: None,
-                source_order: 1,
-            },
-        );
-        adapter
-            .receive(json!({"id":"attach","result":{"thread":{"id":"thread-exact","status":{"type":"idle"},"canAcceptDirectInput":true},
-                "initialTurnsPage":{"data":[{"id":"last","status":status,"items":[]}],"nextCursor":null}}}))
-            .unwrap();
-        adapter
-            .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
-            .unwrap();
-        let older = json!({"id":"older","clientUserMessageId":"older",
-            "input":[{"type":"text","text":"older"}]});
-        // Opening it starts nothing.
-        assert!(queue_started(&mut adapter, &[&older]).is_none());
-        let (request, since) = queue_message(&mut adapter, "since");
-        adapter.receive(json!({"id":request,"result":{}})).unwrap();
-        let started = queue_started(&mut adapter, &[&older, &since]);
-        assert_eq!(started.as_deref(), starts.then_some("older"), "{status}");
-    }
 }
 
 /// The listing can still hold a message Codex is about to take out.
