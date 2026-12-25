@@ -150,7 +150,8 @@ impl TerminalReview for NativeTerminalReview {
     }
     fn is_terminal(&self) -> bool {
         use std::io::IsTerminal;
-        io::stdin().is_terminal()
+        // Nobody can answer a question that isn't shown.
+        !self.silent && io::stdin().is_terminal()
     }
     fn interrupted(&self) -> bool {
         cancellation::requested()

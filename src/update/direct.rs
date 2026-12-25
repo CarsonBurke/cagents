@@ -74,17 +74,27 @@ pub fn start(version: Option<&str>) -> Result<Option<UpdateJob>, UpdateError> {
     .map(Some)
 }
 
-/// Runs the job that `start` starts, here or in the background service, to its
-/// end. Any other answer is the caller's. `silent` keeps standard error empty.
-pub fn run<E: From<UpdateError>>(
-    silent: bool,
-    start: impl FnOnce() -> Result<Answer, E>,
-) -> Result<Answer, E> {
-    let _interrupt = cancellation::Interrupt::install().map_err(UpdateError::from)?;
-    let job = match start()? {
-        Answer::Started(job) => *job,
-        answer => return Ok(answer),
+/// Starts the update as [`start`] does and runs it to its end. `silent` keeps
+/// standard error empty.
+pub fn run(version: Option<&str>, silent: bool) -> Result<Answer, UpdateError> {
+    let _interrupt = cancellation::Interrupt::install()?;
+    match start(version)? {
+        Some(job) => drive(job, silent),
+        None => Ok(Answer::Newest),
+    }
+}
+
+/// Runs the job that the background service started, if that is its answer, to
+/// its end. Any other answer is the caller's.
+pub fn finish(answer: Answer, silent: bool) -> Result<Answer, UpdateError> {
+    let Answer::Started(job) = answer else {
+        return Ok(answer);
     };
+    let _interrupt = cancellation::Interrupt::install()?;
+    drive(*job, silent)
+}
+
+fn drive(job: UpdateJob, silent: bool) -> Result<Answer, UpdateError> {
     if !silent {
         eprintln!("Updating to cagents {}", job.version);
     }
@@ -139,10 +149,12 @@ fn installed_waits(version: Option<&str>) -> Result<bool, UpdateError> {
     {
         return Ok(false);
     }
-    // A build installed for its own command to switch to isn't served yet.
+    // A build installed for its own command to switch to isn't served yet. An
+    // earlier version than the running one is meant only by its name.
     Ok(candidate != served
         || installed_daemon_owner(&layout)?.is_some_and(|owner| {
-            owner.version_root != served && !is_newer(&owner.version_root, &served)
+            owner.version_root != served
+                && (version.is_some() || !is_newer(&owner.version_root, &served))
         }))
 }
 

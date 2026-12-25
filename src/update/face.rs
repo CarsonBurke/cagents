@@ -156,7 +156,7 @@ fn precedes(version: &str, other: &str) -> bool {
     let read = |version: &str| semver::Version::parse(version).ok();
     read(version)
         .zip(read(other))
-        .is_some_and(|(version, other)| version < other)
+        .is_some_and(|(version, other)| version.cmp_precedence(&other).is_lt())
 }
 
 impl Status {
