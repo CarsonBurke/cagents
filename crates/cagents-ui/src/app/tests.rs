@@ -15619,6 +15619,146 @@ fn a_push_fetch_or_pull_that_works_clears_only_its_own_earlier_refusal() {
     }
 }
 
+/// The row or banner that asked is gone by then, which says nothing to
+/// someone who can't see it go.
+#[test]
+fn a_stash_or_an_operation_s_step_says_what_became_of_it() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    for (kind, operation, said) in [
+        (
+            MutationKind::Stash,
+            MutationOperation::Stash,
+            "Stashed your changes",
+        ),
+        (
+            MutationKind::RestoreStash,
+            MutationOperation::RestoreStash,
+            "Restored the stash",
+        ),
+        (
+            MutationKind::DropStash,
+            MutationOperation::DropStash,
+            "Deleted the stash",
+        ),
+        (
+            MutationKind::Continue,
+            MutationOperation::Continue(None),
+            "Continued past that step",
+        ),
+        (
+            MutationKind::Skip,
+            MutationOperation::Skip,
+            "Skipped that step",
+        ),
+    ] {
+        let id = app.begin_mutation(&key, kind, None).unwrap();
+        let refusal = MutationReport::worker_failed(operation, "fixture refusal");
+        source_control_mutated(&mut app, &key, id, Some(refusal), false);
+        assert_ne!(latest_notice(&app).message.as_str(), said, "it did not");
+        let id = app.begin_mutation(&key, kind, None).unwrap();
+        source_control_mutated(&mut app, &key, id, None, false);
+        assert_eq!(latest_notice(&app).message.as_str(), said);
+    }
+}
+
+/// Git keeps the commits of the steps already done, and is out of the
+/// operation by the time it is said, so the notice names that and no more.
+#[test]
+fn aborting_says_which_operation_ended() {
+    use crate::repository::{InProgressOperation, OperationKind};
+    for (kind, said) in [
+        (OperationKind::Merge, "Aborted the merge"),
+        (OperationKind::Rebase, "Aborted the rebase"),
+        (OperationKind::CherryPick, "Aborted the cherry-pick"),
+        (OperationKind::Revert, "Aborted the revert"),
+    ] {
+        let mut app = context_inspector_test_app(false);
+        let key = install_panel(&mut app);
+        app.active_workspace = Some(key.canonical_path.clone());
+        let source = app.sidebar_model.source_control.as_mut().unwrap();
+        source.operation = Some(InProgressOperation {
+            kind,
+            pending_commit: false,
+            sequence: true,
+            subject: None,
+            progress: None,
+            message: None,
+        });
+        let id = app.begin_mutation(&key, MutationKind::Abort, None).unwrap();
+        app.sidebar_model.source_control.as_mut().unwrap().operation = None;
+        source_control_mutated(&mut app, &key, id, None, false);
+        assert_eq!(latest_notice(&app).message.as_str(), said);
+    }
+}
+
+/// The keyboard goes on from the Delete of a stash that went to the next
+/// one's, where the same key pressed again only asks, however often. Someone
+/// who has moved since is asked as ever.
+#[test]
+fn a_stash_is_deleted_by_a_repeated_key_only_where_the_reader_went() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let request = Message::Sidebar(SidebarAction::RequestDropStash {
+        key,
+        stash: crate::repository::Stash {
+            oid: crate::repository::Oid::parse("1".repeat(40)).unwrap(),
+            branch: None,
+            message: "notes.md".into(),
+            unix_seconds: 0,
+        },
+    });
+    let mut opens_on = |control: widget::Id| {
+        let opened = app.update(request.clone());
+        assert_eq!(task_focuses(opened, &control), (true, false));
+        drop(app.update(Message::Sidebar(SidebarAction::CancelGitConfirmation)));
+    };
+    crate::interaction::note_keyboard_handed_on();
+    // Each Enter that cancels leaves the next one on the same Delete.
+    for _ in 0..3 {
+        opens_on(sidebar::git_confirmation_cancel_id());
+    }
+    crate::interaction::note_reader_moved_on();
+    opens_on(sidebar::git_confirmation_confirm_id());
+}
+
+/// "Amend last commit" goes as the commit box comes, so the keyboard goes to
+/// the message. The box's own checkbox stays and keeps it.
+#[test]
+fn amending_the_last_commit_by_keyboard_goes_on_to_its_message() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let message = sidebar::commit_message_focus_id_for(app.inspector_panel_scope(), &key);
+    let amend = |app: &mut Cagents, amend| {
+        app.update(Message::Sidebar(SidebarAction::AmendChanged {
+            key: key.clone(),
+            amend,
+        }))
+    };
+    assert!(task_focuses_unheld(amend(&mut app, true), &message));
+    assert!(!task_focuses_unheld(amend(&mut app, false), &message));
+    assert_eq!(task_focuses(amend(&mut app, true), &message), (false, true));
+
+    // Asked in a pane's own panel, it goes to the message there.
+    let card = CardId::new();
+    let own = sidebar::commit_message_focus_id_for(sidebar::PanelScope::Pane(card), &key);
+    assert_ne!(own, message);
+    let asked = || {
+        Message::InspectorSidebar(
+            card,
+            SidebarAction::AmendChanged {
+                key: key.clone(),
+                amend: true,
+            },
+        )
+    };
+    assert!(task_focuses_unheld(app.update(asked()), &own));
+    assert!(!task_focuses_unheld(app.update(asked()), &message));
+}
+
 /// Both write the worktree's files, and an undo changes the rows a click
 /// would be waiting for.
 #[test]
@@ -23915,6 +24055,20 @@ pub(in crate::app) fn task_focuses_from(
     control: &widget::Id,
     elsewhere: &widget::Id,
 ) -> (bool, bool) {
+    task_focuses_with(task, control, Some(elsewhere))
+}
+
+/// Whether `task` focuses `control` once nothing has the keyboard, as when
+/// the control that had it has gone.
+pub(in crate::app) fn task_focuses_unheld(task: Task<Message>, control: &widget::Id) -> bool {
+    task_focuses_with(task, control, None).0
+}
+
+fn task_focuses_with(
+    task: Task<Message>,
+    control: &widget::Id,
+    holder_id: Option<&widget::Id>,
+) -> (bool, bool) {
     use cosmic::iced::advanced::widget::operation::Focusable;
     use cosmic::iced::futures::StreamExt;
 
@@ -23932,7 +24086,7 @@ pub(in crate::app) fn task_focuses_from(
     }
 
     let mut asked = Control(false);
-    let mut holder = Control(true);
+    let mut holder = Control(holder_id.is_some());
     let runtime = current_thread_runtime();
     runtime.block_on(async {
         let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else {
@@ -23948,7 +24102,9 @@ pub(in crate::app) fn task_focuses_from(
                 loop {
                     let bounds = cosmic::iced::Rectangle::default();
                     operation.focusable(Some(control), bounds, &mut asked);
-                    operation.focusable(Some(elsewhere), bounds, &mut holder);
+                    if holder_id.is_some() {
+                        operation.focusable(holder_id, bounds, &mut holder);
+                    }
                     match operation.finish() {
                         cosmic::iced::advanced::widget::operation::Outcome::Chain(next) => {
                             operation = next;

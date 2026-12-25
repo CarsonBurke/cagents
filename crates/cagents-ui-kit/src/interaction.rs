@@ -1451,6 +1451,9 @@ thread_local! {
     static FOCUS_STEPPED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HELD_MODIFIERS: std::cell::Cell<cosmic::iced::keyboard::Modifiers> =
         const { std::cell::Cell::new(cosmic::iced::keyboard::Modifiers::empty()) };
+    /// Whether the reader is on a control they didn't go to: see
+    /// [`keyboard_handed_on`].
+    static KEYBOARD_HANDED_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Where the next Tab or Shift+Tab goes, once something has decided it.
     static TAB_START: RefCell<Option<NextTab>> = const { RefCell::new(None) };
     /// The popover the last key was pressed in: see [`key_popover`].
@@ -1888,6 +1891,28 @@ pub fn pointer_presses() -> u64 {
     POINTER_PRESSES.get()
 }
 
+/// Whether the control the reader had the keyboard on went away and a list
+/// gave the keyboard to one of its rows, and they have only pressed Enter,
+/// Space or Escape since. A press there may be one more of the control that
+/// went, so what it asks shouldn't be agreed to by the next. That stays so
+/// however often it asks, until they move on by key or take the pointer.
+pub fn keyboard_handed_on() -> bool {
+    KEYBOARD_HANDED_ON.get()
+}
+
+/// Has [`keyboard_handed_on`] answer that it was.
+#[cfg(any(test, feature = "test-support"))]
+pub fn note_keyboard_handed_on() {
+    KEYBOARD_HANDED_ON.set(true);
+}
+
+/// Has [`keyboard_handed_on`] answer that it wasn't, as after a key that
+/// moves the reader on.
+#[cfg(any(test, feature = "test-support"))]
+pub fn note_reader_moved_on() {
+    KEYBOARD_HANDED_ON.set(false);
+}
+
 /// Whether the pointer has pressed or moved since the last key a
 /// [`notes_input`] surface saw, so that focus arriving now is the pointer's
 /// doing: a press, or its motion into a pane that focus follows it to.
@@ -1901,6 +1926,7 @@ fn note_pointer_press() {
     POINTER_PRESSED_LAST.set(true);
     POINTER_PRESSES.set(POINTER_PRESSES.get().wrapping_add(1));
     POINTER_USED_LAST.set(true);
+    KEYBOARD_HANDED_ON.set(false);
     KEY_PRESSED_CONTROL.set(None);
     FOCUS_STEPPED_LAST.set(false);
     TAB_START.set(None);
@@ -2404,15 +2430,39 @@ fn is_tab(event: &Event) -> bool {
     )
 }
 
-/// A key held down long enough to repeat Enter or Space.
-fn is_held_activation(event: &Event) -> bool {
+/// Enter or Space, held down or not.
+fn is_activation(event: &Event) -> bool {
     use cosmic::iced::keyboard::{self, key::Named};
     matches!(
         event,
-        Event::Keyboard(keyboard::Event::KeyPressed { key, repeat: true, .. })
+        Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
             if *key == keyboard::Key::Named(Named::Enter)
                 || *key == keyboard::Key::Character(" ".into())
     )
+}
+
+/// Enter, Space or Escape: what answers a question or presses a control, and
+/// moves the keyboard to none.
+fn is_answer(event: &Event) -> bool {
+    use cosmic::iced::keyboard::{self, key::Named};
+    is_activation(event)
+        || matches!(
+            event,
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(Named::Escape),
+                ..
+            })
+        )
+}
+
+/// A key held down long enough to repeat Enter or Space.
+fn is_held_activation(event: &Event) -> bool {
+    use cosmic::iced::keyboard;
+    is_activation(event)
+        && matches!(
+            event,
+            Event::Keyboard(keyboard::Event::KeyPressed { repeat: true, .. })
+        )
 }
 
 /// A printable key other than Space, pressed without a command modifier.
@@ -4691,6 +4741,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     POINTER_USED_LAST.set(false);
                     if !is_modifier_press(event) {
                         FOCUS_STEPPED_LAST.set(tab_step(event).is_some());
+                    }
+                    if !is_modifier_press(event) && !is_answer(event) {
+                        KEYBOARD_HANDED_ON.set(false);
                     }
                     if tab_step(event).is_none() && !is_modifier_press(event) {
                         TAB_START.set(None);
