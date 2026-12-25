@@ -3541,7 +3541,7 @@ fn a_resolved_discussion_leaves_the_keyboard_on_its_heading() {
             resolved: true,
         }));
         finish(&mut state, Outcome::Applied);
-        assert!(catches(&mut state).is_empty(), "the button is still there");
+        assert!(catches(&mut state).is_empty(), "it is on the heading");
 
         let mut resolved = pending_comment();
         resolved.threads[0].resolved = true;
@@ -3552,6 +3552,63 @@ fn a_resolved_discussion_leaves_the_keyboard_on_its_heading() {
 
         read_discussion(&mut state, resolved);
         assert!(catches(&mut state).is_empty());
+    }
+}
+
+/// Resolve can't be pressed while GitHub is asked, and is Reopen after that.
+/// The keyboard goes to the heading at the press, and stays when GitHub can't
+/// be read.
+#[test]
+fn a_press_of_resolve_moves_the_keyboard_to_the_heading() {
+    use crate::github::polling;
+    use crate::ui_controls::accessibility_probe::keyboard_after;
+    let mut state = commented_line_7("resolve-unread-focus.invalid");
+    let host = state.target.as_ref().unwrap().repository.authority();
+    polling::pause(&host, polling::RateLimit::secondary(polling::now() + 120));
+    let resolve = Action::Resolve {
+        thread: "thread".into(),
+        resolved: true,
+    };
+    drop(state.update_discussion(resolve.clone()));
+    let applied =
+        state.apply_repository_effects(crate::model::CardId::new(), &mut repository_pane());
+    let moved = cosmic::iced::Task::batch(applied.repository_tasks);
+    let heading = keyboard_after(around_line_7(&state), None, moved);
+    assert_eq!(heading.as_deref(), Some("Discussion · 1 comment"));
+
+    drop(state.update_discussion(resolve));
+    assert!(state.take_effects().is_empty(), "it is being sent");
+
+    finish(&mut state, Outcome::Applied);
+    assert!(!state.refreshing, "no read follows");
+    let heading = Some(state.fold_id("thread"));
+    assert_eq!(catches(&mut state), [Effect::CatchKeyboard(heading)]);
+}
+
+/// The buttons a comment is sent with can't be pressed while it is, and lose
+/// the keyboard. Once it is refused the keyboard is back in the comment, to
+/// send it again.
+#[test]
+fn a_refused_comment_takes_the_keyboard_back() {
+    for outcome in [
+        Outcome::Refused("No.".into()),
+        Outcome::Declined("No.".into()),
+        Outcome::Unsent("No.".into()),
+    ] {
+        let mut state = commented_line_7("refused-comment-focus.invalid");
+        drop(state.update_discussion(Action::Reply("thread".into())));
+        write_draft(&mut state, "Agreed");
+        drop(state.update_discussion(Action::Preview));
+        drop(state.update_discussion(Action::SaveNow));
+        assert!(state.discussion.busy);
+        drop(state.take_effects());
+        finish(&mut state, outcome);
+        assert!(!state.discussion.composer.as_ref().unwrap().preview);
+        let composer = Some(state.question_ids.composer.clone());
+        assert_eq!(catches(&mut state), [Effect::CatchKeyboard(composer)]);
+
+        read_discussion(&mut state, pending_comment());
+        assert!(catches(&mut state).is_empty(), "given back once");
     }
 }
 
@@ -3674,6 +3731,15 @@ fn a_refused_submission_keeps_the_keyboard_in_the_popover() {
     let focus = caught(&mut state);
     let popup = &state.question_ids.review_popup;
     assert!(keyboard_enters(state.review_control(false), focus, popup));
+
+    // The keyboard comes to Submit with why it is there.
+    let nodes = accessible_nodes(state.review_popup());
+    let submit = nodes
+        .iter()
+        .find(|node| node.label() == Some("Submit review"));
+    let said = state.discussion.submit_error.as_deref();
+    assert!(said.is_some());
+    assert_eq!(submit.expect("it can be sent again").description(), said);
 }
 
 /// Reply is under the review popover by the time the discussion is read again.
@@ -3748,18 +3814,19 @@ fn settling_a_comment_leads_to_where_it_is() {
 }
 
 /// Changes that can't be read leave nowhere to show the comment gone to. The
-/// pane's title gets the keyboard in its place, and hands it on if a retry
-/// reads them, unless it is on another control by then.
+/// pane's title gets the keyboard in its place, each time a retry fails, and
+/// hands it on once one reads them, unless it is on another control by then.
 #[test]
 fn a_comment_whose_changes_cannot_be_read_leaves_the_keyboard_on_the_title() {
     use super::super::Action as ReviewAction;
+    use crate::repository_widget::RepositoryAction;
     use crate::repository_widget::test_support::{fail_comparison, finish_comparison};
     use crate::ui_controls::{accessibility_probe::keyboard_after, button};
 
     let card = crate::model::CardId::new();
     for (held, failed, retried) in [
         (None, "Title", "Comment"),
-        (Some("Retry"), "Retry", "Retry"),
+        (Some("Review"), "Review", "Review"),
     ] {
         let mut state = ready();
         let mut runtime = repository_pane();
@@ -3768,7 +3835,7 @@ fn a_comment_whose_changes_cannot_be_read_leaves_the_keyboard_on_the_title() {
             let composer = state.question_ids.composer.clone();
             widget::column::with_children(vec![
                 button::quiet("Title").id(title).on_press(()).into(),
-                button::quiet("Retry").on_press(()).into(),
+                button::quiet("Review").on_press(()).into(),
                 button::quiet("Comment").id(composer).on_press(()).into(),
             ])
             .into()
@@ -3794,10 +3861,44 @@ fn a_comment_whose_changes_cannot_be_read_leaves_the_keyboard_on_the_title() {
         let applied = state.apply_repository_effects(card, &mut runtime);
         assert_eq!(applied.repository_tasks.len(), 1);
 
+        // Retry goes as it is pressed, so nothing may have the keyboard.
+        for _ in 0..2 {
+            drop(runtime.update(RepositoryAction::RetryDiff { card }));
+            assert_eq!(state.changes_read(card, &runtime).units(), 0);
+            assert!(state.awaits_composer(&runtime));
+            fail_comparison(&mut runtime, "Git didn’t answer");
+            let focus = state.changes_read(card, &runtime);
+            let holds = keyboard_after(controls(&state), held, focus);
+            assert_eq!(holds.as_deref(), Some(failed));
+        }
+
+        drop(runtime.update(RepositoryAction::RetryDiff { card }));
+        assert_eq!(state.changes_read(card, &runtime).units(), 0);
         finish_comparison(&mut runtime, "old\n", "new\n");
         let focus = state.changes_read(card, &runtime);
         let holds = keyboard_after(controls(&state), Some(failed), focus);
         assert_eq!(holds.as_deref(), Some(retried));
         assert_eq!(state.changes_read(card, &runtime).units(), 0);
+    }
+}
+
+/// A comparison that can't be made is said aloud, each time Retry fails.
+#[test]
+fn changes_that_cannot_be_read_are_announced() {
+    let card = crate::model::CardId::new();
+    let mut state = ready();
+    let mut runtime = repository_pane();
+    let file = RepoPath::parse("file.rs").unwrap();
+    let _ = state.apply_action(card, super::super::Action::SelectFile(file), &mut runtime);
+    crate::repository_widget::test_support::fail_comparison(&mut runtime, "Git didn’t answer");
+    let pane = crate::repository_widget::view(card, &runtime);
+    let nodes = accessible_nodes(pane.map(|_| Action::Preview));
+    for said in ["Could not compute diff", "Git didn’t answer"] {
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.label() == Some(said) && node.live() == Some(Live::Polite)),
+            "{said}"
+        );
     }
 }

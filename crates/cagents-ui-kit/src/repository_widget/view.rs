@@ -3170,7 +3170,7 @@ pub(super) fn diff_surface<'a>(
     // with the model it superseded, which describes text the buffer no longer
     // holds.
     if let Some(error) = runtime.working_diff_failure() {
-        return information_state("Could not compare the working buffer", error.to_owned());
+        return comparison_failed("Could not compare the working buffer", error);
     }
     match &runtime.basis_resolution {
         Some(BasisResolution::Resolving(_)) => loading(),
@@ -3238,7 +3238,7 @@ pub(super) fn diff_surface<'a>(
                 })
             }
             Some(DiffState::Ready(RenderedDiff::Error(error), _)) => {
-                information_state("Could not compute diff", error.clone())
+                comparison_failed("Could not compute diff", error)
             }
         },
     }
@@ -5636,6 +5636,16 @@ fn information_state<'a>(
     detail: impl Into<String>,
 ) -> Element<'a, RepositoryAction> {
     information_state_height(title, detail, Length::Fill)
+}
+
+/// Why there is no comparison to show. Nothing else says so when Retry fails
+/// again.
+fn comparison_failed<'a>(title: &'static str, error: &'a str) -> Element<'a, RepositoryAction> {
+    crate::ui_controls::placeholder(title)
+        .icon(Icon::Info)
+        .detail(error)
+        .announced()
+        .into()
 }
 
 fn information_state_height<'a>(

@@ -352,10 +352,11 @@ pub(super) struct DiscussionState {
     saving: Vec<DraftSave>,
     /// How many written comments were cancelled.
     cancels: u64,
-    /// The comment gets the keyboard once the changes it is in are read.
+    /// The comment gets the keyboard once the changes it is in are read, or
+    /// the pane's title if they can't be.
     pub(super) focus_waits: bool,
-    /// Those changes couldn't be read, so the pane's title has it until they
-    /// are.
+    /// Those changes couldn't be read the last time, so the pane's title has it
+    /// until they are.
     pub(super) focus_failed: bool,
     /// Gives back the keyboard once the discussion is read after a write, which
     /// may take away the control that asked for it.
@@ -1176,6 +1177,15 @@ impl State {
                     Outcome::Refused(message)
                     | Outcome::Declined(message)
                     | Outcome::Unsent(message) => {
+                        // What wasn't sent is there to send again, but a
+                        // button it was sent with lost the keyboard.
+                        if self.discussion.sent == Some(cache::Sent::Composer)
+                            && let Some(composer) = &mut self.discussion.composer
+                        {
+                            composer.preview = false;
+                            let composer = self.question_ids.composer.clone();
+                            self.effects.push(Effect::CatchKeyboard(Some(composer)));
+                        }
                         if self.discussion.discarding {
                             self.discussion.review_open = false;
                         }
@@ -1213,6 +1223,8 @@ impl State {
                     self.discussion.returns_to = returns_to;
                     return load;
                 }
+                // No read follows to give it back.
+                self.effects.extend(returns_to);
                 self.refreshing = false;
                 self.load_started = None;
             }
@@ -1755,6 +1767,13 @@ impl State {
             }
             Action::Resolve { thread, resolved } => {
                 if let Some(authority) = self.authority() {
+                    // The button can't be pressed until GitHub answers, and
+                    // then it does the opposite, which a second press of Enter
+                    // mustn't.
+                    if self.can_mutate_discussion() {
+                        let heading = self.fold_id(&thread);
+                        self.effects.push(Effect::ReturnKeyboard(Some(heading)));
+                    }
                     return self.send_discussion(authority, Mutation::Resolve { thread, resolved });
                 }
             }
@@ -2235,14 +2254,19 @@ impl State {
                     .into(),
                 );
             }
+            let mut submits = crate::ui_controls::button::primary("Submit review")
+                .instead("Saving…", self.discussion.busy)
+                .id(self.question_ids.submit.clone())
+                .on_press_maybe(submit);
+            // Said with the button, which has the keyboard after a refusal.
+            if let Some(error) = &self.discussion.submit_error {
+                submits = submits.description(error.as_str());
+            }
             rows.push(popup_actions(
                 crate::ui_controls::button::secondary("Cancel")
                     .on_press(self.review_close().dismiss()),
                 crate::interaction::tooltip(
-                    crate::ui_controls::button::primary("Submit review")
-                        .instead("Saving…", self.discussion.busy)
-                        .id(self.question_ids.submit.clone())
-                        .on_press_maybe(submit),
+                    submits,
                     if empty_comment {
                         crate::interaction::RichTip::new(
                             "Write a summary or add a pending comment to submit a Comment review.",
@@ -2416,6 +2440,10 @@ impl State {
         card: crate::model::CardId,
         runtime: &crate::repository_widget::RepositoryRuntime,
     ) -> ActionTask {
+        let failed = self.shows_selected(runtime) && runtime.comment_room() == CommentRoom::Failed;
+        let drawn = self.draws_discussions(runtime);
+        // A retry took its own button away, and may fail as well.
+        self.discussion.focus_waits |= self.discussion.focus_failed && !failed && !drawn;
         if self.opening_waits || runtime.shows_earlier_rows() {
             return ActionTask::none();
         }
@@ -2423,7 +2451,7 @@ impl State {
             self.notice = None;
         }
         let title = crate::workspace_widget::card_focus_id(card);
-        if self.shows_selected(runtime) && runtime.comment_room() == CommentRoom::Failed {
+        if failed {
             if !std::mem::take(&mut self.discussion.focus_waits) {
                 return ActionTask::none();
             }
@@ -2435,14 +2463,15 @@ impl State {
                 crate::interaction::focus_if_free(title)
             };
         }
-        if !self.draws_discussions(runtime) {
+        if !drawn {
             return ActionTask::none();
         }
         let composer = self.question_ids.composer.clone();
-        if std::mem::take(&mut self.discussion.focus_waits) {
-            crate::interaction::focus_if_free(composer)
-        } else if std::mem::take(&mut self.discussion.focus_failed) {
+        let waited = std::mem::take(&mut self.discussion.focus_waits);
+        if std::mem::take(&mut self.discussion.focus_failed) {
             crate::workspace_widget::focus_after_loading(title, composer)
+        } else if waited {
+            crate::interaction::focus_if_free(composer)
         } else {
             ActionTask::none()
         }
