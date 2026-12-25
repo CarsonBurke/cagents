@@ -396,7 +396,9 @@ impl SetupPlan {
 /// Resolves the primary (non-bare) checkout of the Git repository containing `path`.
 pub fn primary_checkout(path: &Path, cancel: &CancellationToken) -> Result<PathBuf, SetupError> {
     check_cancel(cancel)?;
-    git_lock::primary_checkout(path, cancel).map_err(error)
+    git_lock::primary_checkout(path, cancel)
+        .map_err(error)?
+        .ok_or_else(|| error("this repository is bare, so it has no main checkout to set up from"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1384,6 +1386,52 @@ mod tests {
             .unwrap();
         assert!(listed.success, "{listed:?}");
         assert_eq!(listed.stdout, b"tracked\0");
+    }
+
+    /// Git lists a submodule's main checkout, and a `--separate-git-dir` one,
+    /// as the directory holding its own data, which has no setup file.
+    #[test]
+    fn setup_is_read_where_a_main_checkout_kept_apart_from_its_git_directory_is() {
+        let source = Fixture::new();
+        let fixture = Fixture::new();
+        let root = fixture._directory.path().canonicalize().unwrap();
+        let (kept, apart) = (root.join("kept"), root.join("apart"));
+        fixture.git(&[
+            "init",
+            "--separate-git-dir",
+            kept.to_str().unwrap(),
+            apart.to_str().unwrap(),
+        ]);
+        fixture.git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            source.primary.to_str().unwrap(),
+            "module",
+        ]);
+        let module = root.join("primary/module");
+        let cancel = CancellationToken::new();
+        for (from, checkout) in [
+            (module.clone(), &module),
+            (root.join("primary/.git/modules/module"), &module),
+            (apart.clone(), &apart),
+        ] {
+            assert_eq!(
+                primary_checkout(&from, &cancel).unwrap(),
+                *checkout,
+                "from {}",
+                from.display()
+            );
+        }
+        // Nothing in this Git directory says where its checkout is.
+        assert!(primary_checkout(&kept, &cancel).is_err());
+
+        fixture.git(&["init", "--bare", root.join("bare.git").to_str().unwrap()]);
+        assert_eq!(
+            git_lock::primary_checkout(&root.join("bare.git"), &cancel),
+            Ok(None)
+        );
     }
 
     #[test]

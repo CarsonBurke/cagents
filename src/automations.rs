@@ -1450,7 +1450,7 @@ impl FiringState {
             Self::Failed => "Failed",
             Self::Skipped => "Skipped",
             Self::Cancelled => "Cancelled",
-            Self::Interrupted => "Outcome uncertain",
+            Self::Interrupted => "Outcome unknown",
         }
     }
 }

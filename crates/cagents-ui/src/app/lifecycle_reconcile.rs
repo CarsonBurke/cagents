@@ -1217,11 +1217,6 @@ impl Cagents {
         let mut tasks = Vec::new();
         let mut durable_changed = false;
         match event {
-            BrowserEvent::ActiveDocumentChanged => {
-                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
-                    browser.document = None;
-                }
-            }
             BrowserEvent::UrlChanged(url) => {
                 self.browser_document_left(id, &url);
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
@@ -1384,6 +1379,9 @@ impl Cagents {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.lifecycle = lifecycle;
                 }
+                if lifecycle == crate::browser::BrowserLifecycle::Hibernated {
+                    self.browser_document_slept(id);
+                }
             }
             BrowserEvent::Error(error) => {
                 tracing::warn!(card = ?id, %error, "browser operation failed");
@@ -1444,6 +1442,7 @@ impl Cagents {
                 }
             }
             BrowserEvent::DocumentStarted(arrival) => {
+                self.browser_document_replaced(id, arrival);
                 // The page that asked is gone.
                 self.refuse_browser_clipboard_read(id);
                 tasks.push(self.browser_menu_document_started(id));
