@@ -1782,9 +1782,21 @@ fn narrow_workspace_compacts_add_slot_control_while_preserving_its_accessible_na
     assert!(!app.slots_add_compact());
     assert!(buttons(&app).iter().any(|label| label == "Add slot"));
 
-    app.workspace.resize_viewport(900.0);
+    // Between 1000px and 1100px, the title bar stays unfolded and Add slot
+    // compacts to its icon while preserving its accessible name.
+    app.workspace.resize_viewport(1050.0);
     assert!(app.slots_add_compact());
+    assert!(!app.titlebar_overflow_folded());
     assert!(buttons(&app).iter().any(|label| label == "Add slot"));
+
+    // Below 1000px, Add slot folds into the title bar's overflow menu.
+    app.workspace.resize_viewport(900.0);
+    assert!(app.titlebar_overflow_folded());
+    assert!(
+        buttons(&app)
+            .iter()
+            .any(|label| label == "More window tools")
+    );
 }
 
 struct ThreeWorktreeSlotsFixture {

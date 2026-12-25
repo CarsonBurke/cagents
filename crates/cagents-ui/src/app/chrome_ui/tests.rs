@@ -141,8 +141,8 @@ fn mounted_header(
 }
 
 #[test]
-fn narrow_header_mounts_four_complete_tabs() {
-    for width in [640.0, 900.0] {
+fn narrow_header_mounts_readable_complete_tabs() {
+    for (width, expected) in [(640.0, 3), (900.0, 4)] {
         let app = tab_fixture(30, width);
         let (bounds, viewport) = mounted_header(&app, width);
         let visible = app
@@ -150,12 +150,14 @@ fn narrow_header_mounts_four_complete_tabs() {
             .order()
             .filter(|id| {
                 let tab = bounds[&card_control_id(*id, "tab").to_string()];
-                tab.x >= viewport.x && tab.x + tab.width <= viewport.x + viewport.width + 0.1
+                tab.width >= crate::tab_strip::SHRUNK_TAB_WIDTH - 0.1
+                    && tab.x >= viewport.x
+                    && tab.x + tab.width <= viewport.x + viewport.width + 0.1
             })
             .count();
         assert!(
-            visible >= 4,
-            "only {visible} complete tabs fit in {viewport:?}"
+            visible >= expected,
+            "only {visible} readable tabs fit at {width}px in {viewport:?}"
         );
     }
 }
@@ -664,16 +666,15 @@ fn compact_focused_tab_reclaims_title_room_without_overlapping_close() {
     let close = widgets[&close_id];
     let text = text.expect("mounted compact title");
 
-    // Previously 112px spent 68px on chrome (leaving 44px for the title).
-    // Trimming duplicate horizontal padding and using the compact close target
-    // cuts chrome to 50px, leaving 62px for the title.
+    // With SHRUNK_TAB_WIDTH = 136px, compact tabs spend 50px on chrome and
+    // leave 86px for the title (~12 letters).
     assert_eq!(close.width, design::COMPACT_CONTROL_SIZE);
     assert_eq!(close.height, design::COMPACT_CONTROL_SIZE);
     assert!(title_control.x + title_control.width <= close.x + 0.1);
     assert!(close.x + close.width <= tab.x + tab.width + 0.1);
     assert!(
-        (text.width - 62.0).abs() < 0.5,
-        "compact 112px tab should leave ~62px for title, got {}",
+        (text.width - 86.0).abs() < 0.5,
+        "compact 136px tab should leave ~86px for title, got {}",
         text.width
     );
 
@@ -3313,13 +3314,14 @@ fn channel_branch_caption_shows_once_when_inspector_is_closed_and_yields_at_narr
         .order()
         .filter(|id| {
             let tab = bounds_848[&card_control_id(*id, "tab").to_string()];
-            tab.x >= viewport_848.x
+            tab.width >= crate::tab_strip::SHRUNK_TAB_WIDTH - 0.1
+                && tab.x >= viewport_848.x
                 && tab.x + tab.width <= viewport_848.x + viewport_848.width + 0.1
         })
         .count();
     assert!(
-        visible_848 >= 4,
-        "only {visible_848} readable tabs fit at 848px"
+        visible_848 >= 3,
+        "only {visible_848} readable tabs fit at 848px with the branch caption"
     );
 
     // Above 1000px the title bar expands its workflow tools normally.
@@ -4414,4 +4416,37 @@ fn arrow_keys_step_focus_in_list_popups() {
         .expect("notices owns keys");
     assert_eq!(shifted_task.units(), 0);
     assert_eq!(app.chrome_ui.focus_index, index);
+}
+
+#[test]
+fn overflow_popup_reconciles_when_widening_and_rejects_toggle_when_wide() {
+    let mut app = tab_fixture(4, 900.0);
+    assert!(app.titlebar_overflow_folded());
+    let _ = app.update_chrome(Action::ToggleOverflow);
+    assert_eq!(app.chrome_ui.popup, Some(Popup::TitleBarOverflow));
+
+    // Widening past NARROW_TITLEBAR_WIDTH closes the overflow popover so focus
+    // is never stranded in an unanchored menu.
+    let generation = app.workspace_view_generation;
+    drop(app.update(Message::Viewport {
+        generation,
+        event: WorkspaceViewportEvent::Resized(1_100.0),
+    }));
+    assert!(!app.titlebar_overflow_folded());
+    assert_eq!(app.chrome_ui.popup, None);
+
+    // Toggling overflow when the header is wide is a no-op.
+    let _ = app.update_chrome(Action::ToggleOverflow);
+    assert_eq!(app.chrome_ui.popup, None);
+
+    // Narrowing again allows opening the overflow menu and running an action.
+    drop(app.update(Message::Viewport {
+        generation,
+        event: WorkspaceViewportEvent::Resized(900.0),
+    }));
+    assert!(app.titlebar_overflow_folded());
+    let _ = app.update_chrome(Action::ToggleOverflow);
+    assert_eq!(app.chrome_ui.popup, Some(Popup::TitleBarOverflow));
+    let _ = app.update_chrome(Action::RunOverflow(OverflowCommand::ToggleInspectors));
+    assert_eq!(app.chrome_ui.popup, None);
 }

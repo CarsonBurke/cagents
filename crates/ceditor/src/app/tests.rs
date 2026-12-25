@@ -4438,11 +4438,11 @@ fn tabs_shrink_with_their_count_and_hold_their_width_under_the_pointer() {
         roomy >= 136.0,
         "three tabs keep a comfortable width: {roomy}"
     );
-    for index in 3..11 {
+    for index in 3..9 {
         add(&mut app, "/workspace", Some(&format!("{index}.rs")));
     }
     let crowded = app.tab_width();
-    assert!(crowded < roomy, "eleven tabs share the strip: {crowded}");
+    assert!(crowded < roomy, "nine tabs share the strip: {crowded}");
     assert!(crowded >= cagents_ui_kit::tab_strip::SHRUNK_TAB_WIDTH);
     // Closing under the pointer keeps the width, so the next close
     // control comes to rest where the pointer is.
@@ -4451,7 +4451,7 @@ fn tabs_shrink_with_their_count_and_hold_their_width_under_the_pointer() {
     assert_eq!(app.tab_width(), crowded);
     // A tab added under the pointer, by its New note control, is
     // made room for, and closes after it hold that width again.
-    for index in 11..14 {
+    for index in 9..11 {
         add(&mut app, "/workspace", Some(&format!("{index}.rs")));
     }
     let added = app.tab_width();
@@ -4481,7 +4481,7 @@ fn selecting_a_tab_scrolls_only_when_it_is_out_of_view() {
     );
     // A window too narrow to show it brings the active tab back into view.
     drop(app.update(Message::TabStrip(chrome::TabStripEvent::Scrolled(0.0))));
-    drop(app.update(Message::Select(ids[3])));
+    drop(app.update(Message::Select(ids[2])));
     assert_eq!(app.reveal_active_tab().units(), 0);
     assert!(
         app.tab_strip_event(chrome::TabStripEvent::Measured(220.0))
