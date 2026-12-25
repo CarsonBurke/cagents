@@ -188,10 +188,25 @@ pub(super) fn capture_document_link(
 }
 
 pub(super) fn body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    body_text(text).into()
+}
+
+/// The room a scroll area leaves around its content for the focus ring of a
+/// [`copied_body`], which it would cut off otherwise: the ring stands 3 pixels
+/// off the text.
+pub(super) const FOCUS_RING_ROOM: f32 = space::XS;
+
+/// [`body`] that nothing else copies, such as a path or a rule: Tab stops on
+/// it, for Ctrl+A and Ctrl+C. At the edge of a scroll area it needs
+/// [`FOCUS_RING_ROOM`].
+pub(super) fn copied_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    body_text(text).focus_stop(true).into()
+}
+
+fn body_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
         .size(design::TEXT_BODY)
         .width(Length::Fill)
-        .into()
 }
 
 fn transcript_body(text: impl Into<String>, target: Target) -> Element<'static, Message> {
@@ -1736,6 +1751,12 @@ enum QueueTiming {
     AfterUpdate,
     /// Held here until the conversation is on an account with usage.
     WithUsage,
+    /// Another's, which the daemon holds until an agent slot is free.
+    ForSlot,
+    /// Another's, held until the agent's account or model takes work again.
+    ForAccess,
+    /// Another's, which lets what the reader has queued go first.
+    AfterReader,
     /// Held here until the conversation's provider, which stopped, runs
     /// again.
     OnceRunning,
@@ -1811,6 +1832,15 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "Sent once this chat's account has usage, or it moves to one that has",
             ),
+            Self::ForSlot => (Some(Icon::Pending), "Sent once an agent slot is free"),
+            Self::ForAccess => (
+                Some(Icon::Pending),
+                "The agent can't take work now. Sent once it can",
+            ),
+            Self::AfterReader => (
+                Some(Icon::Pending),
+                "Sent once the messages you queued have gone",
+            ),
             Self::OnceRunning => (
                 Some(Icon::Pending),
                 "Sent once this chat's agent is running again",
@@ -1847,6 +1877,9 @@ impl QueueTiming {
             Self::NextTurn => "Next turn",
             Self::AfterUpdate => "After the update",
             Self::WithUsage => "Waiting for usage",
+            Self::ForSlot => "Waiting for an agent slot",
+            Self::ForAccess => "Waiting",
+            Self::AfterReader => "After your messages",
             Self::OnceRunning => "Once the agent runs again",
             Self::Held | Self::Check => "Waiting for you",
             Self::AfterStop => "Goes after the stop",
@@ -1871,6 +1904,9 @@ impl QueueTiming {
             Self::NextTurn
             | Self::AfterUpdate
             | Self::WithUsage
+            | Self::ForSlot
+            | Self::ForAccess
+            | Self::AfterReader
             | Self::OnceRunning
             | Self::Held
             | Self::AfterStop
@@ -3799,7 +3835,10 @@ impl Cagents {
                     .continuing
                     .set(self.chat_ui.continuing_on.contains_key(&card));
                 runtime.has_keyboard.set(self.card_holds_keyboard(card));
-                runtime.left_unfinished(self.left_unfinished(&runtime.session));
+                runtime.left_unfinished(
+                    self.left_unfinished(&runtime.session),
+                    self.waits_after_cut(&runtime.session),
+                );
                 let reset_controls = self.chat_reset_controls(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,
@@ -4550,6 +4589,7 @@ fn field_view<'a>(
                 .into(),
         );
     }
+    let mut offers: Vec<Element<'a, Message>> = Vec::with_capacity(field.choices.len());
     for (offered, choice) in field.choices.iter().enumerate() {
         let selected = answer.is_some_and(|answer| answer.chosen.contains(&choice.id));
         let mut label: Vec<Element<'a, Message>> = vec![
@@ -4600,10 +4640,34 @@ fn field_view<'a>(
         if with_keys {
             control = control.id(question_choice_id(target, request, index, offered));
         }
-        rows.push(if field.multiple {
+        offers.push(if field.multiple {
             crate::interaction::pressed(control, selected)
         } else {
             crate::interaction::radio(control, selected)
+        });
+    }
+    if !offers.is_empty() {
+        // The question isn't a stop for Tab, so its answers say it.
+        let question = if field.description.is_empty() {
+            field.label.as_str()
+        } else {
+            field.description.as_str()
+        };
+        let offers = widget::column::with_children(offers)
+            .spacing(step::GAP_S)
+            .width(Length::Fill);
+        rows.push(if question.is_empty() {
+            offers.into()
+        } else {
+            crate::ui_controls::named_group(
+                offers,
+                question,
+                if field.multiple {
+                    crate::ui_controls::Answers::Several
+                } else {
+                    crate::ui_controls::Answers::One
+                },
+            )
         });
     }
     if field_value::takes_typed(field) {

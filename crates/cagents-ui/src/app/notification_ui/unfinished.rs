@@ -17,12 +17,21 @@ pub(in crate::app) struct Unfinished {
     conversations: HashMap<String, usize>,
     /// Those the person marked as done, until each one's next turn.
     settled: HashSet<TerminalId>,
+    /// Those that were cut off and wait to go on by themselves.
+    waiting: Vec<Chat>,
 }
 
 impl Unfinished {
-    fn new(Reply { chats, settled, .. }: Reply) -> Self {
+    fn new(reply: Reply) -> Self {
+        let Reply {
+            chats,
+            settled,
+            waiting,
+            ..
+        } = reply;
         let mut unfinished = Self {
             settled: settled.into_iter().collect(),
+            waiting,
             ..Self::default()
         };
         for (index, chat) in chats.iter().enumerate() {
@@ -103,6 +112,14 @@ pub(super) fn observe(
         .map_err(|error| error.to_string())
 }
 
+/// Whether `chat` is `session`, or an earlier one of its conversation.
+fn is_of(chat: &Chat, session: &Session) -> bool {
+    chat.session == session.id
+        || chat.provider == session.launch.provider
+            && chat.conversation.is_some()
+            && chat.conversation == session.launch.session_id
+}
+
 impl Cagents {
     pub(super) fn unfinished_changed(&mut self, reply: Reply) {
         self.notification_ui.unfinished = Unfinished::new(reply);
@@ -138,6 +155,26 @@ impl Cagents {
     /// What `session`, or an earlier one of its conversation, left unfinished.
     pub(in crate::app) fn left_unfinished(&self, session: &Session) -> Option<&Fact> {
         Some(&self.notification_ui.unfinished.chat(session)?.fact)
+    }
+
+    /// How `session`, or an earlier one of its conversation, was cut off,
+    /// while it waits to go on by itself.
+    pub(in crate::app) fn waits_after_cut(&self, session: &Session) -> Option<&Fact> {
+        self.notification_ui
+            .unfinished
+            .waiting
+            .iter()
+            .find(|chat| is_of(chat, session))
+            .map(|chat| &chat.fact)
+    }
+
+    /// The daemon no longer has `session` go on. It tells every window of what
+    /// waits too, a moment later.
+    pub(in crate::app) fn waits_no_more_after_cut(&mut self, session: &Session) {
+        self.notification_ui
+            .unfinished
+            .waiting
+            .retain(|chat| !is_of(chat, session));
     }
 
     /// Every open chat whose last run went wrong, and how, until it is
@@ -241,6 +278,7 @@ impl Cagents {
                 .map(|chat| chat.session)
                 .chain(unfinished.settled.iter().copied())
                 .collect(),
+            waiting: unfinished.waiting.clone(),
             ..Reply::default()
         };
         self.notification_ui.changed(|pending| {

@@ -35,6 +35,7 @@ mod automations;
 mod candidates;
 mod channels;
 mod chat;
+mod closing;
 mod commands;
 mod compact;
 mod completions;
@@ -580,7 +581,8 @@ where
     // When the local daemon confirms from kernel ancestry that this process
     // runs directly in an interactive shell the person opened (#7871), lift
     // user-only CLI refusals — while keeping daemon-lifecycle commands refused
-    // so a hosted shell cannot stop or upgrade the daemon hosting it.
+    // so a hosted shell cannot stop or upgrade the daemon hosting it. The saved
+    // Linear key is also open to an agent the daemon says has Full approvals.
     let hosted = std::env::var_os(cagents::agent_execution::AUTHORITY_ENV).is_some();
     let local = cli
         .global
@@ -595,6 +597,7 @@ where
             _ => None,
         }
         && !caller_is_person_in_shell()
+        && !(matches!(cli.command, TopCommand::Linear(_)) && caller_has_full_approvals())
     {
         emit_error(cli.global.json, &error);
         return ExitCode::FAILURE;
@@ -619,6 +622,7 @@ where
                 | DaemonCommand::VerifyUpdateCensus { .. }
                 | DaemonCommand::InspectUpdateRecovery { .. }
                 | DaemonCommand::InspectPendingUpdateRecovery { .. }
+                | DaemonCommand::SettleInterruptedUpdate { .. }
                 | DaemonCommand::RecoverUpdate { .. }
                 | DaemonCommand::ReopenUpdateWindows { .. }
                 | DaemonCommand::PrepareUpgrade { .. }
@@ -712,6 +716,7 @@ where
                     | DaemonCommand::RecoverUpdate { .. }
                     | DaemonCommand::ReopenUpdateWindows { .. }
                     | DaemonCommand::InspectPendingUpdateRecovery { .. }
+                    | DaemonCommand::SettleInterruptedUpdate { .. }
                     | DaemonCommand::InspectUpdateRecovery { .. }
                     | DaemonCommand::CaptureUpdateCensus { .. }
                     | DaemonCommand::VerifyUpdateCensus { .. }
@@ -808,6 +813,31 @@ where
         };
     }
 
+    let stopping_daemon = matches!(
+        &cli.command,
+        TopCommand::Daemon {
+            command: DaemonCommand::Stop { .. }
+        }
+    );
+    // Reading status must observe the daemon, never start it to answer.
+    let reading_daemon_status = matches!(
+        &cli.command,
+        TopCommand::Daemon {
+            command: DaemonCommand::Status
+        }
+    );
+    // The policy a staged owner must inherit. Status is left out: an owner
+    // that predates `--no-start` (v0.1.x) would refuse to parse it, and the
+    // installer reads `--json daemon status` from that owner.
+    let inherited_no_start = stopping_daemon
+        || cli.global.no_start
+        || std::env::var("CAGENTS_NO_START")
+            .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let no_start = inherited_no_start || reading_daemon_status;
+    let _start_policy = StartPolicy::apply(no_start);
+    let _output_policy =
+        OutputPolicy(JSON_OUTPUT.swap(cli.global.json, std::sync::atomic::Ordering::Relaxed));
+
     if let TopCommand::Account {
         command: command @ (AccountCommand::LoginHistory { .. } | AccountCommand::Forecasts),
     } = &cli.command
@@ -837,31 +867,6 @@ where
             }
         };
     }
-
-    let stopping_daemon = matches!(
-        &cli.command,
-        TopCommand::Daemon {
-            command: DaemonCommand::Stop { .. }
-        }
-    );
-    // Reading status must observe the daemon, never start it to answer.
-    let reading_daemon_status = matches!(
-        &cli.command,
-        TopCommand::Daemon {
-            command: DaemonCommand::Status
-        }
-    );
-    // The policy a staged owner must inherit. Status is left out: an owner
-    // that predates `--no-start` (v0.1.x) would refuse to parse it, and the
-    // installer reads `--json daemon status` from that owner.
-    let inherited_no_start = stopping_daemon
-        || cli.global.no_start
-        || std::env::var("CAGENTS_NO_START")
-            .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    let no_start = inherited_no_start || reading_daemon_status;
-    let _start_policy = StartPolicy::apply(no_start);
-    let _output_policy =
-        OutputPolicy(JSON_OUTPUT.swap(cli.global.json, std::sync::atomic::Ordering::Relaxed));
 
     // Local evidence must remain readable when a staged owner, backend, or
     // daemon cannot start. Do not select/prepare a device or follow a route.
@@ -1276,6 +1281,7 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
                     | DaemonCommand::VerifyUpdateCensus { .. }
                     | DaemonCommand::InspectUpdateRecovery { .. }
                     | DaemonCommand::InspectPendingUpdateRecovery { .. }
+                    | DaemonCommand::SettleInterruptedUpdate { .. }
                     | DaemonCommand::RecoverUpdate { .. }
                 | DaemonCommand::ReopenUpdateWindows { .. }
                     | DaemonCommand::StopForRebuild { .. }
@@ -1886,8 +1892,12 @@ fn handshake_reports_already_running(error: &io::Error) -> bool {
 
 /// Retained native conversations that the last daemon upgrade could not
 /// reattach and that have not since been reattached or closed, as structured
-/// data and a human warning. `None` when nothing needs attention.
+/// data and a human warning. `None` when nothing needs attention, and for
+/// another device, whose record this computer doesn't have.
 fn upgrade_attention() -> Option<(Value, String)> {
+    if cagents::device::is_remote() {
+        return None;
+    }
     let (evidence, conversations) = match cagents::upgrade::handoff::Store::existing() {
         Ok(None) => return None,
         Ok(Some(store)) => (Some(store.unattached_path()), store.unattached()),
@@ -2199,6 +2209,25 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 data: json!({"reopened":true,"notes":notes}),
                 human: notes
                     .map_or_else(|| message.into(), |notes| format!("{message}\n\n{notes}")),
+            })
+        }
+        DaemonCommand::SettleInterruptedUpdate {
+            prefix,
+            yes,
+            ignore_running_agents,
+        } => {
+            let set_aside =
+                cagents::update::settle_for_installer(&prefix, yes, ignore_running_agents)
+                    .map_err(|error| AppError::new("interrupted_update", error))?;
+            Ok(CommandOutput {
+                command: "daemon.settle_interrupted_update",
+                data: json!({ "set_aside": set_aside }),
+                // The installer reads this. Nothing in the way says nothing.
+                human: if set_aside {
+                    "set-aside".into()
+                } else {
+                    String::new()
+                },
             })
         }
         DaemonCommand::VerifyUpdateLease => {
@@ -3067,23 +3096,51 @@ fn caller_is_person_in_shell() -> bool {
 }
 
 fn local_daemon_confirms_person() -> bool {
+    local_daemon_for_hosted_caller().is_some_and(|client| {
+        client.supports(cagents::terminal_ipc::capabilities::Capability::PersonStanding)
+    })
+}
+
+/// Asks the local daemon, as [`caller_is_person_in_shell`] does, whether the
+/// agent this process belongs to has Full approvals on this computer. Only the
+/// daemon knows: it resolves the session's authority and reads its approvals.
+/// Any failure is a no.
+fn caller_has_full_approvals() -> bool {
+    local_daemon_for_hosted_caller()
+        .is_some_and(|client| has_full_approvals(client, Authority::from_environment()))
+}
+
+fn has_full_approvals(mut client: ControlClient, authority: Authority) -> bool {
+    client.authenticate(authority).is_ok() && confirm_shared_reach(&mut client).is_ok()
+}
+
+/// A connection to the local daemon that is already running, for a process
+/// that carries a session's authority.
+fn local_daemon_for_hosted_caller() -> Option<ControlClient> {
     let valid_authority = std::env::var_os(cagents::agent_execution::AUTHORITY_ENV)
         .and_then(|value| value.into_string().ok())
         .is_some_and(|value| !value.is_empty());
     if !valid_authority {
-        return false;
+        return None;
     }
-    let Ok(paths) = cagents::daemon::RuntimePaths::discover() else {
-        return false;
-    };
+    let paths = cagents::daemon::RuntimePaths::discover().ok()?;
     if !cagents::daemon::HostLease::is_held(&paths).unwrap_or(false) {
-        return false;
+        return None;
     }
     let deadline = Instant::now() + Duration::from_secs(2);
-    let Ok(client) = ControlClient::connect_before(&paths.socket, deadline) else {
-        return false;
-    };
-    client.supports(cagents::terminal_ipc::capabilities::Capability::PersonStanding)
+    ControlClient::connect_before(&paths.socket, deadline).ok()
+}
+
+/// Asks the daemon whether the caller `client` connected as may change more
+/// than its own sessions, as the person and an agent with Full approvals may.
+/// It is a quick read that only they get; anyone else is refused in the
+/// daemon's own words.
+fn confirm_shared_reach(client: &mut ControlClient) -> Result<(), ControlError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    match client.request_with_deadline(ClientRequest::ChatCapacityInspect, deadline)? {
+        ServerResponse::ChatCapacity { .. } => Ok(()),
+        response => Err(unexpected_response("chat capacity", &response)),
+    }
 }
 
 /// The authority to present to the active daemon: when a command runs from the
@@ -3275,7 +3332,7 @@ fn channel_command_names_one(command: &ChannelCommand) -> bool {
     let named = |handle: &Option<Handle<ChannelId>>| matches!(handle, Some(Handle::Named(_)));
     match command {
         ChannelCommand::Move { to, .. } => named(to),
-        ChannelCommand::Close { channel_id } => matches!(channel_id, Handle::Named(_)),
+        ChannelCommand::Close { channel_id, .. } => matches!(channel_id, Handle::Named(_)),
         ChannelCommand::Rename { channel, .. } => named(channel),
         ChannelCommand::Order {
             channel,
@@ -3492,13 +3549,28 @@ fn project_output(
 /// project is read again. Without `--yes`, a channel that appeared is refused
 /// and named as if it had been there all along; with it, the close is retried,
 /// so the report still names exactly what went.
+///
+/// The project's chats and terminals stop first, as [`closing`] stops a
+/// channel's: the daemon would leave them running where nothing shows them.
 fn close_project(
     client: &mut ControlClient,
     repository: PathBuf,
     confirmed: bool,
 ) -> Result<CommandOutput, AppError> {
+    let mut closing = closing::Closing::new(effective_authority(), confirmed);
+    remove_project(client, &mut closing, repository, confirmed).map_err(|error| closing.told(error))
+}
+
+fn remove_project(
+    client: &mut ControlClient,
+    closing: &mut closing::Closing,
+    repository: PathBuf,
+    confirmed: bool,
+) -> Result<CommandOutput, AppError> {
+    use cagents::workspace_model::views::Scope;
+
     let mut attempt = 0;
-    let (project, channels) = loop {
+    let (project, channels, left) = loop {
         let model = client.read_workspace_model().map_err(protocol_error)?;
         let project = model.project(&repository).cloned();
         let mut channels = model
@@ -3512,27 +3584,59 @@ fn close_project(
             .iter()
             .filter(|channel| !channel.internal)
             .collect::<Vec<_>>();
-        if !shown.is_empty() && !confirmed {
-            let listed = shown
-                .iter()
-                .map(|channel| channel_line(channel))
-                .collect::<Vec<_>>()
-                .join("\n");
+        let closes = |scope: &Scope| match scope {
+            Scope::Channel(id) => channels.iter().any(|channel| channel.id == *id),
+            Scope::Worktree {
+                repository: owner, ..
+            } => *owner == repository,
+        };
+        // Sessions can only be in a view of the project.
+        let found = if channels.is_empty() && !model.views.iter().any(|view| closes(&view.scope)) {
+            closing::Found::default()
+        } else {
+            closing.find(client, &model, closes)?
+        };
+        found.may_stop("project")?;
+        let running = found.running();
+        if !confirmed && !(shown.is_empty() && running.is_empty()) {
+            let mut effects = Vec::new();
+            let mut listed = Vec::new();
+            let mut details = json!({ "channels": shown });
+            if !shown.is_empty() {
+                effects.push(format!(
+                    "deletes {} channel(s) in every window",
+                    shown.len()
+                ));
+                listed.extend(shown.iter().map(|channel| channel_line(channel)));
+            }
+            if !running.is_empty() {
+                effects.push(format!(
+                    "stops {} session(s) that may still be running in it",
+                    running.len()
+                ));
+                listed.push(closing::lines(&running));
+                details["sessions"] = json!(running);
+            }
             return Err(AppError {
                 kind: "confirmation",
                 message: format!(
-                    "closing `{}` deletes {} channel(s) in every window; pass --yes to confirm:\n{listed}",
+                    "closing `{}` {}; pass --yes to confirm:\n{}",
                     repository.display(),
-                    shown.len(),
+                    effects.join(" and "),
+                    listed.join("\n"),
                 ),
-                details: Some(json!({ "channels": shown })),
+                details: Some(details),
             });
+        }
+        if !found.stop.is_empty() {
+            closing.stop(client, found, "project")?;
+            continue;
         }
         match client.edit_workspace_model(ModelEdit::CloseConfirmedProject {
             repository: repository.clone(),
             channels: channels.iter().map(|channel| channel.id).collect(),
         }) {
-            Ok(_) => break (project, channels),
+            Ok(_) => break (project, channels, found.left),
             Err(ControlError::Remote {
                 code: ProtocolErrorCode::ViewConflict,
                 ..
@@ -3554,7 +3658,7 @@ fn close_project(
         )
         .collect::<Vec<_>>()
         .join("\n");
-    Ok(CommandOutput {
+    let mut output = CommandOutput {
         command: "project.close",
         data: json!({
             "repository": repository,
@@ -3563,7 +3667,9 @@ fn close_project(
             "channels": channels,
         }),
         human,
-    })
+    };
+    closing.report(&left, &mut output);
+    Ok(output)
 }
 
 /// One project per line: its checkout, which `project close` takes, and name.
@@ -3657,6 +3763,7 @@ enum ResolvedChannel {
     },
     Close {
         channel_id: ChannelId,
+        confirmed: bool,
     },
     Rename {
         channel: Option<ChannelId>,
@@ -3757,8 +3864,9 @@ impl ResolveChannel for ChannelCommand {
                     .transpose()?,
                 limit,
             },
-            Self::Close { channel_id } => ResolvedChannel::Close {
+            Self::Close { channel_id, yes } => ResolvedChannel::Close {
                 channel_id: id(channel_id)?,
+                confirmed: yes,
             },
             Self::Rename {
                 channel: Some(channel),
@@ -3898,16 +4006,10 @@ fn channel_output(
                 human,
             })
         }
-        ResolvedChannel::Close { channel_id } => {
-            client
-                .edit_workspace_model(ModelEdit::DeleteChannel { id: channel_id })
-                .map_err(protocol_error)?;
-            Ok(CommandOutput {
-                command: "channel.close",
-                data: json!({ "channel_id": channel_id, "closed": true }),
-                human: format!("closed {channel_id}"),
-            })
-        }
+        ResolvedChannel::Close {
+            channel_id,
+            confirmed,
+        } => closing::close_channel(client, effective_authority(), channel_id, confirmed),
     }
 }
 

@@ -360,14 +360,15 @@ const NEW_TAB_CHOICES: [(&str, &str, NewTab, &str); 5] = [
     ),
     (
         "Terminal",
-        "Shell in the current worktree",
+        // The menu names the folder it opens in; see `new_tab_menu`.
+        "Shell in the current folder",
         NewTab::Terminal,
         "chrome.new-tab.terminal",
     ),
     (
         "Editor",
-        // The menu names the worktree, or what it needs; see `new_tab_menu`.
-        "Browse and edit files in the current worktree",
+        // The menu names the folder it opens in, or what it needs; see `new_tab_menu`.
+        "Browse and edit files in the current folder",
         NewTab::Editor,
         "chrome.new-tab.editor",
     ),
@@ -686,6 +687,11 @@ fn notice_copy_id(id: u64) -> String {
     format!("chrome.notices.copy.{id}")
 }
 
+fn directory_label(path: &Path) -> Cow<'_, str> {
+    path.file_name()
+        .map_or_else(|| path.to_string_lossy(), std::ffi::OsStr::to_string_lossy)
+}
+
 fn command<'a>(
     icon: impl Into<widget::icon::Handle>,
     label: impl Into<crate::interaction::TipBody<'a>>,
@@ -887,11 +893,15 @@ impl Cagents {
     }
 
     /// Puts the keyboard on the control popup `popup` is on, or opens on:
-    /// the first one, for a popup whose Tab walks what it draws. A popup
-    /// that opened by itself leaves the keyboard where it is.
+    /// the first one, for a popup whose Tab walks what it draws, but for the
+    /// phone popover, whose first can change a phone. A popup that opened by
+    /// itself leaves the keyboard where it is.
     fn focus_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
         if self.chrome_ui.popup_opened_itself {
             return Task::none();
+        }
+        if popup == Popup::Phone {
+            return self.enter_phone_popover();
         }
         if let Some(scope) = popup.focus_scope() {
             return crate::ui_controls::focus_within(scope, crate::ui_controls::FocusStep::First);
@@ -1660,35 +1670,61 @@ impl Cagents {
         }
     }
 
+    /// Where a new terminal starts, described for the new-tab menu: the folder
+    /// or worktree it will open in, or the home folder when it opens there.
+    pub(super) fn new_tab_terminal_description(&self) -> Cow<'static, str> {
+        let directory = self
+            .terminal_directory()
+            .unwrap_or_else(|| STARTING_DIRECTORY.clone());
+        if crate::ui_controls::home_folder().is_some_and(|home| directory.as_path() == home) {
+            if crate::device::is_remote() {
+                Cow::Borrowed("Shell in the home folder")
+            } else {
+                Cow::Borrowed("Shell in your home folder")
+            }
+        } else {
+            Cow::Owned(format!("Shell in {}", directory_label(&directory)))
+        }
+    }
+
     /// The new-tab menu's content: a heading and a row for each kind of tab.
     pub(super) fn new_tab_menu(&self) -> Element<'_, Message> {
-        // Read once: the row says where an editor would open, so choosing it
-        // is never a surprise, or else what the person has to do first.
-        let editor = match self.editor_worktree() {
-            Some(key) => format!(
+        // Read once: each row says where it would open, so choosing it is
+        // never a surprise, or else what the person has to do first.
+        let terminal = self.new_tab_terminal_description();
+        let editor = self.editor_worktree().map(|key| {
+            format!(
                 "Browse and edit files in {}",
-                key.canonical_path.file_name().map_or_else(
-                    || key.canonical_path.to_string_lossy(),
-                    |name| name.to_string_lossy()
-                )
-            ),
-            None => self.editor_unavailable_reason().to_owned(),
-        };
+                directory_label(&key.canonical_path)
+            )
+        });
         let tip = |action| {
             crate::interaction::RichTip::new(workspace_widget::shortcut_descriptor(action).label)
                 .shortcut_maybe(self.shortcut_here(action))
                 .into()
         };
         let items = new_tab_choices().map(|(label, description, kind, id)| {
-            let description: std::borrow::Cow<'_, str> = match kind {
-                NewTab::Editor => editor.clone().into(),
-                _ => description.into(),
-            };
             let icon = match kind {
                 NewTab::Terminal => Icon::Terminal.handle(),
                 NewTab::Thread | NewTab::Resume => Icon::Chat.handle(),
                 NewTab::Browser => Icon::Browser.handle(),
                 NewTab::Editor => Icon::TextFile.handle(),
+            };
+            let description: Cow<'static, str> = match kind {
+                NewTab::Terminal => terminal.clone(),
+                NewTab::Editor => match &editor {
+                    Some(description) => Cow::Owned(description.clone()),
+                    None => {
+                        return crate::ui_controls::popover_item_unavailable(
+                            icon,
+                            label,
+                            self.editor_unavailable_reason(),
+                        )
+                        .id(widget::Id::new(id))
+                        .into();
+                    }
+                },
+                _ => Cow::Borrowed(description),
             };
             let tooltip: crate::interaction::TipBody<'_> = match kind {
                 NewTab::Thread => tip(workspace_widget::GlobalShortcut::NewThread),
@@ -1703,8 +1739,7 @@ impl Cagents {
                     description,
                     Message::ChromeUi(Action::Launch(kind)),
                 )
-                .id(widget::Id::new(id))
-                .name(format!("New {label} tab")),
+                .id(widget::Id::new(id)),
                 tooltip,
             )
         });
@@ -2215,7 +2250,7 @@ impl Cagents {
                         design::scrollbar(),
                     ))
                     .height(Length::Shrink),
-                    design::component_base,
+                    design::floating_fill,
                 ),
             ])
             .spacing(space::S),

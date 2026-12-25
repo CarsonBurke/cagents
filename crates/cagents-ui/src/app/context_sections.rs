@@ -1751,7 +1751,7 @@ impl Cagents {
             controls: Vec::new(),
             revealed: None,
             wraps: false,
-            body: open.then(|| runtime.agents_view()),
+            body: open.then(|| runtime.agents_view(&|agent| self.closed_agent_reopens(agent))),
         })
     }
 

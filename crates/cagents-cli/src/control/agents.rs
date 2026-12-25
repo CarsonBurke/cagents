@@ -12,7 +12,7 @@ use cagents::{
         TAKEN_OVER_AFTER_INTERRUPTION, Target,
         directory::{self, Member, Relation, Scope},
     },
-    model::{AgentId, RunId, TerminalId},
+    model::{AgentId, RunId, TerminalId, id_prefix},
     terminal::ipc::{capabilities::Capability, named::AgentLost},
     workspace_model::primary_checkout,
 };
@@ -253,6 +253,7 @@ fn summary_row(
     summary: &Summary,
     projects: &[ModelProject],
     stopped: &[AgentLost],
+    going: &[(AgentId, String)],
     taken_over: bool,
     detail: Detail,
 ) -> Value {
@@ -277,6 +278,7 @@ fn summary_row(
         .put("taken_over", taken_over)
         .put("run", summary.run)
         .put("stopped", stopped_note(summary, stopped))
+        .put("background", going_note(summary, going))
         .put(
             "project",
             projects
@@ -301,6 +303,7 @@ fn list_human(
     summaries: &[Summary],
     projects: &[ModelProject],
     stopped: &[AgentLost],
+    going: &[(AgentId, String)],
     program: &str,
 ) -> String {
     use super::format;
@@ -354,6 +357,7 @@ fn list_human(
                 stopped_note(summary, stopped)
                     .map(format::plain)
                     .unwrap_or_default(),
+                going_note(summary, going).unwrap_or_default().to_owned(),
             ]
         })
         .collect();
@@ -367,6 +371,7 @@ fn list_human(
             "PROJECT",
             "DIRECTORY",
             "STOPPED",
+            "STILL GOING",
         ],
         rows,
         if others.is_empty() {
@@ -438,8 +443,7 @@ fn list_human(
         ));
     }
     if let Some(agent) = handle(&|summary| {
-        // An uncertain run is continued by its own ID, as the refusal says.
-        summary.state != State::Interrupted && stopped_note(summary, stopped).is_some()
+        summary.state == State::Interrupted || stopped_note(summary, stopped).is_some()
     }) {
         steps.push((
             format!("{program} agent send {agent} PROMPT"),
@@ -464,6 +468,7 @@ const STOPPED_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Said when it couldn't be learned in that time.
 const STOPPED_UNKNOWN: &str = "Couldn't check whether anything was cut off";
+const GOING_UNKNOWN: &str = "Couldn't check whether any left a command running";
 
 /// Why the agent of `summary` stopped, once its run is over: one still going
 /// is taken up by itself.
@@ -473,6 +478,14 @@ fn stopped_note<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a s
         .find(|lost| lost.agent == summary.agent.id)
         .filter(|_| summary.state.is_terminal())
         .map(|lost| lost.why.as_str())
+}
+
+/// What the agent of `summary` left going, which its run's state doesn't say.
+fn going_note<'a>(summary: &Summary, going: &'a [(AgentId, String)]) -> Option<&'a str> {
+    going
+        .iter()
+        .find(|(agent, _)| *agent == summary.agent.id)
+        .map(|(_, left)| left.as_str())
 }
 
 /// The agents that stopped and `summaries`, the caller's own, leaves out. The
@@ -488,25 +501,17 @@ fn other_stopped<'a>(summaries: &[Summary], stopped: &'a [AgentLost]) -> Vec<&'a
         .collect()
 }
 
-/// The command that goes on with an agent that stopped after `run`: its
+/// The command that goes on with an agent that stopped: its
 /// owner's next message, or reopening its conversation for anyone else, unless
 /// it is `open` already and goes on in its pane.
-fn go_on(agent: &Agent, run: &Run, own: bool, open: bool, program: &str) -> Option<String> {
+fn go_on(agent: &Agent, own: bool, open: bool, program: &str) -> Option<String> {
     if !own {
         let HostedSession::Chat(session) = agent.session.as_ref().filter(|_| !open)? else {
             return None;
         };
         return Some(format!("{program} resume {}", session.id));
     }
-    let uncertain = if run.state == State::Interrupted {
-        format!(" --acknowledge-interrupted {}", run.id)
-    } else {
-        String::new()
-    };
-    Some(format!(
-        "{program} agent send {}{uncertain} PROMPT",
-        agent.id
-    ))
+    Some(format!("{program} agent send {} PROMPT", agent.id))
 }
 
 /// A status with `line` after its first, before what the run printed.
@@ -543,6 +548,9 @@ fn taken_over_note(agents: &[String]) -> Option<String> {
     ))
 }
 
+/// Said of a prompt to an agent whose last run was interrupted.
+const WENT_ON: &str = "Its last run was cut off, and some of that work may already be done. This prompt goes on from there.";
+
 /// How long naming an accepted run may wait on the agent list.
 const HANDLES_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -574,6 +582,14 @@ impl Handles {
 
     fn name(self, id: impl std::fmt::Display) -> String {
         super::format::prefix(&id.to_string(), self.0).to_owned()
+    }
+
+    fn list(self, agents: impl IntoIterator<Item = AgentId>) -> String {
+        agents
+            .into_iter()
+            .map(|agent| self.name(agent))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -620,6 +636,19 @@ impl WaitTarget {
             Self::Run(run) | Self::Agent { run, .. } => run,
         }
     }
+}
+
+/// The caller's agents a wait on all of them is for: those working, queued or
+/// asking for input.
+fn unfinished(summaries: &[Summary]) -> Vec<WaitTarget> {
+    summaries
+        .iter()
+        .filter(|summary| !summary.state.is_terminal())
+        .map(|summary| WaitTarget::Agent {
+            agent: summary.agent.id,
+            run: summary.run,
+        })
+        .collect()
 }
 
 /// Reuse one owned-agent listing for all live observations in a wait pass.
@@ -1021,6 +1050,16 @@ enum Handle {
     Run(RunId),
 }
 
+/// Whether `handle` starts the ID of any of the caller's agents or their latest
+/// runs. One that starts several must be typed further, not looked up elsewhere.
+fn begins_one(summaries: &[Summary], handle: &str) -> bool {
+    let wanted = handle.trim().to_ascii_lowercase();
+    summaries.iter().any(|summary| {
+        summary.agent.id.to_string().starts_with(&wanted)
+            || summary.run.to_string().starts_with(&wanted)
+    })
+}
+
 /// Resolves a typed handle against the caller's agents and their latest
 /// runs: an exact name, a whole ID, or a prefix that names exactly one of
 /// them. `None` for
@@ -1037,6 +1076,7 @@ fn resolve(summaries: &[Summary], handle: &str) -> Result<Option<Handle>, AppErr
     {
         return Ok(Some(Handle::Agent(summary.agent.id)));
     }
+    let prefix = id_prefix(&wanted);
     let mut matches: Vec<(Handle, String)> = Vec::new();
     for summary in summaries {
         for (candidate, text) in [
@@ -1049,7 +1089,11 @@ fn resolve(summaries: &[Summary], handle: &str) -> Result<Option<Handle>, AppErr
             if text == wanted {
                 return Ok(Some(candidate));
             }
-            if text.starts_with(&wanted) && !matches.iter().any(|(known, _)| *known == candidate) {
+            if prefix
+                .as_deref()
+                .is_some_and(|prefix| text.starts_with(prefix))
+                && !matches.iter().any(|(known, _)| *known == candidate)
+            {
                 matches.push((candidate, text));
             }
         }
@@ -1061,7 +1105,7 @@ fn resolve(summaries: &[Summary], handle: &str) -> Result<Option<Handle>, AppErr
             Err(_) => Err(AppError::new(
                 "handle",
                 format!(
-                    "No open agent or run of yours is named or starts with {handle}; `{} agent list` lists them",
+                    "No open agent or run of yours goes by {handle}; `{} agent list` lists them",
                     super::format::program()
                 ),
             )),
@@ -1101,6 +1145,51 @@ impl Named {
     }
 }
 
+/// That `handle` names the chat of `member`, which no agent record is of.
+fn not_an_agent(handle: &str, member: &Member) -> AppError {
+    AppError::new(
+        "handle",
+        format!(
+            "{handle} is a chat, not an agent; `{} send {} MESSAGE` messages it",
+            super::format::program(),
+            member.session.id
+        ),
+    )
+}
+
+/// The one of `members` whose session or lineage ID starts with `handle`. Not
+/// one whose agent or run does: a listing names an agent's latest run, and a
+/// wait on a run is for that run.
+fn of_session<'a>(members: &'a [Member], handle: &str) -> Result<Option<&'a Member>, AppError> {
+    let wanted = handle.trim().to_ascii_lowercase();
+    if wanted.len() < ELSEWHERE_PREFIX {
+        return Ok(None);
+    }
+    let found: Vec<_> = members
+        .iter()
+        .filter(|member| {
+            let session = &member.session;
+            session.relation != Relation::Myself
+                && (session.delegation.is_some() || session.surface == directory::Surface::Chat)
+                && [session.id, session.lineage.0]
+                    .iter()
+                    .any(|id| id.to_string().starts_with(&wanted))
+        })
+        .collect();
+    match found.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(only)),
+        several => Err(ambiguous(handle, several.len())),
+    }
+}
+
+fn ambiguous(handle: &str, sessions: usize) -> AppError {
+    AppError::new(
+        "handle",
+        format!("{handle} matches {sessions} sessions; type more of the ID"),
+    )
+}
+
 /// How much of an ID names a session the caller didn't start.
 const ELSEWHERE_PREFIX: usize = 4;
 
@@ -1135,13 +1224,7 @@ fn named_elsewhere(members: Vec<Member>, handle: &str) -> Result<Option<Named>, 
         })
         .collect();
     if found.len() > 1 {
-        return Err(AppError::new(
-            "handle",
-            format!(
-                "{handle} matches {} sessions; type more of the ID",
-                found.len()
-            ),
-        ));
+        return Err(ambiguous(handle, found.len()));
     }
     Ok(found.pop().map(|member| {
         let agent = member.session.delegation.as_ref();
@@ -1350,20 +1433,42 @@ impl Session {
     /// chat by its ID, for the commands that may act on those too. Without a
     /// listing, only the caller's own agents have handles.
     fn any_agent(&mut self, handle: &str) -> Result<Named, AppError> {
+        self.any_agent_among(handle, &mut None)
+    }
+
+    /// [`Self::any_agent`], keeping in `members` the sessions it had to list.
+    fn any_agent_among(
+        &mut self,
+        handle: &str,
+        members: &mut Option<Vec<Member>>,
+    ) -> Result<Named, AppError> {
         let own = resolve(self.summaries()?, handle);
         if let Ok(Some(_)) = own {
             return self.agent(handle).map(Named::Agent);
         }
-        let wanted = handle.trim().to_ascii_lowercase();
-        let several = own.is_err()
-            && self.summaries()?.iter().any(|summary| {
-                summary.agent.id.to_string().starts_with(&wanted)
-                    || summary.run.to_string().starts_with(&wanted)
-            });
-        if !several && let Some(named) = named_elsewhere(self.listed(), handle)? {
-            return Ok(named);
+        if !begins_one(self.summaries()?, handle) {
+            if members.is_none() {
+                *members = Some(self.listed());
+            }
+            if let Some(named) = named_elsewhere(members.clone().unwrap_or_default(), handle)? {
+                return Ok(named);
+            }
         }
         self.agent(handle).map(Named::Agent)
+    }
+
+    /// An agent to prompt or to set, by anything [`Self::any_agent`] takes,
+    /// keeping in `members` the sessions it had to list. A chat no agent
+    /// record is of takes messages instead.
+    fn prompted_agent(
+        &mut self,
+        handle: &str,
+        members: &mut Option<Vec<Member>>,
+    ) -> Result<AgentId, AppError> {
+        match self.any_agent_among(handle, members)? {
+            Named::Agent(agent) => Ok(agent),
+            Named::Chat(member) => Err(not_an_agent(handle, &member)),
+        }
     }
 
     /// Closes a conversation no agent record is of, as its pane's Close does.
@@ -1411,8 +1516,38 @@ impl Session {
 
     /// Pin the agent's standing run at resolution while continuing to observe
     /// its live activity. A whole ID outside the list names an older run.
-    fn wait_target(&mut self, handle: &str) -> Result<WaitTarget, AppError> {
-        match resolve(self.summaries()?, handle)? {
+    /// Keeps in `members` the sessions it had to list.
+    fn wait_target(
+        &mut self,
+        handle: &str,
+        members: &mut Option<Vec<Member>>,
+    ) -> Result<WaitTarget, AppError> {
+        let own = resolve(self.summaries()?, handle);
+        if !matches!(own, Ok(Some(_))) && !begins_one(self.summaries()?, handle) {
+            if members.is_none() {
+                *members = Some(self.listed());
+            }
+            if let Some(member) = of_session(members.as_deref().unwrap_or_default(), handle)? {
+                let Some(delegation) = &member.session.delegation else {
+                    return Err(not_an_agent(handle, member));
+                };
+                let summary = self
+                    .summaries()?
+                    .iter()
+                    .find(|summary| summary.agent.id == delegation.agent);
+                match (summary, delegation.run) {
+                    (Some(summary), _) => {
+                        return Ok(WaitTarget::Agent {
+                            agent: delegation.agent,
+                            run: summary.run,
+                        });
+                    }
+                    (None, Some(run)) => return Ok(WaitTarget::Run(run)),
+                    (None, None) => {}
+                }
+            }
+        }
+        match own? {
             None => handle
                 .trim()
                 .parse()
@@ -1452,8 +1587,13 @@ impl Session {
     /// Every session the daemon lists, the caller's own first; none if it
     /// can't say.
     fn listed(&mut self) -> Vec<Member> {
-        let Ok(Reply::Sessions(mut listing)) = self.call(Operation::Sessions(Scope::All)) else {
-            return Vec::new();
+        self.listing().unwrap_or_default()
+    }
+
+    /// Every session the daemon lists, the caller's own first.
+    fn listing(&mut self) -> Result<Vec<Member>, AppError> {
+        let Reply::Sessions(mut listing) = self.call(Operation::Sessions(Scope::All))? else {
+            return Err(AppError::new("sessions", "Unexpected sessions response"));
         };
         let authority = self.context.authority.clone();
         let standings = self
@@ -1474,7 +1614,7 @@ impl Session {
                 self.connection = None;
             }
         }
-        listing.caller.into_iter().chain(listing.sessions).collect()
+        Ok(listing.caller.into_iter().chain(listing.sessions).collect())
     }
 
     /// The daemon's Accounts, which says what new agents start with there.
@@ -1796,7 +1936,7 @@ pub(super) fn execute_with_context(
                     "Choose --model, --effort, --fast or --no-fast",
                 ));
             };
-            let agent = session.agent(&agent)?;
+            let agent = session.prompted_agent(&agent, &mut None)?;
             let applied = session.settings(agent, settings)?;
             let name = session.handles(&[agent.to_string()]).name(agent);
             Ok(CommandOutput {
@@ -1816,7 +1956,8 @@ pub(super) fn execute_with_context(
             show,
         } => {
             let prompt = read(prompt)?;
-            let agent = session.agent(&agent)?;
+            let mut members = None;
+            let agent = session.prompted_agent(&agent, &mut members)?;
             let acknowledge_interrupted = acknowledge_interrupted
                 .map(|run| session.interrupted_run(agent, &run))
                 .transpose()?;
@@ -1834,7 +1975,7 @@ pub(super) fn execute_with_context(
             };
             // Read before the run starts a turn, which clears the limit and
             // refreshes the cache.
-            let members = session.members(&[agent]);
+            let members = members.unwrap_or_else(|| session.listed());
             let member = member_of(&members, agent);
             let limit = member.and_then(|member| member.limit.clone());
             let read_at = super::sessions::now_ms();
@@ -1848,6 +1989,11 @@ pub(super) fn execute_with_context(
                         super::sessions::cache_json(member, read_at, Detail::Sparse),
                     ))
                 });
+            let cut_off = session
+                .summaries()?
+                .iter()
+                .find(|summary| summary.agent.id == agent && summary.state == State::Interrupted)
+                .map(|summary| summary.run);
             let request = Submit {
                 name: None,
                 destination: Destination::Existing(agent),
@@ -1865,6 +2011,12 @@ pub(super) fn execute_with_context(
                 wait,
                 show,
             )?;
+            // A retry of what was accepted before goes on from nothing.
+            let sent = [&output.data["created"], &output.data["retried"]].contains(&&json!(true));
+            if let Some(run) = cut_off.filter(|_| sent) {
+                output.human = with_second_line(&output.human, WENT_ON);
+                output.data["continues"] = json!(run);
+            }
             if let Some(limit) = limit {
                 let notice = format!(
                     "Its provider last stopped at a usage limit ({}). While that holds, a Claude or Codex agent goes on under another account or once there is usage again. Any other, or one a person took over, is sent the prompt at the reset; without a known reset it is sent now and may fail. A turn of the person's that the limit stopped goes on first.",
@@ -1891,64 +2043,7 @@ pub(super) fn execute_with_context(
             }
             Ok(output)
         }
-        AgentCommand::Status { agent, show } => {
-            let agent = match session.any_agent(&agent)? {
-                Named::Agent(agent) => agent,
-                Named::Chat(member) => return chat_status(&mut session, &member),
-            };
-            let reply = session.call(Operation::Status(agent))?;
-            let mut status = status_reply(reply)?;
-            status.observe_turn(
-                session
-                    .summaries()?
-                    .iter()
-                    .find(|summary| summary.agent.id == agent && summary.run == status.run.id),
-            );
-            let handles = session.handles_about(status.agent.id, Some(status.run.id));
-            let members = session.members(&[status.agent.id]);
-            let member = member_of(&members, status.agent.id);
-            let now = super::sessions::now_ms();
-            let mut human = with_standing(status.lines(false, show, handles, true), member, now);
-            let mut data = status.data();
-            data["timed_out"] = json!(false);
-            standing_json(&mut data, member, now);
-            if status.run.state.is_terminal() {
-                match session.stopped() {
-                    Some(stopped) => {
-                        if let Some(lost) =
-                            stopped.iter().find(|lost| lost.agent == status.agent.id)
-                        {
-                            let own = session
-                                .summaries()?
-                                .iter()
-                                .any(|summary| summary.agent.id == status.agent.id);
-                            let open = member.is_some_and(|member| !member.exited);
-                            let mut line = format!("Stopped: {}", super::format::plain(&lost.why));
-                            if let Some(command) = go_on(
-                                &status.agent,
-                                &status.run,
-                                own,
-                                open,
-                                &super::format::program(),
-                            ) {
-                                line.push_str(&format!("\nGo on with `{command}`"));
-                            }
-                            human = with_second_line(&human, &line);
-                            data["stopped"] = json!(lost.why);
-                        }
-                    }
-                    None => {
-                        human = with_second_line(&human, STOPPED_UNKNOWN);
-                        data["stopped_unknown"] = json!(true);
-                    }
-                }
-            }
-            Ok(CommandOutput {
-                command: "agent.status",
-                data,
-                human,
-            })
-        }
+        AgentCommand::Status { agents, show } => statuses(&mut session, &agents, show),
         AgentCommand::List { fields } => {
             let summaries = session.summaries()?.to_vec();
             // Names make the listing readable; without them the text names
@@ -1966,9 +2061,35 @@ pub(super) fn execute_with_context(
             let read = session.stopped();
             let unknown = read.is_none();
             let stopped = read.unwrap_or_default();
-            let mut human = list_human(&summaries, &projects, &stopped, &super::format::program());
+            // A run's state says nothing of what its agent left going.
+            let tells = fields.is_empty() || fields.iter().any(|field| field == "background");
+            let members = if tells && !summaries.is_empty() {
+                session.listing()
+            } else {
+                Ok(Vec::new())
+            };
+            let going_unknown = members.is_err();
+            let now = super::sessions::now_ms();
+            let going: Vec<(AgentId, String)> = members
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|member| {
+                    let agent = member.session.delegation.as_ref()?.agent;
+                    Some((agent, super::sessions::left_going(member, now)?))
+                })
+                .collect();
+            let mut human = list_human(
+                &summaries,
+                &projects,
+                &stopped,
+                &going,
+                &super::format::program(),
+            );
             if unknown {
                 human = format!("{human}\n{STOPPED_UNKNOWN}");
+            }
+            if going_unknown {
+                human = format!("{human}\n{GOING_UNKNOWN}");
             }
             // The listing alone doesn't say that a person took an agent over,
             // only the interrupted run's own status does.
@@ -1994,7 +2115,7 @@ pub(super) fn execute_with_context(
                 .iter()
                 .map(|summary| {
                     let taken_over = taken_over.contains(&summary.agent.id);
-                    summary_row(summary, &projects, &stopped, taken_over, detail)
+                    summary_row(summary, &projects, &stopped, &going, taken_over, detail)
                 })
                 .collect();
             let mut data = match detail {
@@ -2011,6 +2132,9 @@ pub(super) fn execute_with_context(
             if unknown {
                 data["stopped_unknown"] = json!(true);
             }
+            if going_unknown {
+                data["background_unknown"] = json!(true);
+            }
             Ok(CommandOutput {
                 command: "agent.list",
                 data,
@@ -2023,10 +2147,24 @@ pub(super) fn execute_with_context(
             timeout,
             show,
         } => {
-            let targets = handles
-                .iter()
-                .map(|handle| session.wait_target(handle))
-                .collect::<Result<Vec<_>, _>>()?;
+            let targets = if handles.is_empty() {
+                unfinished(session.summaries()?)
+            } else {
+                let mut members = None;
+                handles
+                    .iter()
+                    .map(|handle| session.wait_target(handle, &mut members))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            if targets.is_empty() {
+                let mut data = wait_data(&[], false, false, "runs");
+                data["unresolved_runs"] = json!([]);
+                return Ok(CommandOutput {
+                    command: "agent.wait",
+                    data,
+                    human: "None of your agents is working or waiting for input".into(),
+                });
+            }
             let waited = session.wait(&targets, any, timeout)?;
             let ended_by = waited.ended_by();
             let Waited {
@@ -2074,21 +2212,19 @@ pub(super) fn execute_with_context(
             };
             if !messages.is_empty() {
                 // Waiting again on them all covers waiting on any one.
-                let wait = format!("{program} agent wait ");
+                let wait = format!("{program} agent wait");
                 steps.retain(|(command, _)| !command.starts_with(&wait));
             }
             steps.extend(arrived_steps(
                 &program,
                 &messages,
-                format!(
-                    "{program} agent wait {}{}",
-                    handles
-                        .iter()
-                        .map(|handle| super::format::shell_word(handle))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    if any { " --any" } else { "" }
-                ),
+                handles
+                    .iter()
+                    .map(|handle| super::format::shell_word(handle))
+                    .chain(any.then(|| "--any".to_owned()))
+                    .fold(format!("{program} agent wait"), |command, word| {
+                        format!("{command} {word}")
+                    }),
             ));
             human.push_str(&arrived_lines(&messages));
             if !steps.is_empty() {
@@ -2113,7 +2249,10 @@ pub(super) fn execute_with_context(
                 human,
             })
         }
-        AgentCommand::Requests { agent } => {
+        AgentCommand::Requests { agent: None, all } => all_requests(&mut session, all),
+        AgentCommand::Requests {
+            agent: Some(agent), ..
+        } => {
             let agent = session.any_agent(&agent)?.id();
             let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
             Ok(CommandOutput {
@@ -2205,44 +2344,103 @@ pub(super) fn execute_with_context(
             })
         }
         AgentCommand::Close {
-            agent: None,
-            interrupted: true,
+            interrupted: true, ..
         } => close_interrupted(&mut session),
-        AgentCommand::Close { agent, .. } => {
-            let Some(agent) = agent else {
-                return Err(AppError::new(
-                    "agent.close",
-                    "Name an agent or pass --interrupted",
-                ));
-            };
-            let agent = match session.any_agent(&agent)? {
-                Named::Agent(agent) => agent,
-                Named::Chat(member) => {
-                    let chat = member.session.id;
-                    session.close_chat(chat)?;
-                    return Ok(CommandOutput {
-                        command: "agent.close",
-                        human: format!(
-                            "Closed chat {}",
-                            session.handles(&[chat.to_string()]).name(chat)
-                        ),
-                        data: json!({"chat": chat}),
-                    });
-                }
-            };
-            let Reply::Closed(agent) = session.call(Operation::Close(agent))? else {
-                return Err(AppError::new("agent.close", "Unexpected close response"));
-            };
-            Ok(CommandOutput {
-                command: "agent.close",
-                human: format!(
-                    "Closed agent {}",
-                    session.handles(&[agent.id.to_string()]).name(agent.id)
-                ),
-                data: json!({"agent": agent}),
-            })
+        AgentCommand::Close { agents, .. } => close(&mut session, &agents),
+    }
+}
+
+/// The status of each of the named agents, once each, in the order given.
+fn statuses(
+    session: &mut Session,
+    handles: &[String],
+    show: ShowArgs,
+) -> Result<CommandOutput, AppError> {
+    let mut named: Vec<Named> = Vec::with_capacity(handles.len());
+    let mut members = None;
+    for handle in handles {
+        let found = session.any_agent_among(handle, &mut members)?;
+        if !named.iter().any(|known| known.id() == found.id()) {
+            named.push(found);
         }
     }
+    let mut stopped = None;
+    let mut read = named
+        .into_iter()
+        .map(|named| status(session, named, show, &mut stopped))
+        .collect::<Result<Vec<_>, _>>()?;
+    if handles.len() == 1 {
+        return Ok(read.pop().expect("the one agent has a status"));
+    }
+    let (human, data): (Vec<_>, Vec<_>) = read
+        .into_iter()
+        .map(|output| (output.human, output.data))
+        .unzip();
+    Ok(CommandOutput {
+        command: "agent.status",
+        human: human.join("\n\n"),
+        data: json!({ "agents": data }),
+    })
+}
+
+/// An agent and its latest run. `stopped` keeps what the daemon says it
+/// stopped, asked for once.
+fn status(
+    session: &mut Session,
+    named: Named,
+    show: ShowArgs,
+    stopped: &mut Option<Option<Vec<AgentLost>>>,
+) -> Result<CommandOutput, AppError> {
+    let agent = match named {
+        Named::Agent(agent) => agent,
+        Named::Chat(member) => return chat_status(session, &member),
+    };
+    let reply = session.call(Operation::Status(agent))?;
+    let mut status = status_reply(reply)?;
+    status.observe_turn(
+        session
+            .summaries()?
+            .iter()
+            .find(|summary| summary.agent.id == agent && summary.run == status.run.id),
+    );
+    let handles = session.handles_about(status.agent.id, Some(status.run.id));
+    let members = session.members(&[status.agent.id]);
+    let member = member_of(&members, status.agent.id);
+    let now = super::sessions::now_ms();
+    let mut human = with_standing(status.lines(false, show, handles, true), member, now);
+    let mut data = status.data();
+    data["timed_out"] = json!(false);
+    standing_json(&mut data, member, now);
+    if status.run.state.is_terminal() {
+        match stopped.get_or_insert_with(|| session.stopped()) {
+            Some(stopped) => {
+                if let Some(lost) = stopped.iter().find(|lost| lost.agent == status.agent.id) {
+                    let own = session
+                        .summaries()?
+                        .iter()
+                        .any(|summary| summary.agent.id == status.agent.id);
+                    let open = member.is_some_and(|member| !member.exited);
+                    let mut line = format!("Stopped: {}", super::format::plain(&lost.why));
+                    if let Some(command) =
+                        go_on(&status.agent, own, open, &super::format::program())
+                    {
+                        line.push_str(&format!("\nGo on with `{command}`"));
+                    }
+                    human = with_second_line(&human, &line);
+                    data["stopped"] = json!(lost.why);
+                }
+            }
+            None => {
+                human = with_second_line(&human, STOPPED_UNKNOWN);
+                data["stopped_unknown"] = json!(true);
+            }
+        }
+    }
+    Ok(CommandOutput {
+        command: "agent.status",
+        data,
+        human,
+    })
 }
 
 /// The status of a conversation no agent record is of, which has no runs: its
@@ -2344,6 +2542,191 @@ fn settings_line(name: &str, applied: &cagents::agent_execution::AppliedSettings
     line
 }
 
+/// What the agents waiting for input ask: the caller's own, or with `all`
+/// every session's agent and chat. One whose requests can't be read here,
+/// such as a terminal's, says why and hides none of the others.
+fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppError> {
+    let waiting: Vec<(AgentId, String)> = if all {
+        session
+            .listing()?
+            .iter()
+            .filter(|member| member.session.relation != Relation::Myself && !member.exited)
+            .filter(|member| member.request.is_some() || member.session.state.waits_on_user())
+            .map(|member| {
+                let agent = member.session.delegation.as_ref().map_or_else(
+                    || AgentId::from_uuid(member.session.id.as_uuid()),
+                    |delegation| delegation.agent,
+                );
+                (agent, super::sessions::format_member_line(member))
+            })
+            .collect()
+    } else {
+        let waiting: Vec<_> = session
+            .summaries()?
+            .iter()
+            .filter(|summary| summary.state == State::Waiting)
+            .map(|summary| (summary.agent.id, summary.agent.name.clone()))
+            .collect();
+        let handles = session.handles(&[]);
+        waiting
+            .into_iter()
+            .map(|(agent, name)| {
+                let name = name.map(|name| format!(" {name}")).unwrap_or_default();
+                (agent, format!("agent {}{name}", handles.name(agent)))
+            })
+            .collect()
+    };
+    let mut asked = Vec::with_capacity(waiting.len());
+    let mut blocks = Vec::with_capacity(waiting.len());
+    for (agent, line) in waiting {
+        let read = session
+            .call(Operation::Requests(agent))
+            .and_then(requests_reply);
+        match read {
+            // Answered since the listing.
+            Ok(requests) if requests.is_empty() => {}
+            Ok(requests) => {
+                let handles = session.handles_about(agent, None);
+                blocks.push(format!(
+                    "{line}\n{}",
+                    requests_lines(agent, &requests, handles)
+                ));
+                asked.push(json!({"agent": agent, "requests": requests}));
+            }
+            Err(error) => {
+                blocks.push(format!("{line}\nCan't be answered here: {}", error.message));
+                asked.push(json!({"agent": agent, "error": error.message}));
+            }
+        }
+    }
+    let human = if !blocks.is_empty() {
+        blocks.join("\n\n")
+    } else if all {
+        "No agent is waiting on anything".into()
+    } else {
+        format!(
+            "None of your agents is waiting on anything\n{}",
+            super::format::hint(&[(
+                format!("{} agent requests --all", super::format::program()),
+                "lists what every session's agents ask",
+            )])
+        )
+    };
+    Ok(CommandOutput {
+        command: "agent.requests",
+        data: json!({ "agents": asked }),
+        human,
+    })
+}
+
+/// Closes the agents and chats `handles` name, or none of them if one names
+/// nothing here; a whole ID is the daemon's to judge. An error names what
+/// closed and what could not be.
+fn close(session: &mut Session, handles: &[String]) -> Result<CommandOutput, AppError> {
+    let mut named: Vec<Named> = Vec::with_capacity(handles.len());
+    let mut members = None;
+    for handle in handles {
+        let found = session.any_agent_among(handle, &mut members)?;
+        if !named.iter().any(|known| known.id() == found.id()) {
+            named.push(found);
+        }
+    }
+    let ids: Vec<_> = named.iter().map(|named| named.id().to_string()).collect();
+    let names = session.handles(&ids);
+    let single = handles.len() == 1;
+    if single && let [Named::Chat(member)] = named.as_slice() {
+        let chat = member.session.id;
+        session.close_chat(chat)?;
+        return Ok(CommandOutput {
+            command: "agent.close",
+            human: format!("Closed chat {}", names.name(chat)),
+            data: json!({"chat": chat}),
+        });
+    }
+    let mut agents: Vec<Agent> = Vec::new();
+    let mut chats: Vec<TerminalId> = Vec::new();
+    let mut failed: Vec<(AgentId, AppError)> = Vec::new();
+    for named in named {
+        let id = named.id();
+        let closed = match named {
+            Named::Chat(member) => session
+                .close_chat(member.session.id)
+                .map(|()| chats.push(member.session.id)),
+            Named::Agent(agent) => session
+                .call(Operation::Close(agent))
+                .and_then(closed_reply)
+                .map(|agent| agents.push(agent)),
+        };
+        if let Err(error) = closed {
+            failed.push((id, error));
+        }
+    }
+    if single {
+        if let Some((_, error)) = failed.pop() {
+            return Err(error);
+        }
+        let agent = agents.pop().expect("the one agent closed or failed");
+        return Ok(CommandOutput {
+            command: "agent.close",
+            human: format!("Closed agent {}", names.name(agent.id)),
+            data: json!({"agent": agent}),
+        });
+    }
+    let closed: Vec<AgentId> = agents
+        .iter()
+        .map(|agent| agent.id)
+        .chain(chats.iter().map(|chat| AgentId::from_uuid(chat.as_uuid())))
+        .collect();
+    if !failed.is_empty() {
+        let mut error = not_closed(names, &closed, failed);
+        if let Some(details) = error.details.as_mut() {
+            details["closed"] = json!(agents);
+            details["chats"] = json!(chats);
+        }
+        return Err(error);
+    }
+    Ok(CommandOutput {
+        command: "agent.close",
+        human: format!("Closed {}", names.list(closed)),
+        data: json!({"agents": agents, "chats": chats}),
+    })
+}
+
+fn closed_reply(reply: Reply) -> Result<Agent, AppError> {
+    match reply {
+        Reply::Closed(agent) => Ok(agent),
+        _ => Err(AppError::new("agent.close", "Unexpected close response")),
+    }
+}
+
+/// The error of a close that some of its agents refused, naming those and the
+/// ones that did close. `failed` is not empty.
+fn not_closed(
+    names: Handles,
+    closed: &[AgentId],
+    mut failed: Vec<(AgentId, AppError)>,
+) -> AppError {
+    let ids: Vec<AgentId> = failed.iter().map(|(agent, _)| *agent).collect();
+    let mut message = format!(
+        "Could not close {}: {}",
+        names.list(ids.iter().copied()),
+        failed
+            .iter()
+            .map(|(_, error)| error.message.trim_end_matches('.'))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    if !closed.is_empty() {
+        message.push_str(&format!(". Closed: {}", names.list(closed.iter().copied())));
+    }
+    let (_, first) = failed.swap_remove(0);
+    AppError {
+        kind: first.kind,
+        message,
+        details: Some(json!({ "failed": ids })),
+    }
+}
+
 /// Closes the caller's agents whose listed interruptions still block work.
 /// An error names the agents that closed and those that could not.
 fn close_interrupted(session: &mut Session) -> Result<CommandOutput, AppError> {
@@ -2354,50 +2737,24 @@ fn close_interrupted(session: &mut Session) -> Result<CommandOutput, AppError> {
         .map(|summary| (summary.agent.id, summary.run))
         .collect();
     let handles = session.handles(&[]);
-    let mut closed: Vec<cagents::agent_execution::Agent> = Vec::with_capacity(interrupted.len());
+    let mut closed: Vec<Agent> = Vec::with_capacity(interrupted.len());
     let mut failed: Vec<(AgentId, AppError)> = Vec::new();
     for (agent, interrupted) in interrupted {
-        match session.call(Operation::CloseInterrupted { agent, interrupted }) {
-            Ok(Reply::Closed(agent)) => closed.push(agent),
-            Ok(_) => failed.push((
-                agent,
-                AppError::new("agent.close", "Unexpected close response"),
-            )),
+        match session
+            .call(Operation::CloseInterrupted { agent, interrupted })
+            .and_then(closed_reply)
+        {
+            Ok(agent) => closed.push(agent),
             Err(error) => failed.push((agent, error)),
         }
     }
     if !failed.is_empty() {
-        let names = |agents: &mut dyn Iterator<Item = AgentId>| {
-            agents
-                .map(|agent| handles.name(agent))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let mut message = format!(
-            "Could not close {}: {}",
-            names(&mut failed.iter().map(|(agent, _)| *agent)),
-            failed
-                .iter()
-                .map(|(_, error)| error.message.trim_end_matches('.'))
-                .collect::<Vec<_>>()
-                .join("; ")
-        );
-        if !closed.is_empty() {
-            message.push_str(&format!(
-                ". Closed: {}",
-                names(&mut closed.iter().map(|agent| agent.id))
-            ));
+        let ids: Vec<_> = closed.iter().map(|agent| agent.id).collect();
+        let mut error = not_closed(handles, &ids, failed);
+        if let Some(details) = error.details.as_mut() {
+            details["closed"] = json!(closed);
         }
-        let failed_ids: Vec<AgentId> = failed.iter().map(|(agent, _)| *agent).collect();
-        let (_, first) = failed.swap_remove(0);
-        return Err(AppError {
-            kind: first.kind,
-            message,
-            details: Some(json!({
-                "closed": closed,
-                "failed": failed_ids,
-            })),
-        });
+        return Err(error);
     }
     let human = match closed.as_slice() {
         [] => "No open agent of yours has an interrupted run".to_owned(),
@@ -2405,11 +2762,7 @@ fn close_interrupted(session: &mut Session) -> Result<CommandOutput, AppError> {
             "Closed {} interrupted agent{}: {}",
             agents.len(),
             if agents.len() == 1 { "" } else { "s" },
-            agents
-                .iter()
-                .map(|agent| handles.name(agent.id))
-                .collect::<Vec<_>>()
-                .join(", ")
+            handles.list(agents.iter().map(|agent| agent.id))
         ),
     };
     Ok(CommandOutput {
@@ -2491,7 +2844,7 @@ fn limit_message(
         .any(|holder| holder.state == State::Interrupted)
     {
         text.push_str(&format!(
-            " Use `{program} agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `{program} agent send AGENT --acknowledge-interrupted RUN PROMPT`."
+            " Use `{program} agent close --interrupted` to close your interrupted agents, or go on with one, in the slot it holds, with `{program} agent send AGENT PROMPT`."
         ));
     }
     text
@@ -2725,6 +3078,16 @@ fn acceptance(
         accepted.agent.spec.provider,
         accepted.run.state,
     );
+    if matches!(
+        start,
+        Some(cagents::agent_execution::Start::Queued { behind: Some(_) })
+    ) && !interrupts
+    {
+        steps.push((
+            format!("{program} send {} MESSAGE", handles.name(accepted.agent.id)),
+            "messages it, usually read during its turn",
+        ));
+    }
     if interrupts && !accepted.run.state.is_terminal() {
         steps.push((
             format!("{program} agent wait {}", accepted.run.id),

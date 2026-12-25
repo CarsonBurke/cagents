@@ -237,7 +237,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         }
         Message::Repository(action) => !action.allowed_while_modal(),
         Message::TerminalFind(action) => !matches!(action, terminal_ui::Action::ConfirmPaste(..) | terminal_ui::Action::Focus(..) | terminal_ui::Action::CloseContext(..) | terminal_ui::Action::DismissContext(..) | terminal_ui::Action::Refresh(..)),
-        Message::ChatUi(action) => !action.allowed_while_modal(),
+        Message::ChatUi(action) => action.is_from_reader(),
         // The pointer's coming and going is reported whatever is open, so a
         // hover or a hold it ended does not outlast the dialog.
         Message::ChromeUi(action) => !matches!(
@@ -375,7 +375,6 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
         || matches!(
             message,
             Message::KeyEvent { .. }
-                | Message::Viewport { .. }
                 | Message::WindowCloseRequested(_)
                 | Message::CancelTransientWorkClose
                 | Message::CloseWithoutSaving
@@ -450,6 +449,9 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::CandidatesSelection(_)
         )
         || matches!(message, Message::MergePullRequest(action) if !action.is_answer())
+        // The strip reports its width on every frame until it is kept.
+        || matches!(message, Message::Viewport { event, .. }
+            if !matches!(event, WorkspaceViewportEvent::Resized(_)))
 }
 
 pub(super) fn focused_save_in_flight(
@@ -589,8 +591,11 @@ pub(super) fn defers_repository_reconciliation(message: &Message) -> bool {
 pub(super) fn shares_projection(message: &Message) -> bool {
     matches!(
         message,
-        Message::ChatUi(chat_ui::Action::Ready(..) | chat_ui::Action::LimitWaitRead(..))
-            | Message::GitUi(_)
+        Message::ChatUi(
+            chat_ui::Action::Ready(..)
+                | chat_ui::Action::LimitWaitRead(..)
+                | chat_ui::Action::WaitingWorkRead(..),
+        ) | Message::GitUi(_)
             | Message::RepositoryLoaded {
                 open_cards: false,
                 ..

@@ -8,7 +8,7 @@ pub(super) mod saved_conversation;
 pub(in crate::host) use admission::Selection;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
-pub(in crate::host) use limits::{Cause, HeldRun};
+pub(in crate::host) use limits::{Cause, CutRun, HeldRun};
 
 use super::super::chat::{CodexListenerRoots, replays};
 use super::{Registry, repository_key};
@@ -4714,9 +4714,9 @@ enum Settler {
     /// its provider never reported starting, so the prompt is not sent
     /// again.
     Lost { requeue: bool },
-    /// The person closed the agent or what it was in, or paused its automation,
-    /// while the run waited to go on, as its diagnostic says. That ended it,
-    /// whatever it waited for.
+    /// The person closed the agent or what it was in, paused its automation or
+    /// dropped the run from the agent's queue, while the run waited to go on,
+    /// as its diagnostic says. That ended it, whatever it waited for.
     PutAway,
 }
 

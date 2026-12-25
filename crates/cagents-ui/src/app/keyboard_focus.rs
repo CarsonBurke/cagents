@@ -1958,14 +1958,7 @@ impl Cagents {
                     keyboard::Event::KeyPressed { physical_key, .. } => Some(physical_key),
                     _ => None,
                 };
-                let task = if self.dialogs.pull_request.is_some() {
-                    self.pull_request_dictation_toggle(held)
-                } else if self.workspace_inputs_blocked() {
-                    Task::none()
-                } else {
-                    self.dictate_focused(held)
-                };
-                (task, Projection::Full)
+                (self.dictate_focused(held), Projection::Full)
             }
             Some(
                 command @ (workspace_widget::GlobalShortcut::CommandPalette
