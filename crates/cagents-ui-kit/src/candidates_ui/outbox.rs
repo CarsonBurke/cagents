@@ -194,6 +194,11 @@ impl State {
         self.outbox.comments.retain(|comment| comment.id != id);
     }
 
+    /// Whether any comment isn't known to have arrived.
+    pub fn keeps_comments(&self) -> bool {
+        !self.outbox.comments.is_empty()
+    }
+
     /// The comments not known to have arrived, for the window to save.
     pub fn unsent_comments(&self) -> Vec<SentComment> {
         self.outbox.comments.clone()

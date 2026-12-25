@@ -852,6 +852,11 @@ pub enum Message {
         card: CardId,
         action: pull_request_review::Action,
     },
+    /// What came of a comment sent to the agent that made a pull request.
+    CommentAnswered {
+        comment: uuid::Uuid,
+        result: Result<(), crate::candidates::CommentOutcome>,
+    },
     /// Whose work the pull request an agent is asked about on `card` is, the
     /// session that has it now first.
     AgentAsked {

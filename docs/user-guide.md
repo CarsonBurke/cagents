@@ -579,7 +579,8 @@ its number, such as `#123`, and choose **Open #123**. **Alt+PageDown** and
 filtered, from anywhere in the pane. Going back to the list returns to the row
 of the one that was open. One opened from [Candidates](#candidates) goes on to
 the next one listed there instead, whichever project it is in, and Candidates
-keeps its order meanwhile.
+keeps its order meanwhile. There, `Enter` sends what you write to the agent that
+made it.
 
 A pull request opens on its description. Its start is shown whole, and so is a
 section of a few lines of text. A longer one is a single line, the heading and the first
@@ -1331,15 +1332,29 @@ pull request anywhere in cagents, makes its title regular. To do that without
 opening it, select it and press **Mark as read**.
 
 `↑` and `↓` move through the list, `Page Up` and `Page Down` by a screenful, and
-`Enter` opens a row: its pull request, or its worktree when it has none. A pull
-request opened with `Enter` leaves the keyboard on its row while the list is in
-view beside it, so `↓` and `Enter` go on to the next. From the pull request
-itself, such as after a comment, `Alt+PageDown` opens the next one listed and
-`Alt+PageUp` the previous. `Space` selects the row, holding `Shift` selects as
-you move, and `Ctrl+A` selects every row listed. With the mouse, press the mark
-at a row's left edge, or hold `Ctrl` or `Shift` and click. What can be done with
-the selected rows is in a bar under the list. Rows you select stay selected when
-a filter hides them, but are left alone until they are listed again. Rows keep
+`Enter` opens a row: its pull request, or its worktree when it has none.
+
+A pull request opened from here shows its description with the pictures, then
+the files it changes; press one for its diff. The box beneath has the keyboard.
+Write what should change and press `Enter`: it goes to the agent that made the
+pull request, whose chat is reopened if it had stopped, and the next one opens.
+`Enter` in an empty box only goes on, and `↓` and `↑` there open the next and
+the previous one. `Page Down` and `Page Up` scroll the description, `Alt+S`
+marks the pull request for stewarding, and `Escape` goes back to the list.
+**Comment on GitHub** posts what you wrote there instead. Where Enter starts a
+new line in chats, it does here once something is written, and `Ctrl+Enter`
+sends.
+
+Until your comment has reached its agent, the row says how it stands. One that
+wasn't sent is back in the box when you open the pull request again. One that
+may have arrived is shown above the box, and goes back in only if you ask, so
+that the agent isn't told twice.
+
+In the list, `Space` selects the row, holding `Shift` selects as you move, and
+`Ctrl+A` selects every row listed. With the mouse, press the mark at a row's
+left edge, or hold `Ctrl` or `Shift` and click. What can be done with the
+selected rows is in a bar under the list. Rows you select stay selected when a
+filter hides them, but are left alone until they are listed again. Rows keep
 their places while you go through them, and are put in order when you come back
 to the view.
 

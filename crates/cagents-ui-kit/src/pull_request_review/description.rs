@@ -257,6 +257,14 @@ impl State {
             .into()
     }
 
+    pub(super) fn turn_description_page(&self, forward: bool) -> ActionTask {
+        self.description
+            .as_ref()
+            .map_or_else(ActionTask::none, |shown| {
+                crate::ui_controls::keyboard_scroll::turn_page(shown.scroll.clone(), forward)
+            })
+    }
+
     /// The files the pull request changes, each opening its diff.
     fn changed_files(&self) -> Option<Element<'_, Action>> {
         let more = self.files.len().saturating_sub(MOST_FILES);

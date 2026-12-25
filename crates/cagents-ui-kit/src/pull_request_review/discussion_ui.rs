@@ -65,6 +65,10 @@ pub enum Action {
     GoOn {
         forward: bool,
     },
+    /// Turns the page of the description above the box.
+    TurnPage {
+        forward: bool,
+    },
     /// Gives the keyboard back to that list.
     BackToList,
     /// Marks the pull request for stewarding, or takes it off the queue.
@@ -1281,6 +1285,7 @@ impl State {
                     }));
                 }
             }
+            Action::TurnPage { forward } => return self.turn_description_page(forward),
             action @ (Action::Send
             | Action::GoOn { .. }
             | Action::BackToList

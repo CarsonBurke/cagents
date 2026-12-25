@@ -36,6 +36,48 @@ pub fn keyboard_scroll<'a, Message: 'a>(
     })
 }
 
+/// Turns the page of the scrollable `id` forward or back, for keys that belong
+/// to something else, such as a text field beneath it.
+pub fn turn_page<Message: Send + 'static>(id: Id, forward: bool) -> cosmic::iced::Task<Message> {
+    cosmic::iced::advanced::widget::operate(TurnPage { id, forward }).discard()
+}
+
+struct TurnPage {
+    id: Id,
+    forward: bool,
+}
+
+impl Operation for TurnPage {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        content: Rectangle,
+        _translation: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        if id == Some(&self.id) {
+            let page = page_step(bounds.height);
+            let y = if self.forward { page } else { -page };
+            state.scroll_by(
+                operation::scrollable::AbsoluteOffset { x: 0.0, y },
+                bounds,
+                content,
+            );
+        }
+    }
+}
+
+/// How far a page turns in a view `height` tall. It keeps a line of what was
+/// on screen, so the reader does not lose their place across the turn.
+fn page_step(height: f32) -> f32 {
+    (height - LINE_STEP).max(LINE_STEP)
+}
+
 struct KeyboardScroll<'a, Message> {
     content: Element<'a, Message>,
     id: Id,
@@ -142,9 +184,7 @@ impl Operation for Scroll {
             // Nothing to see across: the key stays the application's.
             Motion::Across(_) if content.width <= bounds.width => return,
             Motion::Across(lines) => by(lines * LINE_STEP, 0.0),
-            // A page keeps a line of what was on screen, so the reader
-            // does not lose their place across the turn.
-            Motion::Pages(pages) => by(0.0, pages * (bounds.height - LINE_STEP).max(LINE_STEP)),
+            Motion::Pages(pages) => by(0.0, pages * page_step(bounds.height)),
             Motion::Start => {
                 state.scroll_to(operation::scrollable::AbsoluteOffset {
                     x: None,

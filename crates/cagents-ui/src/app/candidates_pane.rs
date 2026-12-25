@@ -508,13 +508,7 @@ impl Cagents {
         if let Some(Destination::PullRequest { number, .. }) = destination
             && let Some(project) = self.reviewed_here(&card.project, number)
         {
-            // Opened with a key, a pull request leaves the keyboard on its
-            // row, so the next one is an arrow away.
-            let list = self
-                .workspace
-                .focused()
-                .filter(|list| self.candidates_row_for_keys(*list).is_some());
-            return self.review_candidate(list, project, card, number);
+            return self.review_candidate(project, card, number);
         }
         match destination {
             Some(destination) => {
@@ -533,22 +527,23 @@ impl Cagents {
             .filter(|project| self.reviews_pull_request(*project, number))
     }
 
-    /// Reviews a row's pull request, with the keyboard staying in `list` if
-    /// given, and has steps from it go through the candidates.
+    /// Reviews a row's pull request, with the keyboard in the box that answers
+    /// it, and has steps from it go through the candidates.
     fn review_candidate(
         &mut self,
-        list: Option<CardId>,
         project: ProjectId,
         card: CardRef,
         number: u64,
     ) -> Task<Message> {
-        let opened = self.review_pull_request_from(list, project, number, false);
+        let opened = self.review_pull_request(project, number, false);
         // It stays on another whose comment is being sent.
         if let Some(pane) = self.pull_requests_card(&card.project)
             && let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&pane)
             && pane.review.is_on(number)
         {
             pane.from_candidates = Some(number);
+            // The pane's focus finds a box that is there already.
+            pane.focus_answer = pane.review.answer_id().is_none();
             self.candidates_ui.go_on_from(card);
         }
         opened
@@ -584,7 +579,7 @@ impl Cagents {
                 format!("Pull request #{number} can’t be opened yet. {why}")
             }
             Some((project, card, number)) => {
-                return Some(self.review_candidate(None, project, card, number));
+                return Some(self.review_candidate(project, card, number));
             }
             None if forward && self.candidates_ui.folds_pull_requests() => {
                 "That’s the last pull request in Candidates, but for the older ones folded away."

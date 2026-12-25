@@ -15,6 +15,7 @@ mod browser_menu;
 #[cfg(target_os = "linux")]
 mod browser_view;
 mod browser_window;
+mod candidate_comments;
 mod candidates_pane;
 mod card_index;
 #[cfg(test)]

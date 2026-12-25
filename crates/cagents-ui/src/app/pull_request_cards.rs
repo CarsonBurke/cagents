@@ -437,6 +437,9 @@ impl Cagents {
         if let Some(ask) = applied.ask_agent {
             tasks.push(self.ask_agent_about(card, ask));
         }
+        if let Some(triage) = applied.triage {
+            tasks.push(self.triage_candidate(card, triage));
+        }
         if let Some(said) = applied.refused {
             self.status = Some(TransientNotice::warning(Raised::Asked, said));
         }
@@ -483,6 +486,7 @@ impl Cagents {
         self.cancel_stale_pr_creations();
         tasks.push(self.complete_closed_projects());
         tasks.push(self.pull_request_read(card));
+        tasks.push(self.settle_candidate(card));
         Task::batch(tasks)
     }
 
@@ -771,6 +775,7 @@ fn attends(action: &pull_request_review::Action) -> bool {
                     | Discussion::Finished { .. }
                     | Discussion::Reanchored { .. }
                     | Discussion::HandedOver(_)
+                    | Discussion::PutBack { comment: None, .. }
             );
         }
         _ => {}
@@ -1022,7 +1027,9 @@ mod tests {
     /// there, until the pane's own list is gone back to.
     #[test]
     fn a_step_goes_through_the_candidates_a_pull_request_was_opened_from() {
+        use crate::pull_request_review::discussion_ui::Action as Discussion;
         use crate::work::{Board, Column, Item, ItemKey, PullRequestState};
+        use iced::widget::text_editor;
         // GitHub's last answer didn't have 9, which is listed all the same.
         let (mut app, _) = pull_request_test_app(&[8, 7, 5]);
         app.settings.candidates_enabled = true;
@@ -1139,6 +1146,49 @@ mod tests {
         let last = "That’s the last pull request in Candidates.";
         assert_eq!(step(&mut app, true), (Some(7), Some(last.into())));
         assert_eq!(step(&mut app, false), (Some(9), None));
+
+        // So does Enter in the box beneath, once with what was written there
+        // on its way to an agent. It comes back if it didn't arrive.
+        let answer = |app: &mut Cagents, action| {
+            let action = Action::Discussion(action);
+            drop(app.update(Message::PullRequestReview { card, action }));
+        };
+        let load = |app: &mut Cagents, number| {
+            let mut loaded = review::loaded(Vec::new(), Vec::new());
+            loaded.pull_request = review::pull_request(number);
+            loaded.range.number = number;
+            let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
+                panic!("a pull request pane");
+            };
+            review::finish_load(&mut open.review, loaded);
+        };
+        assert_eq!(step(&mut app, false), (Some(5), None));
+        load(&mut app, 5);
+        answer(&mut app, Discussion::Send);
+        assert_eq!(shown(&app), Some(9));
+        assert!(app.candidates_ui.unsent_comments().is_empty());
+
+        assert_eq!(step(&mut app, false), (Some(5), None));
+        load(&mut app, 5);
+        let written = text_editor::Edit::Paste(Arc::new("Split this".to_owned()));
+        let written = text_editor::Action::Edit(written);
+        answer(&mut app, Discussion::CommentBox(written));
+        answer(&mut app, Discussion::Send);
+        assert_eq!(shown(&app), Some(9));
+        let sent = app.candidates_ui.unsent_comments();
+        assert_eq!(sent[0].text, "Split this");
+        drop(app.update(Message::CommentAnswered {
+            comment: sent[0].id,
+            result: Err(crate::candidates::CommentOutcome::NotSent(
+                "No agent.".into(),
+            )),
+        }));
+        assert_eq!(step(&mut app, false), (Some(5), None));
+        load(&mut app, 5);
+        answer(&mut app, Discussion::TurnPage { forward: true });
+        assert_eq!(pane(&app, card).review.answer_text(), "Split this");
+        assert_eq!(app.candidates_ui.unsent_comments().len(), 1);
+        assert_eq!(step(&mut app, true), (Some(9), None));
 
         // Back in the pane's own list, the next is that list's.
         let mut send = |action| drop(app.update(Message::PullRequestReview { card, action }));

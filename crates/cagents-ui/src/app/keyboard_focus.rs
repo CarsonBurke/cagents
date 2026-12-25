@@ -1473,6 +1473,13 @@ impl Cagents {
             {
                 repository_widget::find_focus_id(card)
             }
+            // One of the candidates is answered, or passed over, from the box
+            // beneath its description.
+            Some(CardRuntime::PullRequests(pane)) if pane.from_candidates.is_some() => pane
+                .review
+                .answer_id()
+                .cloned()
+                .unwrap_or_else(|| self.card_header_widget_id(card)),
             // A page that waits on a dialog takes no typing, and its dialog
             // the keys that answer it. A PDF shown in its place scrolls.
             #[cfg(target_os = "linux")]

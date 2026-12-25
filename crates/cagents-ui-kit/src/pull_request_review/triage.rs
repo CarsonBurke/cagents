@@ -224,6 +224,9 @@ fn pressed(press: &KeyPress, enter_sends: bool, blank: bool) -> Option<Discussio
         Key::Named(Named::Enter) if plain && blank => Some(Discussion::GoOn { forward: true }),
         Key::Named(Named::ArrowDown) if plain && blank => Some(Discussion::GoOn { forward: true }),
         Key::Named(Named::ArrowUp) if plain && blank => Some(Discussion::GoOn { forward: false }),
+        // The box is a few lines tall; what there is to read is above it.
+        Key::Named(Named::PageDown) if plain => Some(Discussion::TurnPage { forward: true }),
+        Key::Named(Named::PageUp) if plain => Some(Discussion::TurnPage { forward: false }),
         Key::Named(Named::Escape) if plain => Some(Discussion::BackToList),
         _ if modifiers == Modifiers::ALT
             && latin_key(&press.key, press.physical_key) == Some('s') =>
@@ -328,6 +331,10 @@ mod tests {
         ));
         assert!(pressed(&down, true, false).is_none());
         assert!(pressed(&key(Named::ArrowDown, none, false), true, true).is_none());
+        assert!(matches!(
+            pressed(&key(Named::PageDown, none, true), true, false),
+            Some(Discussion::TurnPage { forward: true })
+        ));
         let enter = key(Named::Enter, none, true);
         assert!(matches!(
             pressed(&enter, true, false),

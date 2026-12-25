@@ -168,7 +168,9 @@ impl Cagents {
             } else {
                 (None, width - panel_width)
             };
-            main.push(review.description_page(above, page_width).map(in_review));
+            let answering = self.answering(pane);
+            let page = review.description_page(above, page_width, answering, collapsed);
+            main.push(page.map(in_review));
         } else if review.selected().is_some() {
             main.push(
                 repository_widget::view_with_review(
