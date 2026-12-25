@@ -6554,6 +6554,7 @@ fn a_search_reads_the_whole_of_a_saved_conversation() {
     use crate::chat::find::{Earlier, Request, Start};
     struct Saved {
         pages: Vec<Vec<Item>>,
+        put_off: Arc<std::sync::atomic::AtomicUsize>,
     }
     impl Saved {
         fn page(&mut self) -> Event {
@@ -6574,6 +6575,11 @@ fn a_search_reads_the_whole_of_a_saved_conversation() {
         fn command(&mut self, command: Command) -> Result<Step, String> {
             assert_eq!(command, Command::LoadEarlier);
             self.initialize()
+        }
+        // It reads on only for someone who asks.
+        fn fill_earlier(&mut self) -> Result<Option<Step>, String> {
+            self.put_off.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
         }
         fn receive(&mut self, _: Value) -> Result<Step, String> {
             Err("A saved conversation has no provider".into())
@@ -6599,13 +6605,21 @@ fn a_search_reads_the_whole_of_a_saved_conversation() {
     };
     let mut first = page("first");
     first[0] = text("said", "the shed is tidy");
+    let put_off = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut adapter: Box<dyn Adapter> = Box::new(Saved {
-        pages: vec![first, page("second"), page("last")],
+        pages: vec![
+            first,
+            page("second"),
+            vec![text("newest", "something else")],
+        ],
+        put_off: Arc::clone(&put_off),
     });
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
     handle.set_visible(true);
+    // The window has room, and that alone doesn't have the rest read.
+    until(&handle, |_| put_off.load(Ordering::SeqCst) == 1);
 
     let mut from = Start::Newest;
     let deadline = Instant::now() + Duration::from_secs(60);

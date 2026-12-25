@@ -1815,17 +1815,29 @@ impl Actor {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .history_loading
-            || !self.store.lock().unwrap_or_else(|p| p.into_inner()).fill()
         {
             return Ok(());
         }
-        match self.adapter.fill_earlier() {
-            // It waits until someone pages back.
+        let asked = {
+            let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+            let asked = store.fill_is_asked_for();
+            if !store.fill() {
+                return Ok(());
+            }
+            asked
+        };
+        let page = if asked {
+            // However much has to be read for it.
+            self.adapter.command(Command::LoadEarlier).map(Some)
+        } else {
+            self.adapter.fill_earlier()
+        };
+        match page {
             Ok(None) => {
                 self.store
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .history_failed();
+                    .history_put_off();
                 Ok(())
             }
             Ok(Some(step)) => {
