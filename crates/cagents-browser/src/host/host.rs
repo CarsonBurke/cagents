@@ -1112,6 +1112,9 @@ pub fn handle(request: Option<Request>) {
             let clipboard_key = pressed
                 .then(|| clipboard_key(&translated.events, modifiers))
                 .flatten();
+            if refused_cut(clipboard_key, driven(pane)) {
+                return;
+            }
             let settling = pressed
                 && with_host(|host| {
                     let state = host.panes.get_mut(&pane)?;
@@ -1680,6 +1683,12 @@ fn clipboard_key(
         _ => return None,
     };
     Some((command, false))
+}
+
+/// Whether a clipboard key is a cut in a page an agent drives. The clipboard
+/// takes nothing from such a page, so the text cut would be lost.
+fn refused_cut(key: Option<(ClipboardKey, bool)>, driven: bool) -> bool {
+    driven && matches!(key, Some((ClipboardKey::Cut, _)))
 }
 
 /// Whether a key press is a modifier's, which moves no focus.
@@ -5630,6 +5639,42 @@ mod tests {
         assert_eq!(after("frame", false), None);
         assert_eq!(after("page", true), None);
         assert_eq!(after("other", false), menu(3), "another frame's leaves it");
+    }
+
+    #[test]
+    fn a_driven_pane_keeps_the_text_a_cut_key_would_take() {
+        let control = wire::Modifiers {
+            control: true,
+            ..wire::Modifiers::default()
+        };
+        let shift = wire::Modifiers {
+            shift: true,
+            ..wire::Modifiers::default()
+        };
+        let none = wire::Modifiers::default();
+        for (key, code, modifiers, cuts) in [
+            ("x", "KeyX", control, true),
+            ("Delete", "Delete", shift, true),
+            ("Cut", "Cut", none, true),
+            ("c", "KeyC", control, false),
+            ("v", "KeyV", control, false),
+            ("x", "KeyX", none, false),
+            ("Delete", "Delete", none, false),
+        ] {
+            let events = keys::translate(
+                true,
+                key,
+                code,
+                wire::KeyLocation::Standard,
+                modifiers,
+                false,
+                false,
+            )
+            .events;
+            let pressed = clipboard_key(&events, modifiers);
+            assert_eq!(refused_cut(pressed, true), cuts, "{key} {modifiers:?}");
+            assert!(!refused_cut(pressed, false), "the person's own page");
+        }
     }
 
     #[test]
