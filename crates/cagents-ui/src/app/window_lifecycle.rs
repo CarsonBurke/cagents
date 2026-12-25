@@ -1299,6 +1299,7 @@ impl Cagents {
         device_placement: Option<device_ui::SwitchPlacement>,
     ) -> Task<Message> {
         self.window_exit.window_close_save = None;
+        self.succession.closes();
         self.resolve_notice(NoticeKey::WindowCloseSave);
         if let Err(error) = crate::performance::chat_stage::flush() {
             tracing::warn!(target: "cagents::chat_stage", error_code = ?error.raw_os_error(),

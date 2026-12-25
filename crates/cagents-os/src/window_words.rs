@@ -196,16 +196,12 @@ impl Speaker {
             .turn
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        send_with_fds_until(
-            &self.socket,
-            &bytes,
-            descriptors,
-            Instant::now() + PATIENCE,
+        send_with_fds_until(&self.socket, &bytes, descriptors, Instant::now() + PATIENCE).map_err(
+            |error| {
+                self.hang_up();
+                io::Error::other(error)
+            },
         )
-        .map_err(|error| {
-            self.hang_up();
-            io::Error::other(error)
-        })
     }
 
     /// This end of the conversation, for another process to go on with. What a

@@ -76,12 +76,18 @@ pub fn watch(words: UnixStream, again: &Program, tried: Option<u32>) {
             Heard::End => break,
         }
     }
-    let mut command = crate::control::window_program(again);
-    tell_tried(&mut command, tried);
-    match command.spawn() {
-        Ok(_) => tracing::warn!("a window's new program ended at once, so the one before it runs"),
+    match start_again(again, tried) {
+        Ok(()) => tracing::warn!("a window's new program ended at once, so the one before it runs"),
         Err(error) => tracing::error!(%error, "could not start a window's program again"),
     }
+}
+
+/// Starts `program` for a window that no program has any more. It doesn't try
+/// to follow the service's run `tried` once more, see [`TRIED`].
+pub fn start_again(program: &Program, tried: Option<u32>) -> io::Result<()> {
+    let mut command = crate::control::window_program(program);
+    tell_tried(&mut command, tried);
+    command.spawn().map(drop)
 }
 
 fn tell_tried(command: &mut Command, run: Option<u32>) {
@@ -454,12 +460,13 @@ mod tests {
         window.leaves();
     }
 
-    /// The window hears nothing of a program that is never ready, and works
-    /// on.
+    /// The window hears no more of a program that is never ready than that
+    /// nothing comes of it.
     #[test]
     fn a_program_that_is_never_ready_changes_nothing() {
         for part in ["cant", "dies"] {
             let mut window = Window::asks_for(part);
+            assert_eq!(window.hears(), Word::Stay, "{part}");
             window
                 .speaker
                 .say(Word::Replace(Program {
@@ -467,6 +474,7 @@ mod tests {
                     arguments: Vec::new(),
                 }))
                 .unwrap();
+            assert_eq!(window.hears(), Word::Stay);
             window
                 .speaker
                 .say(Word::Replace(next("takes over")))

@@ -71,6 +71,29 @@ pub struct WindowNow {
     pub focused: bool,
 }
 
+impl WindowNow {
+    /// `settings` for a window that is to look like this one from its first
+    /// picture on. Its place, which Wayland says nothing of, is in the view it
+    /// saved.
+    pub(super) fn placed(&self, settings: window::Settings) -> window::Settings {
+        let frame = WindowFrame {
+            width: self.width,
+            height: self.height,
+            ..WindowFrame::default()
+        };
+        // Filling its screen, it goes back to the size it had before.
+        let size = (!self.maximized && !self.fullscreen)
+            .then(|| frame.size())
+            .flatten();
+        window::Settings {
+            size: size.unwrap_or(settings.size),
+            maximized: self.maximized,
+            fullscreen: self.fullscreen,
+            ..settings
+        }
+    }
+}
+
 impl Cagents {
     /// The window as it is, for the process that takes its place.
     pub fn window_now(&self) -> WindowNow {

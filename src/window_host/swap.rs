@@ -125,12 +125,12 @@ impl Swap {
             }
             (Stage::Preparing, Event::New(Word::Ready)) => self.let_go(now),
             (Stage::Held, Event::Time) if !held || late => self.let_go(now),
-            (Stage::Preparing | Stage::Held, Event::New(Word::Cant(why))) => self.untouched(&why),
+            (Stage::Preparing | Stage::Held, Event::New(Word::Cant(why))) => self.failed(&why),
             (Stage::Preparing | Stage::Held, Event::NewEnded) => {
-                self.untouched("the new program ended before it was ready")
+                self.failed("the new program ended before it was ready")
             }
             (Stage::Preparing, Event::Time) if late => {
-                self.untouched("the new program was not ready in time")
+                self.failed("the new program was not ready in time")
             }
 
             (Stage::LettingGo, Event::Old(Word::Gone(facts))) => {
@@ -196,6 +196,14 @@ impl Swap {
     fn untouched(&mut self, why: &str) -> Vec<Act> {
         let mut acts = vec![Act::EndNew];
         acts.extend(self.over(Outcome::Untouched(why.to_owned())));
+        acts
+    }
+
+    /// The old program hears that nothing comes of what it asked for, so that
+    /// another window can have its turn.
+    fn failed(&mut self, why: &str) -> Vec<Act> {
+        let mut acts = self.untouched(why);
+        acts.insert(1, Act::TellOld(Word::Stay));
         acts
     }
 
@@ -308,7 +316,10 @@ mod tests {
             (Event::New(Word::Cant("No disk".into())), "No disk"),
         ] {
             let mut host = Host::preparing();
-            assert_eq!(host.sees(event), [Act::EndNew, untouched(why)]);
+            assert_eq!(
+                host.sees(event),
+                [Act::EndNew, Act::TellOld(Word::Stay), untouched(why)]
+            );
             assert!(host.swap.idle());
         }
         let mut host = Host::preparing();
@@ -317,6 +328,7 @@ mod tests {
             host.after(PREPARE / 2),
             [
                 Act::EndNew,
+                Act::TellOld(Word::Stay),
                 untouched("the new program was not ready in time")
             ]
         );

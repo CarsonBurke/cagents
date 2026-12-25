@@ -398,6 +398,7 @@ impl Cagents {
             }
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),
+            Message::Succession(event) => self.update_succession(event),
             Message::Start(action) => self.update_start(action),
             Message::QuickChat(action) => {
                 if action.stays_in_box() {
@@ -1363,6 +1364,7 @@ impl Cagents {
                 // Read the daemon's receipts for closes left by the previous
                 // window and restore any notices it had already received.
                 let report = Task::batch([
+                    self.begin_succession(),
                     self.begin_startup_gate(),
                     self.resume_stopping_chats(),
                     self.release_owed_terminals(),
