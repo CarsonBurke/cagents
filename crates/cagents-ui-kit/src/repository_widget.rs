@@ -1671,20 +1671,22 @@ impl DiskProblem {
         let name = file_name(&document.path);
         match self {
             Self::Deleted => format!(
-                "{name} was deleted or moved. Your text is kept here; saving creates the file again."
+                "{name} was deleted or moved. Your text is kept here until you close it or open another file; saving creates the file again."
             ),
             Self::Unreadable { .. } => {
-                format!("{name} can't be read right now. Your text is kept here.")
+                format!(
+                    "{name} can't be read right now. Your text is kept here until you close it or open another file."
+                )
             }
             Self::Relinked { .. } => {
                 format!(
-                    "{name} no longer leads to this file. Your text is kept here; saving writes it to {}.",
+                    "{name} no longer leads to this file. Your text is kept here until you close it or open another file; saving writes it to {}.",
                     document.source.display()
                 )
             }
             Self::NotText { .. } => {
                 format!(
-                    "{name} changed on disk and no longer opens as text. Your text is kept here."
+                    "{name} changed on disk and no longer opens as text. Your text is kept here until you close it or open another file."
                 )
             }
         }

@@ -3376,7 +3376,10 @@ fn failed_or_noneditable_reload_keeps_unsaved_text_selection_and_history() {
         assert!(document.dirty);
         assert!(document.history.can_undo() && !document.history.can_redo());
         let detail = runtime.save_error().unwrap();
-        assert!(detail.contains("Your text is kept here"), "{detail}");
+        assert!(
+            detail.contains("Your text is kept here until you close it or open another file"),
+            "{detail}"
+        );
         let problem = document.disk_problem.as_ref().unwrap();
         let expected = match replacement {
             "deleted" => {
