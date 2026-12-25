@@ -1150,6 +1150,119 @@ fn invalid_byte_branch_removal_is_disabled_without_affecting_literal_branch() {
     );
 }
 
+#[test]
+fn fetch_scope_fetches_remotes_and_refreshes_next_fresh_board() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path());
+    let upstream = root.path().join("upstream.git");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            fixture.repository.to_str().unwrap(),
+            upstream.to_str().unwrap(),
+        ],
+    );
+    git(
+        &fixture.repository,
+        &["remote", "add", "origin", upstream.to_str().unwrap()],
+    );
+    git(&fixture.repository, &["fetch", "--quiet", "origin"]);
+    git(
+        &fixture.repository,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+
+    let handle = fixture.service.handle();
+    let scope = Scope::Project(fixture.repository.clone());
+    let before = handle.board(&fixture.host, &scope, true).unwrap();
+    assert_eq!(
+        Handle::card(&before, "landed")
+            .unwrap()
+            .comparison
+            .as_ref()
+            .unwrap()
+            .behind,
+        0
+    );
+
+    let pusher = root.path().join("pusher");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "--quiet",
+            upstream.to_str().unwrap(),
+            pusher.to_str().unwrap(),
+        ],
+    );
+    git(
+        &pusher,
+        &["commit", "-q", "--allow-empty", "-m", "upstream commit"],
+    );
+    let upstream_head = git(&pusher, &["rev-parse", "HEAD"]);
+    git(&pusher, &["push", "--quiet", "origin", "main"]);
+
+    handle.fetch_scope(&fixture.host, &scope).unwrap();
+    assert_eq!(
+        git(
+            &fixture.repository,
+            &["rev-parse", "refs/remotes/origin/main"]
+        ),
+        upstream_head
+    );
+    // Even immediately after the earlier fresh board, the post-fetch fresh
+    // board must re-scan so the newly fetched remote ref is reflected.
+    let after = handle.board(&fixture.host, &scope, true).unwrap();
+    assert_eq!(
+        Handle::card(&after, "landed")
+            .unwrap()
+            .comparison
+            .as_ref()
+            .unwrap()
+            .behind,
+        1
+    );
+
+    // Bare repositories must remain fetchable even when safe.bareRepository=explicit.
+    {
+        use crate::process::ProcessExecutor;
+        let bare_fetch = branch::git_command(&upstream)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "safe.bareRepository")
+            .env("GIT_CONFIG_VALUE_0", "explicit")
+            .args([
+                "fetch",
+                "--all",
+                "--no-tags",
+                "--quiet",
+                "--no-auto-maintenance",
+            ]);
+        crate::process::SystemProcessExecutor
+            .execute(&bare_fetch, &CancellationToken::new())
+            .and_then(|output| output.require_success(&bare_fetch.program))
+            .unwrap();
+    }
+
+    git(
+        &fixture.repository,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            root.path().join("missing.git").to_str().unwrap(),
+        ],
+    );
+    let error = handle.fetch_scope(&fixture.host, &scope).unwrap_err();
+    assert!(error.starts_with("Fetching failed:"), "{error}");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn unverified_removal_preserves_the_checkout_and_draft_without_creating_a_snapshot() {

@@ -1990,6 +1990,7 @@ impl Application for Cagents {
             .restore_unread_updates(app.durable.agent_updates.clone());
         app.restore_unsent_text(app.durable.unsent_text.clone());
         app.restore_carets();
+        app.restore_owed_to_devices();
         app.sidebar_model
             .apply_project_order(&app.durable.project_order);
         app.sidebar_state
@@ -2698,6 +2699,9 @@ impl Application for Cagents {
         );
         let shares_projection =
             self.dispatching == 0 && self.shared_projection.shares_after(&message);
+        let places_page = (self.dispatching == 0 && !moves_only_camera)
+            .then(|| self.places_page_if_owed())
+            .flatten();
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
@@ -2720,6 +2724,13 @@ impl Application for Cagents {
             }
             None => task,
         };
+        if let Some(before) = places_page
+            && self
+                .places_page_if_owed()
+                .is_some_and(|after| after != before)
+        {
+            self.carried.give_up_places();
+        }
         // Once every handler has placed its panes, as for the slots. A frame
         // or a scroll moves no pane to another device.
         let task = match (self.dispatching == 0 && !moves_only_camera)

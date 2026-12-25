@@ -289,7 +289,7 @@ pub struct RemoveArgs {
     pub item: Option<String>,
     /// Every worktree of the project whose work landed and which holds
     /// nothing else, instead of one card's.
-    #[arg(long, conflicts_with_all = ["item", "snapshot", "discard", "fetch", "token"])]
+    #[arg(long, conflicts_with_all = ["item", "snapshot", "discard", "token"])]
     pub landed: bool,
     /// The open project the card belongs to, by name or path. The default
     /// is the project containing the current directory.
