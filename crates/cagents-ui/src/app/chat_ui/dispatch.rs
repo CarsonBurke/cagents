@@ -3781,8 +3781,8 @@ impl Cagents {
             Action::OpenAgent(prefix) => {
                 return self.open_agent_tab(&prefix);
             }
-            Action::SessionResolved(result) => {
-                return self.session_link_resolved(result);
+            Action::SessionResolved(prefix, result) => {
+                return self.session_link_resolved(&prefix, result);
             }
             Action::SessionLinkWindowBackend(slot, session, wayland) => {
                 return self.session_window_backend(slot, session, wayland);

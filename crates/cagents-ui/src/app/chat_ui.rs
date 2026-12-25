@@ -1321,6 +1321,8 @@ pub(super) struct State {
     pub(super) dictation: dictation::Shared,
     /// The turn that filed a candidate, while the reader is on the way to it.
     filed_turn: filed_turn::State,
+    /// The session links being looked for, by the ID or start of one in them.
+    session_links_sought: HashSet<String>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1402,6 +1404,7 @@ impl Default for State {
             copied_images: None,
             dictation: dictation::Shared::default(),
             filed_turn: filed_turn::State::default(),
+            session_links_sought: HashSet::new(),
         }
     }
 }
@@ -1533,6 +1536,8 @@ impl State {
             unsent_answers: _,
             // One wish for the window, which lapses by itself.
             filed_turn: _,
+            // Each goes with its answer.
+            session_links_sought: _,
         } = self;
 
         channel_names.retain(|target, _| target.card != card);
