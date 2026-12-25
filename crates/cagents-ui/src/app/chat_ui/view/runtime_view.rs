@@ -1140,6 +1140,9 @@ impl Runtime {
             {
                 queued("waiting for compaction")
             }
+            Some(_) if send_now > 0 && self.send_now_overdue() => {
+                ("Queued", Some(self.overdue_words()))
+            }
             Some(chat::SendNow::Requested) if send_now > 0 => queued("sending now…"),
             Some(chat::SendNow::Delivering) if send_now > 0 => {
                 ("Queued", Some(format!("goes in at {provider}'s next step")))
@@ -1223,6 +1226,7 @@ impl Runtime {
                  once the queue changes."
             )
             .into(),
+            Some(_) if self.send_now_overdue() => self.overdue_reason(one).into(),
             Some(chat::SendNow::Requested) => format!("Asking {provider} to take {it} now…").into(),
             Some(chat::SendNow::Delivering) => format!(
                 "{} in at {provider}'s next step, which can wait for work already under way, \

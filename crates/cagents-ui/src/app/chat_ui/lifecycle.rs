@@ -1612,6 +1612,7 @@ impl Cagents {
                             .subscriptions(runtime.target, runtime.syntax_theme),
                     );
                     subscriptions.extend(runtime.composer_rest_subscription());
+                    subscriptions.extend(runtime.send_now_subscription());
                 }
             }
         }

@@ -376,6 +376,7 @@ impl Claude {
                 send_now_request,
                 hand_over,
                 held_stop_notice,
+                stop_drawn,
                 refused_calls,
                 root_message_starts,
                 root_results,
@@ -1272,6 +1273,7 @@ impl Claude {
                 // the work, and so the run that asked for it: that turn's
                 // own result settles both.
                 let made_way = self.result_made_way(&frame);
+                self.settle_stop_drawn(made_way, &mut step);
                 // Until the messages it made way for start, the conversation
                 // is still at work on them.
                 let handing_over = made_way && !self.queued.is_empty();

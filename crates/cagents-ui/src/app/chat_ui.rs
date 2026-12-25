@@ -242,6 +242,7 @@ mod saved_view;
 mod scroll;
 mod selectable_prose;
 mod selection;
+mod sending_now;
 mod side_question;
 mod status;
 mod step;
@@ -4509,6 +4510,9 @@ pub(super) struct Runtime {
     /// which new conversations of its provider start in once it does.
     mode_to_remember: Option<String>,
     branch_picker: bool,
+    /// How a Send now whose messages read as being sent stands, and since
+    /// when it has.
+    sending_now: Option<(chat::SendNow, Instant)>,
     /// The scheduled work the reader asked the agent to stop, each a job or
     /// the wakeup: its row says it is stopping while it is still scheduled
     /// and the turn that is to stop it has yet to end.

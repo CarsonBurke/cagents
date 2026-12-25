@@ -1156,6 +1156,8 @@ impl Runtime {
             (chat::STOPPED_BY_UPDATE_NOTICE, true) => "cagents stopped an earlier turn to update",
             (chat::CUT_OFF_NOTICE, false) => chat::CUT_OFF_NOTICE,
             (chat::CUT_OFF_NOTICE, true) => "An earlier turn was cut off",
+            // The reply just above it, whatever has started since.
+            (chat::CUT_SHORT_NOTICE, _) => chat::CUT_SHORT_NOTICE,
             (_, false) => chat::STOPPED_NOTICE,
             (_, true) => "You stopped an earlier turn",
         })

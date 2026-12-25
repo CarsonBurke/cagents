@@ -1395,6 +1395,10 @@ struct Claude {
     /// Whether this turn has shown where it was stopped: Claude Code records
     /// a stop as a user message, which is drawn as the marker in its place.
     stop_marked: bool,
+    /// The marker this turn drew where Claude Code recorded a stop, and that
+    /// record's ID. The record is the same whether the person pressed Stop or
+    /// the turn made way for their Send now, which only the result settles.
+    stop_drawn: Option<(Item, String)>,
     /// The marker of a stop Claude Code recorded before it answered the
     /// person's Stop, while it held a courier message: its answer says
     /// whether the stopped turn took the message in, which then shows ahead

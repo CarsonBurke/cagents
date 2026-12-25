@@ -1,4 +1,5 @@
-//! Local receipts for confirmed stops missing from Claude Code's transcript.
+//! Local receipts for confirmed stops missing from Claude Code's transcript,
+//! and for the recorded ones that were a turn making way for a Send now.
 use super::saved;
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, io, path::Path};
@@ -35,6 +36,7 @@ impl Carriers {
                 .chain(self.first)
                 .chain(prompt.map(str::to_owned))
                 .collect(),
+            made_way: false,
         }
     }
 }
@@ -45,6 +47,11 @@ pub(super) struct Receipt {
     /// Newest first, with the opening prompt as a fallback when the last
     /// frames were streamed without saving them.
     pub(super) anchors: Vec<String>,
+    /// `id` is Claude Code's own record of a stop that was the turn making
+    /// way for the person's Send now. Nothing is missing, so it has no
+    /// anchors, which leaves versions that don't know of this unaffected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) made_way: bool,
 }
 
 impl saved::Fact for Receipt {
@@ -64,7 +71,7 @@ pub(super) fn save(
     receipt: &Receipt,
     source: Option<&saved::Source>,
 ) -> io::Result<()> {
-    if receipt.anchors.is_empty() {
+    if receipt.anchors.is_empty() && !receipt.made_way {
         return Ok(());
     }
     saved::save(root, session, receipt, source)
