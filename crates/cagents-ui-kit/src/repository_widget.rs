@@ -1115,9 +1115,10 @@ pub enum RepositoryAction {
     RevealDiffTop {
         card: CardId,
     },
-    /// Scrolls the diff to a line of its new side, once it has loaded.
+    /// Scrolls the diff to a line of one of its sides, once it has loaded.
     RevealDiffLine {
         card: CardId,
+        side: crate::github::ReviewDiffSide,
         line: u32,
     },
     /// Reveals rows of a folded run of unchanged lines. `run` is the rows
@@ -3080,9 +3081,11 @@ pub enum DiffStart {
     Line(u32),
 }
 
-/// A position in the new-side source, shared by the editor and the diff.
+/// A position in the source, shared by the editor and the diff where it is
+/// on the new side.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SourceLineAnchor {
+    side: crate::github::ReviewDiffSide,
     /// One-based source line, as diff rows number it.
     line: u32,
     /// How far into that line, in line heights.
