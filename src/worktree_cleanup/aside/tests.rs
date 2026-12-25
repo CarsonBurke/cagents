@@ -467,6 +467,36 @@ fn a_survey_can_be_given_up() {
 }
 
 #[test]
+fn a_survey_passes_over_what_is_deleted_meanwhile() {
+    // The file goes once it is listed, the folder before it is opened.
+    for (folder, at) in [(false, 2), (true, 3)] {
+        let root = tempfile::tempdir().unwrap();
+        let gone = root.path().join("gone");
+        if folder {
+            fs::create_dir(&gone).unwrap();
+        } else {
+            fs::write(&gone, "").unwrap();
+        }
+        let asked = std::cell::Cell::new(0);
+        survey_while(root.path(), SystemTime::now(), || {
+            asked.set(asked.get() + 1);
+            if asked.get() == at {
+                if folder {
+                    fs::remove_dir(&gone).unwrap();
+                } else {
+                    fs::remove_file(&gone).unwrap();
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!gone.exists());
+    }
+    let missing = tempfile::tempdir().unwrap().path().join("missing");
+    survey(&missing).unwrap_err();
+}
+
+#[test]
 fn a_worktree_that_was_being_made_goes_unless_it_is_whole() {
     isolated!("a_worktree_that_was_being_made_goes_unless_it_is_whole");
     let fixture = Fixture::new();
