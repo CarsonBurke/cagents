@@ -670,6 +670,7 @@ impl Cagents {
                 .or(repository);
             let mut tasks = vec![close];
             if let Some(repository) = listed {
+                self.refresh_ui.mark_stale(project_id);
                 tasks.push(self.relist_worktrees(project_id, repository, None));
             }
             if let (Some(WorktreeCreationOutcome::Created { worktree, .. }), Some(intent)) =

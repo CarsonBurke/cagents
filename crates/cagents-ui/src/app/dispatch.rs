@@ -2770,6 +2770,8 @@ impl Cagents {
                 self.refresh_ui.mark_stale(project_id);
                 Task::batch([
                     terminal,
+                    // A channel held as not shared may have waited for it.
+                    self.defer_repository_reconciliation(repository.clone()),
                     self.relist_worktrees(project_id, repository, Some(worktree_id)),
                 ])
             }

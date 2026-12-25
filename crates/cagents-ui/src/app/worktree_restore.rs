@@ -346,6 +346,9 @@ impl Cagents {
                         .collect::<Vec<_>>()
                         .into_iter()
                         .map(|(project, repository)| {
+                            // Only GitHub knows of a merged pull request from
+                            // a branch that is back.
+                            self.refresh_ui.mark_stale(project);
                             self.relist_worktrees(project, repository, None)
                         }),
                 )
