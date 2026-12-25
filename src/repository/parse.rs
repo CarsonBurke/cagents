@@ -876,10 +876,10 @@ pub fn parse_remote_config(output: &[u8]) -> Result<Vec<RemoteRecord>, GitParseE
             Some(split) => (&field[..split], &field[split + 1..]),
             None => (field, &field[field.len()..]),
         };
-        let key = utf8(key, FORMAT, record, "config key")?;
-        let Some(rest) = key.strip_prefix("remote.") else {
+        let Some(rest) = key.strip_prefix(b"remote.") else {
             continue;
         };
+        let rest = utf8(rest, FORMAT, record, "config key")?;
         // A remote name may itself contain dots, so the *last* dot separates
         // the name from the variable.
         let Some((name, variable)) = rest.rsplit_once('.') else {
@@ -1130,9 +1130,9 @@ pub(super) const SYMLINK_MODE: u32 = 0o120_000;
 #[doc(hidden)]
 pub struct IndexEntry {
     pub mode: u32,
-    pub(super) oid: Oid,
+    pub oid: Oid,
     /// 0 for a merged path, 1/2/3 for base/ours/theirs of a conflict.
-    pub(super) stage: u8,
+    pub stage: u8,
     pub path: RepoPath,
 }
 

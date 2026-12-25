@@ -349,7 +349,11 @@ fn ambiguous_metadata_never_selects_first_match_for_a_write() {
         "pageInfo":{"hasNextPage":false,"endCursor":null}}}),
     );
     let error = f.failure(&["linear", "create", "--team", "ENG", "--title", "Ambiguous"]);
-    assert!(error["message"].as_str().unwrap().contains("Ambiguous"));
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains(TEAM_ID) && message.contains(ISSUE_ID),
+        "{message}"
+    );
     assert_eq!(f.calls(), 1);
     assert!(!f.request().contains("mutation("));
 }

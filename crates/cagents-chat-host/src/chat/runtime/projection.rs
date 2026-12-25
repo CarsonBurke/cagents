@@ -215,7 +215,7 @@ pub(super) fn apply_projected_event(
     if let Some(agent) = heard.and_then(|id| retired.take(id)) {
         state.subagents.push(agent);
     }
-    let child_copy_update = child_text_copy::prepare(state, &event);
+    let mut child_copy_update = child_text_copy::prepare(state, &event);
     let latest_history = matches!(&event, Event::LatestHistory { .. });
     let child_changed = matches!(
         &event,
@@ -552,7 +552,7 @@ pub(super) fn apply_projected_event(
             } else {
                 agent.items.push(Arc::new(item));
             }
-            trim_subagent(agent);
+            trim_subagent(agent, &mut child_copy_update);
         }
         Event::ToolSettlement {
             parent,
@@ -569,7 +569,7 @@ pub(super) fn apply_projected_event(
                     && let Some(item) = agent.items.iter_mut().find(|item| item.id == id)
                 {
                     settle(item);
-                    trim_subagent(agent);
+                    trim_subagent(agent, &mut child_copy_update);
                 }
             } else if let Some(item) = indices
                 .get(&id)
@@ -608,7 +608,7 @@ pub(super) fn apply_projected_event(
                     at,
                 }));
             }
-            trim_subagent(agent);
+            trim_subagent(agent, &mut child_copy_update);
         }
         Event::SubagentOutputDelta {
             id,
@@ -632,7 +632,7 @@ pub(super) fn apply_projected_event(
                     item.started_at = item.started_at.or(item.at).or(at);
                     item.at = at;
                 }
-                trim_subagent(agent);
+                trim_subagent(agent, &mut child_copy_update);
             }
         }
         Event::SubagentItemsRemoved { id, ids } => {
@@ -788,7 +788,14 @@ pub(super) fn apply_projected_event(
             }
         }
         Event::PromptSuggestionCleared => state.prompt_suggestion = None,
-        Event::Composer { text } => state.composer = Some(text),
+        Event::Composer { text, returned } => {
+            state.composer = Some(text);
+            state.returned_draft = returned;
+        }
+        Event::ComposerCleared => {
+            state.composer = None;
+            state.returned_draft = None;
+        }
         Event::OpenUrl { url, instructions } => state.open_url = Some((url, instructions)),
         Event::Error { message, fatal } => {
             state.error = Some(message);
@@ -955,16 +962,21 @@ pub(super) fn subagent<'a>(state: &'a mut Snapshot, id: &str) -> &'a mut Subagen
 
 pub(super) const MAX_SUBAGENT_HISTORY_BYTES: usize = 64 * 1024;
 
-pub(super) fn trim_subagent(agent: &mut Subagent) {
+pub(super) fn trim_subagent(agent: &mut Subagent, copies: &mut child_text_copy::Update) {
     const MAX_ITEMS: usize = 64;
     // Not only the last: of several steps running at once, any can end with
     // more than the transcript holds, and would take those before it along.
     for item in &mut agent.items {
-        if item.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES && child_diagnostics::marked(item) {
-            child_diagnostics::project(Arc::make_mut(item));
+        if item.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES
+            && child_diagnostics::marked(item)
+            && child_diagnostics::project(Arc::make_mut(item))
+        {
+            copies.revoke(&item.id);
         }
-        if item.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES {
-            child_excerpt::shorten(Arc::make_mut(item), 1);
+        if item.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES
+            && child_excerpt::shorten(Arc::make_mut(item), 1)
+        {
+            copies.revoke(&item.id);
         }
     }
     let size = |items: &[Arc<Item>]| {
@@ -979,13 +991,13 @@ pub(super) fn trim_subagent(agent: &mut Subagent) {
         // Together they can be too much with none too long alone. The longest
         // give up their middles before any row goes.
         let all = (0..agent.items.len()).collect();
-        shorten_longest(&mut agent.items, all, 1);
+        shorten_longest(&mut agent.items, all, 1, copies);
         // The current ones stay, so they give up more until they fit.
         for share in [2, 4, 8, 16, 32, 64] {
             let kept = (0..agent.items.len())
                 .filter(|&at| current(&agent.items, at))
                 .collect();
-            shorten_longest(&mut agent.items, kept, share);
+            shorten_longest(&mut agent.items, kept, share, copies);
         }
     }
     while agent.items.len() > MAX_ITEMS || size(&agent.items) > MAX_SUBAGENT_HISTORY_BYTES {
@@ -996,7 +1008,12 @@ pub(super) fn trim_subagent(agent: &mut Subagent) {
 
 /// Cuts the longest of `rows` until those together are no more than the
 /// transcript holds.
-fn shorten_longest(items: &mut [Arc<Item>], mut rows: Vec<usize>, share: usize) {
+fn shorten_longest(
+    items: &mut [Arc<Item>],
+    mut rows: Vec<usize>,
+    share: usize,
+    copies: &mut child_text_copy::Update,
+) {
     let mut bytes = rows
         .iter()
         .map(|&at| items[at].content.byte_len())
@@ -1010,10 +1027,13 @@ fn shorten_longest(items: &mut [Arc<Item>], mut rows: Vec<usize>, share: usize) 
         let item = Arc::make_mut(&mut items[at]);
         // An error's whole text is kept apart from its row, which shows how
         // it starts.
-        if child_diagnostics::marked(item) {
-            child_diagnostics::project(item);
+        let cut = if child_diagnostics::marked(item) {
+            child_diagnostics::project(item)
         } else {
-            child_excerpt::shorten(item, share);
+            child_excerpt::shorten(item, share)
+        };
+        if cut {
+            copies.revoke(&item.id);
         }
         bytes += item.content.byte_len();
     }

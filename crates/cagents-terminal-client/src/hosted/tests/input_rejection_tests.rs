@@ -1,7 +1,9 @@
 //! Real Unix framing at the hosted adapter boundary; no daemon/provider starts.
 use super::*;
 use cagents::terminal::ipc::WireTerminalEvent;
-use cagents::terminal::{KeyAction, KeyModifiers, MouseAction, MouseButton, TerminalKey};
+use cagents::terminal::{
+    KeyAction, KeyModifiers, MouseAction, MouseButton, SearchMatch, TerminalKey,
+};
 
 struct MockHost {
     _directory: tempfile::TempDir,
@@ -245,6 +247,70 @@ fn wait_for_rejection(mock: &MockHost) {
         );
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Text the daemon hasn't sent when the connection drops never comes, whether
+/// or not it had accepted the copy.
+#[test]
+fn a_copy_the_connection_drops_on_is_reported_lost_once() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    let selection = SearchMatch {
+        start_row: 0,
+        start_column: 0,
+        end_row: 0,
+        end_column: 3,
+    };
+    for accepted in [false, true] {
+        let request = uuid::Uuid::new_v4();
+        mock.handle.copy_selection(request, selection).unwrap();
+        let asked = mock.request();
+        assert!(matches!(
+            asked.request,
+            ClientRequest::CopyTerminalSelection { .. }
+        ));
+        if accepted {
+            mock.response(asked.request_id, ServerResponse::Accepted);
+        }
+        mock.drop_connection();
+        let event = mock
+            .handle
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            matches!(&event, TerminalEvent::ClipboardText { request: lost, result: Err(_) } if *lost == request),
+            "{event:?}"
+        );
+        mock.resume();
+        mock.attach();
+    }
+
+    // Text that came is not lost with a later connection.
+    let request = uuid::Uuid::new_v4();
+    mock.handle.copy_selection(request, selection).unwrap();
+    let asked = mock.request();
+    mock.response(asked.request_id, ServerResponse::Accepted);
+    mock.event(
+        1,
+        WireTerminalEvent::ClipboardText {
+            request,
+            text: "text".into(),
+        },
+    );
+    assert_eq!(
+        mock.handle
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap(),
+        TerminalEvent::ClipboardText {
+            request,
+            result: Ok("text".into()),
+        }
+    );
+    mock.drop_connection();
+    mock.resume();
+    mock.attach();
 }
 
 #[test]
@@ -611,6 +677,29 @@ fn typing_after_a_dropped_connection_is_not_sent_without_its_beginning() {
     mock.handle.input(b"seen again".to_vec()).unwrap();
     let typed = mock.request();
     assert!(matches!(typed.request, ClientRequest::Input { bytes, .. } if bytes == b"seen again"));
+    mock.stop();
+}
+
+/// Told of the loss while the connection is still down, someone pauses and
+/// types a new command. It is held back too, so they are told again.
+#[test]
+fn a_command_typed_anew_before_the_connection_is_back_is_told_as_lost() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    mock.handle.input(b"ec".to_vec()).unwrap();
+    mock.request();
+    mock.drop_connection();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !mock.handle.take_typing_lost() {
+        assert!(Instant::now() < deadline, "told while disconnected");
+        thread::sleep(Duration::from_millis(1));
+    }
+    mock.handle.input(b"echo hello\n".to_vec()).unwrap();
+    mock.handle.focus(true).unwrap();
+    mock.resume();
+    let kept = mock.request();
+    assert!(matches!(kept.request, ClientRequest::Focus { .. }));
+    assert!(mock.handle.take_typing_lost(), "the new command went too");
     mock.stop();
 }
 

@@ -485,6 +485,20 @@ esac
                  for block in frame["message"]["content"] if block.get("type") == "tool_use"]
         self.assertEqual(calls, ["Write", "ExitPlanMode"])
 
+    def test_bypass_is_refused_unless_the_session_was_launched_in_it(self):
+        frame = {"type": "control_request", "request_id": "mode",
+                 "request": {"subtype": "set_permission_mode", "mode": "bypassPermissions"}}
+        for arguments, expected in [
+            (("--permission-mode", "default"), "error"),
+            (("--permission-mode", "bypassPermissions"), "success"),
+            (("--permission-mode", "default", "--permission-mode", "bypassPermissions"), "success"),
+        ]:
+            with self.subTest(arguments=arguments):
+                result, output, _ = self.run_provider(*arguments, frames=(frame,))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                answers = [f["response"] for f in output if f.get("type") == "control_response"]
+                self.assertEqual([a["subtype"] for a in answers], [expected])
+
     def test_a_denied_tool_call_is_reported_blocked_and_fails_with_its_reason(self):
         (self.config / "fixture-tools.jsonl").write_text(
             json.dumps({"name": "Read", "input": {"file_path": "README.md"}, "result": "# Project"})
@@ -649,6 +663,22 @@ esac
         self.assertEqual(len(results), 2)
         self.assertEqual([frame["uuid"] for frame in output if frame.get("isReplay")],
                          ["queued-a", "queued-b"])
+
+    def test_a_held_turn_ends_once_its_file_is_removed(self):
+        (self.config / "fixture-first-turn-seconds").write_text("0\n")
+        hold = self.config / "fixture-hold-turn"
+        hold.touch()
+        peer = self.start_peer()
+        peer.send(prompt(1))
+        peer.until(lambda frame: frame.get("subtype") == "init")
+        # Its time is up, and it still answers what comes during it.
+        for request in ("first", "second"):
+            peer.send(control("get_context_usage", request))
+            peer.response(request)
+        self.assertFalse(any(frame.get("type") == "result" for frame in peer.frames))
+        hold.unlink()
+        self.assertFalse(peer.result()["is_error"])
+        peer.finish()
 
     def test_every_turn_takes_its_set_time_and_the_turn_log_names_its_process_and_prompts(self):
         (self.config / "fixture-turn-seconds").write_text("1\n")

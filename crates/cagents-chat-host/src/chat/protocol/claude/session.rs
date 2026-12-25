@@ -12,6 +12,32 @@ impl Claude {
         }
     }
 
+    /// Whether a project that is off has `rule` among what it forbids.
+    pub(super) fn limits_with(&self, behavior: chat::PermissionBehavior, rule: &str) -> bool {
+        self.limits
+            .get("permissions")
+            .and_then(|permissions| permissions[behavior.as_str()].as_array())
+            .is_some_and(|rules| rules.iter().any(|known| known == rule))
+    }
+
+    /// The permission settings as the chat shows them. What a project that is
+    /// off forbids is the project's there, though Claude Code has it from the
+    /// launch, as it has the chat's own rules.
+    pub(super) fn shown_permissions(
+        &self,
+        settings: &chat::PermissionSettings,
+    ) -> chat::PermissionSettings {
+        let mut settings = settings.clone();
+        for rule in &mut settings.rules {
+            if rule.source == super::super::claude_permissions::FLAG_SOURCE
+                && self.limits_with(rule.behavior, &rule.rule)
+            {
+                rule.source = "projectSettings".into();
+            }
+        }
+        settings
+    }
+
     /// Replayed history comes from before this process started, so a step
     /// it leaves running ended with an earlier process, such as one the
     /// system stopped. A background agent stays running: another process on
@@ -83,6 +109,7 @@ impl Claude {
         wire.remove("_cagents_side");
         wire.remove("_cagents_restore_setting");
         wire.remove("_cagents_hold");
+        wire.remove(restart::CHOSEN);
         wire.remove(login::CHECKS);
         Ok(Step {
             writes: vec![json!({"type":"control_request","request_id":id,"request":request})],
@@ -94,8 +121,8 @@ impl Claude {
     /// Claude. One unanswered past [`PERMISSION_READ_GRACE`] is retired, so a
     /// lost reply cannot hold the settings back for good; should it come
     /// after all, its request is no longer known and it is passed over.
-    /// A change the retired request carried is reported as unconfirmed in
-    /// `step`, rather than dropped unsaid.
+    /// A change goes on waiting while Claude has yet to answer for
+    /// [`BYPASS`], which must not be entered without it.
     pub(super) fn asking_permissions(&mut self, step: &mut Step) -> bool {
         if !self.controls.values().any(permission_control) {
             return false;
@@ -103,25 +130,92 @@ impl Claude {
         if self
             .permissions_asked
             .is_some_and(|at| at.elapsed() < PERMISSION_READ_GRACE)
+            || (self.bypass_asked() && self.controls.values().any(changes_permissions))
         {
             return true;
         }
+        self.retire_permission_requests(step);
+        false
+    }
+
+    /// Gives up on the answer to a permission settings read or change. A
+    /// change it carried is reported as unconfirmed in `step`, rather than
+    /// dropped unsaid.
+    pub(super) fn retire_permission_requests(&mut self, step: &mut Step) {
         let mut changed = false;
         self.controls.retain(|_, request| {
             let retired = permission_control(request);
-            changed |= retired
-                && (request.get("_cagents_permission_update").is_some()
-                    || request.get("_cagents_deferred_update").is_some());
+            if retired {
+                changed |= changes_permissions(request);
+                self.unconfirmed_permissions
+                    .extend(sent_permission_change(request));
+            }
             !retired
         });
+        self.permissions_asked = None;
         if changed {
+            // Claude may have made the change all the same, so the next one
+            // starts from a fresh read.
+            self.permissions = None;
             step.events.push(Event::Error {
                 message: "Claude didn't confirm the permission settings change; the panel shows the settings it reports now".into(),
                 fatal: false,
             });
         }
+        if changed || !self.unconfirmed_permissions.is_empty() {
+            self.withdraw_unconfirmed(step);
+        }
+    }
+
+    /// Whether the settings the chat was saved with may still have to go back
+    /// to Claude, as from its start on. The settings are read and changed
+    /// only once those are back.
+    pub(super) fn restoring_settings(&self) -> bool {
+        !self.restore_settings.is_empty()
+            || self.controls.values().any(|request| {
+                string(request, "subtype") == "initialize"
+                    || request["_cagents_restore_setting"] == true
+            })
+    }
+
+    /// Settles a permission settings read or change that Claude answered with
+    /// a failure. What the last read reported stays in the panel.
+    pub(super) fn permission_request_failed(
+        &mut self,
+        request: &Value,
+        reason: &str,
+        step: &mut Step,
+    ) {
         self.permissions_asked = None;
-        false
+        // Claude had taken a change it was asked to confirm.
+        if string(request, "subtype") == "get_settings" {
+            self.unconfirmed_permissions
+                .extend(sent_permission_change(request));
+        }
+        step.events.push(Event::Error {
+            message: format!("{}: {reason}", permission_failure(request)),
+            fatal: false,
+        });
+        if changes_permissions(request) || !self.unconfirmed_permissions.is_empty() {
+            self.withdraw_unconfirmed(step);
+        }
+    }
+
+    /// Keeps a change that `snapshot` shows, so that the chat has it when it
+    /// comes back.
+    pub(super) fn keep_permission_change(
+        &mut self,
+        snapshot: &super::super::claude_permissions::Snapshot,
+        update: &chat::PermissionSettingsUpdate,
+    ) {
+        let (key, value) = snapshot.flag_setting(update);
+        self.settings.flags.insert(key.into(), value);
+        // One that a project that is off forbids too is now also the chat's.
+        if let chat::PermissionSettingsUpdate::AddRule { behavior, rule } = update
+            && self.limits_with(*behavior, rule)
+        {
+            self.added_rules.push((*behavior, rule.clone()));
+        }
     }
 
     pub(super) fn ask_permissions(&mut self, request: Value) -> Result<Step, String> {
@@ -131,12 +225,21 @@ impl Claude {
     }
 
     pub(super) fn restore_next_setting(&mut self, step: &mut Step) -> Result<(), String> {
+        if self.restore_settings.is_empty() && self.chosen_mode_asked() {
+            // Nothing is sent before Claude answers for the mode it is to run
+            // in; see [`Self::chosen_mode_answered`].
+            return Ok(());
+        }
         if let Some(mut request) = self.restore_settings.pop_front() {
             request["_cagents_restore_setting"] = json!(true);
             step.writes.extend(self.control(request)?.writes);
         } else {
             self.ready = true;
             step.events.push(Event::Ready(true));
+            if std::mem::take(&mut self.permissions_wanted) {
+                let read = self.ask_permissions(json!({"subtype":"get_settings"}))?;
+                step.writes.extend(read.writes);
+            }
             if self.resumed {
                 // The initialize reply proves --resume loaded this exact
                 // conversation. Publish it after restoring its settings.
@@ -326,7 +429,7 @@ impl Claude {
     /// Whether what waits does so for the reader: a Stop took it out of Claude
     /// Code's queue, or is taking it out of there before the turn ends.
     pub(super) fn holds_for_reader(&self) -> bool {
-        !self.held.is_empty()
+        (!self.held.is_empty() && !self.held_for_restart)
             || (self.activity.is_busy()
                 && self
                     .submissions
@@ -359,12 +462,24 @@ impl Claude {
                 submission.hold = Some(Hold::ForReader);
             }
         }
+        self.held_for_restart = false;
+        self.take_from_queue(Hold::ForReader, |_| true)
+    }
+
+    /// Asks Claude Code for the queued messages `wanted` names, to `hold`
+    /// them here once it lets go of them.
+    pub(super) fn take_from_queue(
+        &mut self,
+        hold: Hold,
+        wanted: impl Fn(&Submission) -> bool,
+    ) -> Result<Vec<Value>, String> {
         let mut writes = Vec::new();
         for id in self
             .queued
             .iter()
             .map(|message| message.id.clone())
             .filter(|id| !self.taking_back(id))
+            .filter(|id| self.submissions.get(id).is_none_or(&wanted))
             .collect::<Vec<_>>()
         {
             // One per queued message, which the queue itself bounds.
@@ -373,10 +488,18 @@ impl Claude {
             }))?;
             writes.extend(request.writes);
             if let Some(submission) = self.submissions.get_mut(&id) {
-                submission.hold = Some(Hold::ForReader);
+                submission.hold = Some(hold);
             }
         }
         Ok(writes)
+    }
+
+    /// Keeps a message Claude Code let go of. Beside one that waits for the
+    /// reader, it does too.
+    pub(super) fn keep_held(&mut self, input: QueuedInput, bytes: usize, hold: Hold) {
+        self.held_for_restart =
+            hold == Hold::ForRestart && (self.held.is_empty() || self.held_for_restart);
+        self.held.push(Held { input, bytes });
     }
 
     /// The reader asks for a message a Stop is taking out of the queue. It
@@ -413,6 +536,7 @@ impl Claude {
             self.publish_hold_change(held, step);
             return;
         }
+        self.held_for_restart = false;
         for held in std::mem::take(&mut self.held) {
             let chat::QueuedMessage {
                 text, attachments, ..
@@ -893,12 +1017,12 @@ impl Claude {
     pub(super) fn start_turn(&mut self, step: &mut Step) {
         self.idle_result = None;
         self.ended_interrupted = false;
+        if self.between_turn_stop_generation.take() == Some(self.attention_generation) {
+            // A between-turn Stop may still answer for a courier
+            // message, but it cannot settle this turn.
+            self.clear_between_turn_interrupts();
+        }
         if self.turn_start.begin() {
-            if self.between_turn_stop_generation.take() == Some(self.attention_generation) {
-                // A between-turn Stop may still answer for a courier
-                // message, but it cannot settle this turn.
-                self.clear_between_turn_interrupts();
-            }
             // A stop's marker still held for an answer that never came
             // belongs to the turn before.
             self.publish_held_stop_notice(step, false);
@@ -995,8 +1119,10 @@ impl Claude {
     }
     /// Whether the turn is being stopped: Claude Code accepted a Stop, or
     /// the person pressed one while the turn ran, and the turn has not ended.
+    /// One pressed between turns has none to stop.
     pub(super) fn stopping(&self) -> bool {
         self.activity.is_busy()
+            && self.between_turn_stop_generation != Some(self.attention_generation)
             && match self.interruption {
                 Some(StopProgress::Accepted { .. }) => true,
                 Some(StopProgress::Pending) => self.turn_start.is_started(),
@@ -1015,6 +1141,7 @@ impl Claude {
     /// a queued message's progress, waits beneath them. A request that is made
     /// again holds up either work.
     pub(super) fn turn_status(&self) -> Event {
+        let restart = self.restart_wait();
         let detail = if self.stopping() {
             chat::TURN_STOPPING
         } else if let Some(again) = &self.trying_again {
@@ -1023,6 +1150,11 @@ impl Claude {
             COMPACTING
         } else if self.compaction_failed {
             COMPACTION_FAILED
+        } else if let Some(restart) = restart
+            .as_deref()
+            .filter(|_| self.reported.is_empty() || self.reported == WORKING)
+        {
+            restart
         } else if self.reported.is_empty() {
             // Nothing was reported yet: the turn is at work.
             WORKING
@@ -1215,6 +1347,16 @@ impl Claude {
         if self.spares_background && by != (StopBy::Owner { subagents: true }) {
             request["spare_background_tasks"] = json!(true);
         }
+        // Only a question a background agent asked keeps the conversation
+        // busy: no turn runs, and none is about to. A message a stopped turn
+        // took in, or one being withdrawn for the reader, starts none.
+        let only_a_question = !self.pending.is_empty()
+            && !self.turn_start.needs_result()
+            && self.hand_over.is_none()
+            && self
+                .submissions
+                .values()
+                .all(|submission| submission.released || submission.hold == Some(Hold::ForReader));
         // Claude may have stopped answering, which is when a Stop matters
         // most. Each turn has at most two.
         let mut step = self.write_control(request)?;
@@ -1224,7 +1366,7 @@ impl Claude {
             step.writes.splice(0..0, withdrawn);
         }
         let in_courier_gap = self.awaiting_courier && !self.turn_start.is_started();
-        if in_courier_gap || !self.activity.is_busy() {
+        if in_courier_gap || !self.activity.is_busy() || only_a_question {
             self.between_turn_stop_generation = Some(generation);
         }
         let held_message = self

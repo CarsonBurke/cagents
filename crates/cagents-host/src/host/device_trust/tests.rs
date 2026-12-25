@@ -683,3 +683,29 @@ fn peer_checks_and_challenges_do_not_block_on_host_mutex() {
         .recv_timeout(std::time::Duration::from_secs(2))
         .expect("peer checks and challenges must not block on HostMutex");
 }
+
+/// However many connections a linked computer asks over, it has one turn at
+/// a time, and only the first of a run of failures is told of.
+#[test]
+fn a_linked_computers_lists_keep_one_pace_and_their_failures_are_told_once() {
+    let (peer, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let pace = Duration::from_secs(2);
+    let now = Instant::now();
+    let mut peers = Peers::default();
+    assert_eq!(peers.take_listing_turn(peer, now, pace), Ok(()));
+    let next = now + pace;
+    assert_eq!(peers.take_listing_turn(peer, now, pace), Err(next));
+    assert_eq!(peers.take_listing_turn(other, now, pace), Ok(()));
+    assert_eq!(peers.take_listing_turn(peer, next, pace), Ok(()));
+
+    assert!(!peers.listing_began_failing(peer, false));
+    assert!(peers.listing_began_failing(peer, true));
+    assert!(!peers.listing_began_failing(peer, true));
+    assert!(!peers.listing_began_failing(peer, false));
+    assert!(peers.listing_began_failing(peer, true));
+
+    // Forgetting the computer forgets its turns.
+    peers.revoke(peer);
+    assert!(!peers.listing_began_failing(peer, true));
+    assert_eq!(peers.take_listing_turn(peer, now, pace), Ok(()));
+}
