@@ -1027,7 +1027,7 @@ mod tests {
                 2,
             )
             .unwrap();
-        assert_eq!(registry.cut_off_agent_runs(3).unwrap(), 1);
+        assert_eq!(registry.cut_off_agent_runs(3, |_| false).unwrap(), 1);
         if claim_again {
             let current = crate::agent_execution::Accepted {
                 agent: registry.agent(accepted.agent.id).unwrap(),
