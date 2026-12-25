@@ -68,17 +68,13 @@ impl Store {
             if self.fill == super::Fill::Unanswered {
                 self.fill = super::Fill::Idle;
             }
-            self.find_until = Some(Instant::now() + LEASE);
+            self.read_on(LEASE);
             Earlier::Loading
         }
     }
 
     pub(in crate::chat::runtime) fn has_provider_earlier(&self) -> bool {
         self.provider_earlier
-    }
-
-    pub(super) fn finding(&self) -> bool {
-        self.find_until.is_some_and(|until| Instant::now() < until)
     }
 }
 
@@ -1120,6 +1116,56 @@ mod tests {
         assert_eq!(store.earlier_for_find(true, false), Earlier::None);
     }
 
+    /// Home and a long scroll come to the oldest cached item again and again.
+    #[test]
+    fn pages_are_read_on_for_a_reader_who_keeps_asking() {
+        fn page(from: usize) -> Vec<Item> {
+            (from..from + super::super::WINDOW_ITEMS)
+                .map(|index| text(&format!("item-{index}"), "word"))
+                .collect()
+        }
+        for answers_later in [false, true] {
+            let mut store = store(page(9000), true);
+            let mut next = 8000;
+            let mut arrive = |store: &mut Store| {
+                if answers_later {
+                    store.apply(Event::HistoryLoading(true)).unwrap();
+                }
+                store
+                    .apply(Event::History {
+                        items: page(next),
+                        has_earlier: true,
+                        unfetched: None,
+                    })
+                    .unwrap();
+                next -= 1000;
+            };
+            store.window().unwrap();
+            assert_eq!(store.earlier().unwrap(), PageResult::AskProvider);
+            arrive(&mut store);
+            store.window().unwrap();
+            assert!(!store.wants_fill(), "one page for one who asks once");
+
+            store.seek(0).unwrap();
+            store.window().unwrap();
+            assert_eq!(store.earlier().unwrap(), PageResult::AskProvider);
+            arrive(&mut store);
+            assert_eq!(store.wants_fill(), !answers_later);
+            if answers_later {
+                continue;
+            }
+            // The next page needs nobody to look at the window, and what has
+            // arrived since it was built is there for the reader.
+            assert!(store.fill());
+            arrive(&mut store);
+            assert_eq!(store.earlier().unwrap(), PageResult::Cached);
+            let shown = store.window().unwrap().items;
+            assert!(shown.iter().any(|item| item.id.starts_with("item-7")));
+            store.read_on_until = None;
+            assert!(!store.wants_fill());
+        }
+    }
+
     #[test]
     fn earlier_pages_are_read_only_while_a_search_asks() {
         let items: Vec<_> = (0..super::super::WINDOW_ITEMS * 2)
@@ -1136,7 +1182,17 @@ mod tests {
         assert_eq!(store.earlier_for_find(true, false), Earlier::Failed);
         assert_eq!(store.earlier_for_find(true, true), Earlier::Loading);
         assert!(store.wants_fill());
-        store.find_until = None;
+        // Nobody needs to look at the window between two pages.
+        assert!(store.fill());
+        store
+            .apply(Event::History {
+                items: vec![text("older", "word")],
+                has_earlier: true,
+                unfetched: None,
+            })
+            .unwrap();
+        assert!(store.wants_fill());
+        store.read_on_until = None;
         assert!(!store.wants_fill());
     }
 }

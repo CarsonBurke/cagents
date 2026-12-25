@@ -187,7 +187,8 @@ impl Actor {
                 (self.notify)(Update::Presentation);
             }
             self.publish_resident_metadata();
-            if idle_close_granted || !self.incoming.is_empty() {
+            let reads_on = std::mem::take(&mut self.reads_on);
+            if idle_close_granted || reads_on || !self.incoming.is_empty() {
                 continue;
             }
             let (timeout, slack) = self.metadata_wait(-1);
@@ -653,6 +654,7 @@ impl Actor {
             }
             let timeout = if provider_exited
                 || frames_ready
+                || std::mem::take(&mut self.reads_on)
                 || (self.queued <= QUEUE_BACKPRESSURE && !self.incoming.is_empty())
             {
                 0
@@ -1766,7 +1768,21 @@ impl Actor {
     /// Only while someone has the conversation shown: the host reads windows
     /// of conversations nobody shows, and a page arriving there would change
     /// the generation that its release and retirement checks hold.
+    ///
+    /// While pages are read on, as many as fit in [`READ_ON_SLICE`]: what the
+    /// provider says and what people do is attended to between two slices.
     pub(super) fn fill_history(&mut self) -> Result<(), String> {
+        let started = Instant::now();
+        while self.fill_page()? {
+            if started.elapsed() >= READ_ON_SLICE {
+                self.reads_on = true;
+                break;
+            }
+        }
+        Ok(())
+    }
+    /// Whether a page was asked for and has arrived.
+    fn fill_page(&mut self) -> Result<bool, String> {
         if self.stop.load(Ordering::Acquire)
             || !self.visible.load(Ordering::Acquire)
             || self.queued > QUEUE_BACKPRESSURE
@@ -1777,10 +1793,14 @@ impl Actor {
                 .history_loading
             || !self.store.lock().unwrap_or_else(|p| p.into_inner()).fill()
         {
-            return Ok(());
+            return Ok(false);
         }
         match self.adapter.command(Command::LoadEarlier) {
             Ok(step) => {
+                let arrived = step
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::History { .. }));
                 // A provider may decline without saying so, as one with no
                 // history to page yet does.
                 let answered = step.events.iter().any(|event| {
@@ -1798,7 +1818,7 @@ impl Actor {
                         .unwrap_or_else(|p| p.into_inner())
                         .history_failed();
                 }
-                Ok(())
+                Ok(arrived)
             }
             // Nobody asked for this page, so its failure is nobody's error.
             // The reader can still ask for it, and hear why it failed.
@@ -1808,7 +1828,7 @@ impl Actor {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .history_failed();
-                Ok(())
+                Ok(false)
             }
         }
     }
