@@ -3186,44 +3186,51 @@ pub fn serve_multiplexed(carried: Option<std::os::fd::RawFd>) -> io::Result<()> 
 /// absent or between owners is a typed error the bridge reports as such.
 ///
 /// Whoever listens is the daemon, of whatever version, and what it can do for
-/// the computer at the other end is between those two. Only where nobody does
-/// is one started, and not by a bridge that was `replaced`: where the selected
-/// version can't be used by it, it would bring back the one before an update.
+/// the computer at the other end is between those two. One that only holds the
+/// lease is about to serve, or to end. Where there is neither, one is started,
+/// and not by a bridge that was `replaced`: where the selected version can't be
+/// used by it, it would bring back the one before an update.
 fn connect_bridged_daemon(replaced: impl Fn() -> bool) -> io::Result<UnixStream> {
     let connect =
         |path: &Path| crate::control::connect_control_socket(path, Duration::from_secs(5));
     let path = crate::terminal::ipc::daemon_socket_path()?;
-    let stream = match connect(&path) {
-        Ok(stream) => stream,
-        Err(error)
-            if !matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return Err(error);
+    let until = Instant::now() + crate::control::takeover_time();
+    let mut pauses = crate::control::Pauses::begin();
+    loop {
+        match connect(&path) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) => {}
+            connected => return connected,
         }
-        Err(_) if crate::control::daemon_autostart_disabled() => {
-            if crate::daemon::HostLease::is_held_at(&path).map_err(io::Error::other)? {
-                // Only a definitive answer can refine the legacy receipt.
-                // A daemon starting up may not have published its PID yet.
-                let reservation_only = crate::daemon::RuntimePaths::discover()
-                    .and_then(|paths| crate::daemon::daemon_process_alive_at(&paths))
-                    .is_ok_and(|present| !present);
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    DaemonTransitioning { reservation_only },
-                ));
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                DaemonNotRunning,
-            ));
+        let starts_none = crate::control::daemon_autostart_disabled();
+        if !starts_none && !replaced() {
+            return connect(&bridge_daemon_socket()?);
         }
-        Err(_) if replaced() => return Err(io::Error::other(BridgeReplaced)),
-        Err(_) => connect(&bridge_daemon_socket()?)?,
-    };
-    Ok(stream)
+        let held = crate::daemon::HostLease::is_held_at(&path).map_err(io::Error::other)?;
+        // Only a definitive answer can refine the legacy receipt.
+        // A daemon starting up may not have published its PID yet.
+        let reservation_only = held
+            && crate::daemon::RuntimePaths::discover()
+                .and_then(|paths| crate::daemon::daemon_process_alive_at(&paths))
+                .is_ok_and(|present| !present);
+        if held && !reservation_only && Instant::now() < until {
+            pauses.pause(until);
+            continue;
+        }
+        return Err(if !starts_none {
+            io::Error::other(BridgeReplaced)
+        } else if held {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                DaemonTransitioning { reservation_only },
+            )
+        } else {
+            io::Error::new(io::ErrorKind::NotConnected, DaemonNotRunning)
+        });
+    }
 }
 
 fn relay_stdio(

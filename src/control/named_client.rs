@@ -30,6 +30,7 @@ const RESUME_CHAT_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a conversation may take to go on under another account.
 const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
+#[derive(Clone, Copy)]
 struct RequestBudget {
     max_write_time: Option<Duration>,
     reply: Instant,
@@ -888,6 +889,23 @@ impl ControlClient {
     fn request_named_at<R: Operation>(
         &mut self,
         request: R,
+        sign: Signer,
+        budget: Option<RequestBudget>,
+    ) -> Result<Option<R::Reply>, ControlError> {
+        // The request carries what the device gave this connection for the
+        // calling session, which another connection has to prove again.
+        if self.device_peer.is_some() {
+            return self.request_named_on_connection(&request, sign, budget);
+        }
+        let end = budget.map(|budget| budget.reply);
+        self.ask_as(request.asked(), end, |client| {
+            client.request_named_on_connection(&request, sign, budget)
+        })
+    }
+
+    fn request_named_on_connection<R: Operation>(
+        &mut self,
+        request: &R,
         sign: Signer,
         budget: Option<RequestBudget>,
     ) -> Result<Option<R::Reply>, ControlError> {

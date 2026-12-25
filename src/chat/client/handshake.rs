@@ -581,6 +581,13 @@ pub(super) fn receive_handshake_decoding(
             }
         })?
         .ok_or("Daemon disconnected")?;
+    // The last word of a daemon that leaves, in place of its greeting or of an
+    // answer. It has done nothing of what it hasn't answered.
+    if matches!(envelope.message, ServerMessage::HostShuttingDown) {
+        #[cfg(feature = "ui")]
+        crate::daemon_health::disconnected(stream, health_request);
+        return Err("Daemon disconnected".into());
+    }
     match validate_reply(&envelope, PROTOCOL_VERSION, request_id) {
         Ok(()) => {}
         Err(ReplyError::UnsupportedVersion { actual }) => {
