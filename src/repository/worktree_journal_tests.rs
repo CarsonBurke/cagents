@@ -962,6 +962,80 @@ fn a_missing_worktree_locked_since_the_request_is_not_replaced() {
     assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
 }
 
+/// Stops the creation while it fetches, by a cancellation or a failure.
+struct StopAtFetch {
+    cancels: bool,
+}
+
+impl ProcessExecutor for StopAtFetch {
+    fn execute(
+        &self,
+        command: &CommandSpec,
+        token: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        if !command.arguments.iter().any(|argument| argument == "fetch") {
+            return SystemProcessExecutor.execute(command, token);
+        }
+        if self.cancels {
+            token.cancel();
+        }
+        SystemProcessExecutor.execute(&CommandSpec::new("false"), token)
+    }
+}
+
+/// By then the creation is in the journal, while Git's record is still the
+/// missing worktree's own.
+#[test]
+fn a_replacement_stopped_while_it_fetches_leaves_the_name_and_the_folder_free() {
+    // The missing worktree's own branch, and one that isn't there yet.
+    for (branch, cancels) in [
+        ("foo", true),
+        ("foo", false),
+        ("topic", true),
+        ("topic", false),
+    ] {
+        let mut fixture = Fixture::new();
+        let (destination, admin) = missing_worktree(&mut fixture, |_, _| {});
+        let remote = fixture.directory.path().join("remote.git");
+        let remote = remote.to_str().unwrap();
+        fixture.git(&["clone", "--bare", ".", remote]);
+        fixture.git(&["--git-dir", remote, "branch", "topic", "main"]);
+        fixture.git(&["remote", "add", "origin", remote]);
+        fixture.resolve(input_at(
+            &fixture,
+            &format!("origin/{branch}"),
+            &destination,
+        ));
+        assert!(fixture.request.replaces_missing);
+        assert_eq!(fixture.request.branch.as_str(), branch);
+
+        let service = RepositoryService::new("git", Arc::new(StopAtFetch { cancels }));
+        let cancellation = CancellationToken::new();
+        let (progress, _) = async_channel::bounded(8);
+        let report = service.create_worktree_journaled(
+            &fixture.store,
+            &fixture.request,
+            7,
+            &cancellation,
+            &progress,
+        );
+        assert_eq!(
+            report.state,
+            WorktreeOperationState::NotCreated,
+            "{report:?}"
+        );
+        assert_eq!(cancellation.is_cancelled(), cancels);
+        let journal = fixture.journal(fixture.request.operation_id);
+        assert!(journal.effects_started && journal.base_oid.is_none());
+        assert!(admin.exists() && !destination.exists());
+
+        fixture.request.operation_id = OperationId::new();
+        let report = fixture.run(&CancellationToken::new());
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        assert!(destination.join("tracked.txt").is_file());
+    }
+}
+
 /// The project can ask Git to leave a submodule out of what it compares.
 #[test]
 fn a_creation_replaces_no_missing_worktree_with_a_staged_submodule_commit() {
