@@ -3772,6 +3772,9 @@ impl Cagents {
         if projection == Projection::Full && !camera_only {
             self.reconcile_startup_pane_notice();
         }
+        if model_update || projection == Projection::Full && !camera_only {
+            self.reconcile_startup_load_notice();
+        }
         self.retire_pane_follow_notice();
         self.settle_put_away();
         self.settle_notice_row();

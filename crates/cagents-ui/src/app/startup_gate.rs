@@ -56,6 +56,9 @@ pub(super) struct State {
     /// What this window last reported, so a failed update's notice that only
     /// repeats it is not shown twice.
     reported_notice: Option<String>,
+    /// This window's standing startup report says that something was still
+    /// loading or reconnecting, which finishing it withdraws.
+    awaits_loading: bool,
     /// Panes named by this window's standing startup warning.
     pane_notice: Vec<ReportedPane>,
     /// The last accepted restore state for the daemon, independent of which
@@ -1019,7 +1022,7 @@ impl Cagents {
         }
         self.observe_unsettled_terminals();
         match self.inspect_startup_panes() {
-            Err(reason) => self.finish_startup_with_notice(reason),
+            Err(reason) => self.finish_startup_still_loading(reason),
             Ok(Some(pending)) => {
                 let now = Instant::now();
                 self.retire_stale_observation(Some(&pending));
@@ -1040,7 +1043,10 @@ impl Cagents {
                 if self.startup_budget_spent(now) {
                     let reason =
                         self.reconnecting_report(self.startup_gate.pending.as_ref().unwrap());
-                    return self.finish_startup_at_deadline(reason);
+                    let report = self.finish_startup_at_deadline(reason);
+                    // A daemon still restoring says itself when it is done.
+                    self.startup_gate.awaits_loading = self.startup_gate.late_restore.is_none();
+                    return report;
                 }
                 let gate = &self.startup_gate;
                 // Do not let the 15s pane-stall fast path preempt the 30s
@@ -1065,7 +1071,7 @@ impl Cagents {
                         .is_some_and(|progressed| now.duration_since(progressed) >= stall_bound)
                 {
                     let reason = self.stalled_report(gate.pending.as_ref().unwrap());
-                    return self.finish_startup_with_notice(reason);
+                    return self.finish_startup_still_loading(reason);
                 }
                 let attach = self.qualify_startup_terminals();
                 Task::batch([attach, poll(), self.inspect_daemon_startup()])
@@ -1402,7 +1408,7 @@ impl Cagents {
             self.startup_gate.views_unready = None;
         }
         match self.inspect_startup_panes() {
-            Err(reason) => return self.finish_startup_with_notice(reason),
+            Err(reason) => return self.finish_startup_still_loading(reason),
             Ok(pending) if pending == inspection.context.pending => {}
             // Every inspection is issued beside the gate's own rescheduled
             // check, which records this move, settled panes included; starting
@@ -1602,7 +1608,11 @@ impl Cagents {
             {
                 match observed.state {
                     StartupState::Restoring { .. } => restore.last_answer = Instant::now(),
-                    StartupState::Ready => return Task::none(),
+                    StartupState::Ready => {
+                        self.startup_gate.awaits_loading = true;
+                        self.reconcile_startup_load_notice();
+                        return Task::none();
+                    }
                     StartupState::Retained { detail } => {
                         // Update the pane and the notice without answering the
                         // launch handshake a second time.
@@ -1635,7 +1645,46 @@ impl Cagents {
                 (Err(reason), notice)
             }
         };
-        self.report_startup_notice(result, notice)
+        let task = self.report_startup_notice(result, notice);
+        // The updater asks for a verdict on the update, but every launch
+        // comes through here, most of them with no update at all.
+        if let Some(shown) = &mut self.status {
+            shown.message = shown.message.replace(NOT_VERIFIED, "");
+        }
+        task
+    }
+
+    /// Reports what this window inspects of itself, which can still finish.
+    fn finish_startup_still_loading(&mut self, outcome: StartupReport) -> Task<Message> {
+        let task = self.finish_startup_with_notice(outcome);
+        self.startup_gate.awaits_loading = true;
+        task
+    }
+
+    /// Withdraws the report that this window's projects or panes hadn't
+    /// loaded once they have. Panes that turned out unable to reconnect are
+    /// then named by a warning of their own.
+    pub(super) fn reconcile_startup_load_notice(&mut self) {
+        if !self.startup_gate.awaits_loading {
+            return;
+        }
+        if !self.notice_stands(NoticeKey::StartupRecovery) {
+            self.startup_gate.awaits_loading = false;
+            return;
+        }
+        let unsettled = match self.inspect_startup_panes() {
+            Ok(None) => None,
+            Err(StartupReport::PaneNotes(notes)) => Some(notes),
+            Ok(Some(_)) | Err(StartupReport::Incomplete(_)) => return,
+        };
+        self.startup_gate.awaits_loading = false;
+        // Nothing here says it any more, so a failed update may.
+        self.startup_gate.reported_notice = None;
+        self.resolve_notice(NoticeKey::StartupRecovery);
+        if let Some(notes) = unsettled {
+            let notice = self.startup_pane_notice(&notes);
+            self.report_notice(notice);
+        }
     }
 
     fn startup_pane_notice(&mut self, notes: &PaneNotes) -> TransientNotice {
@@ -1644,6 +1693,7 @@ impl Cagents {
     }
 
     pub(super) fn reconcile_startup_card_notice(&mut self, card: CardId) {
+        self.reconcile_startup_load_notice();
         if self
             .startup_gate
             .pane_notice
@@ -1781,6 +1831,7 @@ impl Cagents {
     ) -> Task<Message> {
         self.startup_gate.retire_inspections();
         self.startup_gate.reported = true;
+        self.startup_gate.awaits_loading = false;
         instance::finish_window_restore();
         self.startup_gate.reported_notice = Some(notice.message.clone());
         self.status = Some(if result.is_err() {
@@ -1892,7 +1943,7 @@ impl Cagents {
         match self.inspect_startup_panes() {
             Ok(None) => {}
             Ok(Some(_)) => return self.verify_startup_gate(),
-            Err(reason) => return self.finish_startup_with_notice(reason),
+            Err(reason) => return self.finish_startup_still_loading(reason),
         }
         self.startup_gate.reported = true;
         instance::finish_window_restore();
@@ -2014,6 +2065,10 @@ fn split_details(text: &str) -> (&str, Option<&str>) {
     }
     (text, None)
 }
+
+/// What a report tells the updater, which this window leaves out of what it
+/// shows.
+const NOT_VERIFIED: &str = " The update has not been verified.";
 
 /// What this window shows for `reason`. The handshake prefix tells the
 /// launcher how to treat the report and means nothing to the person reading;

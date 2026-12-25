@@ -1113,6 +1113,80 @@ fn ready_or_a_different_daemon_retires_the_late_inspection_without_a_retained_no
     }
 }
 
+/// A daemon that finishes restoring late has nothing left to report once the
+/// panes that waited for it have settled, whichever comes last.
+#[test]
+fn a_late_ready_withdraws_the_report_once_the_panes_have_settled() {
+    // The projects the pane waits for load, and it is found to have ended.
+    let settle_late = |app: &mut Cagents, card: CardId| {
+        app.shared_views.attached.remove(&card);
+        end_terminals(app, &[card]);
+        drop(app.update(Message::TerminalWake {
+            card,
+            generation: 0,
+        }));
+    };
+    let (mut app, card) = restore_past_deadline();
+    let ready = inspect_late(&app, fixture_proof(), StartupState::Ready);
+    drop(app.late_restore_inspected(ready));
+    assert!(
+        app.notice_stands(NoticeKey::StartupRecovery),
+        "a pane is still waiting"
+    );
+    settle_late(&mut app, card);
+    assert!(!app.notice_stands(NoticeKey::StartupRecovery));
+
+    let (mut app, card) = restore_past_deadline();
+    settle_late(&mut app, card);
+    assert!(
+        app.notice_stands(NoticeKey::StartupRecovery),
+        "the daemon is still restoring"
+    );
+    let ready = inspect_late(&app, fixture_proof(), StartupState::Ready);
+    drop(app.late_restore_inspected(ready));
+    assert!(!app.notice_stands(NoticeKey::StartupRecovery));
+}
+
+/// An ordinary launch passes the same gate as one after an update, so what it
+/// says of projects that load slowly mentions none, and goes once they load.
+#[test]
+fn projects_that_load_late_withdraw_their_report_which_names_no_update() {
+    use crate::app::workspace_model_sync::test_server;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let identity = uuid::Uuid::new_v4();
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
+    app.startup_gate = State::fixture_opened();
+    app.startup_gate.budget = Some(Duration::from_secs(60));
+    app.startup_gate.inspected = Some(Instant::now());
+    drop(app.verify_startup_gate());
+    elapse(&mut app, Duration::from_secs(61));
+    drop(app.verify_startup_gate());
+    let shown = reported(&app).unwrap();
+    assert!(shown.contains("projects did not finish loading"), "{shown}");
+    assert!(!shown.contains("update"), "{shown}");
+    assert!(
+        app.startup_gate
+            .reported_notice()
+            .unwrap()
+            .contains("The update has not been verified."),
+        "the updater's own report is recognized by it"
+    );
+
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
+        window::Id::RESERVED,
+        true,
+    ))));
+    assert!(app.notice_stands(NoticeKey::StartupRecovery));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        test_server::connected(crate::workspace_model::WorkspaceModel {
+            identity,
+            sequence: 1,
+            ..Default::default()
+        }),
+    ))));
+    assert!(!app.notice_stands(NoticeKey::StartupRecovery));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn window_retry_replies_from_the_current_workspace_after_an_incomplete_launch() {
