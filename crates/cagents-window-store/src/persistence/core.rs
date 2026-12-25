@@ -8,7 +8,10 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -1052,6 +1055,9 @@ pub struct StateStore {
     path: PathBuf,
     boot_id: BootId,
     recovery: RecoveryReport,
+    /// Whether the saved window view is one this build can't read and has
+    /// not kept a copy of; see [`Self::keep_unread_window_view`].
+    unread_window_view: AtomicBool,
 }
 
 impl StateStore {
@@ -1116,19 +1122,11 @@ impl StateStore {
         metadata(&inner.connection, "window_view_v1")
     }
 
-    /// Keeps the saved window view, which this build can't read, beside the one
-    /// that will replace it. Only the latest such view is kept.
-    pub fn keep_unread_window_view(&self) -> Result<()> {
-        let mut inner = self.lock_inner()?;
-        ensure_open(&inner)?;
-        let transaction = inner
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(value) = metadata(&transaction, "window_view_v1")? {
-            set_metadata(&transaction, "unread_window_view_v1", &value)?;
-        }
-        transaction.commit()?;
-        Ok(())
+    /// Says that this build can't read the saved window view. The next save
+    /// keeps it beside the one that replaces it, or saves nothing. Only the
+    /// latest such view is kept.
+    pub fn keep_unread_window_view(&self) {
+        self.unread_window_view.store(true, Ordering::Release);
     }
 
     pub fn load_dismissed_update(&self) -> Result<Option<String>> {
@@ -1157,8 +1155,19 @@ impl StateStore {
         let transaction = inner
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if self.unread_window_view.load(Ordering::Acquire) {
+            // Copied by SQLite, since it may not even be text to read.
+            transaction.execute(
+                "INSERT INTO metadata (key, value)
+                 SELECT 'unread_window_view_v1', value FROM metadata
+                 WHERE key = 'window_view_v1'
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )?;
+        }
         set_metadata(&transaction, "window_view_v1", value)?;
         transaction.commit()?;
+        self.unread_window_view.store(false, Ordering::Release);
         Ok(())
     }
     pub fn open(path: impl AsRef<Path>, boot_id: BootId) -> Result<Self> {
@@ -1203,6 +1212,7 @@ impl StateStore {
             path: path.to_path_buf(),
             boot_id,
             recovery,
+            unread_window_view: AtomicBool::new(false),
         })
     }
 

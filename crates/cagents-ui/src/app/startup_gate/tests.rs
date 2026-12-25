@@ -832,6 +832,79 @@ fn a_launched_window_opens_with_a_layout_it_cannot_use() {
     assert_eq!(kept, "{\"sidebar_width\":\"wide\"}");
 }
 
+/// A layout this version can't use is replaced only once a copy of it is
+/// kept, however often the window saves its own meanwhile.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unread_layout_is_not_replaced_until_a_copy_is_kept() {
+    const CHILD: &str = "CAGENTS_TEST_UNKEPT_LAYOUT_LAUNCH";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::startup_gate::tests::an_unread_layout_is_not_replaced_until_a_copy_is_kept",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_RUNTIME_DIR", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    const UNREAD: &str = "{\"sidebar_width\":\"wide\"}";
+    let (session, _) = SessionRuntime::open_default().unwrap();
+    session.operation_store().save_window_view(UNREAD).unwrap();
+    drop(session);
+    let database =
+        rusqlite::Connection::open(SessionRuntime::default_database_path().unwrap()).unwrap();
+    database
+        .execute_batch("CREATE TRIGGER refuse_copy BEFORE INSERT ON metadata WHEN NEW.key = 'unread_window_view_v1' BEGIN SELECT RAISE(ABORT, 'fixture refused the copy'); END;")
+        .unwrap();
+    let saved = |key: &str| -> Option<String> {
+        database
+            .query_row("SELECT value FROM metadata WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .ok()
+    };
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.session = Cagents::load_startup(false, true)
+        .unwrap()
+        .bootstrap
+        .session;
+    for _ in 0..2 {
+        let refused = app.capture_window_view_save().unwrap().write();
+        assert!(refused.is_err());
+        drop(app.update(Message::WindowViewSaved(refused)));
+        assert_eq!(saved("window_view_v1").as_deref(), Some(UNREAD));
+    }
+    assert!(app.notices.recent().any(|entry| {
+        entry
+            .notice
+            .message
+            .contains("Couldn't save the window's layout")
+    }));
+
+    database.execute_batch("DROP TRIGGER refuse_copy;").unwrap();
+    for _ in 0..2 {
+        app.capture_window_view_save().unwrap().write().unwrap();
+        assert_eq!(saved("unread_window_view_v1").as_deref(), Some(UNREAD));
+        assert_ne!(saved("window_view_v1").as_deref(), Some(UNREAD));
+    }
+}
+
 /// A window that opens although its store can't be opened says why its panes
 /// are missing. One the launcher waits for hands the reason back instead.
 #[cfg(target_os = "linux")]
