@@ -84,11 +84,7 @@ impl WorkspaceView {
     fn offered(git: bool) -> Vec<Self> {
         [Self::SourceControl, Self::Files, Self::Search]
             .into_iter()
-            .filter(|view| match view {
-                Self::SourceControl => git,
-                Self::Files => true,
-                Self::Search => Cagents::offers_file_search(),
-            })
+            .filter(|view| git || *view != Self::SourceControl)
             .collect()
     }
 
