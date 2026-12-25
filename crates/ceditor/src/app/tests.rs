@@ -7544,6 +7544,29 @@ fn review_chords_stay_with_the_editor_unless_a_review_is_on_screen() {
 }
 
 #[test]
+fn control_n_starts_a_note_unless_it_is_set_to_something_else() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    let chord = character_key("n", keyboard::key::Code::KeyN);
+    // As Ctrl+T does, also from a text field.
+    for (captured, notes) in [(false, 1), (true, 2)] {
+        assert!(app.handle_shortcut(&chord, captured).is_some());
+        assert_eq!(app.tabs.len(), notes);
+    }
+
+    app.shortcuts.toggle_sidebar = "Ctrl+N".into();
+    assert!(app.sidebar_open);
+    drop(app.handle_shortcut(&chord, false));
+    assert!(!app.sidebar_open);
+    assert_eq!(app.tabs.len(), 2);
+
+    app.shortcuts.toggle_sidebar = crate::preferences::EditorShortcuts::default().toggle_sidebar;
+    app.shortcuts.new_tab = "Ctrl+N".into();
+    drop(app.handle_shortcut(&chord, false));
+    assert_eq!(app.tabs.len(), 3, "one note, not one for each");
+}
+
+#[test]
 fn shifted_symbols_do_not_shadow_existing_physical_editor_shortcuts() {
     let mut app = editor();
     app.shortcuts.new_tab = "Ctrl+Shift+!".into();

@@ -1182,6 +1182,15 @@ impl Editor {
         {
             return Some(self.update(Message::GoToTab(index)));
         }
+        // Where other editors have a new file. Settings lists only the
+        // shortcut that can be changed.
+        if pressed.is_none()
+            && cagents::settings::parse_shortcut("Ctrl+N").is_ok_and(|chord| {
+                workspace_widget::shortcut_event_matches_unmodified(chord, event)
+            })
+        {
+            return Some(self.update(Message::NewTab));
+        }
         None
     }
 

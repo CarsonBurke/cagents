@@ -2777,8 +2777,10 @@ scripts/run-ceditor-development /path/to/project   # isolated development identi
   open window has the file, and says so in the terminal.
 - Drag a tab title to change its saved order. Scroll the wheel while dragging
   to reach offscreen tabs; **Escape** cancels the drag.
-- **Ctrl+T** or the plus control creates an untitled note in a scratch folder
-  next to the editor settings; **Ctrl+S** then chooses where it lives.
+- **Ctrl+T**, **Ctrl+N** or the plus control creates an untitled note in a
+  scratch folder next to the editor settings; **Ctrl+S** then chooses where it
+  lives. **Ctrl+N** stops doing so once it is set to something else in Editor
+  settings.
 - Its settings, including file-list mode, are stored separately from cagents.
 - Right-click a file to rename, duplicate, or copy its absolute or relative
   path. Rename and duplicate never overwrite an existing file. Unsaved changes
