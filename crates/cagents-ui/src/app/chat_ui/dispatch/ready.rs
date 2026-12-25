@@ -203,6 +203,11 @@ impl Cagents {
             self.persist();
             return self.start_chat(target.card, named, attempt.intent, None, false);
         }
+        let missing_cli = result
+            .as_ref()
+            .err()
+            .and_then(|failure| chat::failure::not_installed_provider(&failure.message))
+            .filter(|provider| self.account_ui.cli_installed(*provider) != Some(true));
         let result = result.map_err(|failure| self.explain_missing_provider(target.card, failure));
         match result {
             Ok(handle) => {
@@ -488,6 +493,7 @@ impl Cagents {
                     runtime.later_asked = None;
                     runtime.error = None;
                     runtime.capacity_refusal = None;
+                    runtime.missing_cli_failure = None;
                     runtime.resume_failed = false;
                     if attempt.intent == chat::Intent::Resume || !snapshot.exited {
                         runtime.terminal_handoff_stopped = false;
@@ -853,6 +859,8 @@ impl Cagents {
                     runtime.unqueue();
                     runtime.capacity_refusal = (failure.recovery == chat::Recovery::Capacity)
                         .then(|| failure.message.clone());
+                    runtime.missing_cli_failure =
+                        missing_cli.map(|provider| (provider, failure.message.clone()));
                     runtime.start_blocked = blocked_recovery::Reopen::of(failure.recovery);
                     // The relink controls explain this refusal and
                     // disappear when the home becomes available again.
@@ -1081,6 +1089,8 @@ impl Cagents {
                 {
                     runtime.capacity_refusal = (failure.recovery == chat::Recovery::Capacity)
                         .then(|| failure.message.clone());
+                    runtime.missing_cli_failure =
+                        missing_cli.map(|provider| (provider, failure.message.clone()));
                     runtime.error = Some(failure.message);
                     runtime.start_blocked = blocked;
                     // A resume that failed leaves its card where it

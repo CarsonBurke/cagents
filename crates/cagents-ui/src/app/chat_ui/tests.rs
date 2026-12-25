@@ -42164,7 +42164,7 @@ fn a_draft_whose_provider_is_missing_names_one_to_choose_instead() {
     assert_eq!(
         runtime.error.as_deref(),
         Some(
-            "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex there."
+            "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex."
         )
     );
     // The composer doesn't say it a second time.
@@ -42239,7 +42239,7 @@ fn shared_draft_keeps_its_provider_when_the_blank_window_discovers_it_missing() 
     assert_eq!(
         host.draft_provider_note(card).as_deref(),
         Some(
-            "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex there."
+            "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex."
         )
     );
 }
@@ -42249,7 +42249,7 @@ fn shared_draft_keeps_its_provider_when_the_blank_window_discovers_it_missing() 
 /// first send, while it is typed in, until the provider is found (#4413).
 #[test]
 fn a_touched_draft_on_a_missing_provider_says_so_and_stays() {
-    let note = "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex there.";
+    let note = "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex.";
     for typed in [true, false] {
         let (mut app, card, target) = draft_app_for(Provider::Codex);
         let runtime = chat_runtime_mut(&mut app, card);
@@ -42290,8 +42290,171 @@ fn a_touched_draft_on_a_missing_provider_says_so_and_stays() {
     );
     assert_eq!(
         app.draft_provider_note(card).as_deref(),
-        Some("Codex isn't installed on this computer. Install it there to start this chat.")
+        Some("Codex isn't installed on this computer. Install it to start this chat.")
     );
+}
+
+#[test]
+fn missing_provider_note_uses_local_or_remote_phrasing() {
+    use super::lifecycle::format_missing_provider_note;
+
+    assert_eq!(
+        format_missing_provider_note("Claude Code", None, None, false),
+        "Claude Code isn't installed on this computer. Install it to start this chat."
+    );
+    assert_eq!(
+        format_missing_provider_note("Claude Code", None, None, true),
+        "Claude Code isn't installed on this computer. Install it, then try again."
+    );
+    assert_eq!(
+        format_missing_provider_note("Codex", None, Some("Claude"), false),
+        "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex."
+    );
+    assert_eq!(
+        format_missing_provider_note("Claude Code", Some("fw16"), None, false),
+        "Claude Code isn't installed on fw16. Install it there to start this chat."
+    );
+    assert_eq!(
+        format_missing_provider_note("Claude Code", Some("fw16"), None, true),
+        "Claude Code isn't installed on fw16. Install it there, then try again."
+    );
+    assert_eq!(
+        format_missing_provider_note("Codex", Some("fw16"), Some("Claude"), false),
+        "Codex isn't installed on fw16. Choose a model under Claude in the model menu, or install Codex there."
+    );
+}
+
+#[test]
+fn missing_cli_start_failure_on_draft_offers_install_and_try_again() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    for provider in Provider::ALL {
+        app.account_ui.set_cli_for_test(provider, false);
+    }
+    let (card, target) = starting_chat_for_provider(&mut app, Provider::Claude);
+    answer_start(
+        &mut app,
+        target,
+        Err(chat::StartFailure::retry(
+            chat::failure::provider_not_installed("claude"),
+        )),
+    );
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.is_draft());
+    assert_eq!(runtime.missing_cli_provider(), Some(Provider::Claude));
+    assert_eq!(
+        runtime.error.as_deref(),
+        Some("Claude Code isn't installed on this computer. Install it, then try again.")
+    );
+    let labels = recovery_labels(app.card_view(card, true, false));
+    assert!(
+        labels.iter().any(|label| label
+            == "Claude Code isn't installed on this computer. Install it, then try again."),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Install Claude Code"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .all(|label| !label.contains("isn't connected") && label != "Reconnect"),
+        "{labels:?}"
+    );
+
+    // Once Accounts sees the CLI installed, Try again stays available without
+    // offering Install again.
+    app.account_ui.set_cli_for_test(Provider::Claude, true);
+    let labels = recovery_labels(app.card_view(card, true, false));
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().all(|label| label != "Install Claude Code"),
+        "{labels:?}"
+    );
+}
+
+#[test]
+fn missing_cli_start_failure_on_existing_chat_does_not_enter_reconnect_loop() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    for provider in Provider::ALL {
+        app.account_ui.set_cli_for_test(provider, false);
+    }
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
+    let session = chat_runtime(&app, card).session.clone();
+    drop(app.start_chat(card, session, chat::Intent::RetryStart, None, false));
+    let target = chat_runtime_attempt(&app, card);
+    answer_start(
+        &mut app,
+        target,
+        Err(chat::StartFailure::retry(
+            chat::failure::provider_not_installed("claude"),
+        )),
+    );
+
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.is_draft());
+    assert!(runtime.disconnected);
+    assert_eq!(runtime.missing_cli_provider(), Some(Provider::Claude));
+    assert!(!runtime.connection_offer_stands());
+    assert!(!runtime.says_reconnecting());
+    assert!(!runtime.sends_by_reconnecting());
+    assert_eq!(runtime.readiness(false, false), stopped::Readiness::Cannot);
+    assert_eq!(
+        runtime.way_back("send", false).as_deref(),
+        Some("Install Claude Code, press Try again above, then send.")
+    );
+
+    let stopped = runtime.stopped(false, false);
+    assert_eq!(
+        stopped.guidance,
+        "Claude Code isn't installed on this computer. Install it, then try again."
+    );
+    assert_eq!(
+        stopped.primary,
+        Some((
+            "Install Claude Code",
+            stopped::Press::Install(Provider::Claude),
+            true,
+        ))
+    );
+    assert_eq!(
+        stopped.secondary,
+        Some(("Try again", stopped::Press::Reconnect, true))
+    );
+
+    let labels = recovery_labels(app.card_view(card, true, false));
+    assert!(
+        labels.iter().any(|label| label
+            == "Claude Code isn't installed on this computer. Install it, then try again."),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Install Claude Code"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().all(|label| {
+            !label.contains("isn't connected")
+                && !label.contains("didn't connect")
+                && label != "Reconnect"
+        }),
+        "{labels:?}"
+    );
+
+    // A later unrelated error replaces the missing-CLI recovery.
+    chat_runtime_mut(&mut app, card).error = Some("Daemon disconnected".into());
+    assert_eq!(chat_runtime(&app, card).missing_cli_provider(), None);
 }
 
 /// A draft opened on a provider Accounts already found missing, as one

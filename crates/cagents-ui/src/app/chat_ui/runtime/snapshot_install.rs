@@ -205,6 +205,7 @@ impl Runtime {
             && self.connected()
             && self.start_blocked.is_none()
             && !self.capacity_refused()
+            && !self.missing_cli_failed()
             && !self.identity_refused()
     }
 

@@ -3833,6 +3833,7 @@ impl Cagents {
                     reset_controls,
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
+                    self.missing_cli_action(current),
                     self.antigravity_account_recovery_required(card),
                     self.workspace_holds_chat_start(card),
                     self.composer_send_refusal(runtime.target),

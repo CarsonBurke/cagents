@@ -2389,6 +2389,7 @@ impl Runtime {
             None,
             fresh_available,
             None,
+            MissingCliAction::for_current_device(),
             false,
             false,
             self.send_refusal(fresh_available).map(|(_, note)| note),
@@ -2419,6 +2420,7 @@ impl Runtime {
         reset_controls: Option<crate::app::account_ui::resets::Controls>,
         fresh_available: bool,
         provider_note: Option<String>,
+        missing_cli_action: MissingCliAction,
         waiting_for_account_home: bool,
         waiting_for_workspace: bool,
         send_refusal: Option<String>,
@@ -3135,7 +3137,10 @@ impl Runtime {
         if self.closed_elsewhere {
             content.push(self.closed_draft_controls(transitioning));
         } else if waiting_for_workspace
-            && (self.view_refused.is_some() || self.capacity_refused() || self.identity_refused())
+            && (self.view_refused.is_some()
+                || self.capacity_refused()
+                || self.identity_refused()
+                || self.missing_cli_failed())
         {
             content.push(design::caption(WAITING_FOR_WORKSPACE).into());
         } else if self.view_refused.is_some() {
@@ -3174,6 +3179,11 @@ impl Runtime {
                     .on_press_maybe(enabled.then(|| action(Action::MoveDraftToNewChat(target))))
                     .into(),
             );
+        } else if let Some(provider) = self
+            .missing_cli_provider()
+            .filter(|_| !waiting_for_account_home)
+        {
+            content.push(self.missing_cli_controls(provider, transitioning, missing_cli_action));
         } else if !waiting_for_account_home
             && (self.start_blocked.is_some()
                 || ((self.disconnected || (self.provider_stopped() && !self.silently_parked()))
@@ -4034,7 +4044,13 @@ impl Runtime {
                                 submission_waits
                                     .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
                             )
-                            .chain(self.composer_note_view(provider_note, can_copy_draft))
+                            .chain(self.composer_note_view(
+                                provider_note.map(|text| ProviderNote {
+                                    text,
+                                    action: missing_cli_action,
+                                }),
+                                can_copy_draft,
+                            ))
                             // Above the draft, so the row with Stop keeps
                             // its place for the second press.
                             .chain(self.stop_confirmation())
