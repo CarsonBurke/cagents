@@ -8,30 +8,35 @@ use std::time::{Duration, Instant};
 const NOT_WHOLE: &str = "This chat no longer has all of that message, so it can't be edited. Copy it into a new chat instead.";
 const UNREADY: &str = "This chat isn't ready yet. Edit this message once it is.";
 const COPYING: &str = "Starting a new chat from before this message…";
-const STARTING: &str = "A new chat is already starting from this one.";
 const NO_CHAT: &str = "A new chat can't start from this one, so this message can't be edited.";
 /// What the copy's name ends with, once however often it is copied.
 const EDITED: &str = " (edited)";
 /// Longer than the provider is given to make the copy.
 const PATIENCE: Duration = Duration::from_secs(70);
 
-/// The copy a conversation was asked for, to take an edited message.
+/// The copy a conversation was asked for.
 #[derive(Debug, Default)]
 pub(super) struct Copying {
     asked: Option<Instant>,
+    /// Whether it takes an edited message.
+    edits: bool,
     /// The failure the conversation told of before, which isn't this one's.
     failed_before: Option<chat::Unbranched>,
 }
 
 impl Runtime {
-    /// The provider is asked for a chat from before an edited message, which
-    /// the composer says until the chat opens or fails.
-    pub(super) fn copy_asked(&mut self) {
+    /// The provider is asked for a copy of this chat. One from before an
+    /// edited message, as `edits` says, the composer tells of until the chat
+    /// opens or fails.
+    pub(super) fn copy_asked(&mut self, edits: bool) {
         self.copying = Copying {
             asked: Some(Instant::now()),
+            edits,
             failed_before: self.snapshot.unbranched.clone(),
         };
-        self.note_while(composer_note::Cause::StartingEdited, COPYING);
+        if edits {
+            self.note_while(composer_note::Cause::StartingEdited, COPYING);
+        }
     }
 
     /// Whether the conversation is waking to be asked for that chat.
@@ -59,6 +64,13 @@ impl Runtime {
 
     /// Whether the chat for an edited message is still being started.
     pub(super) fn starting_edited(&self) -> bool {
+        self.copying.edits && self.copy_under_way()
+    }
+
+    /// Whether a chat started from this one, edited or not, is still to open.
+    /// The conversation names only the copy it made last, so another asked
+    /// for meanwhile could be taken for it.
+    pub(super) fn copy_under_way(&self) -> bool {
         self.fork_requested
             && self.connected()
             && self
@@ -67,8 +79,9 @@ impl Runtime {
                 .is_some_and(|asked| asked.elapsed() < PATIENCE)
     }
 
-    /// Says why the chat for an edited message didn't start, once it is known,
-    /// and whether that is now.
+    /// Stops waiting for a copy once it is known to have failed. For an edited
+    /// message this says why, and whether that is now. The conversation's own
+    /// error says it of any other.
     pub(super) fn settle_failed_copy(&mut self) -> bool {
         if !self.fork_requested || self.copying.asked.is_none() {
             return false;
@@ -81,8 +94,10 @@ impl Runtime {
         }
         let reason = failed.reason.clone();
         self.fork_requested = false;
-        self.note_attempt(reason);
-        true
+        if self.copying.edits {
+            self.note_attempt(reason);
+        }
+        self.copying.edits
     }
 
     /// Starts `copy`, made from this conversation, on the model, effort and
@@ -272,16 +287,9 @@ impl Cagents {
         if began {
             return self.edit_first_message(target, prompt);
         }
-        if runtime.starting_edited() {
-            if let Some(runtime) = self.chat_runtime_mut(target) {
-                runtime.note_while(composer_note::Cause::StartingEdited, STARTING);
-            }
-            return Task::none();
-        }
-        // It is asked for once the chat has woken.
-        if runtime.wakes_to_edit() {
-            self.say_in_chat(card, STARTING);
-            return Task::none();
+        // An edit is asked for once the chat has woken.
+        if runtime.wakes_to_edit() || runtime.copy_under_way() {
+            return self.refuse_another_copy(target);
         }
         if self.chat_edit_target(card) != Some(target) {
             return self.refuse_edit(target);
@@ -292,6 +300,19 @@ impl Cagents {
         };
         self.chat_ui.editing.insert(card, prompt);
         self.handle_chat_ui(Action::Command(target, command))
+    }
+
+    /// Leaves the chat being started from this one as it is, and says to wait
+    /// for it.
+    pub(super) fn refuse_another_copy(&mut self, target: Target) -> Task<Message> {
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.close_footer_menus();
+            runtime.note_while(
+                composer_note::Cause::StartingAnother,
+                chat::BRANCH_UNDER_WAY,
+            );
+        }
+        Task::none()
     }
 
     /// Says what to wait for before a message can be edited in a new chat.

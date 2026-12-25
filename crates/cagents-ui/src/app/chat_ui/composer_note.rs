@@ -83,6 +83,8 @@ pub(super) enum Cause {
     FindingOwnMessage,
     /// The chat that takes an edited message is being started.
     StartingEdited,
+    /// Another chat is being started from this one, edited or not.
+    StartingAnother,
 }
 
 /// A state of the pane the composer tells of until it ends.
@@ -550,6 +552,7 @@ impl Runtime {
             Cause::ProviderStopped => self.provider_stopped(),
             Cause::FindingOwnMessage => self.loads_for_own_message(),
             Cause::StartingEdited => self.starting_edited(),
+            Cause::StartingAnother => self.wakes_to_edit() || self.copy_under_way(),
         }
     }
 

@@ -44,7 +44,7 @@ impl Branching {
 
     pub(super) fn start(&mut self, branch: Branch) -> Result<(), String> {
         if self.pending.is_some() {
-            return Err("A new chat is already being started from this one".into());
+            return Err(crate::chat::BRANCH_UNDER_WAY.into());
         }
         let mut wake = self.wake.try_clone().map_err(|error| error.to_string())?;
         let spec = self.spec.clone();

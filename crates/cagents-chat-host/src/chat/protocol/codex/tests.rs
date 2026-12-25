@@ -3183,6 +3183,7 @@ pub(super) fn adapter() -> Codex {
         child_lineage: BTreeMap::new(),
         child_names: BTreeMap::new(),
         branch_points: Vec::new(),
+        edit_deadline: None,
         is_child: false,
         child_failure: None,
         outage: None,
@@ -5648,6 +5649,138 @@ fn no_copy_is_asked_for_without_a_turn_before_the_edited_message() {
     let refused = answer_edit(&mut adapter, &fork.writes[0], "error", error);
     assert!(refused.writes.is_empty());
     assert_eq!(told(&refused), Some(failed));
+}
+
+const COPY_TOOK_TOO_LONG: &str =
+    "Codex took too long to start the new chat. This chat is unchanged. Try again.";
+
+/// The app is told only of a new thread, not of what it was made for.
+#[test]
+fn a_fork_and_an_edited_copy_are_never_made_at_once() {
+    let whole = || Command::Branch { id: None };
+    let refusal = Some(chat::BRANCH_UNDER_WAY);
+    let mut adapter = adapter();
+    let fork = adapter.command(whole()).unwrap();
+    let refused = adapter.command(edit_message_of("three")).err();
+    assert_eq!(refused.as_deref(), refusal);
+    let made = json!({"thread":{"id":EDITED_COPY}});
+    let forked = answer_edit(&mut adapter, &fork.writes[0], "result", made);
+    assert_eq!(forked.events, [Event::Forked(EDITED_COPY.into())]);
+
+    // Each step towards the other keeps the fork waiting, until it opens.
+    let check = copied_for_edit(&mut adapter);
+    assert_eq!(adapter.command(whole()).err().as_deref(), refusal);
+    let name = answer_edit(&mut adapter, &check, "result", turn_ids(&["two"], None));
+    assert_eq!(adapter.command(whole()).err().as_deref(), refusal);
+    answer_edit(&mut adapter, &name.writes[0], "result", json!({}));
+    assert!(adapter.command(whole()).is_ok());
+}
+
+#[test]
+fn a_fork_codex_refuses_is_no_longer_waited_for() {
+    let mut adapter = adapter();
+    let fork = adapter.command(Command::Branch { id: None }).unwrap();
+    let error = json!({"code":-32603,"message":"no room"});
+    let refused = answer_edit(&mut adapter, &fork.writes[0], "error", error);
+    let is_error = |event: &Event| matches!(event, Event::Error { fatal: false, .. });
+    let is_told = |event: &Event| matches!(event, Event::Unbranched(_));
+    assert!(refused.events.iter().any(is_error));
+    assert!(refused.events.iter().any(is_told));
+    assert!(adapter.command(edit_message_of("three")).is_ok());
+}
+
+/// Has the wait for the new thread run out, and no other wait begin.
+fn copy_expires(adapter: &mut Codex) -> Step {
+    let deadline = adapter.outcome_deadline().expect("a copy is waited for");
+    let early = deadline - std::time::Duration::from_millis(1);
+    assert!(adapter.expire_outcome(early).is_none());
+    let expired = adapter.expire_outcome(deadline).unwrap();
+    assert_eq!(adapter.outcome_deadline(), None);
+    assert!(adapter.expire_outcome(deadline).is_none());
+    expired
+}
+
+#[test]
+fn a_copy_codex_makes_too_late_is_deleted_and_never_opened() {
+    let source = "0198c6a0-0000-7000-8000-00000000000a";
+    let released = json!({"threadId":EDITED_COPY});
+    let deleted = [
+        ("thread/unsubscribe", &released),
+        ("thread/delete", &released),
+    ];
+    for edits in [true, false] {
+        for made in [EDITED_COPY, source, "not-an-id"] {
+            let mut adapter = adapter();
+            adapter.thread = Some(source.into());
+            assert_eq!(adapter.outcome_deadline(), None);
+            let asked = if edits {
+                let find = adapter.command(edit_message_of("two")).unwrap();
+                let listed = turn_ids(&["two", "one"], None);
+                answer_edit(&mut adapter, &find.writes[0], "result", listed)
+            } else {
+                adapter.command(Command::Branch { id: None }).unwrap()
+            };
+            let expired = copy_expires(&mut adapter);
+            assert!(expired.writes.is_empty());
+            assert!(
+                expired
+                    .events
+                    .contains(&Event::Unbranched(COPY_TOOK_TOO_LONG.into()))
+            );
+            // The chat shows a fork's failure itself, as when it is refused.
+            let shown = Event::Error {
+                message: COPY_TOOK_TOO_LONG.into(),
+                fatal: false,
+            };
+            assert_eq!(expired.events.contains(&shown), !edits);
+
+            // Another can be asked for, which the late answer isn't taken for.
+            assert!(adapter.command(edit_message_of("two")).is_ok());
+            let made_late = json!({"thread":{"id":made}});
+            let late = answer_edit(&mut adapter, &asked.writes[0], "result", made_late);
+            assert!(late.events.is_empty());
+            let expected: &[_] = if made == EDITED_COPY { &deleted } else { &[] };
+            assert_eq!(asks(&late), expected);
+            assert!(adapter.edit_under_way());
+        }
+    }
+}
+
+#[test]
+fn an_edit_stops_waiting_for_codex_at_every_step() {
+    // Finding the turn: a late answer asks for no copy.
+    let mut finding = adapter();
+    let find = finding.command(edit_message_of("two")).unwrap();
+    let expired = copy_expires(&mut finding);
+    assert_eq!(told(&expired), Some(COPY_TOOK_TOO_LONG));
+    let listed = turn_ids(&["two", "one"], None);
+    let late = answer_edit(&mut finding, &find.writes[0], "result", listed);
+    assert!(late.writes.is_empty() && late.events.is_empty());
+
+    // An unchecked copy is deleted, and a late answer doesn't open it.
+    let released = json!({"threadId":EDITED_COPY});
+    let mut checking = adapter();
+    let check = copied_for_edit(&mut checking);
+    let expired = copy_expires(&mut checking);
+    assert_eq!(told(&expired), Some(COPY_TOOK_TOO_LONG));
+    assert_eq!(
+        asks(&expired),
+        [
+            ("thread/unsubscribe", &released),
+            ("thread/delete", &released)
+        ]
+    );
+    let late = answer_edit(&mut checking, &check, "result", turn_ids(&["two"], None));
+    assert!(late.writes.is_empty() && late.events.is_empty());
+
+    // A checked one lacks only its name, and opens once.
+    let mut naming = adapter();
+    let check = copied_for_edit(&mut naming);
+    let name = answer_edit(&mut naming, &check, "result", turn_ids(&["two"], None));
+    let expired = copy_expires(&mut naming);
+    assert_eq!(expired.events, [Event::Forked(EDITED_COPY.into())]);
+    let late = answer_edit(&mut naming, &name.writes[0], "result", json!({}));
+    assert!(late.writes.is_empty() && late.events.is_empty());
 }
 
 #[test]

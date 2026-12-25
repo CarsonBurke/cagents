@@ -402,6 +402,9 @@ impl Codex {
                         result: Err(message.clone()),
                     });
                 }
+                if matches!(pending, Pending::Fork { .. }) {
+                    step.events.push(Event::Unbranched(message.clone()));
+                }
                 step.events
                     .push(if matches!(pending, Pending::History { .. }) {
                         Event::HistoryError(message)
@@ -1055,7 +1058,7 @@ impl Codex {
                     }));
                     self.read_queue(&mut step)?;
                 }
-                Pending::Fork => {
+                Pending::Fork { .. } => {
                     let id = string(&result["thread"], "id")?;
                     if uuid::Uuid::parse_str(id).is_err() || self.thread.as_deref() == Some(id) {
                         return Err("Codex did not create a distinct conversation".into());

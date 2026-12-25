@@ -1470,7 +1470,9 @@ pub struct Snapshot {
     )]
     pub left_running: crate::agent::background::Tasks,
     /// The last [`Command::BranchBefore`] that started no conversation, which
-    /// is its asker's to be told and no failure of this one.
+    /// is its asker's to be told and no failure of this one. Codex names a
+    /// failed [`Command::Branch`] here too, beside its error, so that its
+    /// asker stops waiting for it.
     #[serde(
         default,
         skip_serializing_if = "crate::terminal_ipc::before_branches_before"
@@ -2499,6 +2501,11 @@ pub const SCHEDULE_UNOWNED: &str = "cagents keeps no schedule for this conversat
 pub const HOOK_CONTEXT: &str = "Hook context";
 /// The name of the step that replaces a conversation's context with a summary.
 pub const COMPACT_CONTEXT: &str = "Compact context";
+
+/// The refusal of another conversation made from one that is still making the
+/// last, which could be taken for it.
+pub const BRANCH_UNDER_WAY: &str =
+    "A new chat is already starting from this one. Wait for it to open, then try again.";
 
 /// The refusal of [`Command::BranchBefore`] by a provider that can't do it.
 pub const BRANCHES_ELSEWHERE: &str = "This chat can't start a new one from an earlier message";
@@ -4684,7 +4691,8 @@ pub enum Event {
     InterruptMode(String),
     BranchPoints(Vec<BranchPoint>),
     Forked(String),
-    /// [`Command::BranchBefore`] started no conversation, for this reason.
+    /// [`Command::BranchBefore`], or Codex's [`Command::Branch`], started no
+    /// conversation, for this reason.
     #[cfg(feature = "host")]
     #[serde(skip)]
     Unbranched(String),

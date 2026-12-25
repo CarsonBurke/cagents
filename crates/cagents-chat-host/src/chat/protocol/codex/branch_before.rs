@@ -4,11 +4,16 @@
 //! it copies the whole thread without a word. So the turn that came before is
 //! found first, and the copy is kept only when it ends with that one.
 use super::*;
+use std::time::{Duration, Instant};
 
 const FAILED: &str = "Codex couldn't start a new chat from this message. This chat is unchanged.";
 const UNSETTLED: &str = "Wait for Codex to finish, then edit this message.";
 const FIRST: &str = "Nothing came before this message. Start a new chat instead.";
-const UNDER_WAY: &str = "A new chat is already being started from this one";
+const TOO_LONG: &str =
+    "Codex took too long to start the new chat. This chat is unchanged. Try again.";
+/// How long Codex is given to make a new thread. The app waits a little
+/// longer, so that it hears of the failure.
+const COPY_WAIT: Duration = Duration::from_secs(60);
 /// Turns asked for at once, by their IDs alone.
 const PAGE: usize = 100;
 /// The most pages read, should Codex never say that a list has ended.
@@ -39,8 +44,21 @@ pub(super) enum BranchBefore {
     Name {
         copy: String,
     },
-    /// Letting go of a copy, which nothing waits for.
+    /// A copy given up on, which is deleted should Codex still make it.
+    Late,
+    /// Letting go of a copy, or a step given up on, which nothing waits for.
     Release,
+}
+
+impl BranchBefore {
+    fn under_way(&self) -> bool {
+        !matches!(self, Self::Late | Self::Release)
+    }
+}
+
+/// When a copy asked for now is given up on.
+pub(super) fn copy_deadline() -> Instant {
+    Instant::now() + COPY_WAIT
 }
 
 impl Codex {
@@ -56,10 +74,10 @@ impl Codex {
         if self.activity.is_busy() || self.compaction_pending() {
             return Err(UNSETTLED.into());
         }
-        if self.pending.values().any(|pending| {
-            matches!(pending, Pending::BranchBefore(stage) if *stage != BranchBefore::Release)
-        }) {
-            return Err(UNDER_WAY.into());
+        // The app is told only of a thread, not of which request made it.
+        let forking = |pending: &Pending| matches!(pending, Pending::Fork { .. });
+        if self.edit_under_way() || self.pending.values().any(forking) {
+            return Err(chat::BRANCH_UNDER_WAY.into());
         }
         let (turn, _) = chat::unanswered::message_key(crate::agent::Provider::Codex, item)
             .and_then(|message| message.split_once('/'))
@@ -70,7 +88,65 @@ impl Codex {
             passed: false,
             pages: 1,
         };
+        self.edit_deadline = Some(copy_deadline());
         self.find_turn_before(None, find, step)
+    }
+
+    /// Whether a thread for an edited message is still being made.
+    pub(super) fn edit_under_way(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::BranchBefore(stage) if stage.under_way()))
+    }
+
+    /// The request for a new thread that is given up on first, and when.
+    pub(super) fn next_copy_due(&self) -> Option<(&str, Instant)> {
+        self.pending
+            .iter()
+            .filter_map(|(id, pending)| {
+                let at = match pending {
+                    Pending::Fork { deadline } => *deadline,
+                    Pending::BranchBefore(stage) if stage.under_way() => self.edit_deadline?,
+                    _ => return None,
+                };
+                Some((id.as_str(), at))
+            })
+            .min_by_key(|(_, at)| *at)
+    }
+
+    /// Gives up on a new thread that Codex has taken too long to make. Its
+    /// answer, should it still come, opens nothing.
+    pub(super) fn expire_copy(&mut self, now: Instant) -> Option<Step> {
+        let (id, _) = self.next_copy_due().filter(|(_, at)| *at <= now)?;
+        let id = id.to_owned();
+        let pending = self.pending.get_mut(&id)?;
+        let rest = match pending {
+            Pending::Fork { .. } | Pending::BranchBefore(BranchBefore::Copy { .. }) => {
+                BranchBefore::Late
+            }
+            _ => BranchBefore::Release,
+        };
+        let given_up = std::mem::replace(pending, Pending::BranchBefore(rest));
+        tracing::warn!("Codex took too long to start a chat from this one");
+        let mut step = Step::default();
+        match given_up {
+            // It holds what it should, and only its name is late.
+            Pending::BranchBefore(BranchBefore::Name { copy }) => {
+                self.open_copy(copy, &mut step);
+                return Some(step);
+            }
+            Pending::BranchBefore(BranchBefore::Check { copy, .. }) => {
+                self.delete_copy(&copy, &mut step);
+            }
+            // Like Codex's own refusal of it, that is the chat's to show.
+            Pending::Fork { .. } => step.events.push(Event::Error {
+                message: TOO_LONG.into(),
+                fatal: false,
+            }),
+            _ => {}
+        }
+        step.events.push(Event::Unbranched(TOO_LONG.into()));
+        Some(step)
     }
 
     fn find_turn_before(
@@ -132,6 +208,12 @@ impl Codex {
                 self.open_copy(copy, step);
                 Ok(())
             }
+            BranchBefore::Late => {
+                if let Some(copy) = self.copy_made(result) {
+                    self.delete_copy(&copy, step);
+                }
+                Ok(())
+            }
             BranchBefore::Release => Ok(()),
         };
         if let Err(reason) = done {
@@ -148,7 +230,7 @@ impl Codex {
             BranchBefore::Check { copy, .. } => self.discard_copy(&copy, step),
             // It holds what it should, and the app names it by itself.
             BranchBefore::Name { copy } => self.open_copy(copy, step),
-            BranchBefore::Release => {}
+            BranchBefore::Late | BranchBefore::Release => {}
         }
     }
 
@@ -185,15 +267,10 @@ impl Codex {
         )
     }
 
-    fn check_copy(
-        &mut self,
-        forked: &Value,
-        last: String,
-        name: String,
-        step: &mut Step,
-    ) -> Result<(), String> {
-        // Only a thread that is surely another one may be deleted later.
-        let copy = forked["thread"]["id"]
+    /// The thread that Codex answered a fork with. Only one that is surely
+    /// another than this may be deleted later.
+    fn copy_made(&self, forked: &Value) -> Option<String> {
+        forked["thread"]["id"]
             .as_str()
             .filter(|id| uuid::Uuid::parse_str(id).is_ok())
             .filter(|id| {
@@ -201,8 +278,17 @@ impl Codex {
                     .as_deref()
                     .is_some_and(|source| !source.eq_ignore_ascii_case(id))
             })
-            .ok_or(FAILED)?
-            .to_owned();
+            .map(str::to_owned)
+    }
+
+    fn check_copy(
+        &mut self,
+        forked: &Value,
+        last: String,
+        name: String,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        let copy = self.copy_made(forked).ok_or(FAILED)?;
         let check = BranchBefore::Check {
             copy: copy.clone(),
             last,
@@ -239,11 +325,16 @@ impl Codex {
         step.events.push(Event::Forked(copy));
     }
 
-    /// Deletes `copy`, which holds other than it should or may do so.
+    /// Deletes `copy`, which holds other than it should or may do so, and says
+    /// that no chat was started.
     fn discard_copy(&mut self, copy: &str, step: &mut Step) {
+        self.delete_copy(copy, step);
+        step.events.push(Event::Unbranched(FAILED.into()));
+    }
+
+    fn delete_copy(&mut self, copy: &str, step: &mut Step) {
         self.release_copy("thread/unsubscribe", copy, step);
         self.release_copy("thread/delete", copy, step);
-        step.events.push(Event::Unbranched(FAILED.into()));
     }
 
     fn release_copy(&mut self, method: &str, copy: &str, step: &mut Step) {

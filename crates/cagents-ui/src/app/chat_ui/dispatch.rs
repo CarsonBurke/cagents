@@ -2243,6 +2243,14 @@ impl Cagents {
                     Command::Branch { .. } | Command::BranchBefore { .. }
                 );
                 let edits = matches!(command, Command::BranchBefore { .. });
+                if forks
+                    && !edits
+                    && self
+                        .chat_runtime(target)
+                        .is_some_and(|runtime| runtime.wakes_to_edit() || runtime.starting_edited())
+                {
+                    return self.refuse_another_copy(target);
+                }
                 if forks {
                     let ready = if edits {
                         self.chat_edit_target(target.card)
@@ -2296,10 +2304,7 @@ impl Cagents {
                     runtime.branch_picker = false;
                     runtime.fork_requested = true;
                     runtime.fork_seen = runtime.snapshot.forked.clone();
-                    runtime.copying = Default::default();
-                    if edits {
-                        runtime.copy_asked();
-                    }
+                    runtime.copy_asked(edits);
                 }
                 // Stopped from the keyboard, focus moves to the control
                 // just before Stop, which stays, rather than being lost with

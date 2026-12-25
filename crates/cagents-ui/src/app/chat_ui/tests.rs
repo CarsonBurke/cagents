@@ -22267,7 +22267,7 @@ fn an_earlier_message_is_edited_in_a_chat_from_before_it() {
     drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
     assert_eq!(
         chat_runtime(&app, card).composer_note(),
-        Some("A new chat is already starting from this one.")
+        Some(chat::BRANCH_UNDER_WAY)
     );
 
     fork.id = TerminalId::new();
@@ -22686,6 +22686,47 @@ fn a_codex_message_asks_for_a_copy_or_says_to_wait_for_codex() {
     busy(&mut app, false);
     drop(app.handle_chat_ui(Action::EditInNewChat(target, "two/a/input/0".into())));
     assert!(chat_runtime(&app, card).fork_requested);
+    assert_eq!(app.chat_ui.editing[&card].text, "Make it blue");
+}
+
+/// The chat names only the copy it made last, so while one is on its way
+/// another would be taken for it: an edited message in a whole copy.
+#[test]
+fn a_fork_and_an_edited_codex_message_wait_for_each_other() {
+    let (mut app, card, target) = editable_codex_chat(vec![
+        item("one/a/input/0", chat::Role::User, text("First")),
+        presentation_text("one/b", "Done."),
+        item("two/a/input/0", chat::Role::User, text("Make it blue")),
+        presentation_text("two/b", "It is blue."),
+    ]);
+    let whole = Command::Branch { id: None };
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.capabilities.branch = true;
+    drop(app.handle_chat_ui(Action::Command(target, whole.clone())));
+    settle(&mut app, card, Ok(()));
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, "two/a/input/0".into())));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), Some(chat::BRANCH_UNDER_WAY));
+    assert!(runtime.fork_requested && runtime.commands.is_idle());
+    assert!(!app.chat_ui.editing.contains_key(&card));
+    // The fork fails, which its error says, and the message can be edited.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).unbranched = Some(chat::Unbranched {
+        attempt: 1,
+        reason: "It couldn't be copied.".into(),
+    });
+    assert!(!runtime.settle_failed_copy());
+    assert!(!runtime.fork_requested);
+    assert_eq!(runtime.composer_note(), None);
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, "two/a/input/0".into())));
+    assert_eq!(app.chat_ui.editing[&card].text, "Make it blue");
+
+    // The other way round, the edited message keeps its place.
+    settle(&mut app, card, Ok(()));
+    drop(app.handle_chat_ui(Action::Command(target, whole)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), Some(chat::BRANCH_UNDER_WAY));
+    assert!(runtime.starting_edited() && runtime.commands.is_idle());
     assert_eq!(app.chat_ui.editing[&card].text, "Make it blue");
 }
 
