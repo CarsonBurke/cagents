@@ -1415,7 +1415,11 @@ fn a_command_is_offered_only_while_it_would_do_something() {
 /// would do something for the pane or the project in front (#1110).
 #[test]
 fn a_menu_s_command_is_offered_only_where_it_applies() {
-    use super::super::{start_ui::NEW_BROWSER, tests::context_inspector_test_app};
+    use super::super::{
+        chat_ui::tests::{draft_chat, set_forkable},
+        start_ui::NEW_BROWSER,
+        tests::context_inspector_test_app,
+    };
     let detail = |app: &Cagents, wanted: &str| {
         app.palette_entries()
             .into_iter()
@@ -1456,8 +1460,9 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
     assert!(!offers(&app, "Copy path"));
 
     let (mut four, ids) = super::super::tests::four_terminals();
-    assert!(
-        matches!(detail(&four, "Close other panes"), Some(Detail::Text(panes)) if panes == "3 panes")
+    assert_eq!(
+        detail(&four, "Close other panes").as_deref(),
+        Some("3 panes")
     );
     // The workspace's other slots belong to other places.
     four.slots_ui.slots.open(ids[0], None);
@@ -1465,19 +1470,11 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
     assert!(!offers(&four, "Close other panes"));
 
     let mut chat = context_inspector_test_app(false);
-    let card = super::super::chat_ui::tests::draft_chat(&mut chat);
+    let card = draft_chat(&mut chat);
     assert!(!offers(&chat, "Fork chat…"), "nothing was said yet");
-    let CardRuntime::Chat(runtime) = chat.cards.get_mut(&card).unwrap() else {
-        unreachable!("the card holds a chat")
-    };
-    let snapshot = Arc::make_mut(&mut runtime.snapshot);
-    snapshot.ready = true;
-    snapshot.capabilities.branch = true;
+    set_forkable(&mut chat, card, false);
     assert!(offers(&chat, "Fork chat…"));
-    let CardRuntime::Chat(runtime) = chat.cards.get_mut(&card).unwrap() else {
-        unreachable!("the card holds a chat")
-    };
-    Arc::make_mut(&mut runtime.snapshot).busy = true;
+    set_forkable(&mut chat, card, true);
     assert!(!offers(&chat, "Fork chat…"), "a turn is under way");
 }
 

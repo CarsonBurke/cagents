@@ -41,24 +41,26 @@ fn the_palette_sends_what_the_tab_menu_sends() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     crate::app::chat_ui::tests::draft_chat(&mut app);
     let chat = crate::app::chat_ui::tests::draft_chat(&mut app);
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&chat) else {
-        unreachable!("the card holds a chat")
-    };
-    let snapshot = std::sync::Arc::make_mut(&mut runtime.snapshot);
-    snapshot.ready = true;
-    snapshot.capabilities.branch = true;
+    crate::app::chat_ui::tests::set_forkable(&mut app, chat, false);
     assert_eq!(app.workspace.focused(), Some(chat));
 
     let offered = app.palette_entries();
     let menu = app.pane_menu_entries(chat);
+    // A chat's action is written without what it holds.
+    let written = |message: &Message| match message {
+        Message::ChatUi(chat_ui::Action::BranchPicker(target, open)) => {
+            format!("BranchPicker({target:?}, {open})")
+        }
+        message => format!("{message:?}"),
+    };
     for wanted in ["Copy path", "Close other panes", "Fork chat…"] {
         let in_palette = offered
             .iter()
             .find(|(label, ..)| label.as_str() == wanted)
-            .map(|(_, _, message)| format!("{message:?}"));
+            .map(|(_, _, message)| written(message));
         let in_menu = menu.iter().find_map(|entry| match entry {
             widget::menu::Item::Button(label, _, action) if label.as_str() == wanted => {
-                Some(format!("{:?}", widget::menu::Action::message(action)))
+                Some(written(&widget::menu::Action::message(action)))
             }
             _ => None,
         });
