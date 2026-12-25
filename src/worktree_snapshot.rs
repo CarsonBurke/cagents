@@ -9,6 +9,7 @@ use crate::{
     worktree_cleanup::WORKTREE_CHANGED,
     worktree_content::{Blocker, SNAPSHOT_REFS, Snapshot},
 };
+use cagents_os::credentials::without_credentials;
 use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
@@ -18,7 +19,7 @@ mod abandoned;
 mod hidden;
 mod record;
 
-pub use abandoned::{abandoned, forget};
+pub use abandoned::{abandoned, been_at, forget};
 pub use hidden::hidden_edit;
 pub use record::{MissingWorktree, record_loss, unfinished_operation};
 
@@ -149,7 +150,7 @@ fn accepted(output: ProcessOutput) -> Result<ProcessOutput, ContentError> {
         return Ok(output);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let detail = stderr.lines().find(|line| !line.is_empty()).unwrap_or("");
+    let detail = without_credentials(stderr.lines().find(|line| !line.is_empty()).unwrap_or(""));
     Err(ContentError::Git(format!(
         "git exited with {:?}: {}",
         output.exit_code,
@@ -330,5 +331,26 @@ impl KeptCommits {
             "Commits the worktree had moved away from are saved in {}",
             snapshot.refname
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_git_error_shows_no_credentials() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let git = |arguments: &[&str]| {
+            let command = git_command(directory.path()).args(arguments);
+            checked(&command, &CancellationToken::new())
+        };
+        git(&["init", "-q"]).unwrap();
+        let address = "https://someone:hunter2@example.com/app.git";
+        let error = git(&["remote", "get-url", address])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("example.com/app.git"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
     }
 }

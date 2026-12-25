@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime};
 #[cfg(test)]
 mod tests;
 
-pub(super) use crate::worktree_snapshot::{ContentError, abandoned, forget, record_loss};
+pub(super) use crate::worktree_snapshot::{ContentError, abandoned, been_at, forget, record_loss};
 
 /// `merge-tree --merge-base` and `check-attr --source` arrived in 2.40.
 /// Before it no merge proves that content landed, so only ancestry, a clean
@@ -378,7 +378,7 @@ fn without_generated<'a>(root: &Path, listing: &'a [u8]) -> Vec<&'a [u8]> {
 /// Whether the `.gitignore` in `directory` ignores everything there and says
 /// nothing else, as tools write it. Reads a line as Git does, which takes one
 /// carriage return and then spaces off its end, but no tab.
-fn ignores_all(directory: &Path) -> bool {
+pub(super) fn ignores_all(directory: &Path) -> bool {
     /// More than a comment and the one pattern.
     const LONGEST: u64 = 4096;
     let file = directory.join(".gitignore");
