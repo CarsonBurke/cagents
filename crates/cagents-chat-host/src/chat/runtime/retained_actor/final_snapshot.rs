@@ -4,7 +4,10 @@ use super::transport::RemoteActor;
 use super::transport::{ActorIdentity, PROTOCOL, RetirementReceipt, payload_digest};
 use super::{MAX_FRAME, execution_exit};
 use crate::{
-    chat::{self, Snapshot},
+    chat::{
+        self, Snapshot,
+        failure::{HISTORY_NOT_KEPT, HISTORY_NOT_KEPT_PAUSED, NO_EARLIER_TRANSCRIPT},
+    },
     daemon::holder_registry::{self as registry, Kind, Record},
     model::HostSessionProof,
 };
@@ -84,6 +87,110 @@ impl VerifiedRetirement {
     }
 }
 
+/// The newest messages of a conversation that ended while the window its
+/// readers share was elsewhere in it. Everything else about the conversation
+/// is in the final snapshot, which holds that window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Newest {
+    items: Vec<std::sync::Arc<chat::Item>>,
+    text_copy_sources: chat::TextCopySources,
+    has_earlier: bool,
+    history: chat::HistoryExtent,
+}
+
+impl Newest {
+    pub(super) fn of(snapshot: Snapshot) -> Self {
+        Self {
+            items: snapshot.items,
+            text_copy_sources: snapshot.text_copy_sources,
+            has_earlier: snapshot.has_earlier,
+            history: snapshot.history,
+        }
+    }
+    /// `last`, the final snapshot, with these messages for its window.
+    pub(super) fn shown_in(&self, last: &Snapshot) -> Snapshot {
+        Snapshot {
+            items: self.items.clone(),
+            text_copy_sources: self.text_copy_sources.clone(),
+            has_earlier: self.has_earlier,
+            has_later: false,
+            history: self.history,
+            ..last.clone()
+        }
+    }
+}
+
+/// The window that a reader's `command` moves an ended conversation to from
+/// `shown`. What its helper left is two windows, which may not meet: the one
+/// its readers shared as it ended, `left`, and its `newest` messages. Each
+/// says how far into the conversation it is, so whatever lies between them
+/// stays a gap of its size rather than being passed over.
+///
+/// Neither window has a next page. A reader who goes on past one looks at the
+/// space beside it, and seeks from there. `paused` is whether a message
+/// resumes the conversation, and with it what lies between them.
+pub(super) fn page(
+    command: &chat::Command,
+    shown: &Snapshot,
+    left: Option<&Snapshot>,
+    newest: Option<&Newest>,
+    paused: bool,
+) -> Result<Snapshot, String> {
+    let not_kept = if paused {
+        HISTORY_NOT_KEPT_PAUSED
+    } else {
+        HISTORY_NOT_KEPT
+    };
+    let last = match newest {
+        Some(newest) => Some(newest.shown_in(shown)),
+        None => (!shown.has_later).then(|| shown.clone()),
+    };
+    match command {
+        chat::Command::Refresh => last.ok_or_else(|| not_kept.into()),
+        chat::Command::Seek { index } => {
+            let left = left.map(|left| Snapshot {
+                items: left.items.clone(),
+                text_copy_sources: left.text_copy_sources.clone(),
+                has_earlier: left.has_earlier,
+                has_later: left.has_later,
+                history: left.history,
+                ..shown.clone()
+            });
+            [last, left, Some(shown.clone())]
+                .into_iter()
+                .flatten()
+                .find(|window| holds(window, *index))
+                .ok_or_else(|| not_kept.into())
+        }
+        // The pane takes these two as nothing to load there, and says nothing.
+        chat::Command::LoadLater => Err("No newer cached transcript is available".into()),
+        chat::Command::LoadEarlier if !shown.has_earlier || shown.history.before > 0 => {
+            Err(NO_EARLIER_TRANSCRIPT.into())
+        }
+        _ => Err(not_kept.into()),
+    }
+}
+
+/// Whether the conversation's item at `index` is in `window`, or would be
+/// after its newest.
+fn holds(window: &Snapshot, index: u64) -> bool {
+    fn whole(id: &str) -> &str {
+        chat::TranscriptPart::parse(id).map_or(id, |part| part.item)
+    }
+    // A long message is one item, however many rows it has.
+    let items = window
+        .items
+        .chunk_by(|row, next| whole(&row.id) == whole(&next.id))
+        .count() as u64;
+    index
+        .checked_sub(window.history.before)
+        .is_some_and(|offset| !window.has_later || offset < items)
+}
+
+/// The most a final publication takes with [`Newest`] in it. One reply carries
+/// both along with the actor's metadata, so this stays well below a frame.
+const MAX_WITH_NEWEST: usize = MAX_FRAME / 2;
+
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     #[serde(
@@ -99,6 +206,10 @@ struct Receipt {
     launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
     confirmed_session: Option<String>,
     snapshot: Snapshot,
+    /// Absent where the snapshot holds the newest messages itself, where both
+    /// would not fit, and from an older helper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newest: Option<Newest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
     #[cfg(target_os = "macos")]
@@ -127,6 +238,17 @@ impl Receipt {
     fn final_queue(self) -> Option<Vec<chat::QueuedMessage>> {
         (!self.compacted || self.queue_retained).then_some(self.snapshot.queued_messages)
     }
+    /// What is published of it, without the newest messages where they would
+    /// make it too large.
+    fn published(&mut self) -> Result<Vec<u8>, String> {
+        let encode = |receipt: &Self| serde_json::to_vec(receipt).map_err(|e| e.to_string());
+        let bytes = encode(self)?;
+        if self.newest.is_none() || bytes.len() <= MAX_WITH_NEWEST {
+            return Ok(bytes);
+        }
+        self.newest = None;
+        encode(self)
+    }
 }
 fn path(record: &Record) -> Result<PathBuf, String> {
     Ok(registry::directory(Kind::Native)?.join(format!(
@@ -134,6 +256,7 @@ fn path(record: &Record) -> Result<PathBuf, String> {
         record.terminal, record.holder.pid, record.holder.start
     )))
 }
+/// Returns the newest messages it published beside `snapshot`.
 pub(super) fn save(
     installed: bool,
     identity: &ActorIdentity,
@@ -144,12 +267,13 @@ pub(super) fn save(
     scope: Result<&crate::account::scope::LaunchAccountScope, &str>,
     confirmed_session: Option<&str>,
     snapshot: &Snapshot,
+    newest: Option<Newest>,
     queue_digest: Option<[u8; 32]>,
     queue_confirmed: bool,
     claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
     #[cfg(target_os = "macos")] detached_cleanup_proved: bool,
-) -> Result<(), String> {
-    let bytes = serde_json::to_vec(&Receipt {
+) -> Result<Option<Newest>, String> {
+    let mut receipt = Receipt {
         installed,
         identity: identity.clone(),
         proof: proof.clone(),
@@ -159,6 +283,7 @@ pub(super) fn save(
         launch_account_scope: scope.cloned().map_err(str::to_owned),
         confirmed_session: confirmed_session.map(str::to_owned),
         snapshot: snapshot.clone(),
+        newest,
         claude_settings,
         #[cfg(target_os = "macos")]
         detached_cleanup_proved,
@@ -166,8 +291,8 @@ pub(super) fn save(
         queue_retained: false,
         queue_digest,
         queue_confirmed,
-    })
-    .map_err(|error| error.to_string())?;
+    };
+    let bytes = receipt.published()?;
     if bytes.len() > MAX_FRAME - 64 * 1024 {
         return Err(
             "The final retained publication exceeds the private bounded snapshot capacity".into(),
@@ -180,7 +305,8 @@ pub(super) fn save(
     } else {
         path.with_extension("final-spared")
     };
-    storage::publish(&path, proof, &bytes)
+    storage::publish(&path, proof, &bytes)?;
+    Ok(receipt.newest)
 }
 
 fn save_at(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -286,13 +412,13 @@ pub(super) fn read(
     identity: &ActorIdentity,
     proof: &HostSessionProof,
     source: &chat::Session,
-) -> Result<Snapshot, String> {
+) -> Result<(Snapshot, Option<Newest>), String> {
     let receipt = read_receipt(&identity.record)?;
     validate_publication(&receipt, identity, proof, source)?;
     if receipt.compacted {
         return Err("The retired actor's final transcript was already released".into());
     }
-    Ok(receipt.snapshot)
+    Ok((receipt.snapshot, receipt.newest))
 }
 fn read_receipt(record: &Record) -> Result<Receipt, String> {
     read_receipt_if_published(record)?
@@ -717,6 +843,7 @@ fn compact(receipt: &mut Receipt) -> bool {
         return false;
     }
     receipt.snapshot = retired_remnant(&receipt.snapshot);
+    receipt.newest = None;
     receipt.compacted = true;
     receipt.queue_retained = true;
     true
@@ -924,6 +1051,7 @@ pub mod fixture {
             Some(&session),
             &snapshot,
             None,
+            None,
             false,
             None,
             #[cfg(target_os = "macos")]
@@ -983,7 +1111,7 @@ pub mod fixture {
         if !close_proved(&identity, proof, &actor.source)? {
             return Err("Final publication is missing".into());
         }
-        read(&identity, proof, &actor.source)
+        read(&identity, proof, &actor.source).map(|(snapshot, _)| snapshot)
     }
 
     /// Whether the final receipt at `path` was compacted.
@@ -1044,6 +1172,7 @@ mod tests {
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            newest: None,
             claude_settings: None,
         };
         assert!(validate_publication(&live, &identity, &proof, &source).is_err());
@@ -1079,6 +1208,32 @@ mod tests {
         assert!(
             validate_publication(&contradictory, &identity, &proof, &contradictory.source).is_err()
         );
+        // The newest messages are published where there is room, and the
+        // window readers shared always.
+        let message = |text: String| {
+            std::sync::Arc::new(chat::Item {
+                started_at: None,
+                id: "message".into(),
+                role: chat::Role::Assistant,
+                content: chat::ItemContent::Text {
+                    text,
+                    thinking: false,
+                    phase: Default::default(),
+                },
+                at: None,
+            })
+        };
+        receipt.snapshot.items = vec![message("shared".into())];
+        for (bytes, fits) in [(1024, true), (MAX_WITH_NEWEST, false)] {
+            receipt.newest = Some(Newest::of(Snapshot {
+                items: vec![message("x".repeat(bytes))],
+                ..Default::default()
+            }));
+            let published: Receipt = serde_json::from_slice(&receipt.published().unwrap()).unwrap();
+            assert_eq!(published.newest.is_some(), fits);
+            assert_eq!(published.newest, receipt.newest);
+            assert_eq!(published.snapshot.items, receipt.snapshot.items);
+        }
         receipt.snapshot.exited = false;
         assert!(validate_publication(&receipt, &identity, &proof, &source).is_err());
     }
@@ -1138,6 +1293,7 @@ mod tests {
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            newest: None,
             claude_settings: None,
         };
         let make = || RetirementReceipt {
@@ -1236,6 +1392,7 @@ mod tests {
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            newest: None,
             claude_settings: None,
         };
         let retired = RetirementReceipt {
@@ -1503,6 +1660,7 @@ os.waitpid(pid,0)
                 source.launch.session_id.as_deref(),
                 &snapshot,
                 None,
+                None,
                 false,
                 None,
                 false,
@@ -1524,6 +1682,7 @@ os.waitpid(pid,0)
             Ok(&captured),
             source.launch.session_id.as_deref(),
             &snapshot,
+            None,
             Some(recovery_digest),
             false,
             None,
@@ -1777,6 +1936,7 @@ os.waitpid(pid,0)
                 ..Default::default()
             },
             None,
+            None,
             false,
             None,
             #[cfg(target_os = "macos")]
@@ -1855,6 +2015,7 @@ os.waitpid(pid,0)
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            newest: None,
             claude_settings: None,
         };
         save_at(&path, &serde_json::to_vec(&receipt).unwrap()).unwrap();
