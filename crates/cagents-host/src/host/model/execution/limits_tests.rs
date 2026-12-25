@@ -116,7 +116,12 @@ fn a_held_run_is_sent_only_what_carries_it_on() {
     let waiting = registry.held_agent_runs().unwrap();
     assert_eq!(waiting.len(), 1);
     assert_eq!((waiting[0].run, waiting[0].stopped_ms), (run, 5));
-    assert!(waiting[0].may_go_on);
+    assert!(waiting[0].may_go_on && !waiting[0].waits_for_newer);
+    let mark = [run.to_string()];
+    let marks = |sql: &str| registry.db.execute(sql, mark.clone()).unwrap();
+    marks("INSERT INTO holds(subject, feature) VALUES (?1, 'a later one')");
+    assert!(registry.held_agent_runs().unwrap()[0].waits_for_newer);
+    marks("DELETE FROM holds WHERE subject = ?1");
     // The next daemon finds it as it is.
     registry.interrupt_unproven_agent_runs(6).unwrap();
     assert_eq!(registry.agent_run(run).unwrap(), held);
@@ -1265,6 +1270,18 @@ fn a_cut_off_session_goes_on_until_its_run_ends_or_a_person_takes_over() {
         registry.interrupt_unproven_agent_runs(6).unwrap();
         assert_eq!(going_on(&registry), BTreeSet::from([cut]), "{case}");
         assert_eq!(waits(&registry), [true], "{case}");
+        // One that a later version marked doesn't go on here, and can still be
+        // stopped.
+        registry
+            .db
+            .execute(
+                "INSERT INTO holds(subject, feature) VALUES (?1, 'a later one')",
+                [run.to_string()],
+            )
+            .unwrap();
+        assert!(going_on(&registry).is_empty(), "{case}");
+        assert_eq!(waits(&registry), [true], "{case}");
+        registry.db.execute("DELETE FROM holds", []).unwrap();
         if case == "taken over" {
             registry.claim_agent_interaction(agent, None).unwrap();
             assert!(going_on(&registry).is_empty());

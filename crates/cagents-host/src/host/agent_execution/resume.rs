@@ -575,7 +575,15 @@ pub(super) fn resume(
         Resolved::Stopped(id, title) => (id, title),
     };
     let (id, title) = named;
-    let agent = open_agent(&agents, id).cloned();
+    // The list leaves out an agent that can't be read, whose conversation must
+    // not reopen as one without an agent.
+    let agent = match open_agent(&agents, id) {
+        Some(agent) => Some(agent.clone()),
+        None => registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_for_session(id)?,
+    };
     if !may_resume(&origin, agent.as_ref()) {
         return Err(format!(
             "Session {id} is not yours to resume: a session may resume only the agents it started"

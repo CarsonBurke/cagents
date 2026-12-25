@@ -773,9 +773,37 @@ stores, so an old copy can never feed a later upgrade or seed.
 
 ## Compatibility and rollback
 
-- The daemon schema changes in stages 3 and 5 are new `user_version`s. The
-  daemon compares the store's whole layout with the one it expects, so an
-  older daemon refuses the migrated store outright. Restoring the pre-migration
+- `user_version` is the oldest schema that may use the store, not the newest
+  that did. From schema 73 on (0.2.20) a daemon needs everything it knows to be
+  there exactly as it knows it, and leaves alone what stands on other tables. A
+  release that only adds tables leaves the number as it is, and it and the
+  release before it take turns on one store, with nothing to convert.
+  `schema/additions.rs` lists the added tables and the rules for one:
+  - It refers to an earlier table only with `ON DELETE CASCADE` or `SET NULL`,
+    since an older daemon deletes rows there without knowing of it. No column,
+    index or trigger is added to an earlier table: older daemons refuse the
+    store, and on a `STRICT` table a new column also has SQLite check every row
+    (`ADD COLUMN` on `agent_runs` took 0.5 s with a cold cache, 6 s with ten
+    times the runs, where eight new tables take under a millisecond).
+  - A missing row means "not known". An older daemon adds none.
+  - A row about something an older daemon can change names the revision it is
+    about.
+  - A run or an agent that an older daemon would get wrong without the table has
+    a row in `holds`: its ID, and the name of the feature it needs. A daemon that
+    doesn't know that feature leaves the run in its agent's queue, where it can
+    be cancelled, and starts nothing behind it.
+  - `last_opened` names the build that opened the store last, so that one that
+    finds another there can look again at what may have changed since.
+  - `schema/published.txt` records every definition. A test refuses one that
+    changed or went, since the release before needs it.
+- Raise the number only for a step that changes, drops or rewrites what earlier
+  releases use, in the transaction of its first change. That takes the store from
+  every release that doesn't know the new number, so split it: one release stops
+  needing the old shape and accepts both numbers, and a later one makes the
+  change.
+- Up to schema 72 every change was a new number, and a daemon compares the
+  store's whole layout with the one it expects, so an older daemon refuses the
+  migrated store outright. Restoring the pre-migration
   backup is not a rollback: it discards every daemon write since, including
   native actor ownerships and retirements that running helpers depend on.
   Each schema stage therefore ships a converter back to the previous layout
@@ -851,6 +879,11 @@ stores, so an old copy can never feed a later upgrade or seed.
   with the reason and the prompt's text, up to 4,000 characters, where `within_lead` is
   set or the agent is an Antigravity one that is to start in the sandbox. Only
   the run's result says so.
+- Schema 73 changes nothing the store has. It says that tables may stand beside
+  the ones a daemon knows. The 73 → 72 step drops all of those, whichever release
+  added them, and ends what `holds` keeps waiting, with everything else that the
+  same agent has yet to begin: a prompt not yet sent as cancelled, with the
+  reason and its text, and a run waiting to go on after an update as interrupted.
 - An added field needs no step: a reader skips it. An automation's
   `account_chosen`, whether someone chose the account it names, is absent from
   definitions saved before it was kept, and an older daemon drops it from those

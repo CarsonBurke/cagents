@@ -1344,6 +1344,7 @@ fn start_with_interrupt(
         goes_on_in,
         resumes,
         cut_off,
+        waits_for_newer,
     ) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let behind = store.run_ahead_of(id)?;
@@ -1362,6 +1363,7 @@ fn start_with_interrupt(
             store.held_run_goes_on_in(id)?,
             store.agent_run_resumes_after_update(id)?,
             store.agent_run_was_cut_off(id)?,
+            store.agent_run_waits_for_newer(id)?,
         )
     };
     let fail = |error: String| {
@@ -1429,6 +1431,10 @@ fn start_with_interrupt(
             },
             None,
         ));
+    }
+    // The version that marked it sends it, once that one is back.
+    if waits_for_newer {
+        return Ok((Start::Queued { behind: None }, None));
     }
     // Work ahead of it ended without proof of what it did, as at a restart
     // during that run, so nothing more goes until someone has looked.
@@ -3513,10 +3519,17 @@ fn note_takeover(registry: &Registry, run: &mut Run) -> Result<(), String> {
 }
 
 /// Tells whoever reads an unfinished `run` that it was cut off and cagents has
-/// it go on by itself. One that ended says so in its result.
+/// it go on by itself, or that it waits for a newer version of cagents. One
+/// that ended says in its result that it was cut off.
 fn note_cut(registry: &Registry, run: &mut Run) -> Result<(), String> {
-    if let Some(cut) = registry.agent_run_cut(run.id)? {
-        let said = cut.said(&crate::moment::Calendar::now());
+    let said = if run.state == State::Accepted && registry.agent_run_waits_for_newer(run.id)? {
+        Some("It waits for a newer version of cagents, and goes on once that is installed.".into())
+    } else {
+        registry
+            .agent_run_cut(run.id)?
+            .map(|cut| cut.said(&crate::moment::Calendar::now()))
+    };
+    if let Some(said) = said {
         run.result.diagnostic = Some(match run.result.diagnostic.take() {
             Some(other) => format!("{other}\n{said}"),
             None => said,
@@ -4849,9 +4862,11 @@ pub(super) fn process(
                 registry
                     .agents(Some(&origin))?
                     .into_iter()
-                    .map(|agent| {
-                        let (run, state) = registry.standing_agent_run_state(agent.id)?;
-                        Ok(Summary { agent, run, state })
+                    .filter_map(|agent| {
+                        // One in a state this version has no word for is left
+                        // out, as the reply can't say so.
+                        let standing = registry.standing_agent_run_state(agent.id).transpose()?;
+                        Some(standing.map(|(run, state)| Summary { agent, run, state }))
                     })
                     .collect::<Result<Vec<_>, String>>()?
             };
@@ -5869,11 +5884,11 @@ pub(in crate::host) fn losses(
         let Some(why) = unfinished.lost(session) else {
             continue;
         };
-        let (_, state) = registry
+        let standing = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .standing_agent_run_state(agent.id)?;
-        if state.is_terminal() {
+        if standing.is_some_and(|(_, state)| state.is_terminal()) {
             losses.push(crate::terminal_ipc::named::AgentLost {
                 agent: agent.id,
                 why,

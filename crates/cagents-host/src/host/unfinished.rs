@@ -1159,6 +1159,11 @@ impl Handle {
         Reply {
             chats: self.chats_beside(host, &sessions(&going_on)),
             waiting: self.waiting(&going_on),
+            waiting_for_newer: going_on
+                .iter()
+                .filter(|cut| cut.waits && cut.waits_for_newer)
+                .filter_map(|cut| Some(cut.chat()?.id))
+                .collect(),
             unchecked: Vec::new(),
             settled: self
                 .lock()
