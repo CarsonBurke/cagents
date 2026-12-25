@@ -1485,7 +1485,7 @@ class InstalledProof(Proof):
                 leg["next_ready_ms"] = self.next_ready_ms[target]
             self.watch_windows(leg)
             return self.update(leg, target, pinned_pid, pinned_fd)
-        if ignored := [f"--{name}" for name in ("strikes", "unasked", "flushes") if getattr(self.options, name)]:
+        if ignored := [f"--{name}" for name in ("strikes", "unasked", "flushes", "steps") if getattr(self.options, name)]:
             self.record_failure("option_without_effect", "harness", f"{self.version} replaces itself from outside the "
                                 f"service, where nothing listens to {', '.join(ignored)}", kill_index=kill_index)
         self.watch_windows(leg)
@@ -1684,6 +1684,9 @@ class ComputerProof(InstalledProof):
         shutil.copyfile(SCRIPTS_DIR.parent / "tests/fixtures/computers-ssh.py", ssh)
         ssh.chmod(0o755)
         (self.root / "asleep").mkdir()
+        # Below another computer's service, a command is an agent's program to this one's, which
+        # then hears of a press only at its next look, up to 30 s later.
+        (self.root / "apart").touch()
 
     def seed_workload(self):
         super().seed_workload()
