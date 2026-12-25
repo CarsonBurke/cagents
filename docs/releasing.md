@@ -1008,6 +1008,75 @@ Development builds, and rehearsal builds compiled with
 directory with the same layout (`latest/download/…` and `download/vVERSION/…`).
 Published builds ignore that variable.
 
+### The update status
+
+From 0.2.20 on, installed builds also ask which versions were taken back, and
+which one is offered early to those who set `early_updates = true`. They read it
+from one address that never moves: the asset `cagents-update-status.json` of the
+release `update-status`, a prerelease that is never the latest and holds no
+version of cagents. It is signed with a release key, for the namespace
+`cagents-status`, and each status has a higher number than the one before:
+installed builds ignore any other.
+
+Only GitHub's latest release decides what everybody is offered. Installers and
+builds before 0.2.20 know nothing else, so taking a version back always starts
+there:
+
+1. Make the release before it the latest again:
+   `gh release edit vPREVIOUS -R CarsonBurke/cagents --latest`
+2. Publish a status that takes the version back. `scripts/release-status`
+   refuses to while GitHub still offers it to everybody.
+
+On a computer that has a release key, that is:
+
+```bash
+scripts/release-status make --withdraw 0.2.21 --reason "Chats lose their drafts" --output status.json
+scripts/release-status sign status.json --key KEY --output cagents-update-status.json
+scripts/release-status check cagents-update-status.json
+scripts/release-status publish cagents-update-status.json
+```
+
+`make` starts from the published status, changes what you name, and prints the
+result: read it before you sign, for the reason is shown to people. `check`
+reads the signed file as an installed build does, and without a file the
+published one. `publish` checks it again against GitHub and asks for its number.
+If it was cut off, run it again.
+
+| `make` option | What it says |
+|---|---|
+| `--withdraw V --reason TEXT` | V is taken back, on every platform unless `--target PLATFORM` names some |
+| `--go-back` | with `--withdraw`: computers that run V should leave it (0.2.20 doesn't act on this yet) |
+| `--restore V` | V is no longer taken back |
+| `--candidate V` | V, published but newer than the latest release, is offered early; `none` ends that |
+| `--latest V` | a note of the latest release, which no build acts on; `none` drops it |
+
+Once everybody is offered a candidate, publish a status without it. Until then,
+computers with `early_updates` would keep to it even if it is taken off `latest`
+again. `make` without any option leaves it out by itself.
+
+`make` refuses a version that GitHub hasn't published, and a candidate without
+all of its files. If the published status is lost or damaged, start anew with
+`--number` and one higher than any before, and name everything that is still
+taken back. While [keys change](#trust-generations), sign with a key that each
+build out there trusts, up to four in one file: `sign --key OLD --key NEW`.
+
+The Update status workflow (`.github/workflows/release-status.yml`) does the
+same with the Actions key. Run it twice: the first run shows the exact document
+and its SHA-256, and signs nothing. The second takes the same inputs and that
+SHA-256, and signs and publishes only that document. It cannot run yet, because
+the `release` environment lets only `v*` tags use its key. The repository's owner
+can change that:
+
+```bash
+gh api -X POST repos/CarsonBurke/cagents/environments/release/deployment-branch-policies -f name=main -f type=branch
+```
+
+From then on any workflow on `main` can sign with that key, releases included,
+and not only one that a `v*` tag started.
+
+Never delete the release `update-status`, never make it the latest, and keep
+immutable releases off for the repository: the one asset has to be replaced.
+
 ## Local package builds
 
 `scripts/package-linux.sh` builds the Linux portable archive, Debian package,
