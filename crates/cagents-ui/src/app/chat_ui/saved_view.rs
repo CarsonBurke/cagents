@@ -106,9 +106,15 @@ impl Runtime {
         self.saved_reader().or_else(|| self.handle())
     }
 
-    /// Whether more of the conversation can be read from where the page
-    /// comes from.
+    /// Whether more of the conversation can be read from the page there is.
+    /// Rows kept over a reconnect are no place to go on from: the daemon
+    /// doesn't have them in its window.
     pub(super) fn can_page(&self) -> bool {
+        self.kept_place.is_none() && self.reaches_history()
+    }
+
+    /// Whether the conversation can be read from where the page comes from.
+    pub(super) fn reaches_history(&self) -> bool {
         !self.disconnected
             || self
                 .saved_reader()
