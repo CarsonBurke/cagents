@@ -1203,8 +1203,13 @@ impl Cagents {
         else {
             return None;
         };
-        // The field answers a key first, so the search is already as it left it.
-        let emptied = std::mem::take(&mut self.resume_ui.emptied);
+        // The field answers keys first, several where they come together, so
+        // the search is already as the last of them left it. Only a key that
+        // can have emptied it answers for that.
+        use keyboard::key::Named;
+        let emptied = (matches!(key, keyboard::Key::Named(Named::Delete | Named::Backspace))
+            || modifiers.command() && key.to_latin(*physical_key) == Some('x'))
+            && std::mem::take(&mut self.resume_ui.emptied);
         if *modifiers == keyboard::Modifiers::COMMAND
             && key.to_latin(*physical_key) == Some('z')
             && !self.resume_ui.discarded.is_empty()
@@ -1214,7 +1219,6 @@ impl Cagents {
         let keyboard::Key::Named(key) = key else {
             return None;
         };
-        use keyboard::key::Named;
         // Held down, it doesn't go on to the chats after this one, nor from the
         // last letter of the search to a chat.
         if *key == Named::Delete

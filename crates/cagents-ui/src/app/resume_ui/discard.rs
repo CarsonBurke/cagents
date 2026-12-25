@@ -41,6 +41,13 @@ impl Cagents {
             .collect()
     }
 
+    /// Whether what the closed pane `card` keeps was thrown away, though Undo
+    /// may still bring it back.
+    pub(super) fn is_discarded(&self, card: CardId) -> bool {
+        let mut drafts = self.resume_ui.discarded.iter().flat_map(|it| &it.drafts);
+        drafts.any(|(kept, _)| *kept == card)
+    }
+
     pub(super) fn offers_discard(&self, row: &Row) -> bool {
         self.resume_ui.open && !self.discardable_drafts(row).is_empty()
     }
