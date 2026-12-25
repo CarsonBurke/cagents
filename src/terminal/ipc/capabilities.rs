@@ -119,6 +119,7 @@ pub enum Capability {
     ChatReopens,
     LinkedPrompts,
     DeviceSessions,
+    ChatOwnWindow,
 }
 
 impl Capability {
@@ -211,6 +212,7 @@ impl Capability {
         Self::ChatReopens,
         Self::LinkedPrompts,
         Self::DeviceSessions,
+        Self::ChatOwnWindow,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -307,6 +309,7 @@ impl Capability {
             // session gives an agent as that session's, or refuses it.
             Self::LinkedPrompts => "agent.linked_prompts.v1",
             Self::DeviceSessions => "device.sessions.v1",
+            Self::ChatOwnWindow => "chat.own_window.v1",
         }
     }
 

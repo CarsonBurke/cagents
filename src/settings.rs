@@ -1148,6 +1148,11 @@ pub struct AppSettings {
     pub sidebar_worktrees: SidebarWorktrees,
     #[serde(default)]
     pub sidebar_worktree_overrides: BTreeMap<crate::model::ProjectId, SidebarWorktrees>,
+    /// Optional branch-name prefix prepended to new worktree branches in a
+    /// project, keyed by project id (for example `agent/` or `feat/`). Empty
+    /// entries are omitted.
+    #[serde(default)]
+    pub worktree_branch_prefixes: BTreeMap<crate::model::ProjectId, String>,
     /// The visible mode [`Self::sidebar_worktrees`] last had, which showing
     /// checkouts again from the sidebar returns to. Never Hidden.
     #[serde(default)]
@@ -1618,6 +1623,7 @@ impl Default for AppSettings {
             worktree_sort: WorktreeSort::default(),
             sidebar_worktrees: default_sidebar_worktrees(),
             sidebar_worktree_overrides: BTreeMap::new(),
+            worktree_branch_prefixes: BTreeMap::new(),
             sidebar_worktrees_when_shown: SidebarWorktrees::default(),
             default_worktree_pane: DefaultPane::default(),
             default_channel_pane: DefaultPane::default(),
@@ -3116,6 +3122,19 @@ impl AppSettings {
                 "managed_worktree_directory must be a nonempty path without control characters",
             ));
         }
+        for prefix in self.worktree_branch_prefixes.values_mut() {
+            let trimmed = prefix.trim();
+            if !is_valid_worktree_branch_prefix(trimmed) {
+                return Err(SettingsError::Invalid(
+                    "worktree_branch_prefixes entries must be valid Git branch prefixes",
+                ));
+            }
+            if trimmed.len() != prefix.len() {
+                *prefix = trimmed.to_owned();
+            }
+        }
+        self.worktree_branch_prefixes
+            .retain(|_, prefix| !prefix.is_empty());
         if !(1..=64).contains(&self.lsp_max_sessions) {
             return Err(SettingsError::Invalid(
                 "lsp_max_sessions must be between 1 and 64",
@@ -3135,6 +3154,40 @@ impl AppSettings {
         validate_language_servers(&self.language_servers)?;
         Ok(self)
     }
+
+    /// The trimmed branch prefix saved for `project_id`, or `None` when none is
+    /// configured.
+    pub fn worktree_branch_prefix(&self, project_id: crate::model::ProjectId) -> Option<&str> {
+        self.worktree_branch_prefixes
+            .get(&project_id)
+            .map(|prefix| prefix.trim())
+            .filter(|prefix| !prefix.is_empty())
+    }
+
+    /// Sets or clears the branch prefix saved for `project_id`.
+    pub fn set_worktree_branch_prefix(
+        &mut self,
+        project_id: crate::model::ProjectId,
+        prefix: &str,
+    ) {
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            self.worktree_branch_prefixes.remove(&project_id);
+        } else {
+            self.worktree_branch_prefixes
+                .insert(project_id, prefix.to_owned());
+        }
+    }
+}
+
+/// Whether `prefix` is empty or a valid Git branch-name prefix.
+pub fn is_valid_worktree_branch_prefix(prefix: &str) -> bool {
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        return true;
+    }
+    prefix.len() <= 128
+        && cagents_repository::git::ValidatedBranchName::parse(format!("{prefix}branch")).is_ok()
 }
 
 /// Validates the flattened language-server mapping. An empty list is valid and

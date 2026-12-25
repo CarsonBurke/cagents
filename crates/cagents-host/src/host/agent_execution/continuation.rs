@@ -585,8 +585,11 @@ impl Continuations {
         }
         let mut due = self.settle_held(host, &mut held, &waits, limits, now);
         for (chat, stop) in open {
-            if held.get(&chat).is_some_and(HeldRun::is_automation) {
-                // Followed by what stopped the run.
+            if held
+                .get(&chat)
+                .is_some_and(|held| held.is_automation() || held.waits_for_newer)
+            {
+                // Followed by what stopped the run, or by a later version.
                 self.settle(chat, stop.turn, Next::Settled);
                 continue;
             }
@@ -642,6 +645,9 @@ impl Continuations {
     ) -> Option<u64> {
         let mut due: Option<u64> = None;
         held.retain(|chat, held| {
+            if held.waits_for_newer {
+                return true;
+            }
             if held.may_go_on && waits.iter().any(|wait| wait.run == Some(held.run)) {
                 return true;
             }
@@ -2848,7 +2854,7 @@ pub(super) fn give_up_undecided(host: &SharedHost) {
     }
     match held_runs(host) {
         Ok(held) => {
-            for held in held.values() {
+            for held in held.values().filter(|held| !held.waits_for_newer) {
                 give_up(host, held.run);
             }
         }
@@ -2939,9 +2945,21 @@ pub(in crate::host) fn interrupted(host: &SharedHost, chat: TerminalId) {
     interrupted_by(host, chat, Who::Person);
 }
 
+/// As [`interrupted`], right before the turn is [stopped](unfinished::stopping),
+/// which waits for the disk once for both.
+pub(in crate::host) fn interrupting(host: &SharedHost, chat: TerminalId) {
+    unfinished::interrupting(host, chat, Who::Person);
+    end_waits(host, chat);
+}
+
 /// [`interrupted`], by `who`.
 pub(super) fn interrupted_by(host: &SharedHost, chat: TerminalId, who: Who) {
     unfinished::interrupted(host, chat, who);
+    end_waits(host, chat);
+}
+
+/// Ends what would set an interrupted `chat` to work again.
+fn end_waits(host: &SharedHost, chat: TerminalId) {
     mailbox::interrupted(host, chat);
     if let Some(courier) = host.services().mailbox() {
         courier
@@ -3214,7 +3232,7 @@ fn close_there(host: &SharedHost, session: &chat::Session) -> Result<(), Protoco
         };
         super::super::chat::CloseTarget::for_execution(&state, record, session)
     }?;
-    super::super::chat::close_captured(host, target)?;
+    super::super::chat::close_for_good(host, target)?;
     closed_for_good(host, session.id);
     Ok(())
 }

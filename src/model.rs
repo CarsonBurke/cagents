@@ -162,6 +162,18 @@ pub struct LaunchRecipe {
     pub unset_environment: BTreeSet<String>,
 }
 
+impl LaunchRecipe {
+    /// Whether both start one program the same way: everything that decides
+    /// what runs, and as whom, as every version writes it.
+    pub fn starts_the_same(&self, other: &Self) -> bool {
+        self.program == other.program
+            && self.arguments == other.arguments
+            && self.working_directory == other.working_directory
+            && self.environment == other.environment
+            && self.unset_environment == other.unset_environment
+    }
+}
+
 /// Environment values can carry credentials, so diagnostics name each variable
 /// without printing its value.
 impl std::fmt::Debug for LaunchRecipe {
