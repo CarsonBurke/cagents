@@ -9,6 +9,7 @@
 //! [`SearchFiles`](crate::terminal_ipc::named::SearchFiles).
 
 pub mod names;
+pub mod text;
 #[cfg(feature = "ui")]
 mod window;
 #[cfg(feature = "ui")]

@@ -1,9 +1,7 @@
 //! Shared bounded search rules for editor, diff and project search surfaces.
 use crate::repository_widget::text_editor::{self, MatchBuilder};
 pub use crate::repository_widget::text_editor::{MatchIndex, Matches, Position};
-pub use crate::settings::EditorFindOptions as FindOptions;
-
-const REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+pub use cagents::file_search::text::{FindOptions, pattern};
 
 /// Replacement admission, not a general editing limit: already larger buffers
 /// may shrink or retain their byte length, but cannot grow through Replace.
@@ -105,32 +103,6 @@ fn converted_size(text: &str, case: ReplacementCase, limit: usize) -> Result<usi
         size = checked_output_size(size, bytes, limit)?;
     }
     Ok(size)
-}
-
-pub fn pattern(query: &str, options: FindOptions) -> Result<regex::Regex, String> {
-    let expression = if options.whole_word {
-        format!(r"\b{{start-half}}(?:{query})\b{{end-half}}")
-    } else {
-        query.to_owned()
-    };
-    regex::RegexBuilder::new(&expression)
-        .case_insensitive(!options.case_sensitive)
-        .size_limit(REGEX_SIZE_LIMIT)
-        .dfa_size_limit(2 * REGEX_SIZE_LIMIT)
-        .build()
-        .map_err(|error| {
-            let message = error.to_string();
-            let line = message
-                .lines()
-                .last()
-                .unwrap_or("Invalid regular expression")
-                .trim();
-            line.strip_prefix("error: ")
-                .unwrap_or(line)
-                .chars()
-                .take(240)
-                .collect()
-        })
 }
 
 fn word(character: char) -> bool {
@@ -413,6 +385,32 @@ pub fn replacement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A match names its line by number, so a search of files and the editor
+    /// that shows the match have to count lines alike.
+    #[test]
+    fn lines_break_where_the_editor_breaks_them() {
+        use cosmic::iced::advanced::graphics::text::cosmic_text::LineIter;
+
+        for text in [
+            "",
+            "one",
+            "one\n",
+            "\n\n",
+            "\r\r",
+            "\r\n\r\n",
+            "\n\r\n\r",
+            "\n\r\n",
+            "\r\n\r",
+            "one\r\ntwo\rthree\n\rfour\nfive",
+            "tide\u{2028}same line\u{85}still\u{b}and\u{c}still\n終わり\r",
+        ] {
+            let editor: Vec<_> = LineIter::new(text).map(|(range, _)| &text[range]).collect();
+            let searched: Vec<_> = cagents::file_search::text::lines(text).collect();
+            assert_eq!(searched, editor, "{text:?}");
+        }
+    }
+
     fn count(text: &str, query: &str, options: FindOptions) -> usize {
         find_in_lines(text.lines(), query, options, || false)
             .unwrap()
