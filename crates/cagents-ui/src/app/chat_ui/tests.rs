@@ -6846,15 +6846,21 @@ fn a_seek_uses_the_history_extent_after_an_in_flight_provider_page() {
 fn history_a_paused_chat_lacks_says_why_instead_of_offering_a_retry() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (card, target, handle) = reader_waiting_at_the_start(&mut app);
-    let refusal = chat::failure::HISTORY_NOT_KEPT_PAUSED;
-    settle(&mut app, card, Err(refusal.into()));
     publish(&mut app, target, &handle, |snapshot| {
         snapshot.exited = true;
         snapshot.provider_parked = true;
     });
+    let refusal = chat::failure::HISTORY_NOT_KEPT_PAUSED;
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .scroll_memory
+        .request_edge(None, scroll::Edge::Start);
+    settle(&mut app, card, Err(refusal.into()));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.failed_history_seek(), Some(view::Sought::Start));
     assert_eq!(runtime.history_kept_back(), Some(refusal));
+    // It is said where they look, and not beneath the message box as well.
+    assert_ne!(runtime.composer_note(), Some(refusal));
 
     publish(&mut app, target, &handle, |snapshot| {
         snapshot.exited = false;
