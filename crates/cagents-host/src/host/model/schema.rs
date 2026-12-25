@@ -7,10 +7,12 @@
 //! opened connection if an external actor replaces the database pathname.
 
 mod additions;
+mod static_layout;
 
 use super::{ADDITIONS_SCHEMA, BUSY_TIMEOUT, FILE_MODE, SCHEMA_VERSION};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, config::DbConfig};
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     fs::OpenOptions,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -40,14 +42,14 @@ struct Inspection {
 }
 
 /// A schema object's type, name, table and definition.
-type Object = (String, String, String, Sql);
+type Object = (Cow<'static, str>, Cow<'static, str>, Cow<'static, str>, Sql);
 type Layout = Vec<Object>;
 
 /// A definition, equal to another with the same [`tokens`]. Identical text has
 /// identical tokens, so only text that differs is tokenized. One that has no
 /// tokens equals only itself; [`require_tokens`] says why it is refused.
 #[derive(Clone, Debug)]
-struct Sql(String);
+struct Sql(Cow<'static, str>);
 
 impl PartialEq for Sql {
     fn eq(&self, other: &Self) -> bool {
@@ -648,7 +650,12 @@ fn inspect(db: &Connection) -> Result<Inspection, String> {
     for row in rows {
         let (kind, name, table, sql) = row.map_err(|e| e.to_string())?;
         let sql = sql.ok_or("workspace registry contains an unsupported schema object")?;
-        objects.push((kind, name, table, Sql(sql)));
+        objects.push((
+            Cow::Owned(kind),
+            Cow::Owned(name),
+            Cow::Owned(table),
+            Sql(Cow::Owned(sql)),
+        ));
         if objects.len() > MAX_SCHEMA_OBJECTS {
             return Err("workspace registry schema exceeds its bound".into());
         }
@@ -683,7 +690,10 @@ fn published_version(version: u32) -> Result<&'static PublishedVersion, String> 
         .ok_or_else(|| format!("unsupported published registry layout {version}"))
 }
 
-fn published_complete_layout(version: u32) -> Result<&'static Layout, String> {
+fn published_complete_layout(version: u32) -> Result<&'static [Object], String> {
+    if version == SCHEMA_VERSION || version == ADDITIONS_SCHEMA - 1 {
+        return Ok(static_layout::COMPLETE_72_73);
+    }
     published_version(version)?
         .complete
         .get_or_init(|| {
@@ -692,11 +702,11 @@ fn published_complete_layout(version: u32) -> Result<&'static Layout, String> {
             reference_migration(&tx, version)?;
             Ok(inspect(&tx)?.objects)
         })
-        .as_ref()
+        .as_deref()
         .map_err(Clone::clone)
 }
 
-fn published_legacy_kind_layout(version: u32) -> Result<&'static Layout, String> {
+fn published_legacy_kind_layout(version: u32) -> Result<&'static [Object], String> {
     published_version(version)?
         .legacy_kind
         .get_or_init(|| {
@@ -709,11 +719,11 @@ fn published_legacy_kind_layout(version: u32) -> Result<&'static Layout, String>
                 .map_err(|e| e.to_string())?;
             Ok(inspect(&tx)?.objects)
         })
-        .as_ref()
+        .as_deref()
         .map_err(Clone::clone)
 }
 
-fn require_layout(objects: &Layout) -> Result<(), String> {
+fn require_layout(objects: &[Object]) -> Result<(), String> {
     let complete = published_complete_layout(SCHEMA_VERSION)?;
     if layout_matches(complete, objects, SCHEMA_VERSION, true)? {
         return Ok(());
@@ -758,13 +768,13 @@ fn require_openable(actual: &Inspection) -> Result<AdmittedLayout, String> {
 /// `added` is whether the store must have every one of this release's
 /// [`additions`], as it does once this release has opened it.
 fn layout_matches(
-    published: &Layout,
-    actual: &Layout,
+    published: &[Object],
+    actual: &[Object],
     version: u32,
     added: bool,
 ) -> Result<bool, String> {
     if version < ADDITIONS_SCHEMA {
-        Ok(*published == *actual)
+        Ok(published == actual)
     } else {
         let additions = additions::layout()?;
         Ok(has_layout(published, &additions, actual, added))
@@ -774,8 +784,7 @@ fn layout_matches(
 /// Whether `actual` has all of `published`, and of `additions` all or, unless
 /// they are `added`, those it has, and nothing else on the tables of either.
 /// What it has on other tables is a later release's.
-fn has_layout(published: &Layout, additions: &Layout, actual: &Layout, added: bool) -> bool {
-    let order = |object: &&Object| (object.0.clone(), object.1.clone());
+fn has_layout(published: &[Object], additions: &[Object], actual: &[Object], added: bool) -> bool {
     let mut expected = published
         .iter()
         .chain(additions.iter().filter(|addition| {
@@ -785,7 +794,7 @@ fn has_layout(published: &Layout, additions: &Layout, actual: &Layout, added: bo
                     .any(|object| object.0 == addition.0 && object.1 == addition.1)
         }))
         .collect::<Vec<_>>();
-    expected.sort_by_cached_key(order);
+    expected.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     // SQLite keeps the name of a trigger's table as it was written.
     let table = |object: &Object| object.2.to_ascii_lowercase();
     let known = published
@@ -798,10 +807,11 @@ fn has_layout(published: &Layout, additions: &Layout, actual: &Layout, added: bo
         .filter(|object| known.contains(&table(object)))
         .eq(expected)
 }
+
 /// SQLite keeps definitions that [`tokens`] cannot read, such as one whose
 /// comment holds an apostrophe. Matching a published layout rules them out;
 /// wherever a store isn't matched to one, this must.
-fn require_tokens(objects: &Layout) -> Result<(), String> {
+fn require_tokens(objects: &[Object]) -> Result<(), String> {
     objects
         .iter()
         .try_for_each(|(_, _, _, sql)| tokens(&sql.0).map(drop))
@@ -828,12 +838,12 @@ pub(super) fn require_legacy_views(db: &Connection) -> Result<(), String> {
     ];
     let expected = definitions
         .iter()
-        .map(|(name, sql)| {
+        .map(|&(name, sql)| {
             (
-                "table".to_owned(),
-                name.to_string(),
-                name.to_string(),
-                Sql(sql.to_string()),
+                Cow::Borrowed("table"),
+                Cow::Borrowed(name),
+                Cow::Borrowed(name),
+                Sql(Cow::Borrowed(sql)),
             )
         })
         .collect::<Layout>();
