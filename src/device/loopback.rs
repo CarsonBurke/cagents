@@ -80,9 +80,9 @@ impl Destination {
     }
 }
 
-/// The port here for each of the devices' this process carries. No two of
-/// them share one.
-static CARRIED: LazyLock<Mutex<HashMap<(String, Destination), u16>>> =
+/// The port here for each of the devices' this process carries, and since
+/// when. No two of them share one.
+static CARRIED: LazyLock<Mutex<HashMap<(String, Destination), (u16, Instant)>>> =
     LazyLock::new(Default::default);
 
 /// A link to the device's loopback, made to work here.
@@ -91,6 +91,10 @@ pub struct Opened {
     pub url: Url,
     /// The port there and the one here, where they had to differ.
     pub moved: Option<(u16, u16)>,
+    /// Whether the address as it was given leads there too.
+    pub led: bool,
+    /// When the port here began to lead to the device's.
+    pub since: Instant,
     /// Carries the port's connections until it is dropped. `None` when the
     /// window does already.
     pub carry: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
@@ -108,22 +112,28 @@ pub fn open(device: &Device, url: &Url) -> io::Result<Opened> {
     let there = destination.port;
     let key = (device.host.clone(), destination.clone());
     let mut carried = CARRIED.lock().unwrap_or_else(|p| p.into_inner());
-    let (here, carry) = match carried.get(&key) {
-        Some(&here) => (here, None),
+    // A browser takes `0.0.0.0` for an address listened on here. Another of
+    // the loopback's, such as `127.0.1.1`, is not.
+    let listened = destination.address == "localhost";
+    let (here, since, carry) = match carried.get(&key) {
+        Some(&(here, since)) => (here, since, None),
         None => {
             let (here, listeners) = listen(there)?;
-            carried.insert(key, here);
+            let since = Instant::now();
+            carried.insert(key, (here, since));
             let ends = Ends {
                 device: device.clone(),
                 destination,
                 plain: url.scheme() == "http",
             };
-            (here, Some(Box::pin(carry(listeners, ends)) as _))
+            (here, since, Some(Box::pin(carry(listeners, ends)) as _))
         }
     };
     Ok(Opened {
         url: reaching(url, here)?,
         moved: (here != there).then_some((there, here)),
+        led: listened && here == there,
+        since,
         carry,
     })
 }
@@ -133,12 +143,14 @@ pub fn open(device: &Device, url: &Url) -> io::Result<Opened> {
 /// leads there as it is.
 pub fn open_shown(device: &Device, url: &Url) -> io::Result<Opened> {
     let shown = Destination::of(url).ok_or(io::ErrorKind::InvalidInput)?;
-    if stood_for(device, &shown).is_none() {
+    let Some((_, since)) = stood_for(device, &shown) else {
         return open(device, url);
-    }
+    };
     Ok(Opened {
         url: reaching(url, shown.port)?,
         moved: None,
+        led: true,
+        since,
         carry: None,
     })
 }
@@ -152,17 +164,15 @@ pub fn carried(device: &Device, url: &Url) -> Option<Url> {
     let here = if stood_for(device, &shown).is_some() {
         shown.port
     } else {
-        *CARRIED
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&(device.host.clone(), shown))?
+        let carried = CARRIED.lock().unwrap_or_else(|p| p.into_inner());
+        carried.get(&(device.host.clone(), shown))?.0
     };
     reaching(url, here).ok()
 }
 
-/// Where on `device` the port here of `shown` leads, if it stands for one of
-/// the device's.
-fn stood_for(device: &Device, shown: &Destination) -> Option<Destination> {
+/// Where on `device` the port here of `shown` leads, and since when, if it
+/// stands for one of the device's.
+fn stood_for(device: &Device, shown: &Destination) -> Option<(Destination, Instant)> {
     if shown.address != "localhost" {
         return None;
     }
@@ -170,15 +180,15 @@ fn stood_for(device: &Device, shown: &Destination) -> Option<Destination> {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .iter()
-        .find(|((host, _), here)| *host == device.host && **here == shown.port)
-        .map(|((_, there), _)| there.clone())
+        .find(|((host, _), (here, _))| *host == device.host && *here == shown.port)
+        .map(|((_, there), (_, since))| (there.clone(), *since))
 }
 
 /// `url`, which a browser here shows, as it is written on `device`: what
 /// [`open`] leads here from, now or in a window whose ports here differ.
 pub fn written(device: &Device, url: &Url) -> Url {
     let mut written = url.clone();
-    if let Some(there) = Destination::of(url).and_then(|shown| stood_for(device, &shown)) {
+    if let Some((there, _)) = Destination::of(url).and_then(|shown| stood_for(device, &shown)) {
         // Neither can fail: a web address takes any port, and any IP address.
         let _ = written.set_port(Some(there.port));
         if there.address != "localhost" {
@@ -570,6 +580,27 @@ mod tests {
         }
         let own = url(&format!("http://localhost:{there}/a"));
         assert_eq!(written(&device, &own), own, "nothing here stands on it");
+    }
+
+    /// A browser that went to an address as it was given is sent on only
+    /// where that didn't lead to the device.
+    #[test]
+    fn an_address_leads_there_as_given_only_where_that_is_listened_on() {
+        let device = ends().device;
+        // Free a moment ago, so most likely still.
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let there = free.local_addr().unwrap().port();
+        drop(free);
+        let before = Instant::now();
+        let any = url(&format!("http://0.0.0.0:{there}/"));
+        let first = open_shown(&device, &any).unwrap();
+        assert!(first.carry.is_some());
+        assert!(first.since >= before);
+        assert_eq!(first.led, first.moved.is_none());
+        let again = open_shown(&device, &any).unwrap();
+        assert_eq!((again.led, again.since), (first.led, first.since));
+        let other = open_shown(&device, &url(&format!("http://127.0.1.1:{there}/"))).unwrap();
+        assert!(!other.led, "nothing listens on that address here");
     }
 
     /// The address bar shows the port here. Opened from there again, it still

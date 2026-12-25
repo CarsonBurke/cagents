@@ -1247,6 +1247,8 @@ impl Cagents {
                     .collect();
                 #[cfg(target_os = "linux")]
                 self.browser_history_moved(id, &entries, current);
+                #[cfg(target_os = "linux")]
+                self.history_step_reported(id, &entries, current);
                 // The engine reports its history again with each address
                 // and load; only a change is saved.
                 if let Some(session) = self.browser_session_mut(id)
@@ -1356,6 +1358,8 @@ impl Cagents {
                 DelegateRequest::NewWindow {
                     url,
                     background,
+                    gesture,
+                    asked,
                     window,
                 } => {
                     let url = url.unwrap_or_else(|| {
@@ -1370,6 +1374,8 @@ impl Cagents {
                                 opener: id,
                                 url,
                                 background,
+                                gesture,
+                                asked,
                                 window,
                             })
                         });

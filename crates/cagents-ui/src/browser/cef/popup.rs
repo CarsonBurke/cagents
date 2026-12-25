@@ -273,6 +273,7 @@ mod tests {
             pane: first,
             url: None,
             background: false,
+            gesture: true,
             opened: Some(opened(second, true)),
         };
         let mut close = Vec::new();

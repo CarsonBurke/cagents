@@ -664,6 +664,7 @@ fn run_page(app: &mut Cagents, card: CardId, profile: Option<crate::browser::Pro
             cursor: None,
             load_state: None,
             title: None,
+            stepping: None,
             document: None,
             find: None,
             zoom: cagents_browser::zoom::FULL,

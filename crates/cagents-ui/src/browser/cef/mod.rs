@@ -2387,6 +2387,7 @@ impl Client {
             Event::Popup {
                 url,
                 background,
+                gesture,
                 opened,
                 ..
             } => {
@@ -2396,6 +2397,8 @@ impl Client {
                     .semantic(BrowserEvent::Delegate(DelegateRequest::NewWindow {
                         url,
                         background,
+                        gesture,
+                        asked: Instant::now(),
                         window,
                     }));
             }
@@ -3668,6 +3671,7 @@ mod tests {
                 pane: PaneId(99),
                 url: None,
                 background: false,
+                gesture: true,
                 opened: Some(wire::Opened {
                     pane: window,
                     window: true,
