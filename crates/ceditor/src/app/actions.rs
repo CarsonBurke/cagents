@@ -771,23 +771,31 @@ impl Editor {
             text: self.untitled_text(id),
             language: self.tab(id).and_then(Self::tab_language),
             close: false,
+            replaces: None,
         };
         self.pending_save_as.insert(id, pending);
+        Self::choose_place(id, deleted.is_some(), folder, file_name)
+    }
+
+    /// Asks where to save, starting at `file_name` in `folder`.
+    fn choose_place(
+        id: CardId,
+        deleted: bool,
+        folder: Option<PathBuf>,
+        file_name: String,
+    ) -> Task<Message> {
         cosmic::task::future(async move {
             let mut dialog = cosmic::dialog::file_chooser::save::Dialog::new()
-                .title(
-                    if deleted.is_some() {
-                        "Save as"
-                    } else {
-                        "Save note"
-                    }
-                    .to_owned(),
-                )
+                .title(if deleted { "Save as" } else { "Save note" }.to_owned())
                 .file_name(file_name);
             if let Some(folder) = folder {
                 dialog = dialog.directory(folder);
             }
-            Message::SavedAs(id, chosen_save_path(dialog.save_file().await))
+            let place = chosen_save_path(dialog.save_file().await);
+            // The chooser has asked before it answers with a file that exists.
+            let replaces = place.as_ref().ok().and_then(Option::as_deref);
+            let replaces = replaces.and_then(file_version);
+            Message::SavedAs(id, place, replaces)
         })
     }
 
@@ -796,9 +804,10 @@ impl Editor {
         id: CardId,
         result: Result<Option<PathBuf>, String>,
     ) -> Task<Message> {
-        let Some(pending) = self.pending_save_as.remove(&id) else {
+        let Some(mut pending) = self.pending_save_as.remove(&id) else {
             return Task::none();
         };
+        self.set_notice(NoticeSource::SaveAs, None);
         let path = match result {
             Ok(Some(path)) => path,
             Ok(None) => return Task::none(),
@@ -827,11 +836,42 @@ impl Editor {
                 self.tab(id).and_then(Self::tab_language),
             )
         } else {
-            (pending.text, pending.language)
+            (std::mem::take(&mut pending.text), pending.language.take())
         };
-        if let Err(error) = create_new_file(&path, &text) {
-            self.push_notice(error);
-            return Task::none();
+        let written = match pending.replaces.take() {
+            Some(version) => cagents_ui_kit::editor::replace_version(&path, version, &text)
+                .map_err(|error| error.to_string()),
+            None => create_new_file(&path, &text),
+        };
+        match written {
+            Ok(true) => {}
+            // Not the file the reader agreed to replace, so the chooser asks
+            // about the one there now.
+            Ok(false) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.set_notice(
+                    NoticeSource::SaveAs,
+                    Some(format!(
+                        "\u{201c}{name}\u{201d} changed after you chose it, so nothing was saved. Choose again where to save."
+                    )),
+                );
+                let deleted = self.tab(id).is_some_and(|tab| tab.deleted);
+                let folder = path.parent().map(Path::to_path_buf);
+                let place = Self::choose_place(id, deleted, folder, name.into_owned());
+                self.pending_save_as.insert(
+                    id,
+                    PendingSaveAs {
+                        text,
+                        language,
+                        ..pending
+                    },
+                );
+                return place;
+            }
+            Err(error) => {
+                self.push_notice(error);
+                return Task::none();
+            }
         }
         if self.exiting {
             if open {

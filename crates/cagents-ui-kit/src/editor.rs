@@ -1304,6 +1304,64 @@ fn save_file_with_hooks(
     })
 }
 
+/// Replaces the regular file at `path`, or the one a link there leads to, with
+/// `text` as [`save_file`] does, if it is still at `version`. Answers whether
+/// it was; another file, or none, is left as it is.
+pub fn replace_version(
+    path: &Path,
+    version: fs_safety::FileRevision,
+    text: &str,
+) -> Result<bool, FileIoError> {
+    let path = match fs::canonicalize(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        path => path.map_err(io_error)?,
+    };
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().map(Path::new)) else {
+        return Err(FileIoError::Io("the path names no file".into()));
+    };
+    let _protection = crate::worktree_cleanup::protect(parent).map_err(io_error)?;
+    let parent = worktree_root(parent)?;
+    let current = || {
+        fs_safety::metadata_beneath(&parent, name)
+            .is_ok_and(|entry| fs_safety::FileRevision::from_metadata(&entry) == version)
+    };
+    if !current() {
+        return Ok(false);
+    }
+    let Some(destination) =
+        fs_safety::open_beneath_writable(&parent, name).map_err(resolve_error)?
+    else {
+        return Err(FileIoError::Io("the file is read-only".into()));
+    };
+    let metadata = fs_safety::metadata_of(&destination).map_err(io_error)?;
+    if !metadata.is_file() {
+        return Err(FileIoError::Io("the path names no regular file".into()));
+    }
+    let published = publish_replacement(
+        &parent,
+        name,
+        &destination,
+        text.as_bytes(),
+        metadata.permissions(),
+        || {
+            current()
+                .then_some(())
+                .ok_or_else(|| io::Error::other("the file changed"))
+        },
+        fs_safety::sync_directory,
+    );
+    match published {
+        Ok(durability) => {
+            if let SaveDurability::Unconfirmed { error } = durability {
+                tracing::warn!(path = %path.display(), %error, "the disk did not confirm a save");
+            }
+            Ok(true)
+        }
+        Err(_) if !current() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Writes `bytes` into a temporary sibling that carries the destination's
 /// ownership, permissions, access ACL and content attributes, then renames it over the
 /// destination.
