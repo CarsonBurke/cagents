@@ -772,7 +772,11 @@ impl Registry {
         &self,
         id: crate::model::TerminalId,
     ) -> Result<Option<ChannelId>, String> {
-        self.title_channel(views::store::chat_pane(&self.db, id)?)
+        let card = match views::store::chat_pane(&self.db, id)? {
+            Some(card) => Some(card),
+            None => views::store::terminal_pane(&self.db, id)?,
+        };
+        self.title_channel(card)
     }
 
     pub(crate) fn title_channel_for_terminal(

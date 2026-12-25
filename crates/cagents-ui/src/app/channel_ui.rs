@@ -1509,10 +1509,14 @@ impl Cagents {
             .iter()
             .take_while(|id| **id != chat)
             .any(|id| {
-                self.sidebar_state.card_activity(*id).is_some()
-                    && self.card_state(*id).is_some_and(|card| {
-                        card.existence.is_open() && matches!(card.kind, CardKind::Terminal(_))
-                    })
+                self.card_state(*id).is_some_and(|card| {
+                    card.existence.is_open()
+                        && matches!(&card.kind, CardKind::Terminal(session)
+                            if self.sidebar_state.card_activity(*id).is_some()
+                                || (crate::agent_execution::console_agent(&session.launch)
+                                    .is_some()
+                                    && super::standing::terminal_occupied(session)))
+                })
             })
     }
 

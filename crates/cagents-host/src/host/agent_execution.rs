@@ -5839,6 +5839,9 @@ fn create_console(
         return Err(ConsoleError::Known(error));
     }
     announce(host, registry);
+    if let Some(titles) = host.services().channel_titles() {
+        titles.offer(super::workspace::titles::Target::Terminal(session.id));
+    }
     Ok(())
 }
 

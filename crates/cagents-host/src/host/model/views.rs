@@ -154,15 +154,27 @@ fn ended_terminal(session: &crate::model::TerminalSession) -> bool {
 /// Whether a saved terminal had an agent in it that may still be there.
 pub(in crate::host) fn may_hold_agent(session: &crate::model::TerminalSession) -> bool {
     !ended_terminal(session)
+        && !matches!(
+            session.continuity,
+            crate::model::TerminalContinuity::Failed { .. }
+        )
         && (session.resume_hint.is_some()
-            || crate::agent::Provider::recognize_launch(&session.launch).is_some())
+            || crate::agent::Provider::recognize_launch(&session.launch).is_some()
+            || crate::agent_execution::console_agent(&session.launch).is_some())
+}
+
+/// A terminal left of a channel's first chat, as a title suggestion found it.
+pub(in crate::host) struct LeadingTerminal {
+    pub session: crate::model::TerminalSession,
+    /// Whether an open console agent record can name this terminal on its own.
+    pub console_named: bool,
 }
 
 /// The first chat of a channel, as a title suggestion found it.
 pub(in crate::host) struct TitleConversation {
     pub chat: crate::chat::Session,
     /// The terminals left of it, whose agents name the channel first.
-    pub leading: Vec<crate::model::TerminalSession>,
+    pub leading: Vec<LeadingTerminal>,
     /// Whether the channel shows a name.
     pub titled: bool,
 }
@@ -1284,8 +1296,13 @@ impl Registry {
         }
         let leading = view
             .leading_terminals()
-            .map(|(_, session)| session.clone())
-            .collect();
+            .map(|(_, session)| {
+                Ok::<_, String>(LeadingTerminal {
+                    console_named: super::chat_names::console_agent_title(db, session)?.is_some(),
+                    session: session.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let chat = view
             .panes
             .into_iter()

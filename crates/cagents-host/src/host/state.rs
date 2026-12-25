@@ -1644,6 +1644,8 @@ pub(in crate::host) enum TerminalAgent {
     /// None was seen at the last look, but the one that was here may still
     /// be: it was stopped, the look failed, or the daemon just started.
     Unknown,
+    /// The paired conversation's metadata is momentarily busy; retry.
+    Busy,
     Unnamed,
     Named(String, crate::model::ChannelTitleSource),
 }
@@ -1652,8 +1654,10 @@ impl HostState {
     pub(in crate::host) fn terminal_agent(&self, session: &TerminalSession) -> TerminalAgent {
         let expected = super::model::may_hold_agent(session);
         let Some(record) = self.terminals.get(&session.id) else {
+            let retired_here = self.retired_terminals.contains(&session.id)
+                || session.continuity.live_proof().as_ref() == Some(self.proof());
             // Not started again since the daemon was.
-            return if expected {
+            return if expected && !retired_here {
                 TerminalAgent::Unknown
             } else {
                 TerminalAgent::Absent
@@ -1661,6 +1665,9 @@ impl HostState {
         };
         if !record.running {
             return TerminalAgent::Absent;
+        }
+        if crate::agent_execution::console_agent(&session.launch).is_some() {
+            return self.console_terminal_agent(session);
         }
         if record.agent_provider.is_none() {
             let here = record
@@ -1677,6 +1684,25 @@ impl HostState {
             .map_or(TerminalAgent::Unnamed, |(title, source)| {
                 TerminalAgent::Named(title, source)
             })
+    }
+
+    fn console_terminal_agent(&self, session: &TerminalSession) -> TerminalAgent {
+        let Some(chat) = self
+            .chats
+            .get(&session.id)
+            .filter(|chat| chat.accepts_execution_console(session))
+        else {
+            return TerminalAgent::Absent;
+        };
+        match chat.handle().conversation_naming() {
+            Ok(naming) => naming
+                .title()
+                .map_or(TerminalAgent::Unnamed, |(title, source)| {
+                    TerminalAgent::Named(title, source)
+                }),
+            Err(crate::chat::runtime::TitleUnavailable::Busy) => TerminalAgent::Busy,
+            Err(crate::chat::runtime::TitleUnavailable::Poisoned) => TerminalAgent::Unnamed,
+        }
     }
 }
 
@@ -2103,6 +2129,7 @@ pub(crate) struct HostState {
 
     pub(super) tally_updates: Arc<tokio::sync::Notify>,
     published_terminal_workers: removal::PublishedWorkers,
+    retired_terminals: BTreeSet<TerminalId>,
     shutdown_capabilities: VecDeque<(ShutdownCapability, Instant)>,
     pub(super) native_chat_capacity: usize,
     /// Accounts chosen for launches whose conversations have yet to start.
@@ -2419,6 +2446,7 @@ impl HostState {
             terminal_list_cursors: BTreeMap::new(),
             tally_updates: Arc::new(tokio::sync::Notify::new()),
             published_terminal_workers: Default::default(),
+            retired_terminals: BTreeSet::new(),
             shutdown_capabilities: VecDeque::new(),
             native_chat_capacity: crate::native_chat_capacity::DEFAULT_LIMIT as usize,
             account_reservations: Default::default(),
@@ -2723,6 +2751,11 @@ impl HostState {
         // Its lineage may have no live conversation left for its messages.
         if let Some(courier) = self.services.mailbox() {
             courier.wake();
+        }
+        if record.owns_execution_console()
+            && let Some(titles) = self.services.channel_titles()
+        {
+            titles.offer(super::workspace::titles::Target::Terminal(id));
         }
         Some(record)
     }
@@ -3443,6 +3476,7 @@ impl HostState {
         // Retain this actual departing worker before absence becomes visible.
         self.published_terminal_workers
             .observe(terminal_id, record.handle.execution_instance());
+        self.retired_terminals.insert(terminal_id);
         // Retire the presentation worker before retiring notifications so
         // lock-free activity observers see worker absence ahead of the FIFO
         // notification-retire message.
@@ -3452,6 +3486,9 @@ impl HostState {
         }
         if let Some(courier) = self.services.mailbox() {
             courier.wake();
+        }
+        if let Some(titles) = self.services.channel_titles() {
+            titles.offer(super::workspace::titles::Target::Terminal(terminal_id));
         }
         Some(record)
     }
@@ -3827,6 +3864,7 @@ impl HostState {
         session.resume_hint =
             crate::model::agent_recovery::observed_hint_from_launch(&session.launch);
         self.inventory_changed();
+        self.retired_terminals.remove(&terminal_id);
         self.terminal_completions.watch(terminal_id, &handle);
         self.terminals.insert(
             terminal_id,
