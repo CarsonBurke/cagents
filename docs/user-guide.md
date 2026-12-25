@@ -2352,9 +2352,18 @@ agent has ended in a terminal pane continues in chat in that pane's place, as
 resume picker excludes SDK sessions, so use this picker for native Claude chats.
 Closing a pane does not delete its saved chat.
 
-If the folder a Claude chat ran in is gone, the chat opens to
-read and names the folder. Put the folder back, then press **Resume
-chat**.
+If the folder a Claude chat ran in is gone, the chat opens to read and names the
+folder. Press **Resume chat**: if the folder was a worktree of an open project,
+you can make it again there. A Codex chat asks as soon as you choose it. Any other
+folder is yours to put back.
+
+**Recreate and resume** checks out the chat's branch in the folder it ran in, runs
+the project's worktree setup if it has one, and resumes the chat. Deleting a
+worktree keeps its branch, so its commits are there. Changes that weren't
+committed aren't, unless [a snapshot kept them](#restore-what-a-removal-kept). The
+dialog says when the branch has changed since the chat last ran, no longer exists
+or is checked out in another worktree, and asks for the branch when nothing
+recorded it. On another device it can't tell whether the branch has changed.
 
 Saved Codex chats reconnect to their retained owner when it exists.
 After a confirmed close, or a kernel boot change, the picker resumes the exact

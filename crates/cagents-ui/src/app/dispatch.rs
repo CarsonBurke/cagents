@@ -2713,10 +2713,11 @@ impl Cagents {
                 // The new row, its channel and that channel's first pane
                 // are projected after this update.
                 let terminal = if self.workspace_write_held() {
+                    self.resume_ui.coming_back.remove(&worktree.path);
                     self.notices.record(TransientNotice::warning(Raised::Asked, chat_ui::WAITING_FOR_WORKSPACE));
                     Task::none()
                 } else {
-                    self.open_checkout(worktree.path, true, DurableChange::Content).1
+                    self.enter_created_worktree(worktree.path)
                 };
                 Task::batch([
                     terminal,

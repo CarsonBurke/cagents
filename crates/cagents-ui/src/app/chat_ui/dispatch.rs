@@ -1458,6 +1458,17 @@ impl Cagents {
                     runtime.note_attempt(refusal);
                     return Task::none();
                 }
+                if !runtime.disconnected && stopped::missing_folder(&runtime.snapshot).is_some() {
+                    let title = self
+                        .card_state(target.card)
+                        .map(|card| card.title.clone())
+                        .unwrap_or_default();
+                    if let Some(offer) =
+                        self.offer_gone_worktree(target.card, title, &session, true)
+                    {
+                        return offer;
+                    }
+                }
                 let saved_reader = self.is_saved_history_reader(target.card, &session);
                 let retry = self.chat_retry_intent(target.card, &session);
                 if !saved_reader

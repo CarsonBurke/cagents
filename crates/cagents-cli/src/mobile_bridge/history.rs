@@ -415,7 +415,7 @@ fn conversation(hit: Hit, checkout: &Checkout, open: Option<&Open>) -> api::Save
 /// Why a conversation nothing has open can't go on.
 fn unavailable(hit: &Hit) -> Option<String> {
     if hit.directory_gone {
-        Some("Its folder no longer exists. Restore the folder to resume it.".into())
+        Some("Its folder no longer exists. Resume it on the computer, which can make a removed worktree again.".into())
     } else if !hit.provider.has_native_chat() {
         Some(format!(
             "{} chats go on only in its own app.",

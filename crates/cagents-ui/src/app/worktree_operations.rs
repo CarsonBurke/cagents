@@ -402,6 +402,10 @@ impl Cagents {
         let project_id = operation.project;
         let elsewhere = operation.elsewhere;
         let origin = operation.pr_origin().cloned();
+        let resumes = operation
+            .draft
+            .as_ref()
+            .and_then(|draft| draft.resumes.clone());
         let repository = operation
             .request
             .as_ref()
@@ -479,6 +483,11 @@ impl Cagents {
                     }),
                     setup,
                 ]);
+            }
+            if let Some(chat) = resumes {
+                self.resume_ui
+                    .coming_back
+                    .insert(worktree.path.clone(), chat);
             }
             return Task::batch([
                 close,

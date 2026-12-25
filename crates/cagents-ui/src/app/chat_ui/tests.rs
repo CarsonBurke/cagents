@@ -21075,11 +21075,11 @@ fn a_missing_folder_is_named_with_the_way_to_continue() {
         let runtime = chat_runtime(&app, card);
         assert_eq!(
             runtime.stopped(false, false).guidance,
-            "This conversation ran in /work/shed, which no longer exists. Restore that folder to continue it."
+            "This chat ran in /work/shed, which no longer exists. If that was a project's worktree, Resume chat can make it again."
         );
         assert_eq!(
             runtime.way_back("send", false).as_deref(),
-            Some("Restore the folder this chat ran in, press Resume chat above, then send.")
+            Some("Press Resume chat above to bring back the folder this chat ran in, then send.")
         );
         assert!(!app.chat_takes_resume(card));
     }
@@ -21127,6 +21127,44 @@ fn resume_says_when_its_folder_is_still_missing() {
     assert_ne!(runtime.composer_note(), Some(STILL_MISSING));
     assert_eq!(runtime.composer.text(), "Keep this unsent");
     assert!(runtime.snapshot.ready);
+}
+
+/// Where the missing folder was a project's worktree, Resume asks for that to
+/// be made again rather than for a provider with nowhere to run. Once it is
+/// back, the same press continues.
+#[test]
+fn resume_offers_a_removed_worktree_again_before_it_continues() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().canonicalize().unwrap();
+    let worktree = repository.join(".worktrees/topic");
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "project".into(),
+        repository,
+        Vec::new(),
+        Vec::new(),
+    ));
+    let mut source = reading_saved_history(&mut app, card);
+    source.launch.recipe.working_directory = worktree.clone();
+    app.replace_chat_conversation(card, source.clone());
+    read_only_because(
+        &mut app,
+        card,
+        &source,
+        &String::from(chat::ReadOnlyReason::FolderMissing(worktree.clone())),
+    );
+    let target = chat_runtime(&app, card).target;
+    app.chat_runtime_mut(target).unwrap().session = source;
+
+    drop(app.handle_chat_ui(Action::ResumeSaved(target)));
+    assert!(app.chat_ui.attempt(card).is_none());
+
+    std::fs::create_dir_all(&worktree).unwrap();
+    drop(app.handle_chat_ui(Action::ResumeSaved(target)));
+    let attempt = app.chat_ui.attempt(card).expect("it continues");
+    assert_eq!(attempt.intent, chat::Intent::Start);
 }
 
 /// A provider ready for its first message on `source`'s conversation.

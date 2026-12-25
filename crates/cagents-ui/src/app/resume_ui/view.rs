@@ -590,8 +590,19 @@ impl Cagents {
                 design::accent_text,
             ));
         }
-        resume_warning(row, now, self.resume_ui.missing.contains(&row.directory))
-            .map(|text| (text, design::warning_text as fn(&_) -> _))
+        let missing = self.resume_ui.missing.contains(&row.directory);
+        if missing && self.worktree_once_at(&row.directory).is_some() {
+            return Some((
+                if row.provider == Provider::Claude {
+                    "Its worktree was removed, so it opens read-only. Resume chat there can make the worktree again."
+                } else {
+                    "Its worktree was removed. Resuming can make it again."
+                }
+                .to_owned(),
+                design::warning_text,
+            ));
+        }
+        resume_warning(row, now, missing).map(|text| (text, design::warning_text as fn(&_) -> _))
     }
 
     /// The preview's account of the chosen conversation, a line each, for a

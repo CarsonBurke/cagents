@@ -1369,9 +1369,7 @@ impl Cagents {
             return Task::none();
         }
         if entry.kind == ProjectEntryKind::CreatedWorktree {
-            return self
-                .open_checkout(entry.path, true, DurableChange::Content)
-                .1;
+            return self.enter_created_worktree(entry.path);
         }
         self.open_chosen_project(entry.path)
     }
