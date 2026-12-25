@@ -11732,6 +11732,71 @@ mod repository_clone_navigation {
         assert!(app.refresh_ui.source_reload.due().is_some());
     }
 
+    /// New files are watched for beside a diff that lists them, with no panel
+    /// open, and not beside one that doesn't.
+    #[tokio::test]
+    async fn a_diff_of_an_untracked_file_has_new_ones_watched_for() {
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        let key = bind_sidebar(&mut app, &fixture, card);
+        std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+        std::fs::write(fixture.root.join("new.txt"), "untracked\n").unwrap();
+        read_again(&mut app, &fixture, &key, card).await;
+        assert!(!app.workspace_shown());
+        for (path, area, watched) in [
+            ("other.txt", ChangeArea::Unstaged, false),
+            ("new.txt", ChangeArea::Untracked, true),
+        ] {
+            let task = open_change(&mut app, &key, path, area);
+            settle(&mut app, task).await;
+            drop(app.refresh_git_interest());
+            let interest = app
+                .refresh_ui
+                .git
+                .work
+                .get(&(key.project_id, key.worktree_id));
+            assert_eq!(
+                interest == Some(&crate::git_watch::Interest::Inspected),
+                watched,
+                "{path}"
+            );
+        }
+    }
+
+    /// They are watched for as soon as such a diff is scrolled into view,
+    /// though moving the workspace projects nothing.
+    #[tokio::test]
+    async fn an_untracked_files_diff_scrolled_into_view_has_new_ones_watched_for() {
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        let key = bind_sidebar(&mut app, &fixture, card);
+        std::fs::write(fixture.root.join("new.txt"), "untracked\n").unwrap();
+        read_again(&mut app, &fixture, &key, card).await;
+        let task = open_change(&mut app, &key, "new.txt", ChangeArea::Untracked);
+        settle(&mut app, task).await;
+        let watched = |app: &Cagents| {
+            let work = &app.refresh_ui.git.work;
+            work.get(&(key.project_id, key.worktree_id))
+                == Some(&crate::git_watch::Interest::Inspected)
+        };
+
+        for _ in 0..3 {
+            drop(app.new_native_chat(crate::agent::Provider::Codex, Some(fixture.root.clone())));
+        }
+        app.workspace.resize_viewport(600.0);
+        app.workspace.native_scroll(100_000.0, 600.0);
+        drop(app.catch_up_shown_changes());
+        drop(app.refresh_git_interest());
+        assert!(!watched(&app));
+
+        app.workspace.resize_viewport(2400.0);
+        app.workspace.native_scroll(0.0, 2400.0);
+        assert!(app.catch_up_shown_changes().is_some(), "it is shown again");
+        assert!(watched(&app));
+    }
+
     /// Two browsers on the fixture: the first editing current.txt without
     /// saving and focused, the second clean. other.txt is modified and
     /// new.txt untracked on disk, and Source Control shows both.
@@ -12289,6 +12354,55 @@ mod repository_clone_navigation {
         assert!(app.source_control_is_bound(&key));
     }
 
+    /// A branch's files stay listed beside its diff when an agent commits
+    /// while the panel shows another worktree, but not beside another branch.
+    #[tokio::test]
+    async fn a_file_of_the_branch_keeps_its_list_while_the_panel_shows_another() {
+        let fixture = Fixture::new().await;
+        for arguments in [
+            &["remote", "add", "origin", "/nowhere"][..],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            &["checkout", "-q", "--no-track", "-b", "topic", "origin/main"],
+        ] {
+            git(&fixture, arguments);
+        }
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        git(&fixture, &["commit", "-qam", "topic"]);
+        let (mut app, first) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = app.open_first_review_file(first);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        assert_eq!(position(&app, card), "1 of 2 on branch");
+
+        work_elsewhere(&mut app);
+        let read = |app: &mut Cagents| {
+            let source = SourceControlModel::ready(key.clone(), &snapshot(&fixture));
+            drop(app.secondary_source_snapshot_task(key.clone()));
+            let request = app.inspector_sources.entries[&key].generation;
+            let read = SourceControlRead::Changed(Box::new(source));
+            drop(app.secondary_source_control_loaded(key.clone(), request, Ok(read)));
+        };
+        std::fs::write(fixture.root.join("current.txt"), "changed again\n").unwrap();
+        git(&fixture, &["commit", "-qam", "an agent's"]);
+        read(&mut app);
+        assert_eq!(position(&app, card), "1 of 2 on branch");
+
+        git(&fixture, &["checkout", "-q", "-b", "sideline"]);
+        git(&fixture, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        read(&mut app);
+        assert!(app.review_position(card).is_none());
+    }
+
     /// A change the panel had yet to read as it went to another worktree is
     /// read for the diff that stays on screen.
     #[tokio::test]
@@ -12311,6 +12425,51 @@ mod repository_clone_navigation {
 
         work_elsewhere(&mut app);
         assert!(app.inspector_sources.entries[&key].cancel.is_some());
+    }
+
+    /// The panel, back on a worktree read meanwhile for another one's view,
+    /// reads what it draws open there and that read left out.
+    #[tokio::test]
+    async fn the_panel_reads_what_its_restored_view_opens() {
+        let target = || RepoPath::parse("target").unwrap();
+        for open in [true, false] {
+            let fixture = Fixture::new().await;
+            let (mut app, first) = fixture.app(false, false).await;
+            app.workspace.resize_viewport(2400.0);
+            std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+            let key = bind_sidebar(&mut app, &fixture, first);
+            let model = || {
+                let mut snapshot = snapshot(&fixture);
+                snapshot.files.ignored_directories = vec![target()];
+                SourceControlModel::ready(key.clone(), &snapshot)
+            };
+            app.sidebar_model.source_control = Some(model());
+            let task = open_change(&mut app, &key, "other.txt", ChangeArea::Unstaged);
+            settle(&mut app, task).await;
+            let card = app.workspace.focused().unwrap();
+            if open {
+                drop(app.update(Message::Sidebar(SidebarAction::ToggleDirectory {
+                    key: key.clone(),
+                    path: target(),
+                })));
+            }
+            app.cancel_source_read();
+            app.refresh_ui.source_reload = Default::default();
+            app.refresh_ui.source_missed = false;
+
+            work_elsewhere(&mut app);
+            // An agent's edit there has it read again, for the panel's view.
+            drop(app.secondary_source_snapshot_task(key.clone()));
+            let request = app.inspector_sources.entries[&key].generation;
+            let read = SourceControlRead::Changed(Box::new(model()));
+            drop(app.secondary_source_control_loaded(key.clone(), request, Ok(read)));
+
+            drop(app.workspace.focus(card));
+            drop(app.rebind_source_control());
+            assert!(app.source_control_is_bound(&key));
+            assert_eq!(app.sidebar_state.directory_is_expanded(&target()), open);
+            assert_eq!(app.refresh_ui.source_cancel.is_some(), open);
+        }
     }
 
     /// The files of a commit are stepped through once the panel has gone back
@@ -12546,10 +12705,35 @@ mod repository_clone_navigation {
                 .as_ref()
                 .is_some_and(|notice| notice.message.contains("No uncommitted changes"))
         );
+
+        // A new file isn't called unchanged by a read that left those out.
+        let new = fixture.root.join("new.txt");
+        std::fs::write(&new, "new\n").unwrap();
+        app.status = None;
+        drop(app.open_edited_file(target, new, None, None));
+        let listed = RepositoryService::system("git")
+            .snapshot_with_options(
+                &fixture.root,
+                crate::repository::SnapshotOptions {
+                    untracked_changes: false,
+                    ..Default::default()
+                },
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        app.refresh_ui.source_cancel = None;
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key.clone(), &listed));
+        assert!(app.held_edit_due().is_some());
+        drop(app.open_held_edit());
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("No tracked changes"))
+        );
     }
 
-    /// A wait for a worktree's changes ends whether they are read or not, or
-    /// as its reader scrolls on.
+    /// A wait for a worktree's changes ends whether they are read or not, and
+    /// scrolling meanwhile doesn't drop what was pressed.
     #[tokio::test]
     async fn an_edit_waits_only_so_long_for_changes_to_be_read() {
         let fixture = Fixture::new().await;
@@ -12586,7 +12770,9 @@ mod repository_clone_navigation {
             },
         ));
         assert!(app.held_edit_due().is_none());
-        assert!(app.input_focus.held_edit.is_none(), "they scrolled on");
+        assert!(app.input_focus.held_edit.is_some(), "it still waits");
+        app.refresh_ui.source_cancel = None;
+        assert!(app.held_edit_due().is_some());
     }
 
     /// The file whose row in `card`'s inspector has the keyboard once `task`
@@ -13774,6 +13960,7 @@ mod repository_clone_navigation {
                 generation: 1,
                 cancel: None,
                 dirty: false,
+                read_for: None,
             },
         );
 
@@ -13956,6 +14143,7 @@ mod repository_clone_navigation {
                 generation: secondary_gen,
                 cancel: None,
                 dirty: false,
+                read_for: None,
             },
         );
         let primary_gen = app.refresh_ui.source_generation;
@@ -14073,6 +14261,7 @@ mod repository_clone_navigation {
                 generation: secondary_gen,
                 cancel: None,
                 dirty: false,
+                read_for: None,
             },
         );
 
@@ -14153,6 +14342,7 @@ mod repository_clone_navigation {
                 generation: secondary_gen,
                 cancel: None,
                 dirty: false,
+                read_for: None,
             },
         );
         let primary_gen = app.refresh_ui.source_generation;
@@ -14189,6 +14379,7 @@ mod repository_clone_navigation {
                 generation: watch_gen,
                 cancel: None,
                 dirty: false,
+                read_for: None,
             },
         );
         let primary_gen_before_watch = app.refresh_ui.source_generation;
