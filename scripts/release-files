@@ -5,7 +5,8 @@ Instead of a platform's whole archive, an update fetches only the files it
 lacks. From 0.2.20 a release carries, beside each cagents-V-TARGET.tar.gz:
 
   cagents-V-TARGET.files.json  every file of the archive with its mode, size,
-                               SHA-256 and part, and where its bytes are
+                               SHA-256 and part, and where its bytes are, and
+                               which protocols the release's service answers
   cagents-V-TARGET.pieces      those bytes, compressed file by file and laid
                                end to end, to be read by byte ranges
 
@@ -74,6 +75,8 @@ PIECE_WINDOW_LOG = 27
 # files. This is the largest one an installed cagents reads.
 WINDOW_LOG = 30
 OLDER_RELEASES = 2
+IPC = "src/terminal/ipc.rs"
+OLDEST_PROTOCOL = re.compile(r"^pub const OLDEST_PROTOCOL: u16 = ([1-9][0-9]*);$", re.MULTILINE)
 
 BROWSER = ("bin/browser/", "share/doc/cagents/CEF-CREDITS.html")
 DESKTOP = ("bin/cagents-ui", "bin/.cagents-ui-lease-v1", "bin/ceditor", "bin/cagents-dictate",
@@ -332,11 +335,28 @@ def encode(document: dict) -> bytes:
     return f"{header.removesuffix(']}')}\n{files}\n]}}\n".encode()
 
 
-def describe(archive: Path, source_commit: str, protocol: int, pieces: dict, files: list[dict]) -> dict:
+def describe_source(source_commit: str, protocol: int) -> dict:
+    """What a list says about the release's source: its commit, its service's
+    PROTOCOL, and the oldest one that service answers, if the source names it."""
+    # A caller's Git routing must not redirect this to another repository.
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    ipc = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent.parent), "show", f"{source_commit}:{IPC}"],
+                         capture_output=True, text=True, env=environment | {"GIT_NO_REPLACE_OBJECTS": "1"})
+    if ipc.returncode:
+        raise Refused(f"cannot read {IPC} at {source_commit}: {ipc.stderr.strip()}")
+    source = {"source_commit": source_commit, "protocol": protocol}
+    if "const OLDEST_PROTOCOL:" in ipc.stdout:
+        oldest = [int(number) for number in OLDEST_PROTOCOL.findall(ipc.stdout)]
+        if len(oldest) != 1 or oldest[0] > protocol:
+            raise Refused(f"cannot read the oldest protocol at {source_commit}")
+        source["oldest_protocol"] = oldest[0]
+    return source
+
+
+def describe(archive: Path, source: dict, pieces: dict, files: list[dict]) -> dict:
     version, target = archive_identity(archive)
     _, name = release.file_list_names(version, target)
-    return {"schema": SCHEMA, "product": "cagents", "version": version, "target": target,
-            "source_commit": source_commit, "protocol": protocol,
+    return {"schema": SCHEMA, "product": "cagents", "version": version, "target": target, **source,
             "pieces": {"name": name, **pieces}, "files": files}
 
 
@@ -403,8 +423,7 @@ def summarize(document: dict, older: dict[str, dict[str, File]]) -> None:
               f" {megabytes(patched)} with patches")
 
 
-def make(archives: list[Path], older: Path | None, output: Path, source_commit: str, protocol: int,
-         jobs: int) -> None:
+def make(archives: list[Path], older: Path | None, output: Path, source: dict, jobs: int) -> None:
     print(subprocess.run(["zstd", "--version"], check=True, text=True, stdout=subprocess.PIPE).stdout.strip())
     with scratch() as directory:
         store = Path(directory)
@@ -439,7 +458,7 @@ def make(archives: list[Path], older: Path | None, output: Path, source_commit: 
             list_name, pieces_name = release.file_list_names(*archive_identity(archive))
             with (output / pieces_name).open("xb") as file:
                 pieces, entries = write_pieces(file, files, sources[archive], store)
-            document = describe(archive, source_commit, protocol, pieces, entries)
+            document = describe(archive, source, pieces, entries)
             with (output / list_name).open("xb") as file:
                 file.write(encode(document))
             summarize(document, history[archive])
@@ -479,8 +498,7 @@ def read_slice(value: object, *extra: str) -> tuple[int, int, str]:
     return value["offset"], value["size"], value["sha256"]
 
 
-def check_archive(archive: Path, older: Path | None, files_dir: Path, source_commit: str, protocol: int,
-                  jobs: int) -> None:
+def check_archive(archive: Path, older: Path | None, files_dir: Path, source: dict, jobs: int) -> None:
     version, target = archive_identity(archive)
     list_path, pieces_path = (files_dir / name for name in release.file_list_names(version, target))
     for path in (list_path, pieces_path):
@@ -500,7 +518,7 @@ def check_archive(archive: Path, older: Path | None, files_dir: Path, source_com
         release.require_inventory(set(by_path), set(files), list_path.name)
         pieces = split_pieces(pieces_path, sorted(slices), store)
         # What the archive and these pieces must be described as, to the byte.
-        expected = describe(archive, source_commit, protocol, pieces,
+        expected = describe(archive, source, pieces,
                             [describe_file(path, file, *by_path[path]) for path, file in sorted(files.items())])
         if raw != encode(expected):
             raise Refused(f"{list_path.name} does not describe {archive.name} and its pieces")
@@ -556,13 +574,12 @@ def main() -> int:
     try:
         if not release.COMMIT.fullmatch(arguments.source_commit) or not 0 < arguments.protocol < 65536:
             raise Refused("needs a full source commit and a daemon protocol number")
+        source = describe_source(arguments.source_commit, arguments.protocol)
         if arguments.command == "make":
-            make(arguments.archives, arguments.older, arguments.output, arguments.source_commit,
-                 arguments.protocol, arguments.jobs)
+            make(arguments.archives, arguments.older, arguments.output, source, arguments.jobs)
         else:
             for archive in arguments.archives:
-                check_archive(archive, arguments.older, arguments.files, arguments.source_commit,
-                              arguments.protocol, arguments.jobs)
+                check_archive(archive, arguments.older, arguments.files, source, arguments.jobs)
     except (Refused, OSError) as error:
         print(f"release-files: {error}", file=sys.stderr)
         return 1

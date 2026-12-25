@@ -129,9 +129,9 @@ impl Install {
 
     /// The version to go back to from the one that runs: the selected one
     /// until `running` has proven itself, then the one before it. Never one
-    /// that did not work here, nor one further back in its place: `running`
-    /// was not tried out together with that. One that was taken back worked
-    /// here, so it still is a way back.
+    /// that did not work here, nor one further back in its place while
+    /// `running` is new: they were not tried out together. One that was taken
+    /// back worked here, so it still is a way back.
     pub fn before(&self, running: &Tree) -> Result<Option<Tree>> {
         let before = match self.linked(CURRENT)? {
             Some(current) if current.name() == running.name() => self.previous()?,
@@ -230,8 +230,13 @@ impl Install {
 
     /// Waits a moment for whoever else changes this installation.
     pub fn lock(&self) -> Result<Lock> {
+        self.lock_within(LOCK_PATIENCE)
+    }
+
+    /// [`Install::lock`] for a change that can't be put off as easily.
+    pub fn lock_within(&self, patience: Duration) -> Result<Lock> {
         let path = self.prefix.join(LOCK);
-        let deadline = Instant::now() + LOCK_PATIENCE;
+        let deadline = Instant::now() + patience;
         loop {
             let file = OpenOptions::new()
                 .read(true)
@@ -377,7 +382,8 @@ impl Install {
     /// Where the next `name` is made, under the lock, cleared of what an
     /// earlier attempt left.
     fn temporary(&self, name: &str) -> Result<PathBuf> {
-        let new = self.prefix.join(format!(".{name}.new"));
+        let file = name.rsplit('/').next().unwrap_or(name);
+        let new = self.prefix.join(format!(".{file}.new"));
         match fs::remove_file(&new) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error).at(&new),
             _ => Ok(new),
@@ -440,6 +446,15 @@ impl Tree {
     /// The protocol its service speaks; versions without a list don't say.
     pub fn protocol(&self) -> Option<u32> {
         self.list.as_ref().map(|list| list.protocol)
+    }
+
+    /// Whether its service answers a program that speaks `protocol`; not
+    /// known of a version without a list.
+    pub fn serves(&self, protocol: u32) -> Option<bool> {
+        self.list.as_ref().map(|list| {
+            let oldest = list.oldest_protocol.unwrap_or(list.protocol);
+            (oldest..=list.protocol).contains(&protocol)
+        })
     }
 
     pub fn list(&self) -> Option<&FileList> {
@@ -602,6 +617,10 @@ pub(crate) mod tests {
         assert_eq!(install.prefix(), fixture.install.prefix());
         assert_eq!(tree.version(), "0.2.21");
         assert_eq!(tree.protocol(), Some(332));
+        assert_eq!(
+            [330, 331, 332, 333].map(|protocol| tree.serves(protocol)),
+            [Some(false), Some(true), Some(true), Some(false)]
+        );
         assert_ne!(tree.name(), tree.version());
         // Through the link a person's shell uses, too.
         let through = fixture.install.prefix().join("current/bin/cagents");
@@ -622,6 +641,7 @@ pub(crate) mod tests {
         let tree = fixture.install.tree("0.2.19").unwrap();
         assert_eq!(tree.version(), "0.2.19");
         assert_eq!(tree.protocol(), None);
+        assert_eq!(tree.serves(331), None);
         tree.complete().unwrap();
         fixture.install.select(&fixture.lock(), &tree).unwrap();
         assert_eq!(fixture.install.current().unwrap().name(), "0.2.19");

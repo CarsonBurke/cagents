@@ -131,6 +131,7 @@ fn review_interval(focused: bool, daemon_unavailable: bool) -> Duration {
 pub(super) struct RepositoryBinding {
     pub(super) local: Option<GitHubRepoKey>,
     pub(super) resolved: Option<ResolvedRepository>,
+    pub(super) default_remote: Option<String>,
     remotes: Vec<RemoteBinding>,
 }
 
@@ -216,6 +217,7 @@ impl RepositoryBinding {
             local: pull_request_review::ReviewSource::from_remotes(checkout, remotes)
                 .map(|source| source.repository),
             resolved: None,
+            default_remote: crate::repository::preferred_remote(remotes).map(str::to_owned),
             remotes: remotes
                 .iter()
                 .filter_map(|remote| {

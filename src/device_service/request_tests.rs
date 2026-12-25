@@ -3,8 +3,8 @@ use crate::{
     agent_execution::Authority,
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
     terminal_ipc::{
-        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-        ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
+        ClientEnvelope, ClientRequest, OLDEST_PROTOCOL, PROTOCOL_VERSION, ProtocolError,
+        ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
     },
 };
 use std::{
@@ -858,7 +858,7 @@ fn missing_selected_socket_never_starts_or_retries_as_user() {
 /// person is told which side to update rather than a generic failure.
 #[test]
 fn a_device_daemon_of_another_protocol_is_reported_as_incompatible() {
-    for (no_start, actual) in [(true, PROTOCOL_VERSION - 1), (false, PROTOCOL_VERSION + 1)] {
+    for (no_start, actual) in [(true, OLDEST_PROTOCOL - 1), (false, PROTOCOL_VERSION + 1)] {
         let directory = tempfile::Builder::new().prefix("dv-").tempdir().unwrap();
         let socket = directory.path().join("selected.sock");
         let listener = crate::descriptor::bind(&socket).unwrap();
@@ -992,5 +992,366 @@ fn a_bridge_dropping_the_connection_unread_is_a_lost_device_connection() {
                 )
             ),
         }
+    }
+}
+
+/// Cancelling stops named device requests (`request_named`) and file/image
+/// uploads before dialling, during handshake, during authentication, and while
+/// waiting for a reply, without marking the daemon as down. Runs in a process
+/// of its own whose daemon socket is this test's.
+#[cfg(feature = "ui")]
+#[test]
+fn a_cancelled_named_request_or_upload_stops_before_during_and_after_connect() {
+    use super::{Unanswered, file_upload, image_upload, project_trust};
+    use crate::{
+        agent::Provider,
+        daemon_health,
+        terminal_ipc::{
+            FrameCodec, MAX_FRAME_BYTES,
+            capabilities::{Capabilities, Capability},
+            named::Frame,
+        },
+    };
+    const CHILD: &str = "CAGENTS_TEST_CANCELLED_NAMED_OR_UPLOAD";
+
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::Builder::new().prefix("dv-").tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "device_service::request_tests::a_cancelled_named_request_or_upload_stops_before_during_and_after_connect",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("CAGENTS_NO_START", "1")
+            .env("HOME", root.path())
+            .env("XDG_RUNTIME_DIR", root.path())
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && output.contains("1 passed"),
+            "{output}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+
+    let socket = crate::terminal::ipc::daemon_socket_path().unwrap();
+    let runtime_dir = socket.parent().unwrap();
+    std::fs::create_dir_all(runtime_dir).unwrap();
+    let upload_path = runtime_dir.join("upload.bin");
+    std::fs::write(&upload_path, b"payload").unwrap();
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    #[derive(Clone, Copy, Debug)]
+    enum Stage {
+        BeforeConnect,
+        Handshake,
+        Authenticate,
+        Reply,
+    }
+
+    let named = |cancellation: &file_upload::Cancellation| {
+        matches!(
+            project_trust::ask_device(project_trust::Request::Read, &cancellation.0),
+            Err(Unanswered::Unreached(_))
+        )
+    };
+    let chat_file = |cancellation: &file_upload::Cancellation| {
+        matches!(
+            file_upload::send(&upload_path, Provider::Codex, |_| Ok(()), &|| Ok(()), cancellation),
+            Err(image_upload::SendError::Refused(message))
+                if message == "The transfer was cancelled."
+        )
+    };
+    let terminal_file = |cancellation: &file_upload::Cancellation| {
+        matches!(
+            file_upload::send_terminal(&upload_path, |_, _| {}, cancellation),
+            Err(image_upload::SendError::Refused(_))
+        )
+    };
+    let image = |cancellation: &file_upload::Cancellation| {
+        matches!(
+            image_upload::send(b"png-bytes", "shot.png", Provider::Codex, |_| Ok(()), cancellation),
+            Err(image_upload::SendError::Refused(message))
+                if message == "The transfer was cancelled."
+        )
+    };
+
+    let cases: [(
+        &str,
+        Capabilities,
+        &dyn Fn(&file_upload::Cancellation) -> bool,
+    ); 4] = [
+        (
+            "named request",
+            Capabilities::only(Capability::ProjectTrust),
+            &named,
+        ),
+        ("chat file upload", Capabilities::default(), &chat_file),
+        (
+            "terminal file upload",
+            Capabilities::only(Capability::DeviceTerminalFilePart),
+            &terminal_file,
+        ),
+        ("image upload", Capabilities::default(), &image),
+    ];
+
+    for (name, capabilities, run) in cases {
+        for stage in [
+            Stage::BeforeConnect,
+            Stage::Handshake,
+            Stage::Authenticate,
+            Stage::Reply,
+        ] {
+            let cancellation = file_upload::Cancellation::default();
+            match stage {
+                Stage::BeforeConnect => {
+                    cancellation.cancel();
+                    assert!(run(&cancellation), "{name} ({stage:?})");
+                    assert!(
+                        matches!(
+                            crate::descriptor::accept(&listener),
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                        ),
+                        "{name}: cancelled before connect must not dial"
+                    );
+                }
+                Stage::Handshake | Stage::Authenticate | Stage::Reply => {
+                    thread::scope(|scope| {
+                        scope.spawn(|| {
+                            let mut peer = connected(&listener);
+                            let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+                            assert!(matches!(&hello.request, ClientRequest::Connect { .. }));
+                            if !matches!(stage, Stage::Handshake) {
+                                let welcome = ServerEnvelope {
+                                    version: PROTOCOL_VERSION,
+                                    request_id: Some(hello.request_id),
+                                    proof: proof(),
+                                    message: ServerMessage::Response {
+                                        response: ServerResponse::Connected {
+                                            proof: proof(),
+                                            resumed: vec![],
+                                        },
+                                    },
+                                };
+                                write_frame(&mut peer, &capabilities.with_frame(welcome)).unwrap();
+                                let auth = authenticate(&mut peer, &Authority::default());
+                                if matches!(stage, Stage::Reply) {
+                                    accepted(&mut peer, &auth);
+                                    let asked = FrameCodec::new(MAX_FRAME_BYTES)
+                                        .read_decoding(&mut peer, Frame::<ClientEnvelope>::decode)
+                                        .unwrap()
+                                        .unwrap();
+                                    match asked {
+                                        Frame::Baseline(asked) => assert!(matches!(
+                                            asked.request,
+                                            ClientRequest::DeviceOperation {
+                                                operation: Operation::StageFilePart(_)
+                                                    | Operation::StageImagePart(_)
+                                            }
+                                        )),
+                                        Frame::Named(asked) => assert!(matches!(
+                                            asked.capability(),
+                                            Some(
+                                                Capability::ProjectTrust
+                                                    | Capability::DeviceTerminalFilePart
+                                            )
+                                        )),
+                                    }
+                                }
+                            }
+                            cancellation.cancel();
+                            assert!(
+                                read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none(),
+                                "{name} ({stage:?}): the connection closes"
+                            );
+                        });
+                        assert!(run(&cancellation), "{name} ({stage:?})");
+                    });
+                }
+            }
+            assert_eq!(
+                daemon_health::current(),
+                daemon_health::State::Responsive,
+                "{name} ({stage:?}): giving up is no outage"
+            );
+        }
+    }
+}
+
+/// `connect_unless_at` refuses to dial once cancelled and refuses to hand back
+/// a connection when cancellation arrived while connecting or authenticating,
+/// so no request is ever sent on a cancelled connection.
+#[cfg(feature = "ui")]
+#[test]
+fn connect_unless_honors_cancellation_before_dial_and_right_after_connect() {
+    use crate::process::CancellationToken;
+    const CHILD: &str = "CAGENTS_TEST_CONNECT_UNLESS_POST_CONNECT";
+
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::Builder::new().prefix("dv-").tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "device_service::request_tests::connect_unless_honors_cancellation_before_dial_and_right_after_connect",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("HOME", root.path())
+            .env("XDG_RUNTIME_DIR", root.path())
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && output.contains("1 passed"),
+            "{output}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let before_dial = super::connect_unless_at(
+        &cancelled,
+        || panic!("must not resolve socket after cancellation"),
+        || panic!("must not start daemon after cancellation"),
+        super::reader_message,
+    )
+    .err()
+    .expect("cancelled token must fail before connecting");
+    assert!(before_dial.contains("cancelled"), "{before_dial}");
+
+    // Cancellation arriving during local daemon readiness still rejects the
+    // connection right after authenticate, before any caller sends a request.
+    let (_directory, socket, worker) = server(|peer| {
+        let auth = authenticate(peer, &Authority::default());
+        accepted(peer, &auth);
+    });
+    let during_ready = CancellationToken::new();
+    let after_connect = super::connect_unless_at(
+        &during_ready,
+        || panic!("local readiness path uses ready_client"),
+        || {
+            let client = crate::control::ControlClient::connect(&socket)
+                .map_err(super::ReadyError::Control)?;
+            during_ready.cancel();
+            Ok(client)
+        },
+        super::reader_message,
+    )
+    .err()
+    .expect("cancellation arriving during connect must fail before returning");
+    assert!(after_connect.contains("cancelled"), "{after_connect}");
+    finished(worker);
+}
+
+/// Replacing or inspecting a large file on a slow disk takes as long as
+/// reading it for its digest, so both `Request::Look` and `Request::Replace`
+/// get `FILE_DIGEST_DEADLINE` rather than the ordinary 120-second operation
+/// budget.
+#[cfg(feature = "ui")]
+#[test]
+fn file_replace_look_and_replace_use_the_file_digest_deadline() {
+    use super::file_replace;
+    use crate::{
+        control::{DEVICE_OPERATION_DEADLINE, FILE_DIGEST_DEADLINE},
+        fs_safety::FileRevision,
+        terminal_ipc::{
+            FrameCodec, MAX_FRAME_BYTES,
+            capabilities::{Capabilities, Capability},
+            named::Frame,
+        },
+    };
+
+    assert!(FILE_DIGEST_DEADLINE > DEVICE_OPERATION_DEADLINE);
+    let fixture = tempfile::tempfile().unwrap();
+    let revision = FileRevision::of(&fixture).unwrap();
+
+    let requests = [
+        file_replace::Request::Look {
+            root: PathBuf::from("/device"),
+            path: PathBuf::from("archive.tar"),
+        },
+        file_replace::Request::Replace {
+            root: PathBuf::from("/device"),
+            path: PathBuf::from("archive.tar"),
+            expected: "0".repeat(64),
+            revision,
+            staged: None,
+            sha256: "1".repeat(64),
+        },
+    ];
+
+    for req in requests {
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let observed = client_stream.try_clone().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let expected_req = req.clone();
+        let peer_thread = thread::spawn(move || {
+            let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+            assert!(matches!(&hello.request, ClientRequest::Connect { .. }));
+            let welcome = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.request_id),
+                proof: proof(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof(),
+                        resumed: vec![],
+                    },
+                },
+            };
+            write_frame(
+                &mut peer,
+                &Capabilities::only(Capability::DeviceFileReplace).with_frame(welcome),
+            )
+            .unwrap();
+
+            let asked = FrameCodec::new(MAX_FRAME_BYTES)
+                .read_decoding(&mut peer, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+                .unwrap();
+            let Frame::Named(asked) = asked else {
+                panic!("file_replace sends a named request");
+            };
+            assert_eq!(asked.capability(), Some(Capability::DeviceFileReplace));
+            assert_eq!(
+                asked.decode_payload::<file_replace::Request>().unwrap(),
+                expected_req
+            );
+
+            // DeadlineWriter set SO_SNDTIMEO to the remaining request budget
+            // before writing the frame above.
+            let write_timeout = observed
+                .write_timeout()
+                .unwrap()
+                .expect("file_replace sets a request deadline");
+            assert!(
+                write_timeout > DEVICE_OPERATION_DEADLINE,
+                "expected FILE_DIGEST_DEADLINE ({FILE_DIGEST_DEADLINE:?}), got {write_timeout:?}"
+            );
+            assert!(
+                write_timeout <= FILE_DIGEST_DEADLINE,
+                "deadline must not exceed FILE_DIGEST_DEADLINE ({FILE_DIGEST_DEADLINE:?}), got {write_timeout:?}"
+            );
+        });
+
+        let mut client = crate::control::ControlClient::from_stream(client_stream).unwrap();
+        let failed = |error| file_replace::Failure::Failed(super::reader_message(error));
+        // Dropping `peer` after the assertions ends the wait at once.
+        assert!(matches!(
+            file_replace::request(&mut client, req, failed),
+            Err(file_replace::Failure::Failed(_))
+        ));
+        peer_thread.join().unwrap();
     }
 }

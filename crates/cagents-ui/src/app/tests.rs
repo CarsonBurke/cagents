@@ -141,20 +141,6 @@ fn empty_workspace_new_terminal_uses_the_presented_starting_directory() {
 }
 
 #[test]
-fn update_prepare_vetoes_dirty_editor_without_closing_or_freezing() {
-    let (mut app, card) = dirty_repository_app();
-    let (response, receiver) = std::sync::mpsc::sync_channel(1);
-    let _ = app.update(Message::UiUpdate(instance::UiUpdateRequest {
-        action: instance::UiUpdateAction::Prepare,
-        response,
-    }));
-    assert!(receiver.try_recv().unwrap().starts_with("error:"));
-    assert!(!app.window_exit.update_prepared);
-    assert!(app.cards.contains_key(&card));
-    assert!(app.dialogs.dirty_repository_close.is_none());
-}
-
-#[test]
 fn cancelled_update_unfreezes_the_existing_window() {
     let mut app = context_inspector_test_app(true);
     app.window_exit.update_prepared = true;
@@ -1267,6 +1253,84 @@ fn the_browser_answers_the_chords_its_toolbar_shows() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn browser_shortcuts_do_not_fire_while_typing_in_sidebar_search() {
+    use keyboard::key::{Code, Named};
+
+    let (mut app, card) = app_showing_a_page();
+    app.refresh_ui.focused = true;
+    with_a_project(&mut app);
+    let mut window = Keyboard::new(&mut app);
+    window.update(Message::FocusProjectSearch);
+    let search = sidebar::search_focus_id();
+    assert_eq!(window.focused().as_ref(), Some(&search));
+
+    let drain_commands = |app: &Cagents| match app.cards.get(&card) {
+        Some(CardRuntime::Browser(browser)) => {
+            std::iter::from_fn(|| browser.handle.mailbox.try_recv())
+                .map(|command| format!("{command:?}"))
+                .filter(|command| command != "WakeCoalesced")
+                .collect::<Vec<_>>()
+        }
+        _ => panic!("the pane has a browser"),
+    };
+    let _ = drain_commands(window.app);
+
+    let primary = keyboard::Modifiers::COMMAND;
+    for key in [
+        KeyPress::character("l").code(Code::KeyL).modifiers(primary),
+        KeyPress::named(Named::ArrowLeft)
+            .code(Code::ArrowLeft)
+            .modifiers(keyboard::Modifiers::ALT),
+        KeyPress::named(Named::F5).code(Code::F5),
+    ] {
+        let event = key.event();
+        let (messages, heard) = window.deliver_event(event.clone());
+        assert_eq!(
+            window.app.input_focus.input_trace.keyboard(&event),
+            crate::input_trace::KeyboardPlace::SidebarField
+        );
+        assert!(messages.is_empty(), "pane must not answer {event:?}");
+        window.update(heard);
+        // Even if the focused field leaves the chord uncaptured (as a
+        // multi-line inspector editor does), `answer_key` must not dispatch it
+        // to the browser pane behind it.
+        window.update(Message::KeyEvent {
+            event,
+            captured: false,
+        });
+        assert_eq!(window.focused().as_ref(), Some(&search));
+        assert!(
+            matches!(
+                window.app.cards.get(&card),
+                Some(CardRuntime::Browser(browser)) if browser.typing.is_none()
+            ),
+            "sidebar search must keep focus"
+        );
+        assert!(
+            drain_commands(window.app).is_empty(),
+            "browser must not navigate or reload"
+        );
+    }
+
+    // Inside the browser's own find field, Ctrl+L still focuses the address bar.
+    window.update(Message::BrowserView(card, browser_view::Action::OpenFind));
+    assert_eq!(
+        window.focused(),
+        Some(card_control_id(card, "browser.find"))
+    );
+    window.press_key(KeyPress::character("l").code(Code::KeyL).modifiers(primary));
+    assert_eq!(
+        window.focused(),
+        Some(card_control_id(card, "browser.address"))
+    );
+    assert!(matches!(
+        window.app.cards.get(&card),
+        Some(CardRuntime::Browser(browser)) if browser.typing == Some(ChromeControl::Address)
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn reported_navigation_preserves_draft_until_submission() {
     let current = Url::parse("https://example.test/redirect").unwrap();
     let destination = Url::parse("https://destination.test/next").unwrap();
@@ -1773,12 +1837,14 @@ async fn automation_draft_window_close_keeps_work_and_restarts_close_after_disca
     drop(app.update(reply));
     assert!(app.window_exit.exit.is_some());
 }
-/// An update restarts every window, so it waits for what is written only in
-/// one, wherever it was started.
+/// An update restarts every window, and each comes back with what was written
+/// in its forms. It waits only for one that is just being saved, which would
+/// come back as if it weren't.
 #[test]
-fn an_update_waits_for_automation_and_command_drafts() {
-    use crate::automation_ui;
-    let mut app = context_inspector_test_app(false);
+fn an_update_keeps_automation_and_command_drafts() {
+    use crate::{automation_ui, command_ui as pane_ui};
+    use cosmic::widget::text_editor;
+    let storage = tempfile::tempdir().unwrap();
     let prepare = |app: &mut Cagents| {
         let (response, answer) = std::sync::mpsc::sync_channel(1);
         drop(app.update(Message::UiUpdate(instance::UiUpdateRequest {
@@ -1787,15 +1853,55 @@ fn an_update_waits_for_automation_and_command_drafts() {
         })));
         answer.try_recv().ok()
     };
-    app.automation_ui.update(automation_ui::Action::New);
-    assert!(app.window_update_blocker().is_none(), "nothing typed yet");
-    app.automation_ui.update(automation_ui::Action::Field(
-        automation_ui::Field::Name,
-        "Unsaved automation".into(),
-    ));
+    let pane = |action| Message::Commands(command_ui::Action::Pane(action));
+    let write = |app: &mut Cagents| {
+        drop(app.update(Message::AutomationUi(automation_ui::Action::New)));
+        drop(
+            app.update(Message::AutomationUi(automation_ui::Action::Field(
+                automation_ui::Field::Name,
+                "Unsaved automation".into(),
+            ))),
+        );
+        drop(app.update(pane(pane_ui::Action::New)));
+        drop(app.update(pane(pane_ui::Action::Field(
+            pane_ui::Field::Name,
+            "Unsaved command".into(),
+        ))));
+    };
+
+    let mut app = context_inspector_test_app(false);
+    window_close::attach_writer(&mut app, storage.path());
+    write(&mut app);
+    assert_eq!(app.window_update_blocker(), None);
+    assert_eq!(prepare(&mut app), None, "nothing refuses it");
+    assert!(app.window_exit.update_prepared);
+    let kept = app.persistent_workspace().unsent_text.clone();
+    assert_eq!(
+        kept.automations
+            .iter()
+            .map(|draft| draft.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Unsaved automation"]
+    );
+    assert_eq!(
+        kept.commands
+            .iter()
+            .map(|draft| draft.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Unsaved command"]
+    );
+
+    let mut app = context_inspector_test_app(false);
+    write(&mut app);
+    drop(
+        app.update(pane(pane_ui::Action::Prompt(text_editor::Action::Edit(
+            text_editor::Edit::Paste(Arc::new("Summarize it".into())),
+        )))),
+    );
+    drop(app.update(pane(pane_ui::Action::Save)));
     let answer = prepare(&mut app).expect("the update hears why it waits");
     assert!(
-        answer.contains("automation has unsaved changes"),
+        answer.contains("Wait for the command save to finish."),
         "{answer}"
     );
     // The update asks twice a second; the window says it once.
@@ -1808,16 +1914,6 @@ fn an_update_waits_for_automation_and_command_drafts() {
         .map(|entry| entry.repeats)
         .collect::<Vec<_>>();
     assert_eq!(waiting, [1]);
-    assert!(app.automation_ui.discard_draft_before_close());
-
-    let pane = |action| Message::Commands(command_ui::Action::Pane(action));
-    drop(app.update(pane(crate::command_ui::Action::New)));
-    drop(app.update(pane(crate::command_ui::Action::Field(
-        crate::command_ui::Field::Name,
-        "Unsaved command".into(),
-    ))));
-    let answer = prepare(&mut app).expect("the update hears why it waits");
-    assert!(answer.contains("command has unsaved changes"), "{answer}");
 }
 #[test]
 fn automation_draft_window_close_rejects_discard_from_an_older_prompt() {
@@ -6606,7 +6702,7 @@ fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
     let open = app.update(Message::ChromeUi(chrome_ui::Action::ToggleNewTab));
     frames.settle(&mut app, open);
     let rows: Vec<_> = chrome_ui::new_tab_choices()
-        .map(|(_, _, _, id)| widget::Id::new(id))
+        .map(|(_, _, id)| widget::Id::new(id))
         .collect();
     assert_eq!(frames.focused.as_ref(), Some(&rows[0]));
     frames.press(&mut app, Named::ArrowDown);
@@ -6632,7 +6728,7 @@ fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
     assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
     assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
     assert!(
-        app.notices.is_empty(),
+        app.status.is_none() && app.notices.is_empty(),
         "pressing Enter on unavailable Editor must not flash a warning notice"
     );
     assert!(app.workspace.cards().is_empty());
@@ -6687,6 +6783,10 @@ fn new_tab_editor_opens_where_a_new_terminal_would() {
 
     launch_editor(&mut app, &mut frames);
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![opener]);
+    assert!(
+        app.status.is_none(),
+        "update drains the unavailable-editor status warning into notices"
+    );
     assert!(
         app.notices
             .entries
@@ -7568,15 +7668,26 @@ fn content_stays_out_of_the_resize_border_of_a_free_right_edge() {
 
     // A maximized or fullscreen window has no border at all, whether the
     // Wayland state or the backend query reports it.
-    let maximized =
-        window_edge_message(&state(WindowState::MAXIMIZED), main).expect("window state event");
-    let _ = app.update(maximized);
+    let _ = app.update(
+        window_edge_message(&state(WindowState::MAXIMIZED), main).expect("window state event"),
+    );
     assert_eq!(app.window_edge_inset(), 0.0);
-    let _ = app.update(Message::WindowFilled(main, false));
+    let filled = |window, maximized| Message::WindowFilled {
+        window,
+        fill: window_lifecycle::WindowFill {
+            maximized,
+            fullscreen: false,
+        },
+        asked_at: None,
+    };
+    // An answer the state has overtaken.
+    let _ = app.update(filled(main, false));
+    assert_eq!(app.window_edge_inset(), 0.0);
+    app.window_geometry = Default::default();
     assert_eq!(app.window_edge_inset(), design::WINDOW_RESIZE_BORDER);
-    let _ = app.update(Message::WindowFilled(window::Id::unique(), true));
+    let _ = app.update(filled(window::Id::unique(), true));
     assert_eq!(app.window_edge_inset(), design::WINDOW_RESIZE_BORDER);
-    let _ = app.update(Message::WindowFilled(main, true));
+    let _ = app.update(filled(main, true));
     assert_eq!(app.window_edge_inset(), 0.0);
     assert!(window_edge_message(&iced::Event::Window(window::Event::Focused), main).is_none());
 }
@@ -11100,6 +11211,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),
+        default_remote: None,
     };
 
     // The failure lands last on purpose. A failure followed by a success
@@ -12779,6 +12891,199 @@ mod repository_clone_navigation {
         assert!(action.message.is_none());
     }
 
+    /// Opening a conflicted file from Source Control lands in the editable
+    /// buffer at its first conflict marker rather than an empty diff screen.
+    /// Marking it resolved while markers remain asks once (with no hard lock:
+    /// canceling keeps it unresolved, confirming stages it), and marking a
+    /// clean conflicted file resolved stages immediately.
+    #[tokio::test]
+    async fn opening_conflicted_file_edits_first_conflict_and_mark_resolved_asks_once() {
+        let fixture = Fixture::new().await;
+        let run_git = |arguments: &[&str]| {
+            std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(&fixture.root)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(arguments)
+                .output()
+                .unwrap()
+        };
+        let git = |arguments: &[&str]| {
+            let output = run_git(arguments);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["checkout", "-qb", "side"]);
+        std::fs::write(
+            fixture.root.join("current.txt"),
+            fixture
+                .text
+                .replace("source line 010\n", "theirs line 010\n"),
+        )
+        .unwrap();
+        git(&["commit", "-qam", "theirs"]);
+        git(&["checkout", "-q", "-"]);
+        std::fs::write(
+            fixture.root.join("current.txt"),
+            fixture.text.replace("source line 010\n", "ours line 010\n"),
+        )
+        .unwrap();
+        git(&["commit", "-qam", "ours"]);
+        assert!(
+            !run_git(&["merge", "-q", "side"]).status.success(),
+            "merge must leave current.txt conflicted"
+        );
+
+        let (mut app, first) = fixture.app(false, false).await;
+        let key = bind_sidebar(&mut app, &fixture, first);
+        let read = |app: &mut Cagents| {
+            let snapshot = RepositoryService::system("git")
+                .snapshot_with_options(
+                    &fixture.root,
+                    crate::repository::SnapshotOptions::default(),
+                    &CancellationToken::default(),
+                )
+                .unwrap();
+            app.sidebar_model.source_control =
+                Some(SourceControlModel::ready(key.clone(), &snapshot));
+        };
+        read(&mut app);
+        assert!(
+            app.sidebar_model
+                .source_control
+                .as_ref()
+                .unwrap()
+                .has_change_path(Path::new("current.txt"), ChangeArea::Conflict)
+        );
+
+        async fn finish_stage(app: &mut Cagents, task: Task<Message>) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut pending = VecDeque::from([task]);
+                while let Some(task) = pending.pop_front() {
+                    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                        continue;
+                    };
+                    while let Some(action) = stream.next().await {
+                        if let iced::runtime::Action::Output(cosmic::Action::App(
+                            message @ (Message::Repository(_)
+                            | Message::SourceControlMutated { .. }
+                            | Message::StageNeedsConfirmation { .. }
+                            | Message::Sidebar(_)),
+                        )) = action
+                        {
+                            pending.push_back(app.update(message));
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the stage and confirmation flow finish");
+        }
+
+        // Opening the conflicted file lands in the editor at its first marker
+        // (line 11, right after source line 000..=009).
+        let task = open_change(&mut app, &key, "current.txt", ChangeArea::Conflict);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        assert_eq!(
+            runtime(&app, card).selected_path(),
+            Some(Path::new("current.txt"))
+        );
+        assert!(
+            !runtime(&app, card).shows_diff(),
+            "conflicted text file opens in the editor rather than an empty diff"
+        );
+        assert_eq!(
+            runtime(&app, card).caret_status().map(|caret| caret.line),
+            Some(11)
+        );
+        assert!(runtime(&app, card).can_edit_conflicts());
+
+        // Reopening a conflicted file that already has unsaved edits keeps it
+        // in the editor at its first conflict marker rather than switching to
+        // Diff.
+        drop(repository_runtime_mut(&mut app, card).go_to_line(card, 1, None));
+        edit(&mut app, card);
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card,
+            diff: true,
+        }));
+        settle(&mut app, task).await;
+        assert!(runtime(&app, card).shows_diff());
+        let task = open_change(&mut app, &key, "current.txt", ChangeArea::Conflict);
+        settle(&mut app, task).await;
+        assert!(!runtime(&app, card).shows_diff());
+        assert!(runtime(&app, card).is_dirty());
+        assert_eq!(
+            runtime(&app, card).caret_status().map(|caret| caret.line),
+            Some(11)
+        );
+        drop(app.update(Message::Repository(RepositoryAction::DiscardEdits { card })));
+        assert!(!runtime(&app, card).is_dirty());
+
+        // Clicking Mark resolved while conflict markers remain asks once;
+        // canceling leaves the file conflicted.
+        let task = app.update(Message::Repository(RepositoryAction::StageSelected {
+            card,
+            stage: true,
+        }));
+        finish_stage(&mut app, task).await;
+        assert!(app.sidebar_state.pending_git_confirmation().is_some());
+        assert!(app.modal_is_open());
+        assert!(git(&["ls-files", "--unmerged"]).contains("current.txt"));
+
+        drop(app.update(Message::Sidebar(SidebarAction::CancelGitConfirmation)));
+        assert!(app.sidebar_state.pending_git_confirmation().is_none());
+        assert!(git(&["ls-files", "--unmerged"]).contains("current.txt"));
+
+        // Confirming marks it resolved (no hard lock).
+        let task = app.update(Message::Repository(RepositoryAction::StageSelected {
+            card,
+            stage: true,
+        }));
+        finish_stage(&mut app, task).await;
+        let confirm = app
+            .sidebar_state
+            .pending_git_confirmation()
+            .unwrap()
+            .confirm_action();
+        let task = app.update(Message::Sidebar(confirm));
+        finish_stage(&mut app, task).await;
+        assert!(app.sidebar_state.pending_git_confirmation().is_none());
+        assert!(git(&["ls-files", "--unmerged"]).is_empty());
+
+        // When no conflict markers remain on disk, Mark resolved stages
+        // immediately without asking.
+        git(&["merge", "--abort"]);
+        assert!(!run_git(&["merge", "-q", "side"]).status.success());
+        std::fs::write(fixture.root.join("current.txt"), "resolved cleanly\n").unwrap();
+        read(&mut app);
+        let task = app.update(Message::Sidebar(SidebarAction::Stage {
+            key: key.clone(),
+            selection: vec![crate::repository::PathSelection::new(
+                RepoPath::parse("current.txt").unwrap(),
+            )],
+        }));
+        finish_stage(&mut app, task).await;
+        assert!(app.sidebar_state.pending_git_confirmation().is_none());
+        assert!(git(&["ls-files", "--unmerged"]).is_empty());
+    }
+
     /// A focused diff pane in Worktree B keeps its Stage/Unstage button, file
     /// stepper, `Ctrl+Shift+S`, and stepping even while another pane's
     /// inspector is open on Worktree A — both when the diff pane's own
@@ -13601,7 +13906,7 @@ mod repository_clone_lsp_ownership {
     include!("repository_clone_lsp_ownership_tests.rs");
 }
 
-mod navigation_saves {
+pub(super) mod navigation_saves {
     include!("navigation_save_tests.rs");
 }
 
@@ -18574,6 +18879,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         chrome_ui: chrome_ui::State::default(),
         pull_request_inspector: pull_request_ui::State::default(),
         pull_request_memory: Default::default(),
+        carried: Default::default(),
         branch_ui: branch_ui::State::default(),
         history_ui: history_ui::State::default(),
         refresh_ui: refresh_ui::State::default(),
@@ -21770,6 +22076,55 @@ fn configured_command_takes_priority_over_the_editor_staging_shortcut() {
     drop(app.update(key()));
     assert!(app.palette.is_open());
     assert!(app.source_control_mutations.is_empty(), "nothing is staged");
+}
+
+#[test]
+fn staging_shortcut_does_not_fire_while_typing_in_sidebar_search() {
+    let mut app = context_inspector_test_app(true);
+    let worktree = install_panel(&mut app);
+    let card = app.workspace.focused().unwrap();
+    app.card_state_mut(card).unwrap().kind = CardKind::Repository(RepositoryView {
+        selected_file: None,
+        project: worktree.project_id,
+        repository: PathBuf::from("/repo/cagents/.git"),
+        worktree: worktree.canonical_path.clone(),
+        reveal: None,
+    });
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "notes.txt");
+    runtime.descriptor.worktree = worktree.canonical_path.clone();
+    assert!(runtime.selected_staging_selection(true).is_some());
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    drop(app.workspace.resize_viewport(1600.0));
+
+    let mut window = Keyboard::new(&mut app);
+    window.update(Message::FocusProjectSearch);
+    let search = sidebar::search_focus_id();
+    assert_eq!(window.focused().as_ref(), Some(&search));
+
+    let event = KeyPress::character("s")
+        .modified("S")
+        .code(keyboard::key::Code::KeyS)
+        .modifiers(keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT)
+        .event();
+    let (messages, heard) = window.deliver_event(event.clone());
+    assert_eq!(
+        window.app.input_focus.input_trace.keyboard(&event),
+        crate::input_trace::KeyboardPlace::SidebarField
+    );
+    assert!(messages.is_empty());
+    window.update(heard);
+    // Even if the focused field leaves the chord uncaptured (as a multi-line
+    // inspector editor does), `answer_key` must not stage the repository file.
+    window.update(Message::KeyEvent {
+        event,
+        captured: false,
+    });
+    assert!(
+        window.app.source_control_mutations.is_empty(),
+        "staging shortcut must not fire while typing in sidebar search"
+    );
+    assert_eq!(window.focused().as_ref(), Some(&search));
 }
 
 #[test]
