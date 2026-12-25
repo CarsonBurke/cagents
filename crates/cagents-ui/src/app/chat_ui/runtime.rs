@@ -2944,19 +2944,36 @@ impl Runtime {
     }
 
     /// Whether the draft has words an agent could be given again: some, that
-    /// aren't a command of the provider's or the composer's own. A path has
-    /// another slash in it.
+    /// aren't a command of the provider's or the composer's own, besides the
+    /// names of its images. A path has another slash in it.
     pub(in crate::app) fn drafts_instructions(&self) -> bool {
         self.composer
             .lines()
             .find_map(|line| {
-                let first = line.text.split_whitespace().next()?;
+                let words = attachment_inserts::without_references(&line.text, &self.attachments);
+                let first = words.split_whitespace().next()?;
                 let command = first
                     .strip_prefix(completion::COMMAND_SIGIL)
                     .is_some_and(|name| !name.contains('/'));
                 Some(!command)
             })
             .unwrap_or(false)
+    }
+
+    /// The draft as a saved command starts from it. The names of its images go
+    /// with them, since a command holds neither.
+    pub(in crate::app) fn written_instructions(&self) -> crate::command_ui::Written {
+        crate::command_ui::Written {
+            prompt: attachment_inserts::without_references(
+                &self.composer.words(),
+                &self.attachments,
+            )
+            .trim()
+            .to_owned(),
+            provider: self.session.launch.provider,
+            permission: self.chosen_permission_mode().map(str::to_owned),
+            leaves_attachments: !self.attachments.is_empty() || !self.composer.quotes().is_empty(),
+        }
     }
 
     /// The commands and skills the `+` menu names into the draft: the ones

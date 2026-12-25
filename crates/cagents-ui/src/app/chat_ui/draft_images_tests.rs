@@ -1256,6 +1256,28 @@ fn text_that_only_looks_like_a_reference_edits_as_text() {
     });
 }
 
+/// A saved command holds no images, so it doesn't name any either, and a draft
+/// of images alone has no words to save.
+#[test]
+fn a_command_saved_from_a_draft_leaves_out_its_images_and_their_names() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Match this ", &[image.clone()]);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.composer.text().contains(&token(&image)));
+        assert!(runtime.drafts_instructions());
+        let written = runtime.written_instructions();
+        assert_eq!(written.prompt, "Match this");
+        assert!(written.leaves_attachments);
+
+        let target = draft_with_images(&mut app, "", &[image.clone()]);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(runtime.attachments, [image]);
+        assert!(!runtime.drafts_instructions());
+    });
+}
+
 #[test]
 fn copying_a_reference_into_another_draft_brings_its_image() {
     let _admission = attachment_draft::test_admission();

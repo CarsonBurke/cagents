@@ -223,6 +223,7 @@ fn a_command_starts_from_a_message_written_in_a_chat() {
     let written = |leaves_attachments| Written {
         prompt: "Look for flaky tests".into(),
         provider: Provider::Codex,
+        permission: Some("read-only".into()),
         leaves_attachments,
     };
     let mut state = State::default();
@@ -243,7 +244,20 @@ fn a_command_starts_from_a_message_written_in_a_chat() {
     };
     assert_eq!(definition.prompt, "Look for flaky tests");
     assert_eq!(definition.variants[0].provider, Provider::Codex);
-    assert_eq!(definition.variants[0].permission_mode, None);
+    assert_eq!(
+        definition.variants[0].permission_mode.as_deref(),
+        Some("read-only"),
+        "it may do no more than there"
+    );
+    // While that is being saved, nothing takes its place unsaid.
+    assert!(state.start_from(written(false)).is_none());
+    assert!(
+        state
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("still being saved")
+    );
 
     // Another command being written is asked about first.
     let mut state = State::default();

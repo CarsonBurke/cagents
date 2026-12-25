@@ -2809,12 +2809,7 @@ impl Cagents {
                     return Task::none();
                 }
                 runtime.close_footer_menus();
-                let written = crate::command_ui::Written {
-                    prompt: runtime.composer.words().trim().to_owned(),
-                    provider: runtime.session.launch.provider,
-                    leaves_attachments: !runtime.attachments.is_empty()
-                        || !runtime.composer.quotes().is_empty(),
-                };
+                let written = runtime.written_instructions();
                 return self.save_as_command(written);
             }
             Action::BranchPicker(target, open) => {

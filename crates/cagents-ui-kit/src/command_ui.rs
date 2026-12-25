@@ -68,6 +68,8 @@ pub enum Field {
 pub struct Written {
     pub prompt: String,
     pub provider: Provider,
+    /// What the agent it was written to may do, as its provider names it.
+    pub permission: Option<String>,
     /// Whether files or quotes stood beside them, which a command can't hold.
     pub leaves_attachments: bool,
 }
@@ -325,8 +327,8 @@ impl Draft {
     }
 
     /// A new command on what was `written` elsewhere, for the provider it was
-    /// written to. It is unchanged until something is typed here: the words
-    /// are still where they came from.
+    /// written to and with the permission it had there. It is unchanged until
+    /// something is typed here: the words are still where they came from.
     fn from_written(written: Written, turned_off: &BTreeSet<Provider>) -> Self {
         let mut draft = Self::new(None, turned_off);
         draft.prompt = text_editor::Content::with_text(&written.prompt);
@@ -335,7 +337,10 @@ impl Draft {
         if let Some(provider) = provider
             && !turned_off.contains(&written.provider)
         {
-            draft.variants = vec![VariantDraft::new(provider)];
+            draft.variants = vec![VariantDraft {
+                permission: written.permission.unwrap_or_default(),
+                ..VariantDraft::new(provider)
+            }];
         }
         draft.baseline = draft.values();
         draft
@@ -713,6 +718,13 @@ impl State {
 
     /// Opens a new command's editor on instructions written elsewhere.
     pub fn start_from(&mut self, written: Written) -> Option<Effect> {
+        if self.busy() {
+            self.error = Some(
+                "Another command is still being saved or removed. Once it is done, choose Save as command… again."
+                    .into(),
+            );
+            return None;
+        }
         self.update(Action::NewFrom(written))
     }
 
