@@ -1628,7 +1628,11 @@ impl Cagents {
         )
     }
 
-    fn project_target(&self, project: ProjectId, worktree: Option<WorktreeId>) -> Option<Target> {
+    pub(super) fn project_target(
+        &self,
+        project: ProjectId,
+        worktree: Option<WorktreeId>,
+    ) -> Option<Target> {
         let row = self
             .sidebar_model
             .projects
@@ -2353,14 +2357,14 @@ impl Cagents {
                         self.sync_worktree_operation_rows();
                         // The worktree stays, so the cards the sweep held back
                         // while it was going can mount again, and the agents
-                        // whose rows waited on it can be attached. Refresh the
-                        // project when identity changed so the sidebar reflects
+                        // whose rows waited on it can be attached. List the
+                        // worktrees when identity changed so the sidebar reflects
                         // whatever occupies the path now before reconfirmation.
                         let refresh = if reconfirm {
-                            self.repository_load_task(
+                            self.relist_worktrees(
+                                target.project,
                                 target.repository,
-                                Some(target.project),
-                                false,
+                                target.worktree,
                             )
                         } else {
                             Task::none()
@@ -2518,11 +2522,8 @@ impl Cagents {
                         if kept {
                             self.report_kept_chat_work();
                         }
-                        let refresh = self.repository_load_task(
-                            target.repository,
-                            Some(target.project),
-                            false,
-                        );
+                        let refresh =
+                            self.relist_worktrees(target.project, target.repository, None);
                         return Task::batch([
                             select,
                             emptied,

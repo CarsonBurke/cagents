@@ -346,7 +346,7 @@ impl Cagents {
                         .collect::<Vec<_>>()
                         .into_iter()
                         .map(|(project, repository)| {
-                            self.repository_load_task(repository, Some(project), false)
+                            self.relist_worktrees(project, repository, None)
                         }),
                 )
             }

@@ -170,6 +170,12 @@ struct Entry {
     plan: Option<Arc<git_watch::Project>>,
     plan_retry: BTreeSet<WorktreeId>,
     cancellation: Option<CancellationToken>,
+    /// What the read under way was asked for, to ask for again if it comes to
+    /// nothing.
+    reading: git_watch::Change,
+    /// The worktree list changed under that read, so what it answers is
+    /// dropped.
+    superseded: bool,
     pending: git_watch::Change,
     fallback: Option<String>,
     read_failure: Option<String>,
@@ -198,6 +204,13 @@ impl Entry {
     /// Some of this project's checkouts depend on periodic reads.
     fn degraded(&self) -> bool {
         self.blind() || !self.unwatched.is_empty()
+    }
+
+    /// Owes again what a read that came to nothing was asked for, along with
+    /// what changed since. It is read with the next read, whatever brings that.
+    fn owe_again(&mut self) {
+        let since = std::mem::replace(&mut self.pending, std::mem::take(&mut self.reading));
+        self.pending.merge(since);
     }
 
     fn replace_archived(&mut self, associations: Vec<ArchivedWorktreePr>) {
@@ -290,6 +303,8 @@ impl Entry {
             plan: None,
             plan_retry: BTreeSet::new(),
             cancellation: None,
+            reading: git_watch::Change::default(),
+            superseded: false,
             pending: git_watch::Change::default(),
             fallback,
             read_failure: None,
@@ -602,6 +617,42 @@ impl State {
                 .worktrees
                 .retain(|(record, _)| record.id != worktree);
         }
+    }
+
+    /// Queues a listing of `project`'s worktrees after one was made or removed.
+    /// It reads the status of `reread`, of each worktree new to the list and
+    /// of each whose branch or `HEAD` moved; the rest keep theirs. A read
+    /// already under way may have listed them before the change, so it starts
+    /// over. Returns false when no listing of `generation` is held to go on
+    /// from.
+    fn relist(
+        &mut self,
+        project: ProjectId,
+        generation: Option<u64>,
+        reread: Option<WorktreeId>,
+    ) -> bool {
+        let Some(entry) = self
+            .entries
+            .get_mut(&project)
+            .filter(|entry| Some(entry.generation) == generation)
+        else {
+            return false;
+        };
+        if let Some(reading) = &entry.cancellation {
+            reading.cancel();
+            entry.superseded = true;
+            entry.owe_again();
+        }
+        self.changed(
+            project,
+            git_watch::Change {
+                worktrees: reread.into_iter().collect(),
+                topology: true,
+                membership: true,
+                ..Default::default()
+            },
+        );
+        true
     }
 
     fn configure(&self) {
@@ -1236,6 +1287,7 @@ impl Cagents {
                     return Task::none();
                 };
                 entry.cancellation = None;
+                entry.superseded = false;
                 let current = self.repository_load.generations.get(&project) == Some(&generation);
                 let panel = if current {
                     self.project_root_gone(project, reason)
@@ -1263,7 +1315,9 @@ impl Cagents {
                     return Task::none();
                 };
                 entry.cancellation = None;
-                if self.repository_load.generations.get(&project) != Some(&generation) {
+                if std::mem::take(&mut entry.superseded)
+                    || self.repository_load.generations.get(&project) != Some(&generation)
+                {
                     return self.start_git_reads();
                 }
                 if self.session.is_none() {
@@ -1307,6 +1361,21 @@ impl Cagents {
                         let previous = std::mem::replace(&mut entry.snapshot, snapshot.clone());
                         let removed =
                             records_removed_outside(project, &previous, &snapshot.worktrees);
+                        // The daemon may have deleted one as finished, or one
+                        // that a notice here still offers may be back.
+                        let came = entry.read_full_scan && {
+                            let known = previous
+                                .worktrees
+                                .iter()
+                                .map(|(record, _)| record.id)
+                                .collect::<HashSet<_>>();
+                            snapshot
+                                .worktrees
+                                .iter()
+                                .any(|(record, _)| !known.contains(&record.id))
+                        };
+                        let ask_finished =
+                            !removed.is_empty() || (came && self.project_ui.finished.is_told());
                         let reconfigure = plan.is_some();
                         let full_catalog = !entry.catalog_requested
                             || entry.plan.is_none()
@@ -1361,12 +1430,24 @@ impl Cagents {
                         self.remember_worktree_branches(project);
                         self.sync_worktree_operation_rows();
                         self.refresh_sidebar_channels();
-                        let worktree_owners = self.refresh_sidebar_worktree_panes();
-                        (error, worktree_owners)
+                        let mut follow_up = vec![self.refresh_sidebar_worktree_panes()];
+                        if came {
+                            // A strip in a worktree not listed until now
+                            // waits for its row.
+                            follow_up.push(self.adopt_strip_cards_and_follow());
+                        }
+                        if ask_finished {
+                            follow_up.push(worktree_restore::ask_finished_deletions());
+                        }
+                        (error, Task::batch(follow_up))
                     }
-                    Err(error) => (Some(error), Task::none()),
+                    Err(error) => {
+                        // Every row keeps what it shows until this is read.
+                        entry.owe_again();
+                        (Some(error), Task::none())
+                    }
                 };
-                let (error, worktree_owners) = error;
+                let (error, follow_up) = error;
                 if let Some(error) = error {
                     let name = self.git_notice_project(project);
                     let entry = self.refresh_ui.git.entries.get_mut(&project).unwrap();
@@ -1388,7 +1469,7 @@ impl Cagents {
                     }
                 }
                 return Task::batch([
-                    worktree_owners,
+                    follow_up,
                     self.try_merged_worktree_activation(),
                     self.start_git_reads(),
                 ]);
@@ -1429,6 +1510,24 @@ impl Cagents {
         shown.map_or_else(Task::none, |key| self.reload_source_control(&key))
     }
 
+    /// Reads what changed in `project` when one of its worktrees was made or
+    /// removed: the list, and the status of the new ones and of `reread`. Every
+    /// other row keeps what it shows meanwhile, and should the read fail. A
+    /// project whose worktrees aren't held yet is loaded, from `repository`.
+    pub(super) fn relist_worktrees(
+        &mut self,
+        project: ProjectId,
+        repository: PathBuf,
+        reread: Option<WorktreeId>,
+    ) -> Task<Message> {
+        let generation = self.repository_load.generations.get(&project).copied();
+        if self.refresh_ui.git.relist(project, generation, reread) {
+            self.start_git_reads()
+        } else {
+            self.repository_load_task(repository, Some(project), false)
+        }
+    }
+
     pub(super) fn start_git_reads(&mut self) -> Task<Message> {
         let state = &mut self.refresh_ui.git;
         let mut running = state
@@ -1451,6 +1550,7 @@ impl Cagents {
                 continue;
             }
             let change = std::mem::take(&mut entry.pending);
+            entry.reading = change.clone();
             entry.read_full_scan = change.topology;
             let snapshot = entry.snapshot.clone();
             let plan = entry.plan.clone();

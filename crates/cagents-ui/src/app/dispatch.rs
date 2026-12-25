@@ -2757,6 +2757,7 @@ impl Cagents {
                     }
                 }
                 self.sync_worktree_operation_rows();
+                let worktree_id = worktree.id;
                 // The new row, its channel and that channel's first pane
                 // are projected after this update.
                 let terminal = if self.workspace_write_held() {
@@ -2765,9 +2766,11 @@ impl Cagents {
                 } else {
                     self.enter_created_worktree(worktree.path, resumes)
                 };
+                // Only GitHub knows of a merged pull request from its branch.
+                self.refresh_ui.mark_stale(project_id);
                 Task::batch([
                     terminal,
-                    self.repository_load_task(repository, Some(project_id), false),
+                    self.relist_worktrees(project_id, repository, Some(worktree_id)),
                 ])
             }
             Message::PullRequestBaseChanged(value) => {
