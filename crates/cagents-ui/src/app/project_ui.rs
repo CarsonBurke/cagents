@@ -145,6 +145,7 @@ pub struct State {
     /// reports them, since the last time none was running.
     pub(super) saved_work: Vec<worktree_restore::Deleted>,
     pub(super) restorable: worktree_restore::Offers,
+    pub(super) setups: worktree_operations::SetupRuns,
     editors: Vec<crate::external_editor::Editor>,
     startup_protection: Option<u64>,
 }

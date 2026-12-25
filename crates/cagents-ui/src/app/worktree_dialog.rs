@@ -725,7 +725,7 @@ impl Cagents {
     }
 
     pub(super) fn prepare_worktree_setup_task(
-        &self,
+        &mut self,
         operation: crate::model::OperationId,
         worktree: PathBuf,
         intent: &crate::repository::WorktreeSetupIntent,
@@ -738,12 +738,16 @@ impl Cagents {
         let (Some(primary), Some(plan)) = (intent.primary.clone(), intent.plan.clone()) else {
             return Task::none();
         };
+        let Some((cancel, show)) = self.begin_worktree_setup(operation, &worktree, &plan, delay)
+        else {
+            return Task::none();
+        };
         let intent = Box::new(intent.clone());
-        cosmic::task::future(async move {
+        let prepare = cosmic::task::future(async move {
             tokio::time::sleep(delay).await;
             let target = worktree.clone();
             let result = tokio::task::spawn_blocking(move || {
-                worktree_creation::prepare_created_setup(operation, primary, target, plan)
+                worktree_creation::prepare_created_setup(operation, primary, target, plan, &cancel)
             })
             .await
             .unwrap_or_else(|error| Err(Unanswered::Refused(error.to_string())));
@@ -761,7 +765,8 @@ impl Cagents {
                     result: result.map(Box::new).map_err(String::from),
                 },
             }
-        })
+        });
+        Task::batch([prepare, show])
     }
 
     pub(super) fn finish_worktree_setup_prepare(

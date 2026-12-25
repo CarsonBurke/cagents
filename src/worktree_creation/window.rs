@@ -3,7 +3,12 @@
 
 use super::*;
 use crate::{device_service::Unanswered, repository::WorktreeOperationState, terminal_ipc::named};
-use std::time::Duration;
+use std::{sync::mpsc, time::Duration};
+
+/// How soon, and at the longest, a cancelled setup is cancelled again while
+/// the device hasn't answered: the first may arrive before the setup does.
+const CANCEL_AGAIN: Duration = Duration::from_millis(250);
+const CANCEL_AGAIN_AT_MOST: Duration = Duration::from_secs(8);
 
 /// Follows "NAME runs an older cagents that".
 const CANNOT_CREATE: &str = "can't set up and follow a new worktree for another computer";
@@ -138,30 +143,75 @@ pub fn resolve_input(
 }
 
 /// Sets up the worktree `operation` created, unless a device says that
-/// another window has. One left [`Unanswered::Unreached`] is open: the device
-/// may have copied its files, but nobody has heard which commands to run.
+/// another window has. `cancel` stops the copying between two files, or within
+/// a large one, and the answer still says how it ended. One left
+/// [`Unanswered::Unreached`] is open: the device may have copied its files, but
+/// nobody has heard which commands to run.
 pub fn prepare_created_setup(
     operation: OperationId,
     primary: PathBuf,
     worktree: PathBuf,
     plan: SetupPlan,
+    cancel: &CancellationToken,
 ) -> Result<SetupPreparation, Unanswered> {
-    let cancel = CancellationToken::new();
     if !crate::device::is_remote() {
-        return prepare_setup(&primary, &worktree, &plan, &cancel).map_err(Unanswered::Refused);
+        return prepare_setup(&primary, &worktree, &plan, cancel).map_err(Unanswered::Refused);
     }
-    match ask(
-        &Request::PrepareSetup {
-            operation,
-            primary,
-            worktree,
-            plan,
-        },
-        &cancel,
-    )? {
+    let request = Request::PrepareSetup {
+        operation,
+        primary,
+        worktree,
+        plan,
+    };
+    // Never hung up on: the device takes that for a lost connection, and has
+    // the next window set the worktree up.
+    let answer = withdrawing(
+        cancel,
+        |answered| drop(ask(&Request::Cancel { operation }, answered)),
+        || ask(&request, &CancellationToken::new()),
+    );
+    match answer? {
         Reply::SetupPrepared(prepared) => Ok(*prepared),
         reply => unexpected(reply),
     }
+}
+
+/// Runs `work`. Once `cancel` is, `withdraw` asks for its end over a
+/// connection of its own, again and again until `work` has returned, which
+/// cancels the token it is given.
+fn withdrawing<T>(
+    cancel: &CancellationToken,
+    withdraw: impl Fn(&CancellationToken) + Sync,
+    work: impl FnOnce() -> T,
+) -> T {
+    /// Lets the other thread go however `work` ends.
+    struct Answered<'a>(&'a CancellationToken);
+    impl Drop for Answered<'_> {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+
+    let answered = CancellationToken::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (wake, woken) = mpsc::sync_channel(1);
+            let _answered = answered.register_signal(wake.clone());
+            let _cancelled = cancel.register_signal(wake);
+            while !cancel.is_cancelled() && !answered.is_cancelled() {
+                let _ = woken.recv();
+            }
+            let mut pause = CANCEL_AGAIN;
+            while !answered.is_cancelled() {
+                withdraw(&answered);
+                // Whatever woke the wait above may still be in the channel.
+                let _ = woken.recv_timeout(pause);
+                pause = (pause * 2).min(CANCEL_AGAIN_AT_MOST);
+            }
+        });
+        let _answered = Answered(&answered);
+        work()
+    })
 }
 
 pub fn prepare_pull_request(
@@ -393,6 +443,28 @@ mod tests {
             self.asked.push(request.clone());
             self.replies.pop_front().expect("no further step expected")
         }
+    }
+
+    #[test]
+    fn a_cancelled_setup_is_withdrawn_until_the_device_answers() {
+        let cancel = CancellationToken::new();
+        let (withdrawn, heard) = mpsc::channel();
+        let withdraw = |_: &CancellationToken| withdrawn.send(()).unwrap();
+        // The device hadn't begun when the first arrived.
+        let answer = withdrawing(&cancel, withdraw, || {
+            assert_eq!(heard.try_recv(), Err(mpsc::TryRecvError::Empty));
+            cancel.cancel();
+            for _ in 0..2 {
+                heard.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            "answered"
+        });
+        assert_eq!(answer, "answered");
+
+        // One that nobody cancels is left alone.
+        while heard.try_recv().is_ok() {}
+        assert_eq!(withdrawing(&CancellationToken::new(), withdraw, || 1), 1);
+        assert_eq!(heard.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 
     #[test]

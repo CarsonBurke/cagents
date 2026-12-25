@@ -741,6 +741,10 @@ pub enum Message {
         fingerprint: String,
         result: Result<(), String>,
     },
+    /// Copying setup files into what this creation made takes long enough to
+    /// show.
+    ShowWorktreeSetup(crate::model::OperationId),
+    CancelWorktreeSetup(crate::model::OperationId),
     /// The device's answer about setting up what `operation` made was lost
     /// with the connection.
     DeviceSetupLost {
