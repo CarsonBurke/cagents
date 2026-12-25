@@ -5086,6 +5086,7 @@ include!("history_tests.rs");
 include!("slot_wait_tests.rs");
 include!("placement_tests.rs");
 include!("steward_tests.rs");
+include!("stopped_tests.rs");
 
 /// A page of runs carries a line of what each finished one said, which is
 /// read for the page and not saved with the run.

@@ -1665,7 +1665,9 @@ twice. A stopped run holds no agent slot while it waits, so it may wait for one
 before it continues. All of this holds when the background service restarts in
 between.
 
-Pausing or resuming an automation ends a run of it that is waiting. A run you
+Pausing or resuming an automation ends a run of it that is waiting, and the run
+says so. One that is working goes on, but if something stops it before it is
+done, it ends there instead of waiting. A run you
 start with **Run now…** while the automation is paused still goes on after its
 wait, and the list and the run's page say so.
 
