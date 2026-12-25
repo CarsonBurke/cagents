@@ -153,7 +153,7 @@ fn reload_preserves_resize_mode_and_parser_state_across_both_output_seams() {
     recorder.parsed(detached);
     assert_eq!(parser.active_screen().unwrap(), Screen::Alternate);
     assert!(parser.mode(Mode::BRACKETED_PASTE).unwrap());
-    assert!(!recorder.boundary.idle());
+    assert!(!parser.at_ground().unwrap());
 
     let live = b"\x8c";
     write.write_all(live).unwrap();
@@ -162,15 +162,13 @@ fn reload_preserves_resize_mode_and_parser_state_across_both_output_seams() {
     };
     parser.vt_write(&bytes);
     recorder.parsed(&bytes);
-    assert!(recorder.boundary.idle());
+    assert!(parser.at_ground().unwrap());
     assert_eq!(glyph(&parser, 0, 0), '界');
     assert_eq!(parser.cursor_x().unwrap(), 2);
     drop((recorder, successor));
 
     let mut parser = terminal();
-    holder
-        .replay(&mut parser, &mut Boundary::default())
-        .unwrap();
+    holder.replay(&mut parser).unwrap();
     assert_eq!(glyph(&parser, 0, 0), '界');
     assert_eq!(parser.cursor_x().unwrap(), 2);
     parser.vt_write(b"\x1b[?1049l");
@@ -226,9 +224,7 @@ fn checkpoints_keep_the_newest_output_after_many_rings_of_it() {
         "the ring has been replaced by checkpoints"
     );
     let mut recovered = terminal();
-    let (_, size, unread) = holder
-        .replay(&mut recovered, &mut Boundary::default())
-        .unwrap();
+    let (_, size, unread) = holder.replay(&mut recovered).unwrap();
     assert!(unread.is_empty());
     assert_eq!((size.columns, size.rows), (24, 6));
     let recovered_rows = rows(&recovered);
@@ -261,9 +257,7 @@ fn an_overrun_ring_waits_for_the_next_checkpoint() {
     emit(&mut recorder, &mut parser, &pipe, b"\x1b\\after");
     assert!(holder.available().is_some());
     let mut recovered = terminal();
-    holder
-        .replay(&mut recovered, &mut Boundary::default())
-        .unwrap();
+    holder.replay(&mut recovered).unwrap();
     assert_eq!(rows(&recovered)[..2], ["before", "after"]);
 }
 
@@ -278,9 +272,7 @@ fn a_theme_change_or_adoption_without_replay_recovers_at_the_next_checkpoint() {
     assert_eq!(holder.available(), None);
     recorder.checkpoint(&mut parser, terminal_size());
     let mut recovered = terminal();
-    holder
-        .replay(&mut recovered, &mut Boundary::default())
-        .unwrap();
+    holder.replay(&mut recovered).unwrap();
     assert_eq!(rows(&recovered)[0], "kept");
 
     // An adopter that could not replay starts counting again. The holder
@@ -297,9 +289,7 @@ fn a_theme_change_or_adoption_without_replay_recovers_at_the_next_checkpoint() {
     recorder.parsed(b"detached\r\n");
     emit(&mut recorder, &mut parser, &pipe, b"live");
     let mut recovered = terminal();
-    holder
-        .replay(&mut recovered, &mut Boundary::default())
-        .unwrap();
+    holder.replay(&mut recovered).unwrap();
     assert_eq!(rows(&recovered)[..2], ["detached", "live"]);
 }
 
@@ -308,11 +298,7 @@ fn an_interrupted_read_or_exhausted_budget_refuses_a_partial_history() {
     let history = History::create(size()).unwrap();
     history.header().reading.store(true, Ordering::Release);
     assert!(history.available().is_none());
-    assert!(
-        history
-            .replay(&mut terminal(), &mut Boundary::default())
-            .is_err()
-    );
+    assert!(history.replay(&mut terminal()).is_err());
     history.reset(terminal_size(), &[]);
     for _ in 0..=MAX_CHANGES {
         history.record(0, Geometry::from(terminal_size()));
@@ -341,9 +327,7 @@ fn a_checkpoint_waits_for_a_wrap_pending_at_the_last_column() {
     assert_eq!(holder.available(), None);
     emit(&mut recorder, &mut parser, &pipe, b"b");
     let mut recovered = terminal();
-    holder
-        .replay(&mut recovered, &mut Boundary::default())
-        .unwrap();
+    holder.replay(&mut recovered).unwrap();
     assert_eq!(rows(&recovered)[..2], rows(&parser)[..2]);
     assert_eq!(rows(&recovered)[1], "b");
 }
