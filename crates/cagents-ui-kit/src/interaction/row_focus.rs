@@ -61,7 +61,7 @@ pub(crate) struct Passing {
     pub(crate) scope: u64,
     /// The rows to go to, the best first, which may be listed only a while
     /// after the control has gone. With none of them there, or none named, the
-    /// row that had the keyboard before the control takes it.
+    /// row of `scope` that had the keyboard before the control takes it.
     pub(crate) wanted: Vec<RowMark>,
 }
 
@@ -612,7 +612,10 @@ fn from_passing(
         .filter(item)
         .find(|mark| now.contains(mark))
         .copied()
-        .or_else(|| last.and_then(|(held, before)| successor(before, *held, now)))
+        .or_else(|| {
+            last.filter(|(held, _)| held.scope == scope)
+                .and_then(|(held, before)| successor(before, *held, now))
+        })
         .or_else(|| own().find(item).or_else(|| own().next()).copied())
 }
 
@@ -754,6 +757,10 @@ impl<Message> RetainRowFocus<'_, Message> {
         };
         self.walk(tree, layout, renderer, Some(target));
         let state = tree.state.downcast_mut::<State>();
+        // Returned to the control it was on, it is where the reader left it.
+        if row.is_none() || state.held.map(|held| held.at) != row {
+            super::KEYBOARD_HANDED_ON.set(row.is_some());
+        }
         state.rows = rows;
         state.held = row.map(|at| Held {
             at,
