@@ -741,15 +741,22 @@ impl Claude {
             && self.interruption.is_none()
     }
 
-    /// Has the marker of the turn that just ended say what stopped it, now
-    /// that its result has. A Stop pressed after the record was drawn makes
-    /// it the person's, and one Claude Code refused does not. The transcript
-    /// keeps only the record, so a turn that made way is noted beside it.
+    /// Has the marker of the turn that just ended say what stopped it. A Stop
+    /// pressed after the record was drawn makes it the person's, and one
+    /// Claude Code refused does not. Without one, a reply cut short for a
+    /// Send now stays that, though its messages started or were taken back
+    /// first, or the turn failed. The transcript keeps only the record, so
+    /// that is noted beside it.
     pub(super) fn settle_stop_drawn(&mut self, made_way: bool, step: &mut Step) {
         let Some((mut marker, record)) = self.stop_drawn.take() else {
             return;
         };
-        let notice = if made_way {
+        let drawn_cut_short = matches!(
+            &marker.content,
+            ItemContent::Delivery { summary, .. } if summary == chat::CUT_SHORT_NOTICE
+        );
+        let cut_short = made_way || (drawn_cut_short && self.interruption.is_none());
+        let notice = if cut_short {
             chat::CUT_SHORT_NOTICE
         } else {
             chat::STOPPED_NOTICE
@@ -757,7 +764,7 @@ impl Claude {
         if chat::explain_stop(&mut marker, notice) {
             step.events.push(Event::Item(marker));
         }
-        if made_way {
+        if cut_short {
             let receipt = StopReceipt {
                 id: record,
                 anchors: Vec::new(),

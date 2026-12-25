@@ -289,10 +289,13 @@ fn stop_words(events: &[Event]) -> Vec<String> {
 #[test]
 fn a_reply_that_made_way_says_so_unless_the_person_pressed_stop() {
     const SESSION: &str = "4a6def45-da52-4c57-a1bc-1932312dab8e";
-    for (stopped, expected) in [
-        (None, chat::CUT_SHORT_NOTICE),
-        (Some("before"), chat::STOPPED_NOTICE),
-        (Some("after"), chat::STOPPED_NOTICE),
+    for (case, expected) in [
+        ("nothing else", chat::CUT_SHORT_NOTICE),
+        // The messages left the queue, or the turn failed, before its result.
+        ("messages gone", chat::CUT_SHORT_NOTICE),
+        ("turn failed", chat::CUT_SHORT_NOTICE),
+        ("Stop before", chat::STOPPED_NOTICE),
+        ("Stop after", chat::STOPPED_NOTICE),
     ] {
         let saved = tempfile::tempdir().unwrap();
         let root = saved.path().join("stop-markers");
@@ -306,7 +309,7 @@ fn a_reply_that_made_way_says_so_unless_the_person_pressed_stop() {
             &asked,
             json!({"still_queued":[first],"send_now":"stopped"}),
         );
-        if stopped == Some("before") {
+        if case == "Stop before" {
             adapter.command(Command::Interrupt).unwrap();
         }
         let mut events = adapter
@@ -317,30 +320,40 @@ fn a_reply_that_made_way_says_so_unless_the_person_pressed_stop() {
             )
             .unwrap()
             .events;
-        if stopped == Some("after") {
+        if case == "Stop after" {
             adapter.command(Command::Interrupt).unwrap();
         }
+        if case == "messages gone" {
+            adapter.queued.clear();
+            adapter.settle_send_now(&mut Step::default());
+            assert!(adapter.send_now_request.is_none());
+        }
+        let error = if case == "turn failed" {
+            "API Error: 529 overloaded"
+        } else {
+            "[ede_diagnostic] result_type=user"
+        };
         events.extend(
             adapter
                 .receive(
                     json!({"type":"result","subtype":"error_during_execution","is_error":true,
                     "terminal_reason":"aborted_streaming","stop_reason":null,
-                    "errors":["[ede_diagnostic] result_type=user"]}),
+                    "errors":[error]}),
                 )
                 .unwrap()
                 .events,
         );
-        assert_eq!(stop_words(&events), [expected], "{stopped:?}");
+        assert_eq!(stop_words(&events), [expected], "{case}");
         // The transcript keeps only the record, so what it was is noted.
         let noted: Vec<_> = stop_markers::load(&root, SESSION)
             .unwrap_or_default()
             .into_iter()
             .map(|receipt| (receipt.id, receipt.made_way))
             .collect();
-        if stopped.is_none() {
-            assert_eq!(noted, [("stop-record".to_owned(), true)]);
+        if expected == chat::CUT_SHORT_NOTICE {
+            assert_eq!(noted, [("stop-record".to_owned(), true)], "{case}");
         } else {
-            assert!(noted.is_empty(), "{stopped:?}: {noted:?}");
+            assert!(noted.is_empty(), "{case}: {noted:?}");
         }
     }
 }
