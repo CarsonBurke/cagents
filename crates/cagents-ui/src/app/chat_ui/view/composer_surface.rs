@@ -34,13 +34,15 @@ fn composer_surface_border(theme: &Theme, focused: bool) -> Border {
 /// Wraps `content`, the borderless composer surface container, and paints its
 /// rounded border using [`composer_surface_border`] according to whether the
 /// descendant editor `editor` currently has keyboard focus.
+///
+/// The wrapper carries no widget [`Id`] of its own so iced's `Tree::diff`
+/// never allocates and discards a throwaway composer subtree on view rebuilds.
 pub(super) fn composer_surface<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     editor: Id,
 ) -> Element<'a, Message> {
     Element::new(ComposerSurface {
         content: content.into(),
-        id: Id::new(format!("{editor}.surface-border")),
         editor,
     })
 }
@@ -48,12 +50,14 @@ pub(super) fn composer_surface<'a, Message: 'a>(
 struct ComposerSurface<'a, Message> {
     content: Element<'a, Message>,
     editor: Id,
-    id: Id,
 }
 
 #[derive(Default)]
 struct State {
     focused: bool,
+    /// Set on `diff` so the next redraw re-syncs focus once after a subtree
+    /// change while steady-state frames do no subtree walks.
+    dirty: bool,
 }
 
 struct FindEditor<'a> {
@@ -73,6 +77,83 @@ impl Operation for FindEditor<'_> {
         state: &mut dyn operation::Focusable,
     ) {
         self.focused |= id == Some(self.editor) && state.is_focused();
+    }
+}
+
+#[derive(Default)]
+struct EditorFocusObservation {
+    observed: Option<bool>,
+    newly_focused: bool,
+}
+
+/// Forwards an operation to the composer subtree while observing whether the
+/// watched editor is focused, avoiding a second walk on steady-state calls.
+struct WatchEditor<'a> {
+    operation: &'a mut dyn Operation,
+    editor: &'a Id,
+    result: &'a mut EditorFocusObservation,
+}
+
+impl Operation for WatchEditor<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        let editor = self.editor;
+        let result = &mut *self.result;
+        self.operation.traverse(&mut |operation| {
+            operate(&mut WatchEditor {
+                operation,
+                editor,
+                result: &mut *result,
+            });
+        });
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        self.operation.container(id, bounds);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        self.operation
+            .scrollable(id, bounds, content_bounds, translation, state);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        let watched = id == Some(self.editor);
+        let before = watched && state.is_focused();
+        self.operation.focusable(id, bounds, state);
+        if watched {
+            let after = state.is_focused();
+            self.result.observed = Some(after);
+            self.result.newly_focused |= after && !before;
+        }
+    }
+
+    fn text_input(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::TextInput,
+    ) {
+        self.operation.text_input(id, bounds, state);
+    }
+
+    fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
+        self.operation.text(id, bounds, text);
+    }
+
+    fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        self.operation.custom(id, bounds, state);
     }
 }
 
@@ -104,6 +185,7 @@ impl<Message> Widget<Message, Theme, Renderer> for ComposerSurface<'_, Message> 
 
     fn diff(&mut self, tree: &mut Tree) {
         tree.diff_children(std::slice::from_mut(&mut self.content));
+        tree.state.downcast_mut::<State>().dirty = true;
     }
 
     fn size(&self) -> Size<Length> {
@@ -112,14 +194,6 @@ impl<Message> Widget<Message, Theme, Renderer> for ComposerSurface<'_, Message> 
 
     fn size_hint(&self) -> Size<Length> {
         self.content.as_widget().size_hint()
-    }
-
-    fn id(&self) -> Option<Id> {
-        Some(self.id.clone())
-    }
-
-    fn set_id(&mut self, id: Id) {
-        self.id = id;
     }
 
     fn layout(
@@ -140,10 +214,30 @@ impl<Message> Widget<Message, Theme, Renderer> for ComposerSurface<'_, Message> 
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
+        let mut observation = EditorFocusObservation::default();
+        let mut watch = WatchEditor {
+            operation,
+            editor: &self.editor,
+            result: &mut observation,
+        };
         self.content
             .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
-        tree.state.downcast_mut::<State>().focused = self.editor_focused(tree, layout, renderer);
+            .operate(&mut tree.children[0], layout, renderer, &mut watch);
+        let recheck = observation.newly_focused
+            || (tree.state.downcast_ref::<State>().dirty && observation.observed == Some(true));
+        if recheck {
+            // A disabled empty read-only editor clears focus in
+            // `drop_focus_if_disabled` after `operation.focusable`, so verify
+            // once when focus just arrived or after a diff.
+            let focused = self.editor_focused(tree, layout, renderer);
+            let state = tree.state.downcast_mut::<State>();
+            state.focused = focused;
+            state.dirty = false;
+        } else if let Some(after) = observation.observed {
+            let state = tree.state.downcast_mut::<State>();
+            state.focused = after;
+            state.dirty = false;
+        }
     }
 
     fn update(
@@ -169,16 +263,20 @@ impl<Message> Widget<Message, Theme, Renderer> for ComposerSurface<'_, Message> 
         );
         match event {
             Event::Window(window::Event::RedrawRequested(_)) => {
-                tree.state.downcast_mut::<State>().focused =
-                    self.editor_focused(tree, layout, renderer);
+                if tree.state.downcast_ref::<State>().dirty {
+                    let focused = self.editor_focused(tree, layout, renderer);
+                    let state = tree.state.downcast_mut::<State>();
+                    state.focused = focused;
+                    state.dirty = false;
+                }
             }
             Event::Mouse(mouse::Event::ButtonPressed(_))
             | Event::Touch(touch::Event::FingerPressed { .. })
             | Event::Keyboard(keyboard::Event::KeyPressed { .. })
-            | Event::A11y(_, _)
-            | Event::Window(window::Event::Focused | window::Event::Unfocused) => {
+            | Event::A11y(_, _) => {
                 let focused = self.editor_focused(tree, layout, renderer);
                 let state = tree.state.downcast_mut::<State>();
+                state.dirty = false;
                 if state.focused != focused {
                     state.focused = focused;
                     shell.request_redraw();
@@ -224,15 +322,18 @@ impl<Message> Widget<Message, Theme, Renderer> for ComposerSurface<'_, Message> 
             cursor,
             viewport,
         );
-        let focused = tree.state.downcast_ref::<State>().focused;
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds: layout.bounds(),
-                border: composer_surface_border(theme, focused),
-                ..Default::default()
-            },
-            Color::TRANSPARENT,
-        );
+        let bounds = layout.bounds();
+        if bounds.intersects(viewport) {
+            let focused = tree.state.downcast_ref::<State>().focused;
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    border: composer_surface_border(theme, focused),
+                    ..Default::default()
+                },
+                Color::TRANSPARENT,
+            );
+        }
     }
 
     fn overlay<'a>(
@@ -587,5 +688,286 @@ mod tests {
             Box::new(operation::focusable::focus::<()>(right_composer)),
         );
         assert_eq!(surface_focus_states(&tree), [false, true]);
+    }
+
+    #[test]
+    fn disabled_empty_read_only_composer_does_not_show_focus_border() {
+        use cosmic::iced::advanced::clipboard;
+
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = crate::app::chat_ui::tests::draft_chat_for_provider(
+            &mut app,
+            crate::agent::Provider::Codex,
+        );
+        let composer_id = super::super::card_control_id(card, "chat-composer");
+        let renderer = crate::app::tests::headless_renderer();
+        let size = Size::new(720.0, 800.0);
+        let viewport = Rectangle::with_size(size);
+        let runtime = crate::app::chat_ui::tests::chat_runtime(&app, card);
+
+        // An empty composer during a transition is read-only and takes no
+        // focus: asking to focus it must not light up the composer border.
+        let mut disabled = runtime.view(
+            None,
+            true,
+            true,
+            &app.settings.keyboard_shortcuts,
+            size.width,
+            0.0,
+            super::super::Place::default(),
+            true,
+            None,
+            vec![],
+            true,
+        );
+        let (mut tree, node) =
+            crate::app::chat_ui::test_support::laid_out(&mut disabled, &renderer, size);
+        run_operation(
+            &mut disabled,
+            &mut tree,
+            &node,
+            &renderer,
+            Box::new(operation::focusable::focus::<()>(composer_id.clone())),
+        );
+        assert_eq!(surface_focus_states(&tree), [false]);
+
+        // Transitioning from a focused editable composer to a disabled empty
+        // read-only composer clears the focus border on the next frame.
+        let mut active = runtime.view(
+            None,
+            false,
+            true,
+            &app.settings.keyboard_shortcuts,
+            size.width,
+            0.0,
+            super::super::Place::default(),
+            true,
+            None,
+            vec![],
+            true,
+        );
+        let (mut tree, node) =
+            crate::app::chat_ui::test_support::laid_out(&mut active, &renderer, size);
+        run_operation(
+            &mut active,
+            &mut tree,
+            &node,
+            &renderer,
+            Box::new(operation::focusable::focus::<()>(composer_id)),
+        );
+        assert_eq!(surface_focus_states(&tree), [true]);
+
+        tree.diff(disabled.as_widget_mut());
+        let node = disabled.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let mut messages = Vec::new();
+        disabled.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(
+                cosmic::iced::time::Instant::now(),
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        assert_eq!(surface_focus_states(&tree), [false]);
+    }
+
+    #[test]
+    fn steady_state_redraw_and_operate_do_not_rewalk_when_clean() {
+        use cosmic::iced::{advanced::clipboard, widget::text_editor};
+        use std::{cell::Cell, rc::Rc};
+
+        struct CountOperate<'a> {
+            inner: Element<'a, ()>,
+            operates: Rc<Cell<usize>>,
+        }
+
+        impl Widget<(), Theme, Renderer> for CountOperate<'_> {
+            fn children(&self) -> Vec<Tree> {
+                vec![Tree::new(&self.inner)]
+            }
+            fn diff(&mut self, tree: &mut Tree) {
+                tree.diff_children(std::slice::from_mut(&mut self.inner));
+            }
+            fn size(&self) -> Size<Length> {
+                self.inner.as_widget().size()
+            }
+            fn layout(
+                &mut self,
+                tree: &mut Tree,
+                renderer: &Renderer,
+                limits: &layout::Limits,
+            ) -> layout::Node {
+                self.inner
+                    .as_widget_mut()
+                    .layout(&mut tree.children[0], renderer, limits)
+            }
+            fn operate(
+                &mut self,
+                tree: &mut Tree,
+                layout: Layout<'_>,
+                renderer: &Renderer,
+                operation: &mut dyn Operation,
+            ) {
+                self.operates.set(self.operates.get() + 1);
+                self.inner.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    operation,
+                );
+            }
+            fn update(
+                &mut self,
+                tree: &mut Tree,
+                event: &Event,
+                layout: Layout<'_>,
+                cursor: mouse::Cursor,
+                renderer: &Renderer,
+                clipboard: &mut dyn Clipboard,
+                shell: &mut Shell<'_, ()>,
+                viewport: &Rectangle,
+            ) {
+                self.inner.as_widget_mut().update(
+                    &mut tree.children[0],
+                    event,
+                    layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
+            }
+            fn draw(
+                &self,
+                tree: &Tree,
+                renderer: &mut Renderer,
+                theme: &Theme,
+                style: &renderer::Style,
+                layout: Layout<'_>,
+                cursor: mouse::Cursor,
+                viewport: &Rectangle,
+            ) {
+                self.inner.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    style,
+                    layout,
+                    cursor,
+                    viewport,
+                );
+            }
+        }
+
+        struct Inspect;
+        impl Operation for Inspect {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+        }
+
+        let content = text_editor::Content::new();
+        let editor_id = Id::new("composer-steady-state-editor");
+        let operates = Rc::new(Cell::new(0usize));
+        let inner: Element<'_, ()> = crate::ui_controls::field::editor("Message", &content)
+            .id(editor_id.clone())
+            .on_action(|_| ())
+            .into();
+        let mut element = composer_surface(
+            Element::new(CountOperate {
+                inner,
+                operates: operates.clone(),
+            }),
+            editor_id.clone(),
+        );
+        // No custom widget ID so iced's Tree::diff does not allocate a
+        // throwaway composer subtree on view rebuilds.
+        assert!(element.as_widget().id().is_none());
+
+        let renderer = crate::app::tests::headless_renderer();
+        let size = Size::new(400.0, 200.0);
+        let viewport = Rectangle::with_size(size);
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+
+        let mut focus = operation::focusable::focus::<()>(editor_id);
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+        assert_eq!(surface_focus_states(&tree), [true]);
+
+        // A steady-state read-only operation walks the subtree only once.
+        operates.set(0);
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut Inspect);
+        assert_eq!(operates.get(), 1);
+        assert_eq!(surface_focus_states(&tree), [true]);
+
+        // Steady-state RedrawRequested frames do not walk the subtree at all.
+        operates.set(0);
+        let mut messages = Vec::new();
+        for _ in 0..10 {
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Window(window::Event::RedrawRequested(
+                    cosmic::iced::time::Instant::now(),
+                )),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+        }
+        assert_eq!(operates.get(), 0);
+        assert_eq!(surface_focus_states(&tree), [true]);
+
+        // After diff(), a single RedrawRequested re-syncs once and subsequent
+        // frames return to zero walks.
+        tree.diff(element.as_widget_mut());
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(
+                cosmic::iced::time::Instant::now(),
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        assert_eq!(operates.get(), 1);
+        for _ in 0..5 {
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Window(window::Event::RedrawRequested(
+                    cosmic::iced::time::Instant::now(),
+                )),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+        }
+        assert_eq!(operates.get(), 1);
+        assert_eq!(surface_focus_states(&tree), [true]);
     }
 }
