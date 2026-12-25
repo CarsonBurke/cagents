@@ -529,6 +529,11 @@ impl Adapter for Acp {
                 .map(|records| records.pinned_home()),
             startup_policy: self.antigravity_startup_policy.clone(),
             login_version: self.login_version().map(str::to_owned),
+            prepared: self.startup.clone().map(|startup| Prepared {
+                startup,
+                policy: self.antigravity_startup_policy.clone(),
+                prefer_loaded_model: self.prefer_loaded_model,
+            }),
         }
     }
 

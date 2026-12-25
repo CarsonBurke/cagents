@@ -5763,7 +5763,7 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
     let uninstalled = Handle::start_remote_owned(
         spec,
         lost.clone(),
-        adapter.provider_metadata().prepared_claude_identity(),
+        chat::protocol::Prepared::of(&lost.launch, adapter.as_ref()).unwrap(),
         environment,
         None,
         |_| {},

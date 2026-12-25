@@ -7928,7 +7928,7 @@ for line in sys.stdin:
     assert_eq!(outcomes, vec![crate::notifications::Kind::Cancelled]);
 }
 
-fn prepare_python_provider_fixture(root: &std::path::Path) {
+pub(super) fn prepare_python_provider_fixture(root: &std::path::Path) {
     std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
     std::fs::create_dir(root.join("scripts")).unwrap();
     std::fs::write(

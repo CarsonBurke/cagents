@@ -1273,18 +1273,10 @@ pub(super) fn start_publishing(
         };
         let startup_source = session.clone();
         // Validate typed bootstrap admission before reserving a retained startup.
-        let prepared_identity = if remote && session.launch.provider == Provider::Claude {
-            Some(
-                adapter
-                    .provider_metadata()
-                    .prepared_claude_identity()
-                    .ok_or_else(|| {
-                        unavailable("Retained Claude adapter lacks its prepared launch identity")
-                    })?,
-            )
-        } else {
-            None
-        };
+        let prepared = remote
+            .then(|| chat::protocol::Prepared::of(&process_launch, adapter.as_ref()))
+            .transpose()
+            .map_err(unavailable)?;
         if remote {
             let context = execution
                 .clone()
@@ -1342,14 +1334,14 @@ pub(super) fn start_publishing(
                 session.launch.provider,
                 &session.launch.recipe,
             );
-        let handle = if remote {
+        let handle = if let Some(prepared) = prepared {
             // The helper creates and owns the sole live reducer and Store, so
             // it is told of the row that only `initial` here has.
             drop((adapter, initial, store));
             Handle::start_remote_owned(
                 spec,
                 session.clone(),
-                prepared_identity,
+                prepared,
                 recovery_environment,
                 untrusted,
                 notify,

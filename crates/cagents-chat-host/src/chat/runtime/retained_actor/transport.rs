@@ -611,6 +611,10 @@ enum ConditionalClosePublication {
 struct Startup {
     protocol: u32,
     source: chat::Session,
+    /// The launch the adapter was prepared from, where a restored mode,
+    /// model or environment differs from the source's.
+    #[serde(default)]
+    launch: Option<chat::Launch>,
     program: String,
     arguments: Vec<String>,
     /// Claude-only prepared launch identity. `Option<T>` serializes `Some(v)`
@@ -618,6 +622,9 @@ struct Startup {
     /// helpers while letting non-Claude `JsonLines` providers omit it.
     #[serde(default)]
     prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
+    /// What preparing an Antigravity or Muse conversation decided.
+    #[serde(default)]
+    acp: Option<chat::protocol::acp::Prepared>,
     environment: BTreeMap<String, String>,
     working_directory: PathBuf,
     directory_fd: Option<RawFd>,
@@ -1735,7 +1742,7 @@ impl RemoteActor {
     pub fn spawn(
         mut spec: ProcessSpec,
         source: chat::Session,
-        prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
+        prepared: chat::protocol::Prepared,
         recovery_environment: BTreeMap<String, String>,
         opening: Option<chat::Item>,
         notify: impl Fn(Update) + Send + Sync + 'static,
@@ -1744,9 +1751,6 @@ impl RemoteActor {
             || !matches!(spec.transport, TransportSpec::JsonLines)
         {
             return Err("Retained actors require a JsonLines provider transport".into());
-        }
-        if source.launch.provider == crate::agent::Provider::Claude && prepared_identity.is_none() {
-            return Err("Retained Claude actor launch lacks prepared identity".into());
         }
         spec.withhold_environment();
         let proof = source
@@ -1766,8 +1770,10 @@ impl RemoteActor {
             .unwrap_or(false);
         let request = Startup {
             protocol: PROTOCOL,
-            prepared_identity,
+            prepared_identity: prepared.claude,
+            acp: prepared.acp,
             source: source.clone(),
+            launch: Some(prepared.launch),
             program: spec.program,
             arguments: spec.arguments,
             environment: spec.environment,
@@ -2692,6 +2698,11 @@ mod tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "recognition_tests.rs"]
 mod recognition_tests;
+
+// Runs the real helper beneath a private subreaper, which only Linux has.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "acp_tests.rs"]
+mod acp_tests;
 
 #[cfg(test)]
 #[path = "identity_tests.rs"]
