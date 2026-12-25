@@ -1124,7 +1124,6 @@ fn visit_source_with(
             for &kind in kinds {
                 let path = legacy::path(directory, source.id, &holder, kind);
                 let Some(receipt) = legacy::read(&path)? else {
-                    check_import = true;
                     continue;
                 };
                 if receipt.record.holder == holder
@@ -2000,7 +1999,7 @@ mod tests {
         {
             drop(registry::bind(&socket).unwrap());
             record.create(&directory).unwrap();
-            assert_eq!(parked_codex_source(&source, &proof).unwrap(), Some(parked));
+            assert!(parked_codex_source(&source, &proof).unwrap() == Some(parked));
             assert!(!socket.exists());
             assert!(registry::execution_record(&socket).unwrap().is_none());
         }

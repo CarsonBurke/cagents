@@ -3172,8 +3172,5 @@ time.sleep(30)
         .unwrap()
         .is_none()
     );
-    assert_eq!(
-        super::super::parked_codex_source(&source, &proof).unwrap(),
-        Some(parked)
-    );
+    assert!(super::super::parked_codex_source(&source, &proof).unwrap() == Some(parked));
 }
