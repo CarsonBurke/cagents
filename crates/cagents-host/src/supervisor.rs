@@ -216,6 +216,9 @@ struct Before {
     /// As in [`Replace`], of the version on trial.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     again: bool,
+    /// As in [`Serving`], for when it comes back.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unselected: bool,
 }
 
 /// What only the daemon that let go knew. After a crash there is none, so
@@ -673,6 +676,7 @@ impl Place {
             },
             arguments: self.arguments.clone(),
             again,
+            unselected: self.unselected,
         })
     }
 
@@ -987,6 +991,7 @@ impl Service {
                 ..Word::default()
             });
         };
+        place.unselected &= !self.has_selected;
         let started = place.before(again).and_then(|before| {
             let arguments = [&[BESIDE_ANOTHER.to_owned()], &place.arguments[..]].concat();
             Ok((before, Self::start(Some(&program), &arguments)?))
@@ -1063,6 +1068,7 @@ impl Service {
         self.kill()?;
         // It may not know what this one asked for.
         place.arguments = before.arguments;
+        place.unselected = before.unselected;
         place.back = Some(Back {
             unfit: Unfit { program, reason },
             missing,
@@ -1288,7 +1294,6 @@ impl Supervision {
     /// the single-threaded entry point.
     pub fn from_supervisor(beside_another: bool) -> io::Result<Self> {
         daemon::seal_inherited_descriptors()?;
-        crate::process::set_name(DAEMON_NAME);
         let channel = Channel::from_stdin()?;
         warm_up();
         if beside_another && let Some(why) = crate::host::next_version::taken_back_meanwhile(ASKING)
@@ -1299,6 +1304,7 @@ impl Supervision {
             })?;
             return Err(io::Error::other(why));
         }
+        crate::process::set_name(DAEMON_NAME);
         channel.say(&Word {
             ready: true,
             ..Word::default()
@@ -2160,7 +2166,7 @@ mod tests {
             trial: Some(Before {
                 program: "/versions/one/bin/cagentsd".into(),
                 arguments: vec!["--a".into()],
-                again: false,
+                ..Before::default()
             }),
             ..Go::default()
         }
