@@ -198,15 +198,21 @@ impl Service {
         }
     }
 
+    /// Whether process `pid` holds the lease, for itself or the next daemon.
+    #[cfg(target_os = "linux")]
+    pub fn is_held_by(&self, pid: u32) -> bool {
+        processes::holds(pid, &self.socket().with_file_name("cagentsd.lock"))
+    }
+
     /// The process that the lease names.
-    fn recorded(&self) -> Option<u32> {
+    pub fn recorded(&self) -> Option<u32> {
         let record = fs::read(self.socket().with_file_name("cagentsd.lock")).ok()?;
         let record: serde_json::Value = serde_json::from_slice(&record).ok()?;
         record["pid"].as_u64()?.try_into().ok()
     }
 
     /// Ends `daemon` as an update does that doesn't ask it.
-    fn kill_for_good(&mut self, daemon: u32) {
+    pub fn kill_for_good(&mut self, daemon: u32) {
         let socket = self.socket();
         let paths = RuntimePaths {
             lock: socket.with_file_name("cagentsd.lock"),

@@ -153,9 +153,9 @@ struct Word {
     leaving: bool,
 
     // What the supervisor says.
-    /// The daemon before this one is letting go. If the supervisor ends before
-    /// it says `go`, this one takes the place by itself. The place comes along
-    /// as descriptors.
+    /// The daemon before this one is about to let go. If the supervisor ends
+    /// before it says `go`, this one takes the place by itself. The place comes
+    /// along as descriptors.
     #[serde(skip_serializing_if = "Option::is_none")]
     stand_by: Option<StandBy>,
     /// The daemon before this one has ended. Its place is this one's.
@@ -559,8 +559,8 @@ impl Channel {
         .map_err(io::Error::other)
     }
 
-    /// Whether the other end has ended. What it said before may still wait.
-    fn ended(&self) -> io::Result<bool> {
+    /// What poll sees of the other end now.
+    fn activity(&self) -> io::Result<libc::c_short> {
         let mut other = [libc::pollfd {
             fd: self.0.as_raw_fd(),
             events: libc::POLLIN,
@@ -568,28 +568,23 @@ impl Channel {
         }];
         loop {
             match crate::descriptor::poll_with_slack(&mut other, 0, Duration::ZERO) {
-                Ok(_) => return Ok(other[0].revents & libc::POLLHUP != 0),
+                Ok(_) => return Ok(other[0].revents),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
             }
         }
     }
 
+    /// Whether the other end has ended. What it said before may still wait.
+    fn ended(&self) -> io::Result<bool> {
+        Ok(self.activity()? & libc::POLLHUP != 0)
+    }
+
     /// Whether the supervisor at the other end was told to stop while this
     /// daemon stood by. What else it may have said by now can wait no more.
     fn says_to_leave(&self) -> io::Result<bool> {
-        let mut other = [libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }];
-        match crate::descriptor::poll_with_slack(&mut other, 0, Duration::ZERO) {
-            Ok(0) => Ok(false),
-            // At the end of what it said, it can't be understood.
-            Ok(_) => Ok(self.receive().is_ok_and(|(word, _)| word.leaving)),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
-            Err(error) => Err(error),
-        }
+        // At the end of what it said, it can't be understood.
+        Ok(self.activity()? != 0 && self.receive().is_ok_and(|(word, _)| word.leaving))
     }
 
     /// Waits for the next word as long as it takes.
@@ -944,7 +939,8 @@ fn hear(
 
 impl Service {
     /// The daemon that lets go, as the one that stands by hears it.
-    fn letting_go(channel: OwnedFd, process: Option<u32>) -> io::Result<Self> {
+    fn letting_go(channel: Option<OwnedFd>, process: Option<u32>) -> io::Result<Self> {
+        let channel = channel.ok_or_else(|| invalid("the daemon before can't be heard"))?;
         let process = match process.map(PinnedProcess::open_unreaped).transpose() {
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
@@ -1242,11 +1238,8 @@ impl Service {
     /// Has this one let go for `new`, which takes `kept` with `go` by itself if
     /// this supervisor ends meanwhile.
     fn part(&mut self, new: &Self, go: &Go, kept: &Kept) -> io::Result<Parted> {
-        self.tell(&Word {
-            let_go: true,
-            ..Word::default()
-        });
-        // Only now, so that whoever stands by has nothing to tell this one.
+        // First, so that somebody hears this one whenever it lets go. One that
+        // wasn't asked to when this supervisor ends goes on serving.
         if new.stands_by
             && let Err(error) = new.stand_by(self, go, kept)
         {
@@ -1254,11 +1247,15 @@ impl Service {
                 "cagentsd supervisor: the next daemon can't go on without this process: {error}"
             );
         }
+        self.tell(&Word {
+            let_go: true,
+            ..Word::default()
+        });
         self.parted()
     }
 
     /// Has this one take `kept` with `go` by itself if this supervisor ends
-    /// before it says so. `before` was asked to let go.
+    /// before it says so. `before` is asked to let go next.
     fn stand_by(&self, before: &Self, go: &Go, kept: &Kept) -> io::Result<()> {
         let (Some(channel), Some(line)) = (&self.channel, &before.channel) else {
             return Ok(());
@@ -1487,21 +1484,43 @@ impl Supervision {
             return Err(io::Error::other(why));
         }
         crate::process::set_name(DAEMON_NAME);
+        if beside_another {
+            // It may have to go on without the supervisor from the moment the
+            // one before it is asked to let go, and hears itself what happens
+            // to either.
+            end_with_parent(false)?;
+        }
         channel.say(&Word {
             ready: true,
             stands_by: true,
             ..Word::default()
         })?;
-        let (mut word, mut kept) = channel.receive()?;
-        let stand_by = word.stand_by.take();
-        let stands_by = stand_by.is_some();
-        if let Some(stand_by) = stand_by {
-            end_with_parent(false)?;
+        let mut stands_by = false;
+        let mut stand_by = None;
+        let (word, kept) = loop {
             match channel.receive() {
-                Ok(next) => (word, kept) = next,
-                Err(_) => word = stand_by.go_alone(word.before.take())?,
+                Ok((mut word, kept)) => {
+                    if let Some(asked) = word.stand_by.take() {
+                        // Its number is sure to be its own only as long as the
+                        // supervisor lives.
+                        let before = Service::letting_go(word.before.take(), asked.before);
+                        stand_by = Some((asked.go, before, kept));
+                        stands_by = true;
+                    } else if word.leaving || word.go.is_some() {
+                        break (word, kept);
+                    }
+                }
+                Err(error) => {
+                    let (go, before, kept) = stand_by.ok_or(error)?;
+                    let word = go.alone(&mut before?)?;
+                    if let Some(kept) = &kept {
+                        // The lease named the supervisor or the one before.
+                        kept.stand_in();
+                    }
+                    break (word, kept);
+                }
             }
-        }
+        };
         if word.leaving {
             return Err(io::Error::other(
                 "the daemon was told to stop before it had the place",
@@ -1596,14 +1615,11 @@ fn warm_up() {
     }
 }
 
-impl StandBy {
-    /// Waits in the supervisor's stead for the daemon before this one to end,
-    /// and returns what the supervisor would have said then. `before` reaches
-    /// that daemon, which goes on and starts another supervisor if this process
-    /// ends instead.
-    fn go_alone(self, before: Option<OwnedFd>) -> io::Result<Word> {
-        let before = before.ok_or_else(|| invalid("the daemon before can't be heard"))?;
-        let mut before = Service::letting_go(before, self.before)?;
+impl Go {
+    /// Waits in the supervisor's stead for the daemon `before` this one to end,
+    /// and returns what the supervisor would have said then. That daemon goes
+    /// on and starts another supervisor if this process ends instead.
+    fn alone(self, before: &mut Service) -> io::Result<Word> {
         let (replaces, fence) = match before.parted()? {
             Parted::Gone(note, fence) => (note, fence),
             // It has let go, and only its end takes long.
@@ -1629,10 +1645,7 @@ impl StandBy {
         };
         eprintln!("cagentsd: the supervisor ended before it said so; going on without it");
         Ok(Word {
-            go: Some(Go {
-                replaces,
-                ..self.go
-            }),
+            go: Some(Self { replaces, ..self }),
             fence,
             ..Word::default()
         })
@@ -1650,6 +1663,11 @@ pub(crate) enum Expected {
 }
 
 impl Successor {
+    /// Whether its supervisor lives, which starts another if this one ends.
+    pub(crate) fn has_supervisor(&self) -> bool {
+        !self.channel.ended().unwrap_or(false)
+    }
+
     /// Whether the one before it comes back if this one doesn't do.
     pub(crate) fn on_trial(&self) -> bool {
         self.go.trial.is_some()
@@ -2526,20 +2544,19 @@ mod tests {
     /// before it ends too.
     fn after_the_supervisor(last: Option<Word>) -> io::Result<Word> {
         let (before, supervisor) = UnixStream::pair().unwrap();
+        let before = Channel(before);
         if let Some(last) = last {
-            Channel(before).say(&last).unwrap();
+            before.say(&last).unwrap();
         }
-        StandBy {
-            go: Go {
-                trial: Some(Before {
-                    program: "before".into(),
-                    ..Before::default()
-                }),
-                ..Go::default()
-            },
-            before: None,
-        }
-        .go_alone(Some(supervisor.into()))
+        drop(before);
+        let go = Go {
+            trial: Some(Before {
+                program: "before".into(),
+                ..Before::default()
+            }),
+            ..Go::default()
+        };
+        go.alone(&mut Service::letting_go(Some(supervisor.into()), None)?)
     }
 
     #[test]

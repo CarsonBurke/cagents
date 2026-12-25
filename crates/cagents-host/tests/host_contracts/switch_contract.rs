@@ -540,8 +540,8 @@ fn a_version_is_not_at_fault_for_projects_that_the_one_before_cannot_open_either
     assert!(log.contains("the other version wasn't at fault"), "{log}");
 }
 
-/// An update in the moment in which another version is ready and stands by.
-/// The service was asked to let go, and hears it once it is
+/// An update in the moment in which another version stands by. The service was
+/// asked to let go, and hears it once it is
 /// [`continued`](Self::continue_service). The supervisor hears nothing any
 /// more.
 #[cfg(target_os = "linux")]
@@ -566,19 +566,12 @@ impl Between {
 
         send(first, libc::SIGSTOP);
         fs::remove_file(&hold).unwrap();
-        // Only on Linux does a service that is ready show it by its name.
-        let second = service.eventually("version that is ready", || {
-            let processes = service.processes();
-            let ready = processes.iter().find(|(pid, name)| {
-                // The script has the name too.
-                let itself = fs::read_link(format!("/proc/{pid}/exe"))
-                    .is_ok_and(|program| program.ends_with("cagentsd-itself"));
-                name == "cagentsd" && itself
-            });
-            ready.map(|(pid, _)| *pid)
+        let second = service.eventually("version that stands by", || {
+            let mut processes = service.processes().into_iter().map(|(pid, _)| pid);
+            processes.find(|pid| ![first, supervisor].contains(pid) && service.is_held_by(*pid))
         });
-        // It hears a moment later that it stands by.
-        thread::sleep(Duration::from_secs(1));
+        // The service is asked right after that.
+        thread::sleep(Duration::from_millis(200));
         send(supervisor, libc::SIGSTOP);
         Self {
             service,
@@ -645,6 +638,45 @@ fn a_service_that_is_told_to_stop_between_two_versions_stays_away() {
     send(between.supervisor, libc::SIGTERM);
     send(between.supervisor, libc::SIGCONT);
     between.service.assert_nobody_has_its_place();
+    let log = between.service.log();
+    assert!(
+        log.contains("told to stop before it had the place"),
+        "{log}"
+    );
+}
+
+/// Whoever stops the service stops the process that the lease names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_version_that_goes_on_alone_can_be_stopped_before_it_serves() {
+    let mut between = Between::of(Service::start());
+    // As a window does that starts.
+    let window = fs::File::open(between.service.launch_fence()).unwrap();
+    window.lock_shared().unwrap();
+    kill_and_see_it_gone(between.supervisor);
+    between.service.first.kill().unwrap();
+
+    between.service.eventually("version that goes on", || {
+        (between.service.recorded() == Some(between.second)).then_some(())
+    });
+    send(between.second, libc::SIGTERM);
+    between.service.assert_nobody_has_its_place();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_that_ends_the_service_and_its_supervisor_gets_the_place_at_once() {
+    let mut between = Between::of(Service::start());
+    let update = fs::File::open(between.service.launch_fence()).unwrap();
+    update.lock().unwrap();
+    let begun = Instant::now();
+    between.service.kill_for_good(between.first);
+    // Otherwise it waits this long for the update to be over.
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "{}",
+        between.service.log()
+    );
 }
 
 #[cfg(target_os = "linux")]
