@@ -6,7 +6,7 @@ use rusqlite::params;
 use super::{Registry, execution::decode};
 use crate::{
     agent_execution::{Agent, Lineage, Origin, Run, Submit},
-    automations::{MAX_RELATED, RelatedAutomation, RelatedAutomations, Relation, Summary},
+    automations::{MAX_RELATED, RelatedAutomation, RelatedAutomations, Relation},
     model::{ChannelId, TerminalId},
 };
 
@@ -155,8 +155,7 @@ impl Registry {
         let automations = rows
             .into_iter()
             .map(|(summary, requested, runs_here)| {
-                let summary: Summary = serde_json::from_str(&summary)
-                    .map_err(|error| format!("Stored automation record is invalid: {error}"))?;
+                let summary = self.summary_now(&summary)?;
                 let relation = if requested {
                     Relation::Requested
                 } else if runs_here {

@@ -1090,6 +1090,7 @@ mod tests {
 
     #[test]
     fn a_mesh_is_not_drawn_again_after_it_is_gone() {
+        let _gpu = crate::gpu_test();
         let Some(mut renderer) = gl_renderer() else {
             eprintln!("skipped: no OpenGL adapter to render with");
             return;
@@ -1128,6 +1129,7 @@ mod tests {
     }
     #[test]
     fn every_mesh_in_a_layer_is_drawn_not_only_the_last() {
+        let _gpu = crate::gpu_test();
         let Some(mut renderer) = gl_renderer() else {
             eprintln!("skipped: no OpenGL adapter to render with");
             return;

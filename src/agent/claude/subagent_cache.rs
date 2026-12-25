@@ -89,7 +89,7 @@ fn chosen(launch: &LaunchRecipe, environment: impl Fn(&str) -> Option<String>) -
     };
     // A lifetime in the `env` of `.claude.json` needs no look: Claude Code
     // applies it over the inherited variable.
-    let Ok(mut files) = claude_permission_settings_files(&exact, &root, false) else {
+    let Ok(mut files) = claude_permission_settings_files(&exact, &root) else {
         return true;
     };
     // What the account's organization set, as Claude Code last fetched it.

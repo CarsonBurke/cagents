@@ -771,6 +771,8 @@ pub struct SourceControlModel {
     pub(super) untracked_overflow: bool,
     /// See [`crate::repository::RepositorySnapshot::upstream_replaced`].
     pub upstream_replaced: u64,
+    /// See [`crate::repository::RepositorySnapshot::upstream_others`].
+    pub(super) upstream_others: Option<UpstreamOthers>,
     pub files: Vec<FileRow>,
     pub(super) ignored_directory_errors: BTreeMap<RepoPath, String>,
     pub(super) groups: Vec<ChangeGroup>,
@@ -873,10 +875,15 @@ pub(super) fn file_rows_from_tree(entries: Vec<crate::repository::FileTreeEntry>
     entries
         .into_iter()
         .map(|entry| {
-            let kind = if entry.directory { "folder" } else { "file" };
+            // A folder's row says whether it is open.
+            let kind = if entry.directory {
+                "Folder"
+            } else {
+                "Open file"
+            };
             let chrome = FileRowChrome {
                 folded: fold(&entry.path.display()),
-                accessible_name: format!("Open {kind} {}", entry.path.display()).into_boxed_str(),
+                accessible_name: format!("{kind} {}", entry.path.display()).into_boxed_str(),
                 label: entry.label.into_boxed_str(),
             };
             FileRow {
@@ -1135,9 +1142,13 @@ pub(super) fn upstream_push_target(snapshot: &RepositorySnapshot) -> Option<Push
     })
 }
 
-/// The commit the checked-out branch's upstream was last seen at.
+/// The commit the checked-out branch's upstream was last seen at. `None` where
+/// a checkout during the read left the counts on another branch than the refs.
 pub(super) fn upstream_oid(snapshot: &RepositorySnapshot) -> Option<Oid> {
     let head = snapshot.local_refs.iter().find(|record| record.head)?;
+    if head.name.as_str().strip_prefix("refs/heads/") != snapshot.status.branch() {
+        return None;
+    }
     let upstream = head.upstream.as_ref()?;
     snapshot
         .remote_refs
@@ -1182,13 +1193,14 @@ pub(super) fn change_kind_label(kind: ChangeKind) -> String {
     }
 }
 
+/// Not Git's "us" and "them", which a rebase swaps.
 pub(super) fn conflict_label(conflict: ConflictKind) -> String {
     match conflict {
         ConflictKind::BothDeleted => "both deleted",
-        ConflictKind::AddedByUs => "added by us",
-        ConflictKind::DeletedByThem => "deleted by them",
-        ConflictKind::AddedByThem => "added by them",
-        ConflictKind::DeletedByUs => "deleted by us",
+        ConflictKind::AddedByUs => "added on one side",
+        ConflictKind::DeletedByThem => "deleted on one side",
+        ConflictKind::AddedByThem => "added on one side",
+        ConflictKind::DeletedByUs => "deleted on one side",
         ConflictKind::BothAdded => "both added",
         ConflictKind::BothModified => "both modified",
     }

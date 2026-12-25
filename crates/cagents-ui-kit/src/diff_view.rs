@@ -15,7 +15,7 @@ use crate::repository::{
     CancellationToken, DiffBasis, DiffContent, DiffRequest, RepoPath, RepositoryService,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiffMode {
     Inline,
     Split,
@@ -2229,6 +2229,16 @@ impl DiffModel {
             .is_none_or(|ignored| !ignored.other_hunks)
     }
 
+    /// Whether every line ends otherwise than before.
+    pub(crate) fn converts_endings(&self) -> bool {
+        let lines = |text| {
+            str::split_inclusive(text, '\n')
+                .map(display_line)
+                .collect::<Vec<_>>()
+        };
+        converts_endings(&lines(&*self.before), &lines(&*self.after))
+    }
+
     /// Whether `row` reads as unchanged although its sides show different text.
     pub(crate) fn hides_whitespace_in(&self, row: &SplitDiffRow) -> bool {
         row.kind == DiffRowKind::Context
@@ -2318,6 +2328,15 @@ impl DiffModel {
                 .position(|candidate| *candidate == hunk.hunk)
         })
         .flatten()
+    }
+
+    /// Whether both sides are the same, so that there is no change at all, not
+    /// even one that isn't shown.
+    pub fn sides_match(&self) -> bool {
+        self.hunks.is_empty()
+            && self.before == self.after
+            && self.absent[0] == self.absent[1]
+            && self.executable[0] == self.executable[1]
     }
 
     /// Whether the comparison creates or deletes the file, so that its one
@@ -2811,11 +2830,8 @@ fn build_diff_rows(
     let mut new_cursor = 0usize;
     let mut before_endings = HashMap::<&str, u8>::new();
     let mut after_endings = HashMap::<&str, u8>::new();
-    // Whether every line's ending changed. Ignoring whitespace ignores that.
-    let converted = !ignore_whitespace
-        && common_ending(&before_lines)
-            .zip(common_ending(&after_lines))
-            .is_some_and(|(before, after)| before != after);
+    // Ignoring whitespace ignores changed endings.
+    let converted = !ignore_whitespace && converts_endings(&before_lines, &after_lines);
     let mut intraline_budget = 4_000_000usize;
     let mut pairing_budget = 1_000_000usize;
     let mut hunks = Vec::new();
@@ -3846,6 +3862,14 @@ impl DisplayLine<'_> {
         };
         format!("{} {ending}", self.text)
     }
+}
+
+/// Whether every line's ending changed, as in a file that Git checks out with
+/// other line endings than it stores.
+fn converts_endings(before: &[DisplayLine<'_>], after: &[DisplayLine<'_>]) -> bool {
+    common_ending(before)
+        .zip(common_ending(after))
+        .is_some_and(|(before, after)| before != after)
 }
 
 /// The ending all `lines` have that have one, unless they differ.

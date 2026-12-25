@@ -294,7 +294,6 @@ pub(super) fn transcript_dir_safe_to_loosen(
     let Some(options) = claude_all_option_values(arguments) else {
         return false;
     };
-    let mut bare = false;
     let mut add_dirs = Vec::new();
     for (flag, values) in &options {
         match *flag {
@@ -311,7 +310,6 @@ pub(super) fn transcript_dir_safe_to_loosen(
             | "--agent" => {
                 return false;
             }
-            "--bare" => bare = true,
             "--add-dir" => add_dirs.extend(values.iter().copied()),
             _ => {}
         }
@@ -369,11 +367,10 @@ pub(super) fn transcript_dir_safe_to_loosen(
     }
 
     // Inspect every Claude settings layer (user, project, local, primary
-    // worktree checkout, and managed policy including `managed-settings.d`,
-    // which still applies under `--bare`) for non-read-only allow rules or
+    // worktree checkout, and managed policy including `managed-settings.d`),
+    // all of which apply under `--bare` too, for non-read-only allow rules or
     // `permissions.additionalDirectories`.
-    let Ok(settings_files) =
-        crate::chat::claude_permission_settings_files(recipe, session_root, bare)
+    let Ok(settings_files) = crate::chat::claude_permission_settings_files(recipe, session_root)
     else {
         return false;
     };
@@ -1250,6 +1247,38 @@ mod tests {
             None,
         ));
         fs::remove_file(session_root.join("settings.json")).unwrap();
+
+        // `--bare` still reads the project's settings files.
+        let bare_recipe = claude_recipe(
+            &project,
+            &session_root,
+            &["--permission-mode", "default", "--bare"],
+        );
+        let bare_is_safe = || {
+            transcript_dir_safe_to_loosen(
+                &bare_recipe,
+                &bare_recipe.arguments,
+                &session_root,
+                &path,
+                None,
+            )
+        };
+        assert!(bare_is_safe());
+        fs::create_dir_all(project.join(".claude")).unwrap();
+        for name in ["settings.json", "settings.local.json"] {
+            let file = project.join(".claude").join(name);
+            for settings in [
+                serde_json::json!({"permissions": {"allow": ["Bash(sed -i *)"]}}),
+                serde_json::json!({
+                    "permissions": {"additionalDirectories": [home.to_string_lossy()]}
+                }),
+            ] {
+                fs::write(&file, settings.to_string()).unwrap();
+                assert!(!bare_is_safe(), "{name}: {settings}");
+            }
+            fs::remove_file(&file).unwrap();
+        }
+        assert!(bare_is_safe());
 
         // 5. Symlink at session_root blocks loosening.
         #[cfg(unix)]

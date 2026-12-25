@@ -1637,6 +1637,158 @@ mod git_contracts {
         );
     }
 
+    /// Only what still has to be brought over is named, so that one arriving
+    /// after another was isn't lost behind a count.
+    #[test]
+    fn a_replaced_upstreams_other_commits_are_named_until_the_branch_has_copies() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let commit = |file: &str, text: &str| {
+            fs::write(root.join(file), text).unwrap();
+            git(root, &["add", file]);
+            git(root, &["commit", "-m", file]);
+        };
+        let tip = || {
+            let oid = git_output(root, &["rev-parse", "HEAD"]);
+            Oid::parse(String::from_utf8(oid).unwrap().trim()).unwrap()
+        };
+        let read = || {
+            let snapshot = service().snapshot(root, &CancellationToken::new()).unwrap();
+            assert_eq!(snapshot.upstream_replaced, 1);
+            snapshot
+                .upstream_others
+                .map(|others| (others.missing, others.noted))
+        };
+        let pushed = || git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        git(root, &["init", "-b", "main"]);
+        commit("base", "base\n");
+        git(root, &["checkout", "-b", "topic"]);
+        commit("ours", "one\n");
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        pushed();
+        git(root, &["branch", "--set-upstream-to", "origin/topic"]);
+        fs::write(root.join("ours"), "two\n").unwrap();
+        git(root, &["commit", "--amend", "-am", "amended"]);
+        assert_eq!(read(), None, "there is nothing else there");
+
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        commit("first", "first\n");
+        let first = tip();
+        pushed();
+        git(root, &["checkout", "topic"]);
+        assert_eq!(read(), Some((vec![first.clone()], false)));
+        git(root, &["cherry-pick", "-x", first.as_str()]);
+        assert_eq!(read(), Some((Vec::new(), false)), "it is an exact copy");
+
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        commit("second", "second\n");
+        let second = tip();
+        pushed();
+        git(root, &["checkout", "topic"]);
+        assert_eq!(read(), Some((vec![second], false)));
+
+        git(root, &["checkout", "-b", "side", "main"]);
+        commit("side", "side\n");
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        git(root, &["merge", "--no-ff", "-m", "merge", "side"]);
+        pushed();
+        git(root, &["checkout", "topic"]);
+        assert_eq!(read(), None, "a merge isn't picked like the others");
+    }
+
+    /// Git's comparison takes the first two for copies of each other. A commit
+    /// that is only like one here would be deleted by the push.
+    #[test]
+    fn a_commit_that_differs_in_white_space_is_no_copy_and_a_noted_one_is() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let commit = |file: &str, text: &str| {
+            fs::write(root.join(file), text).unwrap();
+            git(root, &["add", file]);
+            git(root, &["commit", "-m", file]);
+            let oid = git_output(root, &["rev-parse", "HEAD"]);
+            Oid::parse(String::from_utf8(oid).unwrap().trim()).unwrap()
+        };
+        let read = || {
+            let snapshot = service().snapshot(root, &CancellationToken::new()).unwrap();
+            assert_eq!(snapshot.upstream_replaced, 1);
+            snapshot
+                .upstream_others
+                .map(|others| (others.missing, others.noted))
+        };
+        git(root, &["init", "-b", "topic"]);
+        commit("base", "base\n");
+        commit("ours", "one\n");
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        git(root, &["checkout", "--detach"]);
+        let indented = commit("block", "if x:\n    y\n");
+        let conflicting = commit("both", "theirs\n");
+        git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        git(root, &["checkout", "topic"]);
+        git(root, &["branch", "--set-upstream-to", "origin/topic"]);
+        fs::write(root.join("ours"), "two\n").unwrap();
+        git(root, &["commit", "--amend", "-am", "amended"]);
+        commit("block", "if x:\n  y\n");
+        let neither = Some((vec![indented.clone(), conflicting.clone()], false));
+        assert_eq!(read(), neither);
+
+        // A conflict resolved to nothing, and a note beside unrelated work.
+        let note = format!("(cherry picked from commit {conflicting})");
+        git(
+            root,
+            &["commit", "--allow-empty", "-m", "both", "-m", &note],
+        );
+        assert_eq!(read(), neither);
+        fs::write(root.join("unrelated"), "unrelated\n").unwrap();
+        git(root, &["add", "unrelated"]);
+        git(root, &["commit", "-m", "both", "-m", &note]);
+        assert_eq!(read(), neither);
+
+        // As a conflict leaves it: other changes, and the note of `-x`.
+        fs::write(root.join("both"), "both\n").unwrap();
+        git(root, &["add", "both"]);
+        git(root, &["commit", "-m", "both", "-m", &note]);
+        assert_eq!(read(), Some((vec![indented], true)));
+    }
+
+    #[test]
+    fn a_checkout_during_a_read_pairs_no_branch_with_anothers_upstream() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "topic"]);
+        git(root, &["commit", "--allow-empty", "-m", "base"]);
+        git(root, &["branch", "other"]);
+        git(root, &["commit", "--allow-empty", "-m", "pushed"]);
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        for branch in ["topic", "other"] {
+            let remote = format!("refs/remotes/origin/{branch}");
+            git(root, &["update-ref", &remote, "HEAD"]);
+            let upstream = format!("origin/{branch}");
+            git(root, &["branch", "--set-upstream-to", &upstream, branch]);
+        }
+        git(
+            root,
+            &["commit", "--amend", "--allow-empty", "-m", "amended"],
+        );
+        let cancel = CancellationToken::new();
+        let listing = || {
+            service()
+                .snapshot_listing(root, SnapshotOptions::default(), &cancel)
+                .unwrap()
+        };
+        let before = listing();
+        let tracking = before.status.tracking.clone();
+        let read = |listing| service().complete_snapshot(root, listing, &cancel).unwrap();
+        assert_eq!(read(listing()).upstream_replaced, 1);
+        git(root, &["checkout", "other"]);
+        let snapshot = read(SnapshotListing {
+            status: before.status,
+            ..listing()
+        });
+        assert_eq!(snapshot.upstream_replaced, 0);
+        assert_eq!(snapshot.status.tracking, tracking);
+    }
+
     #[test]
     fn bare_repository_preserves_identity_without_a_worktree() {
         let directory = tempfile::tempdir().unwrap();
@@ -2192,7 +2344,7 @@ fn refs_and_remotes_retain_full_names() {
     );
 
     let remotes = parse_remote_config(
-        b"remote.origin.url\nssh://git@example.invalid/repo.git\0remote.origin.fetch\n+refs/heads/*\0remote.with.dots.pushurl\nhttps://example.invalid/other.git\0remote.origin.gh-resolved\nbase\0remote.stray.gh-resolved\nbase\0",
+        b"remote.origin.url\nssh://git@example.invalid/repo.git\0remote.origin.fetch\n+refs/heads/*\0remote.with.dots.pushurl\nhttps://example.invalid/other.git\0remote.origin.gh-resolved\nbase\0remote.stray.gh-resolved\nbase\0includeif.gitdir:/x\xff/.path\nother\0",
     )
     .unwrap();
     assert_eq!(remotes.len(), 2);
@@ -2319,6 +2471,7 @@ fn both_halves_of_a_ref_listing_name_a_remote_the_same_way() {
         remote_heads: refs.remote_heads.clone(),
         operation: None,
         upstream_replaced: 0,
+        upstream_others: None,
         created_base: None,
     };
     assert_eq!(
@@ -3120,6 +3273,10 @@ fn a_review_here_lets_its_fetch_run_longer() {
         };
         assert!(refused.is_err());
         let commands = service.executor.commands.lock().unwrap();
+        let fetch = &commands.last().unwrap().arguments;
+        for argument in ["fetch", "--no-auto-maintenance"] {
+            assert!(fetch.iter().any(|given| given == argument), "{fetch:?}");
+        }
         commands
             .iter()
             .map(|command| command.timeout.unwrap())
@@ -3904,12 +4061,17 @@ fn an_unmerged_path_reports_its_index_stages_rather_than_an_added_file() {
         oid(2),
         oid(3)
     );
-    let service = fake_service(vec![
-        success(stages.as_bytes()),
+    let mut answers = vec![success(stages.as_bytes())];
+    if cfg!(any(feature = "ui", feature = "host")) {
+        // Not knowing what the merge is doing hides no side of it.
+        answers.push(exit(128, b""));
+    }
+    answers.extend([
         success(format!("{} blob 5\nbase\n\n", oid(1)).as_bytes()),
         success(format!("{} blob 5\nours\n\n", oid(2)).as_bytes()),
         success(format!("{} blob 7\ntheirs\n\n", oid(3)).as_bytes()),
     ]);
+    let service = fake_service(answers);
     let content = service
         .diff(
             &DiffRequest {
@@ -3928,7 +4090,9 @@ fn an_unmerged_path_reports_its_index_stages_rather_than_an_added_file() {
             ours,
             theirs,
             worktree: working,
+            conflict,
         } => {
+            assert_eq!(conflict, None);
             assert_eq!(base.text(), Some("base\n"));
             assert_eq!(ours.text(), Some("ours\n"));
             assert_eq!(theirs.text(), Some("theirs\n"));
