@@ -612,6 +612,7 @@ impl Record {
 struct Shared {
     inner: Mutex<Inner>,
     changed: Condvar,
+    saved: Condvar,
 }
 
 #[derive(Default)]
@@ -620,6 +621,8 @@ struct Inner {
     latest: latest::Exchanges,
     /// Something changed since the writer last looked.
     pending: bool,
+    /// The writer is writing what it last found.
+    writing: bool,
     closed: bool,
     /// A chat last read as left unfinished has a coordinator, whose own work
     /// decides whether it shows.
@@ -717,6 +720,7 @@ impl Handle {
                 ..Inner::default()
             }),
             changed: Condvar::new(),
+            saved: Condvar::new(),
         }));
         let writes = handle.clone();
         let thread = std::thread::Builder::new()
@@ -774,6 +778,7 @@ impl Handle {
                         .unwrap_or_else(PoisonError::into_inner)
                 };
                 inner.pending = false;
+                inner.writing = true;
                 let record = &mut inner.record;
                 let changes: Vec<_> = std::mem::take(&mut record.unwritten)
                     .into_iter()
@@ -813,10 +818,23 @@ impl Handle {
                     .latest
                     .write_again(latest.into_iter().map(|(id, _)| id));
             }
+            self.lock().writing = false;
+            self.0.saved.notify_all();
             if closed {
                 return;
             }
         }
+    }
+
+    /// Waits until every change so far was written or couldn't be, but only
+    /// until `deadline`.
+    pub(super) fn written_by(&self, deadline: std::time::Instant) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        drop(
+            self.0
+                .saved
+                .wait_timeout_while(self.lock(), left, |inner| inner.pending || inner.writing),
+        );
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut Record) -> T) -> T {

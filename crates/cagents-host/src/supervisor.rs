@@ -526,7 +526,9 @@ fn hear(
                 && let Some(channel) = &service.channel
             {
                 match channel.receive() {
-                    Ok((word, kept)) => return Ok(Some((index, Heard::Said(Box::new(word), kept)))),
+                    Ok((word, kept)) => {
+                        return Ok(Some((index, Heard::Said(Box::new(word), kept))));
+                    }
                     Err(_) => {
                         service.channel = None;
                         service.silent_from = Some(Instant::now() + EXIT_TIMEOUT);
