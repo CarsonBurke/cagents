@@ -827,7 +827,7 @@ impl Cagents {
                 let stop_target = if disconnected {
                     if let Some(stop) = pending_stop
                         && let Some(runtime) = self.chat_card_runtime_mut(target)
-                        && stop.matches(&runtime.session, &runtime.snapshot)
+                        && stop.matches(&runtime.session, &snapshot)
                     {
                         runtime.stop_on_return = Some(stop);
                     }
@@ -857,9 +857,16 @@ impl Cagents {
                 let stop_returned = if let Some(stop_target) = stop_target
                     && stop_confirmed
                     && self.chat_runtime(target).is_some_and(|runtime| {
+                        let check_snapshot = if runtime.snapshot.items.is_empty()
+                            && runtime.snapshot.generation == snapshot.generation
+                        {
+                            &snapshot
+                        } else {
+                            &runtime.snapshot
+                        };
                         !runtime.disconnected
                             && !runtime.provider_stopped()
-                            && stop_target.matches(&runtime.session, &runtime.snapshot)
+                            && stop_target.matches(&runtime.session, check_snapshot)
                     }) {
                     self.interrupt_live_turn(target)
                 } else {
@@ -1245,7 +1252,9 @@ impl Cagents {
                     }
                     runtime.retry_saved_view();
                     let quiet = runtime.reconnects_quietly();
-                    if runtime.start_blocked.is_some()
+                    if runtime
+                        .start_blocked
+                        .is_some_and(|reopen| reopen != blocked_recovery::Reopen::UpdateRecovery)
                         || runtime.resume_failed
                         || runtime.capacity_refusal.is_some()
                         || runtime.missing_cli_failure.is_some()

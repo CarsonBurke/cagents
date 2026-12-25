@@ -4533,8 +4533,13 @@ impl StopOnReturn {
         if self.session_id.is_some() && session.launch.session_id != self.session_id {
             return false;
         }
+        let same_boot = self
+            .proof
+            .as_ref()
+            .zip(session.proof.as_ref())
+            .is_none_or(|(old, new)| old.boot_id == new.boot_id);
         let same_actor = (self.proof.is_some() && session.proof == self.proof)
-            || (self.retained_actor && session.native_continuity.is_retained_actor());
+            || (same_boot && self.retained_actor && session.native_continuity.is_retained_actor());
         if same_actor {
             snapshot.turn_generation == self.turn_generation
         } else {
