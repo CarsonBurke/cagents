@@ -1664,6 +1664,70 @@ pub(super) fn in_use_warning<'a>(cards: usize, linked: bool) -> Element<'a, Mess
     }
 }
 
+/// Warns when the account being removed or forgotten is currently the default
+/// account for its provider or for one or more projects.
+fn default_warning<'a>(
+    state: &'a State,
+    account: &'a AccountState,
+    project: Option<(&'a str, &'a Path)>,
+) -> Option<Element<'a, Message>> {
+    let provider = account.account.provider;
+    let is_default =
+        !state.registry.automatic(provider) && state.registry.is_default(&account.account);
+    let current_project = project
+        .filter(|(_, repo)| state.registry.is_project_default(repo, &account.account))
+        .map(|(name, _)| name);
+    let total_projects = state.registry.project_default_count(&account.account);
+    let other_projects = total_projects.saturating_sub(usize::from(current_project.is_some()));
+    if !is_default && total_projects == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if is_default {
+        let remaining: Vec<&AccountState> = state
+            .of(provider)
+            .filter(|other| other.id != account.id && !other.account.is_brokered())
+            .collect();
+        let next = match remaining.as_slice() {
+            [only] => format!("New chats will use {} instead.", state.referred_name(only)),
+            [] => String::new(),
+            _ => "New chats will choose among your remaining accounts automatically.".to_owned(),
+        };
+        if next.is_empty() {
+            parts.push(format!(
+                "This is your default {} account.",
+                provider.label()
+            ));
+        } else {
+            parts.push(format!(
+                "This is your default {} account. {next}",
+                provider.label()
+            ));
+        }
+    }
+    if current_project.is_some() || other_projects > 0 {
+        let scope = match (current_project, other_projects) {
+            (Some(name), 0) => name.to_owned(),
+            (Some(name), 1) => format!("{name} and 1 other project"),
+            (Some(name), count) => format!("{name} and {count} other projects"),
+            (None, 1) => "1 project".to_owned(),
+            (None, count) => format!("{count} projects"),
+        };
+        if is_default {
+            parts.push(format!("It is also the account for {scope}."));
+        } else {
+            parts.push(format!(
+                "This is the default account for {scope}. New chats there will use your provider default instead."
+            ));
+        }
+    }
+    Some(
+        design::caption(parts.join(" "))
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            .into(),
+    )
+}
+
 /// Where the saved chats of a managed account being removed go.
 fn saved_chats<'a>(state: &'a State, account: &'a AccountState) -> Element<'a, Message> {
     let caption = |text: String| -> Element<'a, Message> {
@@ -1671,13 +1735,19 @@ fn saved_chats<'a>(state: &'a State, account: &'a AccountState) -> Element<'a, M
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .into()
     };
-    let count = match state.table.confirm_chats {
+    let count = match &state.table.confirm_chats {
         SavedChats::Counting => return caption("Counting its saved chats…".into()),
-        SavedChats::Unknown => {
-            return caption("Its saved chats couldn't be counted. They stay with it.".into());
+        SavedChats::Unavailable(reason) => {
+            let reason = reason.trim().trim_end_matches('.');
+            let message = if reason.is_empty() {
+                "Its saved chats couldn't be counted. They stay with it.".to_owned()
+            } else {
+                format!("Its saved chats couldn't be counted: {reason}. They stay with it.")
+            };
+            return caption(message);
         }
         SavedChats::Counted(0) => return caption("It has no saved chats.".into()),
-        SavedChats::Counted(count) => count,
+        SavedChats::Counted(count) => *count,
     };
     let chats = if count == 1 {
         "1 saved chat".to_owned()
@@ -1756,7 +1826,7 @@ pub(super) fn menu<'a>(
                 .copy_targets(account)
                 .any(|target| target.id == *chosen)
         });
-        let question = widget::column::with_children(vec![
+        let mut rows = vec![
             design::body(if forget {
                 format!("Forget {}?", state.display_name(account))
             } else {
@@ -1776,12 +1846,19 @@ pub(super) fn menu<'a>(
             })
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .into(),
-            if forget {
-                iced::widget::Space::new().into()
-            } else {
-                saved_chats(state, account)
-            },
-            in_use_warning(state.table.confirm_in_use, forget),
+        ];
+        if let Some(warning) = default_warning(
+            state,
+            account,
+            project.map(|(_, name, repository)| (name, repository)),
+        ) {
+            rows.push(warning);
+        }
+        if !forget {
+            rows.push(saved_chats(state, account));
+        }
+        rows.push(in_use_warning(state.table.confirm_in_use, forget));
+        rows.push(
             widget::row::with_children(vec![
                 iced::widget::Space::new().width(Length::Fill).into(),
                 crate::ui_controls::button::secondary("Cancel")
@@ -1793,18 +1870,19 @@ pub(super) fn menu<'a>(
                 } else {
                     "Remove account"
                 })
-                    .id(forget_confirm_id(id))
-                    .on_press_maybe(
-                        (forget || (settled && state.table.confirm_chats != SavedChats::Counting))
-                            .then(|| action(Action::RemoveConfirm(id.clone()))),
-                    )
-                    .into(),
+                .id(forget_confirm_id(id))
+                .on_press_maybe(
+                    (forget || (settled && state.table.confirm_chats != SavedChats::Counting))
+                        .then(|| action(Action::RemoveConfirm(id.clone()))),
+                )
+                .into(),
             ])
             .spacing(space::S)
             .into(),
-        ])
-        .spacing(space::S)
-        .padding(space::S);
+        );
+        let question = widget::column::with_children(rows)
+            .spacing(space::S)
+            .padding(space::S);
         crate::app::dialog_ui::inline_question(
             crate::app::dialog_ui::Question::ForgetHome,
             question,
