@@ -434,11 +434,13 @@ has changed since is left alone. Unstage a staged file with its **−** before y
 discard it.
 
 To put every change aside for later, new files too, choose **Stash changes** at the
-top of the panel. Ignored files stay. **Stashes**, below the changes, lists what was
-put aside, by you or by an agent, in any worktree of the repository. **Restore**
-brings one back into the worktree you are in and takes it off the list. If you have
-changes to the same files, commit or stash those first. If it conflicts with what
-was committed since, it stays on the list until you delete it.
+top of the panel. While **Untracked** is folded, open it first: stashing and
+committing every change wait until your new files are listed. Ignored files stay.
+**Stashes**, below the changes, lists what was put aside, by you or by an agent, in
+any worktree of the repository. **Restore** brings one back into the worktree you are
+in and takes it off the list. If you have changes to the same files, commit or stash
+those first. If it conflicts with what was committed since, it stays on the list until
+you delete it.
 
 To read each change before staging it, click a file. Above its diff are where it
 is in the list, arrows to the files before and after it, and **Stage file**, or
@@ -489,8 +491,8 @@ The Source control, Files and Search views:
   rebase or merge. When a push is refused because the remote has commits you don't,
   the same choice appears under the error. Files both sides changed show as
   conflicts, with **Continue** and **Abort**. Pulling never stashes: Git won't
-  rebase until your changes are committed, and won't merge over a file you have
-  changed. Pull also stops before replacing a file Git ignores here with one the
+  rebase until your changes are committed or stashed, and won't merge over a file you
+  have changed. Pull also stops before replacing a file Git ignores here with one the
   remote has started tracking. If you amended or rebased commits that were already
   pushed, pulling would bring the old ones back, so it isn't offered. The panel
   gives a command to copy into a terminal instead, which keeps commits from

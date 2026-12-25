@@ -810,8 +810,9 @@ impl Cagents {
             }
             // Disclosing `Untracked` is what decides whether the
             // snapshot walks for untracked paths at all, so the read
-            // is reissued with the group's new state.
-            SidebarAction::ToggleSection { key, section: PanelSection::Untracked } => self.reload_source_control(&key),
+            // is reissued with the group's new state. The fold is the
+            // window's, so every worktree shown is read again.
+            SidebarAction::ToggleSection { section: PanelSection::Untracked, .. } => self.reload_shown_source_controls(),
             SidebarAction::ToggleSection { key, section: PanelSection::Stashes } => self.load_stashes(&key),
             SidebarAction::OpenCommit { key, oid } => self.open_history_commit(key, oid),
             SidebarAction::CloseCommit { key } => {

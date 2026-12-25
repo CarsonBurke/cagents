@@ -559,22 +559,32 @@ fn source_control_header_parts_scoped<'a>(
         // diffs, not for browsing. An empty list has nothing to arrange.
         PanelView::Git(tab) if lists_changed_files(source, tab) => {
             if tab == ChangesTab::Changes && state.stashes(key).is_some() {
-                // It would take files along that nobody was shown.
-                let unlisted = source.untracked_overflow;
-                controls.push(
-                    scale(crate::ui_controls::icon_button(
-                        Icon::Inbox,
-                        if unlisted {
+                let refusal = source.stash_refusal().or_else(|| {
+                    // It would take files along that nobody was shown.
+                    if source.untracked_overflow {
+                        Some(
                             "Too many untracked files to stash. Add their folder to .gitignore."
-                        } else {
-                            "Stash changes"
-                        },
-                    ))
-                    .on_press_maybe(gated(
-                        SidebarAction::Stash { key: key.clone() },
-                        modal_open || unlisted || !source.can_stash(),
-                    ))
-                    .id(scope.entity("panel.stash", key.worktree_id))
+                                .into(),
+                        )
+                    } else if source.totals.untracked_omitted {
+                        Some("Open Untracked to see which new files a stash would take.".into())
+                    } else {
+                        None
+                    }
+                });
+                let stash = scale(crate::ui_controls::icon_button(
+                    Icon::Inbox,
+                    "Stash changes",
+                ))
+                .id(scope.entity("panel.stash", key.worktree_id));
+                controls.push(
+                    match refusal {
+                        Some(reason) => stash.disabled_reason(reason),
+                        None => stash.on_press_maybe(gated(
+                            SidebarAction::Stash { key: key.clone() },
+                            modal_open,
+                        )),
+                    }
                     .into(),
                 );
             }
@@ -2622,17 +2632,15 @@ fn changes_section<'a>(
             operation_banner(source, operation, modal_open)
         })));
     if source.groups().iter().all(ChangeGroup::is_empty) {
-        column = column.push(design::caption(
-            if source.untracked_overflow || !state.section_expanded(PanelSection::Untracked) {
-                "No tracked changes."
-            } else if source.operation.is_some() {
-                // Under a banner that asks for a commit, "clean" would read
-                // as nothing left to do.
-                "No changes in the working tree."
-            } else {
-                "Nothing to commit."
-            },
-        ));
+        column = column.push(design::caption(if source.totals.untracked_omitted {
+            "No tracked changes."
+        } else if source.operation.is_some() {
+            // Under a banner that asks for a commit, "clean" would read
+            // as nothing left to do.
+            "No changes in the working tree."
+        } else {
+            "Nothing to commit."
+        }));
         // With nothing to commit the commit box is gone, but the last commit
         // can still be reworded: amending brings the box back for it. Not
         // once it is pushed, where amending would split the branch from its
@@ -2767,6 +2775,10 @@ fn stashes_view<'a>(
                 _ => when,
             };
             let suffix = format!("{}.{}", source.key.worktree_id, stash.oid.as_str());
+            let restore =
+                crate::ui_controls::icon_button(Icon::Undo, format!("Restore {}", stash.message))
+                    .dense()
+                    .id(scope.entity("panel.stash.restore", &suffix));
             widget::row::with_children(vec![
                 widget::column::with_children(vec![
                     crate::ui_controls::fade_text(&*stash.message)
@@ -2778,18 +2790,17 @@ fn stashes_view<'a>(
                 ])
                 .width(Length::Fill)
                 .into(),
-                panel_icon_action(
-                    Icon::Undo,
-                    format!("Restore {}", stash.message),
-                    gated(
+                match source.stash_refusal() {
+                    Some(reason) => restore.disabled_reason(reason),
+                    None => restore.on_press_maybe(gated(
                         SidebarAction::RestoreStash {
                             key: source.key.clone(),
                             stash: stash.oid.clone(),
                         },
-                        modal_open || !source.can_stash(),
-                    ),
-                    scope.entity("panel.stash.restore", &suffix),
-                ),
+                        modal_open,
+                    )),
+                }
+                .into(),
                 panel_icon_action(
                     Icon::Delete,
                     format!("Delete {}…", stash.message),
@@ -4217,7 +4228,7 @@ fn pull_choice<'a>(
             .id(pull_how_focus_id(scope, key, how));
         if uncommitted && how == PullHow::Rebase {
             return button
-                .disabled_reason("Commit your changes to rebase")
+                .disabled_reason("Commit or stash your changes to rebase")
                 .into();
         }
         crate::interaction::tooltip(
@@ -4259,7 +4270,9 @@ fn pull_choice<'a>(
         widget::column::with_capacity(3)
             .spacing(space::XS)
             .push_maybe(standing.map(caption))
-            .push_maybe(uncommitted.then(|| caption("Commit your changes to rebase.".to_owned())))
+            .push_maybe(
+                uncommitted.then(|| caption("Commit or stash your changes to rebase.".to_owned())),
+            )
             .push(choices)
             .into(),
     )
@@ -4632,7 +4645,11 @@ fn changes_footer<'a>(
             "Nothing is staged; commit every changed file"
         }
     } else if !source.has_commit_content() && !amending {
-        "Stage changes to commit"
+        if source.operation.is_none() && source.totals.untracked_omitted {
+            "Stage changes, or open Untracked to commit every file"
+        } else {
+            "Stage changes to commit"
+        }
     } else if !amending
         && source
             .operation
@@ -4659,22 +4676,33 @@ fn changes_footer<'a>(
         "{}+Enter",
         cagents::settings::ModifierNames::CURRENT.primary
     ));
-    let commit = crate::interaction::tooltip(
-        // Ticking Amend relabels Commit in place, as a rebase does.
-        crate::ui_controls::button::primary(if continuing {
-            "Continue rebase"
-        } else {
-            "Commit"
-        })
-        .instead("Amend commit", amending)
-        .instead(commit_all_label, commits_all)
-        .icon(Icon::Commit)
-        .name(commit_label.clone())
-        .description(format!("Shortcut: {commit_chord}"))
-        .id(scope.id(&chrome.commit_id, "panel.commit", key.worktree_id))
-        .on_press_maybe(can_commit.then_some(commit_action)),
-        crate::interaction::RichTip::new(commit_hint).shortcut(commit_chord),
-    );
+    // While nothing else holds it back, the hint of a greyed Commit is why.
+    let refused = !can_commit && !modal_open;
+    // Ticking Amend relabels Commit in place, as a rebase does.
+    let commit = crate::ui_controls::button::primary(if continuing {
+        "Continue rebase"
+    } else {
+        "Commit"
+    })
+    .instead("Amend commit", amending)
+    .instead(commit_all_label, commits_all)
+    .icon(Icon::Commit)
+    .name(commit_label.clone())
+    .description(if refused {
+        Cow::Borrowed(commit_hint)
+    } else {
+        Cow::Owned(format!("Shortcut: {commit_chord}"))
+    })
+    .id(scope.id(&chrome.commit_id, "panel.commit", key.worktree_id))
+    .on_press_maybe(can_commit.then_some(commit_action));
+    let commit = if refused {
+        crate::interaction::disabled_tooltip(commit, commit_hint)
+    } else {
+        crate::interaction::tooltip(
+            commit,
+            crate::interaction::RichTip::new(commit_hint).shortcut(commit_chord),
+        )
+    };
 
     if has_subject {
         column = column.push(commit_input);
