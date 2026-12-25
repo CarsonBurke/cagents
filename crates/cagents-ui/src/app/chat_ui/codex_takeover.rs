@@ -80,7 +80,30 @@ impl Cagents {
         if self.terminal_close_pending(card) {
             return Task::none();
         }
-        self.handle_chat_switch(card)
+        if !self.person_stayed_at(card) {
+            let pane = self.notice_pane_subject(card);
+            self.report_notice(
+                TransientNotice::success(
+                    Raised::Asked,
+                    format!("{pane} is ready to open in chat."),
+                )
+                .with_details("Codex has ended. Choose Switch to chat in its pane to go on.")
+                .with_key(NoticeKey::ChatAttach(card)),
+            );
+            return Task::none();
+        }
+        // Codex takes a while to end. Whatever the person types in by now,
+        // such as the sidebar's search, keeps the keyboard.
+        self.follow_unasked(card, |app| app.handle_chat_switch(card))
+    }
+
+    /// Whether `card` can give its place to its chat without taking the person
+    /// from what they went on to: another pane or channel, a name they are
+    /// giving this one, or the chats they are choosing from.
+    fn person_stayed_at(&self, card: CardId) -> bool {
+        self.workspace.focused() == Some(card)
+            && (!self.chrome_ui.is_renaming() || self.chrome_ui.renaming_other_than(card))
+            && !self.resume_ui.open
     }
 
     /// Whether the Codex in `card`'s terminal is being ended for chat.
