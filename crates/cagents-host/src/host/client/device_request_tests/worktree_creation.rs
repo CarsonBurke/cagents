@@ -192,6 +192,27 @@ fn a_window_creates_a_worktree_and_any_window_finds_it_in_the_journal() {
 }
 
 #[test]
+fn a_window_is_told_of_an_unreachable_remote_as_it_would_show_it() {
+    isolated(|window| {
+        git(
+            &window.root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "/nonexistent/sk-made-up-key-2024",
+            ],
+        );
+        let request = window.resolve("another", "").unwrap();
+        let [warning] = &request.resolution_warnings[..] else {
+            panic!("expected one warning: {request:?}");
+        };
+        let said = String::from_utf8_lossy(&warning.stderr);
+        assert!(said.contains("'/nonexistent/[redacted]'"), "{said}");
+    });
+}
+
+#[test]
 fn a_deleted_worktree_can_be_created_again_under_its_name() {
     isolated(|window| {
         let request = window.resolve("another", "").unwrap();

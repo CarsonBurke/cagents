@@ -1045,6 +1045,14 @@ fn a_refused_creation_is_told_from_an_unknown_one() {
     let open = "https://github.com/owner/repo/pull/7";
     for (stderr, refusal) in [
         (
+            "a pull request for branch \"sk-upload-retries-2024\" into branch \"main\" already exists:\nhttps://github.com/owner/sk-upload-retries-2024/pull/7\n",
+            Some(CreationRefusal::AlreadyOpen {
+                url: Some(
+                    Url::parse("https://github.com/owner/sk-upload-retries-2024/pull/7").unwrap(),
+                ),
+            }),
+        ),
+        (
             "a pull request for branch \"feature\" into branch \"main\" already exists:\nhttps://github.com/owner/repo/pull/7\n",
             Some(CreationRefusal::AlreadyOpen {
                 url: Some(Url::parse(open).unwrap()),
@@ -1114,18 +1122,150 @@ fn a_refused_creation_is_told_from_an_unknown_one() {
         })]));
         let service = GitHubService::new("gh", fake);
         let outcome = service.create(&request, &CancellationToken::new()).unwrap();
-        match (&outcome, &refusal) {
-            (PullRequestCreationOutcome::NotCreated { failure }, Some(_))
-            | (PullRequestCreationOutcome::OutcomeUnknown { failure }, None) => {
-                assert_eq!(CreationRefusal::of(failure), refusal, "{stderr}");
+        // A window on another computer reads the same in what it is sent.
+        let sent = outcome.clone().without_credentials();
+        for outcome in [outcome, sent] {
+            match (&outcome, &refusal) {
+                (PullRequestCreationOutcome::NotCreated { failure }, Some(_))
+                | (PullRequestCreationOutcome::OutcomeUnknown { failure }, None) => {
+                    assert_eq!(CreationRefusal::of(failure), refusal, "{stderr}");
+                }
+                _ => panic!("{stderr}: {outcome:?}"),
             }
-            _ => panic!("{stderr}: {outcome:?}"),
         }
     }
     // gh stopped part way proves nothing, whatever it had written.
     let mut stopped = started_failure(ProcessFailureKind::Cancelled, true);
     stopped.stderr = b"pull request create failed: No commits between main and feature".to_vec();
     assert_eq!(CreationRefusal::of(&stopped), None);
+}
+
+#[test]
+fn a_remotes_address_is_sent_without_what_signs_in_there() {
+    for (configured, sent) in [
+        (
+            "https://user:made-up@github.com/acme/shop.git",
+            "https://github.com/acme/shop.git",
+        ),
+        (
+            "https://made-up@github.com/acme/shop",
+            "https://github.com/acme/shop",
+        ),
+        (
+            "HTTPS://user:made@up@git.example.invalid:8443/a/b@2/c?d#e",
+            "HTTPS://git.example.invalid:8443/a/b@2/c?d#e",
+        ),
+        // Unescaped, it ends the host early.
+        (
+            "https://user:made/up@example.invalid/a.git",
+            "https://example.invalid/a.git",
+        ),
+        (
+            "https:///user:made-up@example.invalid/a.git",
+            "https:///example.invalid/a.git",
+        ),
+        (
+            "helper::https://user:made-up@example.invalid/a.git",
+            "helper::https://example.invalid/a.git",
+        ),
+        (
+            "ssh://git:made-up@github.com/acme/shop.git",
+            "ssh://git@github.com/acme/shop.git",
+        ),
+    ] {
+        assert_eq!(address_without_credentials(configured.into()), sent);
+        assert_eq!(
+            remote_repository_key(configured),
+            remote_repository_key(sent)
+        );
+        assert_eq!(shown_address(configured), shown_address(sent));
+    }
+    for ordinary in [
+        "https://github.com/acme/shop.git",
+        "https://example.invalid/a@2/b.git",
+        "git@github.com:acme/shop.git",
+        "github-work:acme/shop.git",
+        "ssh://git@github.com/acme/shop.git",
+        "ssh://git@[::1]:2222/acme/shop.git",
+        "git+ssh://me@example.invalid/a.git",
+        "git://example.invalid/a.git",
+        "work:acme/shop",
+        "work://acme/shop",
+        "/srv/git/me@shop:1.git",
+        "../me@shop.git",
+        "file:///srv/git/me@shop.git",
+        "origin",
+        "me@work",
+    ] {
+        assert_eq!(address_without_credentials(ordinary.into()), ordinary);
+    }
+}
+
+#[test]
+fn a_sent_remote_through_an_ssh_alias_is_still_looked_into() {
+    let sent = [remote(
+        "origin",
+        "ssh://git:made-up@github-work/owner/repo.git",
+    )]
+    .map(crate::git::RemoteRecord::without_credentials);
+    let (_, url) = review_aliases(&sent, &repository()).next().unwrap();
+    assert_eq!(
+        (url.username(), url.host_str()),
+        ("git", Some("github-work"))
+    );
+}
+
+/// Only the address of a pull request's own page is kept whole.
+#[test]
+fn a_refused_creation_is_sent_with_the_open_pull_request_it_names() {
+    let sent = |address: &str| {
+        let mut failure = started_failure(ProcessFailureKind::Exit, true);
+        failure.stderr = format!(
+            "from https://user:made-up@example.invalid/a.git\n\
+             a pull request for branch \"feature\" into branch \"main\" already exists:\n{address}\n"
+        )
+        .into_bytes();
+        let outcome = PullRequestCreationOutcome::NotCreated { failure };
+        let PullRequestCreationOutcome::NotCreated { failure } = outcome.without_credentials()
+        else {
+            panic!("expected the same outcome");
+        };
+        let said = String::from_utf8(failure.stderr.clone()).unwrap();
+        let mut lines = said.lines();
+        assert_eq!(
+            lines.next(),
+            Some("from https://[redacted]@example.invalid/a.git")
+        );
+        let address = lines.last().unwrap().to_owned();
+        assert_eq!(
+            CreationRefusal::of(&failure),
+            Some(CreationRefusal::AlreadyOpen {
+                url: Url::parse(&address).ok()
+            })
+        );
+        address
+    };
+    let named = "https://github.com/owner/sk-upload-retries-2024/pull/7";
+    assert_eq!(sent(named), named);
+    let enterprise = "https://git.example.invalid:8443/owner/sk-upload-retries-2024/pull/7";
+    assert_eq!(sent(enterprise), enterprise);
+    // An address nothing in is hidden stays as it was printed.
+    let plain = "https://github.com/owner/repo/pull/7/";
+    assert_eq!(sent(plain), plain);
+    // What the address passes over on its way isn't part of the page's.
+    for roundabout in [
+        "https://github.com/sk-made-up-key-2024/../owner/repo/pull/7",
+        "https://github.com/owner/repo/sk-made-up-key-2024/%2e%2e/pull/7",
+    ] {
+        assert_eq!(sent(roundabout), "https://github.com/owner/repo/pull/7");
+    }
+    // Names GitHub gives nothing aren't written out.
+    let odd = sent("https://github.com/owner/sk-made-up-key-2024%20more/pull/7");
+    assert!(!odd.contains("made-up"), "{odd}");
+    assert_eq!(
+        sent("https://user:made-up@github.com/owner/repo/pull/7"),
+        "https://[redacted]@github.com/owner/repo/pull/7"
+    );
 }
 
 #[test]

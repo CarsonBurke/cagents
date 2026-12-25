@@ -20,6 +20,7 @@ use crate::process::{
     CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind,
     ProcessOutput, SystemProcessExecutor,
 };
+use cagents_os::credentials::without_credentials;
 
 mod authored;
 mod base_checks;
@@ -900,6 +901,82 @@ pub enum PullRequestCreationOutcome {
     },
 }
 
+impl PullRequestCreationOutcome {
+    /// The outcome with each [`ProcessFailure::without_credentials`], which
+    /// [`CreationRefusal::of`] reads as it does the original.
+    pub fn without_credentials(self) -> Self {
+        match self {
+            Self::Created {
+                key,
+                url,
+                pull_request,
+                normalization_warning,
+            } => Self::Created {
+                key,
+                url,
+                pull_request,
+                normalization_warning: normalization_warning
+                    .map(|warning| Box::new(warning.without_credentials())),
+            },
+            Self::NotCreated { failure } => Self::NotCreated {
+                failure: naming_open_pull_request(failure),
+            },
+            Self::OutcomeUnknown { failure } => Self::OutcomeUnknown {
+                failure: naming_open_pull_request(failure),
+            },
+        }
+    }
+}
+
+/// `failure` without credentials. A window links to the pull request that is
+/// already open, and a repository's name can look like a key, so an address
+/// that would change for it is given as cagents writes that pull request's.
+fn naming_open_pull_request(failure: ProcessFailure) -> ProcessFailure {
+    let printed = {
+        let said = String::from_utf8_lossy(&failure.stderr);
+        open_pull_request(&said).map(|address| said[address].to_owned())
+    };
+    let mut failure = failure.without_credentials();
+    if let Some(printed) = printed {
+        let mut said = String::from_utf8_lossy(&failure.stderr).into_owned();
+        if let Some(shown) = open_pull_request(&said)
+            && said[shown.clone()] != printed
+            && let Some(page) = pull_request_page(&printed)
+        {
+            said.replace_range(shown, &page);
+            failure.stderr = said.into_bytes();
+        }
+    }
+    failure
+}
+
+/// The page of the pull request `address` names, whatever else is written in
+/// it, where the names are ones GitHub gives.
+fn pull_request_page(address: &str) -> Option<String> {
+    let key = PullRequestKey::from_url(address).ok()?;
+    let given = |name: &str| {
+        name.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    };
+    (given(&key.repository.owner) && given(&key.repository.name))
+        .then(|| key.repository.pull_request_url(key.number))
+}
+
+/// Where gh gives the address of the branch's open pull request, which it
+/// found before asking GitHub for another.
+fn open_pull_request(said: &str) -> Option<std::ops::Range<usize>> {
+    const FOUND: &str = " already exists:";
+    if !said.contains("a pull request for branch ") {
+        return None;
+    }
+    let after = said.find(FOUND)? + FOUND.len();
+    let rest = &said[after..];
+    let start = after + (rest.len() - rest.trim_start().len());
+    let address = &said[start..];
+    let length = address.find(char::is_whitespace).unwrap_or(address.len());
+    Some(start..start + length)
+}
+
 /// Why no pull request was created, where what gh said proves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreationRefusal {
@@ -918,15 +995,9 @@ impl CreationRefusal {
             return None;
         }
         let said = String::from_utf8_lossy(&failure.stderr);
-        // gh found it before asking GitHub for another.
-        if said.contains("a pull request for branch ")
-            && let Some((_, rest)) = said.split_once(" already exists:")
-        {
+        if let Some(address) = open_pull_request(&said) {
             return Some(Self::AlreadyOpen {
-                url: rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|url| Url::parse(url).ok()),
+                url: Url::parse(&said[address]).ok(),
             });
         }
         // gh says "update failed" once there is a pull request.
@@ -1190,6 +1261,19 @@ pub enum ReviewMutationOutcome<T> {
 }
 
 impl<T> ReviewMutationOutcome<T> {
+    /// The outcome with its [`ProcessFailure::without_credentials`].
+    pub fn without_credentials(self) -> Self {
+        match self {
+            Self::Applied(value) => Self::Applied(value),
+            Self::NotApplied { failure } => Self::NotApplied {
+                failure: failure.without_credentials(),
+            },
+            Self::OutcomeUnknown { failure } => Self::OutcomeUnknown {
+                failure: failure.without_credentials(),
+            },
+        }
+    }
+
     pub fn map<U>(self, map: impl FnOnce(T) -> U) -> ReviewMutationOutcome<U> {
         match self {
             Self::Applied(value) => ReviewMutationOutcome::Applied(map(value)),
@@ -1792,6 +1876,84 @@ fn remote_url(remote: &str) -> Option<Url> {
         }
         Url::parse(&format!("ssh://{authority}/{path}")).ok()
     }
+}
+
+/// Where a remote's `address` says who signs in, with the `@` after it.
+fn sign_in(address: &str) -> Option<std::ops::Range<usize>> {
+    let Some((scheme, after)) = address.split_once("://") else {
+        // `user@host:path`, or a path on this computer.
+        let (host, _) = address.split_once(':')?;
+        let at = host.rfind('@').filter(|_| !host.contains('/'))?;
+        return Some(0..at + 1);
+    };
+    let scheme = transport(scheme);
+    if scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let rest = after.trim_start_matches('/');
+    let start = address.len() - rest.len();
+    let host_ends = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let at = rest[..host_ends].rfind('@').or_else(|| {
+        // A password with one of those in it leaves an address nothing can
+        // read.
+        (!is_ssh(scheme) && Url::parse(address).is_err())
+            .then(|| rest.rfind('@'))
+            .flatten()
+    })?;
+    Some(start..start + at + 1)
+}
+
+/// What carries an address of `scheme`: `https` for `helper::https`.
+fn transport(scheme: &str) -> &str {
+    scheme.rsplit(':').next().unwrap_or(scheme)
+}
+
+fn is_ssh(scheme: &str) -> bool {
+    ["ssh", "git+ssh", "ssh+git"]
+        .iter()
+        .any(|ssh| scheme.eq_ignore_ascii_case(ssh))
+}
+
+/// A remote's `address` without what signs in there; any other is returned as
+/// it is. SSH's login stays without its password: like the host, it says
+/// which of its settings apply, and signs nobody in.
+pub fn address_without_credentials(mut address: String) -> String {
+    let Some(mut part) = sign_in(&address) else {
+        return address;
+    };
+    let over_ssh = address
+        .split_once("://")
+        .is_none_or(|(scheme, _)| is_ssh(transport(scheme)));
+    if over_ssh {
+        let Some(login) = address[part.clone()].find(':') else {
+            return address;
+        };
+        part = part.start + login..part.end - 1;
+    }
+    address.replace_range(part, "");
+    address
+}
+
+/// A remote's `address` as a person is shown it, without what signs in there.
+pub fn shown_address(address: &str) -> String {
+    let mut address = address.to_owned();
+    if let Some(part) = sign_in(&address) {
+        address.replace_range(part, "");
+    }
+    if let Some(key) = remote_repository_key(&address) {
+        return key.gh_selector();
+    }
+    if !address.contains("://") {
+        return address;
+    }
+    let Ok(url) = Url::parse(&address) else {
+        return "an address that can't be read".into();
+    };
+    let port = url
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    format!("{}{port}{}", url.host_str().unwrap_or_default(), url.path())
 }
 
 fn repository_key_from_url(parsed: &Url) -> Option<GitHubRepoKey> {
@@ -2940,7 +3102,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
                         program: self.gh.clone(),
                         exit_code: Some(0),
                         signal: None,
-                        stdout: excerpt(value.to_string().as_bytes()),
+                        // Before it is cut, which could hide what marks one.
+                        stdout: excerpt(without_credentials(&value.to_string()).as_bytes()),
                         stderr: Vec::new(),
                         message: format!("applied, but the payload was unreadable: {error}"),
                         started: true,
