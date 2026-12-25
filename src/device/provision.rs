@@ -832,6 +832,17 @@ fn plan(
         ));
     };
     let prefix = &installation.prefix;
+    // A release can be installed and not run yet, so the daemon's protocol
+    // doesn't tell of it.
+    if let Some(current) = installation
+        .current
+        .as_deref()
+        .filter(|current| is_older_release(version, current))
+    {
+        return refuse(format!(
+            "{name} already selects cagents {current}. Update this computer before reconnecting."
+        ));
+    }
     let action = if installation.current.as_deref() == Some(version) {
         // Installed and served, but its daemon was left running the build
         // before: the installer defers an incompatible replacement.
