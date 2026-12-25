@@ -1626,7 +1626,8 @@ a program or an `exec` script may have done half of what it does, and only its
 caller knows whether that may happen twice. `check`, `clippy`, `build` and `doc`
 only compile. After a lost connection the client runs them again, up to three
 times, from the same place in line, and waits for the host first if it is away.
-It says so on standard error. It does not repeat them with `--fix`, in a slot
+It says so on standard error. It does not repeat a command that was killed on
+the build host while the connection stayed, as for its memory, nor any with `--fix`, in a slot
 that an enclosing `exec --hold` holds, after its admission budget has run out,
 or once any of the command's standard output was passed on, since a reader of
 Cargo's JSON messages would get them twice. Waiting for the build

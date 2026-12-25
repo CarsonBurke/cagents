@@ -604,6 +604,63 @@ class Transport(unittest.TestCase):
                 self.assertEqual(result.returncode, 255)
                 self.assertEqual(result.stdout, b"")
 
+    def test_only_a_lost_connection_keeps_a_build_its_place_and_repeats_it(self):
+        lives = "import os\nwhile block := os.read(0, 99): os.write(1, block)"
+        for ending, lease, said, lost in (
+                (offload.offload_client.LocalSyncCancelled(), lives, ".", False),
+                (offload.offload_client.LocalSyncTimeout("timed out"), lives, ".", False),
+                (offload.LeaseLost(), "import sys; sys.exit(255)", "", True),
+                (offload.LeaseLost(), f"import sys; sys.exit({offload.EXPIRED})", ".", False),
+                # Its command was killed there, or its connection was lost.
+                (255, lives, ".", False),
+                (255, "import sys; sys.exit(255)", "", True),
+                ("cancelled", lives, "..", False)):
+            with self.subTest(ending=ending, lease=lease), FixtureDirectory() as scope:
+                build = offload.Offload("host", offload.parse(["check"]), {}, loopback=True)
+                build.cancel_reader, build.cancel_writer = os.pipe()
+                said_there = Path(scope.name, "said")
+
+                def lease_slot(*_):
+                    # What the lease hears, even once it has ended.
+                    with open(said_there, "w") as output:
+                        build.lease = scope.popen([sys.executable, "-c", lease], stdin=subprocess.PIPE,
+                                                  stdout=output, text=True)
+                    build.children.append(build.lease)
+                    build.slot_generation = "generation"
+                    return None, "slot"
+
+                def work(*_):
+                    if lease is not lives:
+                        build.lease.wait(timeout=HANG_GUARD)
+                    if ending == "cancelled":
+                        build.cancel(signal.SIGTERM, None)
+                        # Told before the command has ended.
+                        wait_until(lambda: said_there.read_text() == "." or build.lease.poll() is not None)
+                        return 128 + build.cancelled
+                    if isinstance(ending, Exception):
+                        raise ending
+                    return ending
+
+                finish = build.finish_lease
+                told = []
+                try:
+                    with patch.object(build, "lease_slot", lease_slot), \
+                            patch.object(build, "build", work), \
+                            patch.object(build, "finish_lease", lambda: (told.append("."), finish())), \
+                            patch.object(offload, "LEASE_FOLLOWS", 0.5), patch.object(offload, "say"), \
+                            contextlib.suppress(offload.offload_client.LocalSyncCancelled,
+                                                offload.offload_client.LocalSyncTimeout):
+                        build.build_leased("base", "top", "workspace", "cwd", {})
+                    self.assertEqual("".join(told), said)
+                    self.assertEqual(build.repeatable(), lost)
+                    build.cancelled = signal.SIGTERM
+                    self.assertFalse(build.repeatable())
+                    if lease is lives:
+                        self.assertEqual(said_there.read_text(), said)
+                finally:
+                    os.close(build.cancel_reader)
+                    os.close(build.cancel_writer)
+
     def test_a_run_channel_retries_before_sending_a_cargo_request(self):
         with FixtureDirectory() as scope:
             marker = Path(scope.name, "attempted")

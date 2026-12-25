@@ -130,6 +130,9 @@ LEASE_DONE = b"."
 # again without repeating what it did, and how many times it does.
 REPEATABLE = {"build", "check", "clippy", "doc"}
 REPEATS = 3
+# How long, in seconds, a lease may take to end after another step of its build
+# lost the connection they share.
+LEASE_FOLLOWS = 5
 # How much earlier than it came, in seconds, a merge train's build counts as
 # being in line: it tests several finished pull requests at once. A build that
 # has waited longer than this is passed by none.
@@ -3417,6 +3420,8 @@ class Offload:
         # Since when the build that has the slot was in line, by which a try
         # after a lost connection gets its place again.
         self.since = None
+        # Whether the build ended because its connection was lost.
+        self.lost = False
         # Whether any of the command's own output went to the caller.
         self.passed_on = False
         self.held_operation = None
@@ -3527,6 +3532,9 @@ class Offload:
         self.mark_cancelled(number)
         for child in self.children:
             if child.poll() is not None or (child is self.lease and self.slot_generation is not None):
+                if child is self.lease:
+                    # Now, as the gate may not wait until the command ended there.
+                    self.finish_lease()
                 continue
             if child is self.command and not again:
                 try:
@@ -3638,39 +3646,49 @@ class Offload:
             return status
         for repeat in range(REPEATS + 1):
             status = self.build_leased(base, top, workspace, cwd, metadata)
-            if status != 255 or repeat == REPEATS or not self.repeatable():
+            if repeat == REPEATS or not self.repeatable():
                 return status
             say(f"this only compiles, so it runs again, from its place in line "
                 f"(try {repeat + 1} of {REPEATS})")
 
     def repeatable(self):
-        """Whether the command can run again after its connection was lost: it
-        only compiles, its caller has read none of its output, which another
-        run would give again, and it may still wait for a slot."""
+        """Whether the command lost its connection and can run again: it only
+        compiles, its caller has read none of its output, which another run
+        would give again, and it may still wait for a slot."""
         left = remaining(admission_deadline(self.environment))
-        return (self.plan.subcommand in REPEATABLE and not self.plan.fixes
+        return (self.lost and not self.cancelled and self.plan.subcommand in REPEATABLE and not self.plan.fixes
                 and not self.passed_on and (left is None or left > 0))
 
     def build_leased(self, base, top, workspace, cwd, metadata):
-        """Builds in a slot of its own; 255 when its connection was lost."""
+        """Builds in a slot of its own, and tells in `lost` whether its
+        connection was lost."""
         self.command = self.slot_generation = None
+        self.lost = False
         self.share_connection()
         try:
             status, slot = self.lease_slot(base, top)
             if slot is None:
                 return status
             trace("leased a slot")
-            status = 255
             try:
                 status = self.build(slot, top, workspace, cwd, metadata)
+                if status == 255:
+                    # ssh's status for a lost connection and for a command a
+                    # signal killed there, such as for its memory. Only the
+                    # first ends the lease too, which shares the connection.
+                    # Where they could not share one, a lease that ends later
+                    # than this is taken for the second, and nothing repeats.
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        self.lease.wait(timeout=LEASE_FOLLOWS)
+                    self.check_lease()
             except LeaseLost:
                 say(f"lost the build slot lease on {self.host}")
-                if self.lease.returncode == EXPIRED:
-                    status = EXPIRED
+                self.lost = self.lease.returncode != EXPIRED
+                status = 255 if self.lost else EXPIRED
             except Refusal as refusal:
                 status = 128 + self.cancelled if self.cancelled else self.refuse(str(refusal))
             finally:
-                self.end_lease(lost=status == 255)
+                self.end_lease()
             return status
         finally:
             self.close_connection()
@@ -3680,13 +3698,18 @@ class Offload:
         with contextlib.suppress(OSError):
             self.lease.stdin.close()
 
-    def end_lease(self, lost=False):
-        """Frees the slot, and the build's place in line too unless its
-        connection was `lost`."""
-        if not lost:
+    def finish_lease(self):
+        """Tells the build host that the build needs its place in line no
+        more. After a lost connection this doesn't arrive, and the place is
+        kept."""
+        if self.lease is not None:
             # Not through the file, which `show_signs` may be writing to.
             with contextlib.suppress(OSError, ValueError):
                 os.write(self.lease.stdin.fileno(), LEASE_DONE)
+
+    def end_lease(self):
+        if not self.lost:
+            self.finish_lease()
         self.close_lease_input()
         try:
             self.lease.wait(timeout=10)
@@ -4256,7 +4279,8 @@ class Offload:
             return 128 + self.cancelled
         if status in (255, EXPIRED):
             if status == 255:
-                say(f"lost the connection to {self.host}")
+                say(f"the command on {self.host} gave no status: its connection was lost, "
+                    "or it was killed there")
             return status
 
         back = self.local(self.take_results, slot, source, top, sent, shell, status,
@@ -4670,6 +4694,7 @@ class Hold(Offload):
         if self.command is not None and self.command.poll() is None:
             # The command ends its builds, which end before the lease does.
             self.mark_cancelled(number)
+            self.finish_lease()
             try:
                 self.command.send_signal(number)
             except ProcessLookupError:
