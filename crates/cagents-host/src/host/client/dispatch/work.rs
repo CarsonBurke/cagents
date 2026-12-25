@@ -61,7 +61,8 @@ pub(super) fn process(
         )),
         _ => None,
     };
-    let response = work.process(host, request);
+    let caller = crate::host::worktree_removal::RemovalCaller::of_client(host, client_id);
+    let response = work.process_for(host, caller, request);
     if let Some(act) = act {
         act.end_with(&response);
     }
