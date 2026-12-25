@@ -72,7 +72,12 @@ mod platform;
 
 #[cfg(target_os = "macos")]
 pub use platform::listener_providers;
-pub use platform::{census, listener_census};
+pub use platform::{census, listener_census, provider_given};
+
+/// What a process started with `authority` has in its environment.
+fn environment_entry(authority: &str) -> String {
+    format!("{}={authority}", crate::agent_execution::AUTHORITY_ENV)
+}
 
 /// Trim the command line to what can be shown in the close dialog.
 fn command_for_display(argv: &[u8]) -> String {

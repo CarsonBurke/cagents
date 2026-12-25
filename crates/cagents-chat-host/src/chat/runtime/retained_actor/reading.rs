@@ -11,12 +11,13 @@
 //! what it owns, is never left out; a reply that words that differently is
 //! refused whole. So is a request to a helper, which must do what it was
 //! asked or say that it can't.
+use super::super::Unread;
 use super::final_snapshot::Newest;
 use super::journal::OutboxEntry;
 use super::transport::Resident;
 use crate::{
     agent::ActivityState,
-    agent_execution::{ResultSummary, State, Update},
+    agent_execution::{ResultSummary, State, Update, permission::Restriction},
     chat::{
         Item, ItemContent, Phase, Request, RequestReading, Role, SkillReach, Snapshot, Subject,
         ToolStatus, Usage, own_window::Scope, presentation::Presentation, subject::UNREAD_ITEM,
@@ -117,6 +118,13 @@ impl Told for Snapshot {
         read_items(&mut told);
         read_subagents(&mut told);
         leave_out(&mut told, SNAPSHOT_ESSENTIAL)
+    }
+}
+
+impl Told for Unread {
+    fn read_known(mut told: Value) -> Result<Self, String> {
+        read_items(&mut told);
+        leave_out(&mut told, &[])
     }
 }
 
@@ -436,6 +444,18 @@ impl<'de> Deserialize<'de> for Shown {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Value::deserialize(deserializer).map(|told| Self(Scope::deserialize(told).ok()))
     }
+}
+
+/// For `#[serde(deserialize_with)]`: what restricts a conversation. One this
+/// version cannot read still restricts it, so it is never left out.
+pub(super) fn restrictions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<Restriction>>, D::Error> {
+    let known = |told| serde_json::from_value(told).unwrap_or(Restriction::UnreadableSettings);
+    Ok(Some(match Value::deserialize(deserializer)? {
+        Value::Array(told) => told.into_iter().map(known).collect(),
+        _ => vec![Restriction::UnreadableSettings],
+    }))
 }
 
 /// For `#[serde(deserialize_with)]` on a conversation's newest messages, which

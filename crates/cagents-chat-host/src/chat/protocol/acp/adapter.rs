@@ -529,6 +529,11 @@ impl Adapter for Acp {
                 .map(|records| records.pinned_home()),
             startup_policy: self.antigravity_startup_policy.clone(),
             login_version: self.login_version().map(str::to_owned),
+            prepared: self.startup.clone().map(|startup| Prepared {
+                startup,
+                policy: self.antigravity_startup_policy.clone(),
+                prefer_loaded_model: self.prefer_loaded_model,
+            }),
         }
     }
 
@@ -545,6 +550,15 @@ impl Adapter for Acp {
             .map(|settings| settings.delegation_restrictions.clone())
             .filter(|restrictions| !restrictions.is_empty())
             .unwrap_or_else(|| self.bypass_restrictions.clone())
+    }
+
+    fn place_private_files(&mut self, arguments: &mut Vec<String>) -> Result<(), String> {
+        if let Some(settings) = &mut self.permission_settings {
+            let placed = settings.place()?;
+            arguments.extend(placed.iter().cloned());
+            self.permission_arguments = placed;
+        }
+        Ok(())
     }
 
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {

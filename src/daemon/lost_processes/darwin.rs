@@ -122,6 +122,47 @@ pub fn listener_providers(
     Ok(candidates)
 }
 
+/// Whether the provider that a daemon started with `authority` still runs; see
+/// the Linux scan. The kernel shows an environment it hides as an empty one,
+/// which it does only for the system's own programs.
+pub fn provider_given(authority: &str) -> Result<bool, String> {
+    use crate::process::inspect;
+
+    let uid = crate::daemon::current_uid();
+    let given = super::environment_entry(authority);
+    let providers = scan(|record| {
+        let pid = record.bsd.pbsi_pid;
+        if record.bsd.pbsi_status == libc::SZOMB
+            || record.bsd.pbsi_pgid != pid
+            || record.session == Some(pid as i32)
+            || record.bsd.pbsi_ruid != uid
+        {
+            return Ok(None);
+        }
+        let arguments = match inspect::argument_record(pid) {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                let ended = read(pid as i32)
+                    .map_err(|error| read_error(pid as i32, error))?
+                    .is_none_or(|record| record.bsd.pbsi_status == libc::SZOMB);
+                return if ended {
+                    Ok(None)
+                } else {
+                    Err(read_error(pid as i32, error))
+                };
+            }
+        };
+        let carries = inspect::parse_arguments(&arguments).is_some_and(|invocation| {
+            invocation
+                .environment
+                .iter()
+                .any(|entry| entry.as_slice() == given.as_bytes())
+        });
+        Ok(carries.then(|| survivor(record, true)))
+    })?;
+    Ok(!providers.is_empty())
+}
+
 fn still_proves(record: &Record, original: &Process, before: Leader) -> Result<bool, String> {
     Ok(before == Leader::Original
         && record.bsd.pbsi_ruid == crate::daemon::current_uid()

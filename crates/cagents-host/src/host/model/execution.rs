@@ -2460,6 +2460,28 @@ impl Registry {
             .transpose()
     }
 
+    /// What the process that runs or last ran `session` was given to act for
+    /// it, and no other process was.
+    pub(in crate::host) fn authority_given_to(
+        &self,
+        session: &crate::chat::Session,
+    ) -> Result<Option<Authority>, String> {
+        let given: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT token, source FROM agent_authorities WHERE session_id = ?1",
+                [session.id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some((token, source)) = given else {
+            return Ok(None);
+        };
+        let same = HostedSession::Chat(session.clone()).same_process(&decode(&source)?);
+        Ok(same.then(|| Authority::session(token)))
+    }
+
     /// Retirement is exact-source fenced: a late close from the old daemon
     /// incarnation cannot revoke the authority of its authenticated successor.
     pub(crate) fn retire_agent_authority(&mut self, source: &HostedSession) -> Result<(), String> {
