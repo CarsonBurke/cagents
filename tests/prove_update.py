@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Contracts of scripts/prove-update that need no build of cagents."""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+from collections import Counter
+from importlib.machinery import SourceFileLoader
+import importlib.util
+import json
+from pathlib import Path
+import random
+import socket
+import sqlite3
+import struct
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load():
+    loader = SourceFileLoader("prove_update", str(ROOT / "scripts/prove-update"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
+
+
+proof = load()
+
+
+def said(kind, text):
+    return {"kind": kind, ("output" if kind == "tool" else "text"): text}
+
+
+class Route(unittest.TestCase):
+    def test_a_route_is_walked_again_from_where_it_ended(self):
+        self.assertEqual(proof.repeat_route(["a", "b", "a"], 3), ["a", "b", "a", "b", "a", "b", "a"])
+        self.assertEqual(proof.repeat_route(["a", "b"], 2), ["a", "b", "a", "b"])
+
+    def test_versions_and_routes_are_checked_before_anything_starts(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            for program in ("cagents", "cagentsd"):
+                path = Path(folder, program)
+                path.write_text("#!/bin/sh\n")
+                path.chmod(0o755)
+            versions = proof.parse_versions([f"a={folder}", f"b={folder}"])
+            self.assertEqual(proof.parse_route("a,b", versions), ["a", "b"])
+            for route in ("a", "a,c"):
+                with self.assertRaises(ValueError):
+                    proof.parse_route(route, versions)
+            for values in ([folder], [f"a={folder}", f"a={folder}"], [f"a={folder}/nowhere"]):
+                with self.assertRaises(ValueError):
+                    proof.parse_versions(values)
+
+
+class Past(unittest.TestCase):
+    def test_the_past_is_copies_of_what_finished_under_ids_of_their_own(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            store = Path(folder, "store")
+            db = sqlite3.connect(store)
+            db.executescript("""
+                CREATE TABLE agents(id TEXT PRIMARY KEY, origin TEXT NOT NULL, record TEXT NOT NULL,
+                    session_id TEXT UNIQUE, closed INTEGER NOT NULL, workspace_visible INTEGER NOT NULL) STRICT;
+                CREATE TABLE agent_runs(id TEXT PRIMARY KEY, agent TEXT NOT NULL REFERENCES agents(id),
+                    origin TEXT NOT NULL, idempotency_key TEXT NOT NULL, request TEXT NOT NULL, state TEXT NOT NULL,
+                    revision INTEGER NOT NULL, record TEXT NOT NULL, stop_asked INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(origin, idempotency_key)) STRICT;""")
+            with self.assertRaises(RuntimeError):
+                proof.add_past(store, 3)
+            agent = {"id": "a", "name": "chat-1", "closed": False, "session": {"Chat": {"id": "s", "launch": {}}}}
+            db.execute("INSERT INTO agents VALUES ('a', '\"User\"', ?, 's', 0, 1)", (json.dumps(agent),))
+            for number, state in enumerate(("succeeded", "running")):
+                db.execute("INSERT INTO agent_runs VALUES (?, 'a', '\"User\"', ?, '{}', ?, 3, ?, 0)",
+                           (f"r{number}", f"k{number}", state, json.dumps({"id": f"r{number}", "agent": "a"})))
+            db.commit()
+            self.assertEqual(proof.add_past(store, 10), (10, 45))
+            rows = db.execute("SELECT id, session_id, closed, record FROM agents WHERE id != 'a'").fetchall()
+            self.assertEqual(len({row[1] for row in rows}), 10)
+            for id, session, closed, record in rows:
+                record = json.loads(record)
+                self.assertEqual((record["id"], record["session"]["Chat"]["id"], record["closed"], closed),
+                                 (id, session, True, 1))
+            states = db.execute("SELECT state, count(*) FROM agent_runs GROUP BY state").fetchall()
+            self.assertEqual(dict(states), {"running": 1, "succeeded": 46})
+            db.close()
+
+
+class Conversation(unittest.TestCase):
+    PROMPT = "Hold [torture-prompt: t1 steps=2 sleep=1]"
+
+    def shown(self, *more):
+        return [said("user", self.PROMPT), said("tool", "step-1-t1\n"), said("tool", "step-2-t1\n"),
+                said("assistant", "Completed prompt t1 in 2 steps."), *more]
+
+    def test_a_turn_shown_whole_and_once_is_as_it_should_be(self):
+        self.assertEqual(proof.conversation_issues(self.shown(), [self.PROMPT]), [])
+
+    def test_whatever_is_lost_doubled_or_out_of_order_is_named(self):
+        whole = self.shown()
+        for entries, issue in (
+            (whole[1:], "prompt t1 is shown 0 times"),
+            ([whole[0], *whole], "prompt t1 is shown 2 times"),
+            (whole[:3], "the reply to t1 is shown 0 times"),
+            ([*whole, whole[3]], "the reply to t1 is shown 2 times"),
+            ([whole[0], whole[2], whole[1], whole[3]], "t1 shows steps [2, 1], not 1 to 2"),
+            ([whole[0], whole[1], whole[3]], "t1 shows steps [1], not 1 to 2"),
+        ):
+            with self.subTest(issue=issue):
+                self.assertEqual(proof.conversation_issues(entries, [self.PROMPT]), [issue])
+
+    def test_a_token_that_begins_another_is_told_apart(self):
+        other = "Hold [torture-prompt: t11 steps=1 sleep=1]"
+        entries = self.shown(said("user", other), said("tool", "step-1-t11"),
+                             said("assistant", "Completed prompt t11 in 1 steps."))
+        self.assertEqual(proof.conversation_issues(entries, [self.PROMPT, other]), [])
+
+    def test_what_was_typed_arrives_once_and_in_order(self):
+        issues = proof.typing_issues
+        self.assertEqual(issues(["a", "x", "b"], ["a", "b"], ["x", "y"]), [])
+        self.assertEqual(issues(["a"], ["a", "b"], []), ["b arrived 0 times"])
+        self.assertEqual(issues(["a", "a"], ["a"], []), ["a arrived 2 times"])
+        self.assertEqual(issues(["x", "x"], [], ["x"]), ["x arrived 2 times"])
+        self.assertEqual(issues(["b", "a"], ["a", "b"], []), ["lines arrived in another order"])
+        self.assertEqual(issues(["ab"], [], []), ["nobody typed 'ab'"])
+
+    def test_turns_in_hand_have_started_and_not_finished(self):
+        events = [{"event": "prompt_start", "token": "a"}, {"event": "prompt_done", "token": "a"},
+                  {"event": "prompt_start", "token": "b"}]
+        self.assertEqual(proof.turns_in_hand(events, ["a", "b", "c"]), {"b"})
+
+    def test_turns_in_hand_at_a_time_are_those_of_that_time(self):
+        events = [{"event": "prompt_start", "token": "a", "at": 1.0}, {"event": "prompt_done", "token": "a", "at": 9.0},
+                  {"event": "prompt_start", "token": "b", "at": 6.0}]
+        self.assertEqual(proof.turns_in_hand(events, ["a", "b"], at=5.0), {"a"})
+        self.assertEqual(proof.turns_in_hand(events, ["a", "b"], at=9.0), {"b"})
+
+
+class FakeProof:
+    """Stands in for a run: a ledger, and a service that refuses the prompts of `refuses`."""
+
+    project = "/nowhere"
+
+    def __init__(self, refuses=()):
+        self.ledger, self.failures, self.refuses, self.tokens = [], [], refuses, 0
+
+    def whole_ledger(self):
+        return self.ledger
+
+    def next_token(self, stem):
+        self.tokens += 1
+        return f"{stem}-{self.tokens}"
+
+    def record_failure(self, kind, area, detail, kill_index=None):
+        self.failures.append((kind, detail))
+
+    def note(self, at, token, *events):
+        self.ledger += [{"event": event, "token": token, "at": at} for event in events]
+
+    def cli(self, *arguments, **_):
+        name = arguments[arguments.index("--name") + 1] if "--name" in arguments else arguments[2]
+        if name in self.refuses:
+            return 1, None, 0, "no\n"
+        token = proof.counting.ASKED.search(arguments[-1])[2]
+        self.note(100.0, token, "prompt_start", "prompt_done")
+        return 0, {"ok": True}, 0, ""
+
+
+class Others(unittest.TestCase):
+    def test_a_turn_is_judged_by_what_its_provider_wrote(self):
+        for events, became in {
+            ("prompt_start", "prompt_done"): "finished",
+            ("prompt_start", "prompt_cut", "prompt_resumed", "prompt_done"): "cut and went on",
+            ("prompt_start", "prompt_cut"): "cut",
+            ("prompt_start", "prompt_stopped"): "stopped",
+            ("prompt_start", "prompt_start", "prompt_done"): "doubled",
+            (): "lost",
+        }.items():
+            rows = [{"event": event, "token": "t"} for event in events] + [{"event": "prompt_done", "token": "other"}]
+            self.assertEqual(proof.outcome(rows, "t"), became)
+
+    def test_every_turn_and_the_next_prompt_are_accounted_for_by_provider(self):
+        run = FakeProof(refuses=("omp-1",))
+        others = proof.OtherChats(run, ["codex", "omp"], 1)
+        others.held = {"codex-1": "c", "omp-1": "o"}
+        run.note(1.0, "c", "prompt_start")
+        run.note(2.0, "o", "prompt_start")
+        run.note(9.0, "c", "prompt_done")
+        result = others.verify(1, ended_at=5.0, patience=0.0)
+        self.assertEqual(result, {"codex": {"turns": {"finished": 1}, "next": {"finished": 1}},
+                                  "omp": {"turns": {"cut": 1}, "next": {"refused": 1}}})
+        self.assertEqual(run.failures, [("turn_cut", "omp-1: o"), ("next_prompt_refused", "omp-1: no")])
+
+    def test_a_turn_that_ended_before_the_switch_proves_nothing_about_it(self):
+        run = FakeProof()
+        others = proof.OtherChats(run, ["muse"], 1)
+        others.held = {"muse-1": "m"}
+        run.note(1.0, "m", "prompt_start", "prompt_done")
+        self.assertEqual(others.verify(1, ended_at=5.0, patience=0.0)["muse"]["turns"], {"finished before": 1})
+
+    def test_a_chat_that_never_started_is_told_once_and_left_out(self):
+        run = FakeProof(refuses=("agy-2",))
+        others = proof.OtherChats(run, ["agy"], 2)
+        others.seed()
+        self.assertEqual(list(others.chats), ["agy-1"])
+        self.assertEqual(run.failures, [("chat_did_not_start", "agy-2: no")])
+
+
+class Strikes(unittest.TestCase):
+    def test_every_victim_there_is_is_hit_at_every_moment(self):
+        rng = random.Random(1)
+        strikes = [proof.Strike.choose(index, rng) for index in range(200)]
+        hit = Counter((strike.victims, strike.moment) for strike in strikes)
+        for moment in proof.MOMENTS:
+            for victims in proof.VICTIMS:
+                # Nothing else can be there alone at these moments.
+                there = not (victims == ("old",) and moment not in ("press", "start")
+                             or victims == ("new",) and moment == "press")
+                self.assertEqual(hit[victims, moment] > 0, there, (victims, moment))
+        self.assertLessEqual(max(hit.values()) - min(hit.values()), 1)
+        self.assertTrue(all(0 <= strike.delay <= proof.MOMENTS[strike.moment] for strike in strikes))
+
+    def test_the_same_seed_strikes_the_same(self):
+        first, second = (
+            [proof.Strike.choose(index, rng) for index in range(30)]
+            for rng in (random.Random(7), random.Random(7))
+        )
+        self.assertEqual(first, second)
+
+
+class Service(threading.Thread):
+    """Answers `hello` as each of `answers` says; `None` closes the connection instead."""
+
+    def __init__(self, path, answers):
+        super().__init__(daemon=True)
+        self.answers = iter(answers)
+        self.last = None
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(path))
+        self.listener.listen()
+
+    def run(self):
+        while True:
+            try:
+                stream, _ = self.listener.accept()
+            except OSError:
+                return
+            with stream:
+                size = struct.unpack(">I", stream.recv(4, socket.MSG_WAITALL))[0]
+                stream.recv(size, socket.MSG_WAITALL)
+                self.last = next(self.answers, self.last)
+                if self.last is not None:
+                    answer = json.dumps({"hello": self.last}).encode()
+                    stream.sendall(struct.pack(">I", len(answer)) + answer)
+
+
+class Watching(unittest.TestCase):
+    def test_the_longest_wait_spans_every_answer_of_a_service_that_does_not_serve(self):
+        watch = proof.Watch("/nowhere")
+        serving = lambda pid: {"serving": True, "pid": pid}
+        watch.answers = [(0.0, 0.01, serving(1)), (0.03, 0.04, None), (0.06, 0.07, {"serving": False, "pid": 2}),
+                         (0.09, 0.21, serving(2)), (0.23, 0.24, serving(2))]
+        self.assertEqual(watch.longest_wait_ms(), 200.0)
+        self.assertEqual(watch.serving(but=1), (0.24, serving(2)))
+        self.assertIsNone(watch.serving(but=2))
+        self.assertIsNone(watch.serving(after=0.3))
+
+    def test_a_refused_connection_and_a_closed_one_are_no_answer(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            path = Path(folder, "s")
+            with proof.Watch(path) as watch:
+                time.sleep(0.05)
+                service = Service(path, [None, {"serving": True, "pid": 5}])
+                service.start()
+                deadline = time.monotonic() + 10.0
+                while not watch.serving() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            service.listener.close()
+            self.assertIsNone(watch.answers[0][2])
+            self.assertEqual(watch.serving()[1]["pid"], 5)
+
+
+class Refusals(unittest.TestCase):
+    def test_the_same_refusal_is_told_once_with_the_time_it_lasted(self):
+        why = "updating; retry with ik-during-chat-{}"
+        done = [("send", 1.0, 1.1, 1, why.format(1)), ("send", 3.0, 3.1, 1, why.format(2)),
+                ("send", 0.0, 0.5, 0, "fine"), ("look", 2.0, 2.1, 1, "gone")]
+        self.assertEqual(proof.refusals(done), {("send", "updating; retry with ID"): [1.1, 3.1], ("look", "gone"): [2.1]})
+
+
+class Installed(unittest.TestCase):
+    def test_the_versions_are_those_of_the_release_and_of_the_feed(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            source, feed = Path(folder, "old"), Path(folder, "feed")
+            source.mkdir()
+            (feed / "latest/download").mkdir(parents=True)
+            (feed / "latest/download/release-metadata.json").write_text('{"version": "0.2.20"}')
+            with self.assertRaises(ValueError):
+                proof.installed_versions(source, feed)
+            (source / "cagents-0.2.19-x86_64-unknown-linux-gnu.tar.gz").touch()
+            self.assertEqual(proof.installed_versions(source, feed), ("0.2.19", "0.2.20"))
+
+    def windows(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/var/tmp")))
+        (root / "desktop").mkdir()
+        (root / "desktop/app-env").write_text(f"WAYLAND_DISPLAY=wayland-1\nNIRI_SOCKET={root}/niri\n")
+        return proof.Windows(root)
+
+    def test_the_longest_time_without_a_window_counts_one_that_stays_away(self):
+        windows = self.windows()
+        windows.seen = [(0.0, []), (1.0, ["a"]), (1.5, []), (3.0, ["b"]), (3.1, ["b"])]
+        self.assertEqual(windows.longest_without_ms(), 2000)
+        windows.seen.append((9.1, []))
+        self.assertEqual(windows.longest_without_ms(), 6000)
+
+    def test_a_window_is_back_once_it_shows_what_it_showed(self):
+        windows = self.windows()
+        windows.seen = [(0.0, ["a"]), (1.0, []), (2.0, ["cagents"]), (4.0, ["a"]), (4.1, ["a"])]
+        self.assertEqual((windows.longest_without_ms(), windows.longest_without_ms("a")), (2000, 4000))
+
+    def test_the_titles_are_the_compositors(self):
+        windows = self.windows()
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(windows.compositor)
+            server.listen()
+            asked = []
+
+            def answer():
+                client, _ = server.accept()
+                with client, client.makefile("rwb") as stream:
+                    asked.append(stream.readline())
+                    stream.write(json.dumps({"Ok": {"Windows": [{"id": 1, "title": "(3) sh (1)"}, {"id": 2, "title": None}]}})
+                                 .encode() + b"\n")
+
+            thread = threading.Thread(target=answer)
+            thread.start()
+            self.assertEqual(windows.now(), ["", "sh (1)"])
+            thread.join()
+        self.assertEqual(asked, [b'"Windows"\n'])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4842,6 +4842,38 @@ The tests of that refusal still run.
 The two that run `stop` also skip where the user has no systemd user manager,
 and the startup bind fixture's check skips without a C compiler.
 
+## Proving updates
+
+`scripts/prove-update` moves a working cagents from version to version and counts
+what it lost. It builds on `scripts/torture-restart`, which kills one version and
+starts it again: a private user with offline providers that log every prompt they
+get. Every chat is in the middle of a turn when the service changes, commands go
+on all the while, and afterwards each conversation is compared, step by step,
+with what its provider did. Run it on fw16 from a plain `ssh`, as the rehearsal.
+
+```sh
+# Between directories that hold a matched cagents and cagentsd:
+scripts/prove-update --version old=DIR --version new=DIR --route old,new,old --way update
+
+# A release that updates itself from a feed (see scripts/release feed), and goes back:
+scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
+```
+
+- `--way kill` (the default) kills the old service and starts the new version;
+  `--way update` asks the service to change. `--strikes` then kills one of the
+  processes at another point of every switch.
+- `--chats 80 --terminals 30 --providers codex,agy,muse,omp --other-chats 2` is a
+  large workload, and `--past 1200` puts that many closed agents with their runs
+  into the store.
+- `--rounds N` walks the route again, for many switches in a row.
+- `--computers 3` links three private users, over an `ssh` of its own, and presses
+  Update on the first.
+
+It fails when a prompt, a terminal's line, an approval or a run is lost, doubled
+or stuck, when a chat's permission mode differs, when a command fails or has to
+wait longer than 300 ms, and names each. `--report FILE` keeps every number,
+`--keep` the private user's files.
+
 ## Troubleshooting
 
 | Symptom | What to do |
