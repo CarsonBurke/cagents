@@ -568,6 +568,7 @@ fn another_chat_in_the_pane_opens_with_what_was_written() {
     let _daemon = Daemon::start(false);
     let (_root, mut app, scope, task) = begin_history();
     let (original, _ready) = hold_ready(&mut app, task);
+    let page = unconnected_page(&app, original.card);
     write_meanwhile(&mut app, original.card);
     drop(echo(&mut app, &scope, |pane| {
         let CardKind::Chat(session) = &mut pane.kind else {
@@ -577,7 +578,8 @@ fn another_chat_in_the_pane_opens_with_what_was_written() {
         session.launch.session_id = Some("00000000-0000-4000-8000-000000000002".into());
     }));
     assert!(
-        !matches!(app.cards.get(&original.card), Some(CardRuntime::Chat(runtime)) if runtime.target == original)
+        !matches!(app.cards.get(&original.card), Some(CardRuntime::Chat(runtime)) if runtime.target == page),
+        "the page of the chat it held before is gone"
     );
     assert_eq!(
         app.persistent_workspace()
