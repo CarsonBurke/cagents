@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{rc::Rc, sync::Weak};
 
 mod looks;
+mod open;
 mod places;
 mod typed;
 mod window;
@@ -29,6 +30,13 @@ const FACETS: &[&str] = &[
     places::PLACES,
     looks::PLACES,
     looks::LOOK,
+    open::FILES,
+    open::WORKTREE,
+    open::PULL_REQUEST,
+    open::RESUME,
+    open::QUICK_CHAT,
+    open::PALETTE,
+    open::AUTOMATIONS,
 ];
 
 /// Those of them that hold what a person typed and hasn't sent.
@@ -168,6 +176,20 @@ impl Cagents {
         self.restore_looks();
     }
 
+    /// Goes on with what waited for what this update brought: chats that are
+    /// shown now, the accounts and projects, or the daemon.
+    pub(super) fn take_up_carried(&mut self) -> Option<Task<Message>> {
+        let tasks: Vec<_> = [
+            self.take_up_looks(),
+            self.relist_resume(),
+            self.return_to_automations(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!tasks.is_empty()).then(|| Task::batch(tasks))
+    }
+
     /// Hands over what the update just made may have changed. Runs after every
     /// update, so it must cost nothing when nothing of it moved.
     pub(super) fn carry_changes(&mut self) {
@@ -178,6 +200,7 @@ impl Cagents {
         self.carry_typed();
         self.carry_view();
         self.carry_looks();
+        self.carry_open();
         store.release();
     }
 }

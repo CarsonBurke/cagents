@@ -9,9 +9,11 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 
 mod diagnostics_and_launch;
+mod kept;
 mod types;
 use diagnostics_and_launch::*;
 pub(super) use diagnostics_and_launch::{cli_json, diagnose, open_counterpart};
+pub(super) use kept::KeptFiles;
 use types::*;
 pub use types::{Action, OpenFailure, OpenedSwitch, Panel, SwitchPlacement};
 pub(super) use types::{MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_route};

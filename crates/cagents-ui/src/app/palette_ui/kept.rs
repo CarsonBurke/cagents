@@ -51,7 +51,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn reopen_palette(&mut self, kept: KeptPalette) -> Task<Message> {
-        if self.workspace_inputs_blocked()
+        if self.inputs_blocked_over_quick_chat()
             || (kept.moves).is_some_and(|card| self.card_state(card).is_none())
         {
             return Task::none();

@@ -1800,7 +1800,7 @@ impl Cagents {
 
     /// Moves the selection by `step`, an arrow wrapping around, and scrolls
     /// it into view.
-    fn step_palette_selection(&mut self, step: ListStep) -> Task<Message> {
+    pub(super) fn step_palette_selection(&mut self, step: ListStep) -> Task<Message> {
         let Some(next) = ROWS.step(
             step,
             self.selected_palette_index(),
