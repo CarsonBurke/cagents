@@ -8,6 +8,9 @@
 //! by a lock, so a copy whose process is gone is one nobody can save any
 //! more: opening its file again brings the text back, as edits the reader
 //! decides about.
+//!
+//! A copy also stays after a save the disk didn't confirm, as a power cut can
+//! undo that. It is then named as an edit of the version it holds itself.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -67,9 +70,26 @@ pub struct Recovered {
     /// The version of the file the text was an edit of.
     pub(crate) base: blake3::Hash,
     copy: PathBuf,
+    written: SystemTime,
 }
 
 impl Recovered {
+    /// The text as unsaved edits for a file that lacks it, whose version
+    /// `disk` was written at `modified`, or that is missing.
+    ///
+    /// None if the text was saved and the file has changed since. Only a file
+    /// older than the copy went back to what it was before that save.
+    pub(crate) fn missing_from(mut self, file: Option<(blake3::Hash, SystemTime)>) -> Option<Self> {
+        if self.base == blake3::hash(self.text.as_bytes()) {
+            let (disk, modified) = file?;
+            if modified > self.written {
+                return None;
+            }
+            self.base = disk;
+        }
+        Some(self)
+    }
+
     /// Removes the copy, whose text the file already holds.
     pub(crate) fn discard(self) {
         remove(&self.copy);
@@ -158,7 +178,7 @@ impl Store {
             .collect();
         found.sort_unstable_by(|left, right| (right.0, &right.1).cmp(&(left.0, &left.1)));
         // One that can't be read doesn't hide an older one that can.
-        found.into_iter().find_map(|(_, copy, base)| {
+        found.into_iter().find_map(|(written, copy, base)| {
             let mut text = String::new();
             File::open(&copy)
                 .and_then(|file| {
@@ -167,7 +187,12 @@ impl Store {
                 })
                 .inspect_err(|error| tracing::warn!(%error, "could not read an unsaved copy"))
                 .ok()?;
-            (text.len() as u64 <= MAX_EDITABLE_FILE_BYTES).then_some(Recovered { text, base, copy })
+            (text.len() as u64 <= MAX_EDITABLE_FILE_BYTES).then_some(Recovered {
+                text,
+                base,
+                copy,
+                written,
+            })
         })
     }
 
@@ -356,7 +381,7 @@ impl UnsavedCopy {
         })
     }
 
-    /// Removes the copy: the text is saved, or the reader gave it up.
+    /// Removes the copy: the text is safely saved, or the reader gave it up.
     pub(crate) fn clear(&self) {
         let mut copy = lock(&self.0);
         copy.asked = None;
@@ -386,6 +411,23 @@ pub(crate) fn leave_for_test(directory: &Path, file: &Path, base: &str, text: &s
     private_file(&copy)
         .and_then(|mut copy| copy.write_all(text.as_bytes()))
         .unwrap();
+}
+
+/// Ends this process as far as the copies it kept can tell.
+#[cfg(test)]
+pub(crate) fn end_for_test() {
+    end(STORE.get().expect("a place for the copies"));
+}
+
+/// Ends the process `store` stands for, which lets its lock go. A child
+/// another test is starting holds every open file until it runs its
+/// program, so closing the lock file alone could leave it held.
+#[cfg(test)]
+fn end(store: &Store) {
+    let ended = lock(&store.session).take();
+    if let Some(Session { _lock: held, .. }) = ended {
+        held.unlock().unwrap();
+    }
 }
 
 /// What became of one turn at writing.
@@ -480,16 +522,6 @@ mod tests {
     fn keep(copy: &UnsavedCopy, store: &'static Store, file: &Path, revision: u64, text: &str) {
         let _work = copy.keep_with(store, file, version("base"), revision, || snapshot(text));
         assert_eq!(write_next(store, &copy.0), Turn::Done);
-    }
-
-    /// Ends the process `store` stands for, which lets its lock go. A child
-    /// another test is starting holds every open file until it runs its
-    /// program, so closing the lock file alone could leave it held.
-    fn end(store: &Store) {
-        let ended = lock(&store.session).take();
-        if let Some(Session { _lock: held, .. }) = ended {
-            held.unlock().unwrap();
-        }
     }
 
     #[test]

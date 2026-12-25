@@ -1583,6 +1583,10 @@ impl RepositoryRuntime {
                             if let Some(basis) = ticket.basis {
                                 basis.choose_over(&document.file_basis);
                             }
+                            document.durability_warning = match durability {
+                                SaveDurability::Durable => None,
+                                SaveDurability::Unconfirmed { error } => Some(error),
+                            };
                             document.refresh_dirty();
                             // With the text safe where it came from, the
                             // reader's link is followed to where it leads.
@@ -1599,10 +1603,6 @@ impl RepositoryRuntime {
                             // written: the buffer is older text again, and
                             // must not be saved over the file unasked.
                             document.ask_if_older();
-                            document.durability_warning = match durability {
-                                SaveDurability::Durable => None,
-                                SaveDurability::Unconfirmed { error } => Some(error),
-                            };
                             saved = true;
                         }
                         Ok(SaveOutcome::Conflict { .. }) => {
@@ -1855,8 +1855,8 @@ impl RepositoryRuntime {
                 ) {
                     return Task::none();
                 }
-                document.discard_edits();
                 document.durability_warning = None;
+                document.discard_edits();
                 document.resolve_disk_state();
                 self.update_inner(RepositoryAction::Reload { card })
             }
