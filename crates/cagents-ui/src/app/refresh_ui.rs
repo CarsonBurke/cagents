@@ -42,6 +42,9 @@ const UNTRACKED_BACKOFF_MEMORY: Duration = Duration::from_secs(30);
 #[derive(Debug, Default)]
 pub(super) struct SourceReload {
     due: Option<Instant>,
+    /// The bound worktree is owed the read, not only the other worktrees
+    /// and panes on screen.
+    bound: bool,
     /// A change since the last read began touched what the index or `HEAD`
     /// describes, not only untracked paths.
     tracked: bool,
@@ -54,10 +57,18 @@ pub(super) struct SourceReload {
 }
 
 impl SourceReload {
-    /// The watcher saw a change. The first change of a burst sets the
-    /// deadline and the rest join it, so a stream of writes still reads at
-    /// most once per [`SOURCE_RELOAD_DELAY`] plus the read itself.
+    /// The watcher saw the bound worktree change. The first change of a
+    /// burst sets the deadline and the rest join it, so a stream of writes
+    /// still reads at most once per [`SOURCE_RELOAD_DELAY`] plus the read
+    /// itself.
     pub(super) fn owe(&mut self, now: Instant, untracked_only: bool) {
+        self.owe_others(now, untracked_only);
+        self.bound = true;
+    }
+
+    /// As [`Self::owe`], for what else is on screen: the bound worktree is
+    /// not read along.
+    pub(super) fn owe_others(&mut self, now: Instant, untracked_only: bool) {
         if self
             .quiet_at
             .is_some_and(|at| now.saturating_duration_since(at) >= UNTRACKED_BACKOFF_MEMORY)
@@ -79,17 +90,23 @@ impl SourceReload {
         self.due
     }
 
+    pub(super) fn owes_bound(&self) -> bool {
+        self.bound
+    }
+
     /// Owes a read at `at` with no change seen, unless one is owed already:
     /// how a device's checkout is kept current until the device reports its
     /// changes.
     pub(super) fn poll(&mut self, at: Instant) {
         self.due.get_or_insert(at);
+        self.bound = true;
     }
 
     /// Owes a read at `at` in place of any owed sooner, so each change to a
     /// device folder's filter waits out the typing that follows it.
     pub(super) fn settle(&mut self, at: Instant) {
         self.due = Some(at);
+        self.bound = true;
     }
 
     /// Brings a previously scheduled poll forward without starting an
@@ -103,8 +120,7 @@ impl SourceReload {
     /// A read began, after every change reported so far.
     pub(super) fn read_started(&mut self) {
         self.reading_untracked = self.due.is_some() && !self.tracked;
-        self.due = None;
-        self.tracked = false;
+        self.forget();
     }
 
     /// A read finished, and `changed` says whether it found anything the
@@ -126,7 +142,26 @@ impl SourceReload {
     /// The owed read is moot: the panel is hidden or a mutation will read.
     pub(super) fn forget(&mut self) {
         self.due = None;
+        self.bound = false;
         self.tracked = false;
+    }
+}
+
+/// What a watched change says of one checkout's index, `HEAD` and tracked
+/// files: `None` when it did not touch them, otherwise whether it reached
+/// only untracked paths.
+pub(super) fn checkout_change(
+    change: &crate::git_watch::Change,
+    worktree: crate::model::WorktreeId,
+) -> Option<bool> {
+    if change.worktrees.contains(&worktree)
+        || change.references
+        || change.configuration
+        || change.rescan
+    {
+        Some(false)
+    } else {
+        change.untracked.contains(&worktree).then_some(true)
     }
 }
 
@@ -185,6 +220,14 @@ pub(super) struct State {
     /// so one that comes into view catches up then rather than at the
     /// next tick.
     shown_reviews: Vec<CardId>,
+    /// Repository panes whose checkout changed since they last read it. One
+    /// out of view waits here until it is shown.
+    pub(super) changed_panes: HashSet<CardId>,
+    /// Whether the bound worktree changed while nothing on screen showed its
+    /// changes, which are read once something does.
+    pub(super) source_missed: bool,
+    /// The diffs on screen after the last update.
+    shown_diffs: Vec<CardId>,
     /// Whether a Work pane listing candidates was on screen then.
     shown_candidates: bool,
     /// Whether the Accounts pane was on screen then.
@@ -668,48 +711,27 @@ impl Cagents {
         project: ProjectId,
         change: &crate::git_watch::Change,
     ) -> Option<bool> {
-        self.workspace_view_shown()?;
         let source = self
             .sidebar_model
             .source_control
             .as_ref()
             .filter(|source| source.key.project_id == project)?;
-        let worktree = source.key.worktree_id;
-        if change.worktrees.contains(&worktree)
-            || change.references
-            || change.configuration
-            || change.rescan
-        {
-            Some(false)
-        } else {
-            change.untracked.contains(&worktree).then_some(true)
-        }
+        checkout_change(change, source.key.worktree_id)
     }
 
-    /// Marks any open secondary inspector's worktree in `project` whose
-    /// watched state changed so the next reload tick refreshes it once.
+    /// Marks any other worktree in `project` that an inspector or a diff
+    /// shows whose watched state changed so the next reload tick refreshes it once.
     pub(super) fn mark_secondary_inspector_watch_changes(
         &mut self,
         project: ProjectId,
         change: &crate::git_watch::Change,
     ) -> Option<bool> {
-        self.workspace_view_shown()?;
         let mut untracked_only: Option<bool> = None;
         for (key, entry) in &mut self.inspector_sources.entries {
             if key.project_id != project {
                 continue;
             }
-            let worktree = key.worktree_id;
-            let hit = if change.worktrees.contains(&worktree)
-                || change.references
-                || change.configuration
-                || change.rescan
-            {
-                Some(false)
-            } else {
-                change.untracked.contains(&worktree).then_some(true)
-            };
-            if let Some(only_untracked) = hit {
+            if let Some(only_untracked) = checkout_change(change, key.worktree_id) {
                 entry.dirty = true;
                 untracked_only =
                     Some(untracked_only.map_or(only_untracked, |prev| prev && only_untracked));
@@ -718,10 +740,61 @@ impl Cagents {
         untracked_only
     }
 
-    /// Whether the panel's read lists untracked files, and so whether their
+    /// Owes a read to every repository pane on a checkout that `changed`
+    /// names, and says whether one of them is in view.
+    pub(super) fn mark_changed_panes(
+        &mut self,
+        changed: impl Fn(&sidebar::ActiveWorktreeKey) -> bool,
+    ) -> bool {
+        let mut visible = false;
+        for (&card, runtime) in &self.cards {
+            if let CardRuntime::Repository(runtime) = runtime
+                && self
+                    .sidebar_model
+                    .worktree_at(&runtime.descriptor.worktree)
+                    .is_some_and(|key| changed(&key))
+            {
+                self.refresh_ui.changed_panes.insert(card);
+                visible |= self.workspace.stays_visible(card);
+            }
+        }
+        visible
+    }
+
+    /// Reads the panes in view that [`Self::mark_changed_panes`] marked. The
+    /// others look again for the change on screen if that is owed, which on a
+    /// device no other tick asks for.
+    pub(super) fn refresh_changed_panes(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        let cards = &mut self.cards;
+        let workspace = &self.workspace;
+        self.refresh_ui.changed_panes.retain(|&card| {
+            let Some(CardRuntime::Repository(runtime)) = cards.get_mut(&card) else {
+                return false;
+            };
+            // A read under way may have missed the change.
+            if !workspace.stays_visible(card) || runtime.file_list_read_outstanding() {
+                return true;
+            }
+            tasks.push(repository_task(runtime.refresh_changed(card)));
+            false
+        });
+        for (&card, runtime) in cards.iter_mut() {
+            if let CardRuntime::Repository(runtime) = runtime
+                && workspace.stays_visible(card)
+                && !runtime.file_list_read_outstanding()
+            {
+                tasks.push(repository_task(runtime.recheck_change(card)));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// Whether the read of `key` lists untracked files, and so whether their
     /// changes are worth watching for.
-    pub(super) fn source_control_reads_untracked(&self) -> bool {
-        self.sidebar_state.section_expanded(PanelSection::Untracked)
+    pub(super) fn source_control_reads_untracked(&self, key: &ActiveWorktreeKey) -> bool {
+        self.sidebar_state
+            .section_expanded_for(key, PanelSection::Untracked)
             || self.any_inspector_shows_files()
     }
 
@@ -731,45 +804,56 @@ impl Cagents {
         if self.refresh_ui.source_reload.due() != Some(deadline) {
             return Task::none();
         }
+        let panes = self.refresh_changed_panes();
         let remote = crate::device::is_remote();
-        let shown = self.workspace_view_shown();
-        let secondary = if shown.is_some() {
-            self.reload_dirty_secondary_sources()
-        } else {
-            Task::none()
-        };
-        if self.refresh_ui.source_cancel.is_some() {
-            return secondary;
+        if remote {
+            self.refresh_ui.device_source_poll.started();
+            let reports = self.refresh_ui.device_source_watch.reports();
+            for entry in self.inspector_sources.entries.values_mut() {
+                entry.dirty |=
+                    entry.cancel.is_none() && (!reports || entry.model.failure().is_some());
+            }
         }
+        let secondary = self.reload_dirty_secondary_sources();
+        if self.refresh_ui.source_cancel.is_some() {
+            return Task::batch([panes, secondary]);
+        }
+        let shown = self.source_control_on_screen();
+        let owed = self.refresh_ui.source_reload.owes_bound();
+        self.refresh_ui.source_missed |= owed && !shown;
         let key = self
             .sidebar_model
             .source_control
             .as_ref()
             // A mutation reads the worktree again when it finishes.
-            .filter(|source| !source.busy())
-            .map(|source| source.key.clone())
-            .filter(|_| shown.is_some());
+            .filter(|source| owed && shown && !source.busy())
+            .map(|source| source.key.clone());
         let primary = match key {
             // A background read: the rows stay as they are, without the
             // "Refreshing…" state or its stand-down of row actions, which a
             // stream of agent writes would otherwise keep on.
-            Some(key) => {
-                if remote {
-                    self.refresh_ui.device_source_poll.started();
-                }
-                self.source_control_snapshot_task(key)
-            }
+            Some(key) => self.source_control_snapshot_task(key),
             None => {
-                self.refresh_ui.source_reload.forget();
+                self.refresh_ui.source_reload.read_started();
+                if !shown {
+                    // The other worktrees' reads are all there is to catch
+                    // up with what the device watches.
+                    self.refresh_ui.device_source_watch.read_started();
+                }
                 // A filter's search owed when the panel went away is not
                 // under way, so the panel must not say it is.
                 if let Some(source) = self.sidebar_model.source_control.as_mut() {
                     source.set_reloading(false);
                 }
-                Task::none()
+                // No read of it ends to owe its next poll.
+                if remote && shown {
+                    self.schedule_device_source_read()
+                } else {
+                    Task::none()
+                }
             }
         };
-        Task::batch([primary, secondary])
+        Task::batch([panes, primary, secondary])
     }
 
     /// The one next refresh wake.  This is deliberately a deadline instead of
@@ -1210,6 +1294,50 @@ impl Cagents {
         Some(Task::batch(tasks))
     }
 
+    /// Owes a read to what is on screen and went without one, because it was
+    /// out of view as its checkout changed or was being read already. Moving
+    /// the workspace projects nothing, so a diff that this brings into view
+    /// has its worktree's changes read here.
+    pub(super) fn catch_up_shown_changes(&mut self) -> Option<Task<Message>> {
+        let visible = |card| self.workspace.stays_visible(card);
+        let pane = self.refresh_ui.changed_panes.iter().any(|&card| {
+            visible(card)
+                && matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+                    if !runtime.file_list_read_outstanding())
+        });
+        let source = self.refresh_ui.source_missed && self.source_control_on_screen();
+        let diffs: Vec<CardId> = (self.cards.iter())
+            .filter(|(card, runtime)| {
+                matches!(runtime, CardRuntime::Repository(runtime) if runtime.shows_diff())
+                    && visible(**card)
+            })
+            .map(|(&card, _)| card)
+            .collect();
+        if source {
+            self.refresh_ui.source_missed = false;
+            self.refresh_ui.source_reload.owe(Instant::now(), false);
+        }
+        if pane {
+            self.refresh_ui
+                .source_reload
+                .owe_others(Instant::now(), false);
+        }
+        let shown = std::mem::replace(&mut self.refresh_ui.shown_diffs, diffs);
+        (self.refresh_ui.shown_diffs.iter())
+            .any(|card| !shown.contains(card))
+            .then(|| {
+                let sources = self.sync_inspector_sources();
+                if crate::device::is_remote() {
+                    let read = self.schedule_device_source_read();
+                    // The read already owed may be a rare one.
+                    self.expedite_device_search();
+                    Task::batch([sources, read])
+                } else {
+                    sources
+                }
+            })
+    }
+
     /// Catches up pull request panes after computer sleep or device reconnect:
     /// visible panes refresh immediately if their host's GitHub budget admits
     /// it, while hidden or unfocused panes mark themselves owed so they read as
@@ -1538,6 +1666,8 @@ fn identity_task(path: PathBuf, project_id: ProjectId) -> Task<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_watch::{FileWatch, Observed, Reply, Target, device::DeviceWatches};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn projects<const N: usize>() -> [ProjectId; N] {
         std::array::from_fn(|_| ProjectId::new())
@@ -1910,6 +2040,28 @@ mod tests {
                 .is_some_and(|due| due >= finished + SOURCE_RELOAD_DELAY)
         );
         assert_ne!(app.refresh_subscription().units(), 0);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        assert!(app.refresh_ui.source_cancel.is_some());
+        finish_read(&mut app, SourceControlRead::Unchanged { digest: None });
+
+        // Another worktree on screen is read without the panel's.
+        let other = ActiveWorktreeKey {
+            worktree_id: WorktreeId::new(),
+            canonical_path: "/repo/elsewhere".into(),
+            ..key.clone()
+        };
+        let mut model = SourceControlModel::loading(other.clone());
+        model.data_state = sidebar::SidebarDataState::Ready;
+        app.inspector_sources.store_demoted(other.clone(), model);
+        assert!(!app.inspector_sources.entries[&other].dirty);
+        app.apply_git_changes([(other.project_id, change(other.worktree_id))]);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        assert!(app.inspector_sources.entries[&other].cancel.is_some());
+        assert!(app.refresh_ui.source_cancel.is_none());
+        assert!(!app.refresh_ui.source_missed);
+        assert_eq!(app.refresh_ui.source_reload.due(), None);
     }
 
     #[test]
@@ -1919,14 +2071,22 @@ mod tests {
         assert_eq!(poll.delay(false), Duration::from_secs(15));
         for seconds in [3, 6, 12, 24, 30, 30] {
             poll.started();
-            poll.finished(false);
+            poll.finished(Some(false));
             assert_eq!(poll.delay(true), Duration::from_secs(seconds));
         }
         assert_eq!(poll.delay(false), Duration::from_secs(30));
         poll.started();
-        poll.finished(true);
+        poll.finished(Some(true));
         assert_eq!(poll.delay(true), Duration::from_secs(3));
         assert_eq!(poll.delay(false), Duration::from_secs(15));
+        // One failure is tried again as soon; the next ones wait longer.
+        for seconds in [3, 30, 30] {
+            poll.started();
+            poll.finished(None);
+            assert_eq!(poll.delay(true), Duration::from_secs(seconds));
+        }
+        poll.finished(Some(false));
+        assert_eq!(poll.delay(true), Duration::from_secs(3));
     }
 
     /// Whether this process is `test` in a window of a device, which only a
@@ -1999,25 +2159,12 @@ mod tests {
         (app, card, key)
     }
 
-    /// A device that reports changes is read when it does and otherwise
-    /// left alone, until the panel goes away and takes its watch along.
-    #[test]
-    fn a_device_that_reports_changes_is_not_polled() {
-        use crate::file_watch::{FileWatch, Observed, Reply, Target, device::DeviceWatches};
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        if !in_a_device_window(
-            "app::refresh_ui::tests::a_device_that_reports_changes_is_not_polled",
-        ) {
-            return;
-        }
-        let digest = crate::repository::SnapshotDigest::fixture(1);
-        let (mut app, card, key) = showing_device_changes(digest);
-        let version = Arc::new(AtomicU64::new(1));
-        let now = Arc::clone(&version);
-        let watches = DeviceWatches::asking(move |request, cancel| {
+    /// A device that reports a change each time `version` moves.
+    fn a_reporting_device(version: &Arc<AtomicU64>) -> Arc<DeviceWatches> {
+        let version = Arc::clone(version);
+        DeviceWatches::asking(move |request, cancel| {
             loop {
-                let observed = Observed::At(now.load(Ordering::SeqCst).to_string());
+                let observed = Observed::At(version.load(Ordering::SeqCst).to_string());
                 if cancel.is_cancelled()
                     || request
                         .targets
@@ -2029,19 +2176,33 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-        });
-        let watch = FileWatch::through(&watches);
-        let finish = |app: &mut Cagents| {
-            let request = app.refresh_ui.source_generation;
-            drop(app.source_control_loaded(
-                key.clone(),
-                request,
-                Ok(SourceControlRead::Unchanged {
-                    digest: Some(digest),
-                }),
-            ));
-        };
-        finish(&mut app);
+        })
+    }
+
+    /// The panel's read ends and found what it shows.
+    fn finish_unchanged(
+        app: &mut Cagents,
+        key: &ActiveWorktreeKey,
+        digest: crate::repository::SnapshotDigest,
+    ) {
+        let request = app.refresh_ui.source_generation;
+        drop(app.source_control_loaded(
+            key.clone(),
+            request,
+            Ok(SourceControlRead::Unchanged {
+                digest: Some(digest),
+            }),
+        ));
+    }
+
+    /// Has `watch` report what the panel shows, which is then left to it.
+    fn rely_on_reports(
+        app: &mut Cagents,
+        watch: &FileWatch,
+        key: &ActiveWorktreeKey,
+        digest: crate::repository::SnapshotDigest,
+    ) {
+        finish_unchanged(app, key, digest);
         app.refresh_ui.device_source_watch =
             device_source_watch::DeviceSourceWatch::through(watch.clone());
         let wanted = app.device_source_targets();
@@ -2053,9 +2214,108 @@ mod tests {
         let due = app.refresh_ui.source_reload.due().unwrap();
         assert!(due <= Instant::now() + Duration::from_secs(30));
         drop(app.update_refresh(Action::SourceReload(due)));
-        finish(&mut app);
+        finish_unchanged(app, key, digest);
         let due = app.refresh_ui.source_reload.due().unwrap();
         assert!(due > Instant::now() + Duration::from_secs(4 * 60));
+    }
+
+    /// While Git can't be asked about a commit in view, a quiet device that
+    /// reports its changes is read at the pace of one that doesn't, then once
+    /// the pane may ask again, whichever of the read and the search ends first.
+    #[test]
+    fn a_search_owed_on_a_quiet_device_does_not_wait_for_its_rare_read() {
+        use crate::repository_widget::test_support::{follow_commit, move_head, search_answer};
+
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_search_owed_on_a_quiet_device_does_not_wait_for_its_rare_read",
+        ) {
+            return;
+        }
+        let digest = crate::repository::SnapshotDigest::fixture(1);
+        let (mut app, card, key) = showing_device_changes(digest);
+        app.workspace.resize_viewport(2400.0);
+        assert!(app.workspace.stays_visible(card));
+        let watches = a_reporting_device(&Arc::new(AtomicU64::new(1)));
+        rely_on_reports(&mut app, &FileWatch::through(&watches), &key, digest);
+        let mut runtime = RepositoryRuntime::new(crate::model::RepositoryView {
+            project: key.project_id,
+            repository: key.canonical_path.join(".git"),
+            worktree: key.canonical_path.clone(),
+            selected_file: None,
+            reveal: None,
+        });
+        follow_commit(&mut runtime);
+        move_head(&mut runtime, "3");
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+
+        let end_search = |app: &mut Cagents, found| {
+            let runtime = super::super::tests::repository_runtime_mut(app, card);
+            let answer = search_answer(runtime, card, found);
+            drop(app.update_repository(answer));
+        };
+        let wait = |app: &Cagents| {
+            let due = app.refresh_ui.source_reload.due().unwrap();
+            due.saturating_duration_since(Instant::now())
+        };
+        let (rare, soon) = (Duration::from_secs(4 * 60), Duration::from_secs(30));
+        for (search_first, at_least, at_most) in [
+            (true, Duration::ZERO, soon),
+            (false, Duration::ZERO, soon),
+            (false, soon, Duration::from_secs(60)),
+        ] {
+            let due = app.refresh_ui.source_reload.due().unwrap();
+            drop(app.update_refresh(Action::SourceReload(due)));
+            if search_first {
+                end_search(&mut app, false);
+                finish_unchanged(&mut app, &key, digest);
+            } else {
+                finish_unchanged(&mut app, &key, digest);
+                assert!(wait(&app) > rare, "nothing is owed while it is looked for");
+                end_search(&mut app, false);
+            }
+            assert!((at_least..=at_most).contains(&wait(&app)));
+        }
+
+        // A pane that comes into view brings the rare read forward, once.
+        let mut catch_up_with_a_rare_read_owed = || {
+            app.refresh_ui.source_reload = SourceReload::default();
+            let at = Instant::now() + Duration::from_secs(5 * 60);
+            app.refresh_ui.source_reload.poll(at);
+            let shown = app.catch_up_shown_changes().is_some();
+            (shown, wait(&app) > rare)
+        };
+        assert_eq!(catch_up_with_a_rare_read_owed(), (true, false));
+        assert_eq!(catch_up_with_a_rare_read_owed(), (false, true));
+
+        // Once Git answers, the device is left alone again.
+        move_head(
+            super::super::tests::repository_runtime_mut(&mut app, card),
+            "4",
+        );
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        end_search(&mut app, true);
+        finish_unchanged(&mut app, &key, digest);
+        assert!(wait(&app) > rare);
+    }
+
+    /// A device that reports changes is read when it does and otherwise
+    /// left alone, until the panel goes away and takes its watch along.
+    #[test]
+    fn a_device_that_reports_changes_is_not_polled() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_device_that_reports_changes_is_not_polled",
+        ) {
+            return;
+        }
+        let digest = crate::repository::SnapshotDigest::fixture(1);
+        let (mut app, card, key) = showing_device_changes(digest);
+        let version = Arc::new(AtomicU64::new(1));
+        let watches = a_reporting_device(&version);
+        let watch = FileWatch::through(&watches);
+        rely_on_reports(&mut app, &watch, &key, digest);
+        let due = app.refresh_ui.source_reload.due().unwrap();
         app.device_source_activity(true);
         assert_eq!(app.refresh_ui.source_reload.due(), Some(due));
 
@@ -2066,7 +2326,16 @@ mod tests {
         assert!(due <= Instant::now() + SOURCE_RELOAD_DELAY);
         drop(app.update_refresh(Action::SourceReload(due)));
         assert!(app.refresh_ui.source_cancel.is_some());
-        finish(&mut app);
+        finish_unchanged(&mut app, &key, digest);
+
+        // A read that failed is tried again without waiting for a change.
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        let request = app.refresh_ui.source_generation;
+        drop(app.source_control_loaded(key.clone(), request, Err("unreachable".into())));
+        assert!(app.refresh_ui.device_source_watch.reports());
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now() + Duration::from_secs(30));
 
         drop(app.set_pane_inspector_open(card, false));
         app.settle_pane_inspectors();
@@ -2159,6 +2428,35 @@ mod tests {
         let after_reopen = app.refresh_ui.source_reload.due().unwrap();
         assert!(after_reopen >= start + Duration::from_secs(3));
         assert!(after_reopen <= Instant::now() + Duration::from_secs(3));
+
+        // A diff's worktree that the panel doesn't show is read along.
+        let other = ActiveWorktreeKey {
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: "/repo/elsewhere".into(),
+            ..key.clone()
+        };
+        (app.inspector_sources)
+            .store_demoted(other.clone(), SourceControlModel::loading(other.clone()));
+        app.inspector_sources.entries.get_mut(&other).unwrap().dirty = false;
+        drop(app.update_refresh(Action::SourceReload(after_reopen)));
+        assert!(app.inspector_sources.entries[&other].cancel.is_some());
+
+        // A change found there restores the pace of an idle panel.
+        for _ in 0..4 {
+            finish_with(&mut app, newer);
+            let due = app.refresh_ui.source_reload.due().unwrap();
+            drop(app.update_refresh(Action::SourceReload(due)));
+        }
+        finish_with(&mut app, newer);
+        let idle = app.refresh_ui.source_reload.due().unwrap();
+        assert!(idle > Instant::now() + Duration::from_secs(10));
+        let request = app.inspector_sources.entries[&other].generation;
+        let read = SourceControlRead::Unchanged {
+            digest: Some(newer),
+        };
+        drop(app.secondary_source_control_loaded(other, request, Ok(read)));
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now() + Duration::from_secs(3));
     }
 
     /// A path written over and over that no read finds anything new in, such

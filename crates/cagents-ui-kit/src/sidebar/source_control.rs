@@ -68,24 +68,38 @@ impl SourceControlModel {
         Self::empty(key, SidebarDataState::Loading, true)
     }
 
-    /// The panel after its Git load failed. The reason is shown with a retry;
-    /// the panel is never silently blank.
-    pub fn failed(key: ActiveWorktreeKey, reason: impl Into<String>) -> Self {
-        Self::empty(key, SidebarDataState::Error(reason.into()), false)
+    /// Records that reading the worktree or folder failed. The reason is shown
+    /// with a retry, above whatever rows were read before.
+    pub fn read_failed(&mut self, reason: impl Into<String>) {
+        self.stash_waits = false;
+        self.set_reloading(false);
+        let reason = reason.into();
+        // What an earlier filter found doesn't answer the one that failed.
+        let searched = self
+            .listing
+            .take_if(|listing| !listing.query.is_empty())
+            .is_some();
+        if matches!(self.data_state, SidebarDataState::Ready) && !searched {
+            self.read_error = Some(reason);
+        } else {
+            self.data_state = SidebarDataState::Error(reason);
+        }
+    }
+
+    /// Records that a read, whose answers hashed to `digest`, found what these
+    /// rows show.
+    pub fn read_unchanged(&mut self, digest: Option<SnapshotDigest>) {
+        self.set_reloading(false);
+        self.read_error = None;
+        self.set_source_digest(digest);
     }
 
     /// Why the last load failed, while nothing has loaded since.
     pub fn failure(&self) -> Option<&str> {
         match &self.data_state {
             SidebarDataState::Error(reason) => Some(reason),
-            SidebarDataState::Loading | SidebarDataState::Ready => None,
+            SidebarDataState::Loading | SidebarDataState::Ready => self.read_error.as_deref(),
         }
-    }
-
-    /// A folder project's panel after its listing failed, which names the
-    /// folder rather than a worktree.
-    pub fn failed_folder(key: ActiveWorktreeKey, reason: impl Into<String>) -> Self {
-        Self::empty(key, SidebarDataState::Error(reason.into()), true)
     }
 
     /// Whether this panel shows a folder that is not a Git checkout: it has
@@ -157,12 +171,14 @@ impl SourceControlModel {
             history_complete: false,
             next_history_page: 0,
             reloading: false,
+            stash_waits: false,
             chrome,
             file_search: FileSearch::Inactive,
             files_built: true,
             listing: None,
             source_snapshot: None,
             source_digest: None,
+            read_error: None,
         }
     }
 
@@ -279,6 +295,7 @@ impl SourceControlModel {
             history_complete: false,
             next_history_page: 0,
             reloading: false,
+            stash_waits: false,
             branch,
             key,
             chrome,
@@ -288,6 +305,7 @@ impl SourceControlModel {
             listing: None,
             source_snapshot: None,
             source_digest: None,
+            read_error: None,
         }
     }
 
@@ -323,7 +341,7 @@ impl SourceControlModel {
 
     /// Records that a read whose snapshot equalled this model's hashed to
     /// `digest`, as a touched but unedited file does.
-    pub fn set_source_digest(&mut self, digest: Option<SnapshotDigest>) {
+    fn set_source_digest(&mut self, digest: Option<SnapshotDigest>) {
         if self.source_snapshot.is_some() {
             self.source_digest = digest;
         }
@@ -401,16 +419,6 @@ impl SourceControlModel {
         self.history_requested
     }
 
-    /// The count the `History` header shows, or `None` while no page has been
-    /// asked for.
-    ///
-    /// `History (0)` beside a repository full of commits is a false claim. An
-    /// unborn `HEAD` really does have zero commits, so there the count is the
-    /// truth.
-    pub fn history_count(&self) -> Option<usize> {
-        (self.history_loaded || self.unborn).then_some(self.history.len())
-    }
-
     /// True when the application should ask for the first history page.
     pub fn wants_history(&self) -> bool {
         matches!(self.data_state, SidebarDataState::Ready)
@@ -437,6 +445,16 @@ impl SourceControlModel {
         self.history_requested = true;
     }
 
+    /// Forgets the history page and the commit's files that were being read,
+    /// so that they are asked for again rather than waited for, and the stash
+    /// that waited on a read.
+    pub fn reads_cancelled(&mut self) {
+        self.stash_waits = false;
+        self.abandon_history_page();
+        self.commit_changes
+            .take_if(|commit| commit.result.is_none());
+    }
+
     /// Forgets a page of history whose answer will no longer be taken, so
     /// that the view can ask for it again.
     pub fn abandon_history_page(&mut self) {
@@ -461,6 +479,8 @@ impl SourceControlModel {
     }
 
     pub fn set_mutation(&mut self, mutation: Option<MutationKind>) {
+        // What was pressed since goes instead.
+        self.stash_waits &= mutation.is_none();
         self.mutation = mutation;
         self.mutation_wait = MutationWait::default();
     }
@@ -579,6 +599,7 @@ impl SourceControlModel {
         }
         next.mutation = self.mutation;
         next.mutation_wait = self.mutation_wait;
+        next.stash_waits = self.stash_waits;
         // The rows just read show every click settled before the read began,
         // which a read does afresh each time some settle.
         next.index_clicks = self.index_clicks.clone();
@@ -631,9 +652,47 @@ impl SourceControlModel {
         self.groups.iter().any(|group| !group.is_empty())
     }
 
-    /// Whether changes can be put aside or taken back now. Git does neither
-    /// before the first commit, or while it stopped at conflicts.
+    /// Whether the last read left untracked files out, as it does for a
+    /// folded section, so the rows don't say there are none. Too many to list
+    /// were left out too, but reading again would not bring those.
+    pub fn untracked_unread(&self) -> bool {
+        self.totals.untracked_omitted && !self.untracked_overflow
+    }
+
+    /// Whether changes can be put aside now: a stash takes untracked files
+    /// too, so none may have been left out unsaid.
     pub fn can_stash(&self) -> bool {
+        self.can_restore_stash() && !self.totals.untracked_omitted
+    }
+
+    /// Whether changes could be put aside once untracked files are read, as
+    /// they would go along.
+    pub fn stash_reads_first(&self) -> bool {
+        self.can_restore_stash() && self.untracked_unread() && self.has_uncommitted_changes()
+    }
+
+    pub fn wait_to_stash(&mut self) {
+        self.stash_waits = true;
+    }
+
+    /// Whether the read a stash waits on is still out.
+    pub fn stash_waits(&self) -> bool {
+        self.stash_waits && self.reloading
+    }
+
+    /// Ends the wait of a stash, now that a read has landed. True if it can go
+    /// on: files the read found have yet to be shown.
+    pub fn stash_waited(&mut self) -> bool {
+        std::mem::take(&mut self.stash_waits)
+            && self.can_stash()
+            && self
+                .group(ChangeArea::Untracked)
+                .is_none_or(ChangeGroup::is_empty)
+    }
+
+    /// Whether changes can be taken back now. As with putting them aside, Git
+    /// can't before the first commit, or while it stopped at conflicts.
+    pub fn can_restore_stash(&self) -> bool {
         !self.busy()
             && self.head_oid.is_some()
             && self.operation.is_none()
@@ -667,13 +726,21 @@ impl SourceControlModel {
         })
     }
 
-    /// Whether this panel is bound to a Git worktree, so Changes can load.
-    pub fn offers_changes(&self) -> bool {
-        self.branch.is_some() || self.unborn || self.detached || self.head_oid.is_some()
-    }
-
     pub fn group(&self, area: ChangeArea) -> Option<&ChangeGroup> {
         self.groups.iter().find(|group| group.area == area)
+    }
+
+    /// The groups in the order a review goes through them: what isn't staged
+    /// yet, then what is.
+    pub fn review_groups(&self) -> impl Iterator<Item = &ChangeGroup> {
+        [
+            ChangeArea::Conflict,
+            ChangeArea::Unstaged,
+            ChangeArea::Untracked,
+            ChangeArea::Staged,
+        ]
+        .into_iter()
+        .filter_map(|area| self.group(area))
     }
 
     /// Goes back from the open commit to the history. Its files are kept

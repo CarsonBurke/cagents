@@ -4300,9 +4300,7 @@ impl State {
                     } else {
                         format!("{comments}")
                     }),
-                    design::caption(format!(
-                        "{comments} comments, {unresolved} unresolved threads"
-                    )),
+                    design::caption(discussion_ui::discussion_label(comments, unresolved)),
                     widget::tooltip::Position::Top,
                 )
                 .into(),

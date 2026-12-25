@@ -767,17 +767,18 @@ impl Cagents {
             .map(|source| &source.data_state);
         match read {
             Some(sidebar::SidebarDataState::Ready) => {
-                let tab = if self.sidebar_state.changes_tab() == sidebar::ChangesTab::Changes {
-                    Task::none()
-                } else {
-                    self.dispatch(Message::InspectorSidebar(
-                        card,
-                        SidebarAction::SetChangesTab {
-                            key: key.clone(),
-                            tab: sidebar::ChangesTab::Changes,
-                        },
-                    ))
-                };
+                let tab =
+                    if self.sidebar_state.changes_tab_for(&key) == sidebar::ChangesTab::Changes {
+                        Task::none()
+                    } else {
+                        self.dispatch(Message::InspectorSidebar(
+                            card,
+                            SidebarAction::SetChangesTab {
+                                key: key.clone(),
+                                tab: sidebar::ChangesTab::Changes,
+                            },
+                        ))
+                    };
                 // Asked of a box that isn't drawn, the keyboard would leave
                 // the pane for nowhere.
                 if !self

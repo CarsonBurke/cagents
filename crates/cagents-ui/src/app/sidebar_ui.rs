@@ -515,6 +515,27 @@ impl Cagents {
         if !self.sidebar_state.accepts_confirmation(&action) {
             return ControlFlow::Break(Task::none());
         }
+        // Open over files that weren't read, the section is drawn folded, and
+        // opening it is reading them.
+        if let SidebarAction::ToggleSection {
+            key,
+            section: PanelSection::Untracked,
+        } = &action
+            && self.untracked_owed(key)
+        {
+            return ControlFlow::Continue(self.reload_source_control(key));
+        }
+        if let SidebarAction::Stash { key } = &action
+            && let Some(source) = self
+                .source_control_model(key)
+                .filter(|source| source.stash_reads_first())
+        {
+            return if source.stash_waits() {
+                ControlFlow::Break(Task::none())
+            } else {
+                self.read_then_stash(key)
+            };
+        }
         self.sidebar_state.apply(&action);
         let task = match action {
             SidebarAction::ToggleProjects => self.update_chrome(chrome_ui::Action::ToggleProjects),
@@ -793,7 +814,7 @@ impl Cagents {
             }
             SidebarAction::ToggleFilesFilter { key } => {
                 let scope = self.inspector_panel_scope();
-                let followup = if self.sidebar_state.files_filter_open() {
+                let followup = if self.sidebar_state.files_filter_open_for(&key) {
                     widget::text_input::focus(sidebar::files_filter_focus_id_for(scope, &key))
                         .map(cosmic::Action::App)
                 } else if self.folder_scope(&key) {
@@ -973,6 +994,7 @@ impl Cagents {
             SidebarAction::Stash { key } => {
                 let Some(message) = self
                     .source_control_model(&key)
+                    .filter(|source| source.can_stash())
                     .and_then(SourceControlModel::stash_message)
                 else {
                     return ControlFlow::Break(Task::none());

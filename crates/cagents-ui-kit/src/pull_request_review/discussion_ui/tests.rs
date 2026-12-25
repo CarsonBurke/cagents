@@ -3549,3 +3549,9 @@ async fn a_comment_shown_in_two_windows_goes_out_once() {
     assert_eq!(first.discussion.comment.text(), "");
     assert_eq!(api.comments.lock().unwrap().len(), 3);
 }
+
+#[test]
+fn a_files_discussion_is_counted_in_the_words_for_its_numbers() {
+    assert_eq!(discussion_label(1, 0), "1 comment, 0 unresolved threads");
+    assert_eq!(discussion_label(3, 1), "3 comments, 1 unresolved thread");
+}

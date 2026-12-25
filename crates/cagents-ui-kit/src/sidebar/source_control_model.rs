@@ -313,22 +313,8 @@ impl ChangeGroup {
             .filter_map(|row| self.visible_path(&row.path))
     }
 
-    /// Complete group rows; the view mounts a bounded page of this model.
-    pub fn visible(&self) -> &[ChangeRow] {
-        &self.rows
-    }
-
-    pub fn hidden(&self) -> usize {
-        0
-    }
-
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
-    }
-
-    /// The path selection covering the entire group, rename halves included.
-    pub fn visible_selection(&self) -> Vec<PathSelection> {
-        self.visible().iter().map(ChangeRow::selection).collect()
     }
 }
 
@@ -810,6 +796,9 @@ pub struct SourceControlModel {
     /// for them. Set only by [`Self::carry_mutation_into`], which is what keeps
     /// a reload from blanking the panel.
     pub(super) reloading: bool,
+    /// True from a press of Stash until the read it asked for lands, which
+    /// says whether there are untracked files to show first.
+    pub(super) stash_waits: bool,
     pub(super) chrome: SourceControlChrome,
     pub file_search: FileSearch,
     /// False when the snapshot's Files tree was left unbuilt because only
@@ -831,6 +820,9 @@ pub struct SourceControlModel {
     /// the next read stop before its expensive part when nothing changed.
     /// Dropped with the snapshot.
     pub(super) source_digest: Option<SnapshotDigest>,
+    /// Why the last read failed, over rows an earlier one left; see
+    /// [`Self::read_failed`].
+    pub(super) read_error: Option<String>,
 }
 
 /// Whether [`SourceControlModel::build`] builds the Files tree.

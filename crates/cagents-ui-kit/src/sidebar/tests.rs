@@ -1664,8 +1664,9 @@ fn navigation_cache_ignores_large_source_control_and_file_panel_interactions() {
     model.source_control = Some(source);
     assert_eq!(initial, sidebar_props(&model, &state));
 
-    state.files_query = "file".into();
+    state.worktree_view.files_query = "file".into();
     state
+        .worktree_view
         .expanded_directories
         .insert(RepoPath::parse("src").unwrap());
     state.commit_draft.message = "message".into();
@@ -1676,7 +1677,7 @@ fn navigation_cache_ignores_large_source_control_and_file_panel_interactions() {
         .perform(cosmic::iced::widget::text_editor::Action::Edit(
             cosmic::iced::widget::text_editor::Edit::Insert('x'),
         ));
-    state.changes_tab = ChangesTab::History;
+    state.worktree_view.changes_tab = ChangesTab::History;
     assert_eq!(initial, sidebar_props(&model, &state));
     assert_eq!(
         SharedRevisioned::revision(&state.nav),
@@ -8234,6 +8235,48 @@ fn the_keyboard_returns_from_a_dialog_to_the_file_or_the_one_after_it() {
     assert_eq!(panel.space(&source), Some(("stage", "b.rs".into())));
 }
 
+#[test]
+fn a_commit_counts_the_files_it_changed() {
+    let author = CommitIdentity {
+        name: "Author".into(),
+        email: "author@example.com".into(),
+        timestamp: 0,
+        offset_minutes: 0,
+    };
+    let mut model = panel_model();
+    let mut state = panel_state(&model);
+    state.worktree_view.changes_tab = ChangesTab::History;
+    for (files, counted) in [(1, "1 changed file"), (2, "2 changed files")] {
+        let mut source = changed_files(&[], &[]);
+        source.commit_changes = Some(CommitChanges {
+            commit: CommitRow::new(
+                &CommitSummary {
+                    oid: oid_of(1),
+                    parents: vec![],
+                    author: author.clone(),
+                    committer: author.clone(),
+                    subject: "Change it".into(),
+                    body: String::new(),
+                },
+                &crate::ui_controls::Calendar::now(),
+            ),
+            visible_files: 200,
+            result: Some(Ok((0..files)
+                .map(|index| crate::repository::DiffEntry {
+                    path: repo_path(&format!("src/f{index}.rs")),
+                    old_path: None,
+                    kind: ChangeKind::Modified,
+                    added_lines: Some(1),
+                    removed_lines: Some(0),
+                })
+                .collect())),
+        });
+        model.source_control = Some(source);
+        let texts = panel_texts(&model, &state);
+        assert!(texts.iter().any(|text| text == counted), "{texts:?}");
+    }
+}
+
 /// A comparison gives the keyboard back to the row it was opened from, in
 /// each list, scrolled into view, and only in the panel it was opened in.
 #[test]
@@ -8340,7 +8383,7 @@ fn a_comparisons_row_takes_the_keyboard_back_in_view() {
         (ChangesTab::History, ReviewScope::Commit(oid_of(1))),
     ];
     for (tab, scope) in &lists {
-        state.changes_tab = *tab;
+        state.worktree_view.changes_tab = *tab;
         for path in [&names[0], &names[30], &names[39]] {
             let row = back(&state, &panel, scope, path)
                 .unwrap_or_else(|| panic!("{tab:?}: {path} takes the keyboard"));
@@ -8367,7 +8410,7 @@ fn a_comparisons_row_takes_the_keyboard_back_in_view() {
 
     // What isn't drawn hands over to the folder it is collapsed in, and
     // failing that to its list's heading.
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     state.apply(&SidebarAction::ToggleChangeDirectory {
         key: main_key(),
         scope: ChangeTreeScope::Area(ChangeArea::Unstaged),
@@ -8638,9 +8681,9 @@ fn commit_messages_come_back_for_the_checkout_they_were_written_for() {
     // A deleted checkout takes its message along, on screen or not, and
     // leaves the others theirs.
     back.restore_unsent_commits(saved.clone());
-    back.forget_unsent_commit(&fix_key().canonical_path);
+    back.forget_worktree(&fix_key().canonical_path);
     assert_eq!(back.commit_message(), "");
-    back.forget_unsent_commit(&main_key().canonical_path);
+    back.forget_worktree(&main_key().canonical_path);
     assert!(back.unsent_commits().is_empty());
 }
 
@@ -8862,7 +8905,7 @@ fn amending_a_pushed_commit_says_so() {
         let mut model = panel_model();
         model.source_control = Some(SourceControlModel::ready(main_key(), &snapshot));
         let mut state = panel_state(&model);
-        state.changes_tab = ChangesTab::Changes;
+        state.worktree_view.changes_tab = ChangesTab::Changes;
         state.apply(&SidebarAction::AmendChanged {
             key: main_key(),
             amend,
@@ -18041,7 +18084,7 @@ fn change_folders_fold_independently_and_survive_view_restore() {
     let paths = |state: &SidebarState, scope, flat| {
         visible_change_rows(
             &source.files,
-            state.collapsed_change_directories.get(&scope),
+            state.worktree_view.collapsed_change_directories.get(&scope),
             flat,
         )
         .0
@@ -18110,7 +18153,7 @@ fn tree_starts_collapsed_and_flat_ignores_expansion() {
     let paths = |state: &SidebarState, flat, query: &str| {
         visible_file_rows(
             &source.files,
-            &state.expanded_directories,
+            &state.worktree_view.expanded_directories,
             query,
             flat,
             false,
@@ -18142,13 +18185,7 @@ fn tree_starts_collapsed_and_flat_ignores_expansion() {
         ["src", "src/app.rs", "src/sidebar.rs", "README.md"]
     );
     // Diff and change review always expand, independent of the file tree.
-    let (expanded, _) = visible_file_rows(
-        &source.files,
-        &SidebarState::default().expanded_directories,
-        "",
-        false,
-        true,
-    );
+    let (expanded, _) = visible_file_rows(&source.files, &BTreeSet::new(), "", false, true);
     assert_eq!(
         expanded
             .iter()
@@ -18452,7 +18489,7 @@ fn source_control_selection_tracks_comparison_changes_for_the_same_file() {
     state.select_file(&key, Some((path.as_path(), None)));
     state.select_file(&key, Some((path.as_path(), Some(&basis))));
     assert_eq!(
-        state.panel_selection,
+        state.worktree_view.panel_selection,
         Some(PanelSelection {
             path: path.clone(),
             basis: Some(basis)
@@ -18461,7 +18498,7 @@ fn source_control_selection_tracks_comparison_changes_for_the_same_file() {
 
     state.select_file(&key, Some((path.as_path(), Some(&DiffBasis::HeadToIndex))));
     assert_eq!(
-        state.panel_selection,
+        state.worktree_view.panel_selection,
         Some(PanelSelection {
             path: path.clone(),
             basis: Some(DiffBasis::HeadToIndex)
@@ -18469,12 +18506,33 @@ fn source_control_selection_tracks_comparison_changes_for_the_same_file() {
     );
     state.select_file(&key, Some((path.as_path(), None)));
     assert_eq!(
-        state.panel_selection,
+        state.worktree_view.panel_selection,
         Some(PanelSelection { path, basis: None })
     );
 
     state.select_file(&key, None);
-    assert_eq!(state.panel_selection, None);
+    assert_eq!(state.worktree_view.panel_selection, None);
+}
+
+#[test]
+fn a_file_opened_in_another_worktree_leaves_the_panels_selection() {
+    let mut state = SidebarState::default();
+    assert!(state.sync_active_worktree(&panel_model(), &focus_on(&main_key())));
+    let open = |key| SidebarAction::OpenChange {
+        key,
+        path: repo_path("src/app.rs"),
+        area: ChangeArea::Unstaged,
+    };
+    state.apply(&open(fix_key()));
+    assert_eq!(state.worktree_view.panel_selection, None);
+    state.apply(&open(main_key()));
+    assert_eq!(
+        state.worktree_view.panel_selection,
+        Some(PanelSelection {
+            path: repo_path("src/app.rs"),
+            basis: Some(DiffBasis::IndexToWorktree),
+        })
+    );
 }
 
 #[test]
@@ -18525,7 +18583,7 @@ fn rebinding_scopes_panel_drafts_and_restores_the_worktrees_commit_draft() {
         "",
         "a commit message is written for the tree it will be committed to"
     );
-    assert!(state.expanded_directories.is_empty());
+    assert!(state.worktree_view.expanded_directories.is_empty());
     assert!(
         state.pending_discard().is_none(),
         "a confirmation counted against the worktree that was left must not be answerable"
@@ -18542,6 +18600,164 @@ fn rebinding_scopes_panel_drafts_and_restores_the_worktrees_commit_draft() {
     );
     assert!(state.sync_active_worktree(&model, &focus_on(&fix_key())));
     assert_eq!(state.commit_message(), "Sibling subject\n\nSibling body");
+}
+
+/// Going back to a worktree finds its panel as it was left, except for what
+/// asked to act on it, and a deleted one leaves nothing behind.
+#[test]
+fn going_back_to_a_worktree_finds_its_panel_as_it_was_left() {
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    let key = main_key();
+    for action in [
+        SidebarAction::SetChangesTab {
+            key: key.clone(),
+            tab: ChangesTab::History,
+        },
+        SidebarAction::ToggleSection {
+            key: key.clone(),
+            section: PanelSection::Untracked,
+        },
+        SidebarAction::FilesQueryChanged {
+            key: key.clone(),
+            query: "sidebar".into(),
+        },
+        SidebarAction::ToggleDirectory {
+            key: key.clone(),
+            path: repo_path("src"),
+        },
+        SidebarAction::RequestAbortOperation {
+            key: key.clone(),
+            kind: OperationKind::Rebase,
+        },
+    ] {
+        state.apply(&action);
+    }
+    state.select_file(&key, Some((Path::new("src/app.rs"), None)));
+    assert!(state.pending_git_confirmation().is_some());
+    let left = state.worktree_view.clone();
+
+    assert!(state.sync_active_worktree(&model, &focus_on(&fix_key())));
+    assert_eq!(state.worktree_view, WorktreeView::default());
+    assert!(state.sync_active_worktree(&model, &focus_on(&key)));
+    assert_eq!(state.worktree_view, left);
+    assert!(state.pending_git_confirmation().is_none());
+
+    assert!(state.sync_active_worktree(&model, &focus_on(&fix_key())));
+    state.forget_worktree(&key.canonical_path);
+    assert!(state.sync_active_worktree(&model, &focus_on(&key)));
+    assert_eq!(state.worktree_view, WorktreeView::default());
+}
+
+/// Two inspectors on two worktrees are each filtered, folded and paged by
+/// themselves, and neither takes the other's view when focus moves.
+#[test]
+fn an_inspector_beside_the_panel_keeps_a_view_of_its_own() {
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    let mut clean = snapshot();
+    clean.status.entries.clear();
+    // The first read opened the panel on Branch.
+    state.settle_changes_tab(&SourceControlModel::ready(main_key(), &clean));
+    let bound = state.worktree_view.clone();
+    state.set_secondary_worktrees(HashSet::from([fix_key()]));
+    let scope = ChangeTreeScope::Area(ChangeArea::Unstaged);
+    for action in [
+        SidebarAction::SetChangesTab {
+            key: fix_key(),
+            tab: ChangesTab::History,
+        },
+        SidebarAction::FilesQueryChanged {
+            key: fix_key(),
+            query: "sidebar".into(),
+        },
+        SidebarAction::FilesPage {
+            key: fix_key(),
+            page: 2,
+        },
+        SidebarAction::ToggleSection {
+            key: fix_key(),
+            section: PanelSection::Unstaged,
+        },
+        SidebarAction::ToggleDirectory {
+            key: fix_key(),
+            path: repo_path("src"),
+        },
+        SidebarAction::ToggleChangeDirectory {
+            key: fix_key(),
+            scope,
+            path: repo_path("src"),
+            innermost: repo_path("src"),
+        },
+        SidebarAction::ChangePage {
+            key: fix_key(),
+            scope,
+            page: 1,
+        },
+        SidebarAction::OpenFile {
+            key: fix_key(),
+            path: repo_path("src/app.rs"),
+        },
+    ] {
+        state.apply(&action);
+        assert_eq!(state.worktree_view, bound, "{action:?}");
+    }
+    let beside = state.view_for(&fix_key()).clone();
+    assert_eq!(beside.changes_tab, ChangesTab::History);
+    assert_eq!(beside.files_query, "sidebar");
+    assert_eq!(beside.files_page, 2);
+    assert_eq!(beside.change_pages.get(&scope), Some(&1));
+    assert!(beside.panel_selection.is_some());
+
+    // Each is drawn as it was left, whichever is focused.
+    let sources = [main_key(), fix_key()].map(|key| SourceControlModel::ready(key, &snapshot()));
+    let filters = |state: &SidebarState| {
+        [0, 1].map(|index| {
+            let panel = files_inspector_panel_for(
+                &model,
+                state,
+                Some(&sources[index]),
+                PanelScope::Standalone,
+                false,
+            );
+            laid_out_texts(panel.body, Size::new(380.0, 4000.0))
+                .iter()
+                .any(|(text, _)| text == "README.md")
+        })
+    };
+    assert_eq!(filters(&state), [true, false]);
+    assert!(state.sync_active_worktree(&model, &focus_on(&fix_key())));
+    state.set_secondary_worktrees(HashSet::from([main_key()]));
+    assert_eq!(state.worktree_view, beside);
+    assert_eq!(state.view_for(&main_key()), &bound);
+    assert_eq!(filters(&state), [true, false]);
+
+    // Left off screen, only the tab the user didn't choose is forgotten.
+    state.set_secondary_worktrees(HashSet::new());
+    assert_eq!(state.changes_tab_for(&main_key()), ChangesTab::Changes);
+}
+
+/// Views of worktrees gone from the screen make room, not those on it.
+#[test]
+fn a_view_on_screen_is_not_the_one_dropped() {
+    let mut state = panel_state(&panel_model());
+    let filter = |key: ActiveWorktreeKey| SidebarAction::FilesQueryChanged {
+        key,
+        query: "kept".into(),
+    };
+    state.set_secondary_worktrees(HashSet::from([fix_key()]));
+    state.apply(&filter(fix_key()));
+    let visited = |index: usize| ActiveWorktreeKey {
+        worktree_id: WorktreeId::new(),
+        canonical_path: format!("/repo/visited-{index}").into(),
+        ..fix_key()
+    };
+    for index in 0..100 {
+        state.apply(&filter(visited(index)));
+    }
+    assert_eq!(state.files_query_for(&fix_key()), "kept");
+    assert_eq!(state.files_query_for(&visited(0)), "");
+    assert_eq!(state.files_query_for(&visited(99)), "kept");
 }
 
 #[test]
@@ -18757,7 +18973,7 @@ fn a_change_row_stages_unstages_and_discards_exactly_its_own_path() {
             .and_then(|action| resolve_group_command(&SidebarState::default(), &source, &action)),
         Some(SidebarAction::Stage {
             key,
-            selection: unstaged.visible_selection(),
+            selection: unstaged.rows().iter().map(ChangeRow::selection).collect(),
         })
     );
 }
@@ -18999,6 +19215,11 @@ fn a_stash_is_named_after_its_files_and_never_made_over_conflicts() {
     let source = SourceControlModel::ready(key.clone(), &snapshot);
     assert!(source.can_stash());
     assert_eq!(source.stash_message().as_deref(), Some("app.rs and 2 more"));
+    // It would take files along that nobody was shown.
+    let mut unread = snapshot.clone();
+    unread.status.untracked_omitted = true;
+    let source = SourceControlModel::ready(key.clone(), &unread);
+    assert!(!source.can_stash() && source.can_restore_stash());
 
     // One staged and changed again is one file.
     snapshot.status.entries.truncate(1);
@@ -19081,7 +19302,7 @@ fn the_git_tab_strip_offers_every_view_it_is_not_already_showing() {
     let model = panel_model();
     let mut state = panel_state(&model);
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         let published = frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false));
         let offered: Vec<ChangesTab> = published
             .iter()
@@ -19164,7 +19385,7 @@ fn the_standalone_changes_panel_is_always_the_working_tree() {
     let model = panel_model();
     let mut state = panel_state(&model);
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         let published = frame_enter_presses(
             &renderer,
             worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Changes, true),
@@ -19216,7 +19437,7 @@ fn the_list_mode_toggle_follows_the_view_it_arranges() {
     let model = panel_model();
     let mut state = panel_state(&model);
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         let modes: Vec<FileListMode> =
             frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false))
                 .into_iter()
@@ -19233,7 +19454,7 @@ fn the_list_mode_toggle_follows_the_view_it_arranges() {
         };
         assert_eq!(modes, expected, "{tab:?}");
     }
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     state.apply(&SidebarAction::SetChangeListMode {
         key: main_key(),
         mode: FileListMode::Tree,
@@ -19322,7 +19543,7 @@ fn uploads_do_not_require_a_commit_subject_and_keep_their_guards() {
             .any(|action| matches!(action, SidebarAction::Push { .. }))
     };
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         for width in [240.0, 380.0] {
             let actions = frame_enter_presses_at_width(
                 &renderer,
@@ -19490,7 +19711,7 @@ fn a_clean_worktree_draws_no_commit_box() {
     clean.status.entries.clear();
     model.source_control = Some(SourceControlModel::ready(main_key(), &clean));
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     let names = accessible_names(&renderer, git_panel(&model, &state, 380.0, false));
     for absent in ["Commit subject", "Commit", "Amend"] {
         assert!(
@@ -19519,7 +19740,7 @@ fn a_clean_worktree_draws_no_commit_box() {
     };
     assert!(actions.contains(&amend), "{actions:?}");
     let mut amending = panel_state(&model);
-    amending.changes_tab = ChangesTab::Changes;
+    amending.worktree_view.changes_tab = ChangesTab::Changes;
     amending.apply(&amend);
     let names = accessible_names(&renderer, git_panel(&model, &amending, 380.0, false));
     assert!(
@@ -19748,8 +19969,8 @@ fn a_stopped_folder_search_says_how_far_it_searched() {
         );
         let model = panel_model().with_source_control(Some(source));
         let mut state = panel_state(&model);
-        state.files_filter_open = true;
-        state.files_query = "note".into();
+        state.worktree_view.files_filter_open = true;
+        state.worktree_view.files_query = "note".into();
         laid_out_texts(
             worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Files, false),
             Size::new(380.0, 4000.0),
@@ -19803,8 +20024,8 @@ fn a_folder_search_does_not_report_no_matches_while_waiting_for_its_results() {
     source.set_reloading(true);
     let model = panel_model().with_source_control(Some(source));
     let mut state = panel_state(&model);
-    state.files_filter_open = true;
-    state.files_query = "note".into();
+    state.worktree_view.files_filter_open = true;
+    state.worktree_view.files_query = "note".into();
     let texts = laid_out_texts(
         worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Files, false),
         Size::new(380.0, 4000.0),
@@ -19873,7 +20094,8 @@ fn a_folder_has_no_git_chrome() {
     assert_eq!(header(&loading).2, Some("Loading folder…"));
 
     let renderer = headless_renderer();
-    let failed = SourceControlModel::failed_folder(main_key(), "Permission denied");
+    let mut failed = SourceControlModel::loading_folder(main_key());
+    failed.read_failed("Permission denied");
     let model = panel_model().with_source_control(Some(failed));
     let state = panel_state(&model);
     let names = accessible_names(
@@ -19892,6 +20114,41 @@ fn a_folder_has_no_git_chrome() {
             .any(|name| name.starts_with("Couldn’t read this worktree")),
         "{names:?}"
     );
+}
+
+/// One read that fails, as when a device drops for a moment, says so above the
+/// rows an earlier one left.
+#[test]
+fn a_failed_refresh_keeps_the_rows_and_says_so() {
+    let renderer = headless_renderer();
+    let names = |source: &SourceControlModel| {
+        let model = panel_model().with_source_control(Some(source.clone()));
+        let state = panel_state(&model);
+        accessible_names(
+            &renderer,
+            worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Changes, false),
+        )
+    };
+    let mut source = source_control();
+    let read = names(&source);
+    source.set_reloading(true);
+    source.read_failed("The device is unreachable");
+    assert!(!source.is_reloading());
+    assert_eq!(source.failure(), Some("The device is unreachable"));
+
+    let failed = names(&source);
+    let at = failed
+        .iter()
+        .position(|name| name.starts_with("Couldn’t refresh this worktree"))
+        .unwrap_or_else(|| panic!("{failed:?}"));
+    assert_eq!(failed[at + 1], "Try again");
+    let mut rest = failed;
+    rest.drain(at..at + 2);
+    assert_eq!(rest, read, "the rows stay");
+
+    source.read_unchanged(None);
+    assert_eq!(source.failure(), None);
+    assert_eq!(names(&source), read);
 }
 
 /// A folder project's filter is answered by reading the folder again, so
@@ -19936,7 +20193,7 @@ fn committing_is_offered_only_by_the_working_tree_view() {
         message: "a message".into(),
     });
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         let commits = frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false))
             .iter()
             .any(|action| matches!(action, SidebarAction::Commit { .. }));
@@ -19958,7 +20215,7 @@ fn commit_takes_everything_while_nothing_is_staged() {
         let model = panel_model()
             .with_source_control(Some(SourceControlModel::ready(main_key(), snapshot)));
         let mut state = panel_state(&model);
-        state.changes_tab = ChangesTab::Changes;
+        state.worktree_view.changes_tab = ChangesTab::Changes;
         state.apply(&SidebarAction::CommitMessageChanged {
             key: main_key(),
             message: "a message".into(),
@@ -20031,7 +20288,7 @@ fn every_change_group_folds_away_its_rows() {
     let renderer = headless_renderer();
     let model = panel_model();
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     for section in PanelSection::ALL {
         assert!(
             state.section_expanded(section),
@@ -20083,7 +20340,7 @@ fn no_panel_command_is_pressable_while_a_dialog_is_open() {
         project.github_ready = true;
     }
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
 
     // The Changes view contains index mutations; History and Branch are
     // separate views with their own commands, and each must stand down.
@@ -20103,7 +20360,7 @@ fn no_panel_command_is_pressable_while_a_dialog_is_open() {
              press, and do nothing. It published {gated:?}"
     );
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         let gated = frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, true));
         assert!(
             gated.is_empty(),
@@ -20248,13 +20505,8 @@ fn a_history_page_is_asked_for_once_and_a_short_page_ends_the_walk() {
         "expanding History twice must not queue a second walk"
     );
 
-    assert_eq!(source.history_count(), None, "nobody has asked yet");
     source.append_history(&[]);
-    assert_eq!(
-        source.history_count(),
-        Some(0),
-        "an empty page is an answer; \"nobody asked\" is not"
-    );
+    assert!(!source.wants_history(), "an empty page is an answer");
     assert!(!source.can_load_history(), "a short page ends the walk");
 }
 #[test]
@@ -20297,7 +20549,7 @@ fn operation_panel(snapshot: &RepositorySnapshot) -> (SidebarModel, SidebarState
     let source = SourceControlModel::ready(main_key(), snapshot);
     let model = panel_model().with_source_control(Some(source));
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     (model, state)
 }
 
@@ -20635,6 +20887,56 @@ fn too_many_untracked_files_are_said_and_never_called_clean() {
         assert!(
             !says("Nothing to commit") && !says("No changes"),
             "{texts:?}"
+        );
+    }
+}
+
+/// A read made while Untracked was folded, shown with it open, as when the
+/// panel goes to a worktree that was read beside another.
+#[test]
+fn untracked_files_left_unread_are_said_and_never_called_clean() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries.clear();
+    snapshot.status.untracked_omitted = true;
+    for operation in [None, Some(merge_in_progress(None))] {
+        snapshot.operation = operation;
+        let (model, state) = operation_panel(&snapshot);
+        assert!(state.section_expanded(PanelSection::Untracked));
+        let texts = panel_texts(&model, &state);
+        let says = |start: &str| texts.iter().any(|text| text.starts_with(start));
+        assert!(says("Untracked") && says("No tracked changes"), "{texts:?}");
+        assert!(
+            !says("Nothing to commit") && !says("No changes") && !says("No untracked files"),
+            "{texts:?}"
+        );
+    }
+}
+
+/// Stash is offered over files that weren't read, as pressing it reads them,
+/// but not over more than can be listed.
+#[test]
+fn stash_is_offered_before_untracked_files_are_read() {
+    let mut snapshot = snapshot();
+    snapshot
+        .status
+        .entries
+        .retain(|entry| entry.conflict.is_none());
+    snapshot.status.untracked_omitted = true;
+    for overflow in [false, true] {
+        snapshot.status.untracked_overflow = overflow;
+        let (model, mut state) = operation_panel(&snapshot);
+        state.apply(&SidebarAction::StashesRead {
+            key: main_key(),
+            stashes: Some(Vec::new()),
+        });
+        let actions = frame_enter_presses(
+            &headless_renderer(),
+            git_panel(&model, &state, 380.0, false),
+        );
+        assert_eq!(
+            actions.contains(&SidebarAction::Stash { key: main_key() }),
+            !overflow,
+            "{actions:?}"
         );
     }
 }
@@ -21434,7 +21736,7 @@ fn inspector_panels_are_as_tall_as_their_content_and_never_scroll_themselves() {
     let model = panel_model();
     let mut state = panel_state(&model);
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         let panel = git_inspector_panel(&model, &state, false);
         let (scrollables, height) = scrollables_and_height(&renderer, panel.body);
         assert_eq!(scrollables, 0, "{tab:?}");
@@ -21445,7 +21747,7 @@ fn inspector_panels_are_as_tall_as_their_content_and_never_scroll_themselves() {
     assert_eq!(scrollables, 0);
     assert!(height > 0.0 && height < 2_000.0, "Files is {height} tall");
     // The full-height panels keep scrolling their rows themselves.
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     let (scrollables, _) =
         scrollables_and_height(&renderer, git_panel(&model, &state, 380.0, false));
     assert_eq!(scrollables, 1);
@@ -21459,7 +21761,7 @@ fn inspector_panels_split_out_their_title_and_controls() {
     let renderer = headless_renderer();
     let model = panel_model();
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     let git = git_inspector_panel(&model, &state, false);
     assert_eq!(
         git.title.as_ref().map(|(title, _)| title.as_str()),
@@ -21589,7 +21891,7 @@ fn the_inspector_commit_box_heads_the_uncommitted_view_only() {
     let model = panel_model();
     let mut state = panel_state(&model);
     for tab in ChangesTab::ALL {
-        state.changes_tab = tab;
+        state.worktree_view.changes_tab = tab;
         let body = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
         let commit = body.iter().position(|name| name == "Commit subject");
         assert_eq!(
@@ -21609,7 +21911,7 @@ fn the_inspector_commit_box_heads_the_uncommitted_view_only() {
     let mut clean = snapshot();
     clean.status.entries.clear();
     clean_model.source_control = Some(SourceControlModel::ready(main_key(), &clean));
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     let body = accessible_names(
         &renderer,
         git_inspector_panel(&clean_model, &state, false).body,
@@ -21630,7 +21932,7 @@ fn the_inspector_offers_no_branch_view_on_the_base_branch() {
     let mut model = panel_model();
     model.source_control.as_mut().unwrap().branch_changes = BranchChanges::OnBase;
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Branch;
+    state.worktree_view.changes_tab = ChangesTab::Branch;
     let body = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
     assert!(
         !body
@@ -21692,7 +21994,7 @@ fn the_inspector_git_views_are_named_pills() {
     let renderer = headless_renderer();
     let model = panel_model();
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     assert_eq!(ChangesTab::Changes.label(), "Uncommitted");
     let names = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
     assert!(
@@ -21724,7 +22026,7 @@ fn the_inspector_git_views_are_named_pills() {
 fn a_summary_and_the_pill_beneath_it_count_the_changes_once() {
     let model = panel_model();
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     let source = model.source_control.as_ref();
     let count = source.unwrap().change_count_label.clone().unwrap();
     let counts = |panel: InspectorPanel<'_>| {

@@ -44,48 +44,49 @@ impl Cagents {
             let secondary = self.sync_inspector_sources();
             return Task::batch([history, self.load_deferred_files(), secondary]);
         }
+        // What the worktree left behind is still owed, if it stays on screen.
+        let owed = self.refresh_ui.source_cancel.is_some()
+            || self.refresh_ui.source_missed
+            || self.refresh_ui.source_reload.owes_bound();
         self.cancel_source_read();
         crate::ui_trace::forget("changes shown");
         self.reset_device_source_poll();
         self.cancel_branch_changes();
         self.history_ui.cancel();
         self.history_ui.next_page_request();
-        let previous_primary = self.sidebar_model.source_control.take();
-        let Some(key) = self.sidebar_state.active_worktree().cloned() else {
-            if let Some(previous) = previous_primary {
-                self.inspector_sources
-                    .store_demoted(previous.key.clone(), previous);
+        let key = self.sidebar_state.active_worktree().cloned();
+        if let Some(previous) = self.sidebar_model.source_control.take()
+            && key.as_ref() != Some(&previous.key)
+        {
+            let left = previous.key.clone();
+            self.inspector_sources.store_demoted(left.clone(), previous);
+            if let Some(entry) = self.inspector_sources.entries.get_mut(&left) {
+                entry.dirty |= owed;
             }
+        }
+        let Some(key) = key else {
             return self.sync_inspector_sources();
         };
-        if let Some(previous) = previous_primary
-            && previous.key != key
-        {
-            self.inspector_sources
-                .store_demoted(previous.key.clone(), previous);
-        }
         let primary_task =
             if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
                 show_mutation_in(
                     self.source_control_mutations.get(&key.canonical_path),
                     &mut promoted,
                 );
+                let snapshot = promoted.source_snapshot().cloned();
                 self.sidebar_model.source_control = Some(promoted);
-                if needs_reload {
-                    self.source_control_snapshot_task(key)
-                } else {
-                    Task::batch([self.load_pending_history(), self.load_deferred_files()])
+                match snapshot {
+                    _ if needs_reload || self.untracked_owed(&key) => {
+                        self.source_control_snapshot_task(key)
+                    }
+                    Some(snapshot) => {
+                        let settled = self.settle_bound_source(&key, &snapshot);
+                        Task::batch([settled, self.load_pending_history()])
+                    }
+                    None => Task::batch([self.load_pending_history(), self.load_deferred_files()]),
                 }
             } else {
-                let mut source = if self.folder_scope(&key) {
-                    SourceControlModel::loading_folder(key.clone())
-                } else {
-                    SourceControlModel::loading(key.clone())
-                };
-                show_mutation_in(
-                    self.source_control_mutations.get(&key.canonical_path),
-                    &mut source,
-                );
+                let source = self.unread_source(&key);
                 self.sidebar_model.source_control = Some(source);
                 if !self.folder_scope(&key) {
                     crate::ui_trace::asked("changes shown");
@@ -96,6 +97,16 @@ impl Cagents {
         Task::batch([primary_task, secondary])
     }
 
+    /// Whether `key`'s Untracked section is open over a read that left its
+    /// files out, as one made beside another worktree with it folded does.
+    pub(super) fn untracked_owed(&self, key: &ActiveWorktreeKey) -> bool {
+        self.sidebar_state
+            .section_expanded_for(key, PanelSection::Untracked)
+            && self
+                .source_control_model(key)
+                .is_some_and(SourceControlModel::untracked_unread)
+    }
+
     /// Asks for the first page of history once, and only once the `History`
     /// tab is showing: a page is a `git log` walk, and a view nobody opened is
     /// not worth one. The base branch shows it in place of its Branch view,
@@ -103,17 +114,21 @@ impl Cagents {
     /// both the primary bound worktree and any open secondary inspector's Git
     /// worktree.
     pub(super) fn load_pending_history(&mut self) -> Task<Message> {
-        match self.sidebar_state.changes_tab() {
-            sidebar::ChangesTab::History => {}
-            sidebar::ChangesTab::Branch if self.workspace_shown() => {}
-            _ => return Task::none(),
-        }
+        let workspace_shown = self.workspace_shown();
+        let shown = |state: &SidebarState, source: &SourceControlModel| {
+            let asks = match state.changes_tab_for(&source.key) {
+                sidebar::ChangesTab::History => true,
+                sidebar::ChangesTab::Branch => workspace_shown,
+                sidebar::ChangesTab::Changes => false,
+            };
+            asks && state.shows_history(source)
+        };
         let mut tasks = Vec::new();
         if !self.active_folder_scope()
             && let Some(source) = self.sidebar_model.source_control.as_mut()
             && source.wants_history()
             && !source.history_requested()
-            && self.sidebar_state.shows_history(source)
+            && shown(&self.sidebar_state, source)
         {
             source.mark_history_requested();
             let key = source.key.clone();
@@ -132,7 +147,7 @@ impl Cagents {
                 !self.folder_scope(key)
                     && entry.model.wants_history()
                     && !entry.model.history_requested()
-                    && self.sidebar_state.shows_history(&entry.model)
+                    && shown(&self.sidebar_state, &entry.model)
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -462,6 +477,7 @@ impl Cagents {
         self.cancel_source_read();
         // This read begins after every change the watcher has reported.
         self.refresh_ui.source_reload.read_started();
+        self.refresh_ui.source_missed = false;
         self.refresh_ui.device_source_watch.read_started();
         let request = self.refresh_ui.source_generation;
         let cancellation = CancellationToken::default();
@@ -599,7 +615,7 @@ impl Cagents {
         if self.folder_scope(&key) {
             let expanded = self
                 .sidebar_state
-                .expanded_directory_paths()
+                .expanded_directory_paths_for(&key)
                 .map(|path| path.as_path().to_path_buf())
                 .collect::<Vec<_>>();
             let previous = self
@@ -607,10 +623,11 @@ impl Cagents {
                 .entries
                 .get(&key)
                 .and_then(|entry| entry.model.folder_listing().cloned());
+            let query = self.sidebar_state.files_query_for(&key).to_owned();
             return source_control_ui::folder_task(
                 key,
                 request,
-                self.sidebar_state.files_query().to_owned(),
+                query,
                 expanded,
                 remote,
                 previous,
@@ -630,7 +647,9 @@ impl Cagents {
             });
         }
         let worktree = key.canonical_path.clone();
-        let untracked_changes = self.sidebar_state.section_expanded(PanelSection::Untracked);
+        let untracked_changes = self
+            .sidebar_state
+            .section_expanded_for(&key, PanelSection::Untracked);
         let browse_files = self.worktree_shows_files(&key);
         let options = crate::repository::SnapshotOptions {
             untracked_changes,
@@ -652,7 +671,7 @@ impl Cagents {
         let (previous, previous_digest) = source_control_ui::kept_source(bound, tree);
         let expanded = self
             .sidebar_state
-            .expanded_directory_paths()
+            .expanded_directory_paths_for(&key)
             .cloned()
             .collect::<Vec<_>>();
         let key_for_read = key.clone();
@@ -1142,6 +1161,33 @@ impl Cagents {
             )
         })
         .chain(list)
+    }
+
+    /// Opens `key`'s Untracked section, which reads it, for the stash pressed
+    /// there to go on once nothing is left unshown.
+    pub(super) fn read_then_stash(&mut self, key: &ActiveWorktreeKey) -> Handled {
+        let opened = self.update_sidebar(SidebarAction::ToggleSection {
+            key: key.clone(),
+            section: PanelSection::Untracked,
+        });
+        if let Some(source) = self.source_control_model_mut(key) {
+            source.wait_to_stash();
+        }
+        opened
+    }
+
+    /// Goes on with the stash that waited for `key` to be read, unless the
+    /// read found untracked files, which nobody was shown yet.
+    pub(super) fn stash_after_read(&mut self, key: &ActiveWorktreeKey) -> Task<Message> {
+        if !self
+            .source_control_model_mut(key)
+            .is_some_and(SourceControlModel::stash_waited)
+        {
+            return Task::none();
+        }
+        match self.update_sidebar(SidebarAction::Stash { key: key.clone() }) {
+            ControlFlow::Break(task) | ControlFlow::Continue(task) => task,
+        }
     }
 
     /// Lists the stash of a worktree whose changes were just read. An agent

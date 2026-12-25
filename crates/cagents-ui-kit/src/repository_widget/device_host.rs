@@ -443,9 +443,8 @@ pub(super) fn resolve_basis(
                 }),
             }
         }
-        CommittedChoice::LastCommit => {
-            history(session, worktree, HistoryRevision::Head, None).map(|page| last_commit(&page))
-        }
+        CommittedChoice::LastCommit => history(session, worktree, HistoryRevision::Head, None)
+            .map(|page| last_commit(page.first())),
     }
 }
 
@@ -466,6 +465,23 @@ pub(super) fn history(
         }),
     )
     .and_then(RepositoryReply::into_history)
+}
+
+/// [`super::in_history`], asked of the device's Git. `None` as well when the
+/// device's cagents is from before the question.
+pub(super) fn in_history(
+    session: &mut dyn DeviceSession,
+    worktree: &Path,
+    oid: &Oid,
+) -> Result<Option<bool>, String> {
+    let request = RepositoryRequest::InHistory {
+        worktree: worktree.to_owned(),
+        commit: oid.clone(),
+    };
+    match session.repository(request) {
+        Err(error) if predates_request(&error) => Ok(None),
+        reply => reply?.into_in_history(),
+    }
 }
 
 /// [`super::has_commit`], asked of the device's Git.
