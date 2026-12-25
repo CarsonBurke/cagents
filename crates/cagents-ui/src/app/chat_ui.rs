@@ -48,9 +48,8 @@ pub(super) fn terminal_switch_progress_view() -> Element<'static, Message> {
 }
 
 pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for your projects to load";
-/// Why a Codex CLI running on its own in a terminal can't switch to chat, and
-/// what the person can do instead. The daemon gives the same reason when
-/// such a switch reaches it.
+/// Why a Codex CLI running on its own in a terminal can't switch to chat where
+/// the daemon is too old to end it, and what the person can do instead.
 pub(super) const CODEX_TERMINAL_KEEPS_CONVERSATION: &str = "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex and open the chat from Resume chat.";
 /// What a conversation's controls say while the shared workspace holds
 /// what they start or change back.
@@ -161,6 +160,7 @@ mod close_refusal;
 #[cfg(test)]
 pub(in crate::app) use close_refusal::{close_refusal_dismiss_id, close_refusal_end_id};
 mod closed_draft;
+mod codex_takeover;
 mod commands;
 pub(in crate::app) mod composer_box;
 use commands::ChosenModel;
@@ -278,6 +278,7 @@ pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
 mod view;
+pub(in crate::app) use view::{ModelCatalogs, resolve_model_label};
 pub(in crate::app) mod waiting_work;
 mod wakes;
 mod warm;
@@ -1259,6 +1260,9 @@ pub(super) struct State {
     /// workspace snapshot saves this stash across a restart.
     drafts: HashMap<CardId, String>,
     draft_attachments: HashMap<CardId, Vec<Attachment>>,
+    /// Older drafts that gave way to a later save, waiting to be offered in
+    /// the composer's prompt history when each card's runtime opens.
+    aside_drafts: HashMap<CardId, Vec<cagents_ui_composer::history::Prompt>>,
     /// Attachments a device didn't receive, of cards whose chat runtime has
     /// been dropped, until the next one opens. What they were made from is on
     /// this computer, so only this window can still send them.
@@ -1314,6 +1318,9 @@ pub(super) struct State {
     /// A card in this set has no chat runtime to hold the offer, because its
     /// start never produced one, so the failed card itself has to carry it.
     fresh_offers: HashSet<CardId>,
+    /// The terminals whose Codex the daemon is ending, for its conversation to
+    /// go on in chat, until it answers.
+    ending_codex: HashMap<CardId, TerminalId>,
     /// Capacity failures before a chat runtime exists (saved-pane hydration).
     capacity_offers: HashSet<CardId>,
     /// Starts refused as nonretryable before a runtime exists.
@@ -1423,6 +1430,7 @@ impl Default for State {
             hidden_returns: HashSet::new(),
             drafts: HashMap::new(),
             draft_attachments: HashMap::new(),
+            aside_drafts: HashMap::new(),
             unsent_attachments: HashMap::new(),
             kept_attachments: HashMap::new(),
             recovered_draft_selections: HashMap::new(),
@@ -1443,6 +1451,7 @@ impl Default for State {
             unsent_answers: Vec::new(),
             parked: HashMap::new(),
             fresh_offers: HashSet::new(),
+            ending_codex: HashMap::new(),
             capacity_offers: HashSet::new(),
             blocked_starts: HashMap::new(),
             held_ready: Vec::new(),
@@ -1525,6 +1534,7 @@ impl State {
             default_chats,
             peer_started,
             draft_models,
+            aside_drafts,
             held_for_start,
             held_for_update,
             held_until_saved,
@@ -1537,6 +1547,7 @@ impl State {
             confirmed_losses,
             parked,
             fresh_offers,
+            ending_codex,
             blocked_starts,
             agent_project_reopens,
             blocked_details,
@@ -1620,6 +1631,7 @@ impl State {
         default_chats.remove(&card);
         peer_started.remove(&card);
         draft_models.remove(&card);
+        aside_drafts.remove(&card);
         held_for_start.remove(&card);
         held_for_update.remove(&card);
         held_until_saved.remove(&card);
@@ -1632,6 +1644,7 @@ impl State {
         confirmed_losses.remove(&card);
         parked.remove(&card);
         fresh_offers.remove(&card);
+        ending_codex.remove(&card);
         blocked_starts.remove(&card);
         agent_project_reopens.remove(&card);
         blocked_details.remove(&card);
@@ -4567,6 +4580,8 @@ pub(super) struct Runtime {
     /// Where the conversation can go on while its account is out, as it was
     /// when the pane was last drawn.
     limit_ways: std::cell::RefCell<limit_wait::Ways>,
+    /// Cached model catalogs across providers, as last supplied to the pane.
+    pub(in crate::app) model_catalogs: std::cell::RefCell<Arc<view::ModelCatalogs>>,
     /// Whether the person was having the conversation continue on another
     /// account when the pane was last drawn, which sends nothing again.
     continuing: std::cell::Cell<bool>,
@@ -4707,6 +4722,9 @@ pub(super) struct Runtime {
     stopped_turn: Option<status::StoppedTurn>,
     /// The scheduled run whose details the inspector shows beneath its row.
     schedule_shown: Option<view::ScheduleStop>,
+    /// The commands left running that the reader pressed Stop for, and what
+    /// became of each.
+    task_stops: view::TaskStops,
     changes: changes::State,
     /// Joins the parts of a long message back into one before presentation.
     logical_prose: logical_prose::State,

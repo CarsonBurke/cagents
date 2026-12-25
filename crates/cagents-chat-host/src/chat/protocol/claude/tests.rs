@@ -9468,6 +9468,7 @@ fn history_subagent_sidecar_keeps_mid_turn_peer_queued_command() {
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().join("project");
     std::fs::create_dir(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
     let home = root.path().join("claude-home");
     let project: String = cwd
         .to_str()
@@ -11171,6 +11172,84 @@ fn a_background_command_runs_until_its_notification_settles_its_call() {
             Event::Item(Item { content: ItemContent::Delivery { kind: DeliveryKind::Notice, summary, body, .. }, .. })
                 if summary == heading && body == "cargo test"
         )), "the delivery keeps the original command once behind its outcome heading");
+    }
+}
+
+/// The frames of Claude Code 2.1.354 as it stops a command, whose summary is
+/// the command's description and no word of what it printed.
+#[test]
+fn a_stopped_command_is_not_given_its_description_as_output() {
+    let session = "b9c4e4ae-bdb0-4fb6-8b21-cbdb90f00004";
+    let mut lead = Lead::default();
+    for frame in [
+        json!({"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"toolu_one","name":"Bash","input":{"command":"echo start-one; sleep 601 & wait","description":"Serve one","run_in_background":true}}],"stop_reason":null},"parent_tool_use_id":null,"session_id":session,"uuid":"3d2b6fd0-fdbc-4bb3-ae29-9992999b76d9"}),
+        json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","task_type":"local_bash","description":"Serve one","start_time":1_798_161_778_805_i64}],"uuid":"77c66b6b-237f-414e-b6ec-58da6f12deda","session_id":session}),
+        json!({"type":"system","subtype":"task_started","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","tool_use_id":"toolu_one","description":"Serve one","is_backgrounded":true,"task_type":"local_bash","uuid":"4a8b62d1-1b11-4d66-8a33-be8c1b100aa1","session_id":session}),
+        json!({"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_one","type":"tool_result","content":"Command running in background with ID: bkrmx9jxn. Output is being written to: /tmp/tasks/bkrmx9jxn.output. You will be notified when it completes. To check interim output, use Read on that file path.","is_error":false}]},"parent_tool_use_id":null,"session_id":session,"uuid":"76b78fdb-d7ba-4492-bb7e-1b5d846204f2","tool_use_result":{"stdout":"","stderr":"","interrupted":false,"isImage":false,"noOutputExpected":false,"backgroundTaskId":"bkrmx9jxn"}}),
+        json!({"type":"system","subtype":"task_updated","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","patch":{"status":"killed","end_time":1_798_161_783_843_i64},"uuid":"b15addf5-6d11-4dfc-9740-9b66e30e463d","session_id":session}),
+        json!({"type":"system","subtype":"task_notification","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","tool_use_id":"toolu_one","status":"stopped","output_file":"/tmp/tasks/bkrmx9jxn.output","summary":"Serve one","duration_ms":5037,"uuid":"3304ca9c-f467-47eb-9cf0-d480ea8d6490","session_id":session}),
+        json!({"type":"system","subtype":"background_tasks_changed","tasks":[],"uuid":"95ec0962-0c46-4ae1-8666-c647b25c3b9e","session_id":session}),
+    ] {
+        lead.receive(frame);
+    }
+    let row = lead
+        .snapshot
+        .items
+        .iter()
+        .find(|item| item.id == "toolu_one");
+    assert!(
+        matches!(
+            &row.unwrap().content,
+            ItemContent::Command { status: ToolStatus::Stopped, exit_code: None, output, .. }
+                if output.is_empty()
+        ),
+        "{row:?}"
+    );
+}
+
+/// The task has a row of its own while the call that started it isn't known,
+/// whether or not that row's text is still held.
+#[test]
+fn a_stopped_tasks_own_row_is_not_given_its_description_as_output() {
+    let started = json!({"type":"system","subtype":"task_started","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","tool_use_id":"toolu_one","description":"Serve one","is_backgrounded":true,"task_type":"local_bash","uuid":"4a8b62d1-1b11-4d66-8a33-be8c1b100aa1"});
+    let stopped = |summary: &str| json!({"type":"system","subtype":"task_notification","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","tool_use_id":"toolu_one","status":"stopped","output_file":"/tmp/tasks/bkrmx9jxn.output","summary":summary,"duration_ms":5037,"uuid":"3304ca9c-f467-47eb-9cf0-d480ea8d6490"});
+    let told = "Background command \"Serve one\" was stopped";
+    for (summary, shown) in [("Serve one", ""), (told, told)] {
+        let mut adapter = Claude::default();
+        adapter.receive(started.clone()).unwrap();
+        let step = adapter.receive(stopped(summary)).unwrap();
+        let row = shown_command(&step, "claude-task:bkrmx9jxn");
+        assert!(
+            matches!(&row, Some((None, ItemContent::Command { status: ToolStatus::Stopped, output, .. })) if output == shown),
+            "{row:?}"
+        );
+
+        let mut adapter = Claude::default();
+        adapter.tool_bodies.exhaust_spill();
+        let mut long = started.clone();
+        long["description"] = json!(format!(
+            "npm run dev\n# {}",
+            "x".repeat(tool_bodies::RESIDENT_BYTES)
+        ));
+        adapter.receive(long).unwrap();
+        let step = adapter.receive(stopped(summary)).unwrap();
+        let detail = step.events.iter().find_map(|event| match event {
+            Event::ToolSettlement {
+                id,
+                status: ToolStatus::Stopped,
+                detail,
+                ..
+            } if id == "claude-task:bkrmx9jxn" => Some(detail),
+            _ => None,
+        });
+        assert!(
+            match detail {
+                Some(Some(chat::ToolSettlementDetail::Output(output))) => output == shown,
+                Some(None) => shown.is_empty(),
+                _ => false,
+            },
+            "{step:?}"
+        );
     }
 }
 
@@ -15824,6 +15903,10 @@ fn deleted_working_directory_keeps_exact_history_readable_without_a_provider() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "tests/fixtures/chat-composer-claude.sh requires bash 5+, which macOS does not ship by default"
+)]
 fn composer_fixture_persists_the_provider_history_used_after_restart() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join(".cagents-fixture-root"), "").unwrap();
@@ -18182,6 +18265,76 @@ fn a_turn_that_ends_before_its_command_says_which_command_goes_on() {
 
     lead.receive(background_level(json!([])));
     assert_eq!(says(&lead), (ActivityState::Idle, None));
+}
+
+/// Stopping one command names that task alone, and whoever asked hears what
+/// Claude Code says of it. The conversation reports no failure of its own.
+#[test]
+fn stopping_one_command_leaves_the_rest_running() {
+    let mut lead = Lead::default();
+    for (call, task, name) in [("serve", "bserve", "Serve"), ("log", "blog", "Follow")] {
+        lead.receive(json!({"type":"assistant","uuid":call,"message":{"id":call,"role":"assistant","content":[
+            {"type":"tool_use","id":call,"name":"Bash","input":{"command":name,"description":name,"run_in_background":true}}]}}));
+        lead.receive(json!({"type":"system","subtype":"task_started","uuid":task,"session_id":"00000000-0000-4000-8000-000000000001","task_id":task,
+            "tool_use_id":call,"task_type":"local_bash","description":name}));
+    }
+    lead.receive(background_level(json!([
+        {"task_id":"bserve","task_type":"local_bash","description":"Serve"},
+        {"task_id":"blog","task_type":"local_bash","description":"Follow"}
+    ])));
+    lead.receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"turn"}));
+    let listed = |lead: &Lead| {
+        let tasks = &lead.snapshot.left_running.listed;
+        tasks
+            .iter()
+            .map(|task| task.label.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&lead), ["Serve", "Follow"]);
+
+    for (answer, heard) in [
+        (
+            json!({"subtype":"error","error":"No task found"}),
+            Err("No task found".to_owned()),
+        ),
+        (json!({"subtype":"success"}), Ok(())),
+    ] {
+        let step = lead.adapter.stop_task("serve").unwrap();
+        assert_eq!(step.writes.len(), 1);
+        assert_eq!(step.writes[0]["type"], "control_request");
+        assert_eq!(
+            step.writes[0]["request"],
+            json!({"subtype":"stop_task","task_id":"bserve"})
+        );
+        let id = step.writes[0]["request_id"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            step.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Pending(request)) if request == id
+        ));
+        let mut response = answer;
+        response["request_id"] = json!(id);
+        let step = lead
+            .adapter
+            .receive(json!({"type":"control_response","response":response}))
+            .unwrap();
+        lead.snapshot.apply(step.events);
+        let Some(PromptAcknowledgement::Settled { request, result }) = step.prompt_acknowledgement
+        else {
+            panic!("whoever asked hears how it went");
+        };
+        assert_eq!((request, result), (id, heard));
+        assert_eq!(lead.snapshot.error, None);
+        assert_eq!(listed(&lead), ["Serve", "Follow"], "only the level says so");
+    }
+
+    lead.receive(background_level(
+        json!([{"task_id":"blog","task_type":"local_bash","description":"Follow"}]),
+    ));
+    assert_eq!(listed(&lead), ["Follow"]);
+    assert_eq!(
+        lead.adapter.stop_task("serve").err().as_deref(),
+        Some(chat::TASK_NOT_RUNNING)
+    );
 }
 
 /// A subagent that ended its turn while its command runs leaves the

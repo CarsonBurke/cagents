@@ -617,6 +617,7 @@ impl Cagents {
             MutationKind::Stash => Some("Stashed your changes"),
             MutationKind::RestoreStash => Some("Restored the stash"),
             MutationKind::DropStash => Some("Deleted the stash"),
+            MutationKind::AddToGitignore => Some("Added to .gitignore"),
             // Git may have stopped again at a later step.
             MutationKind::Continue => Some("Continued past that step"),
             MutationKind::Skip => Some("Skipped that step"),
@@ -665,7 +666,8 @@ impl Cagents {
             | MutationKind::Skip
             | MutationKind::Stash
             | MutationKind::RestoreStash
-            | MutationKind::DropStash => None,
+            | MutationKind::DropStash
+            | MutationKind::AddToGitignore => None,
         };
         self.source_control_mutations.remove(&key.canonical_path);
         if committed && let Some(revision) = mutation.commit_revision {
@@ -2166,6 +2168,43 @@ mod tests {
         sources.entries.get_mut(&key_b).unwrap().dirty = true;
         let (_, needs_reload) = sources.take_model(&key_b).expect("promoted");
         assert!(needs_reload);
+    }
+
+    /// The fold is one for the window, so what a worktree in another pane
+    /// lists has to follow it too.
+    #[test]
+    fn folding_untracked_rereads_every_worktree_shown() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        let (bound, other) = (
+            sidebar::test_support::main_key(),
+            sidebar::test_support::fix_key(),
+        );
+        assert!(app.source_control_is_bound(&bound));
+        let read = app.inspector_sources.next_generation();
+        app.inspector_sources.entries.insert(
+            other.clone(),
+            SecondarySource {
+                model: SourceControlModel::ready(other.clone(), &snapshot()),
+                generation: read,
+                cancel: None,
+                dirty: false,
+                read_for: None,
+            },
+        );
+        for pressed in [bound, other.clone()] {
+            let before = (
+                app.refresh_ui.source_generation,
+                app.inspector_sources.entries[&other].generation,
+            );
+            drop(app.update_sidebar(SidebarAction::ToggleSection {
+                key: pressed,
+                section: PanelSection::Untracked,
+            }));
+            assert_ne!(app.refresh_ui.source_generation, before.0);
+            assert_ne!(app.inspector_sources.entries[&other].generation, before.1);
+        }
     }
 
     /// Demoting a model into an open secondary inspector keeps its in-flight

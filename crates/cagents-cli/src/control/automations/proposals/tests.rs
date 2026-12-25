@@ -81,6 +81,7 @@ fn proposal(state: ProposalState) -> Proposal {
         }),
         visibility: Some(Visibility::Headfull),
         builtin: None,
+        command: None,
     };
     Proposal {
         id: Uuid::from_u128(1),

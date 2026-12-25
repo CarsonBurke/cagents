@@ -537,3 +537,215 @@ fn what_keeps_a_version_away_is_told_to_those_who_wait_for_it() {
     // It runs already.
     assert_eq!(shown(Some("0.2.20"), Preparing::OFFLINE), (false, false));
 }
+
+#[test]
+fn a_second_update_during_trial_asks_supervisor_to_keep_now() {
+    let mut world = World::new().goes_on_as(1);
+    world.supervisor().healthy();
+    world.network.press("0.2.22", true, false).unwrap();
+    let shown = world.step();
+    assert_eq!(shown.here.updating, some("0.2.22"));
+    assert!(
+        world.supervisor().keep_requested(),
+        "a wanted newer version during trial must request keep_now instead of stalling 60s"
+    );
+
+    // Once keep finishes and selects 0.2.21, wait_until_selected wakes and proceeds.
+    let install = world.network.install.clone();
+    let tree = world.trees[1].clone();
+    let handle = world.network.handle.clone();
+    let host = Arc::clone(&world.host);
+    let network = Arc::new(Mutex::new(world.network));
+    let selector = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        let lock = install.lock().unwrap();
+        install.keep(&lock, &tree).unwrap();
+        handle.changed().notify();
+    });
+    let selected = wait_until_selected(&host, &network, &host_handle(&network), &|| false);
+    selector.join().unwrap();
+    assert_eq!(selected, Ok(true));
+}
+
+fn host_handle(network: &Mutex<Network>) -> Handle {
+    lock(network).handle.clone()
+}
+
+#[test]
+fn board_is_seeded_before_clients_are_admitted() {
+    let mut world = World::new().goes_on_as(1);
+    world.network.seed_board(&world.host);
+    let mut shown = Status::default();
+    world
+        .host
+        .services()
+        .update_board()
+        .change(|status| shown = status.clone());
+    // While on trial and not yet healthy, arrived() must wait rather than
+    // reporting success from an uninitialized board.
+    assert_eq!(shown.here.running, "0.2.21");
+    assert_eq!(shown.here.updating, some("0.2.21"));
+    assert_eq!(shown.here.back, some("0.2.20"));
+    assert_eq!(shown.arrived("0.2.21"), None);
+
+    // A press for the running version while it is still proving follows it.
+    let network = Arc::new(Mutex::new(world.network));
+    let answer = go_to(&world.host, &network, Some("0.2.21"), false, || false);
+    assert_eq!(answer, Ok(some("0.2.21")));
+    world.host.services().supervisor().healthy();
+    let answer = go_to(&world.host, &network, Some("0.2.21"), false, || false);
+    assert_eq!(answer, Ok(None));
+}
+
+#[test]
+fn board_seed_publishes_rollback_read_only_and_step_persists_without_duplicate() {
+    let mut world = World::new();
+    world.network.press("0.2.21", false, false).unwrap();
+    let bad = world.trees[1].program("cagentsd");
+    world.supervisor().replace(bad).unwrap();
+    world.supervisor().fails("it ended (signal: 11)");
+    // Hold the install lock to prove seed_board neither locks nor writes disk.
+    let held = world.network.install.lock().unwrap();
+    world.network.seed_board(&world.host);
+    drop(held);
+    assert!(world.state().failed.is_empty());
+    assert_eq!(
+        world.state().wanted.as_ref().map(|w| w.version.as_str()),
+        Some("0.2.21")
+    );
+    let mut shown = Status::default();
+    world
+        .host
+        .services()
+        .update_board()
+        .change(|status| shown = status.clone());
+    assert_eq!(shown.here.updating, None);
+    assert_eq!(
+        shown.here.went_back.as_ref().map(|it| it.version.as_str()),
+        Some("0.2.21")
+    );
+    assert!(matches!(shown.arrived("0.2.21"), Some(Err(_))));
+
+    // A window dismisses the notice before the background thread runs step().
+    world.host.services().update_board().change(|status| {
+        status.seen("0.2.21");
+    });
+    let after = world.step();
+    assert_eq!(world.state().wanted, None);
+    assert_eq!(world.state().failed[0].version, "0.2.21");
+    assert_eq!(
+        after.here.went_back, None,
+        "step must persist rollback without re-emitting a dismissed notice"
+    );
+}
+
+#[test]
+fn newest_keeps_an_ongoing_try_out_instead_of_resetting_it() {
+    let trying = Preparing {
+        state: Preparing::TRYING.into(),
+        version: some("0.2.21"),
+        ..Preparing::default()
+    };
+    let handle = Handle::preparing_for_test(trying.clone());
+    assert_eq!(newest(&handle, None), Ok(some("0.2.21")));
+    assert_eq!(handle.preparing(), Some(trying));
+}
+
+#[test]
+fn repeated_automatic_switch_attempts_across_restarts_stop_and_report_went_back() {
+    let mut world = World::new();
+    let lock = world.network.install.lock().unwrap();
+    world
+        .network
+        .install
+        .set_next(&lock, Some(&world.trees[1]))
+        .unwrap();
+    drop(lock);
+    world.network.press("0.2.21", false, false).unwrap();
+
+    // Simulate three separate daemon runs each trying to switch and losing the
+    // supervisor/process before `unfit` is ever recorded.
+    for attempt in 1..=MAX_SWITCH_TRIES {
+        world.network.counted_try = None;
+        let status = world.step();
+        assert_eq!(status.here.updating, some("0.2.21"), "attempt {attempt}");
+        assert_eq!(world.state().wanted.as_ref().unwrap().tries, attempt);
+        assert!(world.supervisor().wanted().is_some());
+        world.supervisor().is_put_off();
+    }
+
+    // Fourth restart sees the persisted cap, stops retrying, refuses permanently,
+    // clears wanted, and tells the person why.
+    world.network.counted_try = None;
+    let status = world.step();
+    assert_eq!(world.supervisor().wanted(), None);
+    assert_eq!(world.state().wanted, None);
+    assert_eq!(world.state().failed.len(), 1);
+    assert_eq!(world.state().failed[0].version, "0.2.21");
+    assert_eq!(world.state().failed[0].retry, None);
+    assert_eq!(
+        status.here.went_back,
+        Some(WentBack {
+            version: "0.2.21".into(),
+            reason: TOO_MANY_TRIES.into(),
+        })
+    );
+
+    // Pressing again resets tries so a person can explicitly retry.
+    let lock = world.network.install.lock().unwrap();
+    world
+        .network
+        .install
+        .set_next(&lock, Some(&world.trees[1]))
+        .unwrap();
+    drop(lock);
+    world.network.press("0.2.21", false, false).unwrap();
+    let status = world.step();
+    assert_eq!(status.here.updating, some("0.2.21"));
+    assert_eq!(world.state().wanted.as_ref().unwrap().tries, 1);
+}
+
+#[test]
+fn put_off_retries_in_the_same_daemon_do_not_exhaust_the_try_cap() {
+    let mut world = World::new();
+    let lock = world.network.install.lock().unwrap();
+    world
+        .network
+        .install
+        .set_next(&lock, Some(&world.trees[1]))
+        .unwrap();
+    drop(lock);
+    world.network.press("0.2.21", false, false).unwrap();
+
+    for round in 0..6 {
+        let status = world.step();
+        assert_eq!(status.here.updating, some("0.2.21"), "round {round}");
+        assert_eq!(world.state().wanted.as_ref().unwrap().tries, 1);
+        assert!(world.supervisor().wanted().is_some());
+        world.supervisor().is_put_off();
+    }
+    assert!(world.state().failed.is_empty());
+
+    // An excused replacement put off in the same daemon also does not spend a
+    // second try when go_on retries it.
+    world.network.counted_try = None;
+    let lock = world.network.install.lock().unwrap();
+    world
+        .network
+        .install
+        .update_state(&lock, |state| {
+            state.wanted.as_mut().unwrap().tries = MAX_SWITCH_TRIES;
+        })
+        .unwrap();
+    drop(lock);
+    world
+        .supervisor()
+        .is_excused_for_test(world.trees[1].program("cagentsd"));
+    let status = world.step();
+    assert_eq!(status.here.updating, some("0.2.21"));
+    assert_eq!(
+        world.state().wanted.as_ref().unwrap().tries,
+        MAX_SWITCH_TRIES
+    );
+    assert!(world.state().failed.is_empty());
+}

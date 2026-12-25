@@ -13,6 +13,7 @@
 
 use super::{
     agent_execution::continuation,
+    client::any_version,
     delivery::{InHand, Outbound},
     state::{HostState, SharedHost},
     taking_up::is_here,
@@ -23,6 +24,7 @@ use crate::{
         holder_registry::{self, Kind, holding_process},
         supervision::SERVICE,
     },
+    install::Install,
     instance::AdmissionFence,
     model::{HostSessionProof, TerminalId},
     supervisor::{Expected, LetGo, Line, Note, Unwell},
@@ -220,7 +222,7 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
 
     // Before they hear the last word, after which they leave.
     let connected = host.client_standing().connected_pids();
-    let (deliveries, terminals, chats, mut sessions, ending) = {
+    let (deliveries, terminals, chats, retiring, mut sessions, ending) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let deliveries: Vec<_> = state.clients.values().cloned().collect();
         let terminals: Vec<TerminalHandle> = state
@@ -230,10 +232,21 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
             .filter(|handle| !handle.is_completed())
             .collect();
         let chats: Vec<_> = state.chats.values().map(|chat| chat.handle()).collect();
+        let retiring: Vec<_> = state.retiring_providers.values().cloned().collect();
         let sessions = held_sessions(&state);
-        (deliveries, terminals, chats, sessions, ending_chats(&state))
+        (
+            deliveries,
+            terminals,
+            chats,
+            retiring,
+            sessions,
+            ending_chats(&state),
+        )
     };
     let modes = (!ending.is_empty()).then(|| save_modes(host, ending));
+    for retirement in &retiring {
+        retirement.wake();
+    }
     for delivery in &deliveries {
         delivery.part(host.proof());
     }
@@ -420,7 +433,14 @@ pub(super) fn watch_health(
             };
             let took_ms = waiting.started.elapsed().as_millis() as u64;
             match health {
-                Health::Unwell(_) if in_doubt => line.excuse(),
+                Health::Unwell(_) if in_doubt => {
+                    if allow_excuse(&line) {
+                        line.excuse();
+                    } else {
+                        tracing::warn!("doubted version reached the automatic retry limit");
+                        line.blame();
+                    }
+                }
                 _ if in_doubt => line.blame(),
                 Health::Unwell(unwell) => {
                     tracing::error!(why = %unwell.why, took_ms, "this version doesn't do");
@@ -433,6 +453,45 @@ pub(super) fn watch_health(
             }
         })
         .map(drop)
+}
+
+/// Records an automatic retry from `in_doubt` against the persisted try budget,
+/// returning `false` when the doubted version has already exhausted its tries.
+fn allow_excuse(line: &Line) -> bool {
+    let Some(program) = line.doubted_program() else {
+        return true;
+    };
+    let Ok((install, _)) = Install::of_running() else {
+        return true;
+    };
+    let Some(root) = any_version::tree_of(program) else {
+        return true;
+    };
+    let Some(name) = root.file_name().and_then(|name| name.to_str()) else {
+        return true;
+    };
+    let Ok(tree) = install.tree(name) else {
+        return true;
+    };
+    if tree.root() != root {
+        return true;
+    }
+    let seen_tries = install
+        .state()
+        .wanted
+        .as_ref()
+        .filter(|wanted| !crate::install::network::later(&wanted.version, tree.version()))
+        .map(|wanted| wanted.tries);
+    if seen_tries.is_some_and(|tries| tries >= super::network::MAX_SWITCH_TRIES) {
+        return false;
+    }
+    if seen_tries.is_some()
+        && let Ok(lock) = install.lock()
+        && let Ok(false) = install.count_try(&lock, &tree, super::network::MAX_SWITCH_TRIES, None)
+    {
+        return false;
+    }
+    true
 }
 
 /// The sessions that go on in processes of their own, whoever had them.

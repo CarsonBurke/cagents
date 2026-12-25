@@ -735,6 +735,81 @@ fn a_channels_panes_that_read_the_same_are_one_session() {
     assert_eq!(listed[0].state, AgentState::Agent(Standing::Working));
     assert_eq!((listed[1].lead, listed[1].panes), (apart.card, 1));
     assert_eq!((listed[3].lead, listed[3].panes), (alone.card, 1));
+    // Different providers sharing one channel title stay distinct sessions so
+    // neither provider is hidden behind the other's count.
+    let mut codex = in_channel(
+        pane(
+            "Fix the login race",
+            AgentState::Agent(Standing::Working),
+            5,
+        ),
+        login,
+    );
+    codex.provider = Some(Provider::Codex);
+    let mixed = sessions(&[second.clone(), codex.clone()]);
+    assert_eq!(mixed.len(), 2);
+    assert_eq!(
+        mixed
+            .iter()
+            .map(|session| (session.provider, session.panes))
+            .collect::<Vec<_>>(),
+        [(Some(Provider::Claude), 1), (Some(Provider::Codex), 1)]
+    );
+}
+
+#[test]
+fn active_session_chips_keep_their_provider_mark_and_name() {
+    use cosmic::iced::advanced::{layout, widget::Tree};
+
+    let projects = vec![project("atlas", vec![worktree("/src/atlas", "main", 0)])];
+    let row = (projects[0].id, projects[0].worktrees[0].id);
+    let mut working = pane("Fix auth", AgentState::Agent(Standing::Working), 0);
+    working.provider = Some(Provider::Codex);
+    let mut idle = pane("Fix auth", AgentState::Agent(Standing::Idle), 1);
+    idle.provider = Some(Provider::Codex);
+    let mut state = State::default();
+    state.set_agents(Agents::from([(row, vec![working, idle])]));
+    let view = View {
+        state: &state,
+        projects: &projects,
+        editors: &[],
+        device: None,
+        current: None,
+        focused: true,
+        modal_open: false,
+        shortcuts: &crate::settings::KeyboardShortcuts::default(),
+    };
+    let listed = &state.sessions[&row];
+    assert_eq!(listed.len(), 2);
+    fn max_row_children(node: &layout::Node) -> usize {
+        let own = node.children().len();
+        node.children()
+            .iter()
+            .map(max_row_children)
+            .fold(own, usize::max)
+    }
+    let chip_children = |session: &Session| {
+        let mut element = view.session(session);
+        let mut tree = Tree::new(element.as_widget());
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(300.0, 40.0));
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        max_row_children(&node)
+    };
+    assert_eq!(
+        (chip_children(&listed[0]), chip_children(&listed[1])),
+        (3, 2),
+        "working session chip should keep provider icon beside status mark"
+    );
+    let spoken = names(view.worktree(&projects[0], &projects[0].worktrees[0]));
+    assert!(
+        spoken
+            .iter()
+            .any(|name| name == "Go to Fix auth, Codex, working"),
+        "{spoken:?}"
+    );
 }
 
 /// A pane renamed in a projection that moved only titles is listed under
@@ -827,7 +902,9 @@ fn showing_all_of_a_checkouts_sessions_lists_every_one_and_folds_again() {
     );
     // In tab order, as none is in a channel or was used.
     assert!(
-        folded.iter().any(|n| n == "Go to session 0, idle"),
+        folded
+            .iter()
+            .any(|n| n == "Go to session 0, Claude Code, idle"),
         "{folded:?}"
     );
 

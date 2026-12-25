@@ -510,8 +510,9 @@ impl Registry {
 
     /// Whether `run`, the next one its agent is to be sent, has an agent
     /// slot. One that waits for a slot takes a free one, for itself and what
-    /// waits behind it.
-    pub(crate) fn take_agent_slot(&mut self, run: RunId) -> Result<bool, String> {
+    /// waits behind it, or starts past the limit while someone waits for its
+    /// agent to answer a question.
+    pub(crate) fn take_agent_slot(&mut self, run: RunId, now_ms: u64) -> Result<bool, String> {
         let slots = self.concurrency();
         let tx = self
             .db
@@ -520,24 +521,26 @@ impl Registry {
         if !run_waits_for_slot(&tx, run)? {
             return Ok(true);
         }
-        let origin_json: String = tx
+        let (agent_id, origin_json): (String, String) = tx
             .query_row(
-                "SELECT origin FROM agent_runs WHERE id = ?1",
+                "SELECT agent, origin FROM agent_runs WHERE id = ?1",
                 [run.to_string()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(|error| error.to_string())?;
-        if concurrency_refusal(&tx, &decode(&origin_json)?, slots)?.is_some() {
+        let agent: AgentId = agent_id.parse().map_err(|_| "Invalid stored agent ID")?;
+        if concurrency_refusal(&tx, &decode(&origin_json)?, slots)?.is_some()
+            && !mailbox::agent_is_awaited(&tx, agent, now_ms)?
+        {
             return Ok(false);
         }
         tx.execute(
             &format!(
                 "UPDATE agent_runs AS r SET record = json_set(record, '$.result.diagnostic', NULL)
-                 WHERE r.agent = (SELECT agent FROM agent_runs WHERE id = ?1)
-                   AND {}",
+                 WHERE r.agent = ?1 AND {}",
                 awaits_slot()
             ),
-            [run.to_string()],
+            [agent_id],
         )
         .map_err(|error| error.to_string())?;
         tx.execute(

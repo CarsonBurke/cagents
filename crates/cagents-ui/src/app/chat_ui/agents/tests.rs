@@ -715,11 +715,15 @@ fn a_row_names_its_model_only_where_it_differs() {
         );
     }
     assert_eq!(
-        runtime.other_model(with_model(Some("claude-haiku-4-5")).model.as_deref()),
+        runtime
+            .other_model(with_model(Some("claude-haiku-4-5")).model.as_deref())
+            .as_deref(),
         Some("Haiku 4.5")
     );
     assert_eq!(
-        runtime.other_model(with_model(Some("sonnet")).model.as_deref()),
+        runtime
+            .other_model(with_model(Some("sonnet")).model.as_deref())
+            .as_deref(),
         Some("sonnet")
     );
 }
@@ -1103,6 +1107,111 @@ fn started_agents_join_the_groups_and_open_their_own_panes() {
         .find(|(id, _)| *id == started_control(done))
         .expect("a closed agent's row is still listed");
     assert_eq!(name, "Done · Finished · closed");
+}
+
+/// Agents started through cagents can be any provider's, so once the list
+/// holds one every row shows its provider's mark, and one of another provider
+/// than the conversation's names it in words too. A list of only the
+/// conversation's own subagents, which are all its provider's, shows none.
+#[test]
+fn rows_show_whose_each_agent_is_once_the_list_holds_started_agents() {
+    use crate::agent::Provider;
+    use crate::agent_execution::State;
+    let (mut runtime, _handle) =
+        runtime_with(vec![active(child("sub", Running, false), 2_000, 2_500)]);
+    assert!(!runtime.marks_providers());
+    // The conversation's own model, which an agent of its provider needn't
+    // name, and one of another provider's by the same name must.
+    Arc::make_mut(&mut runtime.snapshot).selected_model = Some("shared-model".into());
+    let own = runtime.session.launch.provider;
+    let mut same = started("Same", State::Running, false, 3_000, None);
+    same.provider = own;
+    same.model = Some("shared-model".into());
+    let other = Provider::ALL
+        .into_iter()
+        .find(|provider| *provider != own)
+        .unwrap();
+    let mut elsewhere = started("Elsewhere", State::Running, false, 1_000, None);
+    elsewhere.provider = other;
+    elsewhere.model = Some("shared-model".into());
+    let mut by_default = started("Default", State::Running, false, 500, None);
+    by_default.provider = other;
+    with_started(&mut runtime, vec![same, elsewhere, by_default]);
+    assert!(runtime.marks_providers());
+    let rows = row_names(&runtime);
+    let names: Vec<_> = runtime
+        .activity
+        .children
+        .iter()
+        .map(|child| {
+            rows.iter()
+                .find(|(id, _)| *id == started_control(child))
+                .map(|(_, name)| name.as_str())
+                .unwrap()
+        })
+        .collect();
+    let label = other.label();
+    assert_eq!(
+        names,
+        [
+            "Same · Running, opens its pane".to_owned(),
+            format!("Elsewhere · Running · {label} · shared-model, opens its pane"),
+            format!("Default · Running · {label}, opens its pane"),
+        ]
+    );
+}
+
+#[test]
+fn rows_and_tooltips_name_models_in_human_words_across_providers() {
+    use crate::agent::Provider;
+    use crate::agent_execution::State;
+    use std::collections::BTreeMap;
+
+    let mut sub = child("sub", Running, false);
+    sub.model = Some("claude-haiku-4-5-20251001".into());
+    let (mut runtime, _handle) = runtime_with(vec![active(sub, 2_000, 2_500)]);
+    Arc::make_mut(&mut runtime.snapshot).models = vec![chat::Model {
+        id: "haiku".into(),
+        label: "Haiku 4.5".into(),
+        reasoning: Vec::new(),
+    }];
+    let mut catalogs = BTreeMap::new();
+    catalogs.insert(
+        Provider::Antigravity,
+        vec![chat::Model {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            reasoning: vec!["low".into(), "high".into(), "xhigh".into()],
+        }],
+    );
+    runtime
+        .model_catalogs
+        .replace(Arc::new(view::ModelCatalogs::new(1, catalogs)));
+
+    let mut neon = started("neon2", State::Running, false, 3_000, None);
+    neon.provider = Provider::Antigravity;
+    neon.model = Some("gemini-4-neon-xhigh".into());
+    with_started(&mut runtime, vec![neon]);
+
+    let rows = row_names(&runtime);
+    let neon_row = rows
+        .iter()
+        .find(|(id, _)| *id == started_control(&runtime.activity.children[0]))
+        .map(|(_, name)| name.as_str())
+        .unwrap();
+    assert_eq!(
+        neon_row,
+        "neon2 · Running · Antigravity · Gemini 4 Neon · Extra high, opens its pane"
+    );
+    let sub_description = runtime.child_description(&runtime.snapshot.subagents[0], "sub");
+    assert!(
+        sub_description.contains("Model: Haiku 4.5"),
+        "{sub_description}"
+    );
+    assert!(
+        !sub_description.contains("claude-haiku-4-5-20251001"),
+        "{sub_description}"
+    );
 }
 
 /// The row of a closed agent whose chat this window closed can be pressed,

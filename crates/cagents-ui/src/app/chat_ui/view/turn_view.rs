@@ -906,6 +906,7 @@ impl Runtime {
             // The client replaces its map whenever it learns an address, and a
             // new handle brings its own.
             std::sync::Arc::as_ptr(&self.agent_addresses).hash(&mut hasher);
+            self.model_catalogs.borrow().version().hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -1848,7 +1849,9 @@ impl Runtime {
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
                 } else if let Some(kind) = self.followups_wait_for_access(&self.snapshot) {
-                    if kind == chat::failure::FailureKind::NoAllowance {
+                    if !self.access_wait_recovers_automatically(kind) {
+                        QueueTiming::Held
+                    } else if kind == chat::failure::FailureKind::NoAllowance {
                         QueueTiming::WithUsage
                     } else {
                         QueueTiming::WithSignIn

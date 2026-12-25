@@ -8,12 +8,15 @@ seeded SIGKILLs to the private daemon, restarts it as the CLI or app would,
 and verifies external crash-only invariants.
 """
 
+from __future__ import annotations
+
 import sys
 
 sys.dont_write_bytecode = True
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import fcntl
 import json
 import math
@@ -63,7 +66,7 @@ SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
 LINE_RE = re.compile(r"^(T\d+)-LINE-(\d{6})$")
 OSC_SIZE_RE = re.compile(r"\x1b\]7717;cagents-size=\d+x\d+\x07")
 LOST_OUTPUT_MARKER = "Earlier terminal output was not kept when cagents restarted."
-UNIX_PATH_LIMIT = 107
+UNIX_PATH_LIMIT = 103 if sys.platform == "darwin" else 107
 KNOWN_TRANSIENT_HELPER_FLAGS = (
     "--cagents-terminal-root",
     "--cagents-probe-launcher",
@@ -101,6 +104,8 @@ PROFILES = {
     },
 }
 
+# Without work for this long, a chat's provider may end (`UNKNOWN_CACHE_IDLE` in the service).
+IDLE_PROVIDER_MS = 30 * 60 * 1000
 PROVIDER_ORDER = ("claude", "codex", "agy", "muse")
 
 
@@ -143,6 +148,40 @@ def validate_instance_name(name):
     return name
 
 
+def is_darwin():
+    """Return True when running on macOS (checked dynamically for unit tests)."""
+    return sys.platform == "darwin"
+
+
+def unix_path_limit():
+    return 103 if is_darwin() else 107
+
+
+def default_temp_dir():
+    return "/private/tmp" if is_darwin() else "/var/tmp"
+
+
+def make_private_root(prefix="tr"):
+    """Create a fresh private root short enough for Unix sockets on this OS."""
+    if not is_darwin():
+        return tempfile.mkdtemp(prefix=prefix, dir="/var/tmp")
+    # macOS sun_path is 103 bytes and /private/tmp/ is 13 bytes; a 1-char prefix
+    # plus 4 base36 chars yields an 18-byte root so cagents-development-<instance>
+    # native-holder sockets stay within 103 bytes.
+    alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+    short_prefix = prefix[:1] or "t"
+    base = Path("/private/tmp")
+    for _ in range(1000):
+        suffix = "".join(secrets.choice(alphabet) for _ in range(4))
+        candidate = base / f"{short_prefix}{suffix}"
+        try:
+            os.mkdir(candidate, 0o700)
+            return str(candidate)
+        except FileExistsError:
+            continue
+    raise RuntimeError("could not allocate a unique short root under /private/tmp")
+
+
 def validate_root_path(root, instance, *, real_home=None):
     """Validate that root is private, safe, outside Git, and short enough for sockets."""
     raw = Path(root)
@@ -159,16 +198,22 @@ def validate_root_path(root, instance, *, real_home=None):
         and (resolved.is_relative_to(home_real) or home_real.is_relative_to(resolved))
     ):
         raise ValueError("root must not overlap the real HOME")
-    allowed_prefixes = ("/var/tmp/", "/tmp/", "/dev/shm/")
+    if is_darwin():
+        allowed_prefixes = ("/private/tmp/", "/private/var/tmp/", "/var/tmp/", "/tmp/")
+        allowed_desc = "/private/tmp, /private/var/tmp, /var/tmp or /tmp"
+    else:
+        allowed_prefixes = ("/var/tmp/", "/tmp/", "/dev/shm/")
+        allowed_desc = "/var/tmp, /tmp or /dev/shm"
     if not any(text.startswith(prefix) for prefix in allowed_prefixes):
-        raise ValueError(f"root must be under /var/tmp, /tmp or /dev/shm: {text}")
+        raise ValueError(f"root must be under {allowed_desc}: {text}")
     if git_ancestry.enclosing_checkout(resolved) is not None:
         raise ValueError(f"root must be outside any Git checkout: {text}")
     # Longest Unix socket path: <root>/rt/cagents-development-<instance>/native-holders/<uuid>
+    limit = unix_path_limit()
     longest = len(f"{text}/rt/cagents-development-{instance}/native-holders/") + 36
-    if longest > UNIX_PATH_LIMIT:
+    if longest > limit:
         raise ValueError(
-            f"root path too long for Unix sockets ({longest} > {UNIX_PATH_LIMIT} bytes): {text}"
+            f"root path too long for Unix sockets ({longest} > {limit} bytes): {text}"
         )
     return resolved
 
@@ -402,6 +447,16 @@ def is_transient_prelaunch_child(agent_obj, run_obj, ever_bound):
     return str(run_obj.get("state", "")).lower() in ("accepted", "running")
 
 
+def is_at_rest(agent_obj, run_obj, now_ms):
+    """Return True when an open agent had nothing to do for so long that its provider may have ended.
+
+    Its conversation is all there, but `sessions`, which lists what runs, leaves it out."""
+    if not isinstance(agent_obj, dict) or agent_obj.get("closed") or agent_obj.get("session") is None:
+        return False
+    finished = run_obj.get("finished_ms") if isinstance(run_obj, dict) else None
+    return finished is not None and now_ms - finished >= IDLE_PROVIDER_MS
+
+
 def is_codex_durable(chat_session):
     """Return True when a Codex chat session has established NativeContinuity::Durable."""
     if not isinstance(chat_session, dict):
@@ -633,7 +688,7 @@ def verify_kill_at_receipt(receipt_path, arm_path, expected_instant, expected_pi
 
 
 # ---------------------------------------------------------------------------
-# Fake Provider Hook (`_work` subcommand invoked by chat-composer-claude.sh)
+# Fake Provider Hooks (`_work` and `_steer` invoked by chat-composer-claude.sh)
 # ---------------------------------------------------------------------------
 
 
@@ -693,7 +748,7 @@ def find_marked_root(path):
 
 
 def _run_cagents_no_start_retry(args, *, deadline_sec=60.0):
-    """Run a cagents CLI call inside _work with --no-start, retrying across daemon restarts."""
+    """Run a cagents CLI call inside _work/_steer with --no-start, retrying across daemon restarts."""
     deadline = time.monotonic() + deadline_sec
     last_rc = 1
     last_out = ""
@@ -703,6 +758,7 @@ def _run_cagents_no_start_retry(args, *, deadline_sec=60.0):
         try:
             res = subprocess.run(
                 ["cagents", "--json", "--no-start", *args],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=remaining,
@@ -783,7 +839,9 @@ def run_provider_work(history, turn_str, step_str):
     mail_token = opts.get("mail-token")
     approve_kind = opts.get("approve")
     spawn_child_name = opts.get("spawn-child")
+    send_child_name = opts.get("send-child")
     child_token = opts.get("child-token")
+    arm_fault = opts.get("arm-fault")
     cron_create_token = opts.get("cron-create")
     chosen_mode = opts.get("mode")
 
@@ -1015,6 +1073,91 @@ def run_provider_work(history, turn_str, step_str):
         print(json.dumps({"_sleep": sleep_sec}))
         return 0
 
+    if step == 1 and send_child_name and child_token:
+        child_prompt = f"Owner follow-up [torture-prompt: {child_token} steps=1 sleep=0.25]"
+        if arm_fault:
+            arm_file = Path(os.environ["HOME"]) / ".cagents-torture-kill-arm"
+            with atomic_fixture_write("HOME", arm_file) as stream:
+                stream.write(f"{arm_fault}\n")
+            try:
+                res = subprocess.run(
+                    [
+                        "cagents",
+                        "--json",
+                        "--no-start",
+                        "agent",
+                        "send",
+                        send_child_name,
+                        "--idempotency-key",
+                        f"ik-{child_token}",
+                        child_prompt,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                )
+                rc, stdout_s, stderr_s = res.returncode, res.stdout, res.stderr
+            except subprocess.TimeoutExpired as exc:
+                rc, stdout_s, stderr_s = 124, "", f"timeout after {exc.timeout}s"
+        else:
+            rc, stdout_s, stderr_s = _run_cagents_no_start_retry([
+                "agent",
+                "send",
+                send_child_name,
+                "--idempotency-key",
+                f"ik-{child_token}",
+                child_prompt,
+            ])
+        child_run_id = None
+        if rc == 0 and stdout_s.strip():
+            try:
+                parsed_send = json.loads(stdout_s)
+                child_run_id = (parsed_send.get("data") or {}).get("run", {}).get("id")
+            except json.JSONDecodeError:
+                pass
+        append_ledger(
+            root,
+            event="child_sent",
+            token=child_token,
+            source_token=token,
+            child_name=send_child_name,
+            child_run_id=child_run_id,
+            session=session,
+            turn=turn,
+            returncode=rc,
+            stderr=stderr_s.strip()[:200],
+        )
+        call_id = f"send-child-{turn}-{step}"
+        print(json.dumps({
+            "type": "assistant",
+            "uuid": f"{call_id}-call",
+            "message": {
+                "id": call_id,
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": call_id,
+                    "name": "Bash",
+                    "input": {"command": f"cagents agent send {send_child_name} ..."},
+                }],
+            },
+        }))
+        print(json.dumps({
+            "type": "user",
+            "uuid": f"{call_id}-res",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "is_error": rc != 0,
+                    "content": (stdout_s.strip() or stderr_s.strip() or "sent")[:300],
+                }],
+            },
+        }))
+        print(json.dumps({"_sleep": sleep_sec}))
+        return 0
+
     if step == 1 and cron_create_token:
         append_ledger(
             root,
@@ -1222,13 +1365,499 @@ def run_provider_work(history, turn_str, step_str):
     return 0
 
 
+def run_provider_steer(history, turn_str):
+    """Fake Claude fixture-steer hook executed inside chat-composer-claude.sh."""
+    config = require_fixture_home("CLAUDE_CONFIG_DIR")
+    require_fixture_home("HOME")
+    require_fixture_home("XDG_RUNTIME_DIR")
+    root = find_marked_root(config)
+    prompt = sys.stdin.read()
+    session = Path(history).stem
+    turn = int(turn_str)
+
+    mail_frames = parse_mail_frames(prompt)
+    handled = False
+    if mail_frames:
+        handled = True
+        for frame_tok, _, _ in mail_frames:
+            append_ledger(
+                root,
+                event="mail_received",
+                token=frame_tok,
+                session=session,
+                turn=turn,
+                pid=os.getpid(),
+                ppid=os.getppid(),
+                has_auth="CAGENTS_AGENT_AUTHORITY" in os.environ,
+                steered=True,
+                prompt=prompt[:240],
+            )
+        for mtok, msg_id, rtok in mail_frames:
+            if msg_id and rtok:
+                rc, _, stderr_s = _run_cagents_no_start_retry(
+                    ["reply", msg_id, f"Reply from {session[:8]} [torture-reply: {rtok}]"]
+                )
+                append_ledger(
+                    root,
+                    event="mail_reply_sent",
+                    token=rtok,
+                    source_token=mtok,
+                    reply_to=msg_id,
+                    session=session,
+                    turn=turn,
+                    returncode=rc,
+                    stderr=stderr_s.strip()[:200],
+                    steered=True,
+                )
+        for frame_tok, _, _ in mail_frames:
+            append_ledger(
+                root,
+                event="mail_done",
+                token=frame_tok,
+                session=session,
+                turn=turn,
+                pid=os.getpid(),
+                steered=True,
+            )
+
+    for prompt_match in re.finditer(r"\[torture-prompt:\s*([A-Za-z0-9._-]+)([^\]]*)\]", prompt):
+        handled = True
+        token = prompt_match.group(1)
+        opts = dict(re.findall(r"([a-z0-9_-]+)=([A-Za-z0-9._:-]+)", prompt_match.group(2)))
+        append_ledger(
+            root,
+            event="prompt_start",
+            token=token,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            ppid=os.getppid(),
+            has_auth="CAGENTS_AGENT_AUTHORITY" in os.environ,
+            mode=os.environ.get("FIXTURE_MODE"),
+            steered=True,
+            prompt=prompt[:240],
+        )
+        send_mail_to = opts.get("send-mail-to")
+        mail_token = opts.get("mail-token")
+        if send_mail_to and mail_token:
+            rc, _, stderr_s = _run_cagents_no_start_retry(
+                ["send", send_mail_to, f"Relay from {session[:8]} [torture-mail: {mail_token}]"]
+            )
+            append_ledger(
+                root,
+                event="session_mail_sent",
+                token=mail_token,
+                source_token=token,
+                target=send_mail_to,
+                session=session,
+                turn=turn,
+                returncode=rc,
+                stderr=stderr_s.strip()[:200],
+                steered=True,
+            )
+        append_ledger(
+            root,
+            event="prompt_done",
+            token=token,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            steered=True,
+        )
+
+    for sched_match in re.finditer(r"\[torture-sched:\s*([A-Za-z0-9._-]+)([^\]]*)\]", prompt):
+        handled = True
+        token = sched_match.group(1)
+        append_ledger(
+            root,
+            event="sched_start",
+            token=token,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            ppid=os.getppid(),
+            has_auth="CAGENTS_AGENT_AUTHORITY" in os.environ,
+            mode=os.environ.get("FIXTURE_MODE"),
+            steered=True,
+            prompt=prompt[:240],
+        )
+        append_ledger(
+            root,
+            event="sched_done",
+            token=token,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            steered=True,
+        )
+
+    for cron_match in re.finditer(r"\[torture-chat-cron:\s*([A-Za-z0-9._-]+)([^\]]*)\]", prompt):
+        handled = True
+        token = cron_match.group(1)
+        append_ledger(
+            root,
+            event="chat_cron_start",
+            token=token,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            ppid=os.getppid(),
+            has_auth="CAGENTS_AGENT_AUTHORITY" in os.environ,
+            mode=os.environ.get("FIXTURE_MODE"),
+            steered=True,
+            prompt=prompt[:240],
+        )
+        append_ledger(
+            root,
+            event="chat_cron_done",
+            token=token,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            steered=True,
+        )
+
+    if not handled:
+        append_ledger(
+            root,
+            event="other_start",
+            token=None,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            ppid=os.getppid(),
+            has_auth="CAGENTS_AGENT_AUTHORITY" in os.environ,
+            mode=os.environ.get("FIXTURE_MODE"),
+            steered=True,
+            prompt=prompt[:240],
+        )
+        append_ledger(
+            root,
+            event="other_done",
+            token=None,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            steered=True,
+        )
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Process & Scope Inspection (strictly scoped to private root)
 # ---------------------------------------------------------------------------
 
+_DARWIN_LIBC = None
+_DARWIN_LIBPROC = None
+_DARWIN_ARGMAX = None
+_DARWIN_SOL_LOCAL = 0
+_DARWIN_LOCAL_PEERPID = 0x002
+_DARWIN_CTL_KERN = 1
+_DARWIN_KERN_ARGMAX = 8
+_DARWIN_KERN_PROCARGS2 = 49
+_DARWIN_PROC_ALL_PIDS = 1
+_DARWIN_PROC_UID_ONLY = 4
+_DARWIN_PROC_PPID_ONLY = 6
+_DARWIN_PROC_PIDTBSDINFO = 3
+_DARWIN_BSDINFO_SIZE = 136
+_DARWIN_PIDPATH_MAX = 4096
+_DARWIN_STATE_MAP = {1: "I", 2: "R", 3: "S", 4: "T", 5: "Z"}
+
+
+def _darwin_libc():
+    global _DARWIN_LIBC
+    if _DARWIN_LIBC is None:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.getpeereid.argtypes = [
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.getpeereid.restype = ctypes.c_int
+        lib.sysctl.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        lib.sysctl.restype = ctypes.c_int
+        _DARWIN_LIBC = lib
+    return _DARWIN_LIBC
+
+
+def _darwin_libproc():
+    global _DARWIN_LIBPROC
+    if _DARWIN_LIBPROC is None:
+        try:
+            lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        except OSError:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        lib.proc_pidpath.restype = ctypes.c_int
+        lib.proc_pidinfo.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        lib.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_listpids.restype = ctypes.c_int
+        _DARWIN_LIBPROC = lib
+    return _DARWIN_LIBPROC
+
+
+def _darwin_argmax():
+    global _DARWIN_ARGMAX
+    if _DARWIN_ARGMAX is None:
+        libc = _darwin_libc()
+        mib = (ctypes.c_int * 2)(_DARWIN_CTL_KERN, _DARWIN_KERN_ARGMAX)
+        argmax = ctypes.c_int(0)
+        size = ctypes.c_size_t(ctypes.sizeof(argmax))
+        if libc.sysctl(mib, 2, ctypes.byref(argmax), ctypes.byref(size), None, 0) == 0 and argmax.value > 0:
+            _DARWIN_ARGMAX = min(int(argmax.value), 4 * 1024 * 1024)
+        else:
+            _DARWIN_ARGMAX = 262144
+    return _DARWIN_ARGMAX
+
+
+def parse_darwin_procargs2_full(raw):
+    """Parse XNU KERN_PROCARGS2 bytes into (exec_path, argv_bytes, env_bytes) or None."""
+    if not raw or len(raw) < 4:
+        return None
+    argc = struct.unpack_from("i", raw, 0)[0]
+    if argc < 0:
+        return None
+    rest = raw[4:]
+    nul = rest.find(b"\0")
+    if nul == -1:
+        return (os.fsdecode(rest), [], []) if argc == 0 else None
+    exec_path = os.fsdecode(rest[:nul])
+    pos = nul
+    length = len(rest)
+    while pos < length and rest[pos] == 0:
+        pos += 1
+    parts = rest[pos:].split(b"\0")
+    if len(parts) < argc:
+        return None
+    argv = parts[:argc]
+    env = []
+    for entry in parts[argc:]:
+        if not entry:
+            break
+        env.append(entry)
+    return exec_path, argv, env
+
+
+def parse_darwin_procargs2(raw):
+    """Parse XNU KERN_PROCARGS2 bytes into (argv_bytes, env_bytes) or None."""
+    parsed = parse_darwin_procargs2_full(raw)
+    return (parsed[1], parsed[2]) if parsed is not None else None
+
+
+def _darwin_procargs2_full(pid):
+    try:
+        libc = _darwin_libc()
+        limit = _darwin_argmax()
+        buf = ctypes.create_string_buffer(limit)
+        size = ctypes.c_size_t(limit)
+        mib = (ctypes.c_int * 3)(_DARWIN_CTL_KERN, _DARWIN_KERN_PROCARGS2, int(pid))
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        return parse_darwin_procargs2_full(buf.raw[: size.value])
+    except OSError:
+        return None
+
+
+def _darwin_procargs2(pid):
+    parsed = _darwin_procargs2_full(pid)
+    return (parsed[1], parsed[2]) if parsed is not None else None
+
+
+def _darwin_list_pids(selector, argument):
+    lib = _darwin_libproc()
+    entry = ctypes.sizeof(ctypes.c_int)
+    needed = lib.proc_listpids(selector, argument, None, 0)
+    if needed <= 0:
+        return []
+    capacity = needed // entry + 64
+    for _ in range(4):
+        buf = (ctypes.c_int * capacity)()
+        written = lib.proc_listpids(selector, argument, buf, capacity * entry)
+        if written <= 0:
+            return []
+        count = written // entry
+        if count < capacity:
+            return [int(buf[i]) for i in range(count) if buf[i] > 0]
+        capacity *= 2
+    return [int(buf[i]) for i in range(min(count, capacity)) if buf[i] > 0]
+
+
+def parse_darwin_bsdinfo(raw, expected_pid=None):
+    """Parse 136-byte Darwin struct proc_bsdinfo into (state, ppid, start_ticks) or None."""
+    if not raw or len(raw) != _DARWIN_BSDINFO_SIZE:
+        return None
+    status = struct.unpack_from("I", raw, 4)[0]
+    pid = struct.unpack_from("I", raw, 12)[0]
+    ppid = struct.unpack_from("I", raw, 16)[0]
+    start_sec, start_usec = struct.unpack_from("QQ", raw, 120)
+    if expected_pid is not None and pid != int(expected_pid):
+        return None
+    return _DARWIN_STATE_MAP.get(status, "S"), int(ppid), int(start_sec * 1_000_000 + start_usec)
+
+
+def proc_exe(pid):
+    """Return executable path of `pid`, or empty string if unreadable/exited."""
+    if is_darwin():
+        try:
+            buf = ctypes.create_string_buffer(_DARWIN_PIDPATH_MAX)
+            length = _darwin_libproc().proc_pidpath(int(pid), buf, _DARWIN_PIDPATH_MAX)
+            if length <= 0:
+                return ""
+            return os.fsdecode(buf.raw[:length])
+        except OSError:
+            return ""
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return ""
+
+
+def proc_cmdline(pid):
+    """Return process argv as list[bytes], or empty list if unreadable/exited."""
+    if is_darwin():
+        parsed = _darwin_procargs2(pid)
+        return parsed[0] if parsed is not None else []
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return []
+
+
+def proc_environ(pid):
+    """Return process environment entries as list[bytes], or None if unreadable/exited."""
+    if is_darwin():
+        parsed = _darwin_procargs2(pid)
+        return parsed[1] if parsed is not None else None
+    try:
+        return Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return None
+
+
+def proc_children(pid):
+    """Return direct child PIDs of `pid`."""
+    if is_darwin():
+        return _darwin_list_pids(_DARWIN_PROC_PPID_ONLY, int(pid))
+    children = []
+    try:
+        for thread in os.listdir(f"/proc/{pid}/task"):
+            children += Path(f"/proc/{pid}/task/{thread}/children").read_text().split()
+    except OSError:
+        pass
+    return [int(child) for child in children]
+
+
+def list_candidate_pids():
+    """Return candidate PIDs owned by this user (or all /proc PIDs on Linux)."""
+    if is_darwin():
+        return _darwin_list_pids(_DARWIN_PROC_UID_ONLY, os.geteuid())
+    return [int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdigit()]
+
+
+def peer_credentials(sock):
+    """Return (pid, uid) for a connected AF_UNIX socket."""
+    if is_darwin():
+        pid = struct.unpack(
+            "i", sock.getsockopt(_DARWIN_SOL_LOCAL, _DARWIN_LOCAL_PEERPID, struct.calcsize("i"))
+        )[0]
+        libc = _darwin_libc()
+        euid = ctypes.c_uint32()
+        egid = ctypes.c_uint32()
+        if libc.getpeereid(sock.fileno(), ctypes.byref(euid), ctypes.byref(egid)) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        return pid, int(euid.value)
+    pid, uid, _ = struct.unpack(
+        "3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    )
+    return pid, uid
+
+
+class ProcessPin:
+    """Darwin process lifetime pin backed by kqueue EVFILT_PROC/NOTE_EXIT.
+
+    Implements ``fileno()`` so ``select.select([pin], [], [], timeout)`` detects
+    process exit, while retaining the underlying ``kqueue`` until ``close()``.
+    """
+
+    def __init__(self, pid):
+        pid_int = int(pid)
+        if pid_int <= 1:
+            raise ValueError(f"refusing to pin invalid or init pid {pid_int}")
+        self.pid = pid_int
+        self.kq = select.kqueue()
+        try:
+            event = select.kevent(
+                self.pid,
+                filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE,
+                fflags=select.KQ_NOTE_EXIT,
+            )
+            self.kq.control([event], 0, 0)
+            stat_info = read_proc_stat(self.pid)
+            self.start_ticks = stat_info[2] if stat_info else None
+        except BaseException:
+            self.kq.close()
+            raise
+
+    def fileno(self):
+        return self.kq.fileno()
+
+    def exited(self):
+        ready, _, _ = select.select([self.kq], [], [], 0)
+        return bool(ready)
+
+    def send_signal(self, sig):
+        if self.exited():
+            raise ProcessLookupError(f"pinned pid {self.pid} already exited")
+        stat_info = read_proc_stat(self.pid)
+        if stat_info is None or (self.start_ticks is not None and stat_info[2] != self.start_ticks):
+            raise ProcessLookupError(f"pinned pid {self.pid} no longer matches start time")
+        os.kill(self.pid, sig)
+
+    def close(self):
+        if self.kq is not None:
+            kq, self.kq = self.kq, None
+            kq.close()
+
+
+def close_process_pin(pin):
+    """Close either a Linux integer pidfd or a Darwin ProcessPin."""
+    if pin is None:
+        return
+    if isinstance(pin, int):
+        os.close(pin)
+    else:
+        pin.close()
+
 
 def read_proc_stat(pid):
     """Return (state, ppid, start_ticks) or None if process exited."""
+    if is_darwin():
+        try:
+            buf = ctypes.create_string_buffer(_DARWIN_BSDINFO_SIZE)
+            written = _darwin_libproc().proc_pidinfo(
+                int(pid), _DARWIN_PROC_PIDTBSDINFO, 0, buf, _DARWIN_BSDINFO_SIZE
+            )
+            if written != _DARWIN_BSDINFO_SIZE:
+                return None
+            return parse_darwin_bsdinfo(buf.raw, expected_pid=pid)
+        except OSError:
+            return None
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         after = raw.rpartition(")")[2].split()
@@ -1239,6 +1868,8 @@ def read_proc_stat(pid):
 
 def read_proc_cgroup_scope(pid):
     """Return cagents-session-*.scope relative cgroup path if present, else None."""
+    if is_darwin():
+        return None
     try:
         for line in Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace").splitlines():
             parts = line.split(":", 2)
@@ -1253,25 +1884,59 @@ def read_proc_cgroup_scope(pid):
     return None
 
 
+_DARWIN_CLONED_IMAGE_DIR_RE = re.compile(r"^[0-9]+-[0-9]+$")
+
+
+def is_daemon_program_process(proc, daemon_programs, runtime_dir=None):
+    """Return True if `proc` executes one of `daemon_programs`, including Darwin
+    `own_image()` clones unlinked under `<runtime_dir>/images/<pid>-<n>/<name>`."""
+    exe_text = proc.get("exe") or ""
+    if exe_text:
+        try:
+            if Path(exe_text).resolve() in daemon_programs:
+                return True
+        except OSError:
+            pass
+    if is_darwin() and runtime_dir is not None:
+        daemon_names = {path.name for path in daemon_programs}
+        images_dir = Path(os.path.realpath(runtime_dir)) / "images"
+        for candidate in (exe_text, proc.get("exec_path") or ""):
+            if not candidate:
+                continue
+            path = Path(os.path.normpath(candidate))
+            parent = path.parent
+            if (
+                path.name in daemon_names
+                and _DARWIN_CLONED_IMAGE_DIR_RE.fullmatch(parent.name)
+                and Path(os.path.realpath(parent.parent)) == images_dir
+            ):
+                return True
+    return False
+
+
 def discover_root_processes(root):
     """Find every process carrying our private HOME or XDG_RUNTIME_DIR, plus descendants."""
     home_marker = f"HOME={root}/home".encode()
     rt_marker = f"XDG_RUNTIME_DIR={root}/rt".encode()
     matched = {}
     all_ppids = {}
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
+    cached_meta = {}
+    for pid in list_candidate_pids():
         stat_info = read_proc_stat(pid)
         if stat_info is None:
             continue
         state, ppid, start_ticks = stat_info
         all_ppids[pid] = (state, ppid, start_ticks)
-        try:
-            env_parts = (entry / "environ").read_bytes().split(b"\0")
-        except OSError:
-            continue
+        if is_darwin():
+            parsed = _darwin_procargs2_full(pid)
+            if parsed is None:
+                continue
+            exec_path, argv_bytes, env_parts = parsed
+            cached_meta[pid] = (exec_path, argv_bytes)
+        else:
+            env_parts = proc_environ(pid)
+            if env_parts is None:
+                continue
         if home_marker in env_parts or rt_marker in env_parts:
             matched[pid] = (state, ppid, start_ticks)
 
@@ -1286,15 +1951,20 @@ def discover_root_processes(root):
 
     rows = []
     for pid, (state, ppid, start_ticks) in sorted(matched.items()):
-        proc = Path(f"/proc/{pid}")
-        try:
-            exe = os.readlink(proc / "exe")
-        except OSError:
-            exe = ""
-        try:
-            argv = (proc / "cmdline").read_bytes().rstrip(b"\0").decode(errors="replace").split("\0")
-        except OSError:
-            argv = []
+        exe = proc_exe(pid)
+        if is_darwin():
+            meta = cached_meta.get(pid)
+            if meta is None:
+                parsed = _darwin_procargs2_full(pid)
+                meta = (parsed[0], parsed[1]) if parsed is not None else ("", [])
+            exec_path, argv_bytes = meta
+            argv = [part.decode(errors="replace") for part in argv_bytes]
+        else:
+            exec_path = exe
+            try:
+                argv = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").decode(errors="replace").split("\0")
+            except OSError:
+                argv = []
         # Re-read stat to guard against PID reuse.
         confirm = read_proc_stat(pid)
         if confirm is None or confirm[2] != start_ticks:
@@ -1305,6 +1975,7 @@ def discover_root_processes(root):
             "state": confirm[0],
             "start_ticks": start_ticks,
             "exe": exe,
+            "exec_path": exec_path,
             "argv": argv,
             "scope": read_proc_cgroup_scope(pid),
         })
@@ -1312,90 +1983,102 @@ def discover_root_processes(root):
 
 
 def verify_owned_daemon(root, runtime_subdir, expected_daemon_exe):
-    """Return authenticated (pid, pidfd) of this root's cagentsd via SO_PEERCRED + lock + environ.
+    """Return authenticated (pid, pin) of this root's cagentsd via peer creds + lock + environ.
 
-    The pidfd is opened BEFORE inspecting /proc and cagentsd.lock so PID reuse cannot
-    substitute another process between verification and signal delivery. Caller owns pidfd.
+    The pin (Linux pidfd or Darwin kqueue ProcessPin) is opened BEFORE inspecting
+    process metadata and cagentsd.lock so PID reuse cannot substitute another process
+    between verification and signal delivery. Caller owns pin and must release it
+    with ``close_process_pin`` or ``kill_pidfd``.
     """
     sock_path = runtime_subdir / "cagentsd.sock"
     lock_path = runtime_subdir / "cagentsd.lock"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         peer.settimeout(5.0)
         peer.connect(str(sock_path))
-        pid, uid, _ = struct.unpack(
-            "3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-        )
+        pid, uid = peer_credentials(peer)
+    if pid <= 1:
+        raise RuntimeError(f"socket peer reported invalid pid {pid}")
     if uid != os.getuid():
         raise RuntimeError(f"socket peer uid {uid} != {os.getuid()}")
-    pidfd = os.pidfd_open(pid)
+    pidfd = ProcessPin(pid) if is_darwin() else os.pidfd_open(pid)
     try:
-        # Confirm the pinned descriptor still refers to a live process before checking /proc.
+        # Confirm the pinned descriptor still refers to a live process before inspecting it.
         ready, _, _ = select.select([pidfd], [], [], 0)
         if ready:
             raise RuntimeError(f"socket peer pid {pid} exited before verification")
-        proc = Path(f"/proc/{pid}")
-        exe = Path(os.readlink(proc / "exe"))
+        exe_text = proc_exe(pid)
+        if not exe_text:
+            raise RuntimeError(f"could not read executable path of socket peer pid {pid}")
+        exe = Path(exe_text)
         if exe.resolve() != expected_daemon_exe.resolve():
             raise RuntimeError(f"socket peer exe {exe} != {expected_daemon_exe}")
-        env_parts = (proc / "environ").read_bytes().split(b"\0")
+        env_parts = proc_environ(pid)
         if (
-            f"HOME={root}/home".encode() not in env_parts
+            env_parts is None
+            or f"HOME={root}/home".encode() not in env_parts
             or f"XDG_RUNTIME_DIR={root}/rt".encode() not in env_parts
         ):
             raise RuntimeError("socket peer does not belong to this torture root")
         lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
         if lock_data.get("pid") != pid:
             raise RuntimeError(f"cagentsd.lock pid {lock_data.get('pid')} != socket peer {pid}")
-        # Re-check pidfd liveness after reading /proc so the process could not have been reaped.
+        # Re-check pin liveness after reading metadata so the process could not have been reaped.
         ready, _, _ = select.select([pidfd], [], [], 0)
         if ready:
             raise RuntimeError(f"socket peer pid {pid} exited during verification")
         return pid, pidfd
     except BaseException:
-        os.close(pidfd)
+        close_process_pin(pidfd)
         raise
 
 
 def kill_pidfd(pid, pidfd, *, timeout=15.0):
-    """Send SIGKILL to an already-authenticated pidfd, wait for exit, and close pidfd."""
+    """Send SIGKILL to an already-authenticated pidfd/ProcessPin, wait for exit, and close it."""
     try:
         t_kill = time.monotonic()
-        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        if isinstance(pidfd, int):
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        else:
+            pidfd.send_signal(signal.SIGKILL)
         ready, _, _ = select.select([pidfd], [], [], timeout)
         if not ready:
             raise RuntimeError(f"pinned daemon pid {pid} did not exit within {timeout}s after SIGKILL")
         return t_kill
     finally:
-        os.close(pidfd)
+        close_process_pin(pidfd)
 
 
 def signal_owned_process(proc, sig, root):
-    """Pin a discovered root process via pidfd, re-verify start_ticks + environ, then signal.
+    """Pin a discovered root process, re-verify start_ticks + environ, then signal.
 
     Returns whether the signal was sent."""
     pid = proc["pid"]
+    if pid <= 1:
+        return False
     try:
-        fd = os.pidfd_open(pid)
-    except OSError:
+        pin = ProcessPin(pid) if is_darwin() else os.pidfd_open(pid)
+    except (OSError, ValueError):
         return False
     try:
         stat_info = read_proc_stat(pid)
         if stat_info is None or stat_info[2] != proc["start_ticks"]:
             return False
-        try:
-            env_parts = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-        except OSError:
+        env_parts = proc_environ(pid)
+        if env_parts is None:
             return False
         home_marker = f"HOME={root}/home".encode()
         rt_marker = f"XDG_RUNTIME_DIR={root}/rt".encode()
         if home_marker not in env_parts and rt_marker not in env_parts:
             return False
-        signal.pidfd_send_signal(fd, sig)
+        if isinstance(pin, int):
+            signal.pidfd_send_signal(pin, sig)
+        else:
+            pin.send_signal(sig)
         return True
     except (ProcessLookupError, PermissionError, OSError):
         return False
     finally:
-        os.close(fd)
+        close_process_pin(pin)
 
 
 def end_root_processes(root):
@@ -1443,9 +2126,10 @@ class TortureRun:
             self.root.mkdir(mode=0o700, parents=False, exist_ok=self.root_is_prepared)
             self._created_root = True
         else:
-            # Pre-validate the 19-byte mkdtemp path budget before creating anything on disk.
-            validate_root_path("/var/tmp/tr12345678", self.instance)
-            raw = tempfile.mkdtemp(prefix="tr", dir="/var/tmp")
+            # Pre-validate the default temp path budget before creating anything on disk.
+            sample = "/private/tmp/t1234" if is_darwin() else "/var/tmp/tr12345678"
+            validate_root_path(sample, self.instance)
+            raw = make_private_root("t" if is_darwin() else "tr")
             try:
                 self.root = validate_root_path(raw, self.instance)
             except BaseException:
@@ -1531,18 +2215,36 @@ class TortureRun:
 
     @property
     def data_home(self):
+        if is_darwin():
+            return self.home / "Library/Application Support"
         return self.root / "data"
 
     @property
     def workspace_db_path(self):
         data_root = self.data_home
         candidates = []
-        if self.runtime_subdir is not None:
-            candidates.append(data_root / self.runtime_subdir.name.lower() / "workspace-model.sqlite3")
-        candidates.append(
-            data_root / f"cagents-development-{self.instance.lower()}" / "workspace-model.sqlite3"
-        )
-        candidates.append(data_root / "cagents" / "workspace-model.sqlite3")
+        if is_darwin():
+            if self.runtime_subdir is not None:
+                candidates.append(
+                    data_root / f"dev.cagents.{self.runtime_subdir.name}" / "workspace-model.sqlite3"
+                )
+                candidates.append(
+                    data_root / f"dev.cagents.{self.runtime_subdir.name.lower()}" / "workspace-model.sqlite3"
+                )
+            candidates.append(
+                data_root / f"dev.cagents.cagents-development-{self.instance}" / "workspace-model.sqlite3"
+            )
+            candidates.append(
+                data_root / f"dev.cagents.cagents-development-{self.instance.lower()}" / "workspace-model.sqlite3"
+            )
+            candidates.append(data_root / "dev.cagents.cagents" / "workspace-model.sqlite3")
+        else:
+            if self.runtime_subdir is not None:
+                candidates.append(data_root / self.runtime_subdir.name.lower() / "workspace-model.sqlite3")
+            candidates.append(
+                data_root / f"cagents-development-{self.instance.lower()}" / "workspace-model.sqlite3"
+            )
+            candidates.append(data_root / "cagents" / "workspace-model.sqlite3")
         for cand in candidates:
             if cand.is_file():
                 return cand
@@ -1585,13 +2287,18 @@ class TortureRun:
         }
         for var, path in paths.items():
             require_fixture_home(var, path)
-        base_path = strip_mise_shims(f"{self.binaries}:{self.root}/bin:/usr/local/bin:/usr/bin:/bin")
+        sys_path = (
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            if is_darwin()
+            else "/usr/local/bin:/usr/bin:/bin"
+        )
+        base_path = strip_mise_shims(f"{self.binaries}:{self.root}/bin:{sys_path}")
         result = {
             **{k: str(v) for k, v in paths.items()},
             "USER": os.environ.get("USER", "torture"),
             "LOGNAME": os.environ.get("LOGNAME", os.environ.get("USER", "torture")),
             "SHELL": "/bin/bash",
-            "LANG": "C.UTF-8",
+            "LANG": "en_US.UTF-8" if is_darwin() else "C.UTF-8",
             "TZ": "UTC",
             "GIT_ALLOW_PROTOCOL": "file",
             "GIT_CONFIG_NOSYSTEM": "1",
@@ -1688,13 +2395,14 @@ class TortureRun:
                 {"loggedIn": True, "email": "torture@example.invalid", "subscriptionType": "max"},
                 stream,
             )
-        hook_path = claude_cfg / "fixture-work"
         interpreter = os.path.realpath(sys.executable)
-        with atomic_fixture_write("CLAUDE_CONFIG_DIR", hook_path) as stream:
-            stream.write(
-                f"#!/bin/sh\nexec {shlex.quote(interpreter)} -I -B {shlex.quote(str(HERE))} _work \"$@\"\n"
-            )
-        os.chmod(hook_path, 0o755)
+        for hook_name, subcmd in (("fixture-work", "_work"), ("fixture-steer", "_steer")):
+            hook_path = claude_cfg / hook_name
+            with atomic_fixture_write("CLAUDE_CONFIG_DIR", hook_path) as stream:
+                stream.write(
+                    f"#!/bin/sh\nexec {shlex.quote(interpreter)} -I -B {shlex.quote(str(HERE))} {subcmd} \"$@\"\n"
+                )
+            os.chmod(hook_path, 0o755)
 
         (self.root / "ledger.jsonl").touch(mode=0o600)
 
@@ -1739,7 +2447,7 @@ class TortureRun:
         self.socket_path = Path(data["data"]["socket"])
         self.runtime_subdir = self.socket_path.parent
         pid, pidfd = verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
-        os.close(pidfd)
+        close_process_pin(pidfd)
         return pid
 
     def read_holder_records(self, kind_dir):
@@ -2768,7 +3476,7 @@ class TortureRun:
                         cagent, crun, bool(meta.get("ever_bound"))
                     ):
                         self.transient_prelaunch_children += 1
-                    else:
+                    elif not is_at_rest(cagent, crun, time.time() * 1000):
                         self.record_failure(
                             "child_agent_missing_in_sessions",
                             "agents",
@@ -2946,13 +3654,7 @@ class TortureRun:
             if proc["state"] in ("Z", "X"):
                 continue
             argv = proc["argv"]
-            exe_path = None
-            if proc["exe"]:
-                try:
-                    exe_path = Path(proc["exe"]).resolve()
-                except OSError:
-                    exe_path = None
-            if exe_path in daemon_programs:
+            if is_daemon_program_process(proc, daemon_programs, self.runtime):
                 if len(argv) >= 2 and argv[1] == "--supervise":
                     keepers.append(proc)
                 elif len(argv) >= 2 and argv[1] in ("--supervised", "--await-update-handoff"):
@@ -3017,8 +3719,7 @@ class TortureRun:
                 p["pid"]
                 for p in fresh_procs
                 if p["state"] not in ("Z", "X")
-                and p["exe"]
-                and Path(p["exe"]).resolve() in daemon_programs
+                and is_daemon_program_process(p, daemon_programs, self.runtime)
                 and len(p["argv"]) >= 2
                 and p["argv"][1] in ("--cagents-native-actor", "--cagents-native-holder")
             }
@@ -3223,15 +3924,148 @@ class TortureRun:
                     }
                     self.expected_chat_crons.add(ctok)
 
+        # Wait for seeded prompts to finish when exercising retained-helper dispatch
+        # so the target chat is idle with a live retained helper before arming.
+        kill_kind = getattr(self.options, "kill_at_kind", "prompt") or "prompt"
+        generic_dispatch_instant = not instant.startswith((
+            "workspace_edit_",
+            "terminal_spawn_",
+            "automation_",
+            "schedule_",
+            "mailbox_",
+        ))
+
+        def wait_prompt_done(tokens, timeout_s=25.0):
+            wanted = {t for t in tokens if t}
+            if not wanted:
+                return True
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                done = {
+                    row.get("token")
+                    for row in self._read_ledger()
+                    if row.get("event") == "prompt_done" and row.get("token")
+                }
+                if wanted.issubset(done):
+                    return True
+                time.sleep(0.15)
+            return False
+
+        def wait_agent_idle(agent_ref, timeout_s=25.0):
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                rc_s, st_out, _, _ = self.cli(
+                    "--no-start", "agent", "status", agent_ref, check=False, timeout=15.0
+                )
+                if rc_s == 0 and st_out and st_out.get("ok"):
+                    data = st_out.get("data") or {}
+                    run_state = (data.get("state") or (data.get("run") or {}).get("state") or "").lower()
+                    if run_state == "succeeded":
+                        return True
+                time.sleep(0.15)
+            return False
+
+        dispatch_chat = None
+        owner_parent = None
+        owner_child_name = None
+        if generic_dispatch_instant and self.chats:
+            claude_chat = next(
+                (c for c in sorted(self.chats) if (self.chats[c] or {}).get("provider", "claude") == "claude"),
+                None,
+            )
+            if kill_kind == "owner" and claude_chat is None:
+                self.record_failure(
+                    "kill_at_setup_failed",
+                    "fault_hook",
+                    "owner kill-at kind requires at least one seeded Claude chat",
+                    kill_index=1,
+                )
+                return
+            dispatch_chat = claude_chat or sorted(self.chats)[0]
+            seed_tokens = [
+                tok for tok, meta in self.accepted_prompts.items() if meta.get("agent") == dispatch_chat
+            ]
+            if not (wait_prompt_done(seed_tokens, timeout_s=25.0) and wait_agent_idle(dispatch_chat, timeout_s=25.0)):
+                self.record_failure(
+                    "kill_at_setup_failed",
+                    "fault_hook",
+                    f"seeded chat {dispatch_chat} did not settle to idle before arming {instant}",
+                    kill_index=1,
+                )
+                return
+            if kill_kind == "owner":
+                owner_parent = dispatch_chat
+                owner_child_name = f"fault-child-{self.seed % 1000}"
+                seed_ptok = self.next_token("fault-owner-spawn")
+                seed_ctok = self.next_token("fault-owner-seed")
+                seed_ikey = f"ik-{seed_ptok}"
+                seed_prompt = (
+                    f"Spawn child for owner fault "
+                    f"[torture-prompt: {seed_ptok} steps=1 sleep=0.1 "
+                    f"spawn-child={owner_child_name} child-token={seed_ctok}]"
+                )
+                rc_os, os_out, _, err_os = self.cli(
+                    "--no-start",
+                    "agent",
+                    "send",
+                    owner_parent,
+                    "--idempotency-key",
+                    seed_ikey,
+                    seed_prompt,
+                    check=False,
+                    timeout=20.0,
+                )
+                if rc_os == 0 and os_out and os_out.get("ok"):
+                    self.accepted_prompts[seed_ptok] = {
+                        "agent": owner_parent,
+                        "run_id": os_out["data"]["run"]["id"],
+                        "idempotency_key": seed_ikey,
+                        "prompt": seed_prompt,
+                    }
+                    if not wait_prompt_done([seed_ptok, seed_ctok], timeout_s=35.0):
+                        self.record_failure(
+                            "kill_at_setup_failed",
+                            "fault_hook",
+                            f"owner fault child {owner_child_name} did not finish seeding in time",
+                            kill_index=1,
+                        )
+                        return
+                    self._sync_child_agents_from_ledger()
+                    owner_child_id = next(
+                        (cid for cid, meta in self.child_agents.items() if meta.get("name") == owner_child_name),
+                        None,
+                    )
+                    if not owner_child_id or not (
+                        wait_agent_idle(owner_parent, timeout_s=25.0)
+                        and wait_agent_idle(owner_child_id, timeout_s=25.0)
+                    ):
+                        self.record_failure(
+                            "kill_at_setup_failed",
+                            "fault_hook",
+                            f"owner fault agents {owner_parent}/{owner_child_name} ({owner_child_id}) did not settle to idle",
+                            kill_index=1,
+                        )
+                        return
+                else:
+                    self.record_failure(
+                        "kill_at_setup_failed",
+                        "fault_hook",
+                        f"owner fault spawn failed: rc={rc_os} err={err_os.strip()}",
+                        kill_index=1,
+                    )
+                    return
+
         # Pin victim pidfd BEFORE arming and triggering the target operation.
         pinned_pid, pinned_fd = verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
         trigger_box = {}
         worker = None
         ready = []
         t_kill = time.monotonic()
+        arm_inside_owner_work = generic_dispatch_instant and kill_kind == "owner"
         try:
-            with atomic_fixture_write("HOME", arm_path) as stream:
-                stream.write(f"{instant}\n")
+            if not arm_inside_owner_work:
+                with atomic_fixture_write("HOME", arm_path) as stream:
+                    stream.write(f"{instant}\n")
 
             def trigger():
                 try:
@@ -3287,11 +4121,11 @@ class TortureRun:
                     elif instant.startswith("schedule_"):
                         # Chat schedule fires on the next minute boundary; wait for the hook.
                         trigger_box["waited_for_schedule"] = True
-                    elif instant.startswith("mailbox_"):
-                        if not self.chats:
+                    elif instant.startswith("mailbox_") or (generic_dispatch_instant and kill_kind == "message"):
+                        cname = dispatch_chat or (sorted(self.chats)[0] if self.chats else None)
+                        if not cname:
                             trigger_box["error"] = "no seeded chats"
                             return
-                        cname = sorted(self.chats)[0]
                         tok = self.next_token(f"fault-mail-{cname}")
                         rc, out, _, err = self.cli(
                             "--no-start",
@@ -3305,13 +4139,49 @@ class TortureRun:
                         if (rc == 0 and out and out.get("ok")) or instant in (
                             "mailbox_after_commit_before_deliver",
                             "mailbox_after_claim_before_provider",
+                            "agent_dispatch_after_arm_before_input",
                         ):
                             self.accepted_chat_mails[tok] = {"target": cname, "from": "user"}
+                    elif generic_dispatch_instant and kill_kind == "owner":
+                        if not owner_parent or not owner_child_name:
+                            trigger_box["error"] = "no seeded owner/child"
+                            return
+                        parent_tok = self.next_token(f"fault-owner-parent-{owner_parent}")
+                        owner_tok = self.next_token(f"fault-owner-{owner_child_name}")
+                        parent_ikey = f"ik-{parent_tok}"
+                        parent_prompt = (
+                            f"Send owner prompt to child "
+                            f"[torture-prompt: {parent_tok} steps=1 sleep=0.1 "
+                            f"send-child={owner_child_name} child-token={owner_tok} arm-fault={instant}]"
+                        )
+                        rc, out, _, err = self.cli(
+                            "--no-start",
+                            "agent",
+                            "send",
+                            owner_parent,
+                            "--idempotency-key",
+                            parent_ikey,
+                            parent_prompt,
+                            check=False,
+                            timeout=20.0,
+                        )
+                        trigger_box.update({
+                            "rc": rc, "out": out, "err": err,
+                            "parent_token": parent_tok, "owner_token": owner_tok,
+                            "owner_child": owner_child_name, "agent": owner_parent,
+                        })
+                        if rc == 0 and out and out.get("ok"):
+                            self.accepted_prompts[parent_tok] = {
+                                "agent": owner_parent,
+                                "run_id": out["data"]["run"]["id"],
+                                "idempotency_key": parent_ikey,
+                                "prompt": parent_prompt,
+                            }
                     else:
-                        if not self.chats:
+                        cname = dispatch_chat or (sorted(self.chats)[0] if self.chats else None)
+                        if not cname:
                             trigger_box["error"] = "no seeded chats"
                             return
-                        cname = sorted(self.chats)[0]
                         tok = self.next_token(f"fault-{cname}")
                         ikey = f"ik-{tok}"
                         prompt = f"Fault instant {instant} [torture-prompt: {tok} steps=1 sleep=0.25]"
@@ -3346,7 +4216,7 @@ class TortureRun:
             ready, _, _ = select.select([pinned_fd], [], [], wait_secs)
             t_kill = time.monotonic()
         finally:
-            os.close(pinned_fd)
+            close_process_pin(pinned_fd)
         if worker is not None:
             worker.join(timeout=25.0)
 
@@ -3359,6 +4229,41 @@ class TortureRun:
             )
             arm_path.unlink(missing_ok=True)
             return
+
+        if trigger_box.get("parent_token") and trigger_box["parent_token"] not in self.accepted_prompts:
+            self.accepted_prompts[trigger_box["parent_token"]] = {
+                "agent": trigger_box["agent"],
+                "run_id": None,
+                "idempotency_key": f"ik-{trigger_box['parent_token']}",
+            }
+        if trigger_box.get("owner_token") and trigger_box["owner_token"] not in self.accepted_prompts:
+            sent_run_id = None
+            for row in self._read_ledger():
+                if row.get("event") == "child_sent" and row.get("token") == trigger_box["owner_token"]:
+                    sent_run_id = row.get("child_run_id")
+                    break
+            self.accepted_prompts[trigger_box["owner_token"]] = {
+                "agent": trigger_box["owner_child"],
+                "run_id": sent_run_id,
+                "idempotency_key": f"ik-{trigger_box['owner_token']}",
+                "owner_prompt": True,
+            }
+        if (
+            instant == "agent_dispatch_after_arm_before_input"
+            and trigger_box.get("token")
+            and trigger_box["token"] not in self.accepted_prompts
+        ):
+            self.accepted_prompts[trigger_box["token"]] = {
+                "agent": trigger_box["agent"],
+                "run_id": None,
+                "idempotency_key": trigger_box["ikey"],
+                "prompt": trigger_box["prompt"],
+            }
+        if trigger_box.get("mail_token") and trigger_box["mail_token"] not in self.accepted_chat_mails:
+            self.accepted_chat_mails[trigger_box["mail_token"]] = {
+                "target": trigger_box["target"],
+                "from": "user",
+            }
 
         if workspace_target_ch is not None:
             if instant == "workspace_edit_after_commit_before_reply":
@@ -3411,6 +4316,7 @@ class TortureRun:
         self.kill_records.append({
             "kill": 1,
             "instant": instant,
+            "kind": kill_kind,
             "killed_pid": pinned_pid,
             "new_pid": new_pid,
             "first_answer_ms": round(self.first_answer_ms[-1], 1),
@@ -3437,7 +4343,7 @@ class TortureRun:
                 new_pid, check_fd = verify_owned_daemon(
                     self.root, self.runtime_subdir, self.daemon_bin
                 )
-                os.close(check_fd)
+                close_process_pin(check_fd)
         else:
             new_pid = self.start_daemon()
             rc, st, _, err = self.cli("daemon", "status", check=False, timeout=30.0)
@@ -3571,6 +4477,8 @@ class TortureRun:
 
     def run_now(self, run_id):
         """What the service says of a run, for a failure to name."""
+        if not run_id:
+            return "run_id unknown"
         try:
             _, out, _, err = self.cli("agent", "wait", run_id, "--timeout", "1", check=False, timeout=20.0)
         except subprocess.TimeoutExpired:
@@ -3965,6 +4873,10 @@ class TortureRun:
                 for cid, meta in self.child_agents.items():
                     row = by_agent.get(cid)
                     if row is None:
+                        _, said, _, _ = self.cli("agent", "status", cid, check=False)
+                        now = (said or {}).get("data") or {}
+                        if is_at_rest(now.get("agent"), now.get("run"), time.time() * 1000):
+                            continue
                         self.record_failure(
                             "child_agent_missing_in_sessions",
                             "agents",
@@ -4109,20 +5021,21 @@ class TortureRun:
             end_root_processes(self.root)
 
         # Check systemd transient scopes recorded during this run are no longer populated.
-        populated_scopes = []
-        for scope in sorted(self.recorded_scopes):
-            events_file = Path("/sys/fs/cgroup") / scope.lstrip("/") / "cgroup.events"
-            try:
-                if "populated 1" in events_file.read_text(encoding="utf-8"):
-                    populated_scopes.append(scope)
-            except OSError:
-                pass
-        if populated_scopes:
-            self.record_failure(
-                "populated_scopes_after_teardown",
-                "processes",
-                f"scopes still populated after teardown: {populated_scopes}",
-            )
+        if not is_darwin():
+            populated_scopes = []
+            for scope in sorted(self.recorded_scopes):
+                events_file = Path("/sys/fs/cgroup") / scope.lstrip("/") / "cgroup.events"
+                try:
+                    if "populated 1" in events_file.read_text(encoding="utf-8"):
+                        populated_scopes.append(scope)
+                except OSError:
+                    pass
+            if populated_scopes:
+                self.record_failure(
+                    "populated_scopes_after_teardown",
+                    "processes",
+                    f"scopes still populated after teardown: {populated_scopes}",
+                )
 
         if not self.options.keep and self._created_root:
             shutil.rmtree(self.root, ignore_errors=True)
@@ -4148,6 +5061,7 @@ class TortureRun:
             "automation_id": self.automation["id"] if self.automation else None,
             "drafts_scope": "ui_window_store_only",
             "kill_at": self.options.kill_at,
+            "kill_at_kind": getattr(self.options, "kill_at_kind", "prompt") if self.options.kill_at else None,
             "kill_at_receipt": self.kill_at_receipt,
             "accepted_prompts": len(self.accepted_prompts),
             "accepted_chat_mails": len(self.accepted_chat_mails),
@@ -4194,6 +5108,12 @@ def build_parser():
         help="Run a single deterministic crash at a named debug fault instant instead of random kills",
     )
     run_p.add_argument(
+        "--kill-at-kind",
+        choices=("prompt", "message", "owner"),
+        default="prompt",
+        help="Dispatch kind for --kill-at agent_dispatch_* instants: direct prompt, message run, or owner prompt (default: prompt)",
+    )
+    run_p.add_argument(
         "--wait-schedules",
         action="store_true",
         help="Wait up to 70s at the end of --profile full for cron/chat schedules to cross a minute boundary",
@@ -4217,6 +5137,11 @@ def main(argv=None):
             print("torture-restart: _work requires HISTORY TURN STEP", file=sys.stderr)
             return 2
         return run_provider_work(args_list[1], args_list[2], args_list[3])
+    if args_list[:1] == ["_steer"]:
+        if len(args_list) < 3:
+            print("torture-restart: _steer requires HISTORY TURN", file=sys.stderr)
+            return 2
+        return run_provider_steer(args_list[1], args_list[2])
 
     parser = build_parser()
     options = parser.parse_args(args_list)
@@ -4225,6 +5150,8 @@ def main(argv=None):
         return 0
 
     check_caller_authority()
+    if options.kill_at_kind != "prompt" and not options.kill_at:
+        parser.error("--kill-at-kind requires --kill-at")
     if options.kills < 0:
         parser.error("--kills must be non-negative")
     if options.terminals is not None and options.terminals < 0:

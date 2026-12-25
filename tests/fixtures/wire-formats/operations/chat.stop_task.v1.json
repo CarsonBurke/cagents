@@ -1,0 +1,60 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatTaskStop"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ChatTaskStopReply"
+  },
+  "containers": {
+    "cagents::chat::TaskStop": {
+      "Enum": [
+        [
+          "Taken",
+          "Unit"
+        ],
+        [
+          "Refused",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "Unanswered",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatTaskStop": {
+      "Struct": [
+        [
+          "chat",
+          "Bytes"
+        ],
+        [
+          "item",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatTaskStopReply": {
+      "Enum": [
+        [
+          "Able",
+          {
+            "Newtype": "Bool"
+          }
+        ],
+        [
+          "Stop",
+          {
+            "Newtype": {
+              "Container": "cagents::chat::TaskStop"
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

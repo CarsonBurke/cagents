@@ -856,6 +856,63 @@ fn a_service_lets_nobody_take_its_place_while_an_installer_works() {
 }
 
 #[test]
+fn going_back_during_the_first_minute_does_not_select_the_rejected_version() {
+    let version = Version::that_works();
+    let root = version.installation.path();
+    let one = root.join("versions/one");
+    let one_daemon = one.join("bin/cagentsd");
+    fs::remove_file(&one_daemon).unwrap();
+    place_built(&one_daemon);
+    for program in ["versions/zero/bin/cagents", "versions/zero/bin/cagentsd"] {
+        let program = root.join(program);
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::write(&program, "").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    symlink("versions/zero", root.join("previous")).unwrap();
+
+    let service = Service::start_from(&one_daemon, |daemon| {
+        daemon.env(TRIAL_ENV, "30");
+    });
+    let first = service.first.id();
+    let supervisor = service.supervisor();
+    assert_eq!(service.hello().tree.as_deref(), Some(one.as_path()));
+    let echo = Echo::start(&service);
+    echo.says_back(&service, "before");
+
+    // Update to version two (on trial for 30 s).
+    service.update(version.tree());
+    let second = service.served_by_another_than(first);
+    service.wait_until_ready();
+    assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
+    echo.says_back(&service, "during-trial");
+
+    // Go back to version one before the trial ends. Version two must not be
+    // kept as `current` and `previous` must stay `versions/zero`.
+    service.update(&one);
+    let third = service.served_by_another_than(second);
+    service.wait_until_ready();
+    assert_eq!(service.hello().tree.as_deref(), Some(one.as_path()));
+    assert_eq!(version.linked("current"), Some("versions/one".into()));
+    assert_eq!(version.linked("previous"), Some("versions/zero".into()));
+    assert_eq!(service.supervisor(), supervisor);
+    assert!(
+        !service.log().contains("this version stays"),
+        "{}",
+        service.log()
+    );
+    echo.says_back(&service, "back");
+    echo.shows(&service, "heard during-trial");
+
+    // After returning, the supervisor still brings version one back on a crash.
+    kill_and_see_it_gone(third);
+    service.served_by_another_than(third);
+    assert_eq!(service.hello().tree.as_deref(), Some(one.as_path()));
+    assert_eq!(version.linked("current"), Some("versions/one".into()));
+    assert_eq!(version.linked("previous"), Some("versions/zero".into()));
+}
+
+#[test]
 fn a_service_that_is_told_to_stop_during_an_update_stays_away() {
     let mut service = Service::start();
     let version = Version::that_works();

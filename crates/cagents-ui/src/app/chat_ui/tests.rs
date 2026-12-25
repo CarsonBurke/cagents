@@ -9629,8 +9629,8 @@ fn a_followup_waits_on_sign_in_or_no_allowance_and_allows_queue_controls() {
                 "{}model request failed: 402 Payment Required",
                 chat::ACP_NO_ALLOWANCE_PREFIX
             ),
-            "Queued · 1 · waiting for usage",
-            "Waiting for usage",
+            "Queued · 1 · waiting for you",
+            "Waiting for you",
             chat::failure::FailureKind::NoAllowance,
         ),
     ];
@@ -9717,6 +9717,220 @@ fn a_followup_waits_on_sign_in_or_no_allowance_and_allows_queue_controls() {
         assert!(
             chat_runtime(&app, card).followups.is_empty(),
             "{provider:?}"
+        );
+    }
+}
+
+/// Providers without automatic sign-in or usage/account-switch recovery (Muse
+/// and Oh My Pi) still hold follow-ups behind an access failure so they don't
+/// auto-fire into the refusal, but present them as waiting for the reader with
+/// Send now rather than promising automatic sign-in or usage resumption.
+#[test]
+fn muse_and_omp_access_held_followups_wait_for_you_without_auto_resume_copy() {
+    let cases = [
+        (
+            Provider::Muse,
+            format!(
+                "{}: sign in to Muse, then try again.",
+                chat::ACP_SIGN_IN_PREFIX
+            ),
+            chat::failure::FailureKind::Authentication,
+        ),
+        (
+            Provider::Muse,
+            format!(
+                "{}model request failed: 402 Payment Required",
+                chat::ACP_NO_ALLOWANCE_PREFIX
+            ),
+            chat::failure::FailureKind::NoAllowance,
+        ),
+        (
+            Provider::Omp,
+            "Authentication failed: invalid API key".to_owned(),
+            chat::failure::FailureKind::Authentication,
+        ),
+    ];
+    for (provider, error, expected_kind) in cases {
+        let (mut app, card, target) = live_app_for(provider, Some("followup-access-copy"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = true;
+            snapshot.capabilities.queue = false;
+        });
+        for text in ["first", "second"] {
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .replace_draft(text_editor::Content::with_text(text));
+            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+        }
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = false;
+            snapshot.finished_at = chat::now_ms();
+            snapshot.error = Some(error.clone());
+        });
+        drop(app.dispatch_queued(target));
+
+        let first_id = {
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.commands.is_idle(), "{provider:?}");
+            assert_eq!(
+                runtime.followups_wait_for_access(&runtime.snapshot),
+                Some(expected_kind),
+                "{provider:?}"
+            );
+            assert!(
+                !runtime.access_wait_recovers_automatically(expected_kind),
+                "{provider:?}"
+            );
+            assert!(runtime.queue_held(), "{provider:?}");
+            assert!(runtime.can_send_now(), "{provider:?}");
+            assert_eq!(
+                runtime.queue_title(2),
+                "Queued · 2 · waiting for you",
+                "{provider:?}"
+            );
+            let (_, names) = view::tests::queue_shown(runtime, 900.0);
+            assert!(
+                names
+                    .iter()
+                    .any(|name| name.contains("Waiting for you: send a message, or Send now")),
+                "{provider:?}: {names:?}"
+            );
+            assert!(
+                !names.iter().any(|name| {
+                    name.contains("Sent once you sign in again")
+                        || name.contains("Sent once this chat's account has usage")
+                }),
+                "{provider:?}: {names:?}"
+            );
+            runtime.followups[0].id
+        };
+        let shown = visible_text(&app, card);
+        assert!(
+            shown.iter().any(|text| text == "Waiting for you"),
+            "{provider:?}: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|text| text == "Send all now"),
+            "{provider:?}: {shown:?}"
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|text| text == "Waiting for sign-in" || text == "Waiting for usage"),
+            "{provider:?}: {shown:?}"
+        );
+
+        drop(app.handle_chat_ui(Action::RemoveQueued(target, QueueEntry::Local(first_id))));
+        {
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(
+                runtime.queue_title(1),
+                "Queued · 1 · waiting for you",
+                "{provider:?}"
+            );
+            assert!(runtime.queue_held(), "{provider:?}");
+            assert!(runtime.can_send_now(), "{provider:?}");
+            let (_, names) = view::tests::queue_shown(runtime, 900.0);
+            assert!(
+                names.iter().any(|name| {
+                    name.contains("Waiting for you. Waiting for you: send a message, or Send now")
+                }),
+                "{provider:?}: {names:?}"
+            );
+            assert!(
+                !names.iter().any(|name| {
+                    name.contains("Sent once you sign in again")
+                        || name.contains("Sent once this chat's account has usage")
+                        || name.contains("Waiting for sign-in")
+                        || name.contains("Waiting for usage")
+                }),
+                "{provider:?}: {names:?}"
+            );
+        }
+        let shown = visible_text(&app, card);
+        assert!(
+            shown.iter().any(|text| text == "Send now"),
+            "{provider:?}: {shown:?}"
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|text| text == "Waiting for sign-in" || text == "Waiting for usage"),
+            "{provider:?}: {shown:?}"
+        );
+    }
+}
+
+/// Providers with live sign-in recovery (Antigravity and Claude) keep showing
+/// sign-in waiting copy for follow-ups held behind a sign-in failure.
+#[test]
+fn antigravity_and_claude_sign_in_held_followups_wait_for_sign_in() {
+    let cases = [
+        (
+            Provider::Antigravity,
+            format!(
+                "{}: sign in to Antigravity, then try again.",
+                chat::ACP_SIGN_IN_PREFIX
+            ),
+        ),
+        (
+            Provider::Claude,
+            "Not logged in · Please run /login".to_owned(),
+        ),
+    ];
+    for (provider, error) in cases {
+        let (mut app, card, target) = live_app_for(provider, Some("followup-signin-copy"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = true;
+            snapshot.capabilities.queue = false;
+        });
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("resume after sign-in"));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = false;
+            snapshot.finished_at = chat::now_ms();
+            snapshot.error = Some(error.clone());
+        });
+        drop(app.dispatch_queued(target));
+
+        {
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.commands.is_idle(), "{provider:?}");
+            assert_eq!(
+                runtime.followups_wait_for_access(&runtime.snapshot),
+                Some(chat::failure::FailureKind::Authentication),
+                "{provider:?}"
+            );
+            assert!(
+                runtime
+                    .access_wait_recovers_automatically(chat::failure::FailureKind::Authentication),
+                "{provider:?}"
+            );
+            assert!(runtime.queue_held(), "{provider:?}");
+            assert!(runtime.can_send_now(), "{provider:?}");
+            assert_eq!(
+                runtime.queue_title(1),
+                "Queued · 1 · waiting for sign-in",
+                "{provider:?}"
+            );
+            let (_, names) = view::tests::queue_shown(runtime, 900.0);
+            assert!(
+                names.iter().any(|name| {
+                    name.contains(
+                        "Waiting for sign-in. Sent once you sign in again, or with Send now",
+                    )
+                }),
+                "{provider:?}: {names:?}"
+            );
+        }
+        let shown = visible_text(&app, card);
+        assert!(
+            shown.iter().any(|text| text == "Send now"),
+            "{provider:?}: {shown:?}"
         );
     }
 }
@@ -11404,10 +11618,10 @@ fn omp_snapshot_error_renders_provider_reason_once_while_idle() {
     let text = visible_text(&app, card);
     assert_eq!(
         text.iter()
-            .map(|text| text.matches("API quota exhausted").count())
+            .map(|text| text.matches("Oh My Pi usage limit reached").count())
             .sum::<usize>(),
         1,
-        "the provider reason must appear once in the chat view: {text:#?}"
+        "the classified usage-limit summary must appear once in the chat view: {text:#?}"
     );
     let runtime = chat_runtime(&app, card);
     assert!(runtime.snapshot.ready);
@@ -11415,6 +11629,25 @@ fn omp_snapshot_error_renders_provider_reason_once_while_idle() {
     assert_eq!(
         runtime.snapshot.activity(),
         crate::agent::ActivityState::Idle
+    );
+
+    show_chat_snapshot_for_test(
+        &mut app,
+        card,
+        Snapshot {
+            ready: true,
+            busy: false,
+            error: Some("Upstream model rejected the request".into()),
+            ..Snapshot::default()
+        },
+    );
+    let text = visible_text(&app, card);
+    assert_eq!(
+        text.iter()
+            .map(|text| text.matches("Upstream model rejected the request").count())
+            .sum::<usize>(),
+        1,
+        "an unclassified provider reason must appear once in the chat view: {text:#?}"
     );
 }
 
@@ -11880,31 +12113,35 @@ fn a_message_refused_between_two_processes_is_reported_as_held() {
 }
 
 /// A conversation whose provider exited during the wait keeps its exit as
-/// the reason, not advice to send again.
+/// the reason, not advice to send again, also where nothing answered.
 #[test]
 fn a_refusal_after_a_known_exit_leaves_the_exit_as_the_reason() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
-    let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-    let attempt = chat_runtime_attempt(&app, card);
-    // The provider exits while the switch waits; its wake goes unread
-    // while the switch is pending.
-    republish(&handle, |snapshot| snapshot.exited = true);
-    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
-    assert!(!chat_runtime(&app, card).snapshot.exited);
-    fail_start(
-        &mut app,
-        attempt,
-        crate::terminal_ipc::DAEMON_BUSY,
-        chat::Recovery::Busy,
-    );
-    let runtime = chat_runtime(&app, card);
-    assert!(runtime.snapshot.exited, "the refusal reads the exit");
-    assert_eq!(runtime.composer_note(), None);
-    assert_eq!(runtime.composer.text().trim(), "Keep this message");
-    assert!(!app.chat_ui.removed_accounts.contains(&card));
-    assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    for (message, recovery) in [
+        (crate::terminal_ipc::DAEMON_BUSY, chat::Recovery::Busy),
+        // The switch closed the original, and its answer was lost.
+        (
+            "the daemon did not answer within 70 s",
+            chat::Recovery::Unresponsive,
+        ),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let attempt = chat_runtime_attempt(&app, card);
+        // The provider exits while the switch waits; its wake goes unread
+        // while the switch is pending.
+        republish(&handle, |snapshot| snapshot.exited = true);
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        assert!(!chat_runtime(&app, card).snapshot.exited);
+        fail_start(&mut app, attempt, message, recovery);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.snapshot.exited, "the refusal reads the exit");
+        assert_eq!(runtime.composer_note(), None);
+        assert_eq!(runtime.composer.text().trim(), "Keep this message");
+        assert!(!app.chat_ui.removed_accounts.contains(&card));
+        assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    }
 }
 
 /// A switch that never reached a daemon able to answer it asked nothing,
@@ -12878,7 +13115,11 @@ pub(in crate::app) fn draft_chat_for_provider(app: &mut Cagents, provider: Provi
     draft_chat_in(app, provider, Path::new(FIXTURE_DIRECTORY))
 }
 
-pub(super) fn draft_chat_in(app: &mut Cagents, provider: Provider, directory: &Path) -> CardId {
+pub(in crate::app) fn draft_chat_in(
+    app: &mut Cagents,
+    provider: Provider,
+    directory: &Path,
+) -> CardId {
     let _ = app.new_native_chat(provider, Some(directory.to_owned()));
     let card = app.workspace.focused().unwrap();
     assert!(
@@ -14211,7 +14452,7 @@ fn a_codex_agents_later_report_answers_the_message_before_it() {
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
     let shown = visible_text(&app, card);
     assert!(
-        shown.contains(&"Finished · gpt-5.5 · low effort".to_owned()),
+        shown.contains(&"Finished · gpt-5.5 · Low effort".to_owned()),
         "{shown:?}"
     );
     assert!(
@@ -22541,6 +22782,7 @@ fn a_declined_send_is_a_notice_unless_the_conversation_cannot_go_on() {
         (delivery::RECONNECTING_INPUT, false),
         (delivery::CROWDED_INPUT, false),
         (delivery::RETIRING_INPUT, false),
+        (delivery::TURN_BEGAN, false),
         (delivery::OVERSIZED_INPUT, false),
         (delivery::HANDOVER_INPUT, false),
         (delivery::DAMAGED_INPUT, false),
@@ -37035,30 +37277,65 @@ fn live_codex_app(arguments: &[&str]) -> (Cagents, CardId) {
     (app, id)
 }
 
-/// #7759: Codex run in a terminal on its own keeps its conversation inside
-/// its process, so the switch can't work. It was offered anyway and failed
-/// in internal terms. Now it stays in view, unavailable, saying in plain
-/// words how to continue the conversation in chat; nothing is asked of the
-/// daemon. A CLI view of a served thread still switches, in either spelling
-/// of `--remote`, and so does a stopped Codex terminal, into a new chat.
+/// #7759, #7770: Codex run in a terminal on its own keeps its conversation
+/// inside its process. Switching it to chat has the daemon end it first, and a
+/// refusal leaves it running and says why. A CLI view of a served thread
+/// switches as it is, in either spelling of `--remote`, and so does a stopped
+/// Codex terminal, into a new chat.
 #[test]
-fn a_codex_running_on_its_own_says_how_to_continue_in_chat() {
+fn a_codex_running_on_its_own_stays_in_its_terminal_until_it_ends_for_chat() {
     for arguments in [&[][..], &["resume", KNOWN_THREAD], &["--model", "gpt-5"]] {
         let (mut app, id) = live_codex_app(arguments);
-        assert!(app.chat_switch_available(id), "the switch stays in view");
-        assert!(!app.chat_switch_ready(id));
-        assert_eq!(
-            app.chat_switch_blocker(id).as_deref(),
-            Some(CODEX_TERMINAL_KEEPS_CONVERSATION)
-        );
+        assert!(app.chat_switch_ready(id));
         let before = app.card_state(id).unwrap().clone();
+        let CardKind::Terminal(TerminalSession { id: terminal, .. }) = before.kind else {
+            unreachable!()
+        };
+        let answer = |app: &mut Cagents, recovery| {
+            let _ = app.update(Message::ChatUi(Action::CodexEnded(
+                id,
+                terminal,
+                Err(chat::StartFailure {
+                    message: "Codex is working.".into(),
+                    recovery,
+                }),
+            )));
+        };
+
         let _ = app.update(Message::ChatUi(Action::Switch(id)));
-        assert!(
-            !app.chat_start_pending(id),
-            "nothing is asked of the daemon"
-        );
+        assert!(!app.chat_start_pending(id), "no chat starts beside it");
+        assert!(app.terminal_switch_progress(id).is_some());
+        assert!(app.chat_switch_blocker(id).unwrap().contains("Connecting"));
+        assert!(app.notices.entries.is_empty());
+        let _ = app.update(Message::ChatUi(Action::Switch(id)));
+        assert!(errors(&app).is_empty(), "a second press says to wait");
+
+        // The answer counts though a dialog is open when it comes.
+        app.dialogs.transient_work_close = Some(cosmic::iced::window::Id::unique());
+        assert!(app.modal_is_open());
+        answer(&mut app, chat::Recovery::Retry);
+        app.dialogs.transient_work_close = None;
         assert_eq!(app.card_state(id).unwrap(), &before);
-        assert_eq!(errors(&app), [CODEX_TERMINAL_KEEPS_CONVERSATION]);
+        assert!(app.terminal_switch_progress(id).is_none());
+        assert!(app.chat_switch_ready(id), "it can be switched again");
+        assert!(errors(&app).is_empty(), "a step to take is no fault");
+        assert_eq!(
+            attach_failure_details(&app, id).as_deref(),
+            Some("Codex is working.")
+        );
+
+        // An answer nobody waits for any more changes nothing.
+        let _ = app.update(Message::ChatUi(Action::CodexEnded(
+            id,
+            terminal,
+            Ok(codex_hint()),
+        )));
+        assert_eq!(app.card_state(id).unwrap(), &before);
+
+        let _ = app.update(Message::ChatUi(Action::Switch(id)));
+        answer(&mut app, chat::Recovery::Blocked);
+        assert_eq!(app.card_state(id).unwrap(), &before);
+        assert_eq!(errors(&app).len(), 1);
 
         let card = app.card_state_mut(id).unwrap();
         let CardKind::Terminal(terminal) = &mut card.kind else {
@@ -37078,8 +37355,209 @@ fn a_codex_running_on_its_own_says_how_to_continue_in_chat() {
         &["--remote", "unix://"][..],
         &["--remote=unix:///run/codex.sock"],
     ] {
-        let (app, id) = live_codex_app(remote);
+        let (mut app, id) = live_codex_app(remote);
         assert_eq!(app.chat_switch_blocker(id), None);
+        let _ = app.update(Message::ChatUi(Action::Switch(id)));
+        assert!(!app.codex_ending_for_chat(id));
+    }
+}
+
+fn codex_hint() -> String {
+    crate::model::agent_recovery::hint_from_launch(&crate::model::LaunchRecipe {
+        program: "codex".into(),
+        arguments: vec!["resume".into(), KNOWN_THREAD.into()],
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    })
+    .unwrap()
+}
+
+/// An app in front of a terminal whose shell runs a Codex the person typed
+/// there, and that terminal. The directory holds the app's saved state.
+fn codex_typed_into_a_shell() -> (Cagents, tempfile::TempDir, CardId, TerminalId) {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let card = stopped_agent_terminal(&mut app, &[], true);
+    let CardKind::Terminal(terminal) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    // Codex was typed into a shell.
+    terminal.launch.program = "bash".into();
+    terminal.launch.arguments.clear();
+    terminal.launch.working_directory = directory.path().to_path_buf();
+    // Recognized there, without a conversation the window knows of.
+    terminal.resume_hint =
+        crate::model::agent_recovery::observed_hint_from_launch(&crate::model::LaunchRecipe {
+            program: "codex".into(),
+            arguments: Vec::new(),
+            ..terminal.launch.clone()
+        });
+    terminal.continuity = TerminalContinuity::Live {
+        host_session_id: crate::model::HostSessionId::new("host"),
+        boot_id: crate::model::BootId::new("boot"),
+        host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+    };
+    let id = terminal.id;
+    (app, directory, card, id)
+}
+
+/// #7770: once the Codex a person ran by hand has ended for it, its
+/// conversation goes on in chat in the terminal's place, whether the window
+/// hears of the end or the daemon's answer first. An end the person asked for
+/// is no failure to report.
+#[test]
+fn a_codex_ended_for_chat_continues_its_conversation_in_its_place() {
+    let executor = crate::app::tests::current_thread_runtime();
+    let _entered = executor.enter();
+    for heard_first in [false, true] {
+        let (mut app, _directory, card, id) = codex_typed_into_a_shell();
+
+        let _ = app.update(Message::ChatUi(Action::Switch(card)));
+        assert!(app.codex_ending_for_chat(card));
+        assert!(app.refuse_busy_resume(), "nothing opens before it does");
+        app.status = None;
+        if heard_first {
+            app.retire_ended_terminal(card, 137, Some("Killed"), false);
+            assert!(app.terminal_switch_progress(card).is_some());
+        }
+        let _ = app.update(Message::ChatUi(Action::CodexEnded(
+            card,
+            id,
+            Ok(codex_hint()),
+        )));
+
+        assert!(app.notices.entries.is_empty(), "{:?}", errors(&app));
+        assert!(app.ended_terminal(card).is_some());
+        assert!(!app.terminal_switch_pending(card));
+        let chat = app.workspace.focused().unwrap();
+        assert_ne!(chat, card);
+        let CardKind::Chat(session) = &app.card_state(chat).unwrap().kind else {
+            panic!("the conversation is a chat");
+        };
+        assert_eq!(session.launch.provider, Provider::Codex);
+        assert_eq!(session.launch.session_id.as_deref(), Some(KNOWN_THREAD));
+        assert_eq!(app.terminal_close_state.completed_release, Some(card));
+    }
+}
+
+/// #7770: Codex takes a while to end, and the person may type elsewhere by
+/// then. With its terminal still in front the chat takes its place, and the
+/// control they type in keeps the keyboard.
+#[test]
+fn a_codex_ended_for_chat_leaves_the_keyboard_where_the_person_types() {
+    let executor = crate::app::tests::current_thread_runtime();
+    let _entered = executor.enter();
+    for dialog in [false, true] {
+        let (mut app, _directory, card, id) = codex_typed_into_a_shell();
+        // The sidebar offers its search once it has a project.
+        super::new_chat_scope_tests::add_project(&mut app, "acme-api", "/workspace/acme-api");
+        let _ = app.update(Message::ChatUi(Action::Switch(card)));
+        let mut window = crate::app::tests::Keyboard::new(&mut app);
+        window.update(Message::FocusProjectSearch);
+        let held = window.focused();
+        assert_eq!(held, Some(crate::app::sidebar::search_focus_id()));
+        if dialog {
+            window.app.dialogs.transient_work_close = Some(cosmic::iced::window::Id::unique());
+        }
+        let ended = window.app.update(Message::ChatUi(Action::CodexEnded(
+            card,
+            id,
+            Ok(codex_hint()),
+        )));
+        window.app.dialogs.transient_work_close = None;
+        window.run_operations(ended);
+
+        let chat = window.app.workspace.focused().unwrap();
+        assert_ne!(chat, card, "dialog: {dialog}");
+        assert!(matches!(
+            window.app.card_state(chat).unwrap().kind,
+            CardKind::Chat(_)
+        ));
+        assert_eq!(window.focused(), held, "dialog: {dialog}");
+    }
+}
+
+/// #7770: a person who went on to something else stays there. The terminal
+/// keeps its place, says that its chat can be opened, and opens it when asked.
+#[test]
+fn a_codex_ended_for_chat_waits_for_a_person_who_moved_on() {
+    let executor = crate::app::tests::current_thread_runtime();
+    let _entered = executor.enter();
+    for moved in ["another pane", "another channel", "its name", "saved chats"] {
+        let (mut app, _directory, card, id) = codex_typed_into_a_shell();
+        let _ = app.update(Message::ChatUi(Action::Switch(card)));
+        match moved {
+            "another pane" => {
+                live_chat(&mut app, Some("neighbour"));
+            }
+            "another channel" => {
+                let chat = live_chat(&mut app, Some("neighbour"));
+                let state = app.card_state(chat).unwrap().clone();
+                app.workspace = Cagents::rebuild_workspace(&WorkspaceState {
+                    focused: Some(chat),
+                    cards: vec![state].into(),
+                    ..WorkspaceState::default()
+                });
+                let project = crate::model::ProjectId::new();
+                let durable = Arc::make_mut(&mut app.durable);
+                durable.channels = [card, chat]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ordinal, card)| crate::model::ProjectChannel {
+                        id: crate::model::ChannelId::new(),
+                        project_id: project,
+                        title: format!("Channel {ordinal}"),
+                        title_source: Default::default(),
+                        ordinal: ordinal as u32,
+                        shared: false,
+                        cards: vec![card],
+                        focused: Some(card),
+                        checkout: None,
+                    })
+                    .collect();
+                durable.active_channel = Some(durable.channels[1].id);
+            }
+            "its name" => {
+                let _ = app.update(Message::ChromeUi(chrome_ui::Action::Rename(card)));
+                assert!(app.chrome_ui.is_renaming());
+            }
+            _ => app.resume_ui.open = true,
+        }
+        let front = app.workspace.focused();
+        let shown = app.workspace.order().collect::<Vec<_>>();
+        let channel = app.durable.active_channel;
+        let _ = app.update(Message::ChatUi(Action::CodexEnded(
+            card,
+            id,
+            Ok(codex_hint()),
+        )));
+
+        assert_eq!(app.workspace.focused(), front, "{moved}");
+        assert_eq!(app.durable.active_channel, channel, "{moved}");
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), shown, "{moved}");
+        assert_eq!(app.chrome_ui.is_renaming(), moved == "its name");
+        assert_eq!(app.resume_ui.open, moved == "saved chats");
+        assert!(app.ended_terminal(card).is_some(), "{moved}");
+        assert!(!app.terminal_switch_pending(card), "{moved}");
+        assert!(errors(&app).is_empty(), "{moved}");
+        assert_eq!(
+            attach_failure_details(&app, card).as_deref(),
+            Some("Codex has ended. Choose Switch to chat in its pane to go on."),
+            "{moved}"
+        );
+        if moved != "another pane" {
+            continue;
+        }
+
+        drop(app.focus_workspace_card(card));
+        let _ = app.update(Message::ChatUi(Action::Switch(card)));
+        let chat = app.workspace.focused().unwrap();
+        let CardKind::Chat(session) = &app.card_state(chat).unwrap().kind else {
+            panic!("the conversation is a chat");
+        };
+        assert_eq!(session.launch.session_id.as_deref(), Some(KNOWN_THREAD));
     }
 }
 
@@ -48528,6 +49006,79 @@ fn a_chat_waiting_for_its_view_asks_and_is_stopped_when_closed() {
     assert!(app.background_close_for_test(card).is_none());
 }
 
+/// Saved text awaiting admission that no view lists, or whose view already
+/// retired or closed it, or whose agent had already exited, closes without
+/// asking and without scheduling a stop when it isn't listed in a live view
+/// (#9818).
+#[test]
+fn an_unlisted_retired_or_exited_chat_awaiting_admission_closes_unasked() {
+    // Saved text no view lists (`disconnected == false`, as from
+    // `await_shared_chat_admission`) has nothing to ask about or stop.
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+    app.chat_runtime_mut(target).unwrap().connection = Connection::AwaitingAdmission;
+    app.sidebar_state.clear_agent_activity(card);
+    assert!(!app.chat_awaits_its_view(card));
+    assert_eq!(app.chat_working_session(card), None);
+    drop(app.update(Message::EndCard(card)));
+    assert!(!app.chat_close_asked(card));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    assert!(app.background_close_for_test(card).is_none());
+
+    // A view that already retired the pane, or a closed shared pane, is not
+    // awaiting admission to a live view.
+    for closed_elsewhere in [false, true] {
+        let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+        share_close_source(&mut app, card);
+        if closed_elsewhere {
+            app.shared_views.closed.insert(card);
+        } else {
+            app.workspace_model.views[0].retired.push(card);
+        }
+        app.chat_runtime_mut(target).unwrap().connection = Connection::AwaitingAdmission;
+        app.sidebar_state.clear_agent_activity(card);
+        assert!(
+            !app.chat_awaits_its_view(card),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        assert_eq!(
+            app.chat_working_session(card),
+            None,
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        drop(app.update(Message::CloseCard(card)));
+        assert!(
+            !app.chat_close_asked(card),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        assert!(
+            !app.is_put_away(card),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        assert!(
+            !app.card_state(card).unwrap().existence.is_open(),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        assert!(
+            app.background_close_for_test(card).is_none(),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+    }
+
+    // A listed chat awaiting admission whose agent had already stopped closes
+    // without asking, even while `disconnected == false`.
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+    share_close_source(&mut app, card);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).exited = true;
+    runtime.connection = Connection::AwaitingAdmission;
+    app.sidebar_state.clear_agent_activity(card);
+    assert!(app.chat_awaits_its_view(card));
+    assert_eq!(app.chat_working_session(card), None);
+    drop(app.update(Message::EndCard(card)));
+    assert!(!app.chat_close_asked(card));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+}
+
 /// Claude Code's to-do list is the plan the card above the transcript pins,
 /// so its call draws no row of its own; one that failed changed nothing and
 /// says so, and another provider's tool of that name is only a tool.
@@ -49135,6 +49686,88 @@ fn an_opened_step_is_drawn_again_once_its_colours_are_read() {
     let moved = app.chat_ui.next_target(card);
     app.chat_runtime_mut(target).unwrap().retarget(moved);
     assert!(colours(&app).is_some());
+}
+
+/// Switching an agent's terminal to chat stops the agent, so one that works,
+/// waits or left something running asks first. An idle one, and a view of a
+/// Codex thread the daemon serves, switch at once.
+#[test]
+fn switching_a_working_terminal_to_chat_asks_before_ending_its_turn() {
+    use crate::agent::ActivityState;
+    let working = |arguments: &[&str], state| {
+        let (mut app, card) = live_codex_app(arguments);
+        app.sidebar_state
+            .set_card_activity(card, crate::agent::Activity::new(Provider::Codex, state));
+        (app, card)
+    };
+    for state in [
+        ActivityState::Working,
+        ActivityState::Approval,
+        ActivityState::LeftRunning,
+    ] {
+        let (mut app, card) = working(&["resume", KNOWN_THREAD], state);
+        drop(app.update(Message::ChatUi(Action::Switch(card))));
+        assert!(app.chat_close_dialog_visible(), "{state:?}");
+        drop(app.chat_close_dialog());
+        assert!(!app.codex_ending_for_chat(card), "{state:?}");
+        drop(app.update(Message::CancelChatClose));
+        assert!(!app.chat_close_dialog_visible());
+        assert!(!app.codex_ending_for_chat(card), "it stays in its terminal");
+        drop(app.update(Message::ChatUi(Action::Switch(card))));
+        drop(app.update(Message::ConfirmChatClose));
+        assert!(!app.chat_close_dialog_visible());
+        assert!(app.codex_ending_for_chat(card), "{state:?}");
+    }
+
+    // Over before the person answers, its turn leaves nothing they agreed to
+    // end.
+    let (mut over, card) = working(&["resume", KNOWN_THREAD], ActivityState::Working);
+    drop(over.update(Message::ChatUi(Action::Switch(card))));
+    assert!(over.terminal_switch_would_end(card).is_some());
+    over.sidebar_state.set_card_activity(
+        card,
+        crate::agent::Activity::new(Provider::Codex, ActivityState::Idle),
+    );
+    assert!(over.chat_close_dialog_visible());
+    drop(over.chat_close_dialog());
+    assert!(over.terminal_switch_would_end(card).is_none());
+    drop(over.update(Message::ConfirmChatClose));
+    assert!(over.codex_ending_for_chat(card));
+
+    let (mut claude, card) = live_codex_app(&[]);
+    let CardKind::Terminal(terminal) = &mut claude.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    terminal.launch.program = "claude".into();
+    terminal.resume_hint =
+        Some(serde_json::json!({"version": 2, "recipe": terminal.launch}).to_string());
+    claude.sidebar_state.set_card_activity(
+        card,
+        crate::agent::Activity::new(Provider::Claude, ActivityState::Question),
+    );
+    drop(claude.update(Message::ChatUi(Action::Switch(card))));
+    assert!(claude.chat_close_dialog_visible());
+    assert!(!claude.chat_start_pending(card));
+    drop(claude.update(Message::ConfirmChatClose));
+    assert!(claude.chat_start_pending(card));
+
+    let (mut idle, card) = working(&["resume", KNOWN_THREAD], ActivityState::Idle);
+    drop(idle.update(Message::ChatUi(Action::Switch(card))));
+    assert!(!idle.chat_close_dialog_visible());
+    assert!(idle.codex_ending_for_chat(card));
+
+    let (mut view, card) = working(
+        &["resume", KNOWN_THREAD, "--remote", "unix://"],
+        ActivityState::Working,
+    );
+    drop(view.update(Message::ChatUi(Action::Switch(card))));
+    assert!(!view.chat_close_dialog_visible());
+    assert!(!view.codex_ending_for_chat(card));
+    assert!(
+        view.chat_switch_blocker(card)
+            .unwrap()
+            .contains("Connecting")
+    );
 }
 
 /// Switching a chat to its terminal ends its turn, so one that is working
