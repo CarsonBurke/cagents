@@ -1060,13 +1060,26 @@ impl History {
             .filter(|(uuid, _)| seen.contains(uuid.as_str()))
             .map(|(_, offset)| *offset)
             .max();
+        let made_way: HashSet<&str> = stops
+            .iter()
+            .filter(|stop| stop.made_way)
+            .map(|stop| stop.id.as_str())
+            .collect();
+        let stop_notices = provider_stops
+            .iter()
+            .filter_map(|(offset, uuid)| {
+                let notice = if made_way.contains(uuid.as_str()) {
+                    chat::CUT_SHORT_NOTICE
+                } else if stopped_by_updates.contains(uuid) {
+                    chat::STOPPED_BY_UPDATE_NOTICE
+                } else {
+                    return None;
+                };
+                Some((*offset, notice))
+            })
+            .collect();
         let stop_markers =
             index_stop_markers(stops, &nodes, &chain, &provider_stops, &refused_results);
-        let update_stops = provider_stops
-            .iter()
-            .filter(|(_, uuid)| stopped_by_updates.contains(*uuid))
-            .map(|(offset, _)| *offset)
-            .collect();
         let stopped_tools =
             index_stopped_tools(&nodes, &stop_markers, &provider_stops, &result_calls);
         let active_offsets: HashSet<u64> = seen
@@ -1126,7 +1139,7 @@ impl History {
             result_calls,
             steers,
             stop_markers,
-            update_stops,
+            stop_notices,
             stopped_tools,
             unavailable_results,
             tool_identities,
@@ -1839,7 +1852,7 @@ impl History {
                         frame,
                         steered: self.steers.contains(&offset),
                         stop_markers: self.stop_markers.get(&offset).cloned().unwrap_or_default(),
-                        stopped_by_update: self.update_stops.contains(&offset),
+                        stop_notice: self.stop_notices.get(&offset).copied(),
                         stopped_tools: self
                             .stopped_tools
                             .get(&offset)
@@ -1857,7 +1870,7 @@ impl History {
                     frame: Value::Null,
                     steered: false,
                     stop_markers: Vec::new(),
-                    stopped_by_update: false,
+                    stop_notice: None,
                     stopped_tools: HashSet::new(),
                     unavailable_results: HashSet::new(),
                     tool_calls: HashMap::new(),

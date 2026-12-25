@@ -265,6 +265,86 @@ fn a_turn_cut_short_to_deliver_is_not_a_failure_or_a_stop() {
     ));
 }
 
+/// What the markers of stopped turns say, as each last stood.
+fn stop_words(events: &[Event]) -> Vec<String> {
+    let mut words: Vec<(&str, &str)> = Vec::new();
+    for event in events {
+        if let Event::Item(item) = event
+            && chat::is_stopped_notice(&item.content)
+            && let ItemContent::Delivery { summary, .. } = &item.content
+        {
+            match words.iter_mut().find(|(id, _)| *id == item.id) {
+                Some((_, said)) => *said = summary,
+                None => words.push((&item.id, summary)),
+            }
+        }
+    }
+    words.into_iter().map(|(_, said)| said.to_owned()).collect()
+}
+
+/// Claude Code records the same stop for a reply that made way for a Send now
+/// and for the person's own Stop. The one says it was cut short for their
+/// message, here and once reopened; the other keeps its words, though it was
+/// pressed after the record was drawn.
+#[test]
+fn a_reply_that_made_way_says_so_unless_the_person_pressed_stop() {
+    const SESSION: &str = "4a6def45-da52-4c57-a1bc-1932312dab8e";
+    for (stopped, expected) in [
+        (None, chat::CUT_SHORT_NOTICE),
+        (Some("before"), chat::STOPPED_NOTICE),
+        (Some("after"), chat::STOPPED_NOTICE),
+    ] {
+        let saved = tempfile::tempdir().unwrap();
+        let root = saved.path().join("stop-markers");
+        let mut adapter = working();
+        adapter.session_id = Some(SESSION.into());
+        adapter.saved_root = Some(root.clone());
+        let first = queue(&mut adapter, "first", PromptMode::Steer, true);
+        let asked = adapter.command(Command::SendQueuedNow).unwrap();
+        answer(
+            &mut adapter,
+            &asked,
+            json!({"still_queued":[first],"send_now":"stopped"}),
+        );
+        if stopped == Some("before") {
+            adapter.command(Command::Interrupt).unwrap();
+        }
+        let mut events = adapter
+            .receive(
+                json!({"type":"user","uuid":"stop-record","parent_tool_use_id":null,
+                "message":{"role":"user","content":[
+                    {"type":"text","text":"[Request interrupted by user]"}]}}),
+            )
+            .unwrap()
+            .events;
+        if stopped == Some("after") {
+            adapter.command(Command::Interrupt).unwrap();
+        }
+        events.extend(
+            adapter
+                .receive(
+                    json!({"type":"result","subtype":"error_during_execution","is_error":true,
+                    "terminal_reason":"aborted_streaming","stop_reason":null,
+                    "errors":["[ede_diagnostic] result_type=user"]}),
+                )
+                .unwrap()
+                .events,
+        );
+        assert_eq!(stop_words(&events), [expected], "{stopped:?}");
+        // The transcript keeps only the record, so what it was is noted.
+        let noted: Vec<_> = stop_markers::load(&root, SESSION)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|receipt| (receipt.id, receipt.made_way))
+            .collect();
+        if stopped.is_none() {
+            assert_eq!(noted, [("stop-record".to_owned(), true)]);
+        } else {
+            assert!(noted.is_empty(), "{stopped:?}: {noted:?}");
+        }
+    }
+}
+
 fn finished(step: &Step) -> bool {
     step.events.iter().any(|event| {
         matches!(
@@ -771,6 +851,7 @@ mod recorded {
         assert!(replay.errors().is_empty(), "{:?}", replay.errors());
         // Only the turn it made way for reports, and it succeeded.
         assert_eq!(replay.outcomes(), [crate::notifications::Kind::Succeeded]);
+        assert_eq!(stop_words(&replay.events), [chat::CUT_SHORT_NOTICE]);
         assert!(
             replay
                 .shown_text()

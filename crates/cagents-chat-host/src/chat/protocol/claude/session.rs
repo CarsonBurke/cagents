@@ -730,10 +730,41 @@ impl Claude {
     /// pressed meanwhile makes it their stop, and a failure with its own
     /// account of itself is still that failure.
     pub(super) fn result_made_way(&self, frame: &Value) -> bool {
+        self.making_way() && cut_short(frame)
+    }
+
+    /// Whether a stop of the turn now is its making way for the person's
+    /// Send now rather than a Stop they pressed.
+    pub(super) fn making_way(&self) -> bool {
         self.send_now_request.is_some()
             && self.send_now.is_some_and(chat::SendNow::in_flight)
             && self.interruption.is_none()
-            && cut_short(frame)
+    }
+
+    /// Has the marker of the turn that just ended say what stopped it, now
+    /// that its result has. A Stop pressed after the record was drawn makes
+    /// it the person's, and one Claude Code refused does not. The transcript
+    /// keeps only the record, so a turn that made way is noted beside it.
+    pub(super) fn settle_stop_drawn(&mut self, made_way: bool, step: &mut Step) {
+        let Some((mut marker, record)) = self.stop_drawn.take() else {
+            return;
+        };
+        let notice = if made_way {
+            chat::CUT_SHORT_NOTICE
+        } else {
+            chat::STOPPED_NOTICE
+        };
+        if chat::explain_stop(&mut marker, notice) {
+            step.events.push(Event::Item(marker));
+        }
+        if made_way {
+            let receipt = StopReceipt {
+                id: record,
+                anchors: Vec::new(),
+                made_way: true,
+            };
+            self.save_stop(self.session_id.as_deref(), &receipt);
+        }
     }
     /// Settles a courier steer Claude Code dropped, which goes back to the
     /// courier to deliver after the turn. Only one a reset cleared after
@@ -905,6 +936,7 @@ impl Claude {
             self.suggestion_turn = None;
             step.events.push(Event::PromptSuggestionCleared);
             self.stop_marked = false;
+            self.stop_drawn = None;
             TurnBoundary::Started.publish(&mut step.events);
         }
     }

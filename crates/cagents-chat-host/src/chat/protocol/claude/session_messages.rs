@@ -276,10 +276,10 @@ impl Claude {
             if let Some(message) = message {
                 let start = step.events.len();
                 self.apply_message(message, &mut step, true, false);
-                if record.stopped_by_update {
+                if let Some(notice) = record.stop_notice {
                     for event in &mut step.events[start..] {
                         if let Event::Item(item) = event {
-                            chat::explain_stop(item, chat::STOPPED_BY_UPDATE_NOTICE);
+                            chat::explain_stop(item, notice);
                         }
                     }
                 }
@@ -352,7 +352,7 @@ impl Claude {
         let mut retired_agents = Vec::new();
         if matches!(content, MessageContent::Stop) {
             let id = frame["message"]["id"].as_str().unwrap_or(carrier);
-            let marker = chat::stopped_notice(format!("{id}:0"));
+            let mut marker = chat::stopped_notice(format!("{id}:0"));
             self.track_carrier(carrier, vec![marker.id.clone()], child);
             if track_refusals {
                 self.settle_stopped_calls(child, step);
@@ -370,6 +370,12 @@ impl Claude {
                 });
                 self.stop_marked = true;
                 return;
+            }
+            if child.is_none() && !history {
+                if self.making_way() {
+                    chat::explain_stop(&mut marker, chat::CUT_SHORT_NOTICE);
+                }
+                self.stop_drawn = Some((marker.clone(), carrier.to_owned()));
             }
             step.events.push(Event::Item(marker));
             match child {

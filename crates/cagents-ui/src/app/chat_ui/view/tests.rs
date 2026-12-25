@@ -6836,7 +6836,8 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
     }
 }
 
-/// A turn cagents ended is never put on the person.
+/// A turn cagents ended, or that made way for a Send now, never reads as the
+/// person's own stop.
 #[test]
 fn a_stop_marker_says_when_cagents_ended_the_turn() {
     let mut item = chat::stopped_notice("turn:stopped".into());
@@ -6847,6 +6848,8 @@ fn a_stop_marker_says_when_cagents_ended_the_turn() {
             "cagents stopped an earlier turn to update",
         ),
         (chat::CUT_OFF_NOTICE, "An earlier turn was cut off"),
+        // It says which reply, so it holds whatever has started since.
+        (chat::CUT_SHORT_NOTICE, chat::CUT_SHORT_NOTICE),
     ] {
         assert!(chat::explain_stop(&mut item, notice));
         for (compacting, caption) in [(false, notice), (true, earlier)] {

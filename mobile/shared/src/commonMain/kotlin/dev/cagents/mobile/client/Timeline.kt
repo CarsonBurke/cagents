@@ -119,7 +119,8 @@ fun conversationTimeline(rows: List<TranscriptRow>, state: ConversationState): L
     return out
 }
 
-/** How the computer marks where a turn stopped: the notices `is_stopped_notice` in src/chat.rs knows. */
+/** How the computer marks where a turn stopped: the notices `is_stopped_notice` in src/chat.rs knows, but
+ * for a reply cut short for the next message, which goes on rather than ends there. */
 private val STOP_NOTICES = setOf("You stopped this turn", "cagents stopped this turn to update", "This turn was cut off")
 
 /** What [this] says of a stop, when that is all it is. */
