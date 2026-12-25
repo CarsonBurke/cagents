@@ -221,8 +221,21 @@ fn doubted(doubt: StartProblem) -> Refusal {
     (doubt.why_paused().to_owned(), doubt)
 }
 
+/// Opens an automation's folder to start it there. One that is gone is told in
+/// the words its page has for that; anything else keeps its own reason, since
+/// the folder may still be there.
+fn open_to_start(path: &Path) -> Result<Arc<File>, Refusal> {
+    open(path).map_err(|error| {
+        if working_directory::is_gone(path) {
+            doubted(StartProblem::Folder)
+        } else {
+            unusable(error)
+        }
+    })
+}
+
 pub(super) fn verify(path: &Path, expected: &Identity) -> Result<(Arc<File>, Identity), Refusal> {
-    let directory = open(path).map_err(unusable)?;
+    let directory = open_to_start(path)?;
     let actual = Identity::capture(&directory).map_err(unusable)?;
     match expected.doubt(&actual) {
         Some(doubt) => Err(doubted(doubt)),
@@ -233,7 +246,7 @@ pub(super) fn verify(path: &Path, expected: &Identity) -> Result<(Arc<File>, Ide
 /// A precheck request is issued on this boot with the verified descriptor's
 /// exact identity. The helper must open that same directory before starting.
 pub(super) fn reopen(path: &Path, expected: &DirectoryIdentity) -> Result<Arc<File>, Refusal> {
-    let directory = open(path).map_err(unusable)?;
+    let directory = open_to_start(path)?;
     let found = working_directory::identity(&directory).map_err(unusable)?;
     if found.device != expected.device || found.inode != expected.inode {
         return Err(doubted(StartProblem::FolderDifferent));
@@ -265,6 +278,52 @@ mod tests {
         std::os::unix::fs::symlink(root.join("old"), &path).unwrap();
         let (_, problem) = verify(&path, &identity).unwrap_err();
         assert_eq!(problem, StartProblem::Folder, "nothing to confirm there");
+    }
+
+    #[test]
+    fn only_a_folder_that_is_not_there_is_told_as_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let parent = root.join("worktrees");
+        let path = parent.join("worktree");
+        std::fs::create_dir_all(&path).unwrap();
+        let identity = Identity::capture(&open(&path).unwrap()).unwrap();
+        let gone = doubted(StartProblem::Folder);
+        let refusals = || {
+            [
+                verify(&path, &identity).unwrap_err(),
+                reopen(&path, identity.raw()).unwrap_err(),
+            ]
+        };
+
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root looks past the permissions.
+        let refused = path.symlink_metadata().is_err().then(refusals);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for (why, problem) in refused.into_iter().flatten() {
+            assert_eq!(problem, StartProblem::Folder);
+            assert_ne!(why, gone.0);
+            assert!(why.contains("Permission denied"), "{why}");
+        }
+
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(refusals(), [gone.clone(), gone.clone()]);
+        std::fs::remove_dir(&parent).unwrap();
+        assert_eq!(refusals(), [gone.clone(), gone.clone()]);
+
+        // Neither a file in its way nor a link that leads nowhere says so.
+        std::fs::write(&parent, "").unwrap();
+        for (why, problem) in refusals() {
+            assert_eq!(problem, StartProblem::Folder);
+            assert_ne!(why, gone.0);
+        }
+        std::fs::remove_file(&parent).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere"), &parent).unwrap();
+        for (why, problem) in refusals() {
+            assert_eq!(problem, StartProblem::Folder);
+            assert!(why.contains("symbolic link"), "{why}");
+        }
     }
 
     #[cfg(target_os = "macos")]

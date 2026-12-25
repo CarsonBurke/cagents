@@ -490,6 +490,118 @@ fn a_replaced_directory_pauses_an_automation_whose_channel_is_gone() {
     assert!(!registry.automation(firing.automation).unwrap().enabled);
 }
 
+/// Run now is refused before there is a run, and a run that was due fails, in
+/// the words the automation's page has for a folder that is gone.
+#[test]
+fn a_deleted_folder_starts_nothing_and_is_told_the_same_by_hand_and_on_time() {
+    use crate::{automations::StartProblem, model::ProjectKind, workspace_model::ModelEdit};
+
+    let name = "host::automations::broker::tests::a_deleted_folder_starts_nothing_and_is_told_the_same_by_hand_and_on_time";
+    if crate::host::agent_execution::tests::isolated(name).is_some() {
+        return;
+    }
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let project = directory.path().canonicalize().unwrap().join("project");
+    let worktree = project.join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let identity = crate::host::automations::target::Identity::capture(
+        &std::fs::File::open(&worktree).unwrap(),
+    )
+    .unwrap();
+    let mut definition = automation.definition;
+    definition.agent.target = crate::agent_execution::Target {
+        repository: project.clone(),
+        directory: worktree.clone(),
+        placement: None,
+    };
+    let registry = || handle.0.registry.lock().unwrap();
+    let due = crate::automations::Occurrence {
+        due_ms: 60_000,
+        local: "1970-01-01T00:01".into(),
+    };
+    let automation = {
+        let mut registry = registry();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: project,
+                name: "Project".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        let automation = registry
+            .create_automation(definition, 100, identity)
+            .unwrap();
+        registry
+            .set_automation_enabled(
+                automation.id,
+                automation.revision,
+                Some(due.clone()),
+                true,
+                110,
+            )
+            .unwrap();
+        registry.automation(automation.id).unwrap()
+    };
+    let run_now = || {
+        let request = Uuid::new_v4();
+        let refusal = handle
+            .run_now(automation.id, automation.execution_revision, request, true)
+            .unwrap_err()
+            .to_string();
+        let registry = registry();
+        assert!(registry.active_automation_firings().unwrap().is_empty());
+        assert!(
+            registry
+                .previous_manual_automation_firing(
+                    automation.id,
+                    automation.execution_revision,
+                    request
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(registry.automation(automation.id).unwrap(), automation);
+        refusal
+    };
+
+    std::fs::remove_dir(&worktree).unwrap();
+    let gone = StartProblem::Folder.why_paused();
+    assert_eq!(run_now(), gone);
+
+    // Something that isn't a folder is there: nothing says it was deleted.
+    std::fs::write(&worktree, "").unwrap();
+    let refusal = run_now();
+    assert_ne!(refusal, gone);
+    assert!(refusal.contains("is not a folder"), "{refusal}");
+    std::fs::remove_file(&worktree).unwrap();
+
+    let claim = registry()
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            Some(&due),
+            Trigger::Scheduled {
+                occurrence: due.clone(),
+            },
+            Some(crate::automations::Occurrence {
+                due_ms: 86_460_000,
+                local: "1970-01-02T00:01".into(),
+            }),
+            false,
+            None,
+            60_000,
+        )
+        .unwrap();
+    let firing = claim.firing.id;
+    handle.launch(&host, claim).unwrap();
+    let registry = registry();
+    let firing = registry.automation_firing(firing).unwrap();
+    assert_eq!(firing.state, FiringState::Failed);
+    assert_eq!(firing.diagnostic.as_deref(), Some(gone));
+    assert_eq!(firing.stopped_by, Some(StartProblem::Folder));
+    assert!(!registry.automation(automation.id).unwrap().enabled);
+}
+
 #[test]
 fn an_unremovable_retired_precheck_receipt_does_not_block_due_work() {
     retired_precheck_receipt_does_not_block_due_work(true);

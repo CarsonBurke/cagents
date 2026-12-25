@@ -41,6 +41,15 @@ pub(in crate::host) fn open(path: &Path) -> Result<Arc<File>, String> {
         .ok_or_else(|| format!("Cannot hold the directory {} open", path.display()))
 }
 
+/// Whether `path`, which did not open, names nothing any more. One that can't
+/// be looked at, or that a link stands in the way of, may well be there.
+pub(in crate::host) fn is_gone(path: &Path) -> bool {
+    link_in(path).is_none()
+        && path
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// The outermost link in `path`, to say why it did not open. The refusal does
 /// not depend on it: the open decides, and this only names what it met.
 fn link_in(path: &Path) -> Option<PathBuf> {
