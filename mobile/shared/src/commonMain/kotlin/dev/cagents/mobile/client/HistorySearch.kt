@@ -36,6 +36,13 @@ data class HistoryResults(
      * before, and others may have come to rank among it.
      */
     val read: Int = 0,
+    /**
+     * The time of the oldest chat that a list of several computers' chats had
+     * gone on to, past this computer's, before the search was asked again.
+     * There may be [more] again since, but what was listed stays. Null when
+     * nothing was.
+     */
+    val reached: Long? = null,
     /** Whether the computer still reads its histories, so that these may yet change. */
     val reading: Boolean = false,
     /** Why what was said wasn't all looked through, so that some may be missing; null when it was, or the computer doesn't say. */
@@ -144,7 +151,8 @@ class HistorySearch(
 
     /** What shows once [answer] came to [query]: asked again, as on coming back to the list, with the rest of what was read before. */
     private fun HistoryResults.answeredBy(answer: SavedConversations, query: HistoryQuery): HistoryResults {
-        val rest = if (answer.more && answers == query && conversations.size > answer.conversations.size) {
+        val goesOn = answer.more && answers == query
+        val rest = if (goesOn) {
             val first = answer.conversations.mapTo(HashSet()) { it.id }
             conversations.filter { it.id !in first }
         } else {
@@ -156,6 +164,12 @@ class HistorySearch(
             // Even past the end of what was read before: more may match by now.
             more = answer.more,
             read = answer.conversations.size,
+            reached = when {
+                !goesOn -> null
+                // Read to its end, it held up none of the others' chats.
+                !more -> Long.MIN_VALUE
+                else -> listOfNotNull(reached, conversations.minOfOrNull { it.updatedAt }).minOrNull()
+            },
             reading = answer.reading,
             unsearched = answer.unsearched,
         )
@@ -207,7 +221,8 @@ class HistorySearch(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _results.update { it.copy(searching = false, reading = false, failure = e, failedMore = more) }
+                // Failed, it holds up none of the others' chats, which stay when it is asked again.
+                _results.update { it.copy(searching = false, reading = false, failure = e, failedMore = more, reached = Long.MIN_VALUE) }
             }
         }
     }
