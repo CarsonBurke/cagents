@@ -26,7 +26,7 @@ pub struct LeaseHandoff {
 }
 
 /// Read the last owner without disturbing the cursor shared with the standby.
-#[cfg(any(target_os = "macos", all(test, feature = "host")))]
+#[cfg(any(target_os = "macos", feature = "host"))]
 pub(crate) fn recorded_owner(lock: &File) -> io::Result<(HostSessionProof, u32)> {
     decode_owner(&read_owner_bytes(lock)?)
 }
@@ -44,7 +44,7 @@ pub(crate) fn observe_owner(
     Ok(process)
 }
 
-#[cfg(any(target_os = "macos", all(test, feature = "host")))]
+#[cfg(any(target_os = "macos", feature = "host"))]
 pub(crate) fn decode_owner(bytes: &[u8]) -> io::Result<(HostSessionProof, u32)> {
     #[derive(serde::Deserialize)]
     struct Owner {

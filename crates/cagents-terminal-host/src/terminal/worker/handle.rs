@@ -985,11 +985,15 @@ impl TerminalHandle {
                         Ok(true) => TerminalRetirement::Released,
                         Ok(false) => {
                             // Once the exact pinned holder has exited, its
-                            // discovery record is absent, and no receipt file
-                            // exists, the dead holder can never publish one.
+                            // stale discovery record (if any) is retired, and
+                            // no receipt file exists, the dead holder can never
+                            // publish one.
                             if proof_matches {
-                                match super::super::holder::cleanup::dead_holder_missing_receipt_settled(
-                                    record, proof,
+                                use super::super::holder::cleanup;
+                                match cleanup::dead_holder_missing_receipt_settled(
+                                    record,
+                                    proof,
+                                    self.inner.published.original_holder_role.get(),
                                 ) {
                                     Ok(true) => return TerminalRetirement::Released,
                                     Ok(false) => {}
