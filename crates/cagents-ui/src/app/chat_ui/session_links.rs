@@ -128,9 +128,28 @@ impl Sought {
     }
 }
 
-/// The name of the window saved at `path`, unless it is `current` or works on
-/// another computer than this window does.
+/// This window's saved conversations, or why they can't be read. It has no
+/// `store` when its database couldn't be opened, and then it may still have
+/// saved some.
+fn own_conversations(
+    store: Option<&crate::persistence::StateStore>,
+) -> Result<Vec<crate::persistence::SavedConversation>, String> {
+    store
+        .ok_or("This window's saved sessions couldn't be opened.")?
+        .saved_conversations()
+        .map_err(|error| error.to_string())
+}
+
+/// The name of the window saved at `path`, unless none is, it is `current` or
+/// it works on another computer than this window does.
 fn searched_window(path: &Path, current: &str) -> Result<Option<String>, String> {
+    // The first window is listed whether or not it was ever saved. Anything
+    // else there, as a link that leads nowhere, is for the reader to refuse.
+    if std::fs::symlink_metadata(path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
     let primary = instance::window_database_path(instance::PRIMARY_WINDOW)
         .map_err(|error| error.to_string())?;
     let slot = if path == primary {
@@ -312,20 +331,14 @@ impl Cagents {
                     candidates: local,
                     unread: false,
                 };
-                if !sought.settles(&prefix)
-                    && let Some(store) = store
-                {
-                    sought.add_own(
-                        store
-                            .saved_conversations()
-                            .map_err(|error| error.to_string()),
-                    );
+                if !sought.settles(&prefix) {
+                    sought.add_own(own_conversations(store.as_deref()));
                 }
                 if !sought.settles(&prefix) {
                     for path in
                         instance::window_database_paths().map_err(|error| error.to_string())?
                     {
-                        if current_path.as_ref() != Some(&path) && path.is_file() {
+                        if current_path.as_ref() != Some(&path) {
                             sought.add_window(&path, searched_window(&path, &current_slot));
                         }
                     }
@@ -554,6 +567,66 @@ mod tests {
         sought = Sought::default();
         sought.add_window(&damaged, Ok(None));
         assert!(!sought.unread, "it isn't searched");
+    }
+
+    /// A window that couldn't open its own database may have saved another
+    /// session that the link fits, or the one that isn't found.
+    #[test]
+    fn a_window_whose_own_sessions_cannot_be_opened_counts_as_unread() {
+        assert_eq!(
+            own_conversations(None).unwrap_err(),
+            "This window's saved sessions couldn't be opened."
+        );
+        let session = TerminalId::new();
+        let search = || {
+            let mut sought = Sought::default();
+            sought.add_own(own_conversations(None));
+            sought
+                .candidates
+                .push((session, Destination::Window("other".into(), session)));
+            sought
+        };
+        let whole = session.to_string();
+        assert!(matches!(
+            unique_destination(&whole, search(), || panic!("found")),
+            Ok(Destination::Window(_, id)) if id == session
+        ));
+        assert_eq!(
+            unique_destination(&whole[..8], search(), || panic!("found")).unwrap_err(),
+            "One of your saved windows couldn't be read, so this link may lead to more than one session."
+        );
+        let other = TerminalId::new().to_string();
+        assert_eq!(
+            unique_destination(&other, search(), || panic!("it may be there")).unwrap_err(),
+            "That session wasn't found, but one of your saved windows couldn't be read and may hold it."
+        );
+    }
+
+    /// Only a window that was never saved is passed over. One whose file can't
+    /// be reached may hold the session.
+    #[test]
+    fn a_saved_window_that_leads_nowhere_counts_as_unread() {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = |slot: &str| {
+            let window = directory.path().join("windows").join(slot);
+            std::fs::create_dir_all(&window).unwrap();
+            window.join("sessions.sqlite3")
+        };
+        let search = |path: &Path| {
+            let mut sought = Sought::default();
+            sought.add_window(path, searched_window(path, instance::PRIMARY_WINDOW));
+            sought
+        };
+        assert!(!search(&saved("absent")).unread);
+
+        let dangling = saved("dangling");
+        std::os::unix::fs::symlink(directory.path().join("gone"), &dangling).unwrap();
+        assert_eq!(
+            searched_window(&dangling, instance::PRIMARY_WINDOW),
+            Ok(Some("dangling".to_owned()))
+        );
+        assert!(search(&dangling).unread);
+        assert_eq!(searched_window(&dangling, "dangling"), Ok(None));
     }
 
     #[test]
