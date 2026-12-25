@@ -2484,6 +2484,15 @@ fn a_person_looks_for_a_version_where_nothing_else_does() {
     let about = app.summarize_updates(false).face.unwrap();
     assert_eq!(about.stands, "Updating to 0.2.22");
     assert_eq!((about.offer, about.check), (None, None));
+
+    let status = serde_json::json!({"here": {"running": "0.2.22", "back": "0.2.21"}});
+    stands(&mut app, status);
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Up to date");
+    assert_eq!(
+        (about.offer, about.check),
+        (None, Some("Check for updates"))
+    );
 }
 
 #[test]

@@ -11,7 +11,7 @@ use crate::{
     terminal_ipc::named::StartUpdateRequest,
     update::{
         direct::Answer,
-        face::{Question, Status},
+        face::{Question, Status, precedes},
     },
 };
 
@@ -63,8 +63,7 @@ impl Face {
 /// itself. A build from source and a system package have none to get, and on a
 /// Mac the person runs the installer.
 pub(super) fn service_gets_versions() -> bool {
-    use crate::install::{Error, Install};
-    cfg!(target_os = "linux") && !matches!(Install::of_running(), Err(Error::NotInstalled))
+    cfg!(target_os = "linux") && crate::install::Install::of_running().is_ok()
 }
 
 /// Asks this computer's service for as long as the window is open, whichever
@@ -369,10 +368,13 @@ impl Cagents {
             Some(UpdateState::Available { release }) if by_hand => Some(release),
             _ => None,
         };
+        // A window can stay open while the service goes on to what it found.
+        let runs = found.is_some_and(|it| !precedes(&status.here.running, &it.version));
+        let found = found.filter(|_| !runs);
         Some(UpdateFace {
             stands: match &button {
                 Some(going @ (Button::Updating { .. } | Button::GoingBack { .. })) => going.label(),
-                None if by_hand => looked.to_owned(),
+                None if by_hand && !runs => looked.to_owned(),
                 Some(Button::Update { .. }) | None => status.stands(),
             },
             back: match &button {
