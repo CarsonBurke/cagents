@@ -174,8 +174,8 @@ class ReleaseWorkflow(unittest.TestCase):
             return eval(condition, {"cancelled": lambda: cancelled, "outputs": dict.fromkeys(failed, "true"), "result": {
                 "admit": "skipped", "qualify": "success", "build-macos-shard": shard, "build-macos": bundle}})
 
-        # GitHub gives a job without a runner the same result as a failed one, or, it says, `cancelled`.
-        for lost in ("failure", "cancelled"):
+        # Nobody has seen which result GitHub gives a job without a runner, so any will do.
+        for lost in ("failure", "cancelled", "skipped", ""):
             self.assertTrue(runs(lost, "skipped"))
             self.assertTrue(runs("success", lost))
             self.assertTrue(runs("skipped", lost))

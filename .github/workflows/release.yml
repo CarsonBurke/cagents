@@ -912,16 +912,17 @@ jobs:
   build-macos-fallback:
     name: Qualify the Apple Silicon bundle (fallback)
     needs: [admit, qualify, build-macos-shard, build-macos]
-    # Run on macos-26 (Apple Silicon) only when GitHub had no macos-15 runner to
-    # give, never when the workflow itself was cancelled or when a build or
-    # verification step failed (#8118). A job that got no runner is `cancelled`
-    # on its page but `failure` here, just like one whose step failed; only the
-    # latter ran the step that sets its `failed` output.
+    # Run on macos-26 (Apple Silicon) when GitHub had no macos-15 runner to give,
+    # never when the workflow itself was cancelled or when a build or
+    # verification step failed (#8118), which sets a `failed` output. A job that
+    # got no runner is `cancelled` on its page. No run has shown what `result` it
+    # has here (`failure`, as far as the past ones tell), so this asks only for a
+    # bundle that is missing. A job that hit its time limit sets no output
+    # either: building once more is then wasted, but harmless.
     if: >-
       !cancelled() && (((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true')
       || (needs.qualify.result == 'success' && inputs.verify_macos))
-      && (needs.build-macos-shard.result == 'failure' || needs.build-macos-shard.result == 'cancelled'
-      || needs.build-macos.result == 'failure' || needs.build-macos.result == 'cancelled')
+      && needs.build-macos.result != 'success'
       && needs.build-macos-shard.outputs.failed_ui != 'true'
       && needs.build-macos-shard.outputs.failed_core != 'true'
       && needs.build-macos.outputs.failed != 'true')

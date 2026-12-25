@@ -993,7 +993,8 @@ The workflow's jobs:
   smoke-test the archive and verify the disk image. When GitHub has no
   `macos-15` runner to give, it ends the job after about 15 minutes, and
   **build-macos-fallback** runs on `macos-26`, reusing the shards if both are
-  complete, or the prepared bundle. It does not run after a step failed. The
+  complete, or the prepared bundle. It does not run after a step failed, but it
+  does after a job hit its time limit, which looks the same as no runner. The
   whole run still ends as failed, though its release is complete; `rehearse
   --from-draft` and `publish --actions` look at the jobs. If there is no
   `macos-26` runner either, rerun the failed jobs later. The artifact contains
