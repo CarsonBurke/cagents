@@ -169,6 +169,9 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   Rows show matching pull requests and their CI status. See
   [which agents are working or waiting](#see-which-agents-are-working-or-waiting)
   for how a row says what its agents are doing.
+- Chats and terminals in a folder that isn't in one of your projects are under
+  **Other folders**, after the projects, and so are those whose worktree was
+  deleted. Each row names its folder.
 - Right-click project or worktree rows for their actions.
 - Deleting a worktree first shows what it holds. Uncommitted changes, and commits
   on no branch, are saved in a snapshot. **Restore** in the notice afterwards
@@ -306,7 +309,7 @@ determine which models and permissions are available.
   **Pull requests**, **Worktrees** or **Accounts**, then starts on its first
   one.
 - In the sidebar, **Left** on a channel or worktree goes to its heading. On a
-  project's, another **Left** folds it.
+  project's, another **Left** folds it. **Other folders** doesn't fold.
 - Closing a file, a diff, a pull request or a page such as Settings goes back to
   the pane you were in before it, as long as you haven't left the channel since.
   Closing a chat or terminal goes to the one beside it.

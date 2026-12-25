@@ -507,6 +507,75 @@ fn this_computers_saved_conversations_appear_only_once_there_are_some() {
     assert!(!buttons.iter().any(|name| name.contains("aved chats")));
 }
 
+/// A sign-in outside every project has no row to go back to it by, so what
+/// would start it again leads to it.
+#[test]
+fn an_open_sign_in_is_shown_rather_than_started_again() {
+    let mut app = app_with(&[(Provider::Claude, UsageStatus::NeedsLogin)]);
+    let id = app.account_ui.sign_in_account(Provider::Claude).unwrap();
+    let button = |app: &Cagents| {
+        let mut remedy = app
+            .agent_remedy(
+                Provider::Claude,
+                Readiness::SignedOut { again: false },
+                false,
+            )
+            .expect("a way on");
+        accessible_nodes(
+            &mut remedy,
+            &headless_renderer(),
+            iced::Size::new(400.0, 100.0),
+        )
+        .iter()
+        .find(|node| node.node().role() == Role::Button)
+        .map(|node| {
+            (
+                node.node().label().map(str::to_owned),
+                node.node().is_disabled(),
+            )
+        })
+        .expect("a button")
+    };
+    assert_eq!(button(&app), (Some("Sign in to Claude Code".into()), false));
+
+    let _ = app.update(Message::Start(Action::SignIn(id.clone())));
+    assert!(button(&app).1, "nothing to show while it starts");
+    let owner = app.account_ui.probe_owner(&id).unwrap();
+    let _ = app.update(Message::AccountUi(account_ui::Action::LoginReady {
+        owner,
+        id: id.clone(),
+        provider: Provider::Claude,
+        device: false,
+        program: Ok(("/tools/claude".into(), None)),
+    }));
+    let sign_in = app.workspace.focused().expect("the sign-in's terminal");
+    assert_eq!(
+        button(&app),
+        (Some("Show sign-in to Claude Code".into()), false)
+    );
+
+    // The Accounts page asks for a sign-in the same way whatever is open.
+    let cards = app.durable.cards.len();
+    let task = app.update_account_ui(account_ui::Action::SignIn(id.clone()));
+    assert!(matches!(
+        messages(task).as_slice(),
+        [Message::Sidebar(SidebarAction::OpenCard { card })] if *card == sign_in
+    ));
+    assert_eq!(app.durable.cards.len(), cards);
+
+    // Hidden while the daemon closes it, it can't be shown, and no other
+    // starts until it is gone.
+    app.terminal_close_state.hidden.insert(sign_in);
+    assert!(app.signing_in(&id));
+    assert_eq!(app.running_sign_in_card(&id), None);
+    assert_eq!(button(&app), (Some("Sign in to Claude Code".into()), true));
+    app.status = None;
+    assert!(messages(app.update_account_ui(account_ui::Action::SignIn(id))).is_empty());
+    let notice = app.status.as_ref().expect("why nothing happens");
+    assert!(notice.message.contains("still closing"));
+    assert_eq!(app.durable.cards.len(), cards);
+}
+
 /// The page comes back by itself once a sign-in started there works, and the
 /// project still waits for its conversation. A sign-in started anywhere else
 /// that leads back to nothing leaves its tab to the reader.

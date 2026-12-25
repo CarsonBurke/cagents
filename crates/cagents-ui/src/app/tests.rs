@@ -10570,6 +10570,31 @@ fn failed_sidebar_refresh_finishes_loading_with_an_error() {
     );
 }
 
+/// A pane outside every project has no row that could carry a first folder's
+/// failure.
+#[test]
+fn a_failed_first_folder_stays_an_error_beside_other_folders() {
+    let mut model = SidebarModel::loading(SidebarMode::Expanded);
+    model.other_folders.push(sidebar::SidebarCard::new(
+        CardId::new(),
+        "Agent".into(),
+        true,
+        None,
+        sidebar::AttentionSummary::default(),
+    ));
+
+    repository_load::finish_repository_load_failure(
+        &mut model,
+        ProjectId::new(),
+        "not a folder".into(),
+    );
+
+    assert_eq!(
+        model.data_state,
+        SidebarDataState::Error("not a folder".into())
+    );
+}
+
 #[test]
 fn layout_scroll_feedback_requests_camera_sync_without_cancelling_reveal() {
     let mut workspace = Workspace::default();
@@ -13086,6 +13111,27 @@ fn repository_card(app: &mut Cagents, worktree: &str) -> CardId {
         )),
     );
     card
+}
+
+/// A deleted folder still shows the editor left open in it, but starts no
+/// chat there.
+#[test]
+fn opening_a_deleted_folder_an_editor_holds_starts_no_chat() {
+    let mut app = context_inspector_test_app(false);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap();
+    let editor = repository_card(&mut app, path.to_str().unwrap());
+    folder.close().unwrap();
+    let leases = tempfile::tempdir().unwrap();
+    app.worktree_protections
+        .use_fixture_runtime(leases.path().into());
+
+    let (opened, _) = app.select_worktree_checked(path.clone(), true);
+
+    assert!(opened);
+    assert_eq!(app.active_workspace.as_deref(), Some(path.as_path()));
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [editor]);
+    assert_eq!(app.durable.cards.len(), 1);
 }
 
 /// An editor opened from another worktree's changes names that worktree,

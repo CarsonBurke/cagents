@@ -114,8 +114,7 @@ impl Cagents {
                 Page::Choose
             } else if (self.sidebar_model.data_state == sidebar::SidebarDataState::Loading
                 && !self.start_ui.projects_read)
-                // A device's projects come with its first answer.
-                || (crate::device::is_remote() && self.shared_registry_connecting())
+                || self.awaits_device()
             {
                 Page::Loading
             } else if crate::device::is_remote() {
@@ -124,6 +123,12 @@ impl Cagents {
                 Page::First
             },
         )
+    }
+
+    /// Whether the window's device has yet to answer. Its projects come with
+    /// its first answer.
+    fn awaits_device(&self) -> bool {
+        crate::device::is_remote() && self.shared_registry_connecting()
     }
 
     /// Whether the open project has nothing that could answer a new
@@ -256,6 +261,7 @@ impl Cagents {
             tasks.push(cosmic::task::message(Message::Start(Action::AgentsShown)));
         }
         self.start_ui.lists_agents = lists_agents;
+        self.sidebar_model.awaiting_device = self.awaits_device();
         // The page has the button that opens a first folder.
         self.sidebar_model.beside_start_page = matches!(page, Some(Page::First | Page::Device));
         // Until the accounts are read, a conversation's own is not known.
@@ -706,13 +712,29 @@ impl Cagents {
         };
         let sign_in = || -> Option<Element<'_, Message>> {
             let account = account()?;
-            let running = self.signing_in(&account);
+            let open = self.running_sign_in_card(&account);
+            let closing = self.sign_in_closing(&account);
+            let starting = open.is_none() && !closing && self.signing_in(&account);
+            let press = match open {
+                // It may be in another project, or in none.
+                Some(card) => Some(Message::Sidebar(SidebarAction::OpenCard { card })),
+                None => (!starting && !closing).then(|| Message::Start(Action::SignIn(account))),
+            };
             Some(
                 button("Sign in")
-                    .instead("Signing in…", running)
-                    .name(format!("Sign in to {name}"))
-                    .disabled_reason("Finish the sign-in that's open first")
-                    .on_press_maybe((!running).then(|| Message::Start(Action::SignIn(account))))
+                    .instead("Signing in…", starting)
+                    .instead(account_ui::SHOW_SIGN_IN, open.is_some())
+                    .name(if open.is_some() {
+                        format!("{} to {name}", account_ui::SHOW_SIGN_IN)
+                    } else {
+                        format!("Sign in to {name}")
+                    })
+                    .disabled_reason(if closing {
+                        "The last sign-in is still closing"
+                    } else {
+                        "The sign-in is starting"
+                    })
+                    .on_press_maybe(press)
                     .into(),
             )
         };

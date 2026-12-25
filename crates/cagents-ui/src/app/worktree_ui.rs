@@ -2539,13 +2539,20 @@ impl Cagents {
     fn show_resolved_worktree(
         &mut self,
         path: PathBuf,
-        create_if_empty: bool,
+        mut create_if_empty: bool,
         change: DurableChange,
         protected: bool,
     ) -> (bool, Task<Message>) {
         if !protected && let Err(error) = self.worktree_protections.protect_next(&path) {
-            self.status = Some(worktree_hold_notice(error));
-            return (false, Task::none());
+            // A folder that is gone can no longer be removed from under its
+            // panes, and they must still open.
+            if error.kind() != std::io::ErrorKind::NotFound || !self.legacy_strip_holds_panes(&path)
+            {
+                self.status = Some(worktree_hold_notice(error));
+                return (false, Task::none());
+            }
+            // Nothing new can start there.
+            create_if_empty = false;
         }
         (
             true,

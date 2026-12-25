@@ -540,8 +540,13 @@ impl Cagents {
         };
         let matched = self.worktree_scope_for(&directory);
         // Where a user would look for it: the worktree that owns the launch
-        // directory, and otherwise the workspace they are looking at.
-        let scope = matched.clone().or_else(|| self.active_workspace.clone());
+        // directory, and otherwise that directory, as the sidebar lists it.
+        // The project in view has no part in a terminal started elsewhere.
+        // A window that shows no workspace shows what no worktree owns.
+        let shown_here = match &self.active_workspace {
+            Some(active) => *active == *matched.as_ref().unwrap_or(&directory),
+            None => matched.is_none(),
+        };
         let card_id = CardId::new();
         let card = CardState {
             id: card_id,
@@ -562,17 +567,10 @@ impl Cagents {
         // is expected rather than news (#5832), and no window publishes it
         // where another would show it beside the card it adopted itself.
         //
-        // When no worktree owns the directory, discovery cannot re-derive the
-        // filing, so it is recorded, or the user finds the card somewhere else
-        // after a restart. An owning worktree's filing stays derived, as any
-        // terminal's is, so a user's filing alone is explicit; with a
-        // registry, strip adoption soon moves the card into that worktree's
-        // channel, and only a card in no channel is filed by discovery.
-        if matched.is_none()
-            && let Some(scope) = &scope
-        {
-            durable.card_scopes.insert(card_id, scope.clone());
-        }
+        // Its filing stays derived from its directory, as any terminal's is,
+        // so a user's filing alone is explicit; with a registry, strip
+        // adoption soon moves the card into its worktree's channel, and only
+        // a card in no channel is filed by discovery.
         self.retain_local_pane(card_id);
         self.cards.insert(card_id, CardRuntime::Loading);
         // Adoption is not a user action, so it claims no camera and no focus.
@@ -589,10 +587,7 @@ impl Cagents {
         // is not one of them. Another worktree's strip is rebuilt from the
         // durable cards when the user navigates there. The workspace's strip
         // holds only its slots.
-        if self.durable.active_channel.is_some()
-            || scope != self.active_workspace
-            || self.slots_shown()
-        {
+        if self.durable.active_channel.is_some() || !shown_here || self.slots_shown() {
             return self.attach_next_restored_agent();
         }
         let index = self.workspace.cards().len();
@@ -1157,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_outside_every_worktree_stays_filed_under_the_workspace_it_joined() {
+    fn a_terminal_outside_every_worktree_is_not_filed_under_the_project_in_view() {
         let mut app = super::super::tests::context_inspector_test_app(false);
         register_worktrees(&mut app, &["/repo", "/repo/worktree"]);
         let _ = app.select_worktree("/repo".into(), false);
@@ -1167,20 +1162,65 @@ mod tests {
 
         let adopted = cards_for(&app, session.id);
         assert_eq!(adopted.len(), 1);
+        let card = adopted[0].id;
+        assert!(!app.durable.card_scopes.contains_key(&card));
+        assert!(!app.workspace.order().any(|shown| shown == card));
+        let _ = app.refresh_sidebar_worktree_panes();
         assert_eq!(
-            app.durable
-                .card_scopes
-                .get(&adopted[0].id)
-                .map(PathBuf::as_path),
-            Some(Path::new("/repo"))
+            app.sidebar_model
+                .other_folders
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [card]
         );
-        assert!(app.workspace.order().any(|card| card == adopted[0].id));
-        // Navigating away and back must find it in the same place, which is
-        // what the durable filing is for.
-        let _ = app.select_worktree("/repo/worktree".into(), false);
-        assert!(!app.workspace.order().any(|card| card == adopted[0].id));
+        // Its row leads to it, and the project keeps what it had.
+        let _ = app.select_worktree("/tmp/elsewhere".into(), false);
+        assert!(app.workspace.order().any(|shown| shown == card));
         let _ = app.select_worktree("/repo".into(), false);
-        assert!(app.workspace.order().any(|card| card == adopted[0].id));
+        assert!(!app.workspace.order().any(|shown| shown == card));
+    }
+
+    /// The Attention list leaves a quiet pane out, and one outside every
+    /// project has no other row to go to: the whole list shows it.
+    #[test]
+    fn revealing_a_quiet_pane_outside_every_project_shows_the_whole_list() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        register_worktrees(&mut app, &["/repo"]);
+        let session = hosted("/tmp/elsewhere");
+        let _ = app.observe_hosted_terminals(vec![session.clone()]);
+        let card = cards_for(&app, session.id)[0].id;
+        let row = sidebar::SelectionRow::Card(card);
+        let _ = app.refresh_sidebar_worktree_panes();
+        app.sidebar_state.apply(&sidebar::SidebarAction::SetFilter(
+            sidebar::SidebarFilter::Attention,
+        ));
+        assert!(!app.visible_sidebar_rows().contains(&row));
+
+        assert_eq!(app.reveal_card_row(card), Some(row));
+
+        assert_eq!(app.sidebar_state.filter(), sidebar::SidebarFilter::All);
+        assert!(app.visible_sidebar_rows().contains(&row));
+    }
+
+    #[test]
+    fn a_terminal_whose_folder_was_deleted_still_opens() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        register_worktrees(&mut app, &["/repo"]);
+        let _ = app.select_worktree("/repo".into(), false);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().canonicalize().unwrap();
+        let session = hosted(path.to_str().unwrap());
+        let _ = app.observe_hosted_terminals(vec![session.clone()]);
+        folder.close().unwrap();
+        let leases = tempfile::tempdir().unwrap();
+        app.worktree_protections
+            .use_fixture_runtime(leases.path().into());
+
+        let _ = app.select_worktree(path, false);
+
+        let card = cards_for(&app, session.id)[0].id;
+        assert!(app.workspace.order().any(|shown| shown == card));
     }
 
     /// Every window adopts a CLI-started terminal from the daemon's inventory

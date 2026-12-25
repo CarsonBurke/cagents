@@ -459,8 +459,9 @@ impl Cagents {
     /// Every pane in the order the sidebar shows them, whichever rows are
     /// folded or filtered out: a channel's panes in its strip's order at the
     /// channel's row, then each pane outside a channel at its own row or its
-    /// checkout's. A pane may come more than once; its first place is the
-    /// one that counts. Panes no row leads to come last.
+    /// checkout's, and after the projects those outside all of them. A pane may
+    /// come more than once; its first place is the one that counts. Panes no
+    /// row leads to come last.
     fn cards_in_sidebar_order(&self) -> Vec<CardId> {
         use crate::sidebar::SelectionRow;
         let mut order = Vec::new();
@@ -479,6 +480,7 @@ impl Cagents {
                 }
             }
         }
+        order.extend(self.sidebar_model.other_folders.iter().map(|card| card.id));
         order.extend(self.durable.cards.iter().map(|card| card.id));
         order
     }

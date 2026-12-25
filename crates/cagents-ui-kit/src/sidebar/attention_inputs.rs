@@ -27,6 +27,8 @@ pub(super) enum Conversation {
 pub(super) enum Pane {
     Chat,
     Terminal,
+    /// A terminal that signs in to an account or installs a provider's CLI.
+    Errand,
     Other,
 }
 
@@ -36,7 +38,11 @@ impl Pane {
     }
 
     pub(super) fn is_terminal(self) -> bool {
-        self == Self::Terminal
+        matches!(self, Self::Terminal | Self::Errand)
+    }
+
+    pub(super) fn is_errand(self) -> bool {
+        self == Self::Errand
     }
 }
 
@@ -48,6 +54,8 @@ pub(super) struct Card {
     pub(super) pane: Pane,
     /// The workspace's explicit filing for the card, if any.
     pub(super) scope: Option<PathBuf>,
+    /// Where a pane without such a filing was started.
+    pub(super) started_in: Option<PathBuf>,
 }
 
 /// [`Card`] borrowed from the workspace, so an unchanged workspace is
@@ -58,6 +66,7 @@ struct CardRef<'a> {
     conversation: Conversation,
     pane: Pane,
     scope: Option<&'a Path>,
+    started_in: Option<&'a Path>,
 }
 
 impl Card {
@@ -67,7 +76,13 @@ impl Card {
             conversation: self.conversation,
             pane: self.pane,
             scope: self.scope.as_deref(),
+            started_in: self.started_in.as_deref(),
         }
+    }
+
+    /// The folder that names a pane no listed project holds.
+    pub(super) fn folder(&self) -> Option<&Path> {
+        self.scope.as_deref().or(self.started_in.as_deref())
     }
 }
 
@@ -78,6 +93,7 @@ impl CardRef<'_> {
             conversation: self.conversation,
             pane: self.pane,
             scope: self.scope.map(Path::to_path_buf),
+            started_in: self.started_in.map(Path::to_path_buf),
         }
     }
 }
@@ -136,20 +152,32 @@ fn open_cards(durable: &WorkspaceState) -> impl Iterator<Item = CardRef<'_>> {
         .iter()
         .filter(|card| card.existence.is_open())
         .map(|card| {
-            let (conversation, pane) = match &card.kind {
-                CardKind::Chat(session) => {
-                    (Conversation::Session(session.id.as_uuid()), Pane::Chat)
-                }
-                CardKind::Terminal(session) => {
-                    (Conversation::Session(session.id.as_uuid()), Pane::Terminal)
-                }
-                _ => (Conversation::Card(card.id.as_uuid()), Pane::Other),
+            let (conversation, pane, started_in) = match &card.kind {
+                CardKind::Chat(session) => (
+                    Conversation::Session(session.id.as_uuid()),
+                    Pane::Chat,
+                    Some(session.launch.recipe.working_directory.as_path()),
+                ),
+                CardKind::Terminal(session) => (
+                    Conversation::Session(session.id.as_uuid()),
+                    if crate::account::login::is_sign_in(&session.launch)
+                        || crate::account::install::installs(&session.launch).is_some()
+                    {
+                        Pane::Errand
+                    } else {
+                        Pane::Terminal
+                    },
+                    Some(session.launch.working_directory.as_path()),
+                ),
+                _ => (Conversation::Card(card.id.as_uuid()), Pane::Other, None),
             };
+            let scope = durable.card_scopes.get(&card.id).map(PathBuf::as_path);
             CardRef {
                 id: card.id,
                 conversation,
                 pane,
-                scope: durable.card_scopes.get(&card.id).map(PathBuf::as_path),
+                scope,
+                started_in: started_in.filter(|_| scope.is_none()),
             }
         })
 }
