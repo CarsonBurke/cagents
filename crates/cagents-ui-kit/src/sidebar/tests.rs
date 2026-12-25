@@ -22707,7 +22707,10 @@ fn another_computers_rows_name_their_computer() {
     let alone = accessible_names(&renderer, project_list(&model, &state, false, false));
     let mut elsewhere = ElsewhereProject {
         device: "studio".into(),
-        target: "studio".into(),
+        computer: ElsewhereComputer {
+            target: "studio".into(),
+            device_id: None,
+        },
         repository: "/home/user/cagents".into(),
         name: "cagents".into(),
         channels: vec![ElsewhereChannel {

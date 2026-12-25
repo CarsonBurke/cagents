@@ -97,6 +97,10 @@ const ACTIVATION_SOCKET_FILE: &str = if IS_DEVELOPMENT {
 };
 const ACTIVATION_IO_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_ACTIVATION_LINE_BYTES: usize = 4096;
+/// Begins an activation line that is only for the window of the computer
+/// whose device ID follows, before the request itself.
+const ADDRESSED_REQUEST: &str = "for";
+const OTHER_COMPUTER_ANSWER: &str = "error: another computer";
 #[cfg(feature = "ui")]
 const PRIVATE_SOCKET_MODE: libc::mode_t = 0o600;
 #[cfg(target_os = "linux")]
@@ -161,6 +165,10 @@ pub const RESTORE_EXISTING_ONLY_ARGUMENT: &str = "--restore-existing-only";
 /// that fixes it. The new window then leaves its startup failure to the
 /// caller rather than opening a startup error dialog beside it.
 pub const CALLER_REPORTS_STARTUP_FAILURE_ARGUMENT: &str = "--caller-reports-startup-failure";
+/// Passed, with a device ID, by a window that opens a device's window for
+/// something it shows of that computer. A device name can be given to another
+/// computer meanwhile; then nothing opens.
+pub const EXPECT_DEVICE_ARGUMENT: &str = "--expect-device";
 struct WindowRestore {
     launch: WindowRestorePolicy,
     finished: AtomicBool,
@@ -2346,6 +2354,40 @@ pub fn activate_window(slot: &str) -> io::Result<bool> {
     activate_window_in(&runtime_directory()?, slot)
 }
 
+/// What the window in a slot answered to a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowAnswer {
+    Taken,
+    /// It shows another computer than the one the request is for.
+    OtherComputer,
+    /// It takes no such request, as one from before the request was added
+    /// doesn't, or can't tell which computer it shows.
+    Refused,
+}
+
+/// [`activate_window`], only if the window there shows the computer
+/// `device`. A window that doesn't isn't raised. `None` when there is none.
+pub fn activate_window_of(
+    slot: &str,
+    device: crate::device::DeviceId,
+) -> io::Result<Option<WindowAnswer>> {
+    let token = env::var("XDG_ACTIVATION_TOKEN").ok();
+    ask_window_for_place(
+        &runtime_directory()?,
+        slot,
+        &addressed(Some(device), "activate"),
+        token.as_deref(),
+    )
+}
+
+/// `request`, for a window of the computer `device` alone when it is known.
+fn addressed(device: Option<crate::device::DeviceId>, request: &str) -> String {
+    match device {
+        Some(device) => format!("{ADDRESSED_REQUEST} {device} {request}"),
+        None => request.to_owned(),
+    }
+}
+
 /// Use a desktop portal's activation token without mutating process-wide env.
 pub fn activate_window_with_token(slot: &str, token: Option<&str>) -> io::Result<bool> {
     validate_window_slot(slot)?;
@@ -2368,19 +2410,19 @@ pub fn activate_window_session(
 }
 
 /// Asks the window to show this channel, as [`activate_window_session`] asks
-/// for a session. Channel IDs are unique across computers, so a window of
-/// another one finds nothing to show. `None` when no window takes requests
-/// there, and `Some(false)` when it is one from before this request.
+/// for a session, if it shows the computer `device`, when that is known.
+/// `None` when no window takes requests there.
 #[cfg(feature = "ui")]
 pub fn activate_window_channel(
     slot: &str,
+    device: Option<crate::device::DeviceId>,
     channel: crate::model::ChannelId,
     token: Option<&str>,
-) -> io::Result<Option<bool>> {
+) -> io::Result<Option<WindowAnswer>> {
     ask_window_for_place(
         &runtime_directory()?,
         slot,
-        &format!("channel {channel}"),
+        &addressed(device, &format!("channel {channel}")),
         token,
     )
 }
@@ -2391,16 +2433,16 @@ fn activate_window_place_in(
     place: &str,
     token: Option<&str>,
 ) -> io::Result<bool> {
-    Ok(ask_window_for_place(runtime, slot, place, token)? == Some(true))
+    Ok(ask_window_for_place(runtime, slot, place, token)? == Some(WindowAnswer::Taken))
 }
 
-/// Whether the window at `slot` accepted, or `None` when none answers there.
+/// What the window at `slot` answers, or `None` when none does.
 fn ask_window_for_place(
     runtime: &Path,
     slot: &str,
     place: &str,
     token: Option<&str>,
-) -> io::Result<Option<bool>> {
+) -> io::Result<Option<WindowAnswer>> {
     validate_window_slot(slot)?;
     request_activation(runtime, slot_socket_name(slot), place, token)
 }
@@ -2611,17 +2653,20 @@ fn activate_socket_with_token(
     socket: String,
     token: Option<&str>,
 ) -> io::Result<bool> {
-    Ok(request_activation(runtime_directory, socket, "activate", token)? == Some(true))
+    Ok(
+        request_activation(runtime_directory, socket, "activate", token)?
+            == Some(WindowAnswer::Taken),
+    )
 }
 
-/// Sends one activation line and says whether the window took it, or `None`
+/// Sends one activation line and says what the window answered, or `None`
 /// when no window is listening.
 fn request_activation(
     runtime_directory: &Path,
     socket: String,
     request: &str,
     token: Option<&str>,
-) -> io::Result<Option<bool>> {
+) -> io::Result<Option<WindowAnswer>> {
     require_owned_runtime_directory(runtime_directory)?;
     let socket_path = runtime_directory.join(socket);
     let mut stream = match connect_activation_socket(&socket_path) {
@@ -2642,7 +2687,11 @@ fn request_activation(
         Some(token) => writeln!(stream, "{request} {token}")?,
         None => writeln!(stream, "{request}")?,
     }
-    Ok(Some(read_capped_line(&stream)? == "ok"))
+    Ok(Some(match read_capped_line(&stream)?.as_str() {
+        "ok" => WindowAnswer::Taken,
+        OTHER_COMPUTER_ANSWER => WindowAnswer::OtherComputer,
+        _ => WindowAnswer::Refused,
+    }))
 }
 
 /// Connects to a window's activation socket. Its full path can exceed a Unix
@@ -2762,6 +2811,9 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
             #[cfg(target_os = "linux")]
             Ok(ActivationRequest::Update(UiUpdateAction::Recheck(job))) => {
                 recheck_cutover_ready(stream, &events, job);
+            }
+            Ok(ActivationRequest::Misaddressed(answer)) => {
+                let _ = writeln!(&stream, "{answer}");
             }
             Ok(ActivationRequest::Activate(token)) => {
                 // The acknowledgement is the launcher's proof that a window
@@ -2969,6 +3021,9 @@ fn wait_for_cutover_window(
 
 #[cfg(feature = "ui")]
 enum ActivationRequest {
+    /// Meant for another computer's window, with what to answer. Nothing
+    /// else is done about it.
+    Misaddressed(&'static str),
     Activate(Option<String>),
     Show(UiPlace, Option<String>),
     Shutdown,
@@ -2978,7 +3033,37 @@ enum ActivationRequest {
 
 #[cfg(feature = "ui")]
 fn read_activation_request(stream: &UnixStream) -> io::Result<ActivationRequest> {
-    parse_activation_request(&read_capped_line(stream)?)
+    parse_addressed_request(&read_capped_line(stream)?, || {
+        crate::device::registry().primary().device_id()
+    })
+}
+
+/// [`parse_activation_request`], for a request that may name the computer it
+/// is for. `shown` is the ID of the computer this window shows.
+#[cfg(feature = "ui")]
+fn parse_addressed_request(
+    line: &str,
+    shown: impl FnOnce() -> Option<crate::device::DeviceId>,
+) -> io::Result<ActivationRequest> {
+    let mut words = line.splitn(3, ' ');
+    if words.next() != Some(ADDRESSED_REQUEST) {
+        return parse_activation_request(line);
+    }
+    let (Some(device), Some(request)) = (words.next(), words.next()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "an addressed activation request was incomplete",
+        ));
+    };
+    let device: crate::device::DeviceId = device
+        .parse()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let request = parse_activation_request(request)?;
+    Ok(match shown() {
+        Some(shown) if shown == device => request,
+        Some(_) => ActivationRequest::Misaddressed(OTHER_COMPUTER_ANSWER),
+        None => ActivationRequest::Misaddressed("error: this window's computer isn't known"),
+    })
 }
 
 fn read_capped_line(stream: &UnixStream) -> io::Result<String> {

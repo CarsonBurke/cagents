@@ -10,15 +10,27 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::device::DeviceId;
+
+/// Another computer, as a row goes to it: by name, and only while the name is
+/// still that computer's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ElsewhereComputer {
+    /// The name that opens the computer, which can differ from what the list
+    /// calls it: this computer is `local`.
+    pub target: String,
+    /// The ID its daemon reported, or `None` from a daemon too old to have
+    /// one.
+    pub device_id: Option<DeviceId>,
+}
 
 /// A project on another computer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElsewhereProject {
     /// The computer, as the list names it.
     pub device: String,
-    /// The name that opens the computer, which can differ from what the list
-    /// calls it: this computer is `local`.
-    pub target: String,
+    /// Where a press on the project's channels goes.
+    pub computer: ElsewhereComputer,
     /// Where the project is on that computer. The same path on two computers
     /// is two projects.
     pub repository: PathBuf,
@@ -41,7 +53,7 @@ pub struct ElsewhereChannel {
 }
 
 /// Which project a fold is about: the computer, by the name that opens it,
-/// and the path on it.
+/// and the path on it. It only folds rows here, so the name is enough.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ElsewhereKey {
     pub target: String,
@@ -51,7 +63,7 @@ pub struct ElsewhereKey {
 impl ElsewhereProject {
     pub fn key(&self) -> ElsewhereKey {
         ElsewhereKey {
-            target: self.target.clone(),
+            target: self.computer.target.clone(),
             repository: self.repository.clone(),
         }
     }
@@ -172,13 +184,13 @@ pub fn first_elsewhere_result(
     model: &SidebarModel,
     state: &SidebarState,
     compact: bool,
-) -> Option<(String, ChannelId)> {
+) -> Option<(ElsewhereComputer, ChannelId)> {
     if project_filter_query(&state.nav, compact).is_empty() {
         return None;
     }
     listed(&model.elsewhere, &state.nav, compact)
         .into_iter()
-        .find_map(|row| Some((row.project.target.clone(), row.channels.first()?.id)))
+        .find_map(|row| Some((row.project.computer.clone(), row.channels.first()?.id)))
 }
 
 /// The row of `channel` on the computer `target` opens.
@@ -311,7 +323,7 @@ fn header(
         .control(content, false)
         .id(stable_id(format!(
             "elsewhere.{}.{}",
-            project.target,
+            project.computer.target,
             project.repository.display()
         )))
         .name(name)
@@ -378,11 +390,14 @@ fn channel_row(
     }
     let control = grid
         .control(content, false)
-        .id(elsewhere_channel_focus_id(&project.target, channel.id))
+        .id(elsewhere_channel_focus_id(
+            &project.computer.target,
+            channel.id,
+        ))
         .name(name)
         .on_press_maybe(gated(
             SidebarAction::OpenElsewhere {
-                target: project.target.clone(),
+                computer: project.computer.clone(),
                 channel: channel.id,
             },
             modal_open,

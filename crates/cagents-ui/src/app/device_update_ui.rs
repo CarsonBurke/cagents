@@ -6,6 +6,7 @@
 //! See docs/devices.md#updating-a-device.
 
 use super::*;
+use crate::sidebar::ElsewhereComputer;
 use cosmic::iced::futures::StreamExt;
 
 #[derive(Default)]
@@ -70,6 +71,9 @@ struct Offer {
     /// Whether a retry should replace this window. An intervening successful
     /// open clears the retry while allowing the update to report its result.
     retry_replace: Option<bool>,
+    /// The computer whose row was pressed, when one was. The offer is for it
+    /// alone, so its name must still open it when the offer is taken up.
+    computer: Option<ElsewhereComputer>,
 }
 
 struct Run {
@@ -97,6 +101,8 @@ pub enum Action {
         need: Need,
         blocked: Option<String>,
         replace: bool,
+        /// The computer whose row was pressed, when one was.
+        computer: Option<ElsewhereComputer>,
     },
     /// This window's device runs this older release, which this computer can
     /// update.
@@ -104,6 +110,9 @@ pub enum Action {
     Start(String),
     Progress(String),
     Finished(Result<Success, Failure>),
+    /// The computer the offer was for isn't known to be the one its name
+    /// opens now, in a sentence. Nothing was sent to it.
+    Moved(String),
     Dismiss,
 }
 
@@ -229,6 +238,7 @@ impl Cagents {
                 need,
                 blocked,
                 replace,
+                computer,
             } => {
                 let running = self.device_update_running().map(str::to_owned);
                 if let Some(running) = running.as_ref().filter(|running| **running != device) {
@@ -250,6 +260,7 @@ impl Cagents {
                     need,
                     blocked,
                     retry_replace: Some(replace),
+                    computer,
                 });
                 Task::none()
             }
@@ -271,17 +282,40 @@ impl Cagents {
                     return Task::none();
                 }
                 let need = subject.need;
+                let computer = self
+                    .device_update_ui
+                    .offer
+                    .as_ref()
+                    .and_then(|offer| offer.computer.clone());
                 self.device_update_ui.run = Some(Run {
                     device: device.clone(),
                     need,
                     status: RunStatus::Running(format!("Checking {device}…")),
                 });
-                Task::stream(run_update(device).map(|event| {
-                    cosmic::Action::App(Message::DeviceUpdate(match event {
-                        Event::Line(line) => Action::Progress(line),
-                        Event::Finished(result) => Action::Finished(result),
+                let update = move || {
+                    Task::stream(run_update(device.clone()).map(|event| {
+                        cosmic::Action::App(Message::DeviceUpdate(match event {
+                            Event::Line(line) => Action::Progress(line),
+                            Event::Finished(result) => Action::Finished(result),
+                        }))
                     }))
-                }))
+                };
+                let Some(computer) = computer else {
+                    return update();
+                };
+                // The offer may have waited while the name was given to
+                // another computer, which nobody offered to change.
+                cosmic::iced::Task::future(async move {
+                    tokio::task::spawn_blocking(move || device_ui::still_opens(&computer))
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()))
+                })
+                .then(move |still| match still {
+                    Ok(_) => update(),
+                    Err(reason) => Task::done(cosmic::Action::App(Message::DeviceUpdate(
+                        Action::Moved(reason),
+                    ))),
+                })
             }
             Action::Progress(line) => {
                 if let Some(Run {
@@ -356,6 +390,15 @@ impl Cagents {
                         Task::none()
                     }
                 }
+            }
+            Action::Moved(reason) => {
+                let state = &mut self.device_update_ui;
+                state.run = None;
+                state.offer = None;
+                self.status = Some(TransientNotice::warning(Raised::Asked, reason));
+                // Its rows go too.
+                self.device_mirrors.relist();
+                Task::none()
             }
             Action::Dismiss => {
                 if self.device_update_running().is_some() {

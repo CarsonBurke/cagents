@@ -741,6 +741,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         slot,
         source,
         device,
+        expected_device,
         device_window_scoped,
         restore_policy,
         caller_reports_startup_failure,
@@ -748,6 +749,9 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     cagents::instance::initialize_window_restore_policy(restore_policy)?;
     let _device_cleanup = cagents::device::Cleanup;
     cagents::device::select(device)?;
+    if let Some(expected) = expected_device {
+        cagents::device::expect_selected(expected)?;
+    }
     let remote_new_window = new_window && cagents::device::is_remote();
     let new_window = new_window && !remote_new_window;
     let scoped_slot = if remote_new_window {

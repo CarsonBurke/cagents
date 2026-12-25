@@ -1318,6 +1318,80 @@ pub fn saved(name: &str) -> io::Result<Option<Device>> {
     saved_from_path(&configuration_path()?, name)
 }
 
+/// Why something shown for a saved device can't be reached by the device's
+/// name any more.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NameMoved {
+    #[error(
+        "{0} is another computer now, so nothing was done there. Reopen this window to see what’s on it."
+    )]
+    Another(String),
+    #[error(
+        "{0} was set up again and may be another computer now, so nothing was done there. Open {0} from the device menu, then reopen this window."
+    )]
+    Unverified(String),
+    #[error("{0} isn’t one of your saved devices any more, so nothing was done there.")]
+    Removed(String),
+}
+
+/// Checks that `device`, as this process knows it, is the computer its name
+/// still opens. `id` is the ID it had when what is being acted on was shown.
+///
+/// The saved connection must be `device`'s whatever the IDs say: a saved ID
+/// tells which computer last answered, and editing the host in `devices.json`
+/// leaves it. Without an ID the connection is all there is to go by. Answers
+/// with the ID saved for the name now, for whatever opens the name next to
+/// insist on: see [`expect_selected`].
+pub fn still_named(
+    name: &str,
+    id: Option<DeviceId>,
+    device: Option<&Device>,
+) -> io::Result<Option<DeviceId>> {
+    still_named_in(&configuration_path()?, name, id, device)
+}
+
+fn still_named_in(
+    path: &Path,
+    name: &str,
+    id: Option<DeviceId>,
+    device: Option<&Device>,
+) -> io::Result<Option<DeviceId>> {
+    let saved = read_devices(path)?
+        .into_iter()
+        .find(|saved| saved.device.name == name)
+        .ok_or_else(|| io::Error::other(NameMoved::Removed(name.to_owned())))?;
+    let moved = match (id, saved.device_id) {
+        (Some(shown), Some(now)) if shown != now => NameMoved::Another(name.to_owned()),
+        // Added again since, and not connected to: nothing says who it is.
+        (Some(_), None) => NameMoved::Unverified(name.to_owned()),
+        (_, now) if device.is_some_and(|device| saved.connects_with(device)) => return Ok(now),
+        _ => NameMoved::Unverified(name.to_owned()),
+    };
+    Err(io::Error::other(moved))
+}
+
+/// Refuses to go on when the device this process selected by name isn't
+/// `expected`. From here its connections accept only the daemon with that
+/// ID, so a name given to another computer meanwhile reaches nothing.
+pub fn expect_selected(expected: DeviceId) -> io::Result<()> {
+    expect_primary(registry(), expected)
+}
+
+fn expect_primary(registry: &DeviceRegistry, expected: DeviceId) -> io::Result<()> {
+    let primary = registry.primary();
+    let Some(device) = primary.profile() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "an expected device needs a device to connect to",
+        ));
+    };
+    match primary.device_id() {
+        Some(id) if id == expected => Ok(()),
+        Some(_) => Err(io::Error::other(NameMoved::Another(device.name.clone()))),
+        None => Err(io::Error::other(NameMoved::Unverified(device.name.clone()))),
+    }
+}
+
 /// Every saved device that has connected before, so that its ID is known, and
 /// that this version can connect to. A device saved under two names goes by
 /// the first.

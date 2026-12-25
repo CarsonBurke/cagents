@@ -323,6 +323,24 @@ cagents version this window can't talk to. cagents looks again by itself and
 never starts the background service of another computer only to list it. A
 computer appears once this window has reached it.
 
+A row belongs to the computer it was listed for, not to its name. If the name
+is another computer's in the meantime, or its host, user or command was
+changed, pressing the row opens nothing and says why. That holds even if the
+change is only another way to the same computer. Reopen the window to list
+the device as it is saved now. An offer to update a computer whose row you
+pressed is checked the same way when you accept it.
+
+What cagents compares is what is saved for the device: how it connects, and
+the ID its background service gave when it last answered. Two cases go by less:
+
+- A computer whose cagents is too old to report an ID has only its saved
+  connection to go by.
+- If your SSH configuration now takes the same host name to another computer,
+  the saved device looks unchanged. cagents finds out once SSH has reached
+  that computer. No window opens on it if its ID differs, but its background
+  service may have been started, and if it lacks a cagents this computer can
+  use, you may be offered to install or update it there.
+
 ## Starting a chat on another device
 
 Once you have saved another device, the one named above a new chat's message is

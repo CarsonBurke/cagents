@@ -2647,6 +2647,60 @@ fn a_clicked_device_notice_reaches_only_its_own_window() {
     assert_eq!(activation.token.as_deref(), Some("click-token"));
 }
 
+/// A request for one computer's window does nothing in another's, nor in one
+/// that can't tell which computer it shows, and each says which it was.
+#[cfg(feature = "ui")]
+#[test]
+fn a_request_for_one_computer_is_not_taken_by_anothers_window() {
+    let id = |n: u128| -> crate::device::DeviceId {
+        uuid::Uuid::from_u128(n).to_string().parse().unwrap()
+    };
+    let channel = crate::model::ChannelId::new();
+    let line = format!(
+        "{} token",
+        addressed(Some(id(1)), &format!("channel {channel}"))
+    );
+    let parse = |line: &str, shown| parse_addressed_request(line, || shown);
+    assert!(matches!(
+        parse(&line, Some(id(1))).unwrap(),
+        ActivationRequest::Show(UiPlace::Channel(shown), Some(token))
+            if shown == channel && token == "token"
+    ));
+    assert!(matches!(
+        parse(&line, Some(id(2))).unwrap(),
+        ActivationRequest::Misaddressed(OTHER_COMPUTER_ANSWER)
+    ));
+    assert!(matches!(
+        parse(&line, None).unwrap(),
+        ActivationRequest::Misaddressed(answer) if answer != OTHER_COMPUTER_ANSWER
+    ));
+    assert!(matches!(
+        parse(&addressed(Some(id(1)), "activate"), Some(id(1))).unwrap(),
+        ActivationRequest::Activate(None)
+    ));
+    // One that names no computer is taken as before.
+    assert!(matches!(
+        parse(&addressed(None, "activate"), None).unwrap(),
+        ActivationRequest::Activate(None)
+    ));
+    for noise in ["for", "for studio activate", "for "] {
+        assert!(parse(noise, Some(id(1))).is_err());
+    }
+    assert!(parse(&format!("for {}", id(1)), Some(id(1))).is_err());
+
+    // Over the socket: this process knows no ID of its own, so its window
+    // takes only what names no computer.
+    let runtime = tempdir().unwrap();
+    let (sender, receiver) = async_channel::unbounded();
+    let ask = |line: &str| ask_window_for_place(runtime.path(), PRIMARY_WINDOW, line, None);
+    assert_eq!(ask("activate").unwrap(), None);
+    let _listener = UiActivationListener::bind_in(runtime.path(), sender).unwrap();
+    let addressed = addressed(Some(id(1)), "activate");
+    assert_eq!(ask(&addressed).unwrap(), Some(WindowAnswer::Refused));
+    assert!(receiver.try_recv().is_err(), "the window isn't raised");
+    assert_eq!(ask("activate").unwrap(), Some(WindowAnswer::Taken));
+}
+
 #[test]
 fn local_session_links_exclude_device_window_namespaces() {
     assert!(window_matches_selected_device(PRIMARY_WINDOW).unwrap());

@@ -405,12 +405,26 @@ pub(super) fn open_device_window(
     name: &str,
     target: Target,
 ) -> Result<Option<OpenedSwitch>, OpenFailure> {
+    run_device_window(name, target, None)?.map_err(|output| diagnose_output(name, &output))
+}
+
+/// [`open_device_window`], only on the computer `expected` when one is given.
+/// The inner error is what the CLI printed.
+fn run_device_window(
+    name: &str,
+    target: Target,
+    expected: Option<crate::device::DeviceId>,
+) -> Result<Result<Option<OpenedSwitch>, String>, OpenFailure> {
+    let expected = expected.map(|expected| expected.to_string());
     let mut open = vec![
         "--device",
         name,
         "ui",
         crate::instance::CALLER_REPORTS_STARTUP_FAILURE_ARGUMENT,
     ];
+    if let Some(expected) = expected.as_deref() {
+        open.extend([crate::instance::EXPECT_DEVICE_ARGUMENT, expected]);
+    }
     let (result, opened_switch) = match target {
         Target::Switch(origin) => {
             let (window, opened) = OpenedSwitch::target(name, origin);
@@ -426,14 +440,19 @@ pub(super) fn open_device_window(
         }
     };
     let (opened, output) = result.map_err(|error| OpenFailure::Other(error.to_string()))?;
-    if opened {
-        return Ok(opened_switch);
-    }
-    Err(diagnose(
+    Ok(if opened {
+        Ok(opened_switch)
+    } else {
+        Err(output)
+    })
+}
+
+fn diagnose_output(name: &str, output: &str) -> OpenFailure {
+    diagnose(
         name,
-        device_update_ui::error_message(&output).as_deref(),
-        device_update_ui::reachability(&output),
-    ))
+        device_update_ui::error_message(output).as_deref(),
+        device_update_ui::reachability(output),
+    )
 }
 
 /// Opens this window's counterpart on device `name`, leaving this window
@@ -442,6 +461,82 @@ pub(in crate::app) fn open_counterpart(name: &str) -> Result<String, OpenFailure
     open_device_window(name, Target::Switch(window_origin()))?
         .map(|opened| opened.slot)
         .ok_or_else(|| OpenFailure::Other(format!("Could not find the window for {name}.")))
+}
+
+/// Checks that `computer`'s name still opens it, answering with the ID to
+/// insist on, or else why not in a sentence. It reads the saved devices, so
+/// call it off the UI thread.
+pub(in crate::app) fn still_opens(
+    computer: &crate::sidebar::ElsewhereComputer,
+) -> Result<Option<crate::device::DeviceId>, String> {
+    // No saved device can take this computer's own name.
+    if computer.target == "local" {
+        return Ok(None);
+    }
+    let shown = crate::device::registry()
+        .remote_by_name(&computer.target)
+        .and_then(crate::device::DeviceEndpoint::profile);
+    crate::device::still_named(&computer.target, computer.device_id, shown)
+        .map_err(|error| error.to_string())
+}
+
+/// [`open_counterpart`] on the computer a row is on, and on no other: a name
+/// saved for another computer since the row was listed opens nothing.
+pub(in crate::app) fn open_counterpart_of(
+    computer: &crate::sidebar::ElsewhereComputer,
+) -> Result<Counterpart, CounterpartFailure> {
+    let name = &computer.target;
+    if name == "local" {
+        return open_counterpart(name)
+            .map(|slot| Counterpart {
+                slot,
+                device_id: None,
+            })
+            .map_err(CounterpartFailure::Open);
+    }
+    let (opened, device_id) = open_on(
+        || still_opens(computer),
+        |expected| run_device_window(name, Target::Switch(window_origin()), expected),
+        |output| diagnose_output(name, output),
+    )?;
+    let slot = opened.map(|opened| opened.slot).ok_or_else(|| {
+        CounterpartFailure::Open(OpenFailure::Other(format!(
+            "Could not find the window for {name}."
+        )))
+    })?;
+    Ok(Counterpart { slot, device_id })
+}
+
+/// Opens with `open` while `still` answers that the name is the same
+/// computer's, giving the ID to insist on, which it answers with too.
+/// `diagnose` reaches the device by name and can lead to an offer to update
+/// it, so the name is checked before it and again before its answer is used.
+pub(super) fn open_on<T>(
+    still: impl Fn() -> Result<Option<crate::device::DeviceId>, String>,
+    open: impl FnOnce(Option<crate::device::DeviceId>) -> Result<Result<T, String>, OpenFailure>,
+    diagnose: impl FnOnce(&str) -> OpenFailure,
+) -> Result<(T, Option<crate::device::DeviceId>), CounterpartFailure> {
+    let expected = still().map_err(CounterpartFailure::Moved)?;
+    let output = match open(expected).map_err(CounterpartFailure::Open)? {
+        Ok(opened) => return Ok((opened, expected)),
+        Err(output) => output,
+    };
+    if let Some(reason) = other_computer(&output) {
+        return Err(CounterpartFailure::Moved(reason));
+    }
+    still().map_err(CounterpartFailure::Moved)?;
+    let failure = diagnose(&output);
+    still().map_err(CounterpartFailure::Moved)?;
+    Err(CounterpartFailure::Open(failure))
+}
+
+/// Why the CLI refused, when the device isn't the computer it was told to
+/// expect.
+fn other_computer(output: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(output).ok()?;
+    (value["error"]["kind"] == "other_computer")
+        .then(|| device_update_ui::error_message(output))
+        .flatten()
 }
 
 /// Why device `name` did not open, given the reason its window reported:
