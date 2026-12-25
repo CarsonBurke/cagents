@@ -1216,7 +1216,7 @@ impl Application for Editor {
                         && !tab.runtime.file_list_loading();
                     let read = tab
                         .review
-                        .changes_read(&tab.runtime)
+                        .changes_read(id, &tab.runtime)
                         .map(move |action| Message::PullRequestReview(id, action))
                         .map(cosmic::Action::App);
                     let mut tasks = vec![task, read];

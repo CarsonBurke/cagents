@@ -1473,9 +1473,9 @@ mod tests {
         let Some(CardRuntime::PullRequests(shown)) = app.cards.get_mut(&card) else {
             panic!("a pull request pane");
         };
-        assert_eq!(shown.review.changes_read(&shown.runtime).units(), 0);
+        assert_eq!(shown.review.changes_read(card, &shown.runtime).units(), 0);
         repository_widget::test_support::finish_comparison(&mut shown.runtime, "old\n", "new\n");
-        assert_ne!(shown.review.changes_read(&shown.runtime).units(), 0);
+        assert_ne!(shown.review.changes_read(card, &shown.runtime).units(), 0);
     }
 
     /// A step to another file closes a comment nothing is written in. The

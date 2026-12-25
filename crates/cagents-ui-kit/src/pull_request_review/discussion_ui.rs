@@ -354,6 +354,9 @@ pub(super) struct DiscussionState {
     cancels: u64,
     /// The comment gets the keyboard once the changes it is in are read.
     pub(super) focus_waits: bool,
+    /// Those changes couldn't be read, so the pane's title has it until they
+    /// are.
+    pub(super) focus_failed: bool,
     /// Gives back the keyboard once the discussion is read after a write, which
     /// may take away the control that asked for it.
     returns_to: Option<Effect>,
@@ -398,6 +401,7 @@ impl Default for DiscussionState {
             saving: Vec::new(),
             cancels: 0,
             focus_waits: false,
+            focus_failed: false,
             returns_to: None,
         }
     }
@@ -2399,13 +2403,17 @@ impl State {
         }
         self.keep_in_composer();
         self.discussion.focus_waits = true;
+        self.discussion.focus_failed = false;
     }
 
     /// Settles what waited for the changes `runtime` shows, to be called when
     /// it has been updated: they may have been read by then. A comment gone to
     /// gets the keyboard, unless the reader has put it somewhere else since.
+    /// While they can't be read it goes to the title of the pane `card`, and
+    /// from there to the comment if a retry reads them.
     pub fn changes_read(
         &mut self,
+        card: crate::model::CardId,
         runtime: &crate::repository_widget::RepositoryRuntime,
     ) -> ActionTask {
         if self.opening_waits || runtime.shows_earlier_rows() {
@@ -2414,11 +2422,30 @@ impl State {
         if self.notice.as_deref() == Some(super::viewed::STILL_READ) {
             self.notice = None;
         }
-        if !self.discussion.focus_waits || !self.draws_discussions(runtime) {
+        let title = crate::workspace_widget::card_focus_id(card);
+        if self.shows_selected(runtime) && runtime.comment_room() == CommentRoom::Failed {
+            if !std::mem::take(&mut self.discussion.focus_waits) {
+                return ActionTask::none();
+            }
+            self.discussion.focus_failed = true;
+            // Someone at the pointer isn't on the keyboard.
+            return if crate::interaction::pointer_pressed_last() {
+                ActionTask::none()
+            } else {
+                crate::interaction::focus_if_free(title)
+            };
+        }
+        if !self.draws_discussions(runtime) {
             return ActionTask::none();
         }
-        self.discussion.focus_waits = false;
-        crate::interaction::focus_if_free(self.question_ids.composer.clone())
+        let composer = self.question_ids.composer.clone();
+        if std::mem::take(&mut self.discussion.focus_waits) {
+            crate::interaction::focus_if_free(composer)
+        } else if std::mem::take(&mut self.discussion.focus_failed) {
+            crate::workspace_widget::focus_after_loading(title, composer)
+        } else {
+            ActionTask::none()
+        }
     }
 
     /// Whether the comment gone to is still to come, and with it the keyboard,
@@ -2437,11 +2464,15 @@ impl State {
     /// Whether `runtime` has the selected file's changes, with the discussions
     /// on them.
     fn draws_discussions(&self, runtime: &crate::repository_widget::RepositoryRuntime) -> bool {
+        self.shows_selected(runtime) && runtime.can_show_file_discussion()
+    }
+
+    /// Whether `runtime` is on the selected file's changes, read or not.
+    fn shows_selected(&self, runtime: &crate::repository_widget::RepositoryRuntime) -> bool {
         self.selected
             .as_ref()
             .is_some_and(|selected| runtime.selected_path() == Some(selected.as_path()))
             && self.is_current(runtime.selected_diff_basis())
-            && runtime.can_show_file_discussion()
     }
 
     /// Moves the keyboard to the comment being written beside the code, which
@@ -2452,6 +2483,7 @@ impl State {
         }
         self.keep_in_composer();
         self.discussion.focus_waits = false;
+        self.discussion.focus_failed = false;
         iced::widget::operation::focus(self.question_ids.composer.clone())
             .chain(crate::interaction::reveal_focused())
     }

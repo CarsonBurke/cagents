@@ -1830,7 +1830,7 @@ impl State {
             self.update(action)
         };
         let mut applied = self.apply_repository_effects(card, runtime);
-        applied.focus = ActionTask::batch([applied.focus, self.changes_read(runtime)]);
+        applied.focus = ActionTask::batch([applied.focus, self.changes_read(card, runtime)]);
         (task, applied)
     }
 
@@ -3498,6 +3498,7 @@ impl State {
         self.landing = None;
         self.mark_wait.end();
         self.discussion.focus_waits = false;
+        self.discussion.focus_failed = false;
         self.selected = Some(path);
         if matches!(
             self.notice.as_deref(),

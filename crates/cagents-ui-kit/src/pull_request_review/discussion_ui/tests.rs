@@ -3746,3 +3746,58 @@ fn settling_a_comment_leads_to_where_it_is() {
     assert!(matches!(&effects[0], Effect::OpenFile { path, .. } if path.display() == "file.rs"));
     assert_eq!(effects[1..], [reveals_line_7(), composer]);
 }
+
+/// Changes that can't be read leave nowhere to show the comment gone to. The
+/// pane's title gets the keyboard in its place, and hands it on if a retry
+/// reads them, unless it is on another control by then.
+#[test]
+fn a_comment_whose_changes_cannot_be_read_leaves_the_keyboard_on_the_title() {
+    use super::super::Action as ReviewAction;
+    use crate::repository_widget::test_support::{fail_comparison, finish_comparison};
+    use crate::ui_controls::{accessibility_probe::keyboard_after, button};
+
+    let card = crate::model::CardId::new();
+    for (held, failed, retried) in [
+        (None, "Title", "Comment"),
+        (Some("Retry"), "Retry", "Retry"),
+    ] {
+        let mut state = ready();
+        let mut runtime = repository_pane();
+        let controls = |state: &State| -> Element<'static, ()> {
+            let title = crate::workspace_widget::card_focus_id(card);
+            let composer = state.question_ids.composer.clone();
+            widget::column::with_children(vec![
+                button::quiet("Title").id(title).on_press(()).into(),
+                button::quiet("Retry").on_press(()).into(),
+                button::quiet("Comment").id(composer).on_press(()).into(),
+            ])
+            .into()
+        };
+        for action in [
+            ReviewAction::SelectFile(RepoPath::parse("file.rs").unwrap()),
+            ReviewAction::Discussion(Action::BeginFile("file.rs".into())),
+            ReviewAction::Discussion(Action::ShowComposer),
+        ] {
+            let _ = state.apply_action(card, action, &mut runtime);
+        }
+        assert!(state.awaits_composer(&runtime));
+
+        fail_comparison(&mut runtime, "Git didn’t answer");
+        let focus = state.changes_read(card, &runtime);
+        let holds = keyboard_after(controls(&state), held, focus);
+        assert_eq!(holds.as_deref(), Some(failed));
+        assert_eq!(state.changes_read(card, &runtime).units(), 0, "said once");
+
+        // Nothing is waited for, so a notice that leaves hands it on.
+        assert!(!state.awaits_composer(&runtime));
+        state.effects.push(Effect::ReturnKeyboard(None));
+        let applied = state.apply_repository_effects(card, &mut runtime);
+        assert_eq!(applied.repository_tasks.len(), 1);
+
+        finish_comparison(&mut runtime, "old\n", "new\n");
+        let focus = state.changes_read(card, &runtime);
+        let holds = keyboard_after(controls(&state), Some(failed), focus);
+        assert_eq!(holds.as_deref(), Some(retried));
+        assert_eq!(state.changes_read(card, &runtime).units(), 0);
+    }
+}

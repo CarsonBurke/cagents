@@ -223,7 +223,7 @@ impl Cagents {
                 let updated = repository_task(pane.runtime.update(action));
                 let read = pane
                     .review
-                    .changes_read(&pane.runtime)
+                    .changes_read(card, &pane.runtime)
                     .map(move |action| Message::PullRequestReview { card, action })
                     .map(cosmic::Action::App);
                 // Someone typing in another pane, a web page included, goes

@@ -3966,7 +3966,7 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
         assert!(!leads_back(&state));
         // The keyboard follows once there is a box to have it.
         assert!(state.discussion.focus_waits);
-        drop(state.changes_read(&runtime));
+        drop(state.changes_read(card, &runtime));
         assert!(state.discussion.focus_waits);
         // Until then the keyboard isn't returned to a control that would
         // keep it from the comment.
@@ -3978,7 +3978,7 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
             };
         assert_eq!(returned(&mut state, &mut runtime), 0);
         read_changes(&mut runtime);
-        drop(state.changes_read(&runtime));
+        drop(state.changes_read(card, &runtime));
         assert!(!state.discussion.focus_waits);
         assert_eq!(returned(&mut state, &mut runtime), 1);
     }
