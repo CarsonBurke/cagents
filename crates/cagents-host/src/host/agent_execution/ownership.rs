@@ -811,51 +811,148 @@ pub(in crate::host) fn cancel_agent_run_under_control(
         }
         agent
     };
-    stop_run(host, &registry, &mut dispatch, agent, expected.id, || {})
+    stop_run(
+        host,
+        &registry,
+        &mut dispatch,
+        agent,
+        expected.id,
+        StopCaller::Scheduler,
+        || {},
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopCaller {
+    Scheduler,
+    Person,
 }
 
 /// The person stops the run that was cut off in `chat`, or that the agent there
-/// waits to go on with, whoever started the agent. False where none waits. One
-/// that goes on just now is stopped as any turn is. The caller holds shared
-/// control admission.
+/// waits to go on with, whoever started the agent. False where none matches.
+/// The caller holds shared control admission.
 pub(super) fn stop_cut_run(host: &SharedHost, chat: TerminalId) -> Result<bool, String> {
     let registry = registry(host)?;
-    let cut = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .cut_off_runs_going_on()?
-        .into_iter()
-        .find(|cut| {
-            cut.waits && (cut.session == chat || cut.chat().is_some_and(|now| now.id == chat))
-        });
+    let hosted_conversation = host.chat_presentation().stream(chat).and_then(|stream| {
+        let guard = stream.lock();
+        let provider = guard.session.launch.provider;
+        let conversation = guard
+            .handle
+            .session_id()
+            .or_else(|| guard.session.launch.session_id.clone())?;
+        Some((provider, conversation))
+    });
+    let cut = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let cuts = registry.cut_off_runs_active()?;
+        find_cut_run(&registry, cuts, chat, hosted_conversation.as_ref())?
+    };
     let Some(cut) = cut else {
         return Ok(false);
     };
     let gate = agent_gate(host, cut.agent.id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
-    let agent = {
+    let (terminal, agent) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if registry.agent_run(cut.run)?.state.is_terminal() {
-            return Ok(false);
-        }
+        let terminal = registry.agent_run(cut.run)?.state.is_terminal();
         // It can be in another process by now.
-        registry.agent(cut.agent.id)?
+        let agent = registry.agent(cut.agent.id)?;
+        (terminal, agent)
     };
-    let chat = match &agent.session {
+    let target = match &agent.session {
         Some(HostedSession::Chat(session)) => session.id,
         _ => chat,
     };
-    stop_run(host, &registry, &mut dispatch, agent, cut.run, || {
+    let mut sessions = Vec::with_capacity(3);
+    for id in [target, chat, cut.session] {
+        if !sessions.contains(&id) {
+            sessions.push(id);
+        }
+    }
+    let persist_stop = || {
         // Persist that the person stopped what was cut off before cancelling or
         // interrupting the run, so a crash right after never leaves it cut off
         // or unhalted.
-        crate::host::unfinished::interrupted(host, chat, crate::host::unfinished::Who::Person);
-        if let Some(unfinished) = host.services().unfinished() {
-            unfinished.stopped_after_cut(host, &[cut.session, chat]);
+        for &id in &sessions {
+            crate::host::unfinished::interrupted(host, id, crate::host::unfinished::Who::Person);
         }
-    })?;
-    super::continuation::interrupted(host, chat);
+        if let Some(unfinished) = host.services().unfinished() {
+            unfinished.stopped_after_cut(host, &sessions);
+        }
+    };
+    let interrupt_continuations = || {
+        for &id in &sessions {
+            super::continuation::interrupted(host, id);
+        }
+    };
+    if terminal {
+        persist_stop();
+        interrupt_continuations();
+        return Ok(true);
+    }
+    stop_run(
+        host,
+        &registry,
+        &mut dispatch,
+        agent,
+        cut.run,
+        StopCaller::Person,
+        persist_stop,
+    )?;
+    interrupt_continuations();
     Ok(true)
+}
+
+fn find_cut_run(
+    registry: &Registry,
+    mut cuts: Vec<crate::host::model::CutRun>,
+    chat: TerminalId,
+    hosted_conversation: Option<&(crate::agent::Provider, String)>,
+) -> Result<Option<crate::host::model::CutRun>, String> {
+    if let Some(index) = cuts
+        .iter()
+        .position(|cut| cut.session == chat || cut.chat().is_some_and(|now| now.id == chat))
+    {
+        return Ok(Some(cuts.swap_remove(index)));
+    }
+    if cuts.is_empty() {
+        return Ok(None);
+    }
+    let saved_conversation = if hosted_conversation.is_none() {
+        registry.chat_pane_descriptor(chat)?.and_then(|session| {
+            let conversation = session.launch.session_id?;
+            Some((session.launch.provider, conversation))
+        })
+    } else {
+        None
+    };
+    let conversation = hosted_conversation.or(saved_conversation.as_ref());
+    let chat_lineage = registry.session_lineage(chat)?.unwrap_or(Lineage(chat));
+    for cut in cuts {
+        let same_conversation = conversation.is_some_and(|(provider, id)| {
+            cut.chat().is_some_and(|now| {
+                now.launch.provider == *provider
+                    && now.launch.session_id.as_deref() == Some(id.as_str())
+            })
+        });
+        if same_conversation {
+            return Ok(Some(cut));
+        }
+        let same_session_lineage = registry
+            .session_lineage(cut.session)?
+            .unwrap_or(Lineage(cut.session))
+            == chat_lineage;
+        let same_now_lineage = match cut.chat() {
+            Some(now) if now.id != cut.session => {
+                registry.session_lineage(now.id)?.unwrap_or(Lineage(now.id)) == chat_lineage
+            }
+            _ => false,
+        };
+        if same_session_lineage || same_now_lineage {
+            return Ok(Some(cut));
+        }
+    }
+    Ok(None)
 }
 
 /// Stops `run`, the one `agent` has or waits to go on with. Requires the
@@ -867,8 +964,10 @@ fn stop_run(
     dispatch: &mut Option<Undelivered>,
     agent: Agent,
     run: RunId,
+    caller: StopCaller,
     before_stop: impl FnOnce(),
 ) -> Result<(), String> {
+    let by_person = caller == StopCaller::Person;
     if dispatch.as_ref().is_some_and(|claim| claim.run == run) {
         before_stop();
         withdraw_undelivered(host, dispatch, Some(run))?;
@@ -890,6 +989,16 @@ fn stop_run(
             "Cancelled while it waited".into(),
             None,
         ) {
+            if by_person
+                && registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .agent_run(run)?
+                    .state
+                    .is_terminal()
+            {
+                return Ok(());
+            }
             return Err("The requested active run changed before cancellation".into());
         }
         if let Some(HostedSession::Chat(source)) = &agent.session {
@@ -904,22 +1013,65 @@ fn stop_run(
     let handle = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         #[cfg(target_os = "linux")]
-        if deferred_interactive_record(&state, source.id).is_some() {
+        if !by_person && deferred_interactive_record(&state, source.id).is_some() {
             return Err("The user has taken control of the provider".into());
         }
         state
             .chats
             .get(&source.id)
             .filter(|record| {
-                HostedSession::Chat(source.clone())
-                    .same_process(&HostedSession::Chat(record.session()))
+                let handle = record.handle();
+                if handle.is_read_only_history() {
+                    return false;
+                }
+                let hosted = record.session();
+                if crate::agent_execution::same_chat_process(&source, &hosted) {
+                    return true;
+                }
+                if !by_person || handle.is_completed() {
+                    return false;
+                }
+                let hosted_conversation = handle.session_id().or(hosted.launch.session_id);
+                source.launch.provider == hosted.launch.provider
+                    && source.launch.session_id.is_some()
+                    && source.launch.session_id == hosted_conversation
             })
             .map(|record| record.handle())
             .ok_or("The exact provider ownership is unavailable for cancellation")?
     };
     before_stop();
-    crate::host::unfinished::stopping(host, Some(source.id), &handle, || handle.interrupt_run(run))
-        .map_err(String::from)
+    if by_person {
+        super::forgo_continuations(host, registry, agent.id)?;
+        if handle.is_completed() {
+            crate::host::unfinished::ask_agent_to_stop(host, source.id, true);
+            return Ok(());
+        }
+    }
+    crate::host::unfinished::stopping(host, Some(source.id), &handle, || {
+        if !by_person {
+            return handle.interrupt_run(run);
+        }
+        match handle.interrupt_owned(Some(run), true) {
+            Err(chat::runtime::Rejection::Refused(error))
+                if error == chat::runtime::RUN_NO_LONGER_ACTIVE =>
+            {
+                if handle.is_completed()
+                    || handle.is_idle()
+                    || registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .agent_run(run)
+                        .is_ok_and(|current| current.state.is_terminal())
+                {
+                    Ok(())
+                } else {
+                    handle.interrupt_owned(None, true)
+                }
+            }
+            result => result,
+        }
+    })
+    .map_err(String::from)
 }
 
 #[cfg(test)]
@@ -950,6 +1102,8 @@ mod tests {
 
     struct CutFixture {
         host: SharedHost,
+        agent_id: AgentId,
+        run_id: RunId,
         chat_id: TerminalId,
         registry_path: std::path::PathBuf,
         chats_path: std::path::PathBuf,
@@ -1047,12 +1201,131 @@ mod tests {
             .set_execution_registry(Some(std::sync::Arc::new(std::sync::Mutex::new(registry))));
         CutFixture {
             host,
+            agent_id: accepted.agent.id,
+            run_id: accepted.run.id,
             chat_id,
             registry_path,
             chats_path,
             _writer: writer,
             _directory: directory,
         }
+    }
+
+    struct LiveCutAdapter {
+        busy: bool,
+        interrupted: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl chat::protocol::Adapter for LiveCutAdapter {
+        fn initialize(&mut self) -> Result<chat::protocol::Step, String> {
+            let mut events = vec![chat::Event::Ready(true)];
+            if self.busy {
+                events.push(chat::Event::Status {
+                    busy: true,
+                    detail: "Working".into(),
+                });
+            }
+            Ok(chat::protocol::Step {
+                events,
+                ..Default::default()
+            })
+        }
+
+        fn command(&mut self, command: Command) -> Result<chat::protocol::Step, String> {
+            let mut events = Vec::new();
+            if matches!(command, Command::Interrupt) {
+                self.interrupted
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                events.push(chat::Event::Status {
+                    busy: false,
+                    detail: "Stopped".into(),
+                });
+            }
+            Ok(chat::protocol::Step {
+                events,
+                ..Default::default()
+            })
+        }
+
+        fn receive(&mut self, _: serde_json::Value) -> Result<chat::protocol::Step, String> {
+            Ok(Default::default())
+        }
+    }
+
+    fn start_live_chat(
+        host: &SharedHost,
+        directory: &std::path::Path,
+        conversation: &str,
+        busy: bool,
+    ) -> (
+        chat::Session,
+        chat::runtime::Handle,
+        uuid::Uuid,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let mut recipe = crate::model::LaunchRecipe::shell(directory.to_path_buf()).unwrap();
+        recipe.program = "/bin/cat".into();
+        recipe.arguments.clear();
+        let spec = chat::protocol::ProcessSpec::from(&recipe);
+        let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut adapter = LiveCutAdapter {
+            busy,
+            interrupted: Arc::clone(&interrupted),
+        };
+        let mut initial = chat::protocol::Adapter::initialize(&mut adapter).unwrap();
+        let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
+        let handle = chat::runtime::Handle::start(
+            spec,
+            Box::new(adapter),
+            initial,
+            store,
+            Some(conversation.to_owned()),
+            |_| {},
+        )
+        .unwrap();
+        let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+        while !handle
+            .snapshot(None)
+            .is_some_and(|shown| shown.ready && shown.busy == busy)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "test provider never reached expected state"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let session = chat::Session {
+            id: TerminalId::new(),
+            launch: chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe,
+                session_id: Some(conversation.to_owned()),
+                draft_model: None,
+            },
+            proof: Some(host.lock().unwrap().proof().clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+        let instance = uuid::Uuid::new_v4();
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle.clone(),
+            instance,
+            &session,
+            [(EXECUTION_CLIENT, false)].into(),
+            Default::default(),
+        );
+        host.lock().unwrap().chats.insert(
+            session.id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+        (session, handle, instance, interrupted)
     }
 
     /// Stopping a cut-off run persists settled and halted to disk before
@@ -1104,5 +1377,298 @@ mod tests {
             on_disk(&fixture.chats_path, "unfinished WHERE state = 'cut_off'"),
             1
         );
+    }
+
+    /// A reopened session sharing the same provider conversation stops the
+    /// earlier cut-off run rather than reporting that nothing waits.
+    #[test]
+    fn stop_cut_run_matches_reopened_session_by_conversation() {
+        use crate::host::unfinished::tests::on_disk;
+
+        let fixture = cut_off_run_fixture(false);
+        let (other, other_handle, _, _) = start_live_chat(
+            &fixture.host,
+            fixture._directory.path(),
+            "other-conversation",
+            false,
+        );
+        assert_eq!(stop_cut_run(&fixture.host, other.id), Ok(false));
+
+        let (reopened, reopened_handle, _, _) = start_live_chat(
+            &fixture.host,
+            fixture._directory.path(),
+            "conversation",
+            false,
+        );
+        assert_ne!(reopened.id, fixture.chat_id);
+        assert_eq!(stop_cut_run(&fixture.host, reopened.id), Ok(true));
+
+        let registry = super::registry(&fixture.host).unwrap();
+        let ended = registry.lock().unwrap().agent_run(fixture.run_id).unwrap();
+        assert_eq!(ended.state, State::Cancelled);
+        assert_eq!(
+            on_disk(&fixture.chats_path, "unfinished WHERE state = 'settled'"),
+            1
+        );
+        other_handle.close().unwrap();
+        reopened_handle.close().unwrap();
+    }
+
+    /// Stopping a cut-off run after the courier has already started it in a
+    /// live chat interrupts the provider instead of refusing.
+    #[test]
+    fn stop_cut_run_stops_already_started_cut_run_without_refusal() {
+        use crate::host::unfinished::tests::on_disk;
+
+        for busy in [true, false] {
+            let fixture = cut_off_run_fixture(false);
+            let (reopened, handle, _instance, interrupted) = start_live_chat(
+                &fixture.host,
+                fixture._directory.path(),
+                "conversation",
+                busy,
+            );
+            #[cfg(target_os = "linux")]
+            let reopened_id = reopened.id;
+            {
+                let registry = super::registry(&fixture.host).unwrap();
+                let mut registry = registry.lock().unwrap();
+                let previous = registry.agent(fixture.agent_id).unwrap().session.unwrap();
+                registry
+                    .bind_agent(
+                        fixture.agent_id,
+                        Some(&previous),
+                        HostedSession::Chat(reopened),
+                    )
+                    .unwrap();
+                let current = Accepted {
+                    agent: registry.agent(fixture.agent_id).unwrap(),
+                    run: registry.agent_run(fixture.run_id).unwrap(),
+                    created: true,
+                };
+                assert!(registry.claim_agent_dispatch(&current, 4).unwrap());
+                registry
+                    .update_agent_run(
+                        fixture.run_id,
+                        current.run.revision,
+                        Update::Started {
+                            provider_key: "continued-turn".into(),
+                        },
+                        5,
+                    )
+                    .unwrap();
+                let cuts = registry.cut_off_runs_going_on().unwrap();
+                assert!(
+                    cuts.iter()
+                        .any(|cut| cut.run == fixture.run_id && !cut.waits),
+                    "expected started cut-off run with waits=false: {cuts:?}"
+                );
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let mut state = fixture.host.lock().unwrap();
+                state
+                    .workspace_deferred_interaction
+                    .insert(reopened_id, _instance);
+                assert!(deferred_interactive_record(&state, reopened_id).is_some());
+            }
+
+            assert_eq!(
+                stop_cut_run(&fixture.host, fixture.chat_id),
+                Ok(true),
+                "busy={busy}"
+            );
+            assert_eq!(
+                interrupted.load(std::sync::atomic::Ordering::SeqCst),
+                busy,
+                "busy={busy}"
+            );
+            assert_eq!(
+                on_disk(&fixture.chats_path, "unfinished WHERE state = 'settled'"),
+                1
+            );
+            handle.close().unwrap();
+        }
+    }
+
+    /// Stopping a cut-off run through `waits::plan` succeeds before the mailbox
+    /// courier is installed, while non-cut-off stops report unavailable or ask
+    /// again while startup is still taking sessions up.
+    #[test]
+    fn plan_stop_cut_run_succeeds_without_mailbox() {
+        use crate::terminal_ipc::{
+            DAEMON_TAKING_OVER,
+            named::{LimitWaitChange, LimitWaits, LimitWaitsReply},
+        };
+
+        let fixture = cut_off_run_fixture(false);
+        assert!(fixture.host.services().mailbox().is_none());
+
+        let reply = super::continuation::plan(
+            &fixture.host,
+            &LimitWaits {
+                chats: vec![fixture.chat_id],
+                change: Some(LimitWaitChange::Stop),
+            },
+        )
+        .unwrap();
+        assert_eq!(reply, LimitWaitsReply::default());
+        let registry = super::registry(&fixture.host).unwrap();
+        assert_eq!(
+            registry
+                .lock()
+                .unwrap()
+                .agent_run(fixture.run_id)
+                .unwrap()
+                .state,
+            State::Cancelled
+        );
+
+        let unknown = LimitWaits {
+            chats: vec![TerminalId::new()],
+            change: Some(LimitWaitChange::Stop),
+        };
+        let open_error = super::continuation::plan(&fixture.host, &unknown).unwrap_err();
+        assert_eq!(open_error.code, ProtocolErrorCode::InvalidRequest);
+        assert_eq!(
+            open_error.message,
+            "The daemon is not ready to carry conversations on"
+        );
+
+        fixture.host.lifecycle().taking_up().begin();
+        let starting_error = super::continuation::plan(&fixture.host, &unknown).unwrap_err();
+        assert_eq!(starting_error.code, ProtocolErrorCode::TerminalUnavailable);
+        assert_eq!(starting_error.message, DAEMON_TAKING_OVER);
+        assert!(starting_error.retryable);
+    }
+
+    /// When a courier has already claimed a cut-off `Accepted` run and the
+    /// person stops it before `agent-dispatch` takes the agent gate, `stop_run`
+    /// marks the continuation forgone so dispatch cancels instead of sending.
+    #[test]
+    fn stop_cut_run_forgoes_claimed_accepted_continuation_before_dispatch() {
+        use crate::host::unfinished::tests::on_disk;
+
+        let fixture = cut_off_run_fixture(false);
+        let (reopened, handle, _, interrupted) = start_live_chat(
+            &fixture.host,
+            fixture._directory.path(),
+            "conversation",
+            false,
+        );
+        let current = {
+            let registry = super::registry(&fixture.host).unwrap();
+            let mut registry = registry.lock().unwrap();
+            let previous = registry.agent(fixture.agent_id).unwrap().session.unwrap();
+            registry
+                .bind_agent(
+                    fixture.agent_id,
+                    Some(&previous),
+                    HostedSession::Chat(reopened),
+                )
+                .unwrap();
+            let accepted = Accepted {
+                agent: registry.agent(fixture.agent_id).unwrap(),
+                run: registry.agent_run(fixture.run_id).unwrap(),
+                created: true,
+            };
+            assert!(registry.claim_agent_dispatch(&accepted, 4).unwrap());
+            Accepted {
+                agent: registry.agent(fixture.agent_id).unwrap(),
+                run: registry.agent_run(fixture.run_id).unwrap(),
+                created: true,
+            }
+        };
+
+        assert_eq!(stop_cut_run(&fixture.host, fixture.chat_id), Ok(true));
+        assert!(!interrupted.load(std::sync::atomic::Ordering::SeqCst));
+        let registry = super::registry(&fixture.host).unwrap();
+        assert_eq!(
+            registry
+                .lock()
+                .unwrap()
+                .agent_run_continuation_forgone(fixture.run_id),
+            Ok(true)
+        );
+        assert_eq!(
+            super::continues_after_update(&registry, &current),
+            Err((State::Cancelled, "its owner interrupted it".into()))
+        );
+        assert_eq!(on_disk(&fixture.chats_path, "halted"), 2);
+        assert_eq!(
+            on_disk(&fixture.chats_path, "unfinished WHERE state = 'settled'"),
+            1
+        );
+        handle.close().unwrap();
+    }
+
+    /// A read-only history viewer sharing the agent's session descriptor is
+    /// never mistaken for a live or completed provider handle.
+    #[test]
+    fn stop_cut_run_ignores_read_only_history_handle_at_source_id() {
+        use crate::host::unfinished::tests::on_disk;
+
+        let fixture = cut_off_run_fixture(true);
+        let source = {
+            let registry = super::registry(&fixture.host).unwrap();
+            let registry = registry.lock().unwrap();
+            let Some(HostedSession::Chat(source)) =
+                registry.agent(fixture.agent_id).unwrap().session
+            else {
+                panic!("expected chat session");
+            };
+            source
+        };
+        let mut recipe = source.launch.recipe.clone();
+        recipe.program = "/bin/cat".into();
+        recipe.arguments.clear();
+        let mut spec = chat::protocol::ProcessSpec::from(&recipe);
+        spec.transport = chat::protocol::TransportSpec::History;
+        let mut adapter = LiveCutAdapter {
+            busy: false,
+            interrupted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let mut initial = chat::protocol::Adapter::initialize(&mut adapter).unwrap();
+        let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
+        let handle = chat::runtime::Handle::start(
+            spec,
+            Box::new(adapter),
+            initial,
+            store,
+            source.launch.session_id.clone(),
+            |_| {},
+        )
+        .unwrap();
+        assert!(handle.is_read_only_history());
+
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle.clone(),
+            uuid::Uuid::new_v4(),
+            &source,
+            [(EXECUTION_CLIENT, false)].into(),
+            Default::default(),
+        );
+        fixture.host.lock().unwrap().chats.insert(
+            source.id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+
+        let error = stop_cut_run(&fixture.host, fixture.chat_id).unwrap_err();
+        assert_eq!(
+            error,
+            "The exact provider ownership is unavailable for cancellation"
+        );
+        assert_eq!(on_disk(&fixture.chats_path, "halted"), 0);
+        assert_eq!(
+            on_disk(&fixture.chats_path, "unfinished WHERE state = 'cut_off'"),
+            1
+        );
+        handle.close().unwrap();
     }
 }
