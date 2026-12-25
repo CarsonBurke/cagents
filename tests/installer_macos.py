@@ -1,6 +1,8 @@
 """Exercise guarded macOS installer publication with a private tree on Linux."""
 
+import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -282,6 +284,119 @@ exec /usr/bin/rmdir "$@"
         marker = self.prefix / ".cagents-install-root"
         self.assertEqual(list(marker.iterdir()), [marker / "sentinel"])
         self.assertEqual((marker / "sentinel").read_text(), "user file\n")
+
+    def prepared_by_the_service(self, version, digest="0123456789ab"):
+        """The folder of a version that Cagents prepared itself."""
+        tree = self.prefix / "versions" / f"{version}-{digest}"
+        shutil.copytree(self.stage, tree)
+        for program in (tree / "bin").iterdir():
+            program.write_text(program.read_text().replace(VERSION, version))
+        (tree / ".cagents-files.json").write_text(json.dumps(
+            {"schema": 1, "product": "cagents", "version": version, "files": []}, separators=(",", ":")))
+        return tree
+
+    def select(self, link, tree):
+        (self.prefix / link).unlink(missing_ok=True)
+        (self.prefix / link).symlink_to(f"versions/{tree.name}")
+
+    def selected(self):
+        """The folders that current, previous and next name."""
+        return [(self.prefix / link).readlink().name if (self.prefix / link).is_symlink() else None
+                for link in ("current", "previous", "next")]
+
+    def older_beside(self):
+        """An older version of each kind, which nothing runs from: the
+        installer's, and one Cagents prepared itself. lsof can tell."""
+        shutil.copytree(self.stage, self.prefix / "versions/9.9.1")
+        self.prepared_by_the_service("9.9.2")
+        self.executable(self.root / "tools/lsof", "echo n/bin/sh")
+
+    def test_a_newer_version_replaces_one_cagents_prepared_itself(self):
+        shutil.rmtree(self.tree)
+        self.older_beside()
+        before = self.prepared_by_the_service("9.9.8")
+        previous = self.prepared_by_the_service("9.9.7")
+        self.select("current", before)
+        self.select("previous", previous)
+        self.select("next", self.prepared_by_the_service("9.9.9-rc.1"))
+        self.reinstall()
+        # Going back leads to what ran before, and nothing older waits.
+        self.assertEqual(self.selected(), [VERSION, None, None])
+        self.assertEqual((self.prefix / ".previous").read_text(), f"{before.name}\n")
+        self.assertEqual(sorted(tree.name for tree in (self.prefix / "versions").iterdir()),
+                         sorted((VERSION, before.name, previous.name, "9.9.9-rc.1-0123456789ab",
+                                 "9.9.2-0123456789ab")))
+
+    def test_the_same_version_keeps_the_folder_cagents_prepared(self):
+        shutil.rmtree(self.tree)
+        self.older_beside()
+        tree = self.prepared_by_the_service(VERSION)
+        waiting = self.prepared_by_the_service("9.9.10")
+        old = shutil.copytree(self.stage, self.prefix / "versions/9.9.8")
+        self.select("current", tree)
+        self.select("previous", old)
+        self.select("next", waiting)
+        before = tree.stat().st_ino
+        self.reinstall()
+        self.assertEqual(self.selected(), [tree.name, "9.9.8", waiting.name])
+        self.assertEqual(tree.stat().st_ino, before)
+        self.assertFalse(self.tree.exists())
+        self.assertTrue(old.exists())
+        self.assertFalse((self.prefix / "versions/9.9.1").exists())
+
+    def test_a_damaged_version_that_cagents_prepared_gets_a_whole_one_beside_it(self):
+        shutil.rmtree(self.tree)
+        tree = self.prepared_by_the_service(VERSION)
+        (tree / "bin/cagentsd").write_text("damaged\n")
+        self.select("current", tree)
+        self.reinstall()
+        self.assertEqual(self.selected(), [VERSION, None, None])
+        self.assertIn(VERSION, (self.tree / "bin/cagentsd").read_text())
+        self.assertEqual((tree / "bin/cagentsd").read_text(), "damaged\n")
+
+    def test_a_failed_install_selects_what_was_selected_again(self):
+        shutil.rmtree(self.tree)
+        trees = [self.prepared_by_the_service(version) for version in ("9.9.8", "9.9.7", "9.9.10")]
+        for link, tree in zip(("current", "previous", "next"), trees):
+            self.select(link, tree)
+        shutil.rmtree(self.app)
+        self.executable(self.root / "tools/ln", '''
+case $3 in */Applications/Cagents.app) exit 1 ;; esac
+exec /usr/bin/ln "$@"''')
+        result = self.run_installer("--no-start", "--version", VERSION, "--publish-tree", str(self.stage),
+                                    "--publisher", str(self.stage / "bin/cagents"), check=False)
+        self.assertIn("cannot link", result.stderr)
+        self.assertEqual(self.selected(), [tree.name for tree in trees])
+        self.assertFalse(self.tree.exists())
+
+    def test_nothing_is_selected_or_removed_while_the_versions_are_locked(self):
+        shutil.rmtree(self.tree)
+        tree = self.prepared_by_the_service("9.9.8")
+        self.select("current", tree)
+        with open(self.prefix / ".stage.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for options in (("--uninstall", "--publish-removal"),
+                            ("--no-start", "--version", VERSION, "--publish-tree", str(self.stage),
+                             "--publisher", str(self.stage / "bin/cagents"))):
+                result = self.run_installer(*options, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("something else is changing the installation", result.stderr)
+                self.assertEqual(self.selected(), [tree.name, None, None])
+        self.reinstall()
+        self.assertEqual(self.selected(), [VERSION, None, None])
+        self.run_installer("--uninstall", "--publish-removal")
+        self.assertFalse(self.prefix.exists())
+
+    def test_disk_image_accepts_the_same_version_cagents_prepared(self):
+        shutil.rmtree(self.tree)
+        for version, accepted in ((VERSION, True), ("9.9.8", False)):
+            tree = self.prepared_by_the_service(version)
+            self.select("current", tree)
+            result = self.run_installer("--no-start", "--version", VERSION, "--publish-tree", str(self.stage),
+                                        "--publisher", str(self.stage / "bin/cagents"), "--bootstrap", check=False)
+            self.assertEqual(result.returncode == 0, accepted, result.stderr)
+            self.assertEqual(self.selected(), [tree.name, None, None])
+        self.assertIn("the disk image cannot replace the selected release 9.9.8\n", result.stderr)
 
 
 if __name__ == "__main__":

@@ -460,6 +460,8 @@ After a successful install or stage, cagents keeps the version served by
 process or the installation's runtime owner. A recovered or abandoned retry
 candidate can be removed after two weeks, once a standalone install has
 verified recovery is settled. Unrecognized files and directories are left alone.
+The background service removes the versions it prepared itself, which have more
+than the version in their folder's name.
 
 To change which retained version `current` serves without applying it, add
 `--select VERSION` to `--stage-only`.

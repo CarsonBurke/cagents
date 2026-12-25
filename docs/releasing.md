@@ -231,7 +231,9 @@ cagents-VERSION/share/doc/cagents/{LICENSE,THIRD-PARTY-NOTICES}
 - `versions/VERSION/` is the tree, and `current` links to the version that
   serves. The installer switches it atomically, keeps the version it replaced
   for rollback (named in `.previous`), and removes older trees that no running
-  process uses, or none when `lsof` cannot tell.
+  process uses, or none when `lsof` cannot tell. A version that cagents prepared
+  itself lies in `versions/VERSION-HASH/`, where `.cagents-files.json` says which
+  version it is; the installer leaves those to the background service to remove.
 - `Cagents.app` is a stable launcher bundle. Its executable, a small C program
   (`packaging/macos/launcher.c`), runs the real path of `current/bin/cagents-ui`.
   Launch Services and the Dock keep one application across updates, because
