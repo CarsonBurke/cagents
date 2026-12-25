@@ -3858,7 +3858,7 @@ impl Cagents {
         };
         let mode = snapshot
             .as_deref()
-            .and_then(|snapshot| snapshot.permission_mode.as_deref());
+            .and_then(|snapshot| snapshot.permission_mode_ahead());
         let launch = match local_return_launch(&session, mode) {
             Ok(launch) => launch,
             Err(error) => {

@@ -2258,7 +2258,8 @@ fn provider() {
                     json!({"data":[],"nextCursor":null})
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.
-                "config/read" => json!({"config":{}}),
+                "config/read" => json!({"config":{},"layers":[]}),
+                "thread/goal/get" => json!({"goal":null}),
                 "model/list" | "skills/list" => json!({"data":[]}),
                 _ => panic!("unexpected provider request {method}"),
             };

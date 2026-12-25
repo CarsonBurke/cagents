@@ -16041,6 +16041,29 @@ fn auto_and_yolo_modes_are_advertised_and_sent_to_claude() {
                 .contains(&Event::PermissionMode(Some(mode.into())))
         );
     }
+    let ask = |adapter: &mut Claude, mode: &str| {
+        let step = adapter
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        let id = step.writes[0]["request_id"].clone();
+        move |adapter: &mut Claude| {
+            adapter
+                .receive(json!({"type":"control_response", "response":{
+                    "subtype":"error", "request_id":id, "error":"no"
+                }}))
+                .unwrap()
+                .events
+        }
+    };
+    let first = ask(&mut adapter, "plan");
+    let last = ask(&mut adapter, "manual");
+    let refused = |mode: &str| Event::PermissionModeRefused(mode.into());
+    assert!(!first(&mut adapter).contains(&refused("plan")));
+    assert!(last(&mut adapter).contains(&refused("manual")));
+
+    let during = ask(&mut adapter, "plan");
+    adapter.activity.start_turn();
+    assert!(!during(&mut adapter).contains(&refused("plan")));
 }
 
 #[test]

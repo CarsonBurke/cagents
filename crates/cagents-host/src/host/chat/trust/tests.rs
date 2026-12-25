@@ -445,6 +445,63 @@ fn a_closed_agents_chat_is_the_open_agents_that_has_its_conversation() {
     assert!(trusted());
 }
 
+/// A conversation is told that an agent or an automation started it, and in
+/// which mode, but not that the person did.
+#[test]
+fn a_conversation_has_the_mode_an_agent_started_it_in() {
+    use crate::agent_execution::{Destination, HostedSession, Lineage, Spec, Submit, Surface};
+    let fixture = Fixture::new();
+    let mode = Some("on-request/workspace-write".to_owned());
+    let agent = Origin::Child {
+        parent: Lineage(TerminalId::new()),
+    };
+    let automation = Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
+    for (origin, named, told) in [
+        (&agent, &mode, Some(mode.clone())),
+        (&automation, &mode, Some(mode.clone())),
+        (&automation, &None, Some(None)),
+        (&Origin::User, &mode, None),
+    ] {
+        let request = Submit {
+            name: None,
+            destination: Destination::New(Spec {
+                provider: Provider::Codex,
+                account: None,
+                target: crate::agent_execution::Target {
+                    repository: fixture.project.clone(),
+                    directory: fixture.project.clone(),
+                    placement: None,
+                },
+                surface: Surface::Chat,
+                model: None,
+                permission_mode: named.clone(),
+                reasoning_effort: None,
+            }),
+            prompt: "Read the notes".into(),
+            idempotency_key: TerminalId::new().to_string(),
+        };
+        let conversation = TerminalId::new().to_string();
+        let mut session = fixture.session(Provider::Codex, Some(&conversation), &[]);
+        session.proof = Some(HostSessionProof {
+            host_session_id: HostSessionId::new("started-by-agent"),
+            boot_id: "boot".into(),
+            host_incarnation: HostIncarnation::new("incarnation"),
+        });
+        {
+            let registry = crate::host::agent_execution::registry(&fixture.host).unwrap();
+            let mut registry = registry.lock().unwrap();
+            let agent = registry.submit_agent(origin, &request, 1).unwrap().agent;
+            registry
+                .bind_agent(agent.id, None, HostedSession::Chat(session.clone()))
+                .unwrap();
+        }
+        let started = crate::host::chat::mode_started_by_agent(&fixture.host, &session);
+        assert_eq!(started, told, "{origin:?} {named:?}");
+    }
+}
+
 /// Codex wouldn't start in a project it trusts with a file it can't read.
 #[test]
 fn a_chat_starts_untrusted_where_codex_cannot_read_the_project() {

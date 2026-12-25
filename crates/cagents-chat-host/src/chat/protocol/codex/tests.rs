@@ -3325,6 +3325,74 @@ fn a_message_queued_after_a_goal_is_stopped_between_turns_starts_the_queue() {
     assert_eq!(started.as_deref(), Some("older"));
 }
 
+fn goal_told(adapter: &mut Codex, status: &str) {
+    adapter
+        .receive(
+            json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":status}}}),
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_stop_between_a_goals_turns_leaves_the_queue_until_a_message_is_written() {
+    let (mut adapter, older) = turn_with_a_queue();
+    goal_told(&mut adapter, "active");
+    queue_turn(&mut adapter, "first", "completed");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(stop.writes.len(), 1);
+    assert_eq!(stop.writes[0]["method"], "thread/goal/set");
+    assert_eq!(stop.writes[0]["params"]["status"], "paused");
+    let answered = adapter
+        .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .unwrap();
+    assert!(answered.writes.is_empty());
+    goal_told(&mut adapter, "paused");
+    adapter
+        .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    assert!(queue_started(&mut adapter, &[&older]).is_none());
+
+    let (request, since) = queue_message(&mut adapter, "since");
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    let started = queue_started(&mut adapter, &[&older, &since]);
+    assert_eq!(started.as_deref(), Some("older"));
+}
+
+/// Stopped while Codex was still asked to go on with a goal a usage limit had
+/// ended, it is sent the message written since and not cagents' own.
+#[test]
+fn a_message_queued_after_a_stop_goes_in_place_of_a_goal_going_on() {
+    let (mut adapter, older) = turn_with_a_queue();
+    goal_told(&mut adapter, "usageLimited");
+    queue_turn(&mut adapter, "first", "failed");
+    let asked = adapter
+        .command(Command::Prompt {
+            text: chat::CONTINUE_PAST_LIMIT.into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    assert_eq!(asked.writes[0]["method"], "thread/goal/set");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(stop.writes[0]["params"]["status"], "paused");
+    let (request, since) = queue_message(&mut adapter, "since");
+    let queue = [&older, &since];
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    assert!(queue_started(&mut adapter, &queue).is_none());
+    let no_goal = json!({"code":-32600,"message":"cannot update goal: no goal exists"});
+    let refused = adapter
+        .receive(json!({"id":asked.writes[0]["id"],"error":no_goal}))
+        .unwrap();
+    assert!(refused.writes.is_empty());
+    assert!(queue_started(&mut adapter, &queue).is_none());
+    adapter
+        .receive(json!({"id":stop.writes[0]["id"],"error":no_goal}))
+        .unwrap();
+    let started = queue_started(&mut adapter, &queue);
+    assert_eq!(started.as_deref(), Some("older"));
+}
+
 /// The stop may have come before this connection.
 #[test]
 fn a_message_queued_after_reopening_a_stopped_chat_starts_its_queue() {
@@ -3403,7 +3471,7 @@ fn queue_start_taken(adapter: &mut Codex, queue: &[&Value]) {
     let start = adapter
         .pending
         .iter()
-        .find(|(_, pending)| matches!(pending, Pending::QueueStart(_)))
+        .find(|(_, pending)| matches!(pending, Pending::QueueStart(..)))
         .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
         .unwrap();
     adapter.receive(json!({"id":start,"result":{}})).unwrap();
@@ -3502,6 +3570,176 @@ fn a_message_after_a_goal_stop_goes_when_the_turn_ended_first() {
     let started = queue_started(&mut adapter, &[&since]);
     assert_eq!(started.as_deref(), Some("since"));
     queue_start_taken(&mut adapter, &[&since]);
+}
+
+/// Codex can begin the goal's next turn just before it takes up the stop, and
+/// announce it only after its answer.
+#[test]
+fn a_message_after_a_goal_stop_outlives_a_turn_announced_after_the_answer() {
+    for (turn_ended_first, queued_first) in [(true, false), (false, false), (false, true)] {
+        let mut adapter = adapter();
+        goal_told(&mut adapter, "active");
+        queue_turn(&mut adapter, "first", "inProgress");
+        let stop = adapter.interrupt_by_reader().unwrap();
+        if turn_ended_first {
+            queue_turn(&mut adapter, "first", "completed");
+        }
+        adapter
+            .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+            .unwrap();
+        let queued = queued_first.then(|| queue_message(&mut adapter, "since"));
+        if !turn_ended_first {
+            queue_turn(&mut adapter, "first", "completed");
+        }
+        queue_turn(&mut adapter, "second", "inProgress");
+        let (request, since) = queued.unwrap_or_else(|| queue_message(&mut adapter, "since"));
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        assert!(queue_started(&mut adapter, &[&since]).is_none());
+        let shown = queue_turn_item(&mut adapter, "second", "reasoning");
+        assert_eq!(interrupted_turns(&shown), ["second"]);
+        queue_turn(&mut adapter, "second", "interrupted");
+        let started = queue_started(&mut adapter, &[&since]);
+        assert_eq!(
+            started.as_deref(),
+            Some("since"),
+            "turn ended first: {turn_ended_first}, queued first: {queued_first}"
+        );
+        queue_start_taken(&mut adapter, &[&since]);
+    }
+}
+
+/// Codex went on to its queue, so the stop says nothing of what is queued
+/// during that turn.
+#[test]
+fn a_goal_stop_is_over_once_a_message_starts_the_next_turn() {
+    let (mut adapter, older) = turn_with_a_queue();
+    goal_told(&mut adapter, "active");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    adapter
+        .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .unwrap();
+    queue_turn(&mut adapter, "first", "completed");
+    queue_turn(&mut adapter, "older", "inProgress");
+    let shown = queue_turn_item(&mut adapter, "older", "userMessage");
+    assert!(interrupted_turns(&shown).is_empty());
+    let (request, later) = queue_message(&mut adapter, "later");
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    // Something else ended it.
+    queue_turn(&mut adapter, "older", "interrupted");
+    adapter
+        .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    assert!(queue_started(&mut adapter, &[&older, &later]).is_none());
+}
+
+/// The first stop's answer comes once the reader has stopped that message's
+/// turn too, and says nothing of what they wrote since.
+#[test]
+fn a_message_after_a_second_goal_stop_outlives_the_answer_to_the_first() {
+    let paused = json!({"goal":{"objective":"Fix the build","status":"paused"}});
+    let (mut adapter, _) = turn_with_a_queue();
+    goal_told(&mut adapter, "active");
+    let first = adapter.interrupt_by_reader().unwrap();
+    queue_turn(&mut adapter, "first", "completed");
+    queue_turn(&mut adapter, "older", "inProgress");
+    queue_turn_item(&mut adapter, "older", "userMessage");
+    let second = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(second.writes[0]["method"], "thread/goal/set");
+    assert_eq!(interrupted_turns(&second), ["older"]);
+    let (request, since) = queue_message(&mut adapter, "since");
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    adapter
+        .receive(json!({"id":first.writes[0]["id"],"result":paused}))
+        .unwrap();
+    queue_turn(&mut adapter, "older", "interrupted");
+    assert!(queue_started(&mut adapter, &[&since]).is_none());
+    adapter
+        .receive(json!({"id":second.writes[0]["id"],"result":paused}))
+        .unwrap();
+    let started = queue_started(&mut adapter, &[&since]);
+    assert_eq!(started.as_deref(), Some("since"));
+    queue_start_taken(&mut adapter, &[&since]);
+}
+
+/// The goal went on later, so the stop says nothing of what is queued during
+/// the turn that began then.
+#[test]
+fn a_goal_stop_is_over_once_the_goal_goes_on() {
+    let mut adapter = adapter();
+    goal_told(&mut adapter, "active");
+    queue_turn(&mut adapter, "first", "inProgress");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    adapter
+        .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .unwrap();
+    goal_told(&mut adapter, "paused");
+    queue_turn(&mut adapter, "first", "completed");
+    // Another client resumes it.
+    goal_told(&mut adapter, "active");
+    queue_turn(&mut adapter, "second", "inProgress");
+    let shown = queue_turn_item(&mut adapter, "second", "reasoning");
+    assert!(interrupted_turns(&shown).is_empty());
+    let (request, later) = queue_message(&mut adapter, "later");
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    // Another client stops it.
+    queue_turn(&mut adapter, "second", "interrupted");
+    adapter
+        .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    assert!(queue_started(&mut adapter, &[&later]).is_none());
+}
+
+/// Codex can go on to its queue, or begin another turn, just before it is asked
+/// to start a message. Nothing failed then, unlike with any other refusal.
+#[test]
+fn a_queued_message_codex_started_first_is_no_error() {
+    const BUSY: &str = "thread already has an active or pending turn";
+    for (by_reader, code, message, shown) in [
+        (false, -32600, "queued submission not found: older", false),
+        (false, -32600, "queued submission not found: another", true),
+        (false, -32603, "queued submission not found: older", true),
+        (false, -32600, BUSY, false),
+        (false, -32603, BUSY, true),
+        (false, -32600, "the database is locked", true),
+        (true, -32600, BUSY, true),
+        (true, -32600, "queued submission not found: older", true),
+    ] {
+        let (mut adapter, older) = turn_with_a_queue();
+        adapter.command(Command::Interrupt).unwrap();
+        let (request, since) = queue_message(&mut adapter, "since");
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        queue_turn(&mut adapter, "first", "interrupted");
+        let start = if by_reader {
+            let start = adapter
+                .command(Command::StartQueued { id: "older".into() })
+                .unwrap();
+            start.writes[0]["id"].clone()
+        } else {
+            let started = queue_started(&mut adapter, &[&older, &since]);
+            assert_eq!(started.as_deref(), Some("older"));
+            adapter
+                .pending
+                .iter()
+                .find(|(_, pending)| matches!(pending, Pending::QueueStart(..)))
+                .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
+                .unwrap()
+        };
+        let refused = adapter
+            .receive(json!({"id":start,"error":{"code":code,"message":message}}))
+            .unwrap();
+        let error = refused
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { .. }));
+        assert_eq!(error, shown, "{message}, by reader: {by_reader}");
+        if shown {
+            continue;
+        }
+        // The message written since the stop still goes, but not into a turn
+        // that runs.
+        let started = queue_started(&mut adapter, &[&since]);
+        assert_eq!(started.as_deref(), (message != BUSY).then_some("since"));
+    }
 }
 
 /// The stop is given up, or nothing could be sent again. Its answer can still
@@ -3700,6 +3938,41 @@ fn a_message_queued_after_an_approval_is_cancelled_starts_the_queue() {
         queue_turn(&mut adapter, "first", "interrupted");
         assert_eq!(queue_started(&mut adapter, &queue).is_some(), starts);
     }
+}
+
+/// As after a Stop, the queue waits until the goal is known to be paused, or
+/// the message would set it going again.
+#[test]
+fn a_message_after_an_approval_is_cancelled_waits_for_the_goals_pause() {
+    let (mut adapter, older) = turn_with_a_queue();
+    adapter
+        .receive(
+            json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":"active"}}}),
+        )
+        .unwrap();
+    adapter
+        .receive(json!({"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-exact","turnId":"first","itemId":"tool","command":"echo requested"}}))
+        .unwrap();
+    let request_id = adapter.requests.keys().next().unwrap().clone();
+    let stop = adapter
+        .command(Command::Answer {
+            request_id,
+            action: "cancel".into(),
+            answers: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(stop.writes[0]["method"], "thread/goal/set");
+    let (request, since) = queue_message(&mut adapter, "since");
+    let queue = [&older, &since];
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    queue_turn(&mut adapter, "first", "interrupted");
+    assert!(queue_started(&mut adapter, &queue).is_none());
+    adapter
+        .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .unwrap();
+    let started = queue_started(&mut adapter, &queue);
+    assert_eq!(started.as_deref(), Some("older"));
 }
 
 #[test]
@@ -3987,8 +4260,27 @@ pub(super) fn adapter() -> Codex {
     Codex {
         idle_retirement: IdleRetirement::default(),
         goals: Default::default(),
+        named_turn: None,
         permission_mode: None,
+        confirmed_policy: Default::default(),
+        switch: None,
+        settling: None,
+        next_mode_told: None,
+        left_told: String::new(),
+        unarchives: false,
+        awaited_mode: None,
+        awaited_is_most: false,
+        recorded: None,
+        mode_left: None,
+        forks: Vec::new(),
+        restore: None,
         mode_unreported: None,
+        opening: None,
+        unconfirmed: None,
+        unloaded: false,
+        launch_mode: None,
+        launch_counts: None,
+        by_agent: false,
         cache_reading_total: 0,
         context_config: ContextConfig::default(),
         usage: None,
@@ -4092,6 +4384,7 @@ pub(super) fn adapter() -> Codex {
         child_names: BTreeMap::new(),
         branch_points: Vec::new(),
         is_child: false,
+        began_here: false,
         child_failure: None,
         outage: None,
         reroute: None,
@@ -6372,12 +6665,19 @@ fn queue_mutations_and_forks_use_exact_provider_identifiers() {
         .unwrap();
     assert_eq!(fork.writes[0]["params"]["lastTurnId"], "completed-turn");
     let fork_id = "f0e49307-af96-4edd-b23f-60b185fe4fea";
-    let response = adapter
+    let mut response = adapter
         .receive(json!({"id":fork.writes[0]["id"],"result":{"thread":{"id":fork_id}}}))
         .unwrap();
+    for method in ["thread/unsubscribe", "thread/archive", "thread/unarchive"] {
+        assert!(!response.events.contains(&Event::Forked(fork_id.into())));
+        assert_eq!(response.writes[0]["method"], method);
+        assert_eq!(response.writes[0]["params"], json!({"threadId":fork_id}));
+        response = adapter
+            .receive(json!({"id":response.writes[0]["id"],"result":{}}))
+            .unwrap();
+    }
     assert!(response.events.contains(&Event::Forked(fork_id.into())));
     assert_eq!(adapter.thread.as_deref(), Some("thread-exact"));
-    assert_eq!(response.writes[0]["method"], "thread/unsubscribe");
 }
 
 #[test]
@@ -8826,6 +9126,10 @@ fn codex_caps_pending_requests_across_the_parent_and_its_children() {
 #[test]
 fn permission_picker_updates_both_codex_policies() {
     let mut adapter = adapter();
+    // The account has no permission profile of its own.
+    adapter
+        .confirmed_policy
+        .config_read(&json!({"config":{}}), false);
     assert_eq!(
         adapter.capabilities().permission_modes,
         ["readOnly", "workspaceWrite", "yolo"]
@@ -9333,7 +9637,7 @@ fn account_notifications_are_forwarded_as_reports() {
 }
 
 #[test]
-fn joins_exact_thread_without_settings_or_history_overrides() {
+fn joins_exact_thread_without_the_launchs_model_or_history_overrides() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("shared.sock");
     let _server = crate::descriptor::bind(&socket).unwrap();
@@ -9368,25 +9672,42 @@ fn joins_exact_thread_without_settings_or_history_overrides() {
         },
         draft_model: None,
     };
-    let (spec, mut adapter) = create(&launch).unwrap();
-    assert!(matches!(
-        spec.transport,
-        TransportSpec::UnixWebSocket { .. }
-    ));
-    let initialize = adapter.initialize().unwrap();
-    let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":directory.path()}})).unwrap();
-    let resume = step
-        .writes
-        .iter()
-        .find(|frame| frame["method"] == "thread/resume")
+    for (saved, approval, sandbox) in [
+        // Nothing is saved or recorded, so the launch's mode counts: row A2 of
+        // the table in `resume_settings`.
+        (None, "never", "danger-full-access"),
+        // A mode kept for the chat comes before that: row A3.
+        (Some("readOnly"), "on-request", "read-only"),
+    ] {
+        let (spec, mut adapter) = create(&launch).unwrap();
+        assert!(matches!(
+            spec.transport,
+            TransportSpec::UnixWebSocket { .. }
+        ));
+        if let Some(mode) = saved {
+            adapter.await_permission_mode(mode);
+        }
+        let initialize = adapter.initialize().unwrap();
+        let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":directory.path()}})).unwrap();
+        let step = answer_until_resume(
+            adapter.as_mut(),
+            step,
+            &json!({"result":{"config":{},"layers":[]}}),
+        )
         .unwrap();
-    assert_eq!(
-        resume["params"],
-        json!({"threadId":"thread-exact","excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}})
-    );
-    let wrong =
-        adapter.receive(json!({"id":resume["id"],"result":{"thread":{"id":"tree-id-not-thread"}}}));
-    assert!(wrong.is_err());
+        let resume = step
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/resume")
+            .unwrap();
+        assert_eq!(
+            resume["params"],
+            json!({"threadId":"thread-exact","excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"},"approvalPolicy":approval,"approvalsReviewer":"user","sandbox":sandbox})
+        );
+        let wrong = adapter
+            .receive(json!({"id":resume["id"],"result":{"thread":{"id":"tree-id-not-thread"}}}));
+        assert!(wrong.is_err());
+    }
 }
 
 #[test]
@@ -9475,32 +9796,91 @@ fn a_new_thread_takes_its_reasoning_effort_as_a_start_override() {
 /// the walk within one group grew by one skill per directory.
 #[test]
 fn a_catalog_split_across_directories_still_stops_at_the_cap() {
-    let mut adapter = adapter();
-    let initialize = adapter.initialize().unwrap();
-    let setup = adapter
-        .receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":"/tmp"}}))
-        .unwrap();
-    let list = setup
-        .writes
-        .iter()
-        .find(|frame| frame["method"] == "skills/list")
-        .unwrap();
     let data = (0..MAX_SKILLS * 2)
         .map(|group| json!({"skills":[{"name":format!("skill-{group}")}]}))
         .collect::<Vec<_>>();
-    let answered = adapter
-        .receive(json!({"id":list["id"],"result":{"data":data}}))
-        .unwrap();
-    let skills = answered
-        .events
-        .iter()
-        .find_map(|event| match event {
-            Event::Skills(skills) => Some(skills),
-            _ => None,
-        })
-        .unwrap();
+    let skills = listed(&mut adapter(), json!(data));
     assert_eq!(skills.len(), MAX_SKILLS);
     assert_eq!(skills[0].invocation, "$skill-0");
+}
+
+/// Answers what `asked` holds and all that follows, with `goal` for the read of
+/// the thread's goal and `config` for the configuration. Gives the methods that
+/// were asked for.
+fn opens_with(adapter: &mut Codex, asked: Step, goal: &Value, config: &Value) -> Vec<String> {
+    let mut asked = std::collections::VecDeque::from(asked.writes);
+    let mut methods = Vec::new();
+    while let Some(frame) = asked.pop_front() {
+        let method = frame["method"].as_str().unwrap_or_default();
+        methods.push(method.to_owned());
+        let mut reply = match method {
+            "thread/goal/get" => goal.clone(),
+            "thread/goal/set" => json!({"result":{"goal":{"objective":"Fix the build",
+                "status":frame["params"]["status"],"createdAt":7}}}),
+            "config/read" => config.clone(),
+            "thread/queue/list" => json!({"result":{"data":[],"nextCursor":null}}),
+            "thread/read" => json!({"result":{"thread":{"id":"thread-exact"}}}),
+            "thread/resume" => json!({"result":{
+                "thread":{"id":"thread-exact","canAcceptDirectInput":true,"status":{"type":"idle"}},
+                "approvalPolicy":"on-request","approvalsReviewer":"user",
+                "sandbox":{"type":"readOnly","networkAccess":false},"model":"model"}}),
+            "skills/list" => json!({"result":{"data":[]}}),
+            _ => continue,
+        };
+        reply["id"] = frame["id"].clone();
+        asked.extend(adapter.receive(reply).unwrap().writes);
+    }
+    methods
+}
+
+/// The goal is read before the thread is resumed, and the skills are asked for
+/// once that is over.
+#[test]
+fn a_thread_lists_its_skills_once_however_the_read_of_its_goal_ends() {
+    let config = json!({"result":{"config":{},"layers":[]}});
+    let error = json!({"error":{"code":-32600,"message":"no"}});
+    let none = json!({"result":{"goal":null}});
+    let active =
+        json!({"result":{"goal":{"objective":"Fix the build","status":"active","createdAt":7}}});
+    let connected = |adapter: &mut Codex| {
+        let initialize = adapter.initialize().unwrap();
+        adapter
+            .receive(json!({"id":initialize.writes[0]["id"],"result":{
+                "userAgent":"codex","codexHome":adapter.expected_home.clone()
+            }}))
+            .unwrap()
+    };
+    let count =
+        |methods: &[String], method: &str| methods.iter().filter(|asked| *asked == method).count();
+    for (goal, pauses) in [(&none, false), (&active, true), (&error, false)] {
+        let mut adapter = adapter();
+        adapter.await_permission_mode("readOnly");
+        let step = connected(&mut adapter);
+        let methods = opens_with(&mut adapter, step, goal, &config);
+        assert_eq!(count(&methods, "thread/goal/get"), 1, "{goal}");
+        assert_eq!(count(&methods, "thread/goal/set") > 0, pauses, "{goal}");
+        assert_eq!(count(&methods, "thread/resume"), 1, "{goal}");
+        assert_eq!(count(&methods, "skills/list"), 1, "{goal}");
+        assert!(adapter.ready, "{goal}");
+    }
+
+    // Without the configuration the thread is only shown. The mode chosen then
+    // loads it, which asks for the goal and the skills again.
+    let mut adapter = adapter();
+    let step = connected(&mut adapter);
+    let shown = opens_with(&mut adapter, step, &none, &error);
+    assert!(adapter.unloaded && adapter.ready);
+    assert_eq!(count(&shown, "thread/resume"), 0);
+    assert_eq!(count(&shown, "skills/list"), 1);
+    let step = adapter
+        .command(Command::SetPermissionMode {
+            mode: "readOnly".into(),
+        })
+        .unwrap();
+    let loaded = opens_with(&mut adapter, step, &none, &error);
+    assert!(!adapter.unloaded && adapter.ready);
+    assert_eq!(count(&loaded, "thread/resume"), 1);
+    assert_eq!(count(&loaded, "skills/list"), 1);
 }
 
 /// The skills a catalog lists, answered to a fresh adapter.
@@ -9509,6 +9889,9 @@ fn listed(adapter: &mut Codex, data: Value) -> Vec<Skill> {
     let setup = adapter
         .receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":"/tmp"}}))
         .unwrap();
+    // The goal comes first.
+    let config = json!({"result":{"config":{},"layers":[]}});
+    let setup = answer_until_resume(adapter, setup, &config).unwrap();
     let list = setup
         .writes
         .iter()
@@ -14966,6 +15349,9 @@ fn codex_idle_retirement_waits_for_exact_goal_evidence_and_keeps_session_setting
         .receive(json!({"id":inspect.writes[0]["id"],"result":{"goal":{"status":"complete"}}}))
         .unwrap();
     assert!(codex.can_reopen_after_idle_retirement());
+    codex.unconfirmed = Some("Its settings differ.".into());
+    assert!(!codex.can_reopen_after_idle_retirement());
+    codex.unconfirmed = None;
 
     codex
         .receive(json!({"method":"thread/settings/updated","params":{
@@ -15303,6 +15689,12 @@ fn whether_the_project_is_trusted_goes_with_the_thread_it_starts_or_resumes() {
             }
             let initialize = adapter.initialize().unwrap();
             let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":directory.path()}})).unwrap();
+            let step = answer_until_resume(
+                adapter.as_mut(),
+                step,
+                &json!({"result":{"config":{},"layers":[]}}),
+            )
+            .unwrap();
             let sent = step
                 .writes
                 .iter()
@@ -15315,20 +15707,21 @@ fn whether_the_project_is_trusted_goes_with_the_thread_it_starts_or_resumes() {
                     .map_or(Value::Null, |projects| json!({ "projects": projects })),
                 "{method}"
             );
-            // The launch chose the sandbox, and a resumed thread keeps both.
+            // The launch chose the sandbox of a new thread. The saved one has
+            // no history here to tell its own.
             let starts = method == "thread/start";
-            let chosen = if starts {
-                json!("workspace-write")
+            let sandbox = if starts {
+                "workspace-write"
             } else {
-                Value::Null
+                "read-only"
             };
-            assert_eq!(sent["params"]["sandbox"], chosen);
-            let left = if starts && projects.is_some() {
+            assert_eq!(sent["params"]["sandbox"], sandbox);
+            let approval = if starts && projects.is_none() {
+                Value::Null
+            } else {
                 json!("on-request")
-            } else {
-                Value::Null
             };
-            assert_eq!(sent["params"]["approvalPolicy"], left);
+            assert_eq!(sent["params"]["approvalPolicy"], approval);
         }
     }
 }
@@ -15405,6 +15798,7 @@ fn a_thread_refused_over_its_project_starts_once_more_without_it() {
         "failed to load configuration: {}:1:19: unknown variant `a/b`, expected one of `untrusted`, `on-request`",
         file.display()
     );
+    let config = json!({"result":{"config":{},"layers":[]}});
     for session_id in [None, Some("thread".to_owned())] {
         let method = if session_id.is_some() {
             "thread/resume"
@@ -15455,6 +15849,7 @@ fn a_thread_refused_over_its_project_starts_once_more_without_it() {
             };
             let initialize = adapter.initialize().unwrap();
             let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":key}})).unwrap();
+            let step = answer_until_resume(adapter.as_mut(), step, &config).unwrap();
             let first = sent(&step).unwrap();
             assert_eq!(told(&first), "trusted");
             let skills = step
@@ -15488,6 +15883,7 @@ fn a_thread_refused_over_its_project_starts_once_more_without_it() {
             again.fall_back_without_project(CodexFallback::new(&launch.recipe, &place));
             let initialize = again.initialize().unwrap();
             let step = again.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":key}})).unwrap();
+            let step = answer_until_resume(again.as_mut(), step, &config).unwrap();
             let frame = sent(&step).unwrap();
             let step = again
                 .receive(json!({"id":frame["id"],"error":error}))
@@ -15628,6 +16024,8 @@ fn a_thread_is_held_to_the_limits_of_a_project_that_is_off() {
         adapter.trust_project(trust.clone());
         let initialize = adapter.initialize().unwrap();
         let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":directory.path()}})).unwrap();
+        let read = json!({"result":{"config":{},"layers":[]}});
+        let step = answer_until_resume(&mut *adapter, step, &read).unwrap();
         let skills = written(&step, "skills/list").unwrap();
         adapter
             .receive(json!({"id":skills["id"],"result":{"data":[]}}))
@@ -15666,62 +16064,57 @@ fn a_thread_is_held_to_the_limits_of_a_project_that_is_off() {
     let fork = written(&fork, "thread/fork").unwrap();
     assert_eq!(fork["params"]["config"], config);
 
-    // One that is as strict is left alone, and so is a policy cagents doesn't
-    // know, which may be stricter.
-    for (approval, sandbox) in [
-        (json!("untrusted"), "readOnly"),
-        (json!("never"), "readOnly"),
-        (json!({"granular": {}}), "readOnly"),
-    ] {
-        let (_, start, step) = attached(&trust, resumed(), approval, json!(sandbox));
+    // A saved one is resumed in its launch's mode, as far as they let it.
+    let strictest = CodexTrust {
+        resumed: trust.limits.clone(),
+        ..trust.clone()
+    };
+    for trust in [&trust, &strictest] {
+        let (_, start, step) = attached(trust, resumed(), json!("untrusted"), json!("readOnly"));
         assert_eq!(start["method"], "thread/resume");
-        assert_eq!(start["params"]["approvalPolicy"], Value::Null);
-        assert_eq!(start["params"]["sandbox"], Value::Null);
+        assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+        assert_eq!(start["params"]["sandbox"], "read-only");
         assert!(ready(&step));
         assert_eq!(written(&step, "thread/settings/update"), None);
     }
 
-    // A looser one takes them before it is ready.
-    let approval = json!({"threadId": "thread", "approvalPolicy": "untrusted"});
-    let sandbox = json!({"threadId": "thread", "sandboxPolicy": {"type": "readOnly"}});
-    let mut both = approval.clone();
-    both["sandboxPolicy"] = sandbox["sandboxPolicy"].clone();
-    for (had, update) in [
-        (("on-request", "readOnly"), &approval),
-        (("untrusted", "workspaceWrite"), &sandbox),
-        (("never", "dangerFullAccess"), &both),
+    // One that comes back with others takes them before anything begins in it.
+    let both = json!({
+        "threadId": "thread",
+        "approvalPolicy": "untrusted",
+        "sandboxPolicy": {"type": "readOnly"},
+    });
+    for had in [
+        (json!("on-request"), "readOnly"),
+        (json!("never"), "readOnly"),
+        (json!({"granular": {}}), "readOnly"),
+        (json!("untrusted"), "workspaceWrite"),
+        (json!("never"), "dangerFullAccess"),
     ] {
         for refused in [false, true] {
-            let (mut adapter, _, step) = attached(&trust, resumed(), json!(had.0), json!(had.1));
-            assert!(!ready(&step), "{had:?}");
+            let (mut adapter, _, step) = attached(&trust, resumed(), had.0.clone(), json!(had.1));
             let sent = written(&step, "thread/settings/update").unwrap();
-            assert_eq!(&sent["params"], update);
+            assert_eq!(sent["params"], both, "{had:?}");
+            let queue = written(&step, "thread/queue/list").unwrap();
+            adapter
+                .receive(json!({"id":queue["id"],"result":{"data":[],"nextCursor":null}}))
+                .unwrap();
+            let held = adapter.command(Command::Compact).unwrap();
+            assert_eq!(written(&held, "thread/compact/start"), None);
             let answer = if refused {
                 json!({"id":sent["id"],"error":{"code":-32600,"message":"no"}})
             } else {
                 json!({"id":sent["id"],"result":{}})
             };
             let step = adapter.receive(answer).unwrap();
-            assert_eq!(ready(&step), !refused);
-            let ended = step
-                .events
-                .iter()
-                .any(|event| matches!(event, Event::Error { fatal: true, .. }));
-            assert_eq!(ended, refused, "a chat never goes on without them");
+            let began = written(&step, "thread/compact/start").is_some();
+            assert_eq!(began, !refused, "nothing begins without them");
+            if refused {
+                assert!(adapter.command(Command::Compact).is_err());
+            }
         }
     }
 
-    // The strictest go with the resume itself, since a goal goes on as soon as
-    // the thread is back.
-    let strictest = CodexTrust {
-        resumed: trust.limits.clone(),
-        ..trust.clone()
-    };
-    let (_, start, step) = attached(&strictest, resumed(), json!("untrusted"), json!("readOnly"));
-    assert_eq!(start["params"]["approvalPolicy"], "untrusted");
-    assert_eq!(start["params"]["sandbox"], "read-only");
-    assert!(ready(&step));
-    assert_eq!(written(&step, "thread/settings/update"), None);
     // A subagent read again takes them like the thread it is of, until that
     // was given a mode that does more.
     let chat = |trust: &CodexTrust| {
@@ -15748,8 +16141,7 @@ fn a_thread_is_held_to_the_limits_of_a_project_that_is_off() {
     let (resume, held) = read(&mut adapter);
     assert_eq!(resume["params"]["approvalPolicy"], "untrusted");
     assert_eq!(resume["params"]["sandbox"], "read-only");
-    let mut child = approval.clone();
-    child["threadId"] = "child".into();
+    let child = json!({"threadId": "child", "approvalPolicy": "untrusted"});
     assert_eq!(held.unwrap()["params"], child);
     let choose = |adapter: &mut Codex, mode: &str, answer: Value| {
         let step = adapter
@@ -15773,22 +16165,20 @@ fn a_thread_is_held_to_the_limits_of_a_project_that_is_off() {
     let (resume, held) = read(&mut adapter);
     assert_eq!(resume["params"]["approvalPolicy"], Value::Null);
     assert_eq!(held, None);
-    // Where it didn't take them, they are set again. One that never asks runs
-    // what a rule of the project's would have stopped.
+    // Those that leave the sandbox alone keep the launch's.
     let asks = BTreeMap::from([("approvalPolicy", "untrusted")]);
     let asks = CodexTrust {
         limits: asks.clone(),
         resumed: asks,
         ..trust.clone()
     };
-    for (trust, update) in [(&strictest, &both), (&asks, &approval)] {
-        for had in [json!("never"), json!({"granular": {}})] {
-            let (_, _, step) = attached(trust, resumed(), had, json!("workspaceWrite"));
-            assert!(!ready(&step));
-            let sent = written(&step, "thread/settings/update").unwrap();
-            assert_eq!(&sent["params"], update);
-        }
-    }
+    let full = json!("dangerFullAccess");
+    let (_, start, step) = attached(&asks, resumed(), json!("never"), full.clone());
+    assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+    assert_eq!(start["params"]["sandbox"], "danger-full-access");
+    let sent = written(&step, "thread/settings/update").unwrap();
+    assert_eq!(sent["params"]["approvalPolicy"], "untrusted");
+    assert_eq!(sent["params"]["sandboxPolicy"]["type"], full);
 }
 
 #[test]
@@ -15837,4 +16227,29 @@ fn a_new_chat_before_the_first_codex_sign_in_asks_for_one() {
     launch.session_id = Some("019c0000-0000-7000-8000-000000000001".into());
     let missing = create(&launch).err().unwrap();
     assert!(missing.contains(home.to_str().unwrap()), "{missing}");
+}
+
+#[test]
+fn permissions_no_mode_stands_for_are_known_to_allow_no_more_than_some() {
+    let asks = json!({"granular":{}});
+    for (approval, sandbox, mode, within) in [
+        (asks.clone(), "readOnly", "workspaceWrite", true),
+        (asks.clone(), "workspaceWrite", "workspaceWrite", true),
+        (asks.clone(), "dangerFullAccess", "workspaceWrite", false),
+        (asks.clone(), "dangerFullAccess", "yolo", true),
+        (asks.clone(), "externalSandbox", "yolo", false),
+        (asks, "readOnly", "untrusted/workspace-write", false),
+        (json!("later"), "readOnly", "yolo", false),
+        // A mode stands for these.
+        (json!("on-request"), "readOnly", "workspaceWrite", true),
+        (json!("never"), "dangerFullAccess", "workspaceWrite", false),
+    ] {
+        let policy = IdleResumePolicy {
+            approval,
+            sandbox: json!({"type":sandbox}),
+            service_tier: Value::Null,
+        };
+        let known = policy.allows_no_more_than(mode);
+        assert_eq!(known, within, "{:?} {sandbox} {mode}", policy.approval);
+    }
 }

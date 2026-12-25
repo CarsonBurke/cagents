@@ -51,6 +51,30 @@ pub(in crate::host) fn install_console(root: &Path) {
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// The offline Codex as `bin/codex` in the fixture `root`, where what it says
+/// on its error output is kept.
+#[cfg(target_os = "linux")]
+pub(in crate::host) fn install_codex(root: &Path) {
+    std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
+    let program = root.join("bin/codex");
+    let peer = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/codex-tool-rows.py");
+    std::fs::write(
+        &program,
+        format!(
+            r#"#!/bin/sh
+set -eu
+export CODEX_HOME=${{CODEX_HOME:-"$HOME/.codex"}}
+export CAGENTS_TOOL_ROWS_FIXTURE_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.stderr"
+"#,
+            peer.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 /// Give Linux census fixtures a real procfs containing only their own processes.
 /// Other platforms use the ordinary private fixture environment.
 pub(in crate::host) fn isolated_with_private_linux_proc(name: &str) -> Option<tempfile::TempDir> {
@@ -1404,6 +1428,20 @@ done
     assert_eq!(done.result.text, "OMP_RESULT_1");
     assert_eq!(done.result.usage.input_tokens, 7);
     assert_eq!(done.result.usage.output_tokens, 3);
+    // It can't be given another permission mode, so it waits for none, whether
+    // an earlier version saved one or its settings changed since.
+    let conversation = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .choose_agent_mode(accepted.agent.id, Some("always-ask"))
+        .unwrap();
+    let (agent, _) = status(&host, &Authority::default(), accepted.agent.id).unwrap();
+    continuation::owe_chosen_mode(&host, &agent).unwrap();
+    let modes = host.services().owed_modes();
+    assert_eq!(modes.kept(conversation), None);
+    owed_modes::owe(&host, conversation, Some("always-ask")).unwrap();
     let followup = submit(
         &host,
         &Authority::default(),
@@ -1417,6 +1455,7 @@ done
     .unwrap();
     let second = settled(&host, followup.run.id);
     assert_eq!(second.state, State::Succeeded);
+    assert_eq!(modes.kept(conversation), None);
     assert_eq!(second.result.text, "OMP_RESULT_2");
     assert_eq!(second.result.usage.input_tokens, 14);
     assert_eq!(second.result.usage.output_tokens, 6);
@@ -2620,7 +2659,7 @@ pub(in crate::host) fn fixture_after_a_reboot() -> (SharedHost, Submit, std::pat
     fixture_served("execution-fixture", "a-later-boot".into())
 }
 
-fn fixture_served(
+pub(in crate::host) fn fixture_served(
     host_session: &str,
     boot_id: crate::model::BootId,
 ) -> (SharedHost, Submit, std::path::PathBuf) {
@@ -4427,7 +4466,8 @@ fn fresh_codex_execution_uses_owned_listener_and_correlated_provider_result() {
                     json!({"thread":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"fixture-model"})
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.
-                "config/read" => json!({"config":{}}),
+                "config/read" => json!({"config":{},"layers":[]}),
+                "thread/goal/get" => json!({"goal":null}),
                 "model/list" | "skills/list" => json!({"data":[]}),
                 "thread/queue/list" | "thread/backgroundTerminals/list" | "thread/list" => {
                     json!({"data":[],"nextCursor":null})
@@ -4560,7 +4600,8 @@ fn undisplayed_codex_agent_saves_confirmed_thread_before_restart() {
                     json!({"thread":{"id":THREAD,"canAcceptDirectInput":true,"status":{"type":"idle"}}})
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.
-                "config/read" => json!({"config":{}}),
+                "config/read" => json!({"config":{},"layers":[]}),
+                "thread/goal/get" => json!({"goal":null}),
                 "model/list" | "skills/list" => json!({"data":[]}),
                 "thread/queue/list" | "thread/backgroundTerminals/list" | "thread/list" => {
                     json!({"data":[],"nextCursor":null})
@@ -4906,6 +4947,22 @@ fn updated_unshown_codex_agent_relaunches_its_server_for_its_next_prompt() {
     codex_upgrade_relaunch(CodexUpgradeRelaunch::Deferred);
 }
 
+/// Codex opens the agent's thread with another reviewer of its approvals, so
+/// the chat asks for its mode. The one the agent had is there from the start,
+/// and nobody but the person sets it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reopened_codex_agent_has_its_mode_and_is_not_given_it_in_the_persons_place() {
+    if isolated_with_private_linux_proc(
+        "a_reopened_codex_agent_has_its_mode_and_is_not_given_it_in_the_persons_place",
+    )
+    .is_some()
+    {
+        return;
+    }
+    codex_upgrade_relaunch(CodexUpgradeRelaunch::Asks);
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CodexUpgradeRelaunch {
@@ -4913,6 +4970,9 @@ enum CodexUpgradeRelaunch {
     Shown,
     /// Nothing shows the agent, so its relaunch waits for its next prompt.
     Deferred,
+    /// The same, but its server opens the thread with other settings, so the
+    /// prompt waits for the person to choose a mode.
+    Asks,
 }
 
 #[cfg(target_os = "linux")]
@@ -4943,6 +5003,10 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
         unreachable!()
     };
     spec.provider = Provider::Codex;
+    let asks = relaunch == CodexUpgradeRelaunch::Asks;
+    if asks {
+        spec.permission_mode = Some("on-request/workspace-write".into());
+    }
     // Each server the daemon launches: its methods in order and its prompts.
     let (listener_finished, listener_closed) = std::sync::mpsc::sync_channel(1);
     let server_root = root.clone();
@@ -5009,13 +5073,24 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
                     "initialize" => {
                         json!({"userAgent":"codex/0.166.0", "codexHome":server_root.join("home/.codex")})
                     }
+                    "thread/start" | "thread/resume" if asks => {
+                        let reviewer = if method == "thread/start" {
+                            "user"
+                        } else {
+                            "auto_review"
+                        };
+                        json!({"thread":thread,"model":"fixture-model",
+                            "approvalPolicy":"on-request","approvalsReviewer":reviewer,
+                            "sandbox":{"type":"workspaceWrite"}})
+                    }
                     "thread/start" => json!({"thread":thread,"model":"fixture-model"}),
                     "thread/resume" => {
                         assert_eq!(frame["params"]["threadId"], THREAD);
                         json!({"thread":thread,"model":"fixture-model"})
                     }
                     // The adapter reads Codex's effective configuration for where it compacts.
-                    "config/read" => json!({"config":{}}),
+                    "config/read" => json!({"config":{},"layers":[]}),
+                    "thread/goal/get" => json!({"goal":null}),
                     "model/list" | "skills/list" => json!({"data":[]}),
                     "thread/queue/list"
                     | "thread/backgroundTerminals/list"
@@ -5185,7 +5260,7 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
             CodexUpgradeRelaunch::Shown => {
                 assert_eq!(relaunched().proof.as_ref(), Some(&proof));
             }
-            CodexUpgradeRelaunch::Deferred => {
+            CodexUpgradeRelaunch::Deferred | CodexUpgradeRelaunch::Asks => {
                 assert!(!host.lock().unwrap().chats.contains_key(&issued.id));
                 assert!(
                     registry(&host)
@@ -5203,6 +5278,10 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
                     "{incarnation}: nothing relaunched"
                 );
             }
+        }
+        if asks {
+            reopens_in_its_mode(&host, &issued, &root, accepted.agent.id, incarnation);
+            continue;
         }
         let followup = submit(
             &host,
@@ -5241,6 +5320,17 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
     );
     assert_eq!(served[0].1, 1);
     for (methods, prompts) in &served[1..] {
+        if asks {
+            assert!(
+                methods.iter().any(|method| method == "thread/resume")
+                    && !methods
+                        .iter()
+                        .any(|method| method == "thread/settings/update"),
+                "the agent opens in its mode, which nothing sets: {methods:?}"
+            );
+            assert_eq!(*prompts, 0, "the prompt waits for the person");
+            continue;
+        }
         assert!(
             methods.iter().any(|method| method == "thread/resume")
                 && !methods.iter().any(|method| method == "thread/start"),
@@ -5248,6 +5338,74 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
         );
         assert_eq!(*prompts, 1, "each follow-up reached its server once");
     }
+}
+
+/// The agent of `issued`, whose mode is the one it was launched in, is sent a
+/// prompt by a daemon that never saw its process.
+#[cfg(target_os = "linux")]
+fn reopens_in_its_mode(
+    host: &SharedHost,
+    issued: &chat::Session,
+    root: &Path,
+    agent: AgentId,
+    key: &str,
+) {
+    const MODE: &str = "workspaceWrite";
+    let store = registry(host).unwrap();
+    store
+        .lock()
+        .unwrap()
+        .choose_agent_mode(agent, Some(MODE))
+        .unwrap();
+    let source = {
+        let agent = store.lock().unwrap().agent(agent).unwrap();
+        let Some(HostedSession::Chat(source)) = agent.session else {
+            panic!("the agent has a conversation")
+        };
+        source
+    };
+    assert_eq!(source.id, issued.id);
+    let conversation = source.launch.session_id.clone().unwrap();
+    let modes = host.services().owed_modes();
+    owed_modes::owe(host, &conversation, None).unwrap();
+    let prompt = |key: String| Submit {
+        name: None,
+        destination: Destination::Existing(agent),
+        prompt: "Go on".into(),
+        idempotency_key: key,
+    };
+
+    // It can't be opened, and nothing is owed that wasn't before.
+    let (project, away) = (root.join("project"), root.join("project-away"));
+    std::fs::rename(&project, &away).unwrap();
+    let refused = super::prompt(
+        host,
+        &Authority::default(),
+        prompt(format!("{key}-refused")),
+        false,
+    )
+    .expect_err("its directory is gone");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("Cannot reopen the agent's conversation"),
+        "{refused}"
+    );
+    assert_eq!(modes.kept(&conversation), None);
+    std::fs::rename(&away, &project).unwrap();
+
+    // The new process is to have its mode before it opens the thread.
+    let awaited = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let (told, asked) = (std::rc::Rc::clone(&awaited), Arc::clone(host));
+    when_reopening(move || {
+        *told.borrow_mut() = continuation::chosen_mode(&asked, &source, None);
+    });
+    let sent = submit(host, &Authority::default(), prompt(format!("{key}-asks"))).unwrap();
+    assert_eq!(awaited.borrow().as_deref(), Some(MODE));
+    let ended = settled(host, sent.run.id);
+    assert_ne!(ended.state, State::Succeeded, "{ended:?}");
+    let chat = chat_of(host, agent);
+    let handle = host.lock().unwrap().chats[&chat].handle();
+    assert_eq!(handle.permission_mode().as_deref(), Some(MODE));
 }
 
 #[test]
