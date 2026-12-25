@@ -1501,9 +1501,25 @@ pub(super) fn worktree_setup_launch_recipe(
     }
 }
 
-/// What setup did besides starting its terminal, when it did anything or
-/// held its commands back. The dialog that could trust them has closed by
-/// then, so the notice names the commands that do.
+/// Says which copy patterns found no file, by name for the first few. A link
+/// is none, however much it looks like one.
+fn nothing_to_copy(patterns: &[String]) -> String {
+    const NAMED: usize = 3;
+    let mut named = patterns
+        .iter()
+        .take(NAMED)
+        .map(|pattern| format!("`{pattern}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if patterns.len() > NAMED {
+        named.push_str(&format!(" and {} more", patterns.len() - NAMED));
+    }
+    format!("Setup found no file to copy for {named} (links aren't copied).")
+}
+
+/// What setup did besides starting its terminal, when it did anything, found
+/// nothing to copy or held its commands back. The dialog that could trust them
+/// has closed by then, so the notice names the commands that do.
 fn worktree_setup_notice(
     prepared: &crate::worktree_setup::SetupPreparation,
 ) -> Option<TransientNotice> {
@@ -1520,6 +1536,9 @@ fn worktree_setup_notice(
         }
         summary.push('.');
         message.push(summary);
+    }
+    if !prepared.missing_patterns.is_empty() {
+        message.push(nothing_to_copy(&prepared.missing_patterns));
     }
     if prepared.trust_required {
         message.push(
@@ -3476,6 +3495,31 @@ mod tests {
             "Worktree setup copied 1 file. Its setup commands didn't run because you haven't trusted them. To run them, open a terminal in the worktree. Read them with `cagents work setup show`, trust them with `cagents work setup trust`, then enter `cagents work setup run .`"
         );
         assert_eq!(notice.severity, NoticeSeverity::Warning);
+    }
+
+    /// A copy pattern without a file is said, and is no warning.
+    #[test]
+    fn setup_names_the_patterns_it_found_nothing_for() {
+        let notice = |copied: &[&str], missing: &[&str]| {
+            worktree_setup_notice(&crate::worktree_setup::SetupPreparation {
+                copied: copied.iter().map(PathBuf::from).collect(),
+                missing_patterns: missing.iter().map(|name| (*name).to_owned()).collect(),
+                ..Default::default()
+            })
+        };
+        assert!(notice(&[], &[]).is_none());
+        let only = notice(&[], &[".env"]).unwrap();
+        assert_eq!(
+            only.message,
+            "Setup found no file to copy for `.env` (links aren't copied)."
+        );
+        assert_eq!(only.severity, NoticeSeverity::Success);
+        let many = notice(&["a"], &[".env", "b", "c/*", "d", "e"]).unwrap();
+        assert_eq!(
+            many.message,
+            "Worktree setup copied 1 file. Setup found no file to copy for `.env`, `b`, `c/*` and 2 more (links aren't copied)."
+        );
+        assert_eq!(many.severity, NoticeSeverity::Success);
     }
 
     /// Creating on a device is the same dialog and the same row: Create waits
