@@ -660,9 +660,42 @@ fn a_listing_names_what_the_daemon_knows_an_agent_is_doing() {
         assert_eq!(session_row(&member, None, Detail::Sparse, 0)["state"], word);
         assert!(format_member_line(&member).contains(&word));
     }
+}
+
+/// One that exited is named by what stopped it, where the daemon knows, and
+/// `--json` says apart that no program is left.
+#[test]
+fn an_exited_agent_is_named_by_what_stopped_it() {
+    use cagents::agent::standing::{Failure, Standing};
+    let mut member = live(entry());
+    assert_eq!(
+        session_row(&member, None, Detail::Sparse, 0).get("exited"),
+        None
+    );
     member.exited = true;
-    member.standing = Some(Standing::Failed(Failure::Failed));
-    assert_eq!(member.state_label(), Some("exited"));
+    for (standing, says, exited) in [
+        (Some(Standing::Failed(Failure::Crashed)), "crashed", true),
+        (Some(Standing::Failed(Failure::CutOff)), "cut_off", true),
+        (Some(Standing::Failed(Failure::Failed)), "failed", true),
+        (Some(Standing::Limited), "limited", true),
+        // Its state says it already.
+        (Some(Standing::NotRunning), "exited", false),
+        (None, "exited", false),
+    ] {
+        member.standing = standing;
+        // What it last did is over.
+        for reported in [ActivityState::Idle, ActivityState::Working] {
+            member.session.state = reported;
+            let row = session_row(&member, None, Detail::Sparse, 0);
+            assert_eq!(row["state"], says, "{standing:?}");
+            assert_eq!(row.get("exited").is_some(), exited, "{standing:?}");
+            let row = session_row(&member, None, Detail::Complete, 0);
+            assert_eq!(row["exited"], true);
+        }
+        assert!(!cagents::agent_execution::topology::member_needs_attention(
+            &member
+        ));
+    }
 }
 
 pub(in crate::control) fn live(session: Entry) -> Member {

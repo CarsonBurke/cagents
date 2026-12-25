@@ -220,7 +220,8 @@ pub fn activity(state: ActivityState) -> api::Activity {
 /// for the person comes first, and an exit is said by itself.
 fn standing(member: &directory::Member) -> Option<api::Standing> {
     let state = member.session.state;
-    if state.waits_on_user() {
+    // An exit is said by itself, however it came about.
+    if state.waits_on_user() || member.exited {
         return None;
     }
     match member.shown()? {

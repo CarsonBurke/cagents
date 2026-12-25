@@ -1798,6 +1798,8 @@ fn a_phone_is_told_what_an_agent_is_really_doing() {
     let mut gone = member(Does::Idle, Some(Standing::NotRunning), refused);
     gone.exited = true;
     assert_eq!(told(&gone).1, None);
+    gone.standing = Some(Standing::Failed(Failure::Crashed));
+    assert_eq!(told(&gone).1, None);
     // The person settled this failure on the computer.
     let settled = member(Does::Idle, Some(Standing::Idle), Some("Exited with 1"));
     assert_eq!(told(&settled), (api::Activity::Idle, None, None));

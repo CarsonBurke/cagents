@@ -312,13 +312,18 @@ impl Shown {
 impl Member {
     /// What the session is doing, as a listing names it: a usage limit or an
     /// exit outranks the activity the provider last reported, and so does
-    /// whatever else the daemon knows that makes that activity untrue. A live
+    /// whatever else the daemon knows that makes that activity untrue. One
+    /// that exited is named by what stopped it, where the daemon knows. A live
     /// terminal with no observed agent has none to name.
     pub fn shown(&self) -> Option<Shown> {
-        if self.exited {
-            Some(Shown::Exited)
-        } else if self.limit.is_some() {
+        if self.limit.is_some() {
             Some(Shown::Limited)
+        } else if self.exited {
+            Some(match self.standing {
+                Some(Standing::Limited) => Shown::Limited,
+                Some(Standing::Failed(failure)) => Shown::Failed(failure),
+                _ => Shown::Exited,
+            })
         } else if let Some(shown) = self
             .standing
             .and_then(|known| Shown::correcting(self.session.state, known))

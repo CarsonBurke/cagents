@@ -464,6 +464,23 @@ fn a_helper_that_dies_at_work_leaves_its_chat_crashed() {
     assert_eq!(chat.left(), []);
 }
 
+/// Nothing of the provider is left to ask, so its record says how it ended,
+/// also once its process is forgotten, as after a restart of the daemon.
+#[test]
+fn a_crashed_agent_is_called_so_once_nothing_of_it_runs() {
+    let chat = Helped::new();
+    chat.works();
+    chat.reports(|script| script.exited = true);
+    assert_eq!(chat.standing(), Standing::Failed(Failure::Crashed));
+    chat.host.lock().unwrap().remove_chat(chat.source.id);
+    assert_eq!(chat.standing(), Standing::Failed(Failure::Crashed));
+    chat.unfinished.serve(
+        &chat.host,
+        chat::unfinished::Request::Settle(vec![chat.source.id]),
+    );
+    assert_eq!(crate::host::agent_execution::standings(&chat.host), []);
+}
+
 /// A provider that outlived the daemon says how it ended meanwhile, if it did.
 #[test]
 fn a_run_that_ended_between_daemons_is_told_by_its_helper() {

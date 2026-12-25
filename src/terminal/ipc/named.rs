@@ -763,8 +763,9 @@ pub struct AgentStandings {
     pub authority: crate::agent_execution::Authority,
 }
 
-/// Every hosted agent, so that one left out is one the daemon says nothing
-/// of, never an idle one. As JSON, so an entry can gain fields.
+/// Every hosted agent, and each chat with no provider left that a usage limit
+/// or a failure stopped. One left out is one the daemon says nothing of, never
+/// an idle one. As JSON, so an entry can gain fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStandingsReply(#[serde(with = "automation_reply_json")] pub Vec<AgentStanding>);
 

@@ -4229,7 +4229,7 @@ pub(in crate::host) fn session_listing(
     directory::listing_with_answerers(host, authority, listed, answerers)
 }
 
-/// What every hosted agent is doing; see
+/// What every agent is doing that is hosted or was stopped by something; see
 /// [`crate::terminal_ipc::named::AgentStandings`].
 pub(in crate::host) fn standings(
     host: &SharedHost,

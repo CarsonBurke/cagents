@@ -674,6 +674,11 @@ impl<'a> Sessions<'a> {
 }
 
 fn standing(member: &Member) -> Standing {
+    // Whether it takes a message, which none without its program does, matters
+    // more here than what ended it.
+    if member.exited {
+        return Standing::Exited;
+    }
     match member.shown() {
         None => Standing::Unknown,
         Some(Shown::Exited) => Standing::Exited,
