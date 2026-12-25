@@ -632,6 +632,8 @@ impl Continuations {
             };
             followed.look = look.map(|look| after(now, look));
             followed.failures = match outcome.after {
+                // The person's word is worth as many attempts as at first.
+                After::Refused if unheard => 0,
                 After::Refused => followed.failures + 1,
                 After::Look | After::Closed => followed.failures,
                 _ => 0,
