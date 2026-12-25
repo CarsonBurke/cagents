@@ -1990,6 +1990,58 @@ fn source_resolution_checks_issued_membership_before_returning_current_thread() 
     assert!(fixture.server.pending.is_empty());
     assert_eq!(fixture.server.journal.lock().unwrap().latest().unwrap(), 0);
 }
+/// A daemon of another version repeats a chat's descriptor and its helper's
+/// record without what it doesn't know of them.
+#[test]
+fn a_daemon_that_knows_less_of_a_chat_still_names_it() {
+    let mut fixture = resident_fixture();
+    let server = &mut fixture.server;
+    server.source.launch.session_id = Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into());
+    server.source.launch.draft_model = Some("one-it-does-not-know-of".into());
+    let own = server.source.clone();
+    let mut repeated = own.clone();
+    repeated.launch.draft_model = None;
+    let mut record = server.identity.record.clone();
+    record.build = None;
+    // To close it, which needs no account home on the computer testing this.
+    let attach = |server: &mut Server, source: &chat::Session, record: &Record| {
+        server.invoke(Invocation {
+            proof: server.proof.clone(),
+            epoch: None,
+            method: "attach_close".into(),
+            args: json!([source, record]),
+        })
+    };
+    let ask = |server: &mut Server, method: &str, args: Value| {
+        server.invoke(Invocation {
+            proof: server.proof.clone(),
+            epoch: Some(server.epoch),
+            method: method.into(),
+            args,
+        })
+    };
+    attach(server, &repeated, &record).unwrap();
+    server.close_only = false;
+    ask(server, "resolve_source", json!([repeated])).unwrap();
+    ask(server, "update_source", json!([repeated, null, null])).unwrap();
+    assert_eq!(
+        server.source.launch.draft_model, own.launch.draft_model,
+        "the helper keeps what only it knows"
+    );
+
+    // Another helper, or another chat, is still refused.
+    let mut foreign = record.clone();
+    foreign.terminal = crate::model::TerminalId::new();
+    assert!(attach(server, &repeated, &foreign).is_err());
+    let mut foreign = record.clone();
+    foreign.boot = "another start of this computer".into();
+    assert!(attach(server, &repeated, &foreign).is_err());
+    let mut foreign = repeated.clone();
+    foreign.launch.recipe.arguments.push("--another".into());
+    assert!(attach(server, &foreign, &record).is_err());
+    assert!(ask(server, "update_source", json!([foreign, null, null])).is_err());
+}
+
 #[test]
 fn source_resolution_refuses_stale_cleanup_pending_and_process_completion() {
     for refusal in [

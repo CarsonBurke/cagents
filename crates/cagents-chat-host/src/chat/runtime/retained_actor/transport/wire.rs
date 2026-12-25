@@ -155,8 +155,7 @@ pub(super) fn read_newest(mut answer: Value) -> Result<Snapshot, String> {
         .map_or(UnreadPrompts::Unsaid, |unread| {
             serde_json::from_value(unread).map_or(UnreadPrompts::Lost, UnreadPrompts::Known)
         });
-    let mut snapshot: Snapshot =
-        serde_json::from_value(answer).map_err(|error| error.to_string())?;
+    let mut snapshot: Snapshot = reading::read(answer)?;
     snapshot.unread_prompts = unread;
     Ok(snapshot)
 }
@@ -237,7 +236,7 @@ pub(super) fn validate_pair(
                     .proof
                     .as_ref()
                     .is_none_or(|proof| proof.boot_id != record.boot)
-                || previous.is_some_and(|old| old != record)
+                || previous.is_some_and(|old| !old.same_holder(record))
         })
     {
         return Err("Paired view does not retain the exact original terminal holder".into());
@@ -274,6 +273,26 @@ pub(super) fn validate_record(record: &Record) -> Result<(), String> {
         return Err("Native holder is incompatible with retained Claude actor protocol; no input was replayed".into());
     }
     Ok(())
+}
+/// Whether both name one conversation of one provider process, on one account.
+///
+/// A helper and a daemon of another version may each know something of a chat
+/// that the other doesn't, and leaves out when it repeats a descriptor. So a
+/// field added to one of these types later is not compared here, unless the
+/// chat would be another without it; then an absent one must match.
+pub(super) fn names_same_chat(a: &chat::Session, b: &chat::Session) -> bool {
+    let (one, other) = (&a.launch.recipe, &b.launch.recipe);
+    a.id == b.id
+        && a.proof == b.proof
+        && a.launch.provider == b.launch.provider
+        && a.launch.session_id == b.launch.session_id
+        && one.program == other.program
+        && one.arguments == other.arguments
+        && one.working_directory == other.working_directory
+        && one.environment == other.environment
+        && one.unset_environment == other.unset_environment
+        && a.owned_codex_listener == b.owned_codex_listener
+        && a.native_continuity == b.native_continuity
 }
 /// One request to the exact helper behind `socket`, within one absolute
 /// deadline. A transport failure names the request it interrupted; the

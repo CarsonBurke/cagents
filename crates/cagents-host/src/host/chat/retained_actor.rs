@@ -878,6 +878,8 @@ fn commit_semantic_entry(
         Update::AttentionContext { evidence, content } => {
             NativeActorEvent::AttentionContext { evidence, content }
         }
+        // What an outcome of another version that can't be read is read as.
+        Update::Presentation => NativeActorEvent::Unread,
         _ => return Err("The retained semantic outbox contains an unsupported event".into()),
     };
     let execution = matches!(semantic, NativeActorEvent::Execution { .. });
@@ -4434,6 +4436,7 @@ fn finish_close_inner(
                 Update::AttentionContext { evidence, content } => {
                     NativeActorEvent::AttentionContext { evidence, content }
                 }
+                Update::Presentation => NativeActorEvent::Unread,
                 _ => {
                     return Err(
                         "Closing actor journal contains an unsupported semantic event".into(),

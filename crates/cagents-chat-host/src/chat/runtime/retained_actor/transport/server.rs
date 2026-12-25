@@ -546,6 +546,14 @@ impl Server {
         })
     }
 
+    /// Whether `source` names this chat as this helper did at any time.
+    fn issued(&self, source: &chat::Session) -> bool {
+        names_same_chat(&self.source, source)
+            || self
+                .published_sources()
+                .iter()
+                .any(|issued| names_same_chat(issued, source))
+    }
     pub(super) fn published_sources(&self) -> Vec<chat::Session> {
         let confirmed = self.actor.confirmed_session_id();
         let continuity = self.installed_continuity();
@@ -734,12 +742,12 @@ impl Server {
             }
             let (source, expected): (chat::Session, Record) =
                 serde_json::from_value(request.args).map_err(|error| error.to_string())?;
-            if expected != self.identity.record {
+            if !expected.same_holder(&self.identity.record) {
                 return Err(
                     "Retained attachment names another exact actor holder or provider".into(),
                 );
             }
-            if source != self.source && !self.published_sources().contains(&source) {
+            if !self.issued(&source) {
                 return Err(
                     "Retained actor source/account identity does not match this chat".into(),
                 );
@@ -835,9 +843,10 @@ impl Server {
                     let followed = journal.followed_sessions()?;
                     let mut issued = Vec::new();
                     for source in &sources {
-                        if source == &self.source
-                            || self.lineage.contains(source)
-                            || journal.published_sources().contains(source)
+                        if std::iter::once(&self.source)
+                            .chain(&self.lineage)
+                            .chain(journal.published_sources())
+                            .any(|issued| names_same_chat(issued, source))
                         {
                             continue;
                         }
@@ -864,7 +873,7 @@ impl Server {
                     return Err("This retained actor is not a live installed attachment".into());
                 }
                 let (source,) = decode!((chat::Session,));
-                if source != self.source && !self.published_sources().contains(&source) {
+                if !self.issued(&source) {
                     return Err(
                         "Retained source resolution requires an exact issued descriptor".into(),
                     );
@@ -1282,20 +1291,28 @@ impl Server {
                         "Close-only source projection cannot change paired ownership".into(),
                     );
                 }
+                // Kept in this helper's own words: a daemon of another
+                // version repeats a source without what it doesn't know.
                 let mut permitted = self.published_sources();
                 permitted.push(self.source.clone());
-                let matches = permitted.iter().any(|previous| {
-                    let mut expected = previous.clone();
-                    expected.proof = Some(self.proof.clone());
-                    expected.terminal = source.terminal.clone();
-                    expected == source
-                });
-                if !matches {
+                for issued in &mut permitted {
+                    issued.proof = Some(self.proof.clone());
+                    issued.terminal.clone_from(&source.terminal);
+                }
+                let named = permitted
+                    .iter()
+                    .position(|issued| *issued == source)
+                    .or_else(|| {
+                        permitted
+                            .iter()
+                            .rposition(|issued| names_same_chat(issued, &source))
+                    });
+                let Some(source) = named.map(|index| permitted.swap_remove(index)) else {
                     return Err(
                         "Retained source update changed provider/account/issued recipe identity"
                             .into(),
                     );
-                }
+                };
                 validate_pair(
                     &source,
                     console.as_ref(),

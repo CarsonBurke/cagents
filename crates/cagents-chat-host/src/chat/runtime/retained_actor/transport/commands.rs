@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::value::RawValue;
 
 /// Why an idle provider isn't known to have retired.
 pub struct RetirementUnconfirmed {
@@ -62,6 +63,19 @@ impl RemoteActor {
     ) -> Result<T, String> {
         self.answer_until(method, args, deadline)?
     }
+    /// The helper's state, unless its revision still is `after`.
+    pub(super) fn read_state(&self, after: u64) -> Result<Option<Resident>, String> {
+        self.read_state_until(after, Instant::now() + TIMEOUT)
+    }
+    pub(super) fn read_state_until(
+        &self,
+        after: u64,
+        deadline: Instant,
+    ) -> Result<Option<Resident>, String> {
+        let state: Option<Reading<Resident>> =
+            self.call_until("state", json!([after]), deadline)?;
+        Ok(state.map(|Reading(state)| state))
+    }
     pub(super) fn answer<T: DeserializeOwned>(
         &self,
         method: &str,
@@ -81,7 +95,7 @@ impl RemoteActor {
         if self.0.close_only && !close_only_method(method) {
             return Ok(Err(close_only_refusal()));
         }
-        let response: Result<Value, String> = exchange(
+        let response: Result<Box<RawValue>, String> = exchange(
             &self.0.socket,
             &self.0.identity.record,
             &Invocation {
@@ -93,7 +107,7 @@ impl RemoteActor {
             deadline,
         )?;
         match response {
-            Ok(value) => serde_json::from_value(value)
+            Ok(value) => serde_json::from_str(value.get())
                 .map(Ok)
                 .map_err(|error| error.to_string()),
             Err(refusal) => Ok(Err(refusal)),
@@ -1118,8 +1132,9 @@ impl RemoteActor {
                 (after != Some(snapshot.generation)).then(|| snapshot.as_ref().clone())
             }
             None => {
-                let mut snapshot: Option<Snapshot> =
+                let snapshot: Option<Reading<Snapshot>> =
                     self.call("snapshot", json!([after])).ok().flatten();
+                let mut snapshot = snapshot.map(|Reading(snapshot)| snapshot);
                 if let Some(snapshot) = &mut snapshot {
                     self.state()
                         .bind_snapshot(self.0.identity.instance, snapshot);
@@ -1189,15 +1204,11 @@ impl RemoteActor {
             Ok(answer) => answer,
             Err(_)
                 if starting
-                    && self
-                        .call::<Option<Resident>>("state", json!([0]))
-                        .ok()
-                        .flatten()
-                        .is_some_and(|state| {
-                            state.installed
-                                && state.close.actor_id == self.0.identity.instance
-                                && state.native_continuity == continuity
-                        }) =>
+                    && self.read_state(0).ok().flatten().is_some_and(|state| {
+                        state.installed
+                            && state.close.actor_id == self.0.identity.instance
+                            && state.native_continuity == continuity
+                    }) =>
             {
                 Ok(())
             }
@@ -1403,7 +1414,7 @@ impl RemoteActor {
     /// asks for the whole state: the revision the daemon holds is current.
     /// A failure leaves the refusal standing, and the next close asks again.
     fn refresh_after_refused_close(&self) {
-        match self.call::<Option<Resident>>("state", json!([0])) {
+        match self.read_state(0) {
             Ok(Some(state)) => {
                 self.publish_resident(state);
             }

@@ -6,7 +6,10 @@ use super::super::{
 pub use super::final_snapshot::{RetirementInspection, VerifiedRetirement};
 use super::journal::Journal;
 use super::journal::{ContinuityLoss, InputIdentity, InputReceipt, InputState, OutboxEntry};
-use super::{MAX_FRAME, deadline_io, final_snapshot, journal};
+use super::{
+    MAX_FRAME, deadline_io, final_snapshot, journal,
+    reading::{self, Reading},
+};
 use crate::{
     agent::{ActivityState, background::Background},
     agent_execution::mailbox::{Recognizer, RetainedRecognition, Seal},
@@ -567,6 +570,7 @@ pub struct ActorInspection {
     pub previous_sources: Vec<chat::Session>,
     pub execution_console: Option<crate::model::LaunchRecipe>,
     pub paired_holder: Option<crate::terminal::holder::Record>,
+    #[serde(deserialize_with = "reading::told")]
     pub state: Resident,
     pub launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
     pub execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
@@ -574,7 +578,9 @@ pub struct ActorInspection {
 }
 #[derive(Serialize, Deserialize)]
 struct ClosePublication {
+    #[serde(deserialize_with = "reading::told")]
     snapshot: Snapshot,
+    #[serde(deserialize_with = "reading::told")]
     resident: Resident,
     #[cfg(target_os = "macos")]
     #[serde(default)]
@@ -652,11 +658,12 @@ struct Invocation {
     args: Value,
 }
 #[derive(Serialize, Deserialize)]
-struct Attached {
+pub(super) struct Attached {
     protocol: u32,
     close_only: bool,
     identity: ActorIdentity,
     epoch: uuid::Uuid,
+    #[serde(deserialize_with = "reading::told")]
     resident: Resident,
     source: chat::Session,
     launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
@@ -1542,9 +1549,7 @@ impl RemoteActor {
         } else {
             before.waiting_state_cursor()
         };
-        if let Some(mut resident) =
-            self.call_until::<Option<Resident>>("state", json!([after]), deadline)?
-        {
+        if let Some(mut resident) = self.read_state_until(after, deadline)? {
             if self.0.stop.load(Ordering::Acquire) {
                 if !closed || !resident.close.completed {
                     return Err(
@@ -1594,7 +1599,7 @@ impl RemoteActor {
     /// new as every outcome in it. The daemon requires that identity to be
     /// durable before it settles a run from the page.
     pub fn uncommitted_outcomes(&self) -> Result<Vec<OutboxEntry>, String> {
-        let page = self.call("outbox_unacked", Value::Null)?;
+        let Reading(page) = self.call("outbox_unacked", Value::Null)?;
         self.refresh_state()?;
         Ok(page)
     }
@@ -1603,7 +1608,7 @@ impl RemoteActor {
         &self,
         deadline: Instant,
     ) -> Result<Vec<OutboxEntry>, String> {
-        let page = self.call_until("outbox_unacked", Value::Null, deadline)?;
+        let Reading(page) = self.call_until("outbox_unacked", Value::Null, deadline)?;
         self.refresh_state_until(deadline)?;
         Ok(page)
     }
@@ -1615,7 +1620,7 @@ impl RemoteActor {
         // authenticated response itself: a concurrent observer can supersede
         // the cached UI projection, but cannot replace this causal watermark.
         let state = self
-            .call_until::<Option<Resident>>("state", json!([0]), deadline)?
+            .read_state_until(0, deadline)?
             .ok_or("The retained helper omitted its Answer semantic watermark")?;
         if state.continuity_loss.is_some() || state.outbox_ack > state.outbox_latest {
             return Err(
@@ -2152,8 +2157,7 @@ impl RemoteActor {
                     let held = super::fixture_refusal::hold_read(Instant::now() + TIMEOUT);
                     #[cfg(not(debug_assertions))]
                     let held = Ok(());
-                    let response =
-                        held.and_then(|()| actor.call::<Option<Resident>>("state", json!([after])));
+                    let response = held.and_then(|()| actor.read_state(after));
                     let mut retry_housekeeping = response.is_err();
                     // What the reader shows was published before the helper
                     // went quiet, and may no longer be so: a turn shown
