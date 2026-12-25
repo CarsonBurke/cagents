@@ -80,7 +80,12 @@ fn copy_action(runtime: &Runtime) -> Action {
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
     let bounds = a11y_nodes(&accessible)
-        .find(|node| node.node().label() == Some("Copy this message"))
+        .find(|node| {
+            matches!(
+                node.node().label(),
+                Some("Copy this message" | "Copy again")
+            )
+        })
         .expect("the context footer retains an accessible Copy action")
         .node()
         .bounds()
