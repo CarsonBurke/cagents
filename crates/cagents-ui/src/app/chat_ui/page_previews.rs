@@ -9,7 +9,7 @@
 //! dark theme.
 
 use super::*;
-use crate::page_snapshot::{self, Preview};
+use crate::page_snapshot::{self, DevicePage, Preview};
 use iced::{
     Event, Length, Rectangle, Size,
     advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, renderer, widget::Tree},
@@ -64,6 +64,9 @@ pub enum Outcome {
     /// It couldn't be drawn or decoded just now, for want of the snapshot
     /// host or of image memory: it is asked for again a while later.
     Later,
+    /// The device that keeps the page wasn't reached: it is asked for again
+    /// a while later, for as long as its card is in sight.
+    Away,
     Unavailable,
     OutOfSight,
     /// The page couldn't be drawn, which its card says.
@@ -75,6 +78,7 @@ impl std::fmt::Debug for Outcome {
         match self {
             Self::Ready { size, .. } => write!(formatter, "Ready({}x{})", size.0, size.1),
             Self::Later => formatter.write_str("Later"),
+            Self::Away => formatter.write_str("Away"),
             Self::Unavailable => formatter.write_str("Unavailable"),
             Self::OutOfSight => formatter.write_str("OutOfSight"),
             Self::Failed(reason) => write!(formatter, "Failed({reason})"),
@@ -91,9 +95,13 @@ enum State {
     Loading {
         size: Option<(u32, u32)>,
     },
-    /// Waiting to be asked for again after [`Outcome::Later`].
+    /// Waiting to be asked for again after [`Outcome::Later`] or
+    /// [`Outcome::Away`].
     Waiting {
         size: Option<(u32, u32)>,
+        /// Whether that is because the page's device is away, so its card
+        /// doesn't say a preview is being drawn.
+        away: bool,
     },
     Ready {
         handle: iced::widget::image::Handle,
@@ -107,7 +115,7 @@ enum State {
 impl State {
     fn size(&self) -> Option<(u32, u32)> {
         match *self {
-            Self::Unseen { size } | Self::Loading { size } | Self::Waiting { size } => size,
+            Self::Unseen { size } | Self::Loading { size } | Self::Waiting { size, .. } => size,
             Self::Ready { size, .. } => Some(size),
             Self::Unavailable | Self::Failed(_) => None,
         }
@@ -150,7 +158,7 @@ pub(super) enum Shown {
     Ready(iced::widget::image::Handle),
     /// Room for a preview on its way, as large as the one it will be, and
     /// whether it is being drawn, rather than read again after it was given
-    /// back.
+    /// back, or waiting for the page's device.
     Pending((u32, u32), bool),
     /// Only the mark that asks for it: a preview may yet be found, but none
     /// is promised, because this computer can't draw one or couldn't just
@@ -175,7 +183,8 @@ impl PagePreviews {
     }
 
     pub(super) fn interest(&self, id: Uuid, dark: bool) -> page_snapshot::Interest {
-        self.sight.visible.request(id, dark)
+        let on_device = self.sight.on_device.borrow().get(&id).cloned();
+        self.sight.visible.request(id, dark).kept(on_device)
     }
 
     pub(super) fn clear_sight(&self) {
@@ -242,10 +251,14 @@ impl PagePreviews {
                 entry.later += 1;
                 again = entry.later < TRIES;
                 if again {
-                    State::Waiting { size }
+                    State::Waiting { size, away: false }
                 } else {
                     State::Unavailable
                 }
+            }
+            Outcome::Away => {
+                again = true;
+                State::Waiting { size, away: true }
             }
             Outcome::Unavailable => State::Unavailable,
             Outcome::OutOfSight => {
@@ -262,11 +275,11 @@ impl PagePreviews {
         again
     }
 
-    /// Lets `key`, which waited after [`Outcome::Later`], be asked for again
-    /// wherever its card is drawn.
+    /// Lets `key`, which waited, be asked for again wherever its card is
+    /// drawn.
     fn recheck(&mut self, key: Key) {
         if let Some(entry) = self.entries.get_mut(&key)
-            && let State::Waiting { size } = entry.state
+            && let State::Waiting { size, .. } = entry.state
         {
             entry.state = State::Unseen { size };
             entry.sight += 1;
@@ -346,9 +359,13 @@ impl PagePreviews {
         };
         let shown = match &entry.state {
             State::Ready { handle, .. } => Shown::Ready(handle.clone()),
-            State::Unseen { size } | State::Loading { size } | State::Waiting { size } => {
-                unseen(*size, other())
-            }
+            State::Waiting { size, away: true } => match unseen(*size, other()) {
+                Shown::Pending(room, _) => Shown::Pending(room, false),
+                shown => shown,
+            },
+            State::Unseen { size }
+            | State::Loading { size }
+            | State::Waiting { size, away: false } => unseen(*size, other()),
             State::Unavailable => Shown::Nothing,
             State::Failed(reason) => Shown::Failed(reason.clone()),
         };
@@ -393,7 +410,7 @@ pub(super) fn load(runtime: &mut Runtime, id: Uuid, dark: bool) -> Task<Message>
     }
     let target = runtime.target;
     cosmic::task::future(async move {
-        let outcome = draw(id, dark, interest).await;
+        let outcome = draw(interest).await;
         action(Action::PagePreviewLoaded(target, id, dark, outcome))
     })
 }
@@ -440,10 +457,11 @@ pub(super) fn sync(runtime: &mut Runtime) {
     }
 }
 
-async fn draw(id: Uuid, dark: bool, interest: page_snapshot::Interest) -> Outcome {
+async fn draw(interest: page_snapshot::Interest) -> Outcome {
     let image = match page_snapshot::preview(&interest).await {
         Preview::Image(image) => image,
         Preview::Later => return Outcome::Later,
+        Preview::Away => return Outcome::Away,
         Preview::OutOfSight => return Outcome::OutOfSight,
         Preview::Unavailable => return Outcome::Unavailable,
         Preview::Failed(reason) => return Outcome::Failed(reason),
@@ -452,6 +470,7 @@ async fn draw(id: Uuid, dark: bool, interest: page_snapshot::Interest) -> Outcom
         return Outcome::Later;
     };
     let bound = largest();
+    let kept = interest.clone();
     let decoded = images::run_worker(move || {
         interest.in_view().then(|| {
             images::decode_handle(
@@ -473,7 +492,7 @@ async fn draw(id: Uuid, dark: bool, interest: page_snapshot::Interest) -> Outcom
         Ok(Some(images::Loaded::Deferred(_))) | Err(_) => Outcome::Later,
         // A kept image that doesn't decode is drawn again.
         Ok(Some(images::Loaded::Unavailable | images::Loaded::Failed(_))) => {
-            let _ = tokio::task::spawn_blocking(move || page_snapshot::forget(id, dark)).await;
+            let _ = tokio::task::spawn_blocking(move || page_snapshot::forget(&kept)).await;
             Outcome::Later
         }
     }
@@ -590,15 +609,11 @@ impl Runtime {
     }
 
     /// What page `shown`'s card draws of its preview, with the mark that asks
-    /// for it. A device's pages are kept on the device, where this window
-    /// draws none.
+    /// for it. In a device's window, the page is the device's to send.
     pub(super) fn page_preview(
         &self,
         shown: &crate::artifact::Shown,
     ) -> (Shown, Option<Element<'static, Message>>) {
-        if crate::device::is_remote() {
-            return (Shown::Nothing, None);
-        }
         let dark = cosmic::theme::is_dark();
         let (preview, sight) = self.page_previews.shown((shown.id, dark));
         let mark = match preview {
@@ -607,6 +622,12 @@ impl Runtime {
                 viewport: self.page_previews.sight.clone(),
                 key: (shown.id, dark),
                 sight,
+                on_device: crate::device::selected().map(|device| {
+                    Arc::new(DevicePage {
+                        device: device.name.clone(),
+                        path: shown.path.clone(),
+                    })
+                }),
             })),
         };
         (preview, mark)
@@ -630,6 +651,8 @@ struct Sight {
     frame: RefCell<Vec<(Key, u64)>>,
     collecting: Cell<bool>,
     visible: page_snapshot::Visibility,
+    /// Where the device whose window this is keeps the pages seen.
+    on_device: RefCell<HashMap<Uuid, Arc<DevicePage>>>,
 }
 
 impl Drop for PagePreviews {
@@ -642,6 +665,7 @@ struct Mark {
     viewport: Rc<Sight>,
     key: Key,
     sight: u64,
+    on_device: Option<Arc<DevicePage>>,
 }
 
 impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Mark {
@@ -696,6 +720,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Mark {
                 let request = (self.key, self.sight);
                 if !frame.contains(&request) {
                     frame.push(request);
+                    if let Some(page) = &self.on_device {
+                        self.viewport
+                            .on_device
+                            .borrow_mut()
+                            .insert(self.key.0, page.clone());
+                    }
                 }
             }
         }
@@ -798,6 +828,28 @@ mod tests {
         assert!(previews.begin(key));
         assert!(!previews.complete(key, Outcome::Later));
         assert!(matches!(previews.shown(key).0, Shown::Nothing));
+    }
+
+    #[test]
+    fn a_preview_whose_device_is_away_is_asked_for_until_it_is_back() {
+        let mut previews = PagePreviews::default();
+        let key = (Uuid::from_u128(1), false);
+        for _ in 0..=TRIES {
+            assert!(previews.begin(key));
+            assert!(previews.complete(key, Outcome::Away), "asked for again");
+            assert!(!previews.begin(key), "not before it is time");
+            assert!(
+                matches!(
+                    previews.shown(key).0,
+                    Shown::Pending(_, false) | Shown::Unpromised
+                ),
+                "its card doesn't say it is being drawn"
+            );
+            previews.recheck(key);
+        }
+        // None of those was one of its tries.
+        assert!(previews.begin(key));
+        assert!(previews.complete(key, Outcome::Later));
     }
 
     #[test]

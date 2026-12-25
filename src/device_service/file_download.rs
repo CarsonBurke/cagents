@@ -751,6 +751,123 @@ impl Drop for PartialGuard {
     }
 }
 
+/// A device file on its way here: what its parts say of the whole, and how
+/// much of it has come.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+struct Arriving {
+    name: String,
+    download: uuid::Uuid,
+    offset: u64,
+    /// The file's length and digest, which every part repeats.
+    whole: Option<(u64, String)>,
+    hasher: sha2::Sha256,
+}
+
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+impl Arriving {
+    fn new(path: &std::path::Path) -> Self {
+        Self {
+            name: display_name(path),
+            download: uuid::Uuid::new_v4(),
+            offset: 0,
+            whole: None,
+            hasher: sha2::Digest::new(),
+        }
+    }
+
+    /// Asks for the part that comes next.
+    fn next(&self, root: &std::path::Path, path: &std::path::Path) -> super::Operation {
+        super::Operation::ReadFilePart(PartRequest {
+            download: self.download,
+            root: root.to_owned(),
+            path: path.to_owned(),
+            offset: self.offset,
+        })
+    }
+
+    /// The part `reply` carries, once it is found to follow those before it.
+    fn accept(&mut self, reply: super::Reply) -> Result<Part, String> {
+        let name = &self.name;
+        let super::Reply::FilePart(part) = reply else {
+            return Err(format!(
+                "The device answered with something other than {name}. Open it again."
+            ));
+        };
+        let expected = self
+            .whole
+            .get_or_insert_with(|| (part.total, part.sha256.clone()));
+        let end = self.offset.checked_add(part.bytes.len() as u64);
+        if expected.0 != part.total
+            || expected.1 != part.sha256
+            || part.bytes.len() > PART_BYTES
+            || (part.bytes.is_empty() && self.offset < part.total)
+            || end.is_none_or(|end| end > part.total)
+        {
+            return Err(format!("{name} arrived incomplete. Open it again."));
+        }
+        sha2::Digest::update(&mut self.hasher, &part.bytes);
+        self.offset += part.bytes.len() as u64;
+        Ok(part)
+    }
+
+    /// Whether the last part has come.
+    fn is_whole(&self) -> bool {
+        self.whole
+            .as_ref()
+            .is_some_and(|(total, _)| self.offset == *total)
+    }
+
+    /// Checks what came against the digest the device gave.
+    fn verify(self) -> Result<(), String> {
+        let digest = crate::digest::hex(&sha2::Digest::finalize(self.hasher));
+        match self.whole {
+            Some((_, sha256)) if sha256 == digest => Ok(()),
+            _ => Err(format!(
+                "{} changed on its way here. Open it again.",
+                self.name
+            )),
+        }
+    }
+}
+
+/// Reads the device file at the absolute `path` through `request`, into
+/// memory only, unless it is larger than `limit` bytes.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+fn read_with<E: From<String>>(
+    path: &std::path::Path,
+    limit: u64,
+    mut request: impl FnMut(super::Operation) -> Result<super::Reply, E>,
+) -> Result<Vec<u8>, E> {
+    let mut arriving = Arriving::new(path);
+    let mut bytes = Vec::new();
+    while !arriving.is_whole() {
+        let reply = request(arriving.next(std::path::Path::new("/"), path))?;
+        let part = arriving.accept(reply)?;
+        if part.total > limit {
+            return Err(E::from(format!(
+                "{} is larger than {}.",
+                arriving.name,
+                super::file_upload::size_label(limit)
+            )));
+        }
+        bytes.extend_from_slice(&part.bytes);
+    }
+    arriving.verify()?;
+    Ok(bytes)
+}
+
+/// Reads the device file at the absolute `path` over `connection`, one opened
+/// for [`crate::terminal_ipc::FILE_DOWNLOAD_PROTOCOL`], for a use that keeps
+/// no copy of it here. A file larger than `limit` bytes is refused.
+#[cfg(feature = "ui")]
+pub fn read(
+    connection: &mut super::ReadConnection,
+    path: &std::path::Path,
+    limit: u64,
+) -> Result<Vec<u8>, super::ReadFailure> {
+    read_with(path, limit, |operation| connection.request(operation))
+}
+
 /// Fetches the device file `path` in parts through `request`, and keeps a
 /// read-only copy for an external app. `received` hears the bytes held
 /// of how many after each part. Answers the copy's path.
@@ -762,13 +879,12 @@ fn fetch_with(
     mut received: impl FnMut(u64, u64),
     mut request: impl FnMut(super::Operation) -> Result<super::Reply, String>,
 ) -> Result<PathBuf, String> {
-    use crate::digest::hex;
-    use sha2::Digest;
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
-    let name = display_name(path);
-    let download = uuid::Uuid::new_v4();
+    let mut arriving = Arriving::new(path);
+    let name = arriving.name.clone();
+    let download = arriving.download;
     let directory = cache.join(EXTERNAL_COPIES);
     let partial_directory = cache.join(PARTIAL);
     let storage = |target: &std::path::Path| {
@@ -782,36 +898,13 @@ fn fetch_with(
         .map_err(storage(&partial_directory))?;
     sweep_partials(&partial_directory, std::time::SystemTime::now());
 
-    let mut hasher = sha2::Sha256::new();
-    let mut offset = 0u64;
-    let mut whole: Option<(u64, String)> = None;
     let mut reservation: Option<LocalReservation> = None;
     let partial_path = partial_directory.join(download.simple().to_string());
     let mut partial_guard: Option<PartialGuard> = None;
     let mut partial_file: Option<std::fs::File> = None;
 
     loop {
-        let reply = request(super::Operation::ReadFilePart(PartRequest {
-            download,
-            root: root.to_owned(),
-            path: path.to_owned(),
-            offset,
-        }))?;
-        let super::Reply::FilePart(part) = reply else {
-            return Err(format!(
-                "The device answered with something other than {name}. Open it again."
-            ));
-        };
-        let expected = whole.get_or_insert_with(|| (part.total, part.sha256.clone()));
-        let end = offset.checked_add(part.bytes.len() as u64);
-        if expected.0 != part.total
-            || expected.1 != part.sha256
-            || part.bytes.len() > PART_BYTES
-            || (part.bytes.is_empty() && offset < part.total)
-            || end.is_none_or(|end| end > part.total)
-        {
-            return Err(format!("{name} arrived incomplete. Open it again."));
-        }
+        let part = arriving.accept(request(arriving.next(root, path))?)?;
         if reservation.is_none() {
             let reserved =
                 LocalReservation::reserve(&partial_directory, download, &name, part.total)?;
@@ -835,17 +928,12 @@ fn fetch_with(
         if let Some(reserved) = reservation.as_ref() {
             reserved.advance(part.bytes.len() as u64);
         }
-        hasher.update(&part.bytes);
-        offset += part.bytes.len() as u64;
-        received(offset, part.total);
-        if offset == part.total {
+        received(arriving.offset, part.total);
+        if arriving.is_whole() {
             break;
         }
     }
-    let (_, sha256) = whole.expect("a part was received");
-    if hex(&hasher.finalize()) != sha256 {
-        return Err(format!("{name} changed on its way here. Open it again."));
-    }
+    arriving.verify()?;
     if let Some(file) = partial_file.take() {
         file.sync_all().map_err(storage(&partial_directory))?;
     }
@@ -1008,6 +1096,45 @@ mod tests {
                 "finished transfers leave no partial files behind"
             );
         });
+    }
+
+    #[test]
+    fn a_file_is_read_into_memory_whole_or_not_at_all() {
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("page.html");
+        let bytes: Vec<u8> = (0..PART_BYTES + 17).map(|n| (n % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let total = bytes.len() as u64;
+        let served = |operation| {
+            let Operation::ReadFilePart(request) = operation else {
+                panic!("file parts only");
+            };
+            serve(7_021, request)
+        };
+        assert_eq!(read_with(&path, total, served), Ok(bytes));
+        assert_eq!(held(7_021), 0);
+
+        let mut asked = 0;
+        let refused = read_with(&path, total - 1, |operation| {
+            asked += 1;
+            served(operation)
+        });
+        assert!(refused.unwrap_err().contains("page.html is larger than"));
+        assert_eq!(asked, 1, "the first part says how large the file is");
+        forget_connection(7_021);
+
+        let altered: Result<Vec<u8>, String> = read_with(&path, total, |operation| {
+            let mut part = part(served(operation)?);
+            part.bytes[0] ^= 1;
+            Ok(Reply::FilePart(part))
+        });
+        assert_eq!(
+            altered,
+            Err("page.html changed on its way here. Open it again.".to_owned())
+        );
+
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(read_with(&path, total, served), Ok(Vec::new()));
     }
 
     #[test]

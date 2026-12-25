@@ -12,6 +12,11 @@
 //! this executable; where it isn't, a card shows a preview drawn before, if
 //! there is one, and otherwise none.
 //!
+//! A device's window draws the device's pages here too: it reads a page from
+//! the device into memory when its card is first in sight, holds it to its
+//! record as this computer's are held to theirs, and hands it to the same
+//! host. Its picture is kept under a name no page of this computer's has.
+//!
 //! Of the cards still in sight, the newest request is drawn first. A
 //! request whose preview was drawn while it waited is answered from the cache.
 
@@ -22,7 +27,7 @@ use std::{
     time::SystemTime,
 };
 
-use cagents::companion::Product;
+use cagents::{companion::Product, digest::sha256_hex};
 use cagents_browser::protocol::SnapshotView;
 use uuid::Uuid;
 
@@ -66,6 +71,8 @@ pub enum Preview {
     Failed(String),
     /// The snapshot host couldn't draw it just now; asking later may.
     Later,
+    /// The device that keeps the page wasn't reached.
+    Away,
     /// The card scrolled away before this request could start.
     OutOfSight,
 }
@@ -103,17 +110,53 @@ impl Visibility {
         Interest {
             visible: Arc::downgrade(&self.0),
             key: (id, dark),
+            on_device: None,
         }
     }
+}
+
+/// Where the device whose window this is keeps a page.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DevicePage {
+    /// The device's name.
+    pub(crate) device: String,
+    /// The path the agent's command printed there, which is only a claim.
+    pub(crate) path: PathBuf,
 }
 
 #[derive(Clone)]
 pub(crate) struct Interest {
     visible: Weak<Mutex<Vec<Seen>>>,
     key: (Uuid, bool),
+    /// Where a device keeps the page, unless this computer does.
+    on_device: Option<Arc<DevicePage>>,
 }
 
 impl Interest {
+    /// This request, for a page kept `on_device`, if one is given.
+    pub(crate) fn kept(mut self, on_device: Option<Arc<DevicePage>>) -> Self {
+        self.on_device = on_device;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_device(&self) -> Option<&DevicePage> {
+        self.on_device.as_deref()
+    }
+
+    fn view(&self) -> SnapshotView {
+        view(self.key.1)
+    }
+
+    /// The name its picture is kept under.
+    fn cache_name(&self) -> String {
+        cache_name(self.key.0, self.on_device.as_deref(), self.view())
+    }
+
+    fn cache_path(&self) -> Option<PathBuf> {
+        Some(cache_directory()?.join(self.cache_name()))
+    }
+
     pub(crate) fn in_view(&self) -> bool {
         self.visible.upgrade().is_some_and(|visible| {
             visible
@@ -125,17 +168,14 @@ impl Interest {
     }
 }
 
-/// Page `id`'s preview in the color scheme `dark` says: the image drawn
-/// before, or one drawn now.
+/// The preview `interest` asks for: the image drawn before, or one drawn now.
 pub(crate) async fn preview(interest: &Interest) -> Preview {
-    let (id, dark) = interest.key;
-    let view = view(dark);
     let cached_interest = interest.clone();
     let known = tokio::task::spawn_blocking(move || {
         if !cached_interest.in_view() {
             return Some(Preview::OutOfSight);
         }
-        known(id, view)
+        known(&cached_interest)
     })
     .await
     .unwrap_or(Some(Preview::Later));
@@ -149,10 +189,10 @@ pub(crate) async fn preview(interest: &Interest) -> Preview {
     }
 }
 
-/// Removes page `id`'s kept preview in the scheme `dark` says, as one that
-/// couldn't be read, so it is drawn again.
-pub fn forget(id: Uuid, dark: bool) {
-    if let Some(path) = cache_path(id, view(dark)) {
+/// Removes the preview kept for `interest`, as one that couldn't be read, so
+/// it is drawn again.
+pub(crate) fn forget(interest: &Interest) {
+    if let Some(path) = interest.cache_path() {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -170,14 +210,14 @@ pub fn installed() -> bool {
     })
 }
 
-/// What is known of page `id`'s preview with `view` without drawing it: the
+/// What is known of the preview `interest` asks for without drawing it: the
 /// image kept before, why it couldn't be drawn, or that it can't be drawn
 /// here. Nothing when it is to be drawn.
-fn known(id: Uuid, view: SnapshotView) -> Option<Preview> {
-    if let Some(image) = cache_path(id, view).as_deref().and_then(cached) {
+fn known(interest: &Interest) -> Option<Preview> {
+    if let Some(image) = interest.cache_path().as_deref().and_then(cached) {
         return Some(Preview::Image(image));
     }
-    if let Some(reason) = failures().get(&(id, view.dark)) {
+    if let Some(reason) = failures().get(&interest.cache_name()) {
         return Some(Preview::Failed(reason.clone()));
     }
     (!installed()).then_some(Preview::Unavailable)
@@ -194,9 +234,10 @@ fn cached(path: &Path) -> Option<Vec<u8>> {
     Some(image)
 }
 
-/// The pages that couldn't be drawn this run, by page and scheme.
-fn failures() -> std::sync::MutexGuard<'static, HashMap<(Uuid, bool), String>> {
-    static FAILURES: OnceLock<Mutex<HashMap<(Uuid, bool), String>>> = OnceLock::new();
+/// Why pages couldn't be drawn this run, by the name their previews would
+/// have been kept under.
+fn failures() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
+    static FAILURES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     FAILURES
         .get_or_init(Mutex::default)
         .lock()
@@ -211,14 +252,18 @@ fn cache_directory() -> Option<PathBuf> {
     )
 }
 
-/// Where page `id`'s preview drawn with `view` is kept.
-fn cache_path(id: Uuid, view: SnapshotView) -> Option<PathBuf> {
-    Some(cache_directory()?.join(cache_name(id, view)))
-}
-
-fn cache_name(id: Uuid, view: SnapshotView) -> String {
+/// The name page `id`'s preview drawn with `view` is kept under. A device
+/// says what its pages' IDs and paths are, so a preview of one is kept by
+/// all three, and never as this computer's page or another device's.
+fn cache_name(id: Uuid, on_device: Option<&DevicePage>, view: SnapshotView) -> String {
+    let keeper = on_device.map_or_else(String::new, |page| {
+        let mut named = page.device.as_bytes().to_vec();
+        named.push(0);
+        named.extend_from_slice(page.path.as_os_str().as_encoded_bytes());
+        format!("-{}", sha256_hex(named))
+    });
     format!(
-        "{}-v{VERSION}-{}x{}@{}-{}.png",
+        "{}{keeper}-v{VERSION}-{}x{}@{}-{}.png",
         id.as_hyphenated(),
         view.width,
         view.max_height,
@@ -234,17 +279,37 @@ mod tests {
     #[test]
     fn previews_are_kept_apart_by_page_layout_and_scheme() {
         let id = Uuid::from_u128(0x2a);
-        let light = cache_name(id, view(false));
+        let light = cache_name(id, None, view(false));
         assert_eq!(
             light,
             "00000000-0000-0000-0000-00000000002a-v1-720x405@200-light.png"
         );
-        assert_ne!(light, cache_name(id, view(true)));
-        assert_ne!(light, cache_name(Uuid::from_u128(0x2b), view(false)));
+        assert_ne!(light, cache_name(id, None, view(true)));
+        assert_ne!(light, cache_name(Uuid::from_u128(0x2b), None, view(false)));
         let wider = SnapshotView {
             width: 900,
             ..view(false)
         };
-        assert_ne!(light, cache_name(id, wider));
+        assert_ne!(light, cache_name(id, None, wider));
+    }
+
+    #[test]
+    fn a_devices_preview_is_never_taken_for_another_computers() {
+        let id = Uuid::from_u128(0x2a);
+        let name = |device: &str, path: &str| {
+            let page = DevicePage {
+                device: device.into(),
+                path: path.into(),
+            };
+            cache_name(id, Some(&page), view(false))
+        };
+        let names = [
+            cache_name(id, None, view(false)),
+            name("loft", "/a/artifacts/p.html"),
+            name("attic", "/a/artifacts/p.html"),
+            name("loft", "/b/artifacts/p.html"),
+        ];
+        let apart: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(apart.len(), names.len(), "{names:?}");
     }
 }

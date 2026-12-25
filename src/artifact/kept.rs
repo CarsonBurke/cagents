@@ -8,13 +8,18 @@
 //! may be linked, and only as the singly linked private file the store wrote.
 //! [`shown_page`], which a person opens a card with, asks only that the
 //! directory and files are this account's, so pages restored from a backup or
-//! reached through a data directory that moved still open.
+//! reached through a data directory that moved still open. A window that shows
+//! another computer's conversations reads the two files from there itself, and
+//! holds them to each other with [`parse_record`] and [`matching`].
 
 use super::{Kind, MAX_PAGE_BYTES, Record, Shown, page_name};
 use crate::digest::sha256_hex;
 use crate::fs_safety::{self, Root};
 use std::{os::unix::fs::MetadataExt, path::Path};
 use uuid::Uuid;
+
+/// The largest record read.
+pub const MAX_RECORD_BYTES: u64 = 64 * 1024;
 
 /// A page's copy, read and checked against its record.
 #[derive(Debug, Clone)]
@@ -35,14 +40,28 @@ fn read_page(
     id: Uuid,
     admit: fn(&std::fs::File) -> Result<(), String>,
 ) -> Result<Kept, String> {
-    let record = read_record(store, id, admit)?;
-    if record.id != id || record.kind != Kind::Html {
-        return Err("The page's record doesn't describe it.".into());
-    }
+    let record = describing(read_record(store, id, admit)?, id)?;
     let mut file =
         fs_safety::open_beneath(store, Path::new(&page_name(id))).map_err(storage_error)?;
     admit(&file)?;
     let bytes = fs_safety::read_bounded(&mut file, MAX_PAGE_BYTES).map_err(storage_error)?;
+    matching(record, bytes)
+}
+
+/// The record of page `id`, from the bytes of the file kept beside it.
+pub fn parse_record(bytes: &[u8], id: Uuid) -> Result<Record, String> {
+    describing(decode_record(bytes)?, id)
+}
+
+fn describing(record: Record, id: Uuid) -> Result<Record, String> {
+    if record.id != id || record.kind != Kind::Html {
+        return Err("The page's record doesn't describe it.".into());
+    }
+    Ok(record)
+}
+
+/// The page `record` names, when `bytes` are its bytes.
+pub fn matching(record: Record, bytes: Vec<u8>) -> Result<Kept, String> {
     if bytes.len() as u64 != record.bytes || sha256_hex(&bytes) != record.sha256 {
         return Err("The page's saved copy changed after it was shown.".into());
     }
@@ -77,7 +96,8 @@ pub fn shown_page(directory: &Path, shown: &Shown) -> Result<Kept, NotKept> {
     }
 }
 
-pub(super) fn record_name(id: Uuid) -> String {
+/// The name of the record kept beside page `id`.
+pub fn record_name(id: Uuid) -> String {
     format!("{}.json", id.as_hyphenated())
 }
 
@@ -90,8 +110,12 @@ pub(super) fn read_record(
     let mut file =
         fs_safety::open_beneath(store, Path::new(&record_name(id))).map_err(storage_error)?;
     admit(&file)?;
-    let bytes = fs_safety::read_bounded(&mut file, 64 * 1024).map_err(storage_error)?;
-    serde_json::from_slice(&bytes).map_err(|_| "The page's record is damaged.".into())
+    let bytes = fs_safety::read_bounded(&mut file, MAX_RECORD_BYTES).map_err(storage_error)?;
+    decode_record(&bytes)
+}
+
+fn decode_record(bytes: &[u8]) -> Result<Record, String> {
+    serde_json::from_slice(bytes).map_err(|_| "The page's record is damaged.".into())
 }
 
 pub(super) fn open_existing(directory: &Path) -> Result<Root, String> {

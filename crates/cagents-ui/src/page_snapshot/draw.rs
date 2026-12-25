@@ -17,14 +17,18 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use cagents::companion::Product;
+use cagents::{
+    artifact::{self, kept},
+    companion::Product,
+    device_service::{ReadConnection, ReadFailure, file_download},
+};
 use cagents_browser::{
     protocol::{self as wire, Event, Request, SnapshotOutcome, SnapshotView},
     transport::{self, Channel},
 };
 use uuid::Uuid;
 
-use super::{Interest, Preview, cache_path, failures, known, view};
+use super::{DevicePage, Interest, Preview, failures, known};
 
 /// The most previews the cache keeps; the least recently shown beyond these
 /// are removed, and drawn again if they are needed.
@@ -37,6 +41,8 @@ const IDLE: Duration = Duration::from_secs(60);
 const ANSWER: Duration = Duration::from_secs(30);
 /// How long a host that couldn't start is left before it is tried again.
 const RETRY: Duration = Duration::from_secs(300);
+/// How long reading a page from its device may take, connection and all.
+const READ: Duration = Duration::from_secs(60);
 /// How long the host may take to close its browsers once asked to stop.
 const STOP: Duration = Duration::from_secs(3);
 
@@ -112,14 +118,68 @@ fn readable(reason: &str) -> String {
     }
 }
 
+/// The page a device keeps as `page` says for `id`, read into memory.
+fn read_from_device(id: Uuid, page: &DevicePage) -> Result<Vec<u8>, Failure> {
+    let mut outdated = false;
+    let mut connection = ReadConnection::open_until(
+        cagents::terminal_ipc::FILE_DOWNLOAD_PROTOCOL,
+        |_| {
+            outdated = true;
+            "The device runs a version of cagents that can't send its pages".into()
+        },
+        Instant::now() + READ,
+    )
+    .map_err(|failure| match failure {
+        ReadFailure::Disconnected { detail, .. } => Failure::Away(detail),
+        ReadFailure::Failed(reason) if outdated => Failure::Outdated(reason),
+        ReadFailure::Failed(reason) => Failure::Host(reason),
+    })?;
+    device_page(id, &page.path, |path, limit| {
+        // A connection lost under way counts as a try, so a link too slow for
+        // the page isn't asked for it for ever.
+        file_download::read(&mut connection, path, limit).map_err(|failure| match failure {
+            ReadFailure::Disconnected { detail, .. } => detail,
+            ReadFailure::Failed(reason) => reason,
+        })
+    })
+}
+
+/// The page kept for `id` at `path`, whose files `read` reads within a limit,
+/// when its bytes are the ones its record names. The path is only what a
+/// command on the device printed, so nothing is read by one that isn't a
+/// kept page's.
+fn device_page(
+    id: Uuid,
+    path: &Path,
+    mut read: impl FnMut(&Path, u64) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, Failure> {
+    let refused = |reason: String| Failure::Page(readable(&reason));
+    if !artifact::is_page_path(path, id) {
+        return Err(refused("The path isn't a kept page's".into()));
+    }
+    let record = read(
+        &path.with_file_name(kept::record_name(id)),
+        kept::MAX_RECORD_BYTES,
+    )
+    .map_err(Failure::Host)?;
+    let record = kept::parse_record(&record, id).map_err(refused)?;
+    let bytes = read(path, artifact::MAX_PAGE_BYTES).map_err(Failure::Host)?;
+    Ok(kept::matching(record, bytes).map_err(refused)?.bytes)
+}
+
 /// Why a page wasn't drawn.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum Failure {
     /// Because of the page, or the page couldn't be read: drawing it again
     /// would fail again.
     Page(String),
-    /// Because of the snapshot host.
+    /// Because of the snapshot host, or a device that didn't send the page:
+    /// trying again may do.
     Host(String),
+    /// The device that keeps the page wasn't reached.
+    Away(String),
+    /// The device's cagents is too old to send the page.
+    Outdated(String),
 }
 
 struct Job {
@@ -187,8 +247,7 @@ impl Service {
             let Some(job) = next_visible(&mut waiting) else {
                 continue;
             };
-            let (id, dark) = job.interest.key;
-            let preview = self.answer(id, view(dark));
+            let preview = self.answer(&job.interest);
             let _ = job.reply.send(preview);
         }
         if let Some(host) = self.host.take() {
@@ -196,28 +255,29 @@ impl Service {
         }
     }
 
-    fn answer(&mut self, id: Uuid, view: SnapshotView) -> Preview {
+    fn answer(&mut self, interest: &Interest) -> Preview {
         // Drawn, or given up on, while it waited.
-        if let Some(known) = known(id, view) {
+        if let Some(known) = known(interest) {
             return known;
         }
-        let page = cagents::artifact::store_directory()
-            .ok_or_else(|| "This account has no data directory".to_owned())
-            .and_then(|store| cagents::artifact::kept::page(&store, id))
-            .map_err(|reason| {
-                tracing::warn!(
-                    reason,
-                    "a page's saved copy couldn't be read for its preview"
-                );
-                readable(&reason)
-            });
-        let outcome = match page {
-            Ok(kept) => self.draw(&kept.bytes, view),
-            Err(reason) => Err(Failure::Page(reason)),
+        let (id, _) = interest.key;
+        let page = match &interest.on_device {
+            Some(page) => read_from_device(id, page),
+            None => artifact::store_directory()
+                .ok_or_else(|| "This account has no data directory".to_owned())
+                .and_then(|store| kept::page(&store, id))
+                .map(|kept| kept.bytes)
+                .map_err(|reason| {
+                    tracing::warn!(
+                        reason,
+                        "a page's saved copy couldn't be read for its preview"
+                    );
+                    Failure::Page(readable(&reason))
+                }),
         };
-        match outcome {
+        match page.and_then(|page| self.draw(&page, interest.view())) {
             Ok(image) => {
-                if let Some(path) = cache_path(id, view) {
+                if let Some(path) = interest.cache_path() {
                     match keep(&path, &image) {
                         Ok(()) => {
                             if let Some(directory) = path.parent() {
@@ -230,12 +290,20 @@ impl Service {
                 Preview::Image(image)
             }
             Err(Failure::Page(reason)) => {
-                failures().insert((id, view.dark), reason.clone());
+                failures().insert(interest.cache_name(), reason.clone());
                 Preview::Failed(reason)
             }
             Err(Failure::Host(reason)) => {
-                tracing::warn!(reason, "the page preview browser couldn't draw a page");
+                tracing::warn!(reason, "a page's preview couldn't be drawn just now");
                 Preview::Later
+            }
+            Err(Failure::Away(reason)) => {
+                tracing::debug!(reason, "the device that keeps a page wasn't reached");
+                Preview::Away
+            }
+            Err(Failure::Outdated(reason)) => {
+                tracing::debug!(reason, "a page's preview can't be drawn");
+                Preview::Unavailable
             }
         }
     }
@@ -527,6 +595,66 @@ mod tests {
         assert_eq!(
             readable("Artifact storage: No such file or directory (os error 2)"),
             "The page's saved copy couldn't be read"
+        );
+    }
+
+    #[test]
+    fn a_devices_page_is_drawn_only_when_it_is_the_one_its_record_names() {
+        let id = Uuid::from_u128(0x2a);
+        let body = b"<p>report</p>";
+        let record = |id: Uuid| {
+            serde_json::to_vec(&artifact::Record {
+                version: 1,
+                id,
+                kind: artifact::Kind::Html,
+                title: "Report".into(),
+                session: Uuid::from_u128(9),
+                source: "report.html".into(),
+                bytes: body.len() as u64,
+                sha256: cagents::digest::sha256_hex(body),
+                created_ms: 1,
+            })
+            .unwrap()
+        };
+        let path = PathBuf::from(format!("/data/artifacts/{id}.html"));
+        let beside = PathBuf::from(format!("/data/artifacts/{id}.json"));
+        let read = |record: Vec<u8>, page: &[u8]| {
+            device_page(id, &path, |asked, limit| {
+                if asked == beside {
+                    assert_eq!(limit, kept::MAX_RECORD_BYTES);
+                    Ok(record.clone())
+                } else {
+                    assert_eq!((asked, limit), (&*path, artifact::MAX_PAGE_BYTES));
+                    Ok(page.to_vec())
+                }
+            })
+        };
+        assert_eq!(read(record(id), body), Ok(body.to_vec()));
+        assert_eq!(
+            read(record(id), b"<p>rewrite</p>"),
+            Err(Failure::Page(
+                "The page's saved copy changed after it was shown".into()
+            ))
+        );
+        assert_eq!(
+            read(record(Uuid::from_u128(1)), body),
+            Err(Failure::Page(
+                "The page's record doesn't describe it".into()
+            ))
+        );
+        // Any path can be printed; only a kept page's is asked for.
+        for elsewhere in ["/home/me/.ssh/id_ed25519", "/data/artifacts/other.html"] {
+            assert_eq!(
+                device_page(id, Path::new(elsewhere), |_, _| panic!("nothing is read")),
+                Err(Failure::Page(
+                    "The page's saved copy couldn't be read".into()
+                ))
+            );
+        }
+        assert_eq!(
+            device_page(id, &path, |_, _| Err("The device is busy".into())),
+            Err(Failure::Host("The device is busy".into())),
+            "a device that didn't send it may yet"
         );
     }
 

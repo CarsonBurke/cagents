@@ -359,6 +359,9 @@ UI starts one such host, at a lower priority, with the first page that needs
 drawing, whichever engine its panes use, and stops it after a minute with
 nothing to draw. It draws one page at a time and hosts no panes.
 
+In a device's window, the page comes from the device; the host treats it no
+differently.
+
 The page is an agent's, so the host holds it in on every side it can:
 
 - Chromium's sandbox is on, and the GPU is off. Where the sandbox can't

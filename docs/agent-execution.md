@@ -715,8 +715,13 @@ only in the CEF host's sandboxed snapshot role (see
 application, and only once its kept copy still matches the record. Where that
 host isn't installed beside the application, the card shows a snapshot drawn
 before, if there is one, and otherwise none; a page that couldn't be drawn
-says why beneath its title and still opens. A linked computer's window shows
-no snapshot.
+says why beneath its title and still opens. A device's window draws the
+device's pages in the same way, on the computer showing the window: it reads
+the page and its record from the device into memory, draws the page only when
+it matches the record, and keeps only the picture, apart from this computer's
+own. While the device can't be reached, the card asks again every 30 seconds
+it is in view. A device whose cagents is too old to send files shows no
+snapshot.
 
 With `--json`, `artifact.show` returns the copy as `data.artifact`, with its
 `id`, `title`, `path` and `bytes`.

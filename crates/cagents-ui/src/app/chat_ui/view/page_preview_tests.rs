@@ -74,6 +74,36 @@ fn a_page_card_asks_for_its_preview_and_says_why_none_could_be_drawn() {
     );
 }
 
+/// A card in a device's window asks for its picture as one on this computer
+/// does, naming the copy the device keeps.
+#[test]
+fn a_page_card_in_a_devices_window_asks_for_the_devices_page() {
+    if !crate::app::chat_ui::tests::test_on_fixture_device(
+        "app::chat_ui::view::page_preview_tests::a_page_card_in_a_devices_window_asks_for_the_devices_page",
+    ) {
+        return;
+    }
+    let id = uuid::Uuid::from_u128(0x7399);
+    let (runtime, _handle) = prepared_runtime_for_test(&[shown_page(id)]);
+    let mut tree = None;
+    drop(texts(&runtime, &mut tree));
+    let dark = redraw(&runtime)
+        .into_iter()
+        .find_map(|message| match message {
+            Message::ChatUi(Action::LoadPagePreview(_, asked, dark)) if asked == id => Some(dark),
+            _ => None,
+        })
+        .expect("the card on screen asked for its preview");
+    let interest = runtime.page_previews.interest(id, dark);
+    assert!(interest.in_view());
+    let page = interest.on_device().expect("the device keeps the page");
+    assert_eq!(page.device, "fixture");
+    assert_eq!(
+        page.path,
+        std::path::Path::new(&format!("/var/tmp/artifacts/{id}.html"))
+    );
+}
+
 /// A page card in a pane on another device says why it has no preview,
 /// and isn't asked for again.
 #[test]

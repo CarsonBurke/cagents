@@ -16389,15 +16389,16 @@ fn same_caret_image_pastes_follow_initiation_order_in_both_completion_orders() {
 /// is process-wide, so the parent only waits for the child's verdict; the
 /// test goes on only where this returns true.
 fn on_fixture_device(test: &str) -> bool {
+    test_on_fixture_device(&format!("app::chat_ui::tests::{test}"))
+}
+
+/// [`on_fixture_device`] for a test of another module, by its whole path.
+pub(super) fn test_on_fixture_device(test: &str) -> bool {
     const CHILD: &str = "CAGENTS_TEST_FIXTURE_DEVICE";
     if std::env::var_os(CHILD).is_none() {
         let directory = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("app::chat_ui::tests::{test}"),
-                "--nocapture",
-            ])
+            .args(["--exact", test, "--nocapture"])
             .env(CHILD, "1")
             .env("XDG_CONFIG_HOME", directory.path().join("config"))
             .env("XDG_DATA_HOME", directory.path().join("data"))

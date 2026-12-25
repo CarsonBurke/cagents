@@ -246,6 +246,29 @@ mod tests {
     }
 
     #[test]
+    fn a_page_read_from_another_computer_is_held_to_its_record() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("artifacts");
+        let shown = save(&directory, page(b"<p>one</p>")).unwrap();
+        let record = std::fs::read(directory.join(record_name(shown.id))).unwrap();
+        let parsed = kept::parse_record(&record, shown.id).unwrap();
+        let whole = kept::matching(parsed.clone(), b"<p>one</p>".to_vec()).unwrap();
+        assert_eq!(whole.bytes, b"<p>one</p>");
+        assert_eq!(
+            kept::matching(parsed, b"<p>two</p>".to_vec()).unwrap_err(),
+            "The page's saved copy changed after it was shown."
+        );
+        assert_eq!(
+            kept::parse_record(&record, Uuid::from_u128(1)).unwrap_err(),
+            "The page's record doesn't describe it."
+        );
+        assert_eq!(
+            kept::parse_record(b"{", shown.id).unwrap_err(),
+            "The page's record is damaged."
+        );
+    }
+
+    #[test]
     fn removing_a_page_leaves_other_pages() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("artifacts");
