@@ -94,8 +94,7 @@ fn turns_stopped_by_updates() -> HashSet<String> {
 /// The step that shows context a hook added for the model, whichever
 /// provider ran the hook.
 pub(crate) const HOOK_CONTEXT: &str = "Hook context";
-/// The name of the step that replaces a conversation's context with a summary.
-pub(crate) const COMPACT_CONTEXT: &str = "Compact context";
+pub(crate) use crate::chat::COMPACT_CONTEXT;
 
 /// Why a follow-up doesn't stop a turn: the stop could reach the message
 /// instead, which starts by itself.
@@ -718,6 +717,9 @@ pub struct Step {
     /// A provider reply for one exact interactive submission, separate from
     /// the output and lifecycle of whichever turn is currently running.
     pub prompt_acknowledgement: Option<PromptAcknowledgement>,
+    /// The prompt only went to the provider's queue, so no turn begins until
+    /// the provider says one did.
+    pub prompt_queued: bool,
     /// The reader's messages in these events that the reader queued for
     /// after the turn under way, by item ID, where the provider takes them
     /// into the same run. Each begins an exchange of its own rather than
@@ -764,6 +766,16 @@ impl Step {
             })
             && text
     }
+
+    /// Adds the answer to one submission to those the step already gives.
+    pub(in crate::chat) fn settle_prompt(&mut self, request: String, result: Result<(), String>) {
+        let mut settled = self
+            .prompt_acknowledgement
+            .take()
+            .map_or_else(Vec::new, PromptAcknowledgement::settled);
+        settled.push((request, result));
+        self.prompt_acknowledgement = Some(PromptAcknowledgement::SettledTogether(settled));
+    }
 }
 
 #[derive(Debug)]
@@ -773,6 +785,19 @@ pub enum PromptAcknowledgement {
         request: String,
         result: Result<(), String>,
     },
+    /// Several submissions that one frame answers for.
+    SettledTogether(Vec<(String, Result<(), String>)>),
+}
+
+impl PromptAcknowledgement {
+    /// Each submission this answers, with its result.
+    pub(in crate::chat) fn settled(self) -> Vec<(String, Result<(), String>)> {
+        match self {
+            Self::Pending(_) => Vec::new(),
+            Self::Settled { request, result } => vec![(request, result)],
+            Self::SettledTogether(settled) => settled,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -965,6 +990,18 @@ pub trait Adapter: Send {
         StoppedContinuity::None
     }
 
+    /// The permission mode the person last chose, where the provider hasn't
+    /// shown it. It may have taken it all the same.
+    fn unanswered_permission_mode(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the provider may begin work by itself as soon as the
+    /// conversation is opened again, or could for all that is known.
+    fn may_begin_by_itself(&self) -> bool {
+        false
+    }
+
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
     fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}
@@ -987,6 +1024,12 @@ pub trait Adapter: Send {
     /// the turn it is for.
     fn held_stop(&self) -> HeldStop {
         HeldStop::None
+    }
+    /// Whether a turn is under way that no interrupt was sent for. A provider
+    /// that starts turns by itself can start one as the turn that closing
+    /// interrupted ends, and closing then interrupts that one too.
+    fn unstopped_turn_runs(&self) -> bool {
+        false
     }
     /// Whether a settled turn's outcome still waits on a provider reply, such
     /// as the acknowledgement of an interrupt sent before its result arrived.
@@ -1041,8 +1084,12 @@ pub trait Adapter: Send {
         self.command(Command::Interrupt)
     }
 
-    /// The daemon's own interrupt, for an update. Closing a chat sends
-    /// [`Command::Interrupt`] itself.
+    /// The interrupt that closing the chat sends.
+    fn interrupt_for_close(&mut self) -> Result<Step, String> {
+        self.command(Command::Interrupt)
+    }
+
+    /// The daemon's own interrupt, for an update.
     fn interrupt_for_daemon(&mut self) -> Result<Step, String> {
         self.command(Command::Interrupt)
     }
