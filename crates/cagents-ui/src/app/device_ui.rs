@@ -112,7 +112,7 @@ pub(super) struct State {
     config_executable: String,
     /// The saved device whose address is being changed, rather than a new
     /// one connected.
-    editing: Option<String>,
+    editing: Option<crate::device::Device>,
     /// The page asks whether to remove it.
     removing: bool,
     pub path: String,
@@ -265,7 +265,9 @@ impl State {
     /// Why the device being edited can't be removed now.
     fn removal_refusal(&self) -> Option<&'static str> {
         let selected = crate::device::selected()?;
-        (self.editing.as_ref() == Some(&selected.name))
+        self.editing
+            .as_ref()
+            .is_some_and(|device| device.name == selected.name)
             .then_some("This window is on this device. Switch it to This computer first.")
     }
 
@@ -2243,12 +2245,14 @@ impl Cagents {
                 self.device_ui.connecting_for = None;
                 self.device_ui.open = true;
                 self.device_ui.configure = true;
-                self.device_ui.editing = Some(name);
                 self.device_ui.removing = false;
                 self.device_ui.notice = None;
-                self.device_ui.config_name = device.name;
-                self.device_ui.config_host = device.host;
-                self.device_ui.config_executable = device.executable;
+                self.device_ui.config_name.clone_from(&device.name);
+                self.device_ui.config_host.clone_from(&device.host);
+                self.device_ui
+                    .config_executable
+                    .clone_from(&device.executable);
+                self.device_ui.editing = Some(device);
                 return iced::widget::operation::focus(self.device_dialog_focus())
                     .map(cosmic::Action::App);
             }
@@ -2259,7 +2263,7 @@ impl Cagents {
                     .map(cosmic::Action::App);
             }
             Action::RemoveDevice => {
-                let Some(name) = self
+                let Some(device) = self
                     .device_ui
                     .editing
                     .clone()
@@ -2270,7 +2274,7 @@ impl Cagents {
                 self.device_ui.busy = true;
                 self.device_ui.notice = None;
                 return cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || remove_saved_device(&name))
+                    let result = tokio::task::spawn_blocking(move || remove_saved_device(&device))
                         .await
                         .unwrap_or_else(|error| Err(error.to_string()));
                     Message::Device(Action::DeviceRemoved(result))
@@ -2308,9 +2312,9 @@ impl Cagents {
                 ] {
                     *value = value.trim().to_owned();
                 }
-                let editing = self.device_ui.editing.is_some();
+                let editing = self.device_ui.editing.clone();
                 if let Some(current) = crate::device::selected()
-                    && !editing
+                    && editing.is_none()
                     && current.name == self.device_ui.config_name
                     && (current.host != self.device_ui.config_host
                         || current.executable != self.device_ui.config_executable)
@@ -2326,10 +2330,9 @@ impl Cagents {
                 self.device_ui.busy = true;
                 return cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        if editing {
-                            crate::device::change(device)
-                        } else {
-                            crate::device::save(device)
+                        match editing {
+                            Some(from) => crate::device::change(&from, device),
+                            None => crate::device::save(device),
                         }
                         .map_err(|error| error.to_string())
                     })
@@ -2343,16 +2346,13 @@ impl Cagents {
                 match result {
                     Ok(()) if self.device_ui.editing.is_some() => {
                         if let Some(current) = crate::device::selected()
-                            && self.device_ui.editing.as_ref() == Some(&current.name)
+                            && current.name == self.device_ui.config_name
                             && (current.host != self.device_ui.config_host
                                 || current.executable != self.device_ui.config_executable)
                         {
                             self.status = Some(TransientNotice::success(
                                 Raised::Asked,
-                                format!(
-                                    "Saved. This window uses {}'s new address once you close it and open it again.",
-                                    current.name
-                                ),
+                                "Saved. This window keeps its connection until you close it and open it again.",
                             ));
                         }
                         return self.saved_devices_changed();
@@ -4137,7 +4137,7 @@ impl Cagents {
         };
         if state.configure
             && state.removing
-            && let Some(name) = &state.editing
+            && let Some(crate::device::Device { name, .. }) = &state.editing
         {
             let mut rows = vec![
                 design::title(format!("Remove {name}?")).into(),
@@ -4169,7 +4169,7 @@ impl Cagents {
             );
         }
         if state.configure {
-            let editing = state.editing.as_deref();
+            let editing = state.editing.as_ref().map(|device| device.name.as_str());
             let missing = state.connection_missing();
             let submit = || {
                 (!state.busy && missing.is_none()).then_some(Message::Device(Action::ConfigSave))
@@ -4183,7 +4183,7 @@ impl Cagents {
                 Some(name) => vec![
                     design::title(format!("Edit {name}")).into(),
                     design::body(format!(
-                        "Change where cagents finds {name}, for example after it got another address. To use another computer instead, remove {name} and connect to that one.",
+                        "Change where cagents finds {name}, for example after it got another address. To use another computer instead, connect to that one under another name.",
                     ))
                     .into(),
                 ],
@@ -4984,28 +4984,32 @@ fn relay_state_detail(state: &crate::device_trust::RelayState) -> Option<String>
     }
 }
 
-/// Ends the link to the saved device `name` and forgets the device. In this
-/// order: a link goes by the device's name, and one left behind would let
-/// agents use whichever computer is given that name next.
-fn remove_saved_device(name: &str) -> Result<(), String> {
+/// Ends the link to the saved `device` and takes it off the list. In this
+/// order: a link goes by the device's name, and one left behind would open the
+/// device to agents again as soon as it is saved again.
+fn remove_saved_device(device: &crate::device::Device) -> Result<(), String> {
     use crate::device_trust::Request;
-    let unlinked = crate::device::DeviceEndpoint::LOCAL
-        .existing_socket_path()
-        .map_err(|error| error.to_string())
-        .and_then(|socket| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            crate::control::ControlClient::connect_before(&socket, deadline)
-                .and_then(|mut client| {
-                    client.device_trust(Request::RemoveLink {
-                        device: name.to_owned(),
-                    })
-                })
-                .map_err(|error| error.to_string())
-        });
-    unlinked.map_err(|error| {
+    let name = &device.name;
+    crate::terminal::connect_ready_daemon_for_explicit_action_at(
+        crate::device::DeviceEndpoint::LOCAL,
+    )
+    .map_err(|error| error.to_string())
+    .and_then(|mut daemon| {
+        daemon
+            .client
+            .device_trust(Request::RemoveLink {
+                device: name.clone(),
+            })
+            .map_err(|error| error.to_string())
+    })
+    .map_err(|error| {
         format!("{name} was not removed, because this computer's background service couldn't end agents' access to it: {error}")
     })?;
-    crate::device::remove(name).map_err(|error| error.to_string())
+    crate::device::remove(device).map_err(|error| {
+        format!(
+            "Agents here can no longer use {name}, but it couldn't be taken off the list: {error}"
+        )
+    })
 }
 
 /// Reads current mail-relay link states from this computer's local daemon

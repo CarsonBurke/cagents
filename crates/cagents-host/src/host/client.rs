@@ -583,7 +583,7 @@ fn serve_connection_inner<R: Into<Answer>>(
             {
                 let detail = device_id.map_or_else(
                     || format!("The daemon did not report the saved device ID {expected}. Check where the SSH alias points and update that daemon before reconnecting."),
-                    |actual| format!("The daemon reported device ID {actual}, but the saved ID is {expected}. Check where its SSH address leads. If it is meant to be another computer now, remove the device and connect to it again."),
+                    |actual| format!("The daemon reported device ID {actual}, but the saved ID is {expected}. Check where the SSH alias points. Use a new device name to connect to a different daemon."),
                 );
                 let error = ProtocolError::new(ProtocolErrorCode::PermissionDenied, detail, false);
                 let _ = push_error(&delivery, &host, envelope.request_id, error);

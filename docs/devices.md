@@ -35,8 +35,9 @@ one, or the location of cagents on it. It stays the same device: cagents refuses
 to connect if another computer answers there. A window that is on the device uses
 the new address once you close it and open it again. **Remove…** on the same page
 takes the device off the list and ends its link, so agents here can no longer use
-it. Nothing on the device changes, and its name is free for another. A device can't
-be removed from a window that is on it.
+it. Nothing on the device changes. Its name stays with that computer, so you can
+connect to it again and find its windows as they were; give another computer
+another name. A device can't be removed from a window that is on it.
 
 The profiles are stored in `devices.json` beside `settings.toml` in the desktop's cagents configuration
 directory (`~/.config/cagents/devices.json` on Linux; the development instance uses

@@ -6763,7 +6763,11 @@ fn a_saved_device_can_be_edited_and_removed() {
     drop(app.update(Message::Device(Action::ConfigHost("me@10.0.0.9".into()))));
     drop(app.update(Message::Device(Action::ConfigSave)));
     assert!(app.device_ui.busy);
-    crate::device::change(device("studio", "me@10.0.0.9")).unwrap();
+    crate::device::change(
+        &device("studio", "me@10.0.0.4"),
+        device("studio", "me@10.0.0.9"),
+    )
+    .unwrap();
     drop(app.update(Message::Device(Action::ConfigSaved(Ok(())))));
     assert!(!app.device_ui.open && !app.device_ui.busy);
     assert_eq!(app.device_ui.host("studio"), Some("me@10.0.0.9"));
@@ -6785,7 +6789,7 @@ fn a_saved_device_can_be_edited_and_removed() {
     )))));
     assert!(app.device_ui.open && !app.device_ui.busy);
     assert_eq!(app.device_ui.notice.as_deref(), Some("no answer"));
-    crate::device::remove("studio").unwrap();
+    crate::device::remove(&device("studio", "me@10.0.0.9")).unwrap();
     drop(app.update(Message::Device(Action::DeviceRemoved(Ok(())))));
     assert!(!app.device_ui.open);
     assert_eq!(app.device_ui.devices, ["local", "here"]);

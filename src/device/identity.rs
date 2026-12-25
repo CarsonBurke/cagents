@@ -35,7 +35,7 @@ impl std::str::FromStr for DeviceId {
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
     #[error(
-        "Device {name:?} reported ID {actual}, but its saved ID is {expected}. Check where its SSH address leads. If it is meant to be another computer now, remove the device and connect to it again."
+        "Device {name:?} reported ID {actual}, but its saved ID is {expected}. Check where its SSH alias points. Use a new device name to connect to a different daemon."
     )]
     Mismatch {
         name: String,
@@ -80,17 +80,6 @@ impl Binding {
 
     pub(super) fn expected(&self) -> Option<DeviceId> {
         self.id.get().copied()
-    }
-
-    /// Whether this is still the identity saved for the device: `false` once
-    /// the device was removed and its name given to one saved anew. A build
-    /// from before identities can drop a saved one, which only counts as
-    /// removed if it is gone from `device-bindings.json` as well.
-    pub(super) fn matches_saved(&self, saved: Option<DeviceId>) -> bool {
-        self.expected().is_none_or(|expected| match saved {
-            Some(saved) => saved == expected,
-            None => !self.mirrored.load(Ordering::Acquire),
-        })
     }
 
     /// The saved device ID, consulting configuration if this process has not

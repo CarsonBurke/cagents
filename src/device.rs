@@ -143,6 +143,9 @@ impl SavedDevice {
 #[derive(Debug, Default)]
 struct DeviceBindings {
     bindings: BTreeMap<String, DeviceId>,
+    /// The computers that removed names were for; see [`remove`]. A version
+    /// from before this keeps it as it is.
+    removed: BTreeMap<String, DeviceId>,
     extra: BTreeMap<String, Box<serde_json::value::RawValue>>,
 }
 
@@ -339,8 +342,11 @@ impl<'de> Deserialize<'de> for SavedDevice {
 impl Serialize for DeviceBindings {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(1 + self.extra.len()))?;
+        let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("bindings", &self.bindings)?;
+        if !self.removed.is_empty() {
+            map.serialize_entry("removed", &self.removed)?;
+        }
         for (key, value) in &self.extra {
             map.serialize_entry(key, value)?;
         }
@@ -400,6 +406,7 @@ impl<'de> Deserialize<'de> for DeviceBindings {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut bindings = None;
+                let mut removed = None;
                 let mut extra = BTreeMap::new();
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "bindings" {
@@ -407,12 +414,18 @@ impl<'de> Deserialize<'de> for DeviceBindings {
                             return Err(serde::de::Error::duplicate_field("bindings"));
                         }
                         bindings = Some(map.next_value::<UniqueBindings>()?.0);
+                    } else if key == "removed" {
+                        if removed.is_some() {
+                            return Err(serde::de::Error::duplicate_field("removed"));
+                        }
+                        removed = Some(map.next_value::<UniqueBindings>()?.0);
                     } else {
                         extra.insert(key, map.next_value()?);
                     }
                 }
                 Ok(DeviceBindings {
                     bindings: bindings.unwrap_or_default(),
+                    removed: removed.unwrap_or_default(),
                     extra,
                 })
             }
@@ -570,9 +583,8 @@ impl DeviceRegistry {
     /// The endpoint of the saved device `name`, connecting it to this process
     /// if it is not already. Its first handshake binds or verifies the
     /// profile's device ID, as the primary's does. Starting no bridge, this
-    /// reads only the profile. One connected before its profile was changed,
-    /// or removed and saved again, is connected anew, except the primary,
-    /// which the process stays with.
+    /// reads only the profile. One connected before its profile was changed
+    /// is connected anew, except the primary, which the process stays with.
     pub fn connect_saved(&self, name: &str) -> io::Result<DeviceEndpoint> {
         self.connect_saved_from(configuration_path()?, name)
     }
@@ -588,12 +600,7 @@ impl DeviceRegistry {
             let changed = !primary
                 && read_devices(&configuration).is_ok_and(|devices| {
                     devices.iter().any(|saved| {
-                        saved.device.name == name
-                            && !(saved.connects_with(&context.device)
-                                && context
-                                    .binding
-                                    .as_ref()
-                                    .is_none_or(|binding| binding.matches_saved(saved.device_id)))
+                        saved.device.name == name && !saved.connects_with(&context.device)
                     })
                 });
             if !changed {
@@ -1360,6 +1367,8 @@ pub fn saved_name(id: DeviceId) -> Option<String> {
 
 /// The reader refuses a larger registry, so the writer must never produce one.
 const MAX_DEVICES: usize = 64;
+/// How many removed names are kept for the computers they were for.
+const MAX_REMOVED: usize = 256;
 const MAX_CONFIGURATION_BYTES: usize = 64 * 1024;
 
 struct LoadedConfiguration {
@@ -1502,6 +1511,9 @@ fn read_configuration(path: &Path) -> io::Result<LoadedConfiguration> {
             }
             (None, Some(in_bindings)) => {
                 saved.device_id = Some(in_bindings);
+            }
+            (None, None) => {
+                saved.device_id = bindings.removed.get(&saved.device.name).copied();
             }
             _ => {}
         }
@@ -3151,18 +3163,19 @@ pub fn save(device: Device) -> io::Result<()> {
     save_to_path(&configuration_path()?, device)
 }
 
-/// Changes how the saved device of `device`'s name is reached. A window that is
-/// on the device keeps its connection; others use the new address the next time
-/// they connect.
-pub fn change(device: Device) -> io::Result<()> {
-    change_at_path(&configuration_path()?, device)
+/// Changes how a saved device is reached, unless it is no longer `from`. A
+/// window that is on the device keeps its connection; others use the new
+/// address the next time they connect.
+pub fn change(from: &Device, to: Device) -> io::Result<()> {
+    change_at_path(&configuration_path()?, from, to)
 }
 
-/// Forgets the saved device `name`, its identity with it, so that the name
-/// can be given to another. Nothing happens if it isn't saved. End its link
-/// first: a link goes by the name.
-pub fn remove(name: &str) -> io::Result<()> {
-    remove_at_path(&configuration_path()?, name)
+/// Takes `device` off the saved devices, unless it was changed since. Nothing
+/// happens if its name isn't saved. The name stays with the computer it was
+/// for: windows keep what they had open under it, which must not be put on
+/// another. End the device's link first, which goes by the name too.
+pub fn remove(device: &Device) -> io::Result<()> {
+    remove_at_path(&configuration_path()?, device)
 }
 
 // Profiles can be read through a symlink. Writers must lock the file they
@@ -3193,8 +3206,14 @@ fn synced_bindings(config: &LoadedConfiguration) -> DeviceBindings {
             bindings.insert(saved.device.name.clone(), id);
         }
     }
+    let mut removed = config.bindings.removed.clone();
+    removed.retain(|name, _| !bindings.contains_key(name));
+    while removed.len() > MAX_REMOVED {
+        removed.pop_first();
+    }
     DeviceBindings {
         bindings,
+        removed,
         extra: config.bindings.extra.clone(),
     }
 }
@@ -3233,7 +3252,9 @@ fn encode_bindings_within_limit(bindings: &DeviceBindings) -> io::Result<Vec<u8>
 
 fn pending_bindings_bytes(config: &LoadedConfiguration) -> io::Result<Option<Vec<u8>>> {
     let next_bindings = synced_bindings(config);
-    if next_bindings.bindings == config.bindings.bindings {
+    if next_bindings.bindings == config.bindings.bindings
+        && next_bindings.removed == config.bindings.removed
+    {
         return Ok(None);
     }
     encode_bindings_within_limit(&next_bindings).map(Some)
@@ -3340,11 +3361,16 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
     write_configuration(path, &mut config)
 }
 
-/// Gives the saved device of `device`'s name another address or location.
-/// It keeps its identity, so a daemon found there that isn't that device's
-/// is refused.
-fn change_at_path(path: &Path, device: Device) -> io::Result<()> {
-    validate(&device)?;
+fn changed_since(name: &str) -> io::Error {
+    io::Error::other(format!(
+        "{name} was changed or removed in another window. Close this and open it again."
+    ))
+}
+
+/// Gives the saved device `from` another address or location. It keeps its
+/// identity, so a daemon found there that isn't that device's is refused.
+fn change_at_path(path: &Path, from: &Device, to: Device) -> io::Result<()> {
+    validate(&to)?;
     let target = configuration_target(path)?;
     let path = target.as_path();
     let _lock = lock_configuration(path)?;
@@ -3353,38 +3379,40 @@ fn change_at_path(path: &Path, device: Device) -> io::Result<()> {
         .document
         .devices
         .iter_mut()
-        .find(|saved| saved.device.name == device.name)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{} is no longer saved here.", device.name),
-            )
-        })?;
+        .find(|saved| saved.device == *from && from.name == to.name)
+        .ok_or_else(|| changed_since(&from.name))?;
     if let Some(kind) = saved.other_carrier() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
-                "{} connects over {kind}, which this version of cagents can't change.",
-                device.name
+                "{} connects over {kind}, which this version of cagents can't change. Update cagents on this computer first.",
+                from.name
             ),
         ));
     }
-    saved.device = device;
+    saved.device = to;
     write_configuration(path, &mut config)
 }
 
-fn remove_at_path(path: &Path, name: &str) -> io::Result<()> {
+fn remove_at_path(path: &Path, device: &Device) -> io::Result<()> {
     let target = configuration_target(path)?;
     let path = target.as_path();
     let _lock = lock_configuration(path)?;
     let mut config = read_configuration(path)?;
-    let before = config.document.devices.len();
-    config
+    let Some(index) = config
         .document
         .devices
-        .retain(|saved| saved.device.name != name);
-    if config.document.devices.len() == before {
+        .iter()
+        .position(|saved| saved.device.name == device.name)
+    else {
         return Ok(());
+    };
+    if config.document.devices[index].device != *device {
+        return Err(changed_since(&device.name));
+    }
+    let removed = config.document.devices.remove(index);
+    if let Some(id) = removed.device_id {
+        config.bindings.removed.insert(removed.device.name, id);
     }
     write_configuration(path, &mut config)
 }
@@ -3458,6 +3486,7 @@ fn write_devices(path: &Path, devices: Vec<SavedDevice>) -> io::Result<()> {
     if !bindings.is_empty() {
         let binding_bytes = encode_bindings_within_limit(&DeviceBindings {
             bindings,
+            removed: BTreeMap::new(),
             extra: BTreeMap::new(),
         })?;
         write_atomic(
