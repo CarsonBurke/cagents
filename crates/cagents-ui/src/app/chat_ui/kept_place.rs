@@ -459,10 +459,10 @@ impl Runtime {
         }
     }
 
-    /// Says that the reader isn't where they were. A refusal of something they
-    /// tried themselves comes first.
+    /// Says that the reader isn't where they were. Anything the composer says
+    /// already comes first.
     fn say_kept_place_is_gone(&mut self) {
-        if self.selected_subagent.is_none() && self.attempt_note().is_none() {
+        if self.selected_subagent.is_none() && self.composer_note().is_none() {
             self.note_attempt(NOT_FOUND);
         }
     }
@@ -1165,6 +1165,19 @@ mod tests {
         step(&mut app, target, answer(None, Earlier::None));
         assert!(!keeps(&app, card));
         assert_eq!(note(&app, card), Some("The file is too large."));
+    }
+
+    #[test]
+    fn a_place_that_is_gone_leaves_the_warning_of_a_draft_that_may_have_arrived() {
+        let (mut app, card, target, _handle) = reconnected();
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text("push it"));
+        runtime.note_may_have_arrived(true);
+        let warning = note(&app, card).map(str::to_owned);
+        assert!(warning.is_some());
+        step(&mut app, target, answer(None, Earlier::None));
+        assert!(!keeps(&app, card));
+        assert_eq!(note(&app, card), warning.as_deref());
     }
 
     /// Earlier messages that arrived before the window moved put other items
