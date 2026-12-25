@@ -143,10 +143,19 @@ would have started such a daemon shows that error instead. An update keeps the
 claim for its successor without handing over another descriptor: the updater
 holds the outgoing daemon's lease, and the successor inherits it. A daemon that
 can't take the claim for any other reason, such as a read-only data directory,
-starts without it and logs a warning. A window
-claims its own saved window the same way, so a window in another session cannot
-open it twice; a new window there takes the next free one. Closed fresh device
-windows can be [archived during offline maintenance](persistence.md#retiring-closed-device-windows).
+starts without it and logs a warning.
+
+A claim that can't be read refuses every start, because nothing then says
+whether another daemon, update or maintenance has the data. The error names the
+file. Moving it aside frees the data, so do that only when none of them runs on
+any computer that shares the data directory. A claim is rewritten in place, in
+one write that keeps the file's length, and synced. That makes a record cut
+short unlikely, though a power failure can still tear the write.
+
+A window claims its own saved window the same way, so a window in another
+session cannot open it twice; a new window there takes the next free one.
+Closed fresh device windows can be [archived during offline
+maintenance](persistence.md#retiring-closed-device-windows).
 
 Each window holds an exclusive slot lease and its own session database, and a
 shared compatibility fence excludes older single-window UIs. Startup rejects an

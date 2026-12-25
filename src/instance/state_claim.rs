@@ -61,6 +61,9 @@ const FORMAT: u64 = 1;
 // The runtime path appears in both `guard` and `runtime`. Budget for
 // two full Linux PATH_MAX values with JSON escaping, plus the header.
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
+/// Room for a record with ordinary paths, so that most replace each other
+/// without changing the file's length.
+const RECORD_ROOM: usize = 2048;
 const POLL: Duration = Duration::from_millis(20);
 /// How long a claimant watches the runtime lock a claim records before it
 /// takes over from another runtime directory: many times the interval at
@@ -94,6 +97,8 @@ pub struct StateInUse {
     runtime: Option<PathBuf>,
     foreign_host: Option<String>,
     unreadable: bool,
+    /// The claim file that can't be read, when that is what is wrong.
+    claim: Option<PathBuf>,
     storage_unavailable: bool,
     disk_full: bool,
 }
@@ -138,9 +143,22 @@ impl std::fmt::Display for StateInUse {
             return formatter.write_str(crate::terminal_ipc::DISK_FULL);
         }
         if self.unreadable {
+            let Some(claim) = &self.claim else {
+                return write!(
+                    formatter,
+                    "The ownership record for {resource} is unreadable. cagents could not verify that the saved data is free."
+                );
+            };
+            // Only a person can tell that nobody uses the data. Without the
+            // file, a claimant finds it free.
             return write!(
                 formatter,
-                "The ownership record for {resource} is unreadable. cagents could not verify that the saved data is free."
+                "The ownership record for {resource} is unreadable: {}. cagents could not verify \
+                 that the saved data is free, so it stopped here and deleted nothing. Move that \
+                 file somewhere else, without deleting it, only when no cagents window, background \
+                 service, update or maintenance is running on any computer that shares its folder. \
+                 Then open cagents again.",
+                claim.display()
             );
         }
         if let Some(host) = &self.foreign_host {
@@ -427,17 +445,17 @@ fn verified_unreadable(path: &Path) -> io::Result<Option<StateInUse>> {
     let file = match open_claim(path, false) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Ok(Some(unreadable(Claimant::Daemon))),
+        Err(_) => return Ok(Some(unreadable_claim(Claimant::Daemon, path))),
     };
     let lock = match owned_file_lock(file, libc::LOCK_SH | libc::LOCK_NB) {
         Ok(lock) => lock,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-        Err(_) => return Ok(Some(unreadable(Claimant::Daemon))),
+        Err(_) => return Ok(Some(unreadable_claim(Claimant::Daemon, path))),
     };
     match same_named_claim(path, &lock) {
         Ok(false) => Ok(None),
         Ok(true) if read(&lock).is_ok() => Ok(None),
-        _ => Ok(Some(unreadable(Claimant::Daemon))),
+        _ => Ok(Some(unreadable_claim(Claimant::Daemon, path))),
     }
 }
 
@@ -445,6 +463,13 @@ fn unreadable(claimant: Claimant) -> StateInUse {
     let mut reason = refusal(claimant, None, false);
     reason.unreadable = true;
     reason
+}
+
+fn unreadable_claim(claimant: Claimant, path: &Path) -> StateInUse {
+    StateInUse {
+        claim: Some(path.to_owned()),
+        ..unreadable(claimant)
+    }
 }
 
 fn storage_unavailable(claimant: Claimant, cause: &io::Error) -> io::Error {
@@ -531,11 +556,11 @@ fn create_claim(path: &Path, ours: &Record) -> io::Result<OwnedLock> {
     let directory = path
         .parent()
         .ok_or_else(|| io::Error::other("claim has no directory"))?;
-    let mut candidate = tempfile::NamedTempFile::new_in(directory)?;
+    let candidate = tempfile::NamedTempFile::new_in(directory)?;
     candidate
         .as_file()
         .set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
-    write(candidate.as_file_mut(), ours)?;
+    write(candidate.as_file(), ours)?;
     let lock = owned_file_lock(
         candidate.as_file().try_clone()?,
         libc::LOCK_EX | libc::LOCK_NB,
@@ -566,7 +591,7 @@ fn acquire_with(
     publish_owner: impl FnOnce(&mut File, Record, &[u8]) -> io::Result<()>,
 ) -> io::Result<StateClaim> {
     let started = std::time::Instant::now();
-    let unreadable = || io::Error::other(unreadable(claimant));
+    let unreadable = || io::Error::other(unreadable_claim(claimant, path));
     loop {
         let file = match open_claim(path, true) {
             Ok(file) => file,
@@ -698,6 +723,7 @@ fn refusal(claimant: Claimant, record: Option<&Record>, foreign: bool) -> StateI
                 .unwrap_or_else(|| "another machine".to_owned())
         }),
         unreadable: false,
+        claim: None,
         storage_unavailable: false,
         disk_full: false,
     }
@@ -775,7 +801,12 @@ fn decode_record(bytes: &[u8]) -> io::Result<Record> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid saved-data claim");
     // Future formats can add fields while retaining this ownership header.
     // Its guard still fences this data during an update or store maintenance.
-    let record: Record = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    // Zeros can follow a record that a power cut stopped from being lengthened.
+    let end = bytes
+        .iter()
+        .rposition(|&byte| byte != 0)
+        .map_or(0, |last| last + 1);
+    let record: Record = serde_json::from_slice(&bytes[..end]).map_err(|_| invalid())?;
     if !record.guard.is_absolute() || record.guard.parent() != Some(&record.runtime) {
         return Err(invalid());
     }
@@ -792,16 +823,45 @@ fn read_path(path: &Path) -> io::Result<Option<Record>> {
 
 /// Only the claim's holder writes. Readers recheck unreadable bytes under
 /// the same lock, and will never treat an interrupted write as free state.
-fn write(file: &mut File, record: &Record) -> io::Result<()> {
-    let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
+///
+/// A record cut short refuses every later start, so one replaces another in
+/// place with a single write that keeps the file's length. Blanks fill it,
+/// which the readers of every version skip. That leaves no moment at which the
+/// file is short, but a power cut can still tear the write itself.
+fn write(file: &File, record: &Record) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
     if bytes.len() as u64 > MAX_RECORD_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "saved-data claim exceeds its record size limit",
         ));
     }
+    let needed = bytes.len();
+    // A longer file is unreadable, so its claimant was refused before this.
+    let present = file.metadata()?.len().min(MAX_RECORD_BYTES) as usize;
+    bytes.resize(needed.max(RECORD_ROOM).max(present), b' ');
+    if present > 0 && present < bytes.len() {
+        // Make room first, which leaves the present record readable.
+        let room = vec![b' '; bytes.len() - present];
+        match file.write_all_at(&room, present as u64) {
+            Ok(()) => sync(file),
+            // A full disk may still take a record that needs no room.
+            Err(error) => {
+                tracing::debug!(%error, "could not make room in the saved-data claim");
+                bytes.truncate(needed.max(present));
+            }
+        }
+    }
     file.write_all_at(&bytes, 0)?;
-    file.set_len(bytes.len() as u64)
+    sync(file);
+    Ok(())
+}
+
+/// The record is written either way, and every process here reads it.
+fn sync(file: &File) {
+    if let Err(error) = file.sync_data() {
+        tracing::debug!(%error, "could not sync the saved-data claim");
+    }
 }
 
 #[cfg(test)]
@@ -1090,6 +1150,159 @@ mod tests {
         ));
         assert!(refused.to_string().contains("unreadable"), "{refused}");
         assert_eq!(fs::read(&path).unwrap(), b"{future format");
+    }
+
+    fn claim_fixture() -> (tempfile::TempDir, PathBuf, Runtime) {
+        let claims = tempfile::tempdir().unwrap();
+        prepare_claim_directory(claims.path(), Claimant::Daemon).unwrap();
+        let path = claims.path().join(DAEMON_CLAIM);
+        (claims, path, Runtime::new())
+    }
+
+    #[test]
+    fn a_claim_cut_short_refuses_in_words_a_person_can_follow_until_it_is_moved() {
+        let (claims, path, runtime) = claim_fixture();
+        let _held = runtime.hold();
+        let claim = || claim_daemon_state_in(claims.path(), &runtime.lock, None, Claimant::Daemon);
+        drop(claim().unwrap());
+        let whole = fs::read(&path).unwrap();
+        let end = whole.iter().rposition(|&byte| byte == b'}').unwrap() + 1;
+        let value = whole
+            .windows(6)
+            .position(|bytes| bytes == b"\"guard")
+            .unwrap()
+            + 12;
+        for length in [0, 1, 8, value, end - 1] {
+            fs::write(&path, &whole[..length]).unwrap();
+            let refused = refusal_of(claim());
+            assert!(!refused.served_elsewhere() && refused.can_try_another_slot());
+            let words = refused.to_string();
+            for expected in [
+                path.to_str().unwrap(),
+                "unreadable",
+                "deleted nothing",
+                "without deleting it",
+                "on any computer that shares its folder",
+            ] {
+                assert!(words.contains(expected), "{length}: {words}");
+            }
+            assert_eq!(
+                served_elsewhere(&path, &runtime.lock).unwrap(),
+                Some(refused),
+                "a launcher says the same as the daemon"
+            );
+            assert_eq!(fs::read(&path).unwrap(), whole[..length]);
+        }
+
+        fs::rename(&path, claims.path().join("moved aside")).unwrap();
+        drop(claim().unwrap());
+        assert!(read_path(&path).unwrap().is_some());
+
+        // Only the blanks after a record can go missing without harm, and a
+        // power cut can leave zeros where they were being added.
+        for length in [end, end + 1, whole.len() - 1] {
+            fs::write(&path, &whole[..length]).unwrap();
+            assert!(read_path(&path).unwrap().is_some());
+            drop(claim().unwrap());
+            assert_eq!(fs::metadata(&path).unwrap().len(), RECORD_ROOM as u64);
+        }
+        let mut zeros = whole[..end].to_vec();
+        zeros.resize(RECORD_ROOM, 0);
+        fs::write(&path, zeros).unwrap();
+        drop(claim().unwrap());
+        fs::write(&path, [0; RECORD_ROOM]).unwrap();
+        refusal_of(claim());
+    }
+
+    #[test]
+    fn records_replace_each_other_without_shortening_the_file_or_leaving_old_bytes() {
+        let (_claims, path, runtime) = claim_fixture();
+        let mut record = record(&runtime.lock, None).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let mut last = 0;
+        for (name, length) in [
+            (10, RECORD_ROOM),
+            (900, RECORD_ROOM),
+            (RECORD_ROOM, 0),
+            (4 * RECORD_ROOM, 0),
+            (10, 0),
+        ] {
+            record.host_session = Some("s".repeat(name));
+            write(&file, &record).unwrap();
+            assert_eq!(read(&file).unwrap(), record);
+            let bytes = fs::read(&path).unwrap();
+            let needed = serde_json::to_vec(&record).unwrap().len();
+            assert!(bytes[needed..].iter().all(|&byte| byte == b' '), "{name}");
+            assert!(bytes.len() >= last);
+            assert!(length == 0 || bytes.len() == length, "{name}");
+            last = bytes.len();
+        }
+    }
+
+    /// The record of version 0.2.19, and how it wrote one.
+    #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+    struct Record0219 {
+        format: u64,
+        guard: PathBuf,
+        runtime: PathBuf,
+        pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hostname: Option<String>,
+    }
+
+    impl Record0219 {
+        fn read(path: &Path) -> Self {
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+        }
+
+        fn write(&self, path: &Path) {
+            let file = OpenOptions::new().write(true).open(path).unwrap();
+            let bytes = serde_json::to_vec(self).unwrap();
+            file.write_all_at(&bytes, 0).unwrap();
+            file.set_len(bytes.len() as u64).unwrap();
+        }
+    }
+
+    #[test]
+    fn version_0_2_19_and_this_one_read_and_replace_each_others_claims() {
+        let (claims, path, runtime) = claim_fixture();
+        let _held = runtime.hold();
+        let claim = || {
+            claim_daemon_state_in(
+                claims.path(),
+                &runtime.lock,
+                Some("session"),
+                Claimant::Daemon,
+            )
+        };
+        drop(claim().unwrap());
+        assert_eq!(fs::metadata(&path).unwrap().len(), RECORD_ROOM as u64);
+        let mut old = Record0219::read(&path);
+        assert_eq!(old.guard, canonical_guard(&runtime.lock));
+        assert_eq!(old.pid, process::id());
+        assert_eq!(old.host_session.as_deref(), Some("session"));
+        assert_eq!(old.boot, local_boot());
+        assert_eq!(old.hostname, crate::mobile::host_name());
+
+        old.host_session = Some("older".into());
+        old.write(&path);
+        assert!(fs::metadata(&path).unwrap().len() < RECORD_ROOM as u64);
+        let read = read_path(&path).unwrap().unwrap();
+        assert_eq!(read.host_session.as_deref(), Some("older"));
+        drop(claim().unwrap());
+        assert_eq!(
+            Record0219::read(&path).host_session.as_deref(),
+            Some("session")
+        );
     }
 
     #[test]
