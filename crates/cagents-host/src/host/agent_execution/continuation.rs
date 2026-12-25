@@ -3461,6 +3461,37 @@ pub(super) fn owe_chosen_mode(
     owed_modes::owe(host, &conversation, Some(&mode))
 }
 
+/// Owes each Codex conversation whose server ended by itself the permission
+/// mode it last had. The next daemon opens it again without naming one.
+pub(in crate::host) fn owe_ended_modes(
+    host: &SharedHost,
+    chats: &[(chat::Session, runtime::Handle, uuid::Uuid)],
+) {
+    let modes = host.services().owed_modes();
+    let mut noted = false;
+    for (session, handle, _) in chats {
+        if session.launch.provider != crate::agent::Provider::Codex
+            || !session.owns_codex_listener()
+            || !handle.is_completed()
+            || handle.provider_parked()
+            || handle.failure().is_none()
+        {
+            continue;
+        }
+        if let Some(conversation) = handle.confirmed_session_id()
+            && let Some(mode) = handle.permission_mode()
+            // One it is still owed came first, and it never had that.
+            && modes.get(&conversation).is_none()
+        {
+            modes.note(&conversation, Some(&mode));
+            noted = true;
+        }
+    }
+    if noted && let Err(error) = owed_modes::save(host) {
+        tracing::warn!(%error, "cannot save the permission modes of chats whose provider ended");
+    }
+}
+
 /// The computer ends this daemon and the agents with it, as when it shuts
 /// down. Their runs go on once a daemon serves again.
 pub(in crate::host) fn cut_off_at_exit(host: &SharedHost) {
