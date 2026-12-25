@@ -749,6 +749,83 @@ exec /usr/bin/git "$@"
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn a_missing_worktree_folder_is_named_with_what_to_do_about_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repository, y, _, oid) = registration_fixture(directory.path());
+        fs::remove_dir_all(&y).unwrap();
+        let delete = || {
+            delete_branch_checked_at(
+                &repository,
+                "topic",
+                true,
+                Some(&oid),
+                &CancellationToken::new(),
+            )
+        };
+        let error = delete().unwrap_err().to_string();
+        assert!(error.contains(y.to_str().unwrap()), "{error}");
+        assert!(error.contains("git worktree prune"), "{error}");
+        assert_eq!(git(&repository, &["rev-parse", "refs/heads/topic"]), oid);
+
+        git(&repository, &["worktree", "prune"]);
+        delete().unwrap();
+        assert!(git(&repository, &["branch", "--list", "topic"]).is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_registered_head_guard_starts_no_more_commands_for_more_worktrees() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repository, y, _, _) = registration_fixture(directory.path());
+        let guard = |name: &str| {
+            let cancel = CancellationToken::new();
+            let service = crate::repository::RepositoryService::system("git");
+            let mut heads =
+                registered_heads::RegisteredHeads::capture(&service, &repository, &cancel).unwrap();
+            heads.acquire().unwrap();
+            let proof = directory.path().join(name);
+            fs::create_dir(&proof).unwrap();
+            let script = heads.write_proof(&proof).unwrap();
+            (heads, script)
+        };
+        let passes = |script: &Path| Command::new(script).status().unwrap().success();
+        let commands = |script: &Path| {
+            let script = fs::read_to_string(script).unwrap();
+            script.matches("/bin/").count()
+        };
+
+        let (heads, script) = guard("two");
+        assert!(passes(&script));
+        assert!(passes(&script), "it runs twice for one deletion");
+        let two = commands(&script);
+        // It still notices a HEAD that changed, or that became a link.
+        let head =
+            std::path::PathBuf::from(git(&y, &["rev-parse", "--absolute-git-dir"])).join("HEAD");
+        let original = fs::read(&head).unwrap();
+        fs::write(&head, "ref: refs/heads/topic\n").unwrap();
+        assert!(!passes(&script));
+        fs::write(&head, &original).unwrap();
+        assert!(passes(&script));
+        let elsewhere = directory.path().join("HEAD");
+        fs::rename(&head, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &head).unwrap();
+        assert!(!passes(&script));
+        fs::remove_file(&head).unwrap();
+        fs::rename(&elsewhere, &head).unwrap();
+        drop(heads);
+
+        let third = directory.path().join("third");
+        git(
+            &repository,
+            &["worktree", "add", "-qb", "third", third.to_str().unwrap()],
+        );
+        let (_heads, script) = guard("three");
+        assert!(passes(&script));
+        assert_eq!(commands(&script), two);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn registered_head_fences_recheck_at_native_transaction_and_policy_boundary() {
         use std::{
             os::unix::fs::PermissionsExt,
