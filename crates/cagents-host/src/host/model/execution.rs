@@ -12,7 +12,7 @@ pub(super) use admission::{limit_reached, rehome_automation_agent};
 pub(in crate::host) use limits::{Cause, CutRun, HeldRun};
 
 use super::super::chat::{CodexListenerRoots, replays};
-use super::{Registry, repository_key};
+use super::{Registry, native_actor_retirement::names_unknown_provider, repository_key};
 use crate::{
     account::{AccountId, routing::Hold},
     agent::Provider,
@@ -1029,6 +1029,7 @@ impl Registry {
     }
     /// Target directories of durable agent work that is running, or accepted
     /// and yet to launch. Removing one would pull it out from under that work.
+    #[cfg(test)]
     pub(crate) fn active_agent_directories(&self) -> Result<Vec<std::path::PathBuf>, String> {
         Ok(self
             .active_agents()?
@@ -1036,8 +1037,9 @@ impl Registry {
             .map(|agent| agent.spec.target.directory)
             .collect())
     }
-    /// The agents [`Self::active_agent_directories`] is about, among them the
-    /// ones a daemon stop ended, whose conversations can still resume.
+    /// Durable agent work that is running, or accepted and yet to launch,
+    /// among them the ones a daemon stop ended, whose conversations can still
+    /// resume.
     pub(crate) fn active_agents(&self) -> Result<Vec<Agent>, String> {
         let mut query = self
             .db
@@ -1943,7 +1945,11 @@ impl Registry {
                         "Historical cleanup ownership census exceeds its metadata bound".into(),
                     );
                 }
-                let entry: super::NativeActorOwnership = decode(&encoded)?;
+                let entry: super::NativeActorOwnership = match decode(&encoded) {
+                    Ok(entry) => entry,
+                    Err(_) if names_unknown_provider(&encoded) => continue,
+                    Err(error) => return Err(error),
+                };
                 if entry.actor().is_nil() || entry.actor().to_string() != actor {
                     return Err("Historical cleanup census key changed its actor identity".into());
                 }

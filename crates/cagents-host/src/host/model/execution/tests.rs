@@ -883,7 +883,8 @@ pub(super) fn source() -> HostedSession {
 fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_authority() {
     use crate::daemon::holder_registry::{Kind, Process, Record};
     use crate::workspace_model::views::{Pane, Scope};
-    for case in 0..13 {
+    for case in 0..14 {
+        let archives = matches!(case, 0 | 8 | 11 | 13);
         let (mut registry, directory, request) = fixture();
         let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
         let emptied = super::super::views::EmptiedView::plant(&mut registry);
@@ -949,7 +950,7 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
             root: Process { pid: 43, start: 2 },
         };
         let mut pending = current.clone();
-        if case >= 11 {
+        if matches!(case, 11 | 12) {
             pending.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
         }
         registry
@@ -1002,7 +1003,7 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
                 )
                 .unwrap();
         }
-        if case == 8 || case >= 11 {
+        if matches!(case, 8 | 11 | 12) {
             registry
                 .fresh_agent_authority(&HostedSession::Chat(pending.clone()))
                 .unwrap();
@@ -1026,6 +1027,30 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
                 .execute(
                     "UPDATE native_actor_ownerships SET actor=?1 WHERE actor=?2",
                     params![uuid::Uuid::new_v4().to_string(), other_actor.to_string()],
+                )
+                .unwrap();
+        }
+        if case == 13 {
+            let mut later = owner.clone();
+            later.terminal = crate::model::TerminalId::new();
+            let mut later_source = current.clone();
+            later_source.id = later.terminal;
+            let later_actor = uuid::Uuid::new_v4();
+            registry
+                .register_pending_native_actor_ownership(
+                    later_actor,
+                    &later,
+                    &later_source,
+                    Err("unit fixture has no account authority"),
+                )
+                .unwrap();
+            registry
+                .db
+                .execute(
+                    r#"UPDATE native_actor_ownerships
+                       SET ownership=replace(ownership,'"provider":"Claude"','"provider":"Later"')
+                       WHERE actor=?1"#,
+                    [later_actor.to_string()],
                 )
                 .unwrap();
         }
@@ -1065,12 +1090,12 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
             ),
             _ => assert_eq!(
                 result.unwrap_or_else(|error| panic!("case {case}: {error}")),
-                case == 0 || case == 8 || case == 11,
+                archives,
                 "case {case}"
             ),
         }
         let mut expected = before.clone();
-        expected.closed = case == 0 || case == 8 || case == 11;
+        expected.closed = archives;
         assert_eq!(
             registry.agent(accepted.agent.id).unwrap(),
             expected,
@@ -1081,7 +1106,11 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
             registry
                 .retained_agent_authority_source(current.id)
                 .unwrap(),
-            if case == 0 { None } else { authority }
+            if matches!(case, 0 | 13) {
+                None
+            } else {
+                authority
+            }
         );
         assert_eq!(
             registry.native_actor_ownership(actor).unwrap().as_ref(),
