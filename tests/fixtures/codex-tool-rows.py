@@ -50,6 +50,9 @@ instead of the usual pause, so a slow capture still finds it running.
 CODEX_HOME/fixture-turn-start-delay may hold seconds, up to 30, to hold each
 turn/start response and the turn's notifications, so a prompt can be seen
 accepted before its turn has begun. A steer of the active turn is accepted.
+While CODEX_HOME/fixture-hold-thread-resume is present, and for at most 30
+seconds, a server reads each thread/resume, appends its thread to that file and
+leaves it unanswered, as Codex does while it reads a long conversation.
 With CODEX_HOME/fixture-adopted-idle present, the first attachment sees an
 active turn in history. The server then reports idle without a turn receipt.
 With CODEX_HOME/fixture-user-items present, each prompt and steer is reported
@@ -76,6 +79,7 @@ agent mid-task, such as a test run still going.
 CODEX_HOME/fixture-permissions.json may hold the "approvalPolicy" and
 "sandbox" a started or resumed thread reports, such as on-request with
 {"type": "dangerFullAccess"}, instead of on-request in a read-only sandbox.
+A choice made since with thread/settings/update is reported instead of either.
 Optional "tokenUsage" publishes the turn's prompt and context counts in the
 app-server's thread/tokenUsage/updated notification.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
@@ -477,6 +481,8 @@ class Scenario:
         self.prompts = {}
         self.model = "fixture-mini"
         self.reasoning = None
+        # The approval policy and sandbox chosen for the thread, once any is.
+        self.permissions = {}
         self.name = "Offline tool rows"
         self.never_confirm_interrupt = os.environ.get("CAGENTS_TOOL_ROWS_NEVER_CONFIRM_INTERRUPT") == "1"
         self.never_confirm_close = os.environ.get("CAGENTS_TOOL_ROWS_NEVER_CONFIRM_CLOSE") == "1"
@@ -510,6 +516,7 @@ class Scenario:
                                   "latest": self.latest, "child_latest": self.child_latest,
                                   "child_turns": self.child_turns, "earlier": self.earlier,
                                   "model": self.model, "reasoning": self.reasoning,
+                                  "permissions": self.permissions,
                                   "goal": self.goal, "goal_turns": self.goal_turns,
                                   "interrupting": sorted(self.interrupting)})
 
@@ -529,6 +536,7 @@ class Scenario:
         self.earlier = copy.deepcopy(state.get("earlier", []))
         self.model = state.get("model", "fixture-mini")
         self.reasoning = state.get("reasoning")
+        self.permissions = copy.deepcopy(state.get("permissions", {}))
         self.goal = copy.deepcopy(state.get("goal"))
         self.goal_turns, self.goal_turn = state.get("goal_turns", 0), None
         self.interrupting = set(map(tuple, state.get("interrupting", ())))
@@ -1054,6 +1062,7 @@ class Scenario:
                 self.model = params.get("model") or self.config(codex_home).get("model") \
                     or default["model"]
                 self.reasoning = params.get("config", {}).get("model_reasoning_effort")
+                self.permissions = {}
             result = {"thread": self.metadata(thread), "model": self.model,
                       "reasoningEffort": self.reasoning,
                       "approvalPolicy": "on-request", "sandbox": {"type": "readOnly"},
@@ -1070,6 +1079,7 @@ class Scenario:
                 chosen = json.loads(permissions.read_text())
                 result["approvalPolicy"] = chosen["approvalPolicy"]
                 result["sandbox"] = chosen["sandbox"]
+            result.update(copy.deepcopy(self.permissions))
             resume_audit = Path(codex_home) / "fixture-resume-audit"
             if method == "thread/resume" and resume_audit.is_file():
                 with open_fixture_write("CODEX_HOME", resume_audit, "a") as audit:
@@ -1085,6 +1095,15 @@ class Scenario:
         elif method == "thread/settings/update" and params.keys() == {"threadId", "model", "effort"}:
             self.model, self.reasoning = params["model"], params["effort"]
             result = {}
+        elif method == "thread/settings/update" \
+                and params.keys() == {"threadId", "approvalPolicy", "sandboxPolicy"}:
+            self.permissions = {"approvalPolicy": params["approvalPolicy"],
+                                "sandbox": params["sandboxPolicy"]}
+            result = {}
+            after = [{"method": "thread/settings/updated", "params": {
+                "threadId": params["threadId"], "threadSettings": {
+                    "approvalPolicy": params["approvalPolicy"], "sandboxPolicy": params["sandboxPolicy"],
+                    "model": self.model, "effort": self.reasoning}}}]
         elif method == "thread/goal/get" and idle_goal.is_file():
             if params.get("threadId") != self.thread:
                 return [{"id": identifier, "error": {"code": -32602, "message": "Unknown fixture thread"}}]
@@ -1419,6 +1438,18 @@ def crash(ending):
     os._exit(ending["status"])
 
 
+def hold_resume(request, codex_home):
+    """Leave a thread/resume unanswered while its home holds them."""
+    held = Path(codex_home) / "fixture-hold-thread-resume"
+    if request.get("method") != "thread/resume" or not held.is_file():
+        return
+    with open_fixture_write("CODEX_HOME", held, "a") as receipt:
+        receipt.write(request["params"]["threadId"] + "\n")
+    deadline = time.monotonic() + 30
+    while held.is_file() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
 def serve(connection, codex_home, scenario, request_lock, notifications=None):
     header = bytearray()
     while b"\r\n\r\n" not in header:
@@ -1449,6 +1480,7 @@ def serve(connection, codex_home, scenario, request_lock, notifications=None):
                 raise
             if notifications is not None and request.get("method") == "initialized":
                 notifications.subscribe(send_response)
+            hold_resume(request, codex_home)
             with request_lock:
                 responses = scenario.request(request, codex_home)
                 generations = scenario.playback(responses)

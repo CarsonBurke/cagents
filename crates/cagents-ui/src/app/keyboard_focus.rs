@@ -199,8 +199,12 @@ const fn acts_on_window(command: workspace_widget::GlobalShortcut) -> bool {
     )
 }
 
-/// Asks after `wait` whether the typing has paused.
+/// Asks after `wait` whether the typing has paused. A test says so itself, with
+/// [`Cagents::pause_typing`], and can run its tasks to their end meanwhile.
 fn typing_pause(landing: u64, wait: Duration) -> Task<Message> {
+    if cfg!(test) {
+        return Task::none();
+    }
     cosmic::task::future(async move {
         tokio::time::sleep(wait).await;
         Message::Landing(LandingEvent::Paused(landing))

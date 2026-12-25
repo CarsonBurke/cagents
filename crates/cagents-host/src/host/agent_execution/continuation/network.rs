@@ -8,10 +8,28 @@ use std::{
 /// Whether a provider may be reachable: false only where the computer has no
 /// route out, as while its Wi-Fi is off. A route says nothing of what lies
 /// beyond it, so asking the provider is what tells for certain. A test decides
-/// for itself, whatever the network of the computer it runs on.
+/// for itself with `OFFLINE`, whatever the network of the computer it runs on.
 pub(in crate::host) fn may_connect() -> bool {
-    cfg!(test) || leads_out()
+    #[cfg(test)]
+    if OFFLINE.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    cfg!(test) || leads_out() || has_proxy()
 }
+
+/// Whether a proxy is set up, which a computer without a route out may still
+/// reach on its own network.
+fn has_proxy() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|proxy| !proxy.is_empty()))
+}
+
+/// Whether this computer has no network, for a test that runs in a process of
+/// its own.
+#[cfg(test)]
+pub(super) static OFFLINE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Asks for a route to any address out there. Connecting a datagram socket
 /// only looks one up, as a policy or a VPN has it, and sends nothing.

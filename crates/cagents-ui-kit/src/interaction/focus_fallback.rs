@@ -468,9 +468,8 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusFallback<'_, Message> {
                 );
                 let point = cursor.position();
                 if already_captured || point.is_none_or(|p| !layout.bounds().contains(p)) {
-                    // An earlier widget captured the press (so libcosmic buttons
-                    // returned early without calling unfocus), or the press
-                    // landed outside this subtree.
+                    // An earlier widget captured the press, or it landed
+                    // outside this subtree.
                     tree.state.downcast_mut::<FocusFallbackState>().forget();
                 } else {
                     self.refresh_source_focus(tree, layout, renderer);
@@ -849,6 +848,11 @@ mod tests {
             &mut clipboard::Null,
             &mut Shell::new(&mut messages),
             &viewport,
+        );
+        assert_eq!(
+            focused_id(&mut el, &mut tree, &node, &renderer),
+            None,
+            "a press on another control takes the keyboard off the grip"
         );
         let mut next = header(false, grip.clone(), chevron.clone(), other.clone());
         tree.diff_isolated(next.as_widget_mut());

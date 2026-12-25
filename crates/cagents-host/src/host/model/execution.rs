@@ -4360,9 +4360,13 @@ impl Registry {
             return Ok(());
         }
         let (state, diagnostic) = if let Some(suspension) = suspension {
-            (State::Cancelled, suspension.unconfirmed())
+            (State::Cancelled, suspension.unconfirmed().to_owned())
         } else {
-            (State::Interrupted, unproven)
+            let over = limits::cut_and_over(&self.db, run)?;
+            (
+                State::Interrupted,
+                over.unwrap_or_else(|| unproven.to_owned()),
+            )
         };
         self.update_agent_run(
             run.id,
@@ -4370,7 +4374,7 @@ impl Registry {
             Update::Finished {
                 state,
                 result: ResultSummary {
-                    diagnostic: Some(diagnostic.into()),
+                    diagnostic: Some(diagnostic),
                     ..Default::default()
                 },
             },
@@ -4533,8 +4537,9 @@ enum Settler {
     /// its provider never reported starting, so the prompt is not sent
     /// again.
     Lost { requeue: bool },
-    /// The person closed the agent or what it was in while the run waited to
-    /// go on, as its diagnostic says. That ended it, whatever it waited for.
+    /// The person closed the agent or what it was in, or paused its automation,
+    /// while the run waited to go on, as its diagnostic says. That ended it,
+    /// whatever it waited for.
     PutAway,
 }
 
@@ -4664,11 +4669,11 @@ fn apply_run_update(
             // One that waited for an agent slot starts no more.
             result.diagnostic.take_if(|said| said == WAITS_FOR_SLOT);
             // The turn a usage limit stopped may go on under another account.
-            if matches!(settler, Settler::Provider { .. })
-                && state == State::Failed
-                && let Some(held) = limits::hold(tx, &run, &result, now_ms)?
-            {
-                return Ok(held);
+            if matches!(settler, Settler::Provider { .. }) && state == State::Failed {
+                if let Some(held) = limits::hold(tx, &run, &result, now_ms)? {
+                    return Ok(held);
+                }
+                limits::say_why_over(tx, &run, &mut result)?;
             }
             if matches!(settler, Settler::Provider { .. })
                 && state != State::Succeeded
@@ -4745,7 +4750,9 @@ fn apply_run_update(
                     Some(left) if settler == Settler::PutAway => {
                         let reason = result.diagnostic.take();
                         let (state, mut ended) = left.end(state, result);
-                        ended.diagnostic = reason.or(ended.diagnostic);
+                        if let Some(reason) = reason {
+                            limits::give_reason(&mut ended, reason);
+                        }
                         (state, ended)
                     }
                     Some(left) => left.end(state, result),

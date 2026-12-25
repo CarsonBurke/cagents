@@ -182,6 +182,62 @@ impl Fixture {
         registry.agent(agent).unwrap().spec.account
     }
 
+    /// The person turns the automation on, next due tomorrow.
+    fn turn_on(&self) {
+        let now = service::now().unwrap();
+        let mut registry = self.handle.0.registry.lock().unwrap();
+        let revision = registry.automation(self.automation.id).unwrap().revision;
+        let next = crate::automations::Occurrence {
+            due_ms: now + 86_400_000,
+            local: "tomorrow".into(),
+        };
+        registry
+            .set_automation_enabled(self.automation.id, revision, Some(next), true, now)
+            .unwrap();
+    }
+
+    /// The person pauses the automation.
+    fn pause(&self) {
+        let id = self.automation.id;
+        let revision = {
+            let registry = self.handle.0.registry.lock().unwrap();
+            registry.automation(id).unwrap().revision
+        };
+        service::process_under_control(
+            &self.host,
+            crate::agent_execution::Authority::default(),
+            crate::automations::Request::SetEnabled {
+                id,
+                revision,
+                enabled: false,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+    }
+
+    /// `firing`'s run ended as `state`, saying that its automation was paused,
+    /// was sent nothing more, and left no process behind.
+    fn assert_ended_with_its_pause(&self, firing: &Firing, state: State) {
+        let run = self.ended(firing);
+        assert_eq!(run.state, state, "{run:?}");
+        let said = run.result.diagnostic.unwrap();
+        assert!(
+            said.contains("its automation was paused") || said.contains("was disabled"),
+            "{said}"
+        );
+        assert_eq!(self.prompts().len(), 1);
+        eventually("the automation letting go of its run", || {
+            self.handle.tick(&self.host).unwrap();
+            let registry = self.handle.0.registry.lock().unwrap();
+            let owner = registry.automation(self.automation.id).unwrap();
+            owner.active_firing.is_none()
+        });
+        let registry = self.handle.0.registry.lock().unwrap();
+        let agent = registry.agent(run.agent).unwrap();
+        assert!(agent.closed || registry.agent_process_ended(agent.id).unwrap());
+    }
+
     /// Waits until the firing says it waits for `label`.
     fn waits(&self, firing: &Firing, label: &str) -> String {
         eventually("the firing saying what it waits for", || {
@@ -959,26 +1015,52 @@ fn a_scheduled_run_that_waits_ends_when_its_automation_is_paused() {
         return;
     }
     let fixture = Fixture::pinned("NO_CAPACITY");
-    let id = fixture.automation.id;
-    let registry = || fixture.handle.0.registry.lock().unwrap();
     let firing = fixture.occurs().unwrap();
     fixture.waits(&firing, AWAITING_CAPACITY);
+    fixture.pause();
+    fixture.assert_ended_with_its_pause(&firing, State::Failed);
+}
 
-    let revision = registry().automation(id).unwrap().revision;
-    service::process_under_control(
-        &fixture.host,
-        crate::agent_execution::Authority::default(),
-        crate::automations::Request::SetEnabled {
-            id,
-            revision,
-            enabled: false,
-            confirmed: true,
-        },
-    )
-    .unwrap();
-    let run = fixture.ended(&firing);
-    assert_eq!(run.state, State::Failed, "{run:?}");
-    assert_eq!(fixture.prompts().len(), 1);
+#[test]
+fn a_run_by_hand_that_waits_ends_when_its_automation_is_paused() {
+    if isolated("host::automations::broker::account_tests::a_run_by_hand_that_waits_ends_when_its_automation_is_paused").is_some() {
+        return;
+    }
+    let fixture = Fixture::pinned("NO_CAPACITY");
+    let firing = fixture.fire();
+    fixture.waits(&firing, AWAITING_CAPACITY);
+    fixture.turn_on();
+    fixture.pause();
+    fixture.assert_ended_with_its_pause(&firing, State::Failed);
+}
+
+/// The pause comes after the run was told to go on, so only the claim to send
+/// it finds out. Its chat is let go of all the same.
+#[test]
+fn a_run_paused_as_it_goes_on_leaves_no_chat_behind() {
+    if isolated("host::automations::broker::account_tests::a_run_paused_as_it_goes_on_leaves_no_chat_behind").is_some() {
+        return;
+    }
+    let fixture = Fixture::pinned("NO_CAPACITY");
+    let firing = fixture.fire();
+    fixture.waits(&firing, AWAITING_CAPACITY);
+    fixture.turn_on();
+    fixture.looked();
+    let run = fixture.saved(&firing).run.unwrap();
+    {
+        let mut registry = fixture.handle.0.registry.lock().unwrap();
+        let agent = registry.agent(firing.agent.unwrap()).unwrap();
+        let chat = agent.session.unwrap().id();
+        assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+        let id = fixture.automation.id;
+        let revision = registry.automation(id).unwrap().revision;
+        let now = service::now().unwrap();
+        registry
+            .set_automation_enabled(id, revision, None, true, now)
+            .unwrap();
+    }
+    fixture.look();
+    fixture.assert_ended_with_its_pause(&firing, State::Cancelled);
 }
 
 #[test]
