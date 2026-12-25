@@ -646,8 +646,10 @@ pub(super) fn enabled(
     }
 }
 
-/// Refuses to turn on work in a Git directory whose checkout can't be found,
-/// where a built-in is still added, off.
+/// Refuses to turn on work in a project's Git directory, where a built-in is
+/// still added, off, while its checkout can't be found, and where earlier
+/// releases saved a submodule's automations. Moving one is for the person to
+/// do, since they consent to where it runs.
 fn refuse_without_checkout(
     host: &SharedHost,
     target: &crate::agent_execution::Target,
@@ -657,8 +659,15 @@ fn refuse_without_checkout(
         .unwrap_or_else(|p| p.into_inner())
         .model()?;
     let project = crate::project_location::resolve(&target.repository, Some(&model))?;
-    crate::project_location::start_directory(target.directory.clone(), &project, &project.key)
-        .map(drop)
+    let start =
+        crate::project_location::start_directory(target.directory.clone(), &project, &project.key)?;
+    if start != target.directory {
+        return Err(format!(
+            "This automation would run in the folder where Git keeps the project's data. Edit it and choose the project's main folder, {}, then turn it on",
+            start.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Where an automation added to, or moved to, the open project at
