@@ -275,11 +275,10 @@ impl Typist {
             .filter(|kept| dropped(kept))
             .map(|kept| (kept.number, kept.press))
             .collect();
+        let is_dropped = |number: u64| dropped.iter().any(|(dropped, _)| *dropped == number);
         for (number, press) in &dropped {
-            let owed =
-                press.is_some_and(|press| dropped.iter().all(|(number, _)| *number != press));
-            if owed
-                && !self.is_pressed_after(*number)
+            if press.is_some_and(|press| !is_dropped(press))
+                && !self.is_pressed_after(*number, is_dropped)
                 && let Some(index) = self.position(*number)
                 && let Some(kept) = self.kept.remove(index)
             {
@@ -290,16 +289,18 @@ impl Typist {
         }
     }
 
-    /// Whether what `release` lets go of was pressed again after it.
-    fn is_pressed_after(&self, release: u64) -> bool {
+    /// Whether what `release` lets go of was pressed again after it, by a press
+    /// that isn't dropped.
+    fn is_pressed_after(&self, release: u64, is_dropped: impl Fn(u64) -> bool) -> bool {
         let command = |number| Some(&self.kept[self.position(number)?].command);
         let Some((held, _)) = command(release).and_then(Held::by) else {
             return false;
         };
-        self.down.iter().any(|(down, _)| *down == held)
-            || self.kept.iter().any(|later| {
-                later.number > release && Held::by(&later.command) == Some((held, true))
-            })
+        self.kept.iter().any(|later| {
+            later.number > release
+                && !is_dropped(later.number)
+                && Held::by(&later.command) == Some((held, true))
+        })
     }
 
     fn position(&self, number: u64) -> Option<usize> {

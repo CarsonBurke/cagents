@@ -885,6 +885,24 @@ fn a_dropped_release_is_not_owed_once_the_key_is_down_again() {
 }
 
 #[test]
+fn a_release_is_owed_though_the_key_went_down_again_in_what_was_dropped() {
+    let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
+    let release = released(&press);
+    let mut typist = typist(&[&press, &release, &press, &release]);
+    typist.keep(ClientCommand::Input(vec![3]));
+    assert_eq!(sends(&mut typist).len(), 5);
+    typist.answered(1, settled(1));
+    for number in 2..=4 {
+        typist.turned_away(number);
+    }
+    typist.answered(5, settled(5));
+    assert_eq!(sends(&mut typist), [TypedInput::Key(release.clone())]);
+    typist.disconnected(true);
+    typist.met(says(settled(5)));
+    assert_eq!(sends(&mut typist), [TypedInput::HeldKey(release)]);
+}
+
+#[test]
 fn a_release_arrives_though_only_what_came_before_its_press_may_be_missing() {
     let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
     let release = released(&press);
