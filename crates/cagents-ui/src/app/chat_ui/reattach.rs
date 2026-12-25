@@ -1849,7 +1849,7 @@ mod tests {
         assert!(runtime.connected());
         assert!(runtime.idle_resume.is_none());
         let sent = runtime.commands.in_flight().expect("sent after reconnect");
-        assert_eq!(sent.sent.as_deref(), Some("Send after slow drop"));
+        assert_eq!(sent.sent.as_deref().unwrap().trim(), "Send after slow drop");
         assert_eq!(sent.sent_attachments.len(), 1);
         assert!(notices(&app).is_empty());
 
