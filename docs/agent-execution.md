@@ -238,10 +238,34 @@ An agent that was cut off in the middle of a turn, because the daemon or the
 computer stopped, goes on by itself once cagents runs again, as the same run.
 cagents reopens its conversation with the permission mode it had, tells it that
 it was cut off, and asks it to find out what it had already done before it does
-anything again. Prompts queued behind the run still follow it. A run cut off
-more than three times, each within a day of the last, doesn't go on, nor does
-one of an automation, one whose prompt may never have reached the provider, one
-you had asked to stop, or one of an agent you took over by writing to it.
+anything again. Prompts queued behind the run still follow it.
+
+cagents never prompts an idle or finished agent, or a chat of your own, by
+itself. Only a run that was handed over with `cagents agent` or an automation
+and isn't finished goes on, since whoever handed it over may be waiting for it.
+A chat of yours that was cut off says so and waits: one press on its card, or
+your next message, [goes on with it](user-guide.md#a-chat-that-was-cut-off).
+
+You can tell that nobody asked for it. Where a run went on, the conversation
+says that cagents did that by itself, at what time, and which attempt it is, and
+so does `agent status`, as the diagnostic of the run. To stop it, press Stop in
+the conversation, or run `cagents agent interrupt AGENT`, which also works before
+it has gone on. It then stays stopped, whatever happens to cagents or the
+computer.
+
+These runs don't go on by themselves:
+
+- one cut off more than three times, each within a day of the last
+- one under which the computer went down, without being shut down, twice within
+  a day, because its work may be what brings the computer down. After the first
+  time the agent is told of that too
+- one whose prompt may never have reached the provider
+- one you had asked to stop
+- one of an agent you took over by writing to it
+- one of an automation that was paused, changed or removed since
+
+After a restart they go on one after another, a few seconds apart, so that a
+computer that has just started doesn't open every conversation at once.
 
 If a daemon restart loses proof of a prompt's outcome and the run can't go on,
 as when its conversation can't be reopened or its earlier process may still be
@@ -303,16 +327,19 @@ much is left. It reads active accounts and any retained caller account from the
 selected daemon. Its table names each account by provider and by its email or
 label, which any `--account` accepts; a provider's system login is marked as
 such. It also shows defaults, current caller selection, the plan, and the window
-that limits the account most: what is left of it and when it resets. An
-ARCHIVED column appears when a listed account is archived. A stable ID is shown
+that limits the account most: what is left of it and when it resets. That is an
+account-wide window, or one model's allowance where the account has no other.
+For an account that is out, it is the window whose reset gives it usage again.
+`LEFT` reads `limited` for an account refused while its figures showed some
+left. An ARCHIVED column appears when a listed account is archived. A stable ID is shown
 only with `--ids`, or where nothing else names the account or tells two of one
 provider's accounts apart.
 The plan is named as the app's account badge names it; an account with no
 reading, or whose provider names no plan, reads `unknown` rather than a guessed
 plan. JSON keeps each account's stable `id` and `name`, adds `reference` (the
 shortest name that selects it alone, such as `plan1`), `plan` (null when unknown), the raw `rate_limit_tier`, `status`,
-`left` (`window`, `left_percent`, `resets_at` in Unix seconds), `observed_at`
-and `stale`; it omits the other windows, resets, credits and launch recipes,
+`left` (`window`, `left_percent`, `resets_at` in Unix seconds; null when no
+window says how the account stands), `observed_at` and `stale`; it omits the other windows, resets, credits and launch recipes,
 which `account info` shows. This request does not probe a provider CLI, so
 figures are as of the daemon's last reading. A default marker describes saved
 preferences, not a guarantee that the account is currently available for new
@@ -701,7 +728,7 @@ With `--json`, `artifact.show` returns the copy as `data.artifact`, with its
 
 `cagents ls --channel` lists the sessions in the caller's channel, or in `--channel CHANNEL`. It includes native chats whose provider has exited, for example after a usage limit, until their card is closed, and lists the most recently active first, with when each conversation was last saved. With `--json` it returns `data.channel` and `data.sessions`, rows as `cagents ls` reports them without the channel, each with `failure` and `active_at` where known; an exited member's `state` is `exited`. `--all` also lists the channel's sessions of automations that answer permission prompts. `whoami` marks the peers that share the caller's channel.
 
-A session its provider refused at an account usage limit is listed as `limited` rather than idle, with the limit as `limit`: its `summary`, the provider's own `reset` wording and, when the account's usage readings date it, `resets_at` (Unix seconds). The daemon judges the limit from the provider's last error. A reading taken after the refusal dates it by the latest reset among the account's used-up windows. The limit lifts when that reset passes, when a reading taken after the refusal shows allowance again, or when the conversation's own next turn is accepted; background subagents still working do not lift it. Without a dating reading, the limit lasts until the conversation continues. Each live session also names its `account`: the provider account it runs on, listed once with its usage status, the allowance left in each window with its reset, and whether that reading is stale. `ls`, `whoami` and `agent status` print both, plain and in JSON. `agent status` also says when the agent's provider is starting, was told to stop, can't be reached, or failed and hasn't been tried again, and what it left running or waits for, such as `A background command is still running: npm run dev`. With `--json` it gives what the daemon knows of the agent as `standing`, and what was left running as `background`. `agent wait`, `agent spawn --wait` and `agent send --wait` say the same, and `agent wait --json` puts `background` on each of its `results`. In the counts of `ls --tree` and `ls --rollup`, agents that crashed or were cut off count as failed. Because agents call them in loops, `agent status`, `agent wait`, `agent spawn --wait` and `agent send --wait` name the account in plain text only alongside a limit, or while its allowance is past the warning mark, used up or signed out, or the provider refuses its ordinary use (once one of the reading's windows has reset, only while another is still past the mark), and name each account once however many runs they print. The app marks a limited conversation's tab and project with an alarm badge.
+A session its provider refused at an account usage limit is listed as `limited` rather than idle, with the limit as `limit`: its `summary`, the provider's own `reset` wording and, when the account's usage readings date it, `resets_at` (Unix seconds). The daemon judges the limit from the provider's last error. A reading taken after the refusal dates it by the latest reset among the account's used-up windows. The limit lifts when that reset passes, when a reading taken after the refusal shows allowance again, or when the conversation's own next turn is accepted; background subagents still working do not lift it. Without a dating reading, the limit lasts until the conversation continues. A conversation opened again after a restart, whose provider reports no limit yet, is listed as `limited` while it [waits to go on by itself](account-configuration.md#choosing-defaults-from-the-cli), until its usage is due back. Each live session also names its `account`: the provider account it runs on, listed once with its usage status, the allowance left in each window with its reset, and whether that reading is stale. `ls`, `whoami` and `agent status` print both, plain and in JSON. `agent status` also says when the agent's provider is starting, was told to stop, can't be reached, or failed and hasn't been tried again, and what it left running or waits for, such as `A background command is still running: npm run dev`. With `--json` it gives what the daemon knows of the agent as `standing`, and what was left running as `background`. `agent wait`, `agent spawn --wait` and `agent send --wait` say the same, and `agent wait --json` puts `background` on each of its `results`. In the counts of `ls --tree` and `ls --rollup`, agents that crashed or were cut off count as failed. Because agents call them in loops, `agent status`, `agent wait`, `agent spawn --wait` and `agent send --wait` name the account in plain text only alongside a limit, or while its allowance is past the warning mark, used up or signed out, or the provider refuses its ordinary use (once one of the reading's windows has reset, only while another is still past the mark), and name each account once however many runs they print. The app marks a limited conversation's tab and project with an alarm badge.
 
 `cagents transcript SESSION` (alias `history`) reads a page of another session's conversation from the provider's saved history. It supports Claude project transcripts, Codex rollouts (including archived threads), Antigravity transcript logs, and Muse session logs. It names sessions as `cagents send` does. The daemon locates the file from that session's provider, conversation, working directory and account home. Callers name a session. The provider may be running or stopped. Reading grants the same access as listing a session.
 

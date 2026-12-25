@@ -43,7 +43,7 @@ home = os.environ["FAKE_HOME"]
 args = [re.sub(r"^[^/:]+:", home + "/", arg) if re.match(r"^[^/:-][^/:]*:", arg) else arg for arg in sys.argv[1:]]
 args = [re.sub(r"^--files-from=:", f"--files-from={{home}}/", arg) for arg in args]
 with open(os.environ["FAKE_RECORD"], "a") as out:
-    out.write(json.dumps({{"tool": "rsync", "args": sys.argv[1:]}}) + "\\n")
+    out.write(json.dumps({{"tool": "rsync", "args": sys.argv[1:], "shell": os.environ.get("RSYNC_RSH")}}) + "\\n")
 sys.exit(subprocess.run([os.environ["REAL_RSYNC"], *args]).returncode)
 '''
 
@@ -100,6 +100,7 @@ class GradleRemoteTest(unittest.TestCase):
             "CAGENTS_BUILD_REMOTE": "buildhost",
         }
         self.env.pop("ANDROID_HOME", None)
+        self.env.pop("RSYNC_RSH", None)
         self.env.pop("ANDROID_DEBUG_KEYSTORE", None)
         self.env.pop("CAGENTS_GRADLE_LOCAL", None)
 
@@ -225,6 +226,8 @@ class GradleRemoteTest(unittest.TestCase):
         for call in map(json.loads, self.record.read_text().splitlines()):
             if call["tool"] == "ssh":
                 self.assertLessEqual({"ServerAliveInterval=15", "ServerAliveCountMax=4"}, set(call["options"]))
+            else:
+                self.assertEqual(call["shell"], "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=4")
 
     def test_copies_only_the_debug_keystore_supplied_by_the_fixture(self):
         keystore = self.temp / "fixture-debug.keystore"

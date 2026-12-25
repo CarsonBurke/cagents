@@ -441,7 +441,21 @@ fn a_model_is_bound_by_matching_windows_only() {
             Provider::Claude,
             &claude_usage,
             Some("claude-fable-5-2"),
-            Some(7_600),
+            None,
+        ),
+        (
+            &claude,
+            Provider::Claude,
+            &claude_usage,
+            Some("claude-fable-5-1[1m]"),
+            None,
+        ),
+        (
+            &claude,
+            Provider::Claude,
+            &claude_usage,
+            Some("fable"),
+            None,
         ),
         (
             &claude,

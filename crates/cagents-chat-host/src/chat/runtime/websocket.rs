@@ -494,32 +494,26 @@ impl Actor {
             if self.stop.load(Ordering::Acquire) && closing.is_none() {
                 closing = Some(Instant::now());
             }
-            let busy = self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+            // Our close frame goes out only once nothing runs. A turn that starts
+            // after it can't be interrupted here any more, and the peer hanging
+            // up then loses nothing that closing waited for.
+            let busy = !close_sent && self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
             if closing.is_some()
                 && !close_sent
                 && !peer_closed
                 && self.pending.is_empty()
                 && !flushing
+                // Another turn can start as the interrupted one ends, and
+                // needs its own interrupt.
+                && busy
+                && (!interrupt_sent || self.adapter.unstopped_turn_runs())
             {
-                if busy && !interrupt_sent {
-                    match self.adapter.command(Command::Interrupt) {
-                        Ok(step) => {
-                            self.step(step)?;
-                            interrupt_sent = true;
-                        }
-                        Err(error) => interrupt_error = error,
+                match self.adapter.interrupt_for_close() {
+                    Ok(step) => {
+                        self.step(step)?;
+                        interrupt_sent = true;
                     }
-                } else if !busy {
-                    match socket.close(None) {
-                        Ok(()) => {}
-                        Err(error) if would_block(&error) => {}
-                        Err(error) => {
-                            return Err(connection_lost(format!("Codex WebSocket close: {error}")));
-                        }
-                    }
-                    close_sent = true;
-                    flushing = true;
-                    self.write_started.get_or_insert_with(Instant::now);
+                    Err(error) => interrupt_error = error,
                 }
             }
             if closing.is_some_and(|at: Instant| at.elapsed() > crate::chat::INTERRUPT_TIMEOUT) {
@@ -544,6 +538,7 @@ impl Actor {
                         Ok(()) => {}
                         Err(error) if would_block(&error) => {}
                         Err(error) => {
+                            self.read_remaining(&mut socket);
                             return Err(connection_lost(format!("Codex WebSocket write: {error}")));
                         }
                     }
@@ -563,6 +558,7 @@ impl Actor {
                     Err(WsError::ConnectionClosed) => return self.websocket_closed(busy),
                     Err(error) if would_block(&error) => {}
                     Err(error) => {
+                        self.read_remaining(&mut socket);
                         return Err(connection_lost(format!("Codex WebSocket flush: {error}")));
                     }
                 }
@@ -614,15 +610,39 @@ impl Actor {
                     Err(WsError::ConnectionClosed) => return self.websocket_closed(busy),
                     Err(WsError::Protocol(
                         tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
-                    )) if close_sent && !busy => {
+                    )) if close_sent => {
                         // Codex's shared server drops the socket after our
                         // close frame instead of echoing it. Work was already
                         // confirmed idle and our queue flushed; EOF completes
                         // detachment, not an unconfirmed interruption.
                         return self.websocket_closed(busy);
                     }
+                    // The same, when it left something of ours unread.
+                    Err(WsError::Io(error))
+                        if close_sent && error.kind() == io::ErrorKind::ConnectionReset =>
+                    {
+                        return self.websocket_closed(busy);
+                    }
                     Err(error) if would_block(&error) => {
                         read_again = socket.get_ref().budget == 0;
+                        // Close only once all that has arrived is read: it can
+                        // hold the start of another turn, which a server that
+                        // outlives this connection would go on with.
+                        if closing.is_some() && !close_sent && !peer_closed && !busy && !read_again
+                        {
+                            match socket.close(None) {
+                                Ok(()) => {}
+                                Err(error) if would_block(&error) => {}
+                                Err(error) => {
+                                    return Err(connection_lost(format!(
+                                        "Codex WebSocket close: {error}"
+                                    )));
+                                }
+                            }
+                            close_sent = true;
+                            flushing = true;
+                            self.write_started.get_or_insert_with(Instant::now);
+                        }
                     }
                     Err(error) => {
                         return Err(connection_lost(format!("Codex WebSocket read: {error}")));
@@ -710,6 +730,28 @@ impl Actor {
             {
                 let stops = holder.take_command_stops();
                 self.publish_command_stops(&stops);
+            }
+        }
+    }
+
+    /// Reads what the server had sent before it ended and broke a write to it.
+    fn read_remaining(&mut self, socket: &mut tungstenite::WebSocket<Stream>) {
+        loop {
+            socket.get_mut().budget = 64 * 1024;
+            let text = match socket.read() {
+                Ok(Message::Text(text)) => text,
+                Ok(_) => continue,
+                // Only this read's share of a longer message was used up.
+                Err(error) if would_block(&error) && socket.get_ref().budget == 0 => continue,
+                Err(_) => return,
+            };
+            let step = serde_json::from_str(&text)
+                .map_err(|error| error.to_string())
+                .and_then(|frame| self.adapter.receive(frame));
+            let Ok(mut step) = step else { return };
+            step.writes.clear();
+            if self.provider_step(step).is_err() {
+                return;
             }
         }
     }
