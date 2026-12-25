@@ -42,6 +42,8 @@ const LIST_SHARE: f32 = 0.5;
 /// conversation to be worth the room it takes from the titles.
 const DETAIL_MIN_WIDTH: f32 = 360.0;
 const PANEL_MAX_WIDTH: f32 = 1040.0;
+/// The most of a project's or worktree's name its segment shows.
+const REACH_LABEL: f32 = 200.0;
 const PANEL_MAX_HEIGHT: f32 = 720.0;
 /// The room beneath the header the preview keeps however few rows there
 /// are, so a single match still shows how its conversation went.
@@ -274,7 +276,7 @@ impl Cagents {
         ])
         .spacing(space::S);
         if let Some(scope) = &state.scope {
-            header = header.push(resume_reaches(scope, &state.counts));
+            header = header.push(resume_reaches(scope, state.holds_unsent(), &state.counts));
         }
         for unlisted in self.resume_unlisted() {
             // Text, so on the title's column; the field and the reach
@@ -416,7 +418,7 @@ impl Cagents {
         now: i64,
         search: Option<&Search<'_>>,
     ) -> Element<'a, Message> {
-        let content = self.resume_row_content(row, now, search);
+        let content = self.resume_row_content(row, now, search, selected);
         let button = widget::button::custom(content)
             .id(row_id(row.card))
             .name(choosing_name(row))
@@ -433,8 +435,28 @@ impl Cagents {
         // list, so a pointer-only preview could outlive the pointer.
         // Only the rows in and near view are built, so each says where it
         // is among all the matches.
+        let row_view: Element<'a, Message> = if selected && self.offers_discard(row) {
+            // Where the row says when, which the preview says as well.
+            let discard = crate::ui_controls::icon_button(
+                crate::ui_controls::Icon::Delete,
+                "Discard unsent message",
+            )
+            .on_press(Message::ResumeConversation(Action::Discard(row.card)));
+            iced::widget::stack![
+                button,
+                widget::container(discard)
+                    .padding([0.0, design::list::INSET])
+                    .align_x(Alignment::End)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .height(ROWS.height / 2.0)
+            ]
+            .into()
+        } else {
+            button.into()
+        };
         crate::ui_controls::listbox::option_of(
-            iced::widget::mouse_area(button)
+            iced::widget::mouse_area(row_view)
                 .on_enter(Message::ResumeConversation(Action::Point(index, row.card))),
             selected,
             index,
@@ -453,7 +475,7 @@ impl Cagents {
             .take(count)
             .filter_map(|&index| state.rows.get(index))
             .map(|row| {
-                widget::button::custom(self.resume_row_content(row, now, None))
+                widget::button::custom(self.resume_row_content(row, now, None, false))
                     .id(widget::Id::new(format!("start.resume.{}", row.card)))
                     .name(choosing_name(row))
                     .class(sidebar::navigation_row_style(false))
@@ -469,12 +491,14 @@ impl Cagents {
     }
 
     /// What a row says of its conversation: its title, then where it ran, or
-    /// what was said in it that `search` found it by.
+    /// what was said in it that `search` found it by. The `selected` one leaves
+    /// room for the button that throws its unsent message away.
     fn resume_row_content<'a>(
         &'a self,
         row: &'a Row,
         now: i64,
         search: Option<&Search<'_>>,
+        selected: bool,
     ) -> Element<'a, Message> {
         let mark = crate::ui_controls::icon_slot(crate::ui_controls::passive_icon(
             crate::ui_controls::provider_icon(row.provider),
@@ -506,7 +530,17 @@ impl Cagents {
                 let calendar = crate::ui_controls::Calendar::at_unix_ms(u64::try_from(now).ok()?);
                 Some(crate::ui_controls::time_caption(&calendar, at))
             })
-            .flatten();
+            .flatten()
+            .map(|when| {
+                if selected && self.offers_discard(row) {
+                    // As wide, so the title keeps the room it had.
+                    iced::widget::Space::new()
+                        .width(design::PRIMARY_CONTROL_SIZE)
+                        .into()
+                } else {
+                    when
+                }
+            });
         let state: Option<Element<'a, Message>> = self.row_state(row).map(|(label, tone)| {
             design::caption(label)
                 .class(cosmic::theme::Text::Custom(tone))
@@ -578,7 +612,7 @@ impl Cagents {
 
     /// That the chosen conversation is open already, or what may stop it
     /// from resuming as the reader expects.
-    fn resume_notice(
+    pub(super) fn resume_notice(
         &self,
         row: &Row,
         now: i64,
@@ -612,14 +646,20 @@ impl Cagents {
             .then(|| self.unsent_while_agent_runs(row))
             .flatten()
             .map(str::to_owned)
-            .or_else(|| resume_warning(row, now, missing))
+            .or_else(|| resume_warning(row, now, missing, self.last_ran_here(row)))
             .map(|text| (text, design::warning_text as fn(&_) -> _))
     }
 
     /// The preview's account of the chosen conversation, a line each, for a
     /// panel too narrow to show it beside the list.
     fn resume_details<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
-        let mut about = resume_identity(row);
+        // First, as the end of a long line fades out.
+        let ends = row.unsent.as_ref().and_then(|unsent| unsent.ends(now));
+        let mut about: Vec<_> = ends
+            .map(|day| format!("Kept until {day}"))
+            .into_iter()
+            .collect();
+        about.extend(resume_identity(row));
         about.extend(resume_facts(row, now));
         let mut lines: Vec<Element<'a, Message>> = vec![
             FadeText::caption(about.join(" · "))
@@ -672,6 +712,9 @@ impl Cagents {
         } else if !query.is_empty() {
             format!("No chats match “{query}”.")
         } else if let Some(scope) = &state.scope {
+            if scope.reach == Reach::Unsent {
+                return "Nothing is unsent.".to_owned();
+            }
             let here = scope.label(scope.reach);
             if looking {
                 format!("Looking for chats in {here}…")
@@ -688,7 +731,7 @@ impl Cagents {
         let state = &self.resume_ui;
         // The nearest place, in the order Tab visits them, that has matches.
         let elsewhere = state.scope.as_ref().and_then(|scope| {
-            let order: Vec<Reach> = scope.reaches().collect();
+            let order: Vec<Reach> = scope.reaches(state.holds_unsent()).collect();
             let at = order.iter().position(|reach| *reach == scope.reach)?;
             (1..order.len()).find_map(|presses| {
                 let reach = order[(at + presses) % order.len()];
@@ -710,7 +753,11 @@ impl Cagents {
                     1 => "1 chat".to_owned(),
                     count => format!("{count} chats"),
                 },
-                if presses == 1 { "" } else { " twice" }
+                match presses {
+                    1 => "",
+                    2 => " twice",
+                    _ => " three times",
+                }
             ));
         }
         let mut lines = lines.into_iter();
@@ -735,7 +782,7 @@ impl Cagents {
             workspace_switcher::rule(Length::Fill, Length::Fixed(design::BORDER_WIDTH)),
             crate::interaction::overflow_fade_y(
                 widget::scrollable(
-                    widget::container(self.resume_said(row))
+                    widget::container(self.resume_said(row, now))
                         .padding(design::with_vertical_rail(Padding::new(space::M)))
                         .width(Length::Fill),
                 )
@@ -808,25 +855,31 @@ impl Cagents {
     }
 
     /// What the chosen chat had not sent, then how its conversation went.
-    fn resume_said<'a>(&'a self, row: &'a Row) -> Element<'a, Message> {
+    fn resume_said<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
         let Some(unsent) = &row.unsent else {
             return self.resume_conversation(row);
         };
-        if row.never_started() {
-            return unsent_text(unsent);
+        let ends = unsent.ends(now).map(|day| format!("Kept until {day}"));
+        // The row says that it was not sent. This tells it from the
+        // conversation below it.
+        let wrote = (!row.never_started()).then(|| "You wrote".to_owned());
+        let about: Vec<_> = wrote.into_iter().chain(ends).collect();
+        let mut parts: Vec<Element<'a, Message>> = Vec::new();
+        if !about.is_empty() {
+            parts.push(
+                design::caption(about.join(" · "))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .into(),
+            );
         }
-        widget::column::with_children(vec![
-            // The row says that it was not sent. This tells it from the
-            // conversation below it.
-            design::caption("You wrote")
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .into(),
-            unsent_text(unsent),
-            self.resume_conversation(row),
-        ])
-        .spacing(space::M)
-        .width(Length::Fill)
-        .into()
+        parts.push(unsent_text(unsent));
+        if !row.never_started() {
+            parts.push(self.resume_conversation(row));
+        }
+        widget::column::with_children(parts)
+            .spacing(space::M)
+            .width(Length::Fill)
+            .into()
     }
 
     /// How the conversation went, as its pane shows it: the reader's first
@@ -956,9 +1009,10 @@ impl Cagents {
             // has nowhere to go.
             let listed = !state.visible.is_empty();
             let copies = state.selected_row().is_some_and(Row::copies_unsent_words);
-            let hints: [(&[&str], &str, bool); 4] = [
+            let hints: [(&[&str], &str, bool); 5] = [
                 (&["Up", "Down"], "choose", listed),
                 (&["Enter"], if copies { "copy" } else { "resume" }, listed),
+                (&["Delete"], "discard message", self.delete_discards()),
                 (&["Tab"], "where to look", state.scope.is_some()),
                 (&["Escape"], "close", true),
             ];
@@ -968,6 +1022,26 @@ impl Cagents {
                     .filter(|(_, _, offered)| *offered)
                     .map(|(keys, what, _)| (keys, what)),
             )
+        };
+        // Whatever else there is to say: closing makes it final.
+        let status = if state.discarded.is_empty() {
+            status
+        } else {
+            widget::row::with_children(vec![
+                design::caption("Discarded.").into(),
+                crate::interaction::tooltip_above(
+                    crate::ui_controls::button::secondary("Undo")
+                        .compact()
+                        .name("Undo discard")
+                        .on_press(Message::ResumeConversation(Action::UndoDiscard)),
+                    crate::interaction::RichTip::new("Undo")
+                        .shortcut(format!("{}+Z", settings::ModifierNames::CURRENT.primary)),
+                ),
+                status,
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into()
         };
         workspace_switcher::panel_footer(
             status,
@@ -1202,7 +1276,7 @@ fn unsent_text(unsent: &unsent::Unsent) -> Element<'_, Message> {
 
 /// What may stop a conversation that is not open here from resuming as
 /// the reader expects: its folder is gone, or it may be running elsewhere.
-pub(super) fn resume_warning(row: &Row, now: i64, missing: bool) -> Option<String> {
+pub(super) fn resume_warning(row: &Row, now: i64, missing: bool, ran_here: bool) -> Option<String> {
     if missing {
         return Some(if row.unsent.is_some() {
             "Its folder no longer exists, so its unsent message opens in a new chat.".to_owned()
@@ -1223,11 +1297,10 @@ pub(super) fn resume_warning(row: &Row, now: i64, missing: bool) -> Option<Strin
             )
         });
     }
-    // Its time is when this window closed it, not when it last ran.
-    if row.unsent.is_some() {
-        return None;
-    }
-    (now - row.updated_at_unix_ms < RECENT_MS).then(|| {
+    // Only its transcript says that it ran: a row's own time is also when
+    // this window saved it.
+    let written = row.written_at_unix_ms.filter(|_| !ran_here)?;
+    (now - written < RECENT_MS).then(|| {
         "Active moments ago. It may still be running in another window or terminal.".to_owned()
     })
 }
@@ -1250,7 +1323,8 @@ fn resume_facts(row: &Row, now: i64) -> Vec<String> {
     }
     facts.extend(row.bytes.map(chat::approximate_size));
     if row.updated_at_unix_ms > 0 {
-        let what = if row.unsent.is_some() && !row.open {
+        let went_on = row.written_at_unix_ms == Some(row.updated_at_unix_ms);
+        let what = if row.unsent.is_some() && !row.open && !went_on {
             "closed"
         } else {
             "active"
@@ -1283,10 +1357,14 @@ fn resume_exchange(row: &Row) -> impl Iterator<Item = Element<'_, Message>> {
 }
 
 /// Where the picker looks, with how many conversations each place holds.
-pub(super) fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<'a, Message> {
+pub(super) fn resume_reaches<'a>(
+    scope: &Scope,
+    unsent: bool,
+    counts: &[usize; Reach::ALL.len()],
+) -> Element<'a, Message> {
     crate::ui_controls::segmented_controls(
         scope
-            .reaches()
+            .reaches(unsent)
             .map(|reach| {
                 let selected = reach == scope.reach;
                 let count = counts[reach.index()].to_string();
@@ -1296,12 +1374,13 @@ pub(super) fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<
                 let room = "0".repeat(count.len().max(3));
                 let counted = |count: String| -> Element<'a, Message> {
                     let label = if selected {
-                        design::heading(scope.label(reach))
+                        FadeText::heading(scope.label(reach))
                     } else {
-                        design::body(scope.label(reach))
+                        crate::ui_controls::fade_text(scope.label(reach))
                     };
                     widget::row::with_children(vec![
-                        label.into(),
+                        // A long branch leaves the other reaches their room.
+                        widget::container(label).max_width(REACH_LABEL).into(),
                         crate::ui_controls::filter_count_badge(count, selected),
                     ])
                     .spacing(space::XS + space::XXS)
@@ -1313,7 +1392,7 @@ pub(super) fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<
                 let icon = match reach {
                     Reach::Worktree => Some(crate::ui_controls::Icon::Worktree),
                     Reach::Project => Some(crate::ui_controls::Icon::Folder),
-                    Reach::Everywhere => None,
+                    Reach::Everywhere | Reach::Unsent => None,
                 };
                 let mut contents: Vec<Element<'_, Message>> = Vec::new();
                 if let Some(icon) = icon {
@@ -1332,7 +1411,10 @@ pub(super) fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<
                         .spacing(space::XS)
                         .align_y(Alignment::Center),
                 )
-                .name(format!("Show chats from {}", scope.label(reach)))
+                .name(match reach {
+                    Reach::Unsent => "Show chats with something unsent".to_owned(),
+                    reach => format!("Show chats from {}", scope.label(reach)),
+                })
                 .selected(selected)
                 .padding([space::XXS + 1.0, space::S + space::XXS])
                 .class(crate::ui_controls::segment_button_style(selected))

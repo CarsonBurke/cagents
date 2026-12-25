@@ -199,7 +199,16 @@ impl PendingCommand {
 
     /// Whether this command moves the transcript window to an item.
     pub(super) fn seeks(&self) -> bool {
-        matches!(self.repeat, Some(Command::Seek { .. }))
+        self.sought().is_some()
+    }
+
+    /// The item this command moves the transcript window to, by its place in
+    /// the conversation.
+    pub(super) fn sought(&self) -> Option<u64> {
+        match self.repeat {
+            Some(Command::Seek { index }) => Some(index),
+            _ => None,
+        }
     }
 
     /// Marks this command as carrying the held follow-ups `ids`, which

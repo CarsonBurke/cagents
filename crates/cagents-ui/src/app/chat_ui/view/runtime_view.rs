@@ -2772,7 +2772,7 @@ impl Runtime {
             match main_transcript {
                 Some(built) => {
                     let preparing_owned: HashSet<Cow<'static, str>> =
-                        if self.scroll_memory.preserve_arrived(None) {
+                        if self.scroll_memory.awaits_rows(None) {
                             snapshot
                                 .items
                                 .iter()
@@ -2929,7 +2929,7 @@ impl Runtime {
                     .center_x(Length::Fill);
                     let preparing: HashSet<Cow<'_, str>> = if self
                         .scroll_memory
-                        .preserve_arrived(self.selected_subagent.as_deref())
+                        .awaits_rows(self.selected_subagent.as_deref())
                     {
                         selected
                             .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice())

@@ -13,6 +13,7 @@ use std::{
 #[path = "editor_widget.rs"]
 pub mod text_editor;
 
+mod conflicts;
 mod device_host;
 mod diff_find;
 mod diff_layout;
@@ -31,6 +32,7 @@ mod trail;
 mod typing;
 mod update;
 mod view;
+pub use conflicts::KeptLines;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use diff_selection::LinesRef;
 pub use file_host::{DeviceFiles, FileHost};
@@ -1039,6 +1041,18 @@ pub enum RepositoryAction {
         shown: Box<ShownConflict>,
         keep: ConflictSide,
     },
+    /// Replaces one of the conflicts marked in the text at `revision` with the
+    /// lines kept of it, as one edit that Undo takes back.
+    KeepLines {
+        card: CardId,
+        revision: u64,
+        conflict: usize,
+        keep: KeptLines,
+    },
+    /// Opens the text of a file in conflict at the first of its conflicts.
+    EditConflicts {
+        card: CardId,
+    },
     /// [`Self::StageHunk`] for the changes among the selected lines alone;
     /// [`RepositoryRuntime::line_staging`] says what to run.
     StageLines {
@@ -1369,6 +1383,8 @@ impl RepositoryAction {
             | Self::StageSelected { card, .. }
             | Self::StageHunk { card, .. }
             | Self::ResolveConflict { card, .. }
+            | Self::KeepLines { card, .. }
+            | Self::EditConflicts { card }
             | Self::StageLines { card, .. }
             | Self::RevertLines { card, .. }
             | Self::LinesRefused { card, .. }
@@ -1637,6 +1653,8 @@ struct EditorDocument {
     /// The brackets last found beside the caret, for the text and caret they
     /// were found at.
     matched_brackets: std::cell::Cell<Option<typing::MatchedBrackets>>,
+    /// The conflicts last read from the text, and at which revision.
+    conflicts: std::cell::RefCell<Option<(u64, Arc<conflicts::Conflicts>)>>,
 }
 
 /// What a save whose disk didn't confirm it means for the text. The write

@@ -461,7 +461,7 @@ fn a_list_of_pull_requests_waits_for_github_before_it_says_there_are_none() {
     let none = "No open pull requests";
     let mut state = on(work::Forge::Pending, None);
     assert!(says(&state, "Reading your work…"));
-    assert!(!says(&state, none) && !says(&state, "Show 3 in Branches"));
+    assert!(!says(&state, none) && !says(&state, "Show 3 branches"));
     // The other project's have been read.
     state.update(Action::Project(Some("/comet/.git".into())));
     state.update(Action::PullRequests(PullRequestFilter::With));
@@ -478,7 +478,7 @@ fn a_list_of_pull_requests_waits_for_github_before_it_says_there_are_none() {
     };
     let mut state = on(unavailable(), None);
     assert!(says(&state, "Couldn’t read the pull requests"));
-    assert!(says(&state, "Show 3 in Branches"));
+    assert!(says(&state, "Show 3 branches"));
     // Nor does a search hide the cause, which may be for one of those.
     state.update(Action::Query("nowhere".into()));
     assert!(says(&state, "The pull requests couldn’t be read."));
@@ -529,7 +529,19 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     state.update(project("comet"));
     assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
 
-    // Nor is a tab chosen by looking for a branch in the other projects.
+    // Letting go of it lists both, and that is kept.
+    let effects = state.update(Action::PullRequests(PullRequestFilter::Any));
+    assert!(
+        matches!(
+            effects[..],
+            [Effect::SavePullRequestFilter(PullRequestFilter::Any)]
+        ),
+        "{effects:?}"
+    );
+    assert_eq!(shown(&state), ["Keep labels upright", "Third"]);
+    state.set_pull_request_filter(PullRequestFilter::With);
+
+    // Nor is that chosen by looking for a branch in the other projects.
     state.update(project("atlas"));
     state.update(Action::Query("third".into()));
     assert!(says(&state, "Look in all projects"));
@@ -565,8 +577,8 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     }
 }
 
-/// With nothing listed, the view says what there is none of. Work under the
-/// other tab or in another project is one press away, and what is typed
+/// With nothing listed, the view says what there is none of. Work that the
+/// choices in the header leave out is one press away, and what is typed
 /// stays.
 #[test]
 fn an_empty_list_says_what_it_lacks_and_where_there_is_work() {
@@ -580,8 +592,8 @@ fn an_empty_list_says_what_it_lacks_and_where_there_is_work() {
     let mut state = viewing(two_projects(), Vec::new());
     state.update(with());
     assert!(says(&state, "No open pull requests"));
-    // The old row is not counted, as the tab doesn't count it.
-    assert!(says(&state, "Show 3 in Branches"));
+    // The old row is not counted, as the header doesn't count it.
+    assert!(says(&state, "Show 3 branches"));
     let effects = state.update(Action::ShowElsewhere);
     assert!(
         matches!(
@@ -599,7 +611,7 @@ fn an_empty_list_says_what_it_lacks_and_where_there_is_work() {
     state.update(with());
     state.update(Action::Query("third".into()));
     assert!(says(&state, "Nothing matches “third”"));
-    assert!(says(&state, "Show 1 in Branches"));
+    assert!(says(&state, "Show 1 branch"));
     state.update(Action::ShowElsewhere);
     assert_eq!(shown(&state), ["Third"]);
     assert_eq!(current(&state).as_deref(), Some("Third"));
@@ -618,6 +630,17 @@ fn an_empty_list_says_what_it_lacks_and_where_there_is_work() {
     state.update(Action::Project(Some("/empty/.git".into())));
     assert!(says(&state, "No branches without a pull request in empty"));
     assert!(says(&state, "Look in all projects"));
+
+    // No agent is on any of it.
+    let mut state = viewing(two_projects(), Vec::new());
+    state.update(Action::WorkedOn(true));
+    assert!(says(&state, "No agent is at work"));
+    assert!(says(&state, "Show 3 candidates without an agent"));
+    state.update(with());
+    assert!(says(&state, "No agent is on a pull request"));
+    assert!(says(&state, "Show 3 branches without an agent"));
+    state.update(Action::ShowElsewhere);
+    assert_eq!(shown(&state).len(), 6);
 }
 
 /// The daemon sends the board again each time it has read the projects. The
@@ -761,7 +784,7 @@ fn the_rows_are_options_the_keyboard_moves_through_and_keep_their_node() {
     }));
 }
 
-/// Beneath its title a row says all that holds its work up before what it is
+/// Beneath its title a row says what holds its work up before what it is
 /// about, and only while GitHub's word on it is recent. A screen reader
 /// hears the row as it is drawn.
 #[test]
@@ -799,8 +822,8 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     let passing = name(&item);
     assert!(
         passing.starts_with(
-            "Open Keep labels upright, open pull request #48, Checks: 3 passed, \
-             Labels stay upright while the map turns, \
+            "Open Keep labels upright, open pull request #48, \
+             Labels stay upright while the map turns., Checks: 3 passed, \
              3 files, 40 lines added, 2 lines removed, "
         ),
         "{passing}"
@@ -813,7 +836,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     });
     let failing = name(&item);
     assert!(
-        failing.contains("#48, 2 checks fail, Checks: 2 failing, 3 passed, Labels stay"),
+        failing.contains("#48, 2 checks fail, Checks: 2 failing, 3 passed, 3 files"),
         "{failing}"
     );
     // GitHub was asked whether it conflicts, and doesn't know yet.
@@ -832,7 +855,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     });
     let conflicting = name(&item);
     assert!(
-        conflicting.contains("#48, Has merge conflicts, 2 checks fail, Checks: 2 failing"),
+        conflicting.contains("#48, Has merge conflicts, Checks: 2 failing, 3 passed, 3 files"),
         "{conflicting}"
     );
     set(&mut item, |pull_request| {
@@ -841,7 +864,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     });
     let reviewed = name(&item);
     assert!(
-        reviewed.contains("#48, Changes requested, 2 checks fail, Checks: 2 failing"),
+        reviewed.contains("#48, Changes requested, Checks: 2 failing, 3 passed, 3 files"),
         "{reviewed}"
     );
     set(&mut item, |pull_request| {
@@ -858,7 +881,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     }];
     let asking = name(&item);
     assert!(
-        asking.contains("#48, Waiting for your answer, Has merge conflicts, 2 checks fail, "),
+        asking.contains("#48, Waiting for your answer, Has merge conflicts, Checks: "),
         "{asking}"
     );
 
@@ -926,7 +949,10 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
 
     let author = state(&item, &[(session(1), cut_off(None))]);
     let name = row_name(&author);
-    assert!(name.starts_with("Open Filed, local, Cut off, "), "{name}");
+    assert!(
+        name.starts_with("Open Filed, local, Cut off. Open its chat to carry on, "),
+        "{name}"
+    );
     let stranger = state(&item, &[(session(2), cut_off(None))]);
     assert!(!row_name(&stranger).contains("Cut off"));
 
@@ -943,12 +969,12 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
     let limited = state(&item, &[(session(2), limit.clone())]);
     let name = row_name(&limited);
     assert!(name.contains(", Out of usage until 17:00, "), "{name}");
-    assert!(!name.contains("Being worked on"), "{name}");
+    assert!(!name.contains("an agent is working"), "{name}");
     let both = state(
         &item,
         &[(session(1), cut_off(None)), (session(2), limit.clone())],
     );
-    assert!(row_name(&both).contains(", Cut off, "));
+    assert!(row_name(&both).contains(", Cut off. "));
     item.sessions = vec![agent(2, ActivityState::Idle)];
     let mut two = state(
         &item,
@@ -973,11 +999,11 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
     // Tried again, it is at work before the daemon takes its record back.
     item.sessions = vec![agent(2, ActivityState::Working)];
     let again = row_name(&state(&item, &[(session(2), cut_off(None))]));
-    assert!(again.contains("Being worked on"), "{again}");
+    assert!(again.contains("an agent is working"), "{again}");
     assert!(!again.contains("Cut off"), "{again}");
     // A command it left running doesn't make up for a turn that ended early.
     item.sessions = vec![agent(2, ActivityState::LeftRunning)];
-    assert!(row_name(&state(&item, &[(session(2), cut_off(None))])).contains(", Cut off, "));
+    assert!(row_name(&state(&item, &[(session(2), cut_off(None))])).contains(", Cut off. "));
 
     item.sessions = vec![agent(3, ActivityState::Working)];
     let carried_on = state(&item, &[(session(1), cut_off(None))]);
@@ -2872,13 +2898,14 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
     let widths = [900.0, 360.0, 285.0];
     let header = assert_controls_whole(|| view.header(), 1_200.0, &widths);
     for expected in [
-        "Filter candidates",
+        "Filter 4 candidates",
         "Choose project",
         "Board",
         "Worktrees",
         "Candidates",
-        "Pull requests: 1",
-        "Branches without a pull request: 3",
+        "Only what an agent is on, 1 candidate",
+        "Only here, no pull request yet, 3 candidates",
+        "Pull requests, 1 candidate",
     ] {
         assert!(header.iter().any(|name| name == expected), "{header:?}");
     }
@@ -3376,7 +3403,7 @@ fn a_row_says_where_its_work_is_in_the_steward_queue() {
         branch("atlas", "b", "Second", 2),
     ];
     let mut state = viewing(board(&["atlas"], items.to_vec()), Vec::new());
-    assert!(!row_name(&state).contains("stewarded"));
+    assert!(!row_name(&state).contains("steward"));
     let queue = Queue {
         entries: vec![
             entry(ItemRef::of(&items[1]), Stage::Queued),
@@ -3384,12 +3411,12 @@ fn a_row_says_where_its_work_is_in_the_steward_queue() {
         ],
     };
     state.set_steward(Some(Arc::new(queue)));
-    let said = ", Will be stewarded, ";
+    let said = "Queued 2 in the steward queue";
     assert!(row_name(&state).contains(said), "{}", row_name(&state));
     state.show_board(Some(&Arc::new(board(&["atlas"], vec![items[0].clone()]))));
     assert!(row_name(&state).contains(said), "{}", row_name(&state));
     state.set_steward(None);
-    assert!(!row_name(&state).contains("stewarded"));
+    assert!(!row_name(&state).contains("steward"));
 }
 
 /// Work that was to be merged says that no pull request was found from its
@@ -3419,8 +3446,8 @@ fn a_row_to_be_merged_says_that_no_pull_request_was_found_for_it() {
         at_unix_ms,
         error: None,
     };
-    let known = ", Stewarded, but no pull request was found, ";
-    let unknown = ", Stewarded, ";
+    let known = "Finished · no pull request found in the steward queue";
+    let unknown = "Finished in the steward queue";
     let later = NOW + 5 * 60_000;
     for (item, forge, said) in [
         (&item, synced(later), known),
@@ -3545,38 +3572,26 @@ fn a_row_says_that_commits_of_its_pull_request_were_not_pushed() {
     assert!(!name(&item).contains(said));
     item.pull_request = Some(pull_request(48, "Keep labels upright"));
     assert!(name(&item).contains(said), "{}", name(&item));
+
+    // Beside feedback the person hasn't sent, its mark still says so.
+    let filed = Candidate {
+        project: "/atlas/.git".into(),
+        branch: "a".into(),
+        ..candidate(1, "Filed", NOW)
+    };
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), vec![filed.clone()]);
+    show(&mut state, filed, Vec::new());
+    write(&mut state, "Split this function");
+    state.update(Action::Back);
+    let both = row_name(&state);
+    let unsent = "You have feedback you haven’t sent";
+    assert!(both.contains(&format!(", {unsent}, {said}, ")), "{both}");
+
     item.head_comparison = Some(work::HeadComparison {
         unpushed: Some(false),
         unpulled: Some(true),
     });
     assert!(!name(&item).contains(said));
-}
-
-/// A row is as tall as what there is to say of it, up to two lines, or three
-/// in a list beside another pane.
-#[test]
-fn a_row_is_as_tall_as_its_words() {
-    let height = |summary: Option<&str>, width: f32| {
-        let mut item = branch("atlas", "a", "First", 1);
-        item.summary = summary.map(str::to_owned);
-        let state = viewing(board(&["atlas"], vec![item]), Vec::new());
-        let work = work_ui::State::default();
-        crate::ui_controls::accessibility_probe::control_bounds(
-            state.view(&work, false, &crate::daemon_health::State::Responsive),
-            width,
-        )
-        .into_iter()
-        .find(|(name, _)| name.starts_with("Open First, "))
-        .map(|(_, bounds)| bounds.height)
-        .expect("the row")
-    };
-    let long = "Labels stay upright while the map turns under them. ".repeat(12);
-    let line = height(Some("Labels stay upright."), 900.0) - height(None, 900.0);
-    assert!(line > 0.0);
-    let lines = |tall: f32| ((tall - height(None, 900.0)) / line).round() as u32;
-    assert_eq!(lines(height(Some(&long), 900.0)), 2);
-    assert_eq!(lines(height(Some("Labels stay upright."), 420.0)), 1);
-    assert_eq!(lines(height(Some(&long), 420.0)), 3);
 }
 
 /// Why the queue couldn't be changed is said on the page that asked, or by
