@@ -20159,7 +20159,7 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
 fn idle_diff_header_has_no_refreshing_diff_tooltip() {
     use cosmic::iced::advanced::widget::Tree;
     use cosmic::iced::advanced::{Layout, Shell, clipboard, layout};
-    use cosmic::iced::{Event, Point, Rectangle, Size, mouse, window};
+    use cosmic::iced::{Event, Rectangle, Size, mouse, window};
     use std::time::{Duration, Instant};
 
     let open_on_hover = |refreshing: bool| {
