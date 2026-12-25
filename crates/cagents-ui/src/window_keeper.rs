@@ -21,14 +21,13 @@ use cagents::{
     window_words::Inherited,
 };
 
+use crate::termination::SHUTDOWN_TIMEOUT;
+
 /// `1` gives every window opened from here on a keeper. Without it none has
 /// one, until keepers have proven themselves.
 const WANTED: &str = "CAGENTS_KEEPER";
 /// This program is to go on alone: a keeper couldn't do its work, or ended.
 const REFUSED: &str = "CAGENTS_NO_KEEPER";
-
-/// How long a program whose keeper ended has to go on alone or to end.
-const TO_GO_ON: Duration = Duration::from_secs(5);
 
 /// The process of the keeper this program draws behind.
 static KEEPER: OnceLock<u32> = OnceLock::new();
@@ -95,7 +94,8 @@ fn end_after(keeper: u32) {
     while parent_id() == keeper {
         thread::sleep(Duration::from_millis(100));
     }
-    thread::sleep(TO_GO_ON);
+    // It goes on alone only after an ordinary end, browser pages and all.
+    thread::sleep(SHUTDOWN_TIMEOUT);
     tracing::error!("the window's keeper ended and this program didn't go on alone, so it ends");
     // SAFETY: _exit takes a scalar, and runs nothing of this process, which
     // may be stuck anywhere.
