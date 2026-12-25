@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io,
     os::{
-        fd::{AsRawFd, OwnedFd, RawFd},
+        fd::{OwnedFd, RawFd},
         unix::net::UnixStream,
     },
     time::{Duration, Instant},
@@ -1000,17 +1000,19 @@ impl Proxy {
         if !empty {
             return Ok(());
         }
-        match &mut client.window {
-            Some(window) if window.surface == object => {
-                if !std::mem::replace(&mut window.configured, true) {
-                    self.sketch_out(id, true);
-                }
-                Ok(())
+        if let Some(window) = &mut client.window
+            && window.surface == object
+        {
+            if !std::mem::replace(&mut window.configured, true) {
+                self.sketch_out(id, true);
             }
-            // A popup asks for its place this way.
-            _ if self.up_of(id, object).is_some() => self.speak(id, message),
-            _ => Ok(()),
+            return Ok(());
         }
+        // A popup asks for its place this way.
+        if self.up_of(id, object).is_some() {
+            return self.speak(id, message);
+        }
+        Ok(())
     }
 
     /// Tells a hidden program the window's size and state as the compositor last gave them.
@@ -1677,11 +1679,12 @@ impl Proxy {
             let before = self.devices.get(&message.object).map_or(0, |d| d.base);
             message.words[0] = message.words[0].wrapping_sub(before);
         }
-        if shape.ends {
-            self.bury(message.object);
-        }
+        let ended = shape.ends.then_some(message.object);
         message.object = object;
         client.socket.send(message);
+        if let Some(object) = ended {
+            self.bury(object);
+        }
         Ok(())
     }
 
