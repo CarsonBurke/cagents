@@ -918,7 +918,7 @@ fn only_a_goal_the_limit_stopped_goes_on_by_itself() {
     assert_eq!(methods(&step), ["turn/start"]);
 }
 
-/// Codex can take the goal's limit before the pause, and then answer neither.
+/// The person stopped it, though the limit was reported before the pause.
 #[test]
 fn a_goal_with_a_stop_unanswered_does_not_go_on_by_itself() {
     let mut codex = adapter();
