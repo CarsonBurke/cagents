@@ -1679,6 +1679,34 @@ impl Handle {
             }
         }
     }
+    /// Current activity, leading pending request ID, and waiting notification
+    /// content sampled atomically under one resident-state lock.
+    pub fn attention_state(
+        &self,
+    ) -> (
+        crate::agent::ActivityState,
+        Option<String>,
+        Option<crate::notifications::Content>,
+    ) {
+        match &self.0 {
+            Owner::Local(local) => local.attention_state(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                let activity = state.status().0;
+                let leading_request_id =
+                    chat::leading_request(&state.requests).map(|request| request.id.clone());
+                let content = if activity.waits_on_user() {
+                    super::super::notification::waiting_content(
+                        state.title.as_deref(),
+                        &state.requests,
+                    )
+                } else {
+                    None
+                };
+                (activity, leading_request_id, content)
+            }
+        }
+    }
     /// How the provider read `action` of the pending request `request_id`
     /// when it asked it: `None` for an action it reads neither way, and for
     /// any action of a retained helper that predates sending its readings.

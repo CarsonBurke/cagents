@@ -1762,6 +1762,27 @@ impl LocalHandle {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         super::super::notification::waiting_content(state.title.as_deref(), state.open_requests())
     }
+    /// Current activity, leading pending request ID, and waiting notification
+    /// content sampled atomically under the resident-state lock.
+    pub(crate) fn attention_state(
+        &self,
+    ) -> (
+        crate::agent::ActivityState,
+        Option<String>,
+        Option<crate::notifications::Content>,
+    ) {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        let activity = state.activity();
+        let leading_request_id =
+            crate::chat::leading_request(state.open_requests()).map(|request| request.id.clone());
+        let content = activity.waits_on_user().then(|| {
+            super::super::notification::notification_content(
+                &state,
+                crate::notifications::Kind::Waiting,
+            )
+        });
+        (activity, leading_request_id, content)
+    }
     /// Bounded resident metadata only; never reads or hydrates transcript pages.
     #[cfg(test)]
     pub(crate) fn notification_content(

@@ -1639,6 +1639,19 @@ fn adopted_codex_waiting_before_publication_publishes_waiting_notice() {
         return;
     }
     let fixture = Fixture::new();
+    #[cfg(target_os = "linux")]
+    {
+        // While workspace_reopening is active and no workspace model is open
+        // (nor readable in this isolated data directory), automation ownership
+        // checks must fail closed.
+        let mut reopening_state = HostState::new(fixture.proof.clone());
+        reopening_state.workspace_reopening = true;
+        let reopening_host = Arc::new(HostLock::new(reopening_state));
+        assert!(automation_owns_attention(
+            &reopening_host,
+            fixture.source.id
+        ));
+    }
     fs::write(fixture.root.join("resume-waiting"), []).unwrap();
     let (notifications, mut bridge) = crate::host::notifications::JournalTestBridge::new(
         &fixture.root.join("attention.sqlite3"),
@@ -1661,7 +1674,35 @@ fn adopted_codex_waiting_before_publication_publishes_waiting_notice() {
         recorded[0].event.evidence.kind,
         crate::notifications::Kind::Waiting
     );
+    assert!(
+        recorded[0]
+            .event
+            .evidence
+            .key
+            .starts_with("adopted-waiting:status:")
+    );
+    assert!(recorded[0].event.evidence.key.contains(THREAD));
+    assert!(recorded[0].event.content.is_some());
     assert!(!recorded[0].acknowledged);
+
+    // Dismissing the status-only Waiting notice and re-adopting the same
+    // retained server process under a new execution_instance must not
+    // resurrect or duplicate the notice.
+    bridge.acknowledge(recorded[0].id).unwrap();
+    let (published, actor) = {
+        let state = fixture.host.lock().unwrap();
+        let record = &state.chats[&fixture.source.id];
+        (record.session(), record.handle())
+    };
+    actor.preserve_for_restart().unwrap();
+    bridge.flush_waiting_clears().unwrap();
+
+    restore(&fixture.host, CLIENT, &published).unwrap();
+    assert!(!bridge.waiting_clear_pending(fixture.source.id));
+    assert!(bridge.flush_direct_events().unwrap().is_empty());
+    let notices = bridge.list().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].acknowledged);
 }
 
 #[test]

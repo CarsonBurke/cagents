@@ -648,6 +648,11 @@ fn restore_authenticated(
     let execution_console = recovery.execution_console.clone();
     let paired_holder = recovery.paired_holder.clone();
     let expected_thread = recovery.confirmed_thread.clone();
+    let boot = record.boot.clone();
+    let server_process = recovery
+        .server_process
+        .clone()
+        .unwrap_or_else(|| record.root.clone());
     let mut sources = recovery.previous_sources.clone();
     sources.push(recovery.source.clone());
     let weak = Arc::downgrade(host);
@@ -834,6 +839,10 @@ fn restore_authenticated(
             action(host);
         }
     });
+    // Resolve automation ownership outside HostState and before publishing
+    // `stream` into `chats`, so reconciliation never widens the live-callback
+    // window with a SQLite read and still fails closed during workspace reopen.
+    let automation_owned = automation_owns_attention(host, id);
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     let pair_current = pair_projection_is_current(
         &state,
@@ -883,7 +892,17 @@ fn restore_authenticated(
     state.inventory_changed();
     drop(state);
     drop(retired);
-    reconcile_adopted_attention(host, id, execution_instance);
+    reconcile_adopted_attention(
+        host,
+        id,
+        execution_instance,
+        automation_owned,
+        &AdoptedAttentionIdentity {
+            boot: &boot,
+            server: &server_process,
+            thread: expected_thread.as_deref(),
+        },
+    );
     // The agent's record, and possibly its pane, now name the successor, which
     // is installed; watching windows learn it from the edge. A refusal above
     // leaves the change for the next announcement.
@@ -893,6 +912,28 @@ fn restore_authenticated(
     Ok(response)
 }
 
+/// Durable identity for a retained Codex server process, used to derive
+/// stable evidence keys for status-only waiting states across daemon restarts
+/// without depending on per-adoption `execution_instance` UUIDs.
+struct AdoptedAttentionIdentity<'a> {
+    boot: &'a crate::model::BootId,
+    server: &'a registry::Process,
+    thread: Option<&'a str>,
+}
+
+impl AdoptedAttentionIdentity<'_> {
+    fn status_key(&self, session: &Session, activity: crate::agent::ActivityState) -> String {
+        let thread = self
+            .thread
+            .or(session.launch.session_id.as_deref())
+            .unwrap_or("");
+        format!(
+            "adopted-waiting:status:{}:{}:{}:{thread}:{activity:?}",
+            self.boot, self.server.pid, self.server.start
+        )
+    }
+}
+
 /// Reconciles attention notifications for a freshly adopted Codex attachment.
 ///
 /// `Handle::start_adopted` runs `thread/resume` before `state.chats.insert`,
@@ -900,60 +941,47 @@ fn restore_authenticated(
 /// are dropped. Conversely, an adopted server that already settled to `Idle`
 /// never transitions away from the actor's initial `ActivityState::Idle`, so
 /// `Update::Activity` never fires to clear a pre-crash `Waiting` badge.
-fn reconcile_adopted_attention(host: &SharedHost, id: TerminalId, instance: uuid::Uuid) {
+fn reconcile_adopted_attention(
+    host: &SharedHost,
+    id: TerminalId,
+    instance: uuid::Uuid,
+    automation_owned: bool,
+    identity: &AdoptedAttentionIdentity<'_>,
+) {
     let Some(stream_arc) = host.chat_presentation().stream(id) else {
         return;
     };
-    let Some(notifications) = host.services().notifications() else {
-        let waiting = {
-            let stream = stream_arc.lock();
-            stream.execution_instance == instance && stream.handle.activity().waits_on_user()
-        };
-        if waiting {
-            super::super::automations::prompts::wake(host);
-        }
-        return;
-    };
-    // Check automation ownership before locking `ChatStream` so the SQLite
-    // registry mutex is never acquired under a leaf lock.
-    let automation_owned = automation_owns_attention(host, id);
+    let notifications = host.services().notifications();
     let stream = stream_arc.lock();
-    if stream.execution_instance != instance {
+    if stream.execution_instance != instance || stream.attention_observed {
         return;
     }
-    let mut activity = stream.handle.activity();
+    let (activity, leading_request_id, content) = stream.handle.attention_state();
     if activity.waits_on_user() {
-        let requests = stream.handle.requests();
-        let leading = chat::leading_request(&requests);
-        if leading.is_none() {
-            activity = stream.handle.activity();
+        if !automation_owned && let Some(notifications) = notifications {
+            let key = match leading_request_id {
+                Some(request_id) => format!("adopted-waiting:{request_id}"),
+                None => identity.status_key(&stream.session, activity),
+            };
+            let mut event = crate::notifications::Event::session(
+                id,
+                stream.session.launch.provider,
+                stream.session.launch.recipe.working_directory.clone(),
+                crate::notifications::Evidence {
+                    key,
+                    kind: crate::notifications::Kind::Waiting,
+                },
+            );
+            event.content = content;
+            notifications.record(event);
+            host.services().sandbox_approvals().provider_waiting(id);
+            host.watchers().mobile_sessions_changed();
         }
-        if leading.is_some() || activity.waits_on_user() {
-            if !automation_owned {
-                let key = match leading {
-                    Some(request) => format!("adopted-waiting:{}", request.id),
-                    None => format!("adopted-waiting:status:{instance}"),
-                };
-                let mut event = crate::notifications::Event::session(
-                    id,
-                    stream.session.launch.provider,
-                    stream.session.launch.recipe.working_directory.clone(),
-                    crate::notifications::Evidence {
-                        key,
-                        kind: crate::notifications::Kind::Waiting,
-                    },
-                );
-                event.content = stream.handle.waiting_content();
-                notifications.record(event);
-                host.services().sandbox_approvals().provider_waiting(id);
-                host.watchers().mobile_sessions_changed();
-            }
-            drop(stream);
-            super::super::automations::prompts::wake(host);
-            return;
-        }
-    }
-    if activity.at_rest() || activity == crate::agent::ActivityState::Working {
+        drop(stream);
+        super::super::automations::prompts::wake(host);
+    } else if (activity.at_rest() || activity == crate::agent::ActivityState::Working)
+        && let Some(notifications) = notifications
+    {
         host.services()
             .sandbox_approvals()
             .settle_provider_waiting(&stream.session, &notifications);
@@ -1532,18 +1560,29 @@ mod tests {
     #[test]
     fn adopted_attention_reconciliation_publishes_pending_request_and_clears_idle_waiting() {
         use crate::{
+            agent::ActivityState,
             agent_execution::{
                 Destination, HostedSession, Origin, Spec, Submit, Surface, Target as ExecTarget,
             },
             model::{BootId, HostIncarnation, HostSessionId},
-            notifications::{Evidence, Kind, RequestType, Target},
+            notifications::{Content, Evidence, Kind, RequestType, Target},
             workspace_model::ModelEdit,
         };
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::fixture_tempdir().unwrap();
+        let boot = BootId::new("same-boot");
+        let server = registry::Process {
+            pid: 4242,
+            start: 987_654,
+        };
+        let identity = AdoptedAttentionIdentity {
+            boot: &boot,
+            server: &server,
+            thread: Some("thread-adopted"),
+        };
         let proof = HostSessionProof {
             host_session_id: HostSessionId::new("adopted-attention"),
             host_incarnation: HostIncarnation::new("current"),
-            boot_id: BootId::new("same-boot"),
+            boot_id: boot.clone(),
         };
         let mut state = HostState::new(proof);
         state.install_model(
@@ -1579,8 +1618,8 @@ mod tests {
             instance
         };
 
-        // An adopted chat carrying a live approval request publishes a Waiting
-        // notice with a deterministic request key and deduplicates on repeat.
+        // 1. An adopted chat carrying a live approval request publishes a
+        // Waiting notice with a deterministic request key and deduplicates.
         let waiting_source = crate::chat::fresh_session(
             Provider::Codex,
             TerminalId::new(),
@@ -1602,7 +1641,13 @@ mod tests {
             &waiting_source,
             Handle::fixture_asking_remote(vec![request.clone()]),
         );
-        reconcile_adopted_attention(&host, waiting_source.id, waiting_instance);
+        reconcile_adopted_attention(
+            &host,
+            waiting_source.id,
+            waiting_instance,
+            automation_owns_attention(&host, waiting_source.id),
+            &identity,
+        );
         assert!(!bridge.waiting_clear_pending(waiting_source.id));
         let recorded = bridge.flush_direct_events().unwrap();
         assert_eq!(recorded.len(), 1);
@@ -1619,10 +1664,168 @@ mod tests {
         // Reconciling the same pending request again does not duplicate or
         // resurrect an already-acknowledged notice.
         bridge.acknowledge(recorded[0].id).unwrap();
-        reconcile_adopted_attention(&host, waiting_source.id, waiting_instance);
+        reconcile_adopted_attention(
+            &host,
+            waiting_source.id,
+            waiting_instance,
+            automation_owns_attention(&host, waiting_source.id),
+            &identity,
+        );
         assert!(bridge.flush_direct_events().unwrap().is_empty());
 
-        // An automation-owned session publishes no session-scoped Waiting notice.
+        // 2. Status-only waiting (no Request object) uses a durable server
+        // identity key so a second adoption with a new execution_instance does
+        // not resurrect an already-acknowledged notice.
+        let status_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let first_status_instance =
+            insert_chat(&host, &status_source, Handle::fixture_waiting_remote());
+        reconcile_adopted_attention(
+            &host,
+            status_source.id,
+            first_status_instance,
+            false,
+            &identity,
+        );
+        let recorded = bridge.flush_direct_events().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].event.evidence.key,
+            "adopted-waiting:status:same-boot:4242:987654:thread-adopted:Waiting"
+        );
+        bridge.acknowledge(recorded[0].id).unwrap();
+
+        let second_status_instance =
+            insert_chat(&host, &status_source, Handle::fixture_waiting_remote());
+        assert_ne!(second_status_instance, first_status_instance);
+        reconcile_adopted_attention(
+            &host,
+            status_source.id,
+            second_status_instance,
+            false,
+            &identity,
+        );
+        assert!(bridge.flush_direct_events().unwrap().is_empty());
+        assert!(
+            bridge
+                .list()
+                .unwrap()
+                .iter()
+                .find(|notice| notice.event.target == Target::Session(status_source.id))
+                .unwrap()
+                .acknowledged
+        );
+
+        // 3. A live callback that already handled attention or settling
+        // activity marks `attention_observed` so post-adoption reconciliation
+        // does not duplicate or overwrite it, while a non-settling Waiting/
+        // Approval activity callback alone does not suppress reconciliation.
+        let live_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let live_instance = insert_chat(
+            &host,
+            &live_source,
+            Handle::fixture_asking_remote(vec![request.clone()]),
+        );
+        changed_owned(
+            &Arc::downgrade(&host),
+            live_source.id,
+            live_instance,
+            Update::AttentionContext {
+                evidence: Evidence {
+                    key: "live-turn:waiting:5".into(),
+                    kind: Kind::Waiting,
+                },
+                content: Some(Content {
+                    conversation: "Live chat".into(),
+                    preview: "Live prompt".into(),
+                    request: Some(RequestType::Approval),
+                }),
+            },
+        );
+        assert!(
+            host.chat_presentation()
+                .stream(live_source.id)
+                .unwrap()
+                .lock()
+                .attention_observed
+        );
+        reconcile_adopted_attention(&host, live_source.id, live_instance, false, &identity);
+        let recorded = bridge.flush_direct_events().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].event.evidence.key, "live-turn:waiting:5");
+        assert_eq!(
+            recorded[0].event.content.as_ref().unwrap().preview,
+            "Live prompt"
+        );
+
+        let split_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let split_instance = insert_chat(
+            &host,
+            &split_source,
+            Handle::fixture_asking_remote(vec![request.clone()]),
+        );
+        changed_owned(
+            &Arc::downgrade(&host),
+            split_source.id,
+            split_instance,
+            Update::Activity {
+                state: ActivityState::Approval,
+                generation: 2,
+                background: None,
+            },
+        );
+        assert!(
+            !host
+                .chat_presentation()
+                .stream(split_source.id)
+                .unwrap()
+                .lock()
+                .attention_observed
+        );
+        reconcile_adopted_attention(&host, split_source.id, split_instance, false, &identity);
+        let recorded = bridge.flush_direct_events().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].event.evidence.key,
+            format!("adopted-waiting:{}", request.id)
+        );
+        changed_owned(
+            &Arc::downgrade(&host),
+            split_source.id,
+            split_instance,
+            Update::Activity {
+                state: ActivityState::Working,
+                generation: 3,
+                background: None,
+            },
+        );
+        assert!(
+            host.chat_presentation()
+                .stream(split_source.id)
+                .unwrap()
+                .lock()
+                .attention_observed
+        );
+        bridge.flush_waiting_clears().unwrap();
+
+        // 4. An automation-owned session publishes no session-scoped Waiting notice.
         let automation_source = crate::chat::fresh_session(
             Provider::Codex,
             TerminalId::new(),
@@ -1679,11 +1882,19 @@ mod tests {
             &automation_source,
             Handle::fixture_asking_remote(vec![request]),
         );
-        reconcile_adopted_attention(&host, automation_source.id, automation_instance);
+        assert!(automation_owns_attention(&host, automation_source.id));
+        reconcile_adopted_attention(
+            &host,
+            automation_source.id,
+            automation_instance,
+            automation_owns_attention(&host, automation_source.id),
+            &identity,
+        );
         assert!(bridge.flush_direct_events().unwrap().is_empty());
 
-        // An adopted Idle chat clears a pre-crash provider Waiting notice
-        // while preserving an unrelated Succeeded notice.
+        // 5. An adopted Idle chat clears a pre-crash provider Waiting notice
+        // while preserving an unrelated Succeeded notice and any undecided
+        // `saved-request:` Waiting notice.
         let idle_source = crate::chat::fresh_session(
             Provider::Codex,
             TerminalId::new(),
@@ -1692,6 +1903,13 @@ mod tests {
         )
         .unwrap();
         let finished_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let saved_request_source = crate::chat::fresh_session(
             Provider::Codex,
             TerminalId::new(),
             root.path().to_path_buf(),
@@ -1716,14 +1934,37 @@ mod tests {
                 kind: Kind::Succeeded,
             },
         ));
-        assert_eq!(bridge.flush_direct_events().unwrap().len(), 2);
+        notifications.record(crate::notifications::Event::session(
+            saved_request_source.id,
+            Provider::Codex,
+            root.path().to_path_buf(),
+            Evidence {
+                key: format!("saved-request:{}", uuid::Uuid::new_v4()),
+                kind: Kind::Waiting,
+            },
+        ));
+        assert_eq!(bridge.flush_direct_events().unwrap().len(), 3);
 
         let (idle_handle, _) = Handle::fixture_remote_attachment_pair();
         let idle_instance = insert_chat(&host, &idle_source, idle_handle.clone());
-        reconcile_adopted_attention(&host, idle_source.id, idle_instance);
+        reconcile_adopted_attention(&host, idle_source.id, idle_instance, false, &identity);
         assert!(bridge.waiting_clear_pending(idle_source.id));
-        let finished_instance = insert_chat(&host, &finished_source, idle_handle);
-        reconcile_adopted_attention(&host, finished_source.id, finished_instance);
+        let finished_instance = insert_chat(&host, &finished_source, idle_handle.clone());
+        reconcile_adopted_attention(
+            &host,
+            finished_source.id,
+            finished_instance,
+            false,
+            &identity,
+        );
+        let saved_request_instance = insert_chat(&host, &saved_request_source, idle_handle);
+        reconcile_adopted_attention(
+            &host,
+            saved_request_source.id,
+            saved_request_instance,
+            false,
+            &identity,
+        );
         bridge.flush_waiting_clears().unwrap();
 
         let notices = bridge.list().unwrap();
@@ -1741,8 +1982,15 @@ mod tests {
                 .unwrap()
                 .acknowledged
         );
+        assert!(
+            !notices
+                .iter()
+                .find(|notice| notice.event.target == Target::Session(saved_request_source.id))
+                .unwrap()
+                .acknowledged
+        );
 
-        // An exited/disconnected handle (Unknown activity) does not clear
+        // 6. An exited/disconnected handle (Unknown activity) does not clear
         // a Waiting notice.
         let unknown_source = crate::chat::fresh_session(
             Provider::Codex,
@@ -1762,7 +2010,7 @@ mod tests {
         ));
         assert_eq!(bridge.flush_direct_events().unwrap().len(), 1);
         let unknown_instance = insert_chat(&host, &unknown_source, Handle::fixture_ended_remote());
-        reconcile_adopted_attention(&host, unknown_source.id, unknown_instance);
+        reconcile_adopted_attention(&host, unknown_source.id, unknown_instance, false, &identity);
         assert!(!bridge.waiting_clear_pending(unknown_source.id));
     }
 }

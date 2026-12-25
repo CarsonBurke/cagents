@@ -809,22 +809,11 @@ thread_local! {
     static ATTENTION_REGISTRY_REACHED: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Whether `id`'s attention belongs to an automation run (or ownership could
-/// not be verified) rather than a session-scoped notification.
-///
-/// Always called outside `HostState` and `ChatStream`.
-fn automation_owns_attention(host: &SharedHost, id: TerminalId) -> bool {
-    let Ok(registry) = super::agent_execution::registry(host) else {
-        return false;
-    };
-    #[cfg(test)]
-    ATTENTION_REGISTRY_REACHED.with(|signal| {
-        if let Some(signal) = signal.borrow_mut().take() {
-            let _ = signal.send(());
-        }
-    });
-    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    let owned = registry.agent_for_session(id).and_then(|agent| match agent {
+fn registry_automation_owns_attention(
+    registry: &super::model::Registry,
+    id: TerminalId,
+) -> Result<bool, String> {
+    registry.agent_for_session(id).and_then(|agent| match agent {
         Some(agent) => Ok(matches!(
             agent.origin,
             crate::agent_execution::Origin::Automation { .. }
@@ -832,7 +821,39 @@ fn automation_owns_attention(host: &SharedHost, id: TerminalId) -> bool {
         // An observation can arrive just after the saved run
         // moves to history. Its attention is still run-scoped.
         None => registry.archived_automation_session(id),
-    });
+    })
+}
+
+/// Whether `id`'s attention belongs to an automation run (or ownership could
+/// not be verified) rather than a session-scoped notification.
+///
+/// Always called outside `HostState` and `ChatStream`.
+fn automation_owns_attention(host: &SharedHost, id: TerminalId) -> bool {
+    let owned = match super::agent_execution::registry(host) {
+        Ok(registry) => {
+            #[cfg(test)]
+            ATTENTION_REGISTRY_REACHED.with(|signal| {
+                if let Some(signal) = signal.borrow_mut().take() {
+                    let _ = signal.send(());
+                }
+            });
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            registry_automation_owns_attention(&registry, id)
+        }
+        Err(_) if super::workspace_reopening(host) => {
+            #[cfg(target_os = "linux")]
+            {
+                super::model::Registry::read_reopening_workspace(|registry| {
+                    registry_automation_owns_attention(registry, id)
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err("The agent execution registry is unavailable".into())
+            }
+        }
+        Err(_) => return false,
+    };
     match owned {
         Ok(true) => true,
         Err(error) => {
@@ -886,7 +907,7 @@ fn changed_for_instance(
         let Some(stream_arc) = host.chat_presentation().stream(id) else {
             return;
         };
-        let stream = stream_arc.lock();
+        let mut stream = stream_arc.lock();
         // Validate the producer under the same leaf stream lock that publishes
         // its update. A retired callback must never target a replacement
         // sharing this pane ID.
@@ -963,19 +984,22 @@ fn changed_for_instance(
         {
             schedules.wake();
         }
-        if let Some(notifications) = host.services().notifications()
-            && stream.handle.actor_identity().is_none()
-            && matches!(
-                &update,
-                Update::Activity { state, .. }
-                    if state.at_rest() || *state == crate::agent::ActivityState::Working
-            )
-        {
-            host.services()
-                .sandbox_approvals()
-                .settle_provider_waiting(&stream.session, &notifications);
+        if matches!(
+            &update,
+            Update::Activity { state, .. }
+                if state.at_rest() || *state == crate::agent::ActivityState::Working
+        ) {
+            stream.attention_observed = true;
+            if let Some(notifications) = host.services().notifications()
+                && stream.handle.actor_identity().is_none()
+            {
+                host.services()
+                    .sandbox_approvals()
+                    .settle_provider_waiting(&stream.session, &notifications);
+            }
         }
         if let Update::Attention(evidence) | Update::AttentionContext { evidence, .. } = &update {
+            stream.attention_observed = true;
             if evidence.kind == crate::notifications::Kind::Failed {
                 super::unfinished::failed(&host, &stream.current_session());
             }

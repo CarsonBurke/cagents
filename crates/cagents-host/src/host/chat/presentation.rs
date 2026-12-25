@@ -63,6 +63,10 @@ pub(in crate::host) struct ChatStream {
     /// Whether its process began the conversation, in a permission mode that
     /// is still to be noted.
     pub(in crate::host) starts_unnoted: bool,
+    /// Whether `changed_for_instance` has already handled a live attention or
+    /// settling activity callback for this stream, so post-adoption
+    /// reconciliation does not duplicate or overwrite it.
+    pub(in crate::host) attention_observed: bool,
 }
 
 impl ChatStream {
@@ -85,6 +89,7 @@ impl ChatStream {
             returning_to: None,
             mode_known: false,
             starts_unnoted: false,
+            attention_observed: false,
         }
     }
 
