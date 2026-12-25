@@ -368,6 +368,8 @@ pub enum Action {
     ClearSelection,
     /// Asks to dismiss what is selected and still open.
     DismissSelected,
+    /// What a row's own menu does with its work.
+    OnRow(CardRef, RowCommand),
     /// Asks to delete the worktrees of the branches selected.
     DeleteSelected,
     /// Opens the chat of the agent on a row that waits for the person or
@@ -448,6 +450,40 @@ impl Action {
     }
 }
 
+/// What a row's menu offers besides stewarding: the places its work is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowCommand {
+    OpenWorktree,
+    OpenOnGitHub,
+    OpenLinearIssue,
+    CopyBranch,
+}
+
+impl RowCommand {
+    const ALL: [Self; 4] = [
+        Self::OpenWorktree,
+        Self::OpenOnGitHub,
+        Self::OpenLinearIssue,
+        Self::CopyBranch,
+    ];
+
+    /// What it does for `item`, or nothing where that has no such place.
+    fn effect(self, item: &crate::work::Item) -> Option<work_ui::Effect> {
+        use work_ui::Effect;
+        match self {
+            Self::OpenWorktree => Some(Effect::OpenWorktree {
+                project: item.project.clone(),
+                path: item.worktree.as_ref()?.path.clone(),
+            }),
+            Self::OpenOnGitHub => Some(Effect::OpenOnGitHub(
+                item.pull_request.as_ref()?.url.clone(),
+            )),
+            Self::OpenLinearIssue => Some(Effect::OpenUrl(item.linear.as_ref()?.url.clone()?)),
+            Self::CopyBranch => Some(Effect::Copy(work_ui::copy_branch(item)?.clone())),
+        }
+    }
+}
+
 /// What only the application can do for this view.
 #[derive(Debug, Clone)]
 pub enum Effect {
@@ -466,6 +502,8 @@ pub enum Effect {
     Show(CardRef),
     /// Hand the Work board what one of its parts here was asked to do.
     Work(Box<work_ui::Action>),
+    /// Do with work of the board what the board does with it.
+    Board(work_ui::Effect),
     /// Remember the pull request filter.
     SavePullRequestFilter(PullRequestFilter),
     /// Read the daemon's revision of the candidates and, unless it is the
@@ -1595,6 +1633,12 @@ impl State {
                 }
                 vec![Effect::ConfirmDelete(clearable)]
             }
+            Action::OnRow(card, command) => (self.rows.iter())
+                .find(|row| row.card == card)
+                .and_then(|row| command.effect(self.item(row)?))
+                .map(Effect::Board)
+                .into_iter()
+                .collect(),
             Action::OpenChat(chat) => vec![Effect::OpenChat(chat)],
             Action::SettleSelected => {
                 let stopped = self.selected_stopped().concat();

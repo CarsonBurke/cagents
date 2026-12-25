@@ -1327,7 +1327,8 @@ show only for chats this window has loaded.
 To have an automation look after work, press **Steward** on its row, or `S`; do
 it again to take it back while it still waits. The row then says what becomes of
 it, such as "Will be stewarded" or "Merged". Right-click the row to have it
-merged as well.
+merged as well, or to open its worktree, its pull request on GitHub or its
+Linear issue, or to copy the name of its branch.
 
 A **bold title** is work you haven't opened since it last changed: since its
 last commit was pushed, or without a pull request, since anything in its branch

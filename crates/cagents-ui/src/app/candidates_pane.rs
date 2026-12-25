@@ -425,6 +425,7 @@ impl Cagents {
             }
             Effect::Show(card) => self.open_candidate(card),
             Effect::Work(action) => self.update_work_ui(*action),
+            Effect::Board(effect) => self.work_effect(effect),
             Effect::SavePullRequestFilter(filter) => self.save_candidates_filter(filter),
             Effect::List(ticket, known) => {
                 let items = self.candidates_ui.items();

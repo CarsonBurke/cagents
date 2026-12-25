@@ -301,6 +301,8 @@ pub enum Effect {
         url: String,
     },
     OpenUrl(String),
+    /// Open this pull request where the person merges it.
+    OpenOnGitHub(String),
     OpenFolder,
     FocusSession(TerminalId),
     /// Draft a chat about pull request `number`, in its worktree if it has
@@ -2319,7 +2321,7 @@ pub fn layout_switch<'a>(current: Layout, candidates: bool) -> Element<'a, Actio
 }
 
 /// Clipboard text cannot preserve an invalid branch name's raw bytes.
-fn copy_branch(item: &Item) -> Option<&String> {
+pub(crate) fn copy_branch(item: &Item) -> Option<&String> {
     if let ItemKey::Branch(identity) = &item.key
         && crate::work::branch_name(identity).to_str().is_none()
     {
@@ -2765,16 +2767,7 @@ fn details(item: &Item) -> Option<String> {
             None => title.clone(),
         });
     }
-    if let Some(comparison) = &item.comparison
-        && (comparison.ahead > 0 || comparison.behind > 0)
-    {
-        lines.push(format!(
-            "{} ahead of and {} behind {}",
-            commits(comparison.ahead),
-            commits(comparison.behind),
-            comparison.base
-        ));
-    }
+    lines.extend(item.comparison.as_ref().and_then(ahead_and_behind));
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
@@ -3137,6 +3130,21 @@ fn cards(count: usize) -> String {
     match count {
         1 => "1 card".to_owned(),
         count => format!("{count} cards"),
+    }
+}
+
+/// How far a branch has gone from its base, such as `3 commits ahead of main,
+/// 1 behind`, or nothing where it is level with it.
+pub(crate) fn ahead_and_behind(comparison: &crate::work::Comparison) -> Option<String> {
+    let base = &comparison.base;
+    match (comparison.ahead, comparison.behind) {
+        (0, 0) => None,
+        (ahead, 0) => Some(format!("{} ahead of {base}", commits(ahead))),
+        (0, behind) => Some(format!("{} behind {base}", commits(behind))),
+        (ahead, behind) => Some(format!(
+            "{} ahead of {base}, {behind} behind",
+            commits(ahead)
+        )),
     }
 }
 

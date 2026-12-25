@@ -8,17 +8,17 @@
 //! everything that costs more than a lookup was worked out in [`super::rows`]
 //! when the work changed.
 
-use std::{borrow::Cow, path::PathBuf};
+use std::{borrow::Cow, collections::HashMap, path::PathBuf};
 
 use cosmic::{
     Element, Theme,
     iced::{self, Alignment, Length, Padding},
-    widget,
+    widget::{self, menu},
 };
 
 use super::{
-    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, STEWARD_KEY, State,
-    candidates, files, fold_id,
+    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, RowCommand,
+    STEWARD_KEY, State, candidates, files, fold_id,
     outbox::{self, Standing},
     row_id,
     rows::{self, Fold, Group, Line, Row},
@@ -765,12 +765,19 @@ impl<'a> View<'a> {
         .height(Length::Shrink)
         .on_press_maybe(self.gated(Action::Click(row.card.clone())));
         let mut button = owned(row.card.clone(), hover_reveal::region(button, &hover));
-        if let Some((queue, item)) =
-            (state.steward.as_deref().zip(entry.item)).filter(|_| !row.is_finished())
-        {
+        if let Some(item) = entry.item {
             button = context_menu_lazy(button, move || {
-                let choices = state.steward_choices(queue, item, selected);
-                steward_ui::menu_choices(&choices, Action::Steward)
+                let mut choices = row_choices(&row.card, item);
+                let queue = state.steward.as_deref().filter(|_| !row.is_finished());
+                if queue.is_some() && !choices.is_empty() {
+                    choices.push(menu::Item::Divider);
+                }
+                let mut entries = menu::items(&HashMap::new(), choices);
+                if let Some(queue) = queue {
+                    let choices = state.steward_choices(queue, item, selected);
+                    entries.extend(steward_ui::menu_choices(&choices, Action::Steward));
+                }
+                entries
             });
         }
         // Space selects the row, as it does wherever the keyboard is in the
@@ -959,6 +966,17 @@ impl<'a> View<'a> {
                 text: steward_ui::sentence(stewarded, landing),
                 class,
                 drawn: true,
+            });
+        }
+        // Told after what needs the person: every branch has some of it.
+        if let Some(gone) = (entry.item)
+            .filter(|_| !entry.row.pull_request && !entry.row.is_finished())
+            .and_then(|item| work_ui::ahead_and_behind(item.comparison.as_ref()?))
+        {
+            said.push(Said {
+                drawn: said.len() < DRAWN_SENTENCES,
+                text: gone.into(),
+                class: design::muted_text,
             });
         }
         said
@@ -1574,6 +1592,35 @@ struct Said<'a> {
     class: TextClass,
     /// Whether the row has room for it, or else tells it on hover.
     drawn: bool,
+}
+
+/// Where a row's own menu leads, without the places its work doesn't have.
+fn row_choices<'a>(card: &'a CardRef, item: &Item) -> Vec<menu::Item<OnRow<'a>, &'static str>> {
+    RowCommand::ALL
+        .into_iter()
+        .filter(|command| command.effect(item).is_some())
+        .map(|command| {
+            let (label, icon) = match command {
+                RowCommand::OpenWorktree => ("Open worktree", Icon::OpenFolder),
+                RowCommand::OpenOnGitHub => ("Open on GitHub", Icon::Browser),
+                RowCommand::OpenLinearIssue => ("Open Linear issue", Icon::Browser),
+                RowCommand::CopyBranch => ("Copy branch name", Icon::Copy),
+            };
+            menu::Item::Button(label, Some(icon.handle()), OnRow(card, command))
+        })
+        .collect()
+}
+
+/// A choice of a row's menu, as the native menu takes one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OnRow<'a>(&'a CardRef, RowCommand);
+
+impl menu::Action for OnRow<'_> {
+    type Message = Action;
+
+    fn message(&self) -> Action {
+        Action::OnRow(self.0.clone(), self.1)
+    }
 }
 
 /// When a row's work last changed, over which is what else is known of it.

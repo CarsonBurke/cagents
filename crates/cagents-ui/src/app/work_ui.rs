@@ -91,7 +91,7 @@ impl Cagents {
         Task::batch([follow_up, keyboard, effect])
     }
 
-    fn work_effect(&mut self, effect: Effect) -> Task<Message> {
+    pub(super) fn work_effect(&mut self, effect: Effect) -> Task<Message> {
         match effect {
             Effect::Focus(control) => {
                 iced::widget::operation::focus(control).map(cosmic::Action::App)
@@ -165,6 +165,12 @@ impl Cagents {
             }
             Effect::OpenUrl(url) => match Url::parse(&url) {
                 Ok(url) if matches!(url.scheme(), "https" | "http") => self.open_clicked_link(url),
+                _ => Task::none(),
+            },
+            Effect::OpenOnGitHub(url) => match Url::parse(&url) {
+                Ok(url) if matches!(url.scheme(), "https" | "http") => {
+                    self.open_pull_request_on_github(url)
+                }
                 _ => Task::none(),
             },
             Effect::OpenFolder => {

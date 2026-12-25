@@ -3576,6 +3576,70 @@ fn s_marks_for_stewarding_and_takes_the_mark_back() {
     assert_eq!(asked(&mut state), None);
 }
 
+/// A row's menu leads where its work is, and only there.
+#[test]
+fn a_rows_menu_offers_the_places_its_work_has() {
+    let filed = branch("atlas", "a", "First", 1);
+    let mut reviewed = branch("atlas", "b", "Second", 2);
+    reviewed.pull_request = Some(pull_request(48, "Keep labels upright"));
+    reviewed.worktree = None;
+    let offered = |item: &Item| {
+        RowCommand::ALL
+            .into_iter()
+            .filter(|command| command.effect(item).is_some())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        offered(&filed),
+        [RowCommand::OpenWorktree, RowCommand::CopyBranch]
+    );
+    assert_eq!(
+        offered(&reviewed),
+        [RowCommand::OpenOnGitHub, RowCommand::CopyBranch]
+    );
+
+    let mut state = viewing(board(&["atlas"], vec![filed.clone()]), Vec::new());
+    let mut choose = |command| {
+        let card = CardRef::of(&filed);
+        state.update(Action::OnRow(card, command))
+    };
+    let opened = choose(RowCommand::OpenWorktree);
+    let [Effect::Board(work_ui::Effect::OpenWorktree { project, path })] = &opened[..] else {
+        panic!("{opened:?}");
+    };
+    let worktree = filed.worktree.as_ref().expect("a worktree");
+    assert_eq!((project, path), (&filed.project, &worktree.path));
+    assert!(choose(RowCommand::OpenOnGitHub).is_empty());
+}
+
+/// How far a branch has gone from its base is on its row. A pull request says
+/// on GitHub what it is compared with.
+#[test]
+fn a_branchs_row_says_how_far_it_is_from_its_base() {
+    let mut item = branch("atlas", "a", "wip", 1);
+    // Work to go through, however far from its base.
+    item.dirty = Some(work::Dirty {
+        paths: 1,
+        ..Default::default()
+    });
+    let name = |item: &Item| row_name(&viewing(board(&["atlas"], vec![item.clone()]), Vec::new()));
+    let mut from_base = |ahead, behind| {
+        item.comparison = Some(work::Comparison {
+            base: "main".to_owned(),
+            ahead,
+            behind,
+        });
+        name(&item)
+    };
+    let both = from_base(3, 1);
+    assert!(both.contains("3 commits ahead of main, 1 behind"), "{both}");
+    assert!(from_base(1, 0).contains("1 commit ahead of main"));
+    assert!(from_base(0, 2).contains("2 commits behind main"));
+    assert!(!from_base(0, 0).contains("main"));
+    item.pull_request = Some(pull_request(48, "Keep labels upright"));
+    assert!(!name(&item).contains("ahead of"));
+}
+
 /// A pull request that lacks commits made in its worktree is not all there is
 /// to review. A branch without one has nothing to be behind.
 #[test]
