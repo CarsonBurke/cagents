@@ -49,6 +49,12 @@ const DESCRIPTOR_LIMIT: usize = 1 + STANDBY_RECEIPT_DESCRIPTORS;
 enum Activation {
     Fresh,
     Lease,
+    /// The update killed the service that had the lease. `ended` names the
+    /// conversations that ended with it.
+    #[cfg(target_os = "linux")]
+    AfterKill {
+        ended: std::path::PathBuf,
+    },
     Checkpoint,
     #[cfg(target_os = "macos")]
     ReadyCheckpoint,
@@ -555,6 +561,25 @@ impl Parked {
         self.wait_for_activation(timeout, overdue)
     }
 
+    /// Starts serving in place of a service that was killed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn activate_after_kill(
+        &mut self,
+        lease: &LeaseHandoff,
+        ended: &Path,
+        timeout: Duration,
+        overdue: impl FnOnce(),
+    ) -> io::Result<()> {
+        self.check_running()?;
+        self.transferred = true;
+        self.channel.write_all(&[0])?;
+        let request = Activation::AfterKill {
+            ended: ended.to_owned(),
+        };
+        send(&self.channel, &request, &[lease.descriptor()])?;
+        self.wait_for_activation(timeout, overdue)
+    }
+
     fn wait_for_activation(&mut self, timeout: Duration, overdue: impl FnOnce()) -> io::Result<()> {
         let result = wait_for_start(&self.channel, timeout, overdue);
         if let Err(error) = &result
@@ -596,7 +621,7 @@ impl Drop for Parked {
 pub struct Activated {
     channel: UnixStream,
     #[cfg(target_os = "linux")]
-    replaces_killed: bool,
+    ended: Option<std::path::PathBuf>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     publication: Option<crate::update::LocalPublication>,
     #[cfg(target_os = "macos")]
@@ -622,11 +647,11 @@ impl Activated {
             .and_then(|()| send(stream, &reason, &[]));
     }
 
-    /// Whether this service follows one that was killed for an update, which
-    /// can still go back to it. It is handed the lease and no checkpoint.
+    /// Names the conversations that ended with the service this one follows,
+    /// if an update killed that one. The update can still go back to it.
     #[cfg(target_os = "linux")]
-    pub fn replaces_killed(&self) -> bool {
-        self.replaces_killed
+    pub fn ended(&self) -> Option<&Path> {
+        self.ended.as_deref()
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -788,7 +813,10 @@ pub unsafe fn await_activation() -> io::Result<Activated> {
     Ok(Activated {
         channel: control,
         #[cfg(target_os = "linux")]
-        replaces_killed: matches!(request, Activation::Lease),
+        ended: match request {
+            Activation::AfterKill { ended } => Some(ended),
+            _ => None,
+        },
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         publication,
         #[cfg(target_os = "macos")]

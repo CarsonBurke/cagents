@@ -78,7 +78,7 @@ mod review_fixture;
 mod takeover;
 pub use recovery::TargetRecoveryRequired;
 #[cfg(target_os = "linux")]
-pub use takeover::take_over;
+pub use takeover::{EndedChat, take_over};
 pub mod source;
 #[cfg(feature = "host")]
 pub mod stopped_turns;

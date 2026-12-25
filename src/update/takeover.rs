@@ -5,6 +5,10 @@
 //! service finds the chats and terminals again, as after a crash. So this
 //! version's starts beside it, the old one is killed, and the new one goes on.
 //!
+//! Not every provider outlives it. What such a chat was doing is noted before
+//! the kill: the new service has the agents among them go on, and the windows
+//! offer to resume the others.
+//!
 //! 0.2.19 couldn't open its registry again once this version has. A copy made
 //! between the two brings it back when this version doesn't start here.
 //!
@@ -17,6 +21,7 @@ use crate::{
     daemon::{RuntimePaths, lease_handoff::LeaseHandoff, standby::Parked},
     install_guard::CurrentExchange,
     instance::UiUpdateGuard,
+    model::TerminalId,
     pinned_process::PinnedProcess,
 };
 
@@ -26,6 +31,10 @@ const OLDEST_REPLACEABLE: Version = Version::new(0, 2, 19);
 const STOP_WAIT: Duration = Duration::from_secs(30);
 /// How long windows that saved themselves may take to close.
 const CLOSE_WAIT: Duration = Duration::from_secs(45);
+/// How long the service to be killed may take to say what it hosts.
+const NOTE_WAIT: Duration = Duration::from_secs(10);
+/// How much longer a service may take to start for each session it finds again.
+const SESSION_WAIT: Duration = Duration::from_secs(3);
 
 /// Finishes the update `job_id` in place of the installed version's worker,
 /// which waits for the installer that runs this. False leaves the update to
@@ -44,24 +53,132 @@ pub fn take_over(job_id: &str) -> Result<bool, UpdateError> {
         else {
             return Ok(false);
         };
+        let replaced = result.is_ok();
         let result = finish_worker(&state, &mut job, result, &mut floor::Survivors::default());
         let recorded =
             read_job(&state)?.is_some_and(|saved| saved.id == job.id && saved.phase == job.phase);
-        if !recorded {
+        if !recorded && !replaced {
             return result.map(|()| true);
         }
     }
-    // The result is recorded. That worker would go on with its own update.
+    // That worker would go on with its own update.
     worker.signal(libc::SIGKILL)?;
     worker.wait_for_exit(STOP_WAIT)?;
     forget(job_id);
     Ok(true)
 }
 
-/// Removes what [`replace`] kept, once the update's result is recorded.
+/// Removes what [`replace`] kept, once the update's result is recorded. While
+/// no service runs, it may be all there is of the previous version's.
 pub(super) fn forget(job: &str) {
-    if let Err(error) = Kept::of(job).and_then(|kept| kept.remove()) {
+    let forgotten = RuntimePaths::discover()
+        .and_then(|paths| crate::daemon::running_process_at(&paths))
+        .map_err(io::Error::other)
+        .and_then(|serving| match serving {
+            Some(_) => Kept::of(job)?.remove(),
+            None => Ok(()),
+        });
+    if let Err(error) = forgotten {
         eprintln!("Could not remove what the update kept: {error}");
+    }
+}
+
+/// What a killed service hosted.
+#[derive(Default, Serialize, Deserialize)]
+struct Hosted {
+    sessions: u32,
+    /// The conversations at work that ended with it.
+    ended: Vec<EndedChat>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct EndedChat {
+    outcome: in_flight::Outcome,
+    permission_mode: Option<String>,
+}
+
+impl EndedChat {
+    /// Reads the note a service is started with; see
+    /// [`crate::daemon::standby::Activated::ended`].
+    pub fn read(note: &Path) -> io::Result<Vec<Self>> {
+        Ok(Hosted::read(note)?.ended)
+    }
+
+    pub fn id(&self) -> TerminalId {
+        self.outcome.work.id
+    }
+
+    /// The permission mode it had last, which its agent keeps.
+    pub fn permission_mode(&self) -> Option<&str> {
+        self.permission_mode.as_deref()
+    }
+}
+
+impl Hosted {
+    fn read(note: &Path) -> io::Result<Self> {
+        Ok(match optional(fs::read(note))? {
+            Some(note) => serde_json::from_slice(&note)?,
+            None => Self::default(),
+        })
+    }
+
+    /// Asks the running service. A chat whose helper keeps its provider isn't
+    /// touched by the kill.
+    fn observe(paths: &RuntimePaths) -> Result<Self, UpdateError> {
+        let mut service = source::Client::connect(&paths.socket)
+            .map_err(|error| invalid(error.to_string()))?
+            .with_busy_patience(source::BusyPatience::shared_for(NOTE_WAIT));
+        let impact = service.upgrade_impact(impact::Policy::Interrupt)?;
+        let chats = service.list_chats()?;
+        let mut hosted = Self {
+            sessions: impact.sessions.len().try_into().unwrap_or(u32::MAX),
+            ended: Vec::new(),
+        };
+        for session in impact.sessions {
+            if session.kind != impact::SessionKind::NativeChat
+                || session.disposition == impact::Disposition::Continues
+            {
+                continue;
+            }
+            let Some(chat) = chats.iter().find(|chat| chat.id == session.id) else {
+                continue;
+            };
+            match service.capture_chat_snapshot(chat.clone()) {
+                Ok(snapshot) => {
+                    hosted
+                        .ended
+                        .extend(EndedChat::observe(session.title, chat, &snapshot));
+                }
+                Err(error) => eprintln!("Could not see what a chat is doing: {error}"),
+            }
+        }
+        Ok(hosted)
+    }
+}
+
+impl EndedChat {
+    fn observe(
+        label: String,
+        chat: &crate::chat::Session,
+        snapshot: &crate::chat::Snapshot,
+    ) -> Option<Self> {
+        let work = in_flight::InFlight::observe(chat.id, chat.launch.provider, snapshot);
+        // Whoever stops a turn doesn't want it to go on.
+        if work.is_empty() || snapshot.stopping() {
+            return None;
+        }
+        let resume_point = floor::update_resume_point(&chat.launch, snapshot);
+        Some(Self {
+            outcome: in_flight::Outcome {
+                work,
+                resume: in_flight::ResumeData::default(),
+                resume_unverified: resume_point.is_none(),
+                resume_point,
+                label,
+                fate: in_flight::Fate::Interrupted,
+            },
+            permission_mode: snapshot.permission_mode.clone(),
+        })
     }
 }
 
@@ -160,7 +277,9 @@ fn declined(error: &dyn std::fmt::Display) {
 /// The version to go back to, if the running service can be replaced at once.
 fn previous_root(candidate: &InstallLayout) -> Option<PathBuf> {
     let owner = installed_daemon_owner(candidate).ok()??;
-    if installed_version(&owner.version).ok()? < OLDEST_REPLACEABLE {
+    if owner.version_root == candidate.version_root
+        || installed_version(&owner.version).ok()? < OLDEST_REPLACEABLE
+    {
         return None;
     }
     let served = served_version_root(candidate).ok()?;
@@ -201,8 +320,32 @@ impl Takeover<'_> {
         self.candidate.version_root.join("bin").join(DAEMON_BINARY)
     }
 
+    /// The service that has the runtime. Its lock names nobody for a moment
+    /// while one ends or starts.
     fn running(&self) -> Result<Option<PinnedProcess>, UpdateError> {
-        crate::daemon::running_process_at(&self.paths).map_err(|error| invalid(error.to_string()))
+        let deadline = Instant::now() + STOP_WAIT;
+        loop {
+            match crate::daemon::running_process_at(&self.paths) {
+                Ok(running) => return Ok(running),
+                Err(error) if Instant::now() >= deadline => return Err(invalid(error.to_string())),
+                Err(_) => thread::sleep(Duration::from_millis(25)),
+            }
+        }
+    }
+
+    /// What the service this update killed, or is about to, hosted.
+    fn hosted(&self) -> Hosted {
+        Hosted::read(&self.kept.hosted()).unwrap_or_else(|error| {
+            eprintln!("Could not read what the previous version hosted: {error}");
+            Hosted::default()
+        })
+    }
+
+    /// A service finds its sessions again before it serves. One that can't
+    /// start ends, so this is for one that hangs.
+    fn start_timeout(&self) -> Result<Duration, UpdateError> {
+        Ok(crate::install_guard::daemon_start_timeout()?
+            + SESSION_WAIT.saturating_mul(self.hosted().sessions))
     }
 
     fn is_candidate(&self, process: &PinnedProcess) -> bool {
@@ -289,11 +432,16 @@ impl Takeover<'_> {
         set_phase(self.state, self.job, UpdatePhase::Installing, &message)?;
         prepared.standby.check_running()?;
         let standby = PinnedProcess::open(prepared.standby.pid())?;
-        let timeout = crate::install_guard::daemon_start_timeout()?;
         if let Some(running) = self.running()? {
+            let hosted = Hosted::observe(&self.paths).unwrap_or_else(|error| {
+                eprintln!("Could not see what the previous version hosts: {error}");
+                Hosted::default()
+            });
+            self.kept.note_hosted(&hosted)?;
             stop(&running)?;
         }
         let lease = self.lease()?;
+        let timeout = self.start_timeout()?;
         self.kept.copy_stores()?;
         if let Some(selection) = prepared.selection.take() {
             selection.commit()?;
@@ -301,7 +449,7 @@ impl Takeover<'_> {
         let mut overdue = false;
         let started = prepared
             .standby
-            .activate(&self.daemon(), Some(&lease), None, timeout, || {
+            .activate_after_kill(&lease, &self.kept.hosted(), timeout, || {
                 // The previous version can serve again once this one is gone.
                 overdue = true;
                 let _ = standby.signal(libc::SIGKILL);
@@ -323,7 +471,7 @@ impl Takeover<'_> {
     /// Waits until the new service has found again what the old one hosted.
     /// It serves by now, so what it couldn't find is no reason to go back.
     fn confirm(&self, standby: Option<&PinnedProcess>) -> Result<(), UpdateError> {
-        let timeout = crate::install_guard::daemon_start_timeout()?;
+        let timeout = self.start_timeout()?;
         let pid = standby.map(PinnedProcess::pid);
         match installed::confirm_daemon_ready(&self.daemon(), pid, timeout) {
             Err(error) if self.serves_candidate() => {
@@ -362,7 +510,7 @@ impl Takeover<'_> {
         }
         installed::refresh_selected_editor_mime_database(self.candidate);
         let pane_notes = self.reopen(guard, &self.candidate.version_root);
-        windows::forget_slots(self.state, self.job);
+        self.job.in_flight = self.interrupted();
         Completion {
             handoff: Handoff::Served,
             pane_notes,
@@ -378,28 +526,36 @@ impl Takeover<'_> {
             windows::restore_displays(&mut guard, self.state, self.job, &slots)?;
             Ok(guard.relaunch_missing_windows_with_notes(&slots, &ui)?)
         });
-        reopened.unwrap_or_else(|error| {
-            Some(format!(
+        match reopened {
+            Ok(notes) => {
+                windows::forget_slots(self.state, self.job);
+                notes
+            }
+            Err(error) => Some(format!(
                 "Not every window opened again. Open cagents to get them back. {error}"
-            ))
-        })
+            )),
+        }
+    }
+
+    /// The work in progress that ended with the killed service.
+    fn interrupted(&self) -> Vec<in_flight::Outcome> {
+        let hosted = self.hosted();
+        hosted.ended.into_iter().map(|chat| chat.outcome).collect()
     }
 
     /// Leaves the previous version serving and its windows open, and returns
     /// what to say about it.
-    fn go_back(mut self, guard: UiUpdateGuard, error: UpdateError) -> UpdateError {
+    fn go_back(self, mut guard: UiUpdateGuard, error: UpdateError) -> UpdateError {
         let running = self.running().ok().flatten();
         if self.kept.reason().is_none()
             && running.is_some_and(|process| !self.is_candidate(&process))
         {
             // It was never stopped.
-            if guard.prepared_window_slots().is_empty() {
-                self.reopen(guard, &self.previous);
-            } else {
-                drop(guard);
-            }
-            windows::forget_slots(self.state, self.job);
-            return error;
+            guard.cancel_prepared_windows();
+            return match self.reopen(guard, &self.previous) {
+                Some(note) => invalid(format!("{}\n\n{note}", error.record_message())),
+                None => error,
+            };
         }
         let reason = error.record_message();
         eprintln!("{reason}");
@@ -412,13 +568,14 @@ impl Takeover<'_> {
             &format!("Starting cagents {old} again"),
         );
         let back = self.start_previous(&guard, &reason);
-        if let Some(note) = self.reopen(guard, &self.previous) {
-            eprintln!("{note}");
-        }
-        windows::forget_slots(self.state, self.job);
+        let windows = self
+            .reopen(guard, &self.previous)
+            .map(|note| format!("\n\n{note}"))
+            .unwrap_or_default();
+        self.job.in_flight = self.interrupted();
         match back {
             Ok(()) => invalid(format!(
-                "cagents {new} didn't start here, so {old} is back. {reason}"
+                "cagents {new} didn't start here, so {old} is back. {reason}{windows}"
             )),
             Err(error) => {
                 eprintln!("{error}");
@@ -433,7 +590,7 @@ impl Takeover<'_> {
                     }
                 };
                 invalid(format!(
-                    "cagents {new} didn't start here, and {old} didn't start again either. {error}{kept}"
+                    "cagents {new} didn't start here, and {old} didn't start again either. {error}{kept}{windows}"
                 ))
             }
         }
@@ -473,8 +630,7 @@ impl Takeover<'_> {
             }
         }
         guard.inherit_for_install(&mut command)?;
-        let timeout = crate::install_guard::daemon_start_timeout()?;
-        let started = crate::install_guard::wait_daemon_start(&mut command, timeout);
+        let started = crate::install_guard::wait_daemon_start(&mut command, self.start_timeout()?);
         let reason = output.and_then(|output| output.record(&mut io::stderr().lock()));
         started
             .map_err(|failure| installed::startup_failure(&failure.error, reason.as_deref(), false))
@@ -521,7 +677,11 @@ impl Kept {
             if name.as_encoded_bytes().starts_with(KEPT_PREFIX.as_bytes())
                 && entry.path() != self.directory
             {
-                fs::remove_dir_all(entry.path())?;
+                let earlier = Self {
+                    data: self.data.clone(),
+                    directory: entry.path(),
+                };
+                earlier.remove()?;
             }
         }
         create_directory(&self.directory)?;
@@ -529,6 +689,17 @@ impl Kept {
             previous,
             self.directory.join("previous"),
         ))
+    }
+
+    /// Where [`Self::note_hosted`] leaves its note.
+    fn hosted(&self) -> PathBuf {
+        self.directory.join("hosted.json")
+    }
+
+    fn note_hosted(&self, hosted: &Hosted) -> Result<(), UpdateError> {
+        let partial = self.directory.join("hosted.partial");
+        fs::write(&partial, serde_json::to_vec(hosted)?)?;
+        Ok(fs::rename(partial, self.hosted())?)
     }
 
     /// Copies the stores nobody has open. Copies an earlier run finished stay:
@@ -583,7 +754,7 @@ impl Kept {
     /// Keeps the copied stores for the person. Returns where they are.
     fn set_aside(&self) -> io::Result<Option<PathBuf>> {
         let stores = self.directory.join("stores");
-        if !stores.join(STORES[0]).try_exists()? {
+        if !STORES.iter().any(|name| stores.join(name).exists()) {
             return Ok(None);
         }
         let aside = self
@@ -593,7 +764,11 @@ impl Kept {
         Ok(Some(aside))
     }
 
+    /// What should have gone back and didn't stays with the person.
     fn remove(&self) -> io::Result<()> {
+        if self.reason().is_some() {
+            self.set_aside()?;
+        }
         optional(fs::remove_dir_all(&self.directory)).map(drop)
     }
 }
@@ -723,5 +898,76 @@ mod tests {
         assert_eq!(kept.reason(), None);
         kept.note_reason("The disk is full");
         assert_eq!(kept.reason().as_deref(), Some("The disk is full"));
+    }
+
+    #[test]
+    fn a_registry_that_did_not_go_back_is_not_removed() {
+        let data = tempfile::tempdir().unwrap();
+        write(data.path(), ["old", "old log", ""]);
+        let kept = Kept::beside(data.path().to_owned(), JOB);
+        kept.begin(Path::new("/prefix/versions/0.2.19")).unwrap();
+        kept.copy_stores().unwrap();
+        write(data.path(), ["new", "new log", ""]);
+        kept.note_reason("It didn't start");
+        kept.remove().unwrap();
+
+        let aside = fs::read_dir(data.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        assert_eq!(read(&aside), some(["old", "old log"]));
+        assert!(!kept.directory.exists());
+    }
+
+    #[test]
+    fn a_chat_at_work_is_noted_with_its_permission_mode() {
+        let chat: crate::chat::Session = serde_json::from_value(serde_json::json!({
+            "id": TerminalId::new(),
+            "launch": {
+                "provider": "codex",
+                "recipe": {
+                    "program": "codex",
+                    "arguments": [],
+                    "working_directory": "/repo",
+                    "environment": {},
+                },
+                "session_id": "thread",
+            },
+        }))
+        .unwrap();
+        let at_work = crate::chat::Snapshot {
+            session_id: Some("thread".into()),
+            busy: true,
+            permission_mode: Some("plan".into()),
+            ..Default::default()
+        };
+        let observe = |snapshot: &crate::chat::Snapshot| {
+            EndedChat::observe("Fix the build".into(), &chat, snapshot)
+        };
+        let stopping = crate::chat::Snapshot {
+            detail: crate::chat::TURN_STOPPING.into(),
+            ..at_work.clone()
+        };
+        assert!(observe(&stopping).is_none());
+        assert!(observe(&Default::default()).is_none());
+
+        let data = tempfile::tempdir().unwrap();
+        let kept = Kept::beside(data.path().to_owned(), JOB);
+        assert!(EndedChat::read(&kept.hosted()).unwrap().is_empty());
+        kept.begin(Path::new("/prefix/versions/0.2.19")).unwrap();
+        let hosted = Hosted {
+            sessions: 3,
+            ended: observe(&at_work).into_iter().collect(),
+        };
+        kept.note_hosted(&hosted).unwrap();
+        let [ended] = &EndedChat::read(&kept.hosted()).unwrap()[..] else {
+            panic!("one chat was at work");
+        };
+        assert_eq!(ended.id(), chat.id);
+        assert_eq!(ended.permission_mode(), Some("plan"));
+        assert!(ended.outcome.work.turn);
+        assert!(ended.outcome.lost());
+        assert_eq!(ended.outcome.label, "Fix the build");
     }
 }

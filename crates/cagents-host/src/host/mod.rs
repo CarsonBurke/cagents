@@ -1840,7 +1840,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(target_os = "linux")]
     let require_workspace = standby
         .as_ref()
-        .is_some_and(daemon::standby::Activated::replaces_killed);
+        .is_some_and(|standby| standby.ended().is_some());
     #[cfg(not(target_os = "linux"))]
     let require_workspace = false;
     let initialized = initialize_serving_host(
@@ -1893,6 +1893,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         && let Err(error) = crate::update::stopped_turns::keep()
     {
         tracing::warn!(%error, "could not keep which turns the update stopped");
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(ended) = standby.as_ref().and_then(daemon::standby::Activated::ended)
+        && let Err(error) = update_recovery::continue_ended(&host, ended)
+    {
+        tracing::warn!(%error, "agents the update cut off do not go on by themselves");
     }
     let mut recovered_prepared = false;
     #[cfg(target_os = "macos")]

@@ -127,7 +127,10 @@ pub(super) fn finish_worker(
     let unattached = || survivors.ready_unattached();
     #[cfg(not(target_os = "linux"))]
     let unattached = unattached_after_update;
-    job.in_flight = survivors.in_flight_outcomes(unattached);
+    let outcomes = survivors.in_flight_outcomes(unattached);
+    if !outcomes.is_empty() {
+        job.in_flight = outcomes;
+    }
     if let Err(error) = write_job(state, job) {
         if result.is_ok() {
             return Err(error);

@@ -1889,12 +1889,21 @@ pub(super) fn validate_install_fence(require_closed: bool) -> io::Result<()> {
     Ok(())
 }
 
-impl Drop for UiUpdateGuard {
-    fn drop(&mut self) {
-        for slot in &self.prepared {
-            if update_window(&self.runtime, slot, "update-cancel", Duration::from_secs(2)).is_ok() {
+impl UiUpdateGuard {
+    /// Has the windows that prepared to close stay open. One that is closing
+    /// already is gone once this returns.
+    pub(crate) fn cancel_prepared_windows(&mut self) {
+        for slot in std::mem::take(&mut self.prepared) {
+            if update_window(
+                &self.runtime,
+                &slot,
+                "update-cancel",
+                Duration::from_secs(2),
+            )
+            .is_ok()
+            {
                 // A UI that already accepted Commit must refuse cancellation.
-                self.closed.retain(|candidate| candidate != slot);
+                self.closed.retain(|candidate| *candidate != slot);
             }
         }
         // A committed close is already on its bounded LSP teardown path.
@@ -1908,6 +1917,12 @@ impl Drop for UiUpdateGuard {
         {
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+}
+
+impl Drop for UiUpdateGuard {
+    fn drop(&mut self) {
+        self.cancel_prepared_windows();
         let devices = crate::device::list().unwrap_or_default();
         let closed_devices: Vec<(String, Option<String>)> = self
             .closed
