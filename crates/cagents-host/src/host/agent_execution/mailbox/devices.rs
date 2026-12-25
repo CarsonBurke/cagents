@@ -745,6 +745,13 @@ fn unreachable_device(device: &str, error: impl std::fmt::Display) -> Acceptance
     ))
 }
 
+/// `device` was sent a reply and may have kept it.
+fn unconfirmed_reply(device: &str, error: impl std::fmt::Display) -> AcceptanceError {
+    AcceptanceError::Invalid(format!(
+        "It is not known whether the reply arrived: {device}, where the message came from, did not confirm it: {error}. Replying again may repeat it."
+    ))
+}
+
 /// Why `device` did not take a reply, as its sender reads it.
 fn undelivered(device: &str, error: ControlError) -> AcceptanceError {
     match error {
@@ -848,10 +855,14 @@ fn reply_over(
     };
     let deadline = Instant::now() + REPLY_DEADLINE;
     let mut attempt = 0;
+    let mut unconfirmed = false;
     let replied = loop {
         attempt += 1;
-        let answer = connect(deadline)
-            .and_then(|mut client| client.relay(request.clone(), deadline).map_err(answered));
+        let answer = connect(deadline).and_then(|mut client| {
+            let answer = client.relay(request.clone(), deadline).map_err(answered);
+            unconfirmed |= matches!(answer, Err(Failure::Failed(_)));
+            answer
+        });
         match answer {
             Err(Failure::Failed(_))
                 if attempt < REPLY_ATTEMPTS
@@ -861,7 +872,8 @@ fn reply_over(
     };
     let (reach, waits) = match replied {
         Ok(Some(RelayReply::Replied { reach, waits })) => (reach.into(), waits),
-        Ok(Some(_)) => return Err(unreachable_device(device, "it answered out of turn")),
+        Ok(Some(_)) => return Err(unconfirmed_reply(device, "it answered out of turn")),
+        Err(failure) if unconfirmed => return Err(unconfirmed_reply(device, failure)),
         Ok(None) => return Err(unreachable_device(device, Failure::Unsupported)),
         Err(Failure::Refused(error)) => return Err(undelivered(device, error)),
         Err(failure) => return Err(unreachable_device(device, failure)),
@@ -1186,6 +1198,38 @@ mod tests {
         assert_eq!(there_now.from.device.as_deref(), Some("laptop"));
         assert_eq!(there_now.to.lineage, Some(there));
         assert_eq!(there_now.reply_to, Some(answer.id));
+
+        // One that no connection could take did not arrive; one that was
+        // sent, with the answer lost, may have.
+        for (sent, says) in [
+            (false, "The reply was not delivered"),
+            (true, "It is not known whether the reply arrived"),
+        ] {
+            let mut connections = 0;
+            let error = reply_over(
+                |_| {
+                    connections += 1;
+                    if sent && connections == 1 {
+                        let (client, _) = relay(&device, 64);
+                        client.hangup()?.hang_up();
+                        return Ok(client);
+                    }
+                    Err(Failure::Failed("the device is off".into()))
+                },
+                &local,
+                "desktop",
+                replier(),
+                kept_answer,
+                "Thanks again".into(),
+                None,
+                MessageId::new(),
+            )
+            .err()
+            .expect("no device took it")
+            .to_string();
+            assert!(error.contains(says), "{error}");
+            assert_eq!(connections, REPLY_ATTEMPTS);
+        }
 
         // A reply its sender waits on is held here for it, as between
         // sessions of one computer.
