@@ -38,8 +38,16 @@ pub(super) fn prepare(state: &mut Snapshot, event: &Event) -> Update {
         Event::SubagentItem { id, .. }
         | Event::SubagentTextDelta { id, .. }
         | Event::SubagentOutputDelta { id, .. }
-        | Event::SubagentItemsRemoved { id, .. } => id,
+        | Event::SubagentItemsRemoved { id, .. }
+        // Its output may take the place of earlier rows.
+        | Event::ToolSettlement {
+            parent: Some(id), ..
+        } => id,
         _ => {
+            if let Event::SubagentMerged { into, .. } = event {
+                // It takes over the other's rows.
+                state.text_copy_sources.children.remove(into);
+            }
             return Update {
                 child: None,
                 reconcile: matches!(
@@ -210,7 +218,9 @@ pub(super) fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::{DeliveryKind, Item, ItemContent, Phase, Role, ToolStatus};
+    use crate::chat::{
+        DeliveryKind, Item, ItemContent, Phase, Role, ToolSettlementDetail, ToolStatus,
+    };
 
     fn apply(state: &mut Snapshot, event: Event) {
         super::super::apply_event(state, &mut BTreeMap::new(), event);
@@ -430,6 +440,71 @@ mod tests {
                 page
             );
         }
+    }
+
+    /// Rows of one length are told apart by their place alone, so what a
+    /// step's output pushes out must not leave a copy one row off.
+    #[test]
+    fn a_step_that_ends_with_much_output_leaves_copies_of_later_rows_their_own() {
+        let mut state = Snapshot::default();
+        full(&mut state, "child", "oldest", &"x".repeat(24 * 1024));
+        let tool = Item {
+            content: ItemContent::Tool {
+                name: "Read".into(),
+                input: String::new(),
+                output: String::new(),
+                status: ToolStatus::Running,
+            },
+            ..item("step", "")
+        };
+        apply(
+            &mut state,
+            Event::SubagentItem {
+                id: "child".into(),
+                item: tool,
+            },
+        );
+        for body in ["first", "after", "third"] {
+            full(&mut state, "child", body, body);
+        }
+        let after = source(&state, "child", 3);
+        assert_eq!(read(&state, &after, 0).unwrap().text, "after");
+        apply(
+            &mut state,
+            Event::ToolSettlement {
+                parent: Some("child".into()),
+                id: "step".into(),
+                status: ToolStatus::Succeeded,
+                exit_code: None,
+                detail: Some(ToolSettlementDetail::Output("y".repeat(43 * 1024))),
+            },
+        );
+        let rows = &state.subagents[0].items;
+        assert_eq!(rows.len(), 4, "the oldest made room");
+        assert_eq!(rows[0].id, "step");
+        assert_eq!(read(&state, &after, 0).unwrap().text, "after");
+        for (index, body) in [(1, "first"), (2, "after"), (3, "third")] {
+            let copied = read(&state, &source(&state, "child", index), 0).unwrap();
+            assert_eq!(copied.text, body);
+        }
+        assert!(state.text_copy_sources.children["child"][0].is_none());
+    }
+
+    #[test]
+    fn a_subagent_that_takes_over_anothers_rows_has_no_copies_of_its_own_former_ones() {
+        let mut state = Snapshot::default();
+        full(&mut state, "into", "row", "mine");
+        full(&mut state, "from", "row", "that");
+        let former = source(&state, "into", 0);
+        apply(
+            &mut state,
+            Event::SubagentMerged {
+                from: "from".into(),
+                into: "into".into(),
+            },
+        );
+        assert_eq!(text(&state.subagents[0].items[0]), Some("that"));
+        assert!(read(&state, &former, 0).is_err());
     }
 
     #[test]
