@@ -4,7 +4,7 @@ use super::Registry;
 use crate::chat::protocol::SetupError;
 use crate::{account::scope::LaunchAccountScope, chat, daemon::holder_registry::Record};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use uuid::Uuid;
 
 const MAX_RECEIPT_BYTES: usize = 256 * 1024;
@@ -50,12 +50,28 @@ pub(in crate::host) struct NativeActorOwnership {
     source: chat::Session,
     scope: Result<LaunchAccountScope, String>,
 }
+// A later version may say more in a row than this one knows; refusing it would
+// fail every row read with it. What this version must not miss takes the
+// identity away from where it looks for it, as Pending does. Beside `pending`
+// nothing may stand, so what a later version says of such a row goes inside.
+//
 // Pending deliberately lacks the legacy reader's required top-level identity.
 // Installed preserves the original wire shape byte-for-byte (field order too).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PendingEnvelope<T> {
     pending: T,
+}
+/// Refuses an installed row that also says it is pending, which would leave
+/// open which of the two it is.
+#[derive(Default)]
+struct NotPending;
+impl<'de> Deserialize<'de> for NotPending {
+    fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(D::Error::custom(
+            "An installed helper's row says it is pending",
+        ))
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
@@ -64,12 +80,13 @@ enum OwnershipWire {
     Installed(OwnershipBody),
 }
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct OwnershipBody {
     actor: Uuid,
     owner: Record,
     source: chat::Session,
     scope: Result<LaunchAccountScope, String>,
+    #[serde(default, rename = "pending", skip_serializing)]
+    _not_pending: NotPending,
 }
 impl From<OwnershipWire> for NativeActorOwnership {
     fn from(wire: OwnershipWire) -> Self {
@@ -84,6 +101,7 @@ impl From<OwnershipWire> for NativeActorOwnership {
             owner,
             source,
             scope,
+            ..
         } = body;
         Self {
             phase,
@@ -108,6 +126,7 @@ impl From<NativeActorOwnership> for OwnershipWire {
             owner,
             source,
             scope,
+            _not_pending: NotPending,
         };
         match phase {
             NativeActorPhase::Pending => Self::Pending(PendingEnvelope { pending: body }),
@@ -122,13 +141,14 @@ enum RetirementWire {
     Installed(RetirementBody),
 }
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RetirementBody {
     actor: Uuid,
     owner: Record,
     source: chat::Session,
     scope: Result<LaunchAccountScope, String>,
     confirmed_session: Option<String>,
+    #[serde(default, rename = "pending", skip_serializing)]
+    _not_pending: NotPending,
 }
 impl From<RetirementWire> for NativeActorRetirement {
     fn from(wire: RetirementWire) -> Self {
@@ -144,6 +164,7 @@ impl From<RetirementWire> for NativeActorRetirement {
             source,
             scope,
             confirmed_session,
+            ..
         } = body;
         Self {
             phase,
@@ -171,6 +192,7 @@ impl From<NativeActorRetirement> for RetirementWire {
             source,
             scope,
             confirmed_session,
+            _not_pending: NotPending,
         };
         match phase {
             NativeActorPhase::Pending => Self::Pending(PendingEnvelope { pending: body }),
@@ -959,7 +981,7 @@ pub(super) mod tests {
     use std::os::unix::fs::MetadataExt;
 
     // Exact a96 ownership/retirement field layout: serde accepted unknown fields.
-    // Do not reuse the new deny_unknown_fields payload as an old-reader oracle.
+    // Do not reuse the current payload as an old-reader oracle.
     #[derive(Debug, Serialize, Deserialize)]
     struct LegacyOwnership {
         actor: Uuid,
@@ -1407,6 +1429,7 @@ pub(super) mod tests {
                 owner: owner.clone(),
                 source: source.clone(),
                 scope: Ok(scope.clone()),
+                _not_pending: NotPending,
             })
             .unwrap()
             .as_object()
@@ -1549,6 +1572,61 @@ pub(super) mod tests {
         registry
             .commit_native_actor_retirement(actor, &owner, &source, Ok(&scope), None)
             .unwrap();
+    }
+
+    /// A row that says more than this version knows must not fail the rows it
+    /// is read with, whichever phase it is in.
+    #[test]
+    fn what_a_later_version_adds_to_a_row_costs_no_row() {
+        fn add(registry: &Registry, table: &str, column: &str, actor: Uuid) {
+            let encoded: String = registry
+                .db
+                .query_row(
+                    &format!("SELECT {column} FROM {table} WHERE actor=?1"),
+                    [actor.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut row: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            let body = match row.get("pending") {
+                Some(_) => &mut row["pending"],
+                None => &mut row,
+            };
+            body["later"] = serde_json::json!({"said": 1});
+            body["source"]["later"] = serde_json::json!(["said"]);
+            body["owner"]["later"] = serde_json::json!("said");
+            registry
+                .db
+                .execute(
+                    &format!("UPDATE {table} SET {column}=?1 WHERE actor=?2"),
+                    params![row.to_string(), actor.to_string()],
+                )
+                .unwrap();
+        }
+        for pending in [false, true] {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let mut registry = Registry::at(&directory.path().join("registry")).unwrap();
+            let (actor, owner, source, scope) = fixture(directory.path());
+            if pending {
+                registry.register_pending_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            } else {
+                registry.register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            }
+            .unwrap();
+            add(&registry, "native_actor_ownerships", "ownership", actor);
+            let page = registry.native_actor_ownerships(None, 128).unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].is_pending(), pending);
+            assert_eq!(page[0].source(), &source);
+
+            registry
+                .commit_native_actor_retirement(actor, &owner, &source, Ok(&scope), None)
+                .unwrap();
+            add(&registry, "native_actor_retirements", "receipt", actor);
+            let retired = registry.native_actor_retirement(actor).unwrap().unwrap();
+            assert_eq!(retired.is_pending(), pending);
+            assert_eq!(retired.owner(), &owner);
+        }
     }
 
     #[test]

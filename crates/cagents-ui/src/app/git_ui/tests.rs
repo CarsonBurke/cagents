@@ -9,6 +9,7 @@ impl From<(Snapshot, Option<git_watch::Project>)> for LocalRead {
             plan_retry: None,
             error: None,
             failed_worktrees: BTreeSet::new(),
+            remotes_read: false,
         }
     }
 }
@@ -57,6 +58,7 @@ fn fixture(directory: &Path) -> Snapshot {
     Snapshot {
         repository,
         primary: None,
+        default_remote: None,
         worktrees,
         unavailable_checkouts: BTreeSet::new(),
         status_reads,
@@ -171,6 +173,7 @@ fn reordered_catalog_membership_preserves_closure_order_and_surviving_heads() {
             is_bare: false,
         },
         primary: None,
+        default_remote: None,
         heads: records
             .iter()
             .map(|(record, _)| (record.id, head.clone()))
@@ -429,6 +432,7 @@ fn two_worktree_clone(root: &Path) -> (Snapshot, PathBuf, PathBuf, PathBuf) {
         Snapshot {
             repository,
             primary: None,
+            default_remote: None,
             worktrees,
             unavailable_checkouts: BTreeSet::new(),
             status_reads,
@@ -605,6 +609,208 @@ fn configuration_change_reresolves_head_repositories() {
     let expected = GitHubRepoKey::new("github.com", None, "fixture", "project").unwrap();
     assert_eq!(updated.heads.len(), 2);
     assert!(updated.heads.values().all(|head| *head == expected));
+    assert_eq!(updated.default_remote.as_deref(), Some("origin"));
+}
+
+#[test]
+fn unborn_repository_tracks_default_remote_across_load_and_config_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("empty");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "--template=", "-b", "main"]);
+    let root = root.canonicalize().unwrap();
+    let cancellation = CancellationToken::default();
+
+    let loaded = super::super::load_repository_checkout(&root, None, &cancellation).unwrap();
+    assert_eq!(loaded.default_remote, None);
+
+    let project_id = loaded.project.id;
+    let repository = loaded.repository.unwrap();
+    let mut project = SidebarProject::new(
+        project_id,
+        repository.id,
+        loaded.project.name,
+        repository.common_dir.clone(),
+        loaded
+            .worktrees
+            .iter()
+            .map(|(record, status)| SidebarWorktree::from_repository(record, status.as_ref()))
+            .collect(),
+        Vec::new(),
+    );
+    project.default_remote = loaded.default_remote.clone();
+    let snapshot = Snapshot {
+        repository,
+        primary: loaded.primary,
+        default_remote: loaded.default_remote,
+        worktrees: loaded.worktrees,
+        unavailable_checkouts: BTreeSet::new(),
+        status_reads: HashMap::new(),
+        heads: loaded.head_repositories,
+        tracks: HashMap::new(),
+        pushed: None,
+        archived: Arc::default(),
+    };
+    let (snapshot, _) = read_local_with_plan(
+        project_id,
+        snapshot,
+        git_watch::Change {
+            topology: true,
+            ..Default::default()
+        },
+        cancellation.clone(),
+        None,
+        &HashMap::new(),
+    )
+    .unwrap();
+    apply_local(&mut project, &snapshot, None);
+    assert!(project.worktrees[0].unborn);
+    assert_eq!(project.default_remote, None);
+
+    git(&root, &["remote", "add", "upstream", "/nowhere"]);
+    let (snapshot, _) = read_local_with_plan(
+        project_id,
+        snapshot,
+        git_watch::Change {
+            configuration: true,
+            ..Default::default()
+        },
+        cancellation.clone(),
+        None,
+        &HashMap::new(),
+    )
+    .unwrap();
+    apply_local(&mut project, &snapshot, None);
+    assert_eq!(project.default_remote.as_deref(), Some("upstream"));
+
+    git(&root, &["remote", "add", "origin", "/nowhere-else"]);
+    let (snapshot, _) = read_local_with_plan(
+        project_id,
+        snapshot,
+        git_watch::Change {
+            configuration: true,
+            ..Default::default()
+        },
+        cancellation.clone(),
+        None,
+        &HashMap::new(),
+    )
+    .unwrap();
+    apply_local(&mut project, &snapshot, None);
+    assert_eq!(project.default_remote.as_deref(), Some("origin"));
+
+    let reloaded = super::super::load_repository_checkout(&root, None, &cancellation).unwrap();
+    assert_eq!(reloaded.default_remote.as_deref(), Some("origin"));
+
+    git(&root, &["remote", "remove", "origin"]);
+    git(&root, &["remote", "remove", "upstream"]);
+    let (snapshot, _) = read_local_with_plan(
+        project_id,
+        snapshot,
+        git_watch::Change {
+            configuration: true,
+            ..Default::default()
+        },
+        cancellation,
+        None,
+        &HashMap::new(),
+    )
+    .unwrap();
+    apply_local(&mut project, &snapshot, None);
+    assert_eq!(project.default_remote, None);
+}
+
+#[test]
+fn in_flight_non_config_read_preserves_newer_default_remote() {
+    let directory = tempfile::tempdir().unwrap();
+    let stale_snapshot = fixture(&directory.path().join("repo"));
+    let project_id = ProjectId::new();
+    let worktrees = stale_snapshot
+        .worktrees
+        .iter()
+        .map(|(record, status)| SidebarWorktree::from_repository(record, status.as_ref()))
+        .collect();
+    let mut project = SidebarProject::new(
+        project_id,
+        stale_snapshot.repository.id,
+        "Repo".into(),
+        stale_snapshot.repository.common_dir.clone(),
+        worktrees,
+        Vec::new(),
+    );
+    project.default_remote = Some("origin".into());
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.sidebar_model.projects.push(project);
+    app.repository_load.generations.insert(project_id, 1);
+    app.refresh_ui
+        .git
+        .entries
+        .insert(project_id, Entry::new(stale_snapshot.clone(), 1, None));
+    app.refresh_ui
+        .git
+        .note_default_remote(project_id, Some("origin".into()));
+
+    // A non-config local read started before `note_default_remote` completes
+    // without re-reading remotes; it must not clobber the newer value.
+    drop(app.update_git(Action::Read {
+        project: project_id,
+        generation: 1,
+        result: Ok(Box::new(LocalRead {
+            snapshot: Box::new(stale_snapshot.clone()),
+            plan: None,
+            plan_retry: None,
+            error: None,
+            failed_worktrees: BTreeSet::new(),
+            remotes_read: false,
+        })),
+    }));
+    assert_eq!(
+        app.sidebar_model
+            .project(project_id)
+            .unwrap()
+            .default_remote
+            .as_deref(),
+        Some("origin")
+    );
+    assert_eq!(
+        app.refresh_ui.git.entries[&project_id]
+            .snapshot
+            .default_remote
+            .as_deref(),
+        Some("origin")
+    );
+
+    // Once a read actually refreshes remotes, its answer takes effect.
+    let mut refreshed = stale_snapshot;
+    refreshed.default_remote = Some("upstream".into());
+    drop(app.update_git(Action::Read {
+        project: project_id,
+        generation: 1,
+        result: Ok(Box::new(LocalRead {
+            snapshot: Box::new(refreshed),
+            plan: None,
+            plan_retry: None,
+            error: None,
+            failed_worktrees: BTreeSet::new(),
+            remotes_read: true,
+        })),
+    }));
+    assert_eq!(
+        app.sidebar_model
+            .project(project_id)
+            .unwrap()
+            .default_remote
+            .as_deref(),
+        Some("upstream")
+    );
+    assert_eq!(
+        app.refresh_ui.git.entries[&project_id]
+            .snapshot
+            .default_remote
+            .as_deref(),
+        Some("upstream")
+    );
 }
 
 #[test]
@@ -821,6 +1027,7 @@ fn failed_status_read_keeps_its_freshness_and_retries_without_spinning() {
             plan_retry: None,
             error: Some("temporary Git error".into()),
             failed_worktrees: [worktree].into(),
+            remotes_read: false,
         })),
     }));
     app.refresh_ui.git.work.clear();
@@ -3612,6 +3819,7 @@ fn opening_reads_status_after_watch_registration_and_rescan_keeps_clean_siblings
     let snapshot = Snapshot {
         repository: loaded.repository.unwrap(),
         primary: loaded.primary,
+        default_remote: loaded.default_remote,
         worktrees: loaded.worktrees,
         unavailable_checkouts: BTreeSet::new(),
         status_reads: HashMap::new(),
@@ -3825,6 +4033,7 @@ fn listing_again_keeps_a_separate_main_checkout() {
     let snapshot = Snapshot {
         repository: loaded.repository.unwrap(),
         primary: loaded.primary,
+        default_remote: loaded.default_remote,
         worktrees: loaded.worktrees,
         unavailable_checkouts: BTreeSet::new(),
         status_reads: HashMap::new(),

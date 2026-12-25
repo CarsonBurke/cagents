@@ -2993,13 +2993,41 @@ impl ControlClient {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(ControlError::InvalidTimeout)?;
+        if timeout.is_zero() || Instant::now() >= deadline {
+            return Err(ControlError::WaitTimeout {
+                terminal_id,
+                text: text.to_owned(),
+            });
+        }
+        let remote = crate::device::is_remote() || crate::device::is_bridge_stream(&self.stream);
         let timed_out = |error: &ControlError| {
             matches!(error, ControlError::WaitTimeout { .. })
                 || terminal_attachment_timed_out(error, deadline)
         };
+        let step_deadline = || {
+            if remote {
+                let poll_limit = Instant::now() + io_timeout();
+                (deadline.min(poll_limit), deadline < poll_limit)
+            } else {
+                (deadline, true)
+            }
+        };
+        let map_step_timeout = |truncated: bool, error: ControlError| {
+            if is_timeout_error(&error) && truncated {
+                ControlError::WaitTimeout {
+                    terminal_id,
+                    text: text.to_owned(),
+                }
+            } else {
+                error
+            }
+        };
         let budget = Some(RequestDeadline::TerminalAttachment(deadline));
         let result = (|| {
-            self.attach_and_synchronize_before(terminal_id, Some(deadline))?;
+            let (attach_deadline, attach_truncated) = step_deadline();
+            self.attach_and_synchronize_before(terminal_id, Some(attach_deadline))
+                .map_err(|error| map_step_timeout(attach_truncated, error))?;
+            let (visible_deadline, visible_truncated) = step_deadline();
             let result = self
                 .expect_accepted_before(
                     ClientRequest::SetVisibility {
@@ -3007,9 +3035,10 @@ impl ControlClient {
                         visibility: TerminalVisibility::Visible,
                     },
                     terminal_id,
-                    budget,
+                    Some(RequestDeadline::TerminalAttachment(visible_deadline)),
                 )
-                .and_then(|()| self.wait_attached(terminal_id, text, deadline));
+                .map_err(|error| map_step_timeout(visible_truncated, error))
+                .and_then(|()| self.wait_attached(terminal_id, text, deadline, remote));
             match result {
                 Ok(snapshot) => {
                     let released = self
@@ -3038,13 +3067,20 @@ impl ControlClient {
             }
         })();
         result.map_err(|error| {
-            if timed_out(&error) {
+            if matches!(error, ControlError::WaitTimeout { .. }) {
+                self.close_terminal_connection();
+                error
+            } else if timed_out(&error) {
                 // A request or frame may still be in flight. Dropping the
                 // connection lets the daemon release all of its attachments.
                 self.close_terminal_connection();
-                ControlError::WaitTimeout {
-                    terminal_id,
-                    text: text.to_owned(),
+                if remote {
+                    error
+                } else {
+                    ControlError::WaitTimeout {
+                        terminal_id,
+                        text: text.to_owned(),
+                    }
                 }
             } else {
                 error
@@ -3282,16 +3318,37 @@ impl ControlClient {
         terminal_id: TerminalId,
         text: &str,
         deadline: Instant,
+        remote: bool,
     ) -> Result<RenderedSnapshot, ControlError> {
         while Instant::now() < deadline {
-            if let Some(snapshot) = self.request_snapshot(terminal_id, deadline)? {
+            let (poll, truncated_by_deadline) = if remote {
+                let poll_limit = Instant::now() + io_timeout();
+                (deadline.min(poll_limit), deadline < poll_limit)
+            } else {
+                (deadline, true)
+            };
+            let map_timeout = |error: ControlError| {
+                if is_timeout_error(&error) && truncated_by_deadline {
+                    ControlError::WaitTimeout {
+                        terminal_id,
+                        text: text.to_owned(),
+                    }
+                } else {
+                    error
+                }
+            };
+            if let Some(snapshot) = self
+                .request_snapshot(terminal_id, poll)
+                .map_err(map_timeout)?
+            {
                 if snapshot.text.contains(text) {
                     if Instant::now() >= deadline {
                         break;
                     }
                     return Ok(snapshot);
                 }
-                self.acknowledge_snapshot(&snapshot, deadline)?;
+                self.acknowledge_snapshot(&snapshot, poll)
+                    .map_err(map_timeout)?;
             }
             let now = Instant::now();
             if now < deadline {
