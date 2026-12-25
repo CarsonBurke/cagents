@@ -682,6 +682,10 @@ pub const DAEMON_DRAINING: &str =
 /// follows it.
 pub const DAEMON_STOPPING: &str =
     "The background service is stopping. It's waiting for its chats and terminals to close.";
+/// How a daemon that took over in an update refuses, before it does anything,
+/// what has to wait for the conversations it is still taking over. Commands
+/// compare it.
+pub const DAEMON_TAKING_OVER: &str = "The application update is still finishing";
 /// An inventory reader must drop every collected page and start again.
 pub const TERMINAL_INVENTORY_CHANGED: &str =
     "The terminal inventory changed while it was being read; start the listing again";

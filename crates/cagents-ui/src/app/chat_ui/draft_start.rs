@@ -1195,7 +1195,7 @@ impl Cagents {
                     .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into())),
             );
         }
-        if self.modal_is_open() {
+        if self.modal_holds_sends() {
             return Some((SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL.into()));
         }
         self.workspace_holds_chat_start(target.card)
@@ -1555,7 +1555,7 @@ impl Cagents {
         }
         if self.shared_views.reopening.is_some()
             || !message_matches
-            || self.modal_is_open()
+            || self.modal_holds_sends()
             || (pending.automatic_account && self.window_exit.update_prepared)
         {
             self.release_draft_start_capture(target.card);
@@ -2086,7 +2086,7 @@ impl Cagents {
             return self.chat_send_step(
                 target,
                 command,
-                Carrying::Followups(ids, message),
+                Carrying::Followups(ids, Box::new(message)),
                 None,
                 LatestReader::Follow,
             );
@@ -2931,8 +2931,9 @@ impl Cagents {
     ) -> Task<Message> {
         // A draft says itself why it wasn't sent, and a first message's step
         // is not the person's press.
-        let pressed =
-            (step.is_none() && matches!(carrying, Carrying::Nothing)).then(|| command.clone());
+        let pressed = (step.is_none()
+            && matches!(carrying, Carrying::Nothing | Carrying::Again(_)))
+        .then(|| command.clone());
         let sent = self.enqueue_chat_command(target, command, carrying, step, latest_reader);
         if sent.is_none()
             && let Some(command) = pressed
@@ -2990,6 +2991,7 @@ impl Cagents {
             let attempted = attempt.target;
             if let Some(runtime) = self.chat_runtime_mut(target) {
                 runtime.idle_resume = Some((attempted, pending));
+                let _ = runtime.present();
             }
         } else {
             self.say_wake_refused(target, &pending);
@@ -3015,10 +3017,13 @@ impl Cagents {
                     // box, or it was edited: what it holds now is not what
                     // was sent.
                     None => {
-                        if let Some(runtime) = self.chat_runtime_mut(target)
-                            && runtime.composer_has_draft()
+                        if self
+                            .chat_runtime(target)
+                            .is_some_and(Runtime::composer_has_draft)
                         {
-                            runtime.note_attempt(
+                            return self.decline_send(
+                                target,
+                                SendRefusal::StaleComposer,
                                 "This chat is back, but the message box changed meanwhile. Check it, then send.",
                             );
                         }
@@ -3261,9 +3266,12 @@ impl Cagents {
         }
         match carrying {
             Carrying::Nothing => {}
-            Carrying::Followups(ids, message) => pending.carry_followups(ids, message),
-            Carrying::Again(outgoing) => {
-                pending.outgoing = Some(outgoing);
+            Carrying::Followups(ids, message) => pending.carry_followups(ids, *message),
+            Carrying::Again(key) => {
+                pending.outgoing = runtime
+                    .commands
+                    .take_unconfirmed(key)
+                    .map(|(outgoing, _)| outgoing);
                 runtime.prepare_local_prompt();
             }
             Carrying::Draft => {
