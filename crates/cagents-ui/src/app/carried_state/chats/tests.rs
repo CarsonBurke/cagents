@@ -138,12 +138,67 @@ impl Window {
         cards
     }
 
+    /// A version without the carried file reopens the closed chat `closed`,
+    /// moving its kept draft into the new pane's composer.
+    fn older_reopens(&mut self, closed: CardId) -> CardId {
+        let mut workspace = self.store.load_workspace(self.id, None).unwrap().unwrap();
+        workspace.active_worktree = Some(format!("/{}", CardId::new()).into());
+        let draft = workspace.kept_chat_drafts.remove(&closed).unwrap();
+        let mut reopened = workspace
+            .cards
+            .iter()
+            .find(|card| card.id == closed)
+            .unwrap()
+            .clone();
+        reopened.id = CardId::new();
+        reopened.generation = 0;
+        reopened.existence = crate::model::Existence::Open;
+        let open = reopened.id;
+        workspace.cards.push(reopened);
+        if !draft.text.is_empty() {
+            workspace.chat_drafts.insert(open, draft.text);
+        }
+        self.write(&workspace);
+        open
+    }
+
+    /// A version without the carried file removes `card` from the window's
+    /// store.
+    pub(in crate::app::carried_state) fn remove_card(&mut self, card: CardId) {
+        let mut workspace = self.store.load_workspace(self.id, None).unwrap().unwrap();
+        workspace.active_worktree = Some(format!("/{}", CardId::new()).into());
+        workspace.cards.retain(|known| known.id != card);
+        workspace.chat_drafts.remove(&card);
+        workspace.kept_chat_drafts.remove(&card);
+        self.write(&workspace);
+    }
+
+    /// What `facet` carries for `key`, as JSON.
+    pub(in crate::app::carried_state) fn carried_json(
+        &self,
+        key: CarriedKey,
+        facet: &'static str,
+    ) -> Option<serde_json::Value> {
+        let database = self.directory.path().join("sessions.sqlite3");
+        let mut read = CarriedState::read(&database).unwrap();
+        read.take::<serde_json::Value>(key, facet)
+            .map(|(value, _)| value)
+    }
+
     /// What gave way in `card`.
     fn aside(&self, card: CardId) -> Option<String> {
         let database = self.directory.path().join("sessions.sqlite3");
         let mut read = CarriedState::read(&database).unwrap();
         let (aside, _) = read.take::<Aside<Composer>>(CarriedKey::Card(card), DRAFT_ASIDE)?;
         Some(aside.text.text)
+    }
+
+    /// What closed chats' drafts gave way.
+    fn kept_aside(&self) -> Option<HashMap<CardId, KeptChatDraft>> {
+        let database = self.directory.path().join("sessions.sqlite3");
+        let mut read = CarriedState::read(&database).unwrap();
+        let (aside, _) = read.take::<Aside<FoundKept>>(CarriedKey::Window, KEPT_ASIDE)?;
+        aside.text.drafts
     }
 }
 
@@ -786,4 +841,91 @@ fn a_pane_that_stays_a_terminal_clears_sent_and_update_held_state() {
             assert!(!window.carried_cards(DRAFT).contains(&card), "{kind:?}");
         }
     }
+}
+
+/// Closed-chat drafts already in the window's store when `KEPT` was written
+/// are not put aside if an older version reopens them into the composer, while
+/// drafts only in `KEPT` still are.
+#[test]
+fn a_closed_draft_an_older_version_reopens_is_not_put_aside() {
+    // Part 1: `first` was saved in the store; closing `second` rewrote `KEPT`
+    // before the next store save, then an older version reopened `first`.
+    let mut window = Window::new();
+    let mut app = window.open();
+    let first = live_chat(&mut app, Some("first"));
+    write(&mut app, first, "already saved");
+    drop(app.begin_chat_close(first));
+    window.save(&mut app);
+
+    let second = live_chat(&mut app, Some("second"));
+    write(&mut app, second, "unsaved closed");
+    drop(app.begin_chat_close(second));
+    window = window.killed(&mut app);
+
+    let reopened = window.older_reopens(first);
+    let mut app = window.open();
+    assert_eq!(shown(&app, reopened).0, "already saved");
+    window = window.killed(&mut app);
+    let aside = window
+        .kept_aside()
+        .expect("unsaved closed draft is kept aside");
+    assert!(!aside.contains_key(&first));
+    assert_eq!(aside[&second].text, "unsaved closed");
+
+    // Part 2: `KEPT` is rewritten after a missed save with only what the store
+    // already had, killed before save, and an older version reopens that chat.
+    let mut window = Window::new();
+    let mut app = window.open();
+    let only = live_chat(&mut app, Some("only"));
+    write(&mut app, only, "in store");
+    drop(app.begin_chat_close(only));
+    window.save(&mut app);
+    window = window.killed(&mut app);
+
+    window.older(CardId::new(), "");
+    let mut app = window.open();
+    window = window.killed(&mut app);
+
+    let reopened = window.older_reopens(only);
+    let mut app = window.open();
+    assert_eq!(shown(&app, reopened).0, "in store");
+    window = window.killed(&mut app);
+    assert!(window.kept_aside().is_none());
+}
+
+/// A carried `KEPT` value written before the `saved` baseline field existed
+/// still deserializes cleanly and puts unseen drafts aside on conflict.
+#[test]
+fn a_legacy_kept_record_without_saved_still_puts_unsaved_drafts_aside() {
+    let mut window = Window::new();
+    let mut app = window.open();
+    window.save(&mut app);
+    let card = CardId::new();
+    let mut drafts = HashMap::new();
+    drafts.insert(
+        card,
+        KeptChatDraft {
+            text: "from an older build".into(),
+            closed_at_unix_ms: unix_millis(),
+            ..KeptChatDraft::default()
+        },
+    );
+    let legacy = serde_json::json!({
+        "draft": true,
+        "drafts": drafts,
+        "prompts": [],
+        "cards": [],
+    });
+    app.carried
+        .store
+        .as_ref()
+        .unwrap()
+        .keep(CarriedKey::Window, KEPT, &legacy);
+    window = window.killed(&mut app);
+
+    window.older(CardId::new(), "");
+    let mut app = window.open();
+    window = window.killed(&mut app);
+    let aside = window.kept_aside().expect("legacy draft is put aside");
+    assert_eq!(aside[&card].text, "from an older build");
 }
