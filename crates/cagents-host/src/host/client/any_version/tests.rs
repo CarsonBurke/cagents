@@ -287,3 +287,49 @@ fn a_chat_that_was_lost_sight_of_counts_as_at_work() {
     );
     assert_eq!(word(ActivityState::Scheduled, Surface::Chat), Session::IDLE);
 }
+
+#[test]
+fn a_version_says_whether_it_answers_the_windows_that_are_open() {
+    let home = tempfile::tempdir().unwrap();
+    // The temporary folder's own name may be a link.
+    let prefix = home.path().canonicalize().unwrap();
+    let ours = u32::from(PROTOCOL_VERSION);
+    let version = |name: &str, speaks: Option<(u32, u32)>| {
+        let root = prefix.join("versions").join(name);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let program = root.join("bin/cagentsd");
+        std::fs::write(&program, "").unwrap();
+        if let Some((oldest, newest)) = speaks {
+            let hash = "0".repeat(64);
+            let list = serde_json::json!({
+                "schema": 1, "product": "cagents", "version": "0.2.21",
+                "target": "x86_64-unknown-linux-gnu", "source_commit": "0123abc",
+                "protocol": newest, "oldest_protocol": oldest,
+                "pieces": {"name": "cagents.pieces", "size": 1, "sha256": hash},
+                "files": [{"path": "bin/cagentsd", "mode": 0o755, "size": 0, "sha256": hash,
+                           "part": "base", "piece": {"offset": 0, "size": 1, "sha256": hash}}],
+            });
+            std::fs::write(
+                root.join(crate::install::LIST_NAME),
+                serde_json::to_vec(&list).unwrap(),
+            )
+            .unwrap();
+        }
+        program
+    };
+    let same = version("same", Some((ours, ours)));
+    let newer = version("newer", Some((ours, ours + 1)));
+    let far = version("far", Some((ours + 1, ours + 2)));
+    let silent = version("silent", None);
+    // Without the marker it is no installation, and nothing is known.
+    assert!(answers_windows(&far));
+    std::fs::write(
+        prefix.join(".cagents-install-root"),
+        "cagents install root\n",
+    )
+    .unwrap();
+    assert!(answers_windows(&same));
+    assert!(answers_windows(&newer));
+    assert!(answers_windows(&silent));
+    assert!(!answers_windows(&far));
+}

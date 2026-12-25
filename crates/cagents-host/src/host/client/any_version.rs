@@ -20,9 +20,11 @@ use crate::{
     host::{
         agent_execution::{Live, everything_live, registry},
         chat::capacity::is_handed_work,
+        parting::has_windows,
         state::{ClientId, SharedHost},
         taking_up::Needs,
     },
+    install::Install,
     model::TerminalId,
     supervisor::CantReplace,
     terminal_ipc::{
@@ -357,6 +359,12 @@ pub(in crate::host) fn update(host: &SharedHost, to: Option<&Path>) -> Result<()
     if crate::instance::update_in_progress() {
         return Err(underway("An update is running just now"));
     }
+    if !answers_windows(&program) && has_windows(host) {
+        return Err(cant(
+            "That version can't talk to the windows that are open. Close them and update again",
+            false,
+        ));
+    }
     host.services()
         .supervisor()
         .replace(program)
@@ -367,6 +375,16 @@ pub(in crate::host) fn update(host: &SharedHost, to: Option<&Path>) -> Result<()
             ),
             CantReplace::Underway => underway("Another version is taking over just now"),
         })
+}
+
+/// Whether the version that `program` belongs to answers the windows of this
+/// one, which stay open while it takes over. One that doesn't say, such as a
+/// build from source, is tried.
+fn answers_windows(program: &Path) -> bool {
+    Install::of(program)
+        .ok()
+        .and_then(|(_, tree)| tree.serves(PROTOCOL_VERSION.into()))
+        .unwrap_or(true)
 }
 
 /// A window of the version in the folder `to` crashed. If that is this one and

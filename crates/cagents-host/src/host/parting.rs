@@ -311,6 +311,14 @@ fn goes_without(host: &SharedHost) -> Vec<String> {
     .collect()
 }
 
+/// Whether a window is connected.
+pub(super) fn has_windows(host: &SharedHost) -> bool {
+    host.client_standing()
+        .connected_pids()
+        .into_iter()
+        .any(is_window)
+}
+
 fn is_window(pid: u32) -> bool {
     crate::process::program_of(pid).is_ok_and(|(program, _)| names_window(&program))
 }
