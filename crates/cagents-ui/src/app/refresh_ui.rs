@@ -1330,7 +1330,8 @@ impl Cagents {
     /// Owes a read to what is on screen and went without one, because it was
     /// out of view as its checkout changed or was being read already. Moving
     /// the workspace projects nothing, so a diff that this brings into view
-    /// has its worktree's changes read here.
+    /// has its worktree's changes read here, and new files watched for if it
+    /// lists them.
     pub(super) fn catch_up_shown_changes(&mut self) -> Option<Task<Message>> {
         let visible = |card| self.workspace.stays_visible(card);
         let pane = self.refresh_ui.changed_panes.iter().any(|&card| {
@@ -1360,6 +1361,7 @@ impl Cagents {
             .any(|card| !shown.contains(card))
             .then(|| {
                 let sources = self.sync_inspector_sources();
+                let sources = Task::batch([sources, self.refresh_git_interest()]);
                 if crate::device::is_remote() {
                     let read = self.schedule_device_source_read();
                     // The read already owed may be a rare one.
