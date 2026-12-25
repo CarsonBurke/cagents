@@ -284,7 +284,8 @@ checkout=.worktrees/.release
 if [[ -e \$checkout ]]; then
     git -C "\$checkout" checkout --quiet --detach $(printf '%q' "$commit")
 else
-    git worktree add --quiet --detach "\$checkout" $(printf '%q' "$commit")
+    # Forced, in case it was deleted without telling Git.
+    git worktree add --quiet --force --detach "\$checkout" $(printf '%q' "$commit")
 fi
 rm -rf -- $(printf '%q' "$remote_output")
 # Every lane's tests gate the release through main's sentinel, which runs them
