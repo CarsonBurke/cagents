@@ -105,6 +105,28 @@ fn a_daemon_lost_at_work_cuts_the_chat_off() {
     assert_eq!(chat.restarts(&[]).shown(), Some(("cut off", None)));
 }
 
+/// Its provider had gone on to the end of the turn without the daemon, which
+/// brings back no command it had left running.
+#[test]
+fn a_chat_whose_turn_was_completed_after_all_was_not_cut_off() {
+    let mut chat = Daemon::new();
+    chat.works();
+    let mut chat = chat.restarts(&[]);
+    // It was opened again before that was found, in another session.
+    assert!(!chat.0.completed(&session(Some("another conversation"))));
+    assert!(chat.0.completed(&session(Some("conversation"))));
+    assert_eq!(chat.shown(), None);
+    assert!(!chat.0.completed(&chat.1));
+
+    chat.works();
+    chat.runs(&["Run the suite"]);
+    let mut chat = chat.restarts(&[]);
+    let lost = chat.shown();
+    assert!(lost.is_some());
+    assert!(!chat.0.completed(&chat.1));
+    assert_eq!(chat.shown(), lost);
+}
+
 /// Only a computer that started after the chat stopped ended all it had
 /// running there.
 #[test]
@@ -619,6 +641,39 @@ fn the_record_outlives_the_daemon() {
     drop(writer);
     let (handle, _writer) = Handle::at(&path).unwrap();
     assert_eq!(handle.serve(&host, Request::Read), reply);
+}
+
+/// A disk full for a moment, and a chat that changes nothing afterwards.
+#[test]
+fn a_change_that_could_not_be_written_is_written_later() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("chats.sqlite3");
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER refused BEFORE INSERT ON unfinished
+             BEGIN SELECT RAISE(ABORT, 'no space'); END;",
+        )
+        .unwrap();
+    let _ = handle.observe(&session(Some("conversation")), Some(true), None);
+    // Long enough for the writer to be refused at least once.
+    std::thread::sleep(WRITE_AGAIN * 3);
+    let written = || -> i64 {
+        other
+            .query_row("SELECT count(*) FROM unfinished", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(written(), 0);
+    other
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    other.execute_batch("DROP TRIGGER refused;").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while written() == 0 {
+        assert!(std::time::Instant::now() < deadline, "never written again");
+        std::thread::sleep(WRITE_AGAIN);
+    }
 }
 
 #[test]

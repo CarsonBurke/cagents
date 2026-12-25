@@ -179,7 +179,7 @@ impl Codex {
             // The composer that wrote the message waits for this answer.
             let prompt = matches!(
                 pending,
-                Pending::Steer | Pending::QueueAdd | Pending::Turn { steered: true, .. }
+                Pending::Turn { .. } | Pending::Steer | Pending::QueueAdd
             )
             .then(|| string(&frame, "id").map(str::to_owned))
             .transpose()?;
@@ -202,10 +202,12 @@ impl Codex {
                     if error["code"].as_i64() != Some(SERVER_OVERLOADED) {
                         self.courier_refused_turn = Some(turn);
                     }
-                    self.courier_steer = Some(Err(error["message"]
-                        .as_str()
-                        .unwrap_or("Codex refused the steer")
-                        .to_owned()));
+                    self.courier_steer = Some(Err(crate::chat::runtime::Rejection::Refused(
+                        error["message"]
+                            .as_str()
+                            .unwrap_or("Codex refused the steer")
+                            .to_owned(),
+                    )));
                     return Ok(step);
                 }
                 if matches!(pending, Pending::Compact) {
@@ -283,6 +285,16 @@ impl Codex {
                     return Ok(step);
                 }
                 if matches!(pending, Pending::SideSource { .. }) {
+                    return Ok(step);
+                }
+                if let Pending::Interrupt(turn) = &pending
+                    && self.closing
+                    && self.turn() != Some(turn.as_str())
+                {
+                    // The turn ended by itself first, and closing interrupts
+                    // one that follows it. After a Stop, one that follows can
+                    // run on, so the reader is told.
+                    tracing::debug!(%error, "Codex had ended the turn to interrupt");
                     return Ok(step);
                 }
                 if matches!(pending, Pending::TurnModel { .. }) {
@@ -918,10 +930,10 @@ impl Codex {
                     tier,
                     mut early,
                     terminal_ids_overflowed,
-                    steered: _,
                 } => {
                     self.materialized = true;
                     let id = string(&result["turn"], "id")?;
+                    self.message_taken(string(&frame, "id")?, Some(id), &mut step)?;
                     self.turn_taken_up(&frame["id"]);
                     let owns_current = notification_revision == self.notification_revision
                         || self.turn_boundary.current() == Some(id);
@@ -938,12 +950,7 @@ impl Codex {
                         {
                             self.held_stop = HeldStop::Dropped;
                         } else {
-                            self.call(
-                                &mut step,
-                                "turn/interrupt",
-                                json!({"threadId":self.thread,"turnId":id}),
-                                Pending::Other,
-                            )?;
+                            self.send_interrupt(id.to_owned(), &mut step)?;
                             self.held_stop = HeldStop::Sent;
                         }
                     }
@@ -957,6 +964,18 @@ impl Codex {
                             // It announces no newer work to protect from replay.
                             || (!self.activity.is_busy()
                                 && !early_completion.as_ref().is_some_and(|entry| entry.superseded)));
+                    // Not replayed below, it still says what became of what
+                    // the person sent.
+                    if !owns_lifecycle
+                        && let Some(early) = &early_completion
+                        && early.terminal_observed
+                    {
+                        let stopped = early
+                            .completed
+                            .as_ref()
+                            .is_some_and(|completed| completed.turn["status"] == "interrupted");
+                        self.messages_turn_ended(id, stopped, false, &mut step)?;
+                    }
                     let early_completion = early_completion.filter(|_| owns_lifecycle);
                     // A completion can beat its ACK too. Confirming that
                     // exact last turn fills its model without reviving work.
@@ -1339,8 +1358,10 @@ impl Codex {
                         self.thread_state(&result["thread"], true, false, &mut step)?;
                     }
                 }
-                Pending::CourierSteer { .. } => self.courier_steer = Some(Ok(())),
-                Pending::Steer => {}
+                Pending::CourierSteer { .. } | Pending::Steer => {
+                    self.message_taken(string(&frame, "id")?, None, &mut step)?;
+                }
+                Pending::Interrupt(_) => {}
                 Pending::TurnModel {
                     turn,
                     model,
@@ -1717,6 +1738,13 @@ impl Codex {
                 if method == "turn/completed" {
                     self.complete_compaction_turn(turn_id, turn, &mut step);
                 }
+                for item in turn["items"].as_array().into_iter().flatten() {
+                    self.message_recorded(item);
+                }
+                if method == "turn/completed" {
+                    let stopped = turn["status"] == "interrupted";
+                    self.messages_turn_ended(turn_id, stopped, current, &mut step)?;
+                }
                 if method == "turn/completed" && current {
                     use crate::notifications::Kind;
                     let outcome = match turn["status"].as_str() {
@@ -1765,7 +1793,6 @@ impl Codex {
                 }
                 if current {
                     if method == "turn/completed" {
-                        self.submissions.turn_ended();
                         if self.model_turn.as_deref() == Some(turn_id) {
                             self.model_turn_settled = true;
                         }
@@ -1893,7 +1920,7 @@ impl Codex {
                     self.end_unwanted_turn(&mut step)?;
                 }
                 if params["item"]["type"] == "userMessage" {
-                    self.submissions.recorded(&params["item"]);
+                    self.message_recorded(&params["item"]);
                 } else if !done && outage::from_model(&params["item"]) {
                     self.model_answered(params, &mut step);
                 }
