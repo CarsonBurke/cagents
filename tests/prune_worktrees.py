@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import pty
 import re
 import shutil
 import signal
@@ -642,6 +643,39 @@ exec {shutil.which("git")} "$@"
         self.assertIn(f"Keep worktree: {last} (feat/b) [interrupted before its turn]", result.stdout)
         self.assertNotIn("Deleted branch", result.stdout)
         self.assertIn("feat/a", git(self.repo, "branch", "--list", "feat/a").stdout)
+
+    def test_a_terminal_that_closes_ends_no_removal_halfway(self) -> None:
+        # Hangs up as Git removes the first, a second time as its shell does too.
+        shim = self.tmp / "bin" / "git"
+        shim.parent.mkdir()
+        shim.write_text(f'''#!/bin/sh
+case "$*" in *"worktree remove"*) kill -HUP "$PPID"; kill -HUP "$PPID" ;; esac
+exec {shutil.which("git")} "$@"
+''')
+        shim.chmod(0o755)
+        for name, report_lost in (("a", False), ("c", True)):
+            with self.subTest(report_lost=report_lost):
+                first, last = self.merged_worktree(name), self.merged_worktree(f"{name}2")
+                master, terminal = pty.openpty()
+                self.addCleanup(os.close, terminal)
+                os.close(master)
+                result = subprocess.run(
+                    [str(SCRIPT), "--apply", "--verbose", "--min-age-seconds", "0"],
+                    cwd=self.repo,
+                    env={**os.environ, "PATH": f"{shim.parent}:{os.environ['PATH']}"},
+                    stdin=subprocess.DEVNULL,
+                    stdout=terminal if report_lost else subprocess.PIPE,
+                    stderr=terminal,
+                    text=True,
+                    start_new_session=True,
+                )
+                self.assertEqual(result.returncode, 128 + signal.SIGHUP)
+                self.assertFalse(first.exists())
+                self.assertTrue((last / f"{name}2.txt").exists())
+                if not report_lost:
+                    self.assertIn(f"Removed worktree: {first} ", result.stdout)
+                    self.assertIn(f"Keep worktree: {last} (feat/a2) [interrupted before its turn]", result.stdout)
+                git(self.repo, "worktree", "remove", str(last))
 
     def test_apply_refuses_if_worktree_or_branch_advances_after_planning(self) -> None:
         mod = self.script()
