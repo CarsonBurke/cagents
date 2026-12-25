@@ -344,7 +344,7 @@ impl Cagents {
         }
         let (path, _) = crate::document_link::file_position(link);
         if path.starts_with("~/") || std::path::Path::new(path).is_absolute() {
-            return self.open_clicked_document_link_from(self.placement_anchor(), None, link);
+            return self.open_clicked_document_link_from(None, None, link);
         }
         let refusal = if url::Url::parse(path).is_ok() {
             "Only web links and files can be opened from here.".to_owned()
@@ -663,10 +663,11 @@ impl Cagents {
         agent: &crate::agent_execution::Agent,
         remains: &str,
     ) -> Option<Task<Message>> {
-        if self
+        let shown = self
             .card_state(CardId::from_uuid(agent.id.as_uuid()))
-            .is_some_and(|card| !card.existence.is_open())
-        {
+            .filter(|card| !cagents_window_store::chat_may_return(card))
+            .map(|card| card.existence.is_open());
+        if shown == Some(false) {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 format!("This agent's pane was closed in this window.{remains}"),
@@ -682,11 +683,7 @@ impl Cagents {
             ));
             return None;
         };
-        if self
-            .card_state(CardId::from_uuid(agent.id.as_uuid()))
-            .is_none()
-            && self.refuse_workspace_write()
-        {
+        if shown.is_none() && self.refuse_workspace_write() {
             return None;
         }
         let selected = match &placement {

@@ -199,6 +199,7 @@ pub(in crate::app) mod limit_wait;
 mod reported_reset;
 use field_value::FieldValue;
 use kept_draft::ConfirmedLoss;
+pub(super) use kept_draft::KeptWork;
 use revised::Revised;
 mod held_first_send;
 mod history_resume;
@@ -1223,6 +1224,9 @@ pub(super) struct State {
     /// been dropped, until the next one opens. They last as long as the
     /// window: what they were made from is on this computer.
     unsent_attachments: HashMap<CardId, attachment_inserts::Unsent>,
+    /// Those of closed chats, for as long as `kept_chat_drafts` keeps a draft
+    /// under the same card that says so.
+    kept_attachments: HashMap<CardId, attachment_inserts::Unsent>,
     recovered_draft_selections: HashMap<CardId, pending_admission::RecoveredDraftSelection>,
     restored_draft_queues: HashMap<CardId, RestoredWaiting>,
     /// The model and effort of drafts whose runtime has been dropped, and what
@@ -1365,6 +1369,7 @@ impl Default for State {
             drafts: HashMap::new(),
             draft_attachments: HashMap::new(),
             unsent_attachments: HashMap::new(),
+            kept_attachments: HashMap::new(),
             recovered_draft_selections: HashMap::new(),
             restored_draft_queues: HashMap::new(),
             draft_models: HashMap::new(),
@@ -1503,7 +1508,9 @@ impl State {
             fresh_starts: _,
             deferred_pane_resumes: _,
             // Intentionally outlive card tombstoning (in-flight stops, return
-            // guards, cross-card queue recovery checkpoints, or window-wide state):
+            // guards, cross-card queue recovery checkpoints, what a closed
+            // chat reopens with, or window-wide state):
+            kept_attachments: _,
             checked_titles: _,
             image_dialog: _,
             sender: _,
@@ -4931,6 +4938,12 @@ pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
 const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.
 pub(super) const PLAN_MODE: &str = chat::permission_mode::PLAN;
+/// Closing the window, or installing an update, would lose what a chat's
+/// device never received, which nothing saves.
+const UNSENT_ATTACHMENT_BLOCKER: &str =
+    "An attachment hasn't reached its chat's device. Retry or discard it in that chat first.";
+/// The same of a chat without a connection, whose pane offers neither.
+const UNCONNECTED_ATTACHMENT_BLOCKER: &str = "An attachment hasn't reached its chat's device, and that chat isn't connected. Close that chat first, or reconnect it to send the attachment.";
 pub(super) use chat::compose::{COMPACT_COMMAND, PERMISSIONS_COMMAND, permissions_available};
 use chat::compose::{SlashInvocation, slash_invocation};
 

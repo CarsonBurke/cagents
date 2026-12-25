@@ -482,7 +482,7 @@ fn a_message_the_mailbox_kept_counts_though_a_restart_cut_its_send_short() {
         };
         let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
         let mut registry = registry.lock().unwrap();
-        registry.keep_relayed_message(&message).unwrap();
+        registry.keep_message_once(&message).unwrap();
     }
     fixture.look(61);
     assert_eq!(fixture.message(7, Problem::Conflict), None);
@@ -584,7 +584,7 @@ fn a_message_that_waits_for_an_agent_that_ended_needs_the_person() {
             [agent.to_string()],
         )
         .unwrap();
-    let kept = registry.lock().unwrap().keep_relayed_message(&message);
+    let kept = registry.lock().unwrap().keep_message_once(&message);
     kept.unwrap();
 
     let look = |fixture: &mut Fixture, now| {
@@ -693,7 +693,7 @@ fn a_damaged_message_holds_back_only_its_own_pull_request() {
     let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
     let path = {
         let mut registry = registry.lock().unwrap();
-        registry.keep_relayed_message(&message).unwrap();
+        registry.keep_message_once(&message).unwrap();
         registry.path().to_owned()
     };
     let changed = rusqlite::Connection::open(path)

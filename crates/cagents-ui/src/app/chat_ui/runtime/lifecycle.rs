@@ -797,22 +797,31 @@ impl Runtime {
     }
     /// Why this chat cannot survive the process restarting.
     ///
+    /// Beside what [`Self::unfinished_blocker`] waits for, an attachment only
+    /// this window can still send to a device needs a live UI.
+    pub(in crate::app) fn restart_blocker(&self) -> Option<&'static str> {
+        self.unfinished_blocker().or_else(|| {
+            self.attachment_inserts
+                .owes_device()
+                .then_some(UNSENT_ATTACHMENT_BLOCKER)
+        })
+    }
+    /// What is under way here that a restart would cut off.
+    ///
     /// Composer text, attached files, managed image receipts and the messages
     /// waiting for their turn are included in the workspace snapshot flushed
-    /// before the window goes. An image whose receipt is malformed, answers,
-    /// in-flight work and what a device didn't receive still need a live UI, a
-    /// message on its way out would come back as an unsent draft, and the text
-    /// of one on its way back would be lost.
-    pub(in crate::app) fn restart_blocker(&self) -> Option<&'static str> {
+    /// before the window goes. An image whose receipt is malformed, answers
+    /// and in-flight work still need a live UI, a message on its way out
+    /// would come back as an unsent draft, and the text of one on its way
+    /// back would be lost.
+    pub(in crate::app) fn unfinished_blocker(&self) -> Option<&'static str> {
         self.transition_blocker().or_else(|| {
             if self.send_under_way() {
                 Some("Wait for your message to be sent first.")
             } else if self.text_returning() {
                 Some("Wait for the message you took back first.")
             } else {
-                self.attachment_inserts
-                    .owes_device()
-                    .then_some(attachment_inserts::UNSENT_BLOCKER)
+                None
             }
         })
     }
