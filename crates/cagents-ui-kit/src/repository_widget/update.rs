@@ -824,6 +824,7 @@ impl RepositoryRuntime {
                     }
                 ) {
                     self.pending_diff_source = None;
+                    self.pending_reviewed_line = None;
                     self.clear_find();
                     // Nor is the comparison it kept on screen this file's.
                     self.stale_diff = None;
@@ -2378,6 +2379,7 @@ impl RepositoryRuntime {
                 if user_initiated {
                     self.pending_diff_anchor = None;
                     self.pending_diff_source = None;
+                    self.pending_reviewed_line = None;
                 }
                 self.diff_viewport = ListViewport { offset, height };
                 self.diff_horizontal = horizontal;
@@ -2400,6 +2402,7 @@ impl RepositoryRuntime {
                     return stepped;
                 }
                 self.pending_diff_source = None;
+                self.pending_reviewed_line = None;
                 if !self.can_navigate_diff() {
                     return Task::none();
                 }
@@ -2414,6 +2417,7 @@ impl RepositoryRuntime {
                     return stepped;
                 }
                 self.pending_diff_source = None;
+                self.pending_reviewed_line = None;
                 if !self.can_navigate_diff() {
                     return Task::none();
                 }
@@ -2430,11 +2434,13 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 let surface = self.show_diff_surface(card);
+                self.pending_reviewed_line = None;
                 self.pending_diff_source = Some(SourceLineAnchor {
                     side,
                     line,
                     fraction: 0.0,
                     horizontal: self.live_diff_horizontal(),
+                    exact: true,
                 });
                 // The number may name another line in the rows on screen.
                 if !self.shows_earlier_rows() {
@@ -2447,6 +2453,8 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 let surface = self.show_diff_surface(card);
+                self.pending_diff_source = None;
+                self.pending_reviewed_line = None;
                 // The block being revealed is usually not measured yet. An
                 // anchor at the top of the leading block holds the viewport
                 // there when its height arrives, rather than preserving the

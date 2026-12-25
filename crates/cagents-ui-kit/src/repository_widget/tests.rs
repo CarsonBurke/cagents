@@ -6262,6 +6262,184 @@ fn revealing_a_line_of_the_old_side_goes_to_that_line() {
     }
 }
 
+/// Jumping to a commented line after a large deletion hunk must land on the
+/// commented row itself rather than dozens of deletion rows above it, which
+/// would leave the row and its virtualized composer offscreen.
+#[test]
+fn revealing_a_diff_line_over_a_large_deletion_hunk_keeps_it_in_view() {
+    use crate::github::ReviewDiffSide::Right;
+    use crate::text_selection::document::Document as _;
+
+    let prefix: String = (1..=9).map(|line| format!("keep {line}\n")).collect();
+    let deleted: String = (1..=80).map(|line| format!("deleted {line}\n")).collect();
+    let suffix: String = (10..=40).map(|line| format!("after {line}\n")).collect();
+    let added: String = (10..=19).map(|line| format!("added {line}\n")).collect();
+    let tail: String = (20..=40).map(|line| format!("tail {line}\n")).collect();
+
+    let cases = [
+        (
+            "pure deletion",
+            format!("{prefix}{deleted}{suffix}"),
+            format!("{prefix}{suffix}"),
+            10u32,
+        ),
+        (
+            "replacement hunk",
+            format!("{prefix}{deleted}{tail}"),
+            format!("{prefix}{added}{tail}"),
+            10u32,
+        ),
+        (
+            "after replacement hunk",
+            format!("{prefix}{deleted}{tail}"),
+            format!("{prefix}{added}{tail}"),
+            20u32,
+        ),
+    ];
+
+    for (label, before, after, line) in cases {
+        for mode in [DiffMode::Inline, DiffMode::Split] {
+            let card = CardId::new();
+            let (mut runtime, _) = diff_runtime(card);
+            runtime.diff_mode = mode;
+            runtime.diff_viewport.height = 300.0;
+            runtime.set_diff_state(
+                DiffBasis::IndexToWorktree,
+                DiffState::ready(staged_text_diff(crate::diff_view::build_diff(
+                    &before, &after,
+                ))),
+            );
+            drop(runtime.update(RepositoryAction::RevealDiffLine {
+                card,
+                side: Right,
+                line,
+            }));
+            let model = runtime.diff_model().unwrap();
+            let target_row = (0..model.row_count(mode))
+                .find(|row| diff_row_lines(model, mode, *row).1 == Some(line))
+                .expect("target new-side line exists");
+            let folded = runtime.diff_layout().unwrap().folded(mode);
+            assert!(
+                matches!(folded.row(folded.display(target_row)), DisplayRow::Code(shown) if shown == target_row),
+                "{label} ({mode:?}): target row {target_row} must be unfolded"
+            );
+            let (top, row_height) = runtime.extent(target_row);
+            let offset = runtime.diff_viewport.offset;
+            let height = runtime.diff_viewport.height;
+            assert!(
+                top >= offset && top + row_height <= offset + height,
+                "{label} ({mode:?}): target row {target_row} ({top}..{}) outside viewport ({offset}..{})",
+                top + row_height,
+                offset + height
+            );
+        }
+    }
+}
+
+/// `Effect::RevealLine` (`reveal_reviewed_line`) often arrives immediately
+/// after `Effect::OpenFile`, while the comparison is still `DiffState::Loading`.
+/// Holding the target until `DiffLoaded` ensures a folded reviewed line unfolds
+/// and scrolls into view instead of being dropped in favor of `FIRST_CHANGE`.
+#[test]
+fn revealing_a_reviewed_line_while_loading_unfolds_and_scrolls_when_diff_loads() {
+    use crate::github::ReviewDiffSide::Right;
+    use crate::text_selection::document::Document as _;
+
+    let before: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+    let after = before
+        .replace("line 5\n", "changed 5\n")
+        .replace("line 195\n", "changed 195\n");
+
+    for mode in [DiffMode::Inline, DiffMode::Split] {
+        let card = CardId::new();
+        let (mut runtime, _) = diff_runtime(card);
+        runtime.diff_mode = mode;
+        runtime.diff_viewport.height = 300.0;
+        let basis = pull_request_basis();
+        drop(runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: RepoPath::parse("notes.txt").unwrap(),
+            old_path: None,
+            basis: basis.clone(),
+        }));
+        let Some(DiffState::Loading { request, .. }) = runtime.diff_state(&basis) else {
+            panic!("OpenCommittedFile must start loading the diff");
+        };
+        let request = *request;
+
+        drop(runtime.reveal_reviewed_line(Right, 150));
+        assert_eq!(runtime.pending_reviewed_line, Some((Right, 150)));
+
+        let model = crate::diff_view::build_diff(&before, &after);
+        let mut folded_check = diff_layout::DiffLayout::new(Some(&model), DIFF_ROW_HEIGHT);
+        let _ = folded_check.set_folding(&model, true);
+        let target_row = (0..model.row_count(mode))
+            .find(|row| diff_row_lines(&model, mode, *row).1 == Some(150))
+            .expect("line 150 exists in diff");
+        assert!(
+            matches!(
+                folded_check
+                    .folded(mode)
+                    .row(folded_check.folded(mode).display(target_row)),
+                DisplayRow::Fold { .. }
+            ),
+            "{mode:?}: line 150 must sit in a folded context region before reveal"
+        );
+
+        drop(runtime.update(RepositoryAction::DiffLoaded {
+            identity: runtime.current_identity(card, PathBuf::from("notes.txt")),
+            basis: basis.clone(),
+            request,
+            content: Box::new(staged_text_diff(model)),
+        }));
+        assert!(runtime.pending_reviewed_line.is_none());
+        let folded = runtime.diff_layout().unwrap().folded(mode);
+        assert!(
+            matches!(folded.row(folded.display(target_row)), DisplayRow::Code(shown) if shown == target_row),
+            "{mode:?}: line 150 must unfold when DiffLoaded arrives"
+        );
+        let (top, row_height) = runtime.extent(target_row);
+        let offset = runtime.diff_viewport.offset;
+        let height = runtime.diff_viewport.height;
+        assert!(
+            offset > 0.0,
+            "{mode:?}: viewport must scroll past FIRST_CHANGE to line 150"
+        );
+        assert!(
+            top >= offset && top + row_height <= offset + height,
+            "{mode:?}: line 150 ({top}..{}) outside viewport ({offset}..{})",
+            top + row_height,
+            offset + height
+        );
+    }
+
+    // Opening a different file or returning to the file list clears a pending
+    // reviewed-line target so it never leaks into another file's diff.
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let basis = pull_request_basis();
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse("notes.txt").unwrap(),
+        old_path: None,
+        basis: basis.clone(),
+    }));
+    drop(runtime.reveal_reviewed_line(Right, 150));
+    assert_eq!(runtime.pending_reviewed_line, Some((Right, 150)));
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse("other.txt").unwrap(),
+        old_path: None,
+        basis: basis.clone(),
+    }));
+    assert!(runtime.pending_reviewed_line.is_none());
+
+    drop(runtime.reveal_reviewed_line(Right, 150));
+    assert_eq!(runtime.pending_reviewed_line, Some((Right, 150)));
+    drop(runtime.update(RepositoryAction::BackToFiles { card }));
+    assert!(runtime.pending_reviewed_line.is_none());
+}
+
 #[test]
 fn annotated_file_reopen_restores_logical_anchor_after_async_load() {
     for (saved, scrolled, expected) in [

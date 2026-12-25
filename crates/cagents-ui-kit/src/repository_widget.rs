@@ -3145,6 +3145,10 @@ struct SourceLineAnchor {
     /// How far into that line, in line heights.
     fraction: f64,
     horizontal: f32,
+    /// Land on the row that holds `line` itself rather than walking back over
+    /// preceding deletion rows, which can push a jumped-to line comment below
+    /// the viewport over a large deletion hunk.
+    exact: bool,
 }
 
 /// Scroll coordinates only: the selected document remains the sole live buffer.
@@ -3637,6 +3641,9 @@ pub struct RepositoryRuntime {
     /// the current buffer place it: a stale working comparison's rows cannot
     /// name that line after edits above it.
     pending_diff_source: Option<SourceLineAnchor>,
+    /// A line asked to be shown by a review while the comparison is still
+    /// loading, held until its rows arrive.
+    pending_reviewed_line: Option<(crate::github::ReviewDiffSide, u64)>,
     /// Where the comparison of this file about to be opened starts.
     opens_at: Option<(PathBuf, DiffStart)>,
     /// Where the comparison on screen starts, until its rows exist.
