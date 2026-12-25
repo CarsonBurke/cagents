@@ -210,6 +210,13 @@ impl Cagents {
         self.unsent_changes_at(Instant::now(), leaving)
     }
 
+    /// Whether a change the person made here is on its way.
+    pub(in crate::app) fn changes_under_way(&self) -> bool {
+        (self.workspace_model_tx.unsent.lost_by(LeavingBy::Update))
+            .next()
+            .is_some()
+    }
+
     fn unsent_changes_at(&self, now: Instant, leaving: LeavingBy) -> Option<String> {
         name_lost(&self.changes_lost_at(now, leaving), NAMED, leaving)
     }

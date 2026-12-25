@@ -770,12 +770,27 @@ impl Cagents {
         let Some(window) = self.core.main_window_id() else {
             return Task::none();
         };
+        let asked_at = self.window_geometry.size_there;
+        let was_fullscreen = self.window_geometry.fill.fullscreen;
         iced::window::is_maximized(window)
             .then(move |maximized| {
-                iced::window::mode(window)
-                    .map(move |mode| maximized || mode == iced::window::Mode::Fullscreen)
+                iced::window::mode(window).map(move |mode| window_lifecycle::WindowFill {
+                    maximized,
+                    fullscreen: match mode {
+                        iced::window::Mode::Fullscreen => true,
+                        iced::window::Mode::Windowed => false,
+                        // It isn't shown yet, and doesn't say.
+                        iced::window::Mode::Hidden => was_fullscreen,
+                    },
+                })
             })
-            .map(move |filled| cosmic::Action::App(Message::WindowFilled(window, filled)))
+            .map(move |fill| {
+                cosmic::Action::App(Message::WindowFilled {
+                    window,
+                    fill,
+                    asked_at,
+                })
+            })
     }
 
     /// The most panes the person lets share the workspace's width.
@@ -1668,17 +1683,41 @@ impl Cagents {
         number: u64,
         changes: bool,
     ) -> Task<Message> {
-        self.review_pull_request_from(None, project, number, changes)
+        self.open_pull_request_review(None, project, number, changes, true)
+    }
+
+    /// [`Self::review_pull_request`], staying in the current channel or strip
+    /// rather than revealing an open review pane in another channel.
+    pub(super) fn review_pull_request_in_current_strip(
+        &mut self,
+        list: Option<CardId>,
+        project: ProjectId,
+        number: u64,
+        changes: bool,
+    ) -> Task<Message> {
+        self.open_pull_request_review(list, project, number, changes, false)
     }
 
     /// [`Self::review_pull_request`], with the keyboard staying in `list`, the
-    /// pane it was opened from, where both panes are in view.
+    /// pane it was opened from, where both panes are in view. When `list` is
+    /// given, the review stays in the current channel beside it.
     pub(super) fn review_pull_request_from(
         &mut self,
         list: Option<CardId>,
         project: ProjectId,
         number: u64,
         changes: bool,
+    ) -> Task<Message> {
+        self.open_pull_request_review(list, project, number, changes, list.is_none())
+    }
+
+    fn open_pull_request_review(
+        &mut self,
+        list: Option<CardId>,
+        project: ProjectId,
+        number: u64,
+        changes: bool,
+        reveal_elsewhere: bool,
     ) -> Task<Message> {
         // A review runs this computer's gh and Git in the project's checkout.
         if self.refuse_project_elsewhere(project) {
@@ -1692,25 +1731,26 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let (card, created) = if let Some(card) =
-            self.pull_requests_card_showing_in_workspace(&repository, number)
-        {
-            (card, Task::none())
-        } else if let Some(existing) = self.open_pull_requests_card_elsewhere(&repository, number) {
-            let (revealed, scope) = self.reveal_pull_requests_card(existing);
-            if revealed {
-                (existing, scope)
+        let (card, created) =
+            if let Some(card) = self.pull_requests_card_showing_in_workspace(&repository, number) {
+                (card, Task::none())
+            } else if reveal_elsewhere
+                && let Some(existing) = self.open_pull_requests_card_elsewhere(&repository, number)
+            {
+                let (revealed, scope) = self.reveal_pull_requests_card(existing);
+                if revealed {
+                    (existing, scope)
+                } else if let Some(card) = self.pull_requests_card(&repository) {
+                    (card, scope)
+                } else {
+                    let (card, created) = self.add_pull_requests_card(repository);
+                    (card, Task::batch([scope, created]))
+                }
             } else if let Some(card) = self.pull_requests_card(&repository) {
-                (card, scope)
+                (card, Task::none())
             } else {
-                let (card, created) = self.add_pull_requests_card(repository);
-                (card, Task::batch([scope, created]))
-            }
-        } else if let Some(card) = self.pull_requests_card(&repository) {
-            (card, Task::none())
-        } else {
-            self.add_pull_requests_card(repository)
-        };
+                self.add_pull_requests_card(repository)
+            };
         let focus = cosmic::task::message(match list {
             Some(list) => Message::ShowBeside { card, list },
             None => Message::FocusCard(card),

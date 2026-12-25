@@ -17,6 +17,7 @@ mod browser_cache;
 #[cfg(target_os = "linux")]
 pub mod gpu_wake;
 pub mod page_snapshot;
+pub mod take_over;
 pub mod termination;
 #[cfg(target_os = "linux")]
 pub mod window_keeper;

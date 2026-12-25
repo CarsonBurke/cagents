@@ -1,0 +1,318 @@
+//! Letting go of a window for another program, and taking it back if that one
+//! fails.
+
+use std::{
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+
+use cagents::window_words::{Facts, Speaker, Word};
+use cagents_window_store::StateStore;
+
+use super::super::{
+    Opening,
+    window_state::{SettingsSaved, WorkspaceSave},
+};
+use crate::take_over::Hold;
+
+/// For the saves, which the host gives a little longer.
+const SAVED: Duration = Duration::from_millis(1500);
+/// Longer than any host waits for the next program's first picture.
+const ANSWERED: Duration = Duration::from_secs(20);
+
+/// What the host answers once the window is let go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Answer {
+    End,
+    Stay,
+}
+
+/// What is left to do for the program that leaves.
+pub(super) struct Leaving {
+    pub(super) save: WorkspaceSave,
+    /// Whether the person changed a setting that isn't on disk. Otherwise a
+    /// settings file that can't be written is no reason to stay.
+    pub(super) settings_matter: bool,
+    pub(super) store: Arc<StateStore>,
+    pub(super) hold: Arc<Hold>,
+    pub(super) opening: Option<Opening>,
+    pub(super) host: Speaker,
+    pub(super) facts: Facts,
+    pub(super) answer: mpsc::Receiver<Answer>,
+}
+
+/// How it went.
+#[derive(Clone, Debug)]
+pub struct Left {
+    pub(super) settings: Result<SettingsSaved, String>,
+    pub(super) how: How,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum How {
+    /// The next program shows the window.
+    Replaced,
+    /// The window is this program's as before.
+    Kept,
+    /// It is nobody's, and this program can't go on with what is on disk.
+    Lost,
+    /// Meanwhile somebody opened the window, and has it.
+    Taken,
+}
+
+impl Leaving {
+    pub(super) fn run(self) -> Left {
+        let (settings, saved) = self.save.run(SAVED);
+        let unsaved = match (&settings, saved) {
+            (_, Err(error)) => Some(error),
+            (Err(error), Ok(())) if self.settings_matter => Some(error.clone()),
+            _ => None,
+        };
+        let left = |how| Left { settings, how };
+        if let Some(error) = unsaved {
+            tracing::warn!(%error, "this window keeps its program, as it couldn't save");
+            let _ = self.host.say(Word::Withdraw);
+            return left(How::Kept);
+        }
+        // The next program failed before anything was let go.
+        if self.answer.try_recv().is_ok() {
+            return left(How::Kept);
+        }
+        let lent = match self.store.lend() {
+            Ok(lent) => lent,
+            Err(error) => {
+                tracing::warn!(%error, "this window keeps its program, as its data stays open");
+                let _ = self.host.say(Word::Withdraw);
+                return left(How::Kept);
+            }
+        };
+        if let Some(opening) = self.opening {
+            opening.over();
+        }
+        self.hold.let_go();
+        // Without a host the answer never comes, as nobody can take over.
+        let answer = match self.host.say(Word::Gone(self.facts)) {
+            Ok(()) => self.answer.recv_timeout(ANSWERED).unwrap_or(Answer::Stay),
+            Err(_) => Answer::Stay,
+        };
+        if answer == Answer::End {
+            return left(How::Replaced);
+        }
+        // The lease first: whoever has it may write to the database.
+        if let Err(error) = self.hold.take_back() {
+            tracing::error!(%error, "this window could not be taken back");
+            return left(if cagents::instance::is_already_running(&error) {
+                How::Taken
+            } else {
+                How::Lost
+            });
+        }
+        match lent.take_back() {
+            Ok(true) => left(How::Kept),
+            Ok(false) => {
+                self.hold.let_go();
+                left(How::Lost)
+            }
+            Err(error) => {
+                tracing::error!(%error, "this window's data could not be opened again");
+                self.hold.let_go();
+                left(How::Lost)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        path::Path,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        thread::JoinHandle,
+        time::Instant,
+    };
+
+    use cagents::{
+        instance::ApplicationLeaseError,
+        model::{BootId, WorkspaceState},
+        window_words::{self, Heard, Listener},
+    };
+    use cagents_window_store::SnapshotBase;
+
+    use super::*;
+
+    /// A window that leaves, seen from its host.
+    struct Window {
+        directory: tempfile::TempDir,
+        store: Arc<StateStore>,
+        /// How many programs hold the lease.
+        held: Arc<AtomicUsize>,
+        /// Whether somebody has opened the window meanwhile.
+        opened: Arc<AtomicBool>,
+        saves: mpsc::Sender<Result<(), String>>,
+        answers: mpsc::Sender<Answer>,
+        hears: Listener,
+        leaves: JoinHandle<Left>,
+    }
+
+    struct Lease(Arc<AtomicUsize>);
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn open(directory: &Path) -> StateStore {
+        StateStore::open(directory.join("sessions.sqlite3"), BootId::new("boot")).unwrap()
+    }
+
+    impl Window {
+        fn leaves(settings_matter: bool) -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Arc::new(open(directory.path()));
+            let (held, opened) = (Arc::<AtomicUsize>::default(), Arc::<AtomicBool>::default());
+            let hold = Hold::taken_with({
+                let (held, opened) = (Arc::clone(&held), Arc::clone(&opened));
+                move || {
+                    if opened.load(Ordering::SeqCst) {
+                        return Err(std::io::Error::other(ApplicationLeaseError::AlreadyRunning));
+                    }
+                    assert_eq!(held.fetch_add(1, Ordering::SeqCst), 0);
+                    Ok(Box::new(Lease(Arc::clone(&held))))
+                }
+            });
+            let (mine, host) = window_words::pair().unwrap();
+            let (speaker, _) = window_words::on(mine).unwrap();
+            let (_, hears) = window_words::on(host).unwrap();
+            let (saves, flush) = mpsc::channel();
+            let (answers, answer) = mpsc::channel();
+            let leaving = Leaving {
+                save: WorkspaceSave {
+                    settings: Err("settings.toml can't be written".into()),
+                    view: None,
+                    flush,
+                },
+                settings_matter,
+                store: Arc::clone(&store),
+                hold: Arc::new(hold),
+                opening: None,
+                host: speaker,
+                facts: Facts::from_iter([("window".to_owned(), true.into())]),
+                answer,
+            };
+            Self {
+                directory,
+                store,
+                held,
+                opened,
+                saves,
+                answers,
+                hears,
+                leaves: std::thread::spawn(|| leaving.run()),
+            }
+        }
+
+        /// Up to where it is nobody's.
+        fn gone() -> Self {
+            let mut window = Self::leaves(false);
+            window.saves.send(Ok(())).unwrap();
+            assert_eq!(
+                window.word(),
+                Word::Gone(Facts::from_iter([("window".to_owned(), true.into())]))
+            );
+            assert_eq!(window.held.load(Ordering::SeqCst), 0);
+            window
+        }
+
+        fn word(&mut self) -> Word {
+            let soon = Instant::now() + cagents::test_timing::EVENTUALLY;
+            match self.hears.hear(Some(soon)) {
+                Heard::Word(word, _) => word,
+                other => panic!("expected a word, not {other:?}"),
+            }
+        }
+
+        /// The window is this program's, and it can write to it.
+        fn is_kept(self) {
+            assert_eq!(self.leaves.join().unwrap().how, How::Kept);
+            assert_eq!(self.held.load(Ordering::SeqCst), 1);
+            self.store.save_window_view("later").unwrap();
+        }
+
+        /// This program holds nothing of it any more.
+        fn is_left(self, how: How) {
+            assert_eq!(self.leaves.join().unwrap().how, how);
+            assert_eq!(self.held.load(Ordering::SeqCst), 0);
+            assert!(self.store.save_window_view("later").is_err());
+        }
+    }
+
+    #[test]
+    fn a_window_that_cannot_save_stays() {
+        let mut window = Window::leaves(false);
+        window.saves.send(Err("the disk is full".into())).unwrap();
+        assert_eq!(window.word(), Word::Withdraw);
+        window.is_kept();
+
+        // A setting the person changed is as good as what is in the workspace.
+        let mut window = Window::leaves(true);
+        window.saves.send(Ok(())).unwrap();
+        assert_eq!(window.word(), Word::Withdraw);
+        window.is_kept();
+    }
+
+    #[test]
+    fn a_window_whose_next_program_failed_meanwhile_stays() {
+        let window = Window::leaves(false);
+        window.answers.send(Answer::Stay).unwrap();
+        window.saves.send(Ok(())).unwrap();
+        window.is_kept();
+    }
+
+    #[test]
+    fn the_next_program_finds_everything_released() {
+        let window = Window::gone();
+        let next = open(window.directory.path());
+        assert!(!next.recovery_report().dirty_shutdown);
+        window.answers.send(Answer::End).unwrap();
+        window.is_left(How::Replaced);
+    }
+
+    #[test]
+    fn a_window_that_stays_has_everything_as_before() {
+        let window = Window::gone();
+        window.answers.send(Answer::Stay).unwrap();
+        window.is_kept();
+
+        // Whoever would answer is gone.
+        let mut window = Window::gone();
+        (window.answers, _) = mpsc::channel();
+        window.is_kept();
+    }
+
+    #[test]
+    fn a_window_somebody_opened_meanwhile_is_theirs() {
+        let window = Window::gone();
+        window.opened.store(true, Ordering::SeqCst);
+        window.answers.send(Answer::Stay).unwrap();
+        window.is_left(How::Taken);
+    }
+
+    /// What this program has in memory builds on what is no longer there.
+    #[test]
+    fn a_window_its_next_program_wrote_to_is_opened_anew() {
+        let window = Window::gone();
+        open(window.directory.path())
+            .save_workspace(
+                &WorkspaceState::default(),
+                SnapshotBase {
+                    workspace: 0,
+                    cards: &BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        window.answers.send(Answer::Stay).unwrap();
+        window.is_left(How::Lost);
+    }
+}
