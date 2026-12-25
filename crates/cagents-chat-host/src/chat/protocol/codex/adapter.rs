@@ -109,6 +109,7 @@ impl Adapter for Codex {
         } else {
             return Err(inactive.into());
         }
+        self.stop_queue();
         self.stop_with_goal(Ok(step), "automatic")
     }
 
@@ -383,11 +384,18 @@ impl Adapter for Codex {
             Command::Prompt { text, attachments, mode } => self.send_prompt(text, attachments, mode, &mut step)?,
             // Only the exact start reply names this request's turn, so a Stop
             // asked before a turn is known waits for that reply.
-            Command::Interrupt => match self.turn().map(str::to_owned) {
-                Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
-                None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
-                None => return Err("There is no known active Codex turn to interrupt".into()),
-            },
+            Command::Interrupt => {
+                match self.turn().map(str::to_owned) {
+                    Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
+                    None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
+                    // The turn has stopped, and what was written since is
+                    // about to start the next.
+                    None if self.stopped.as_ref().is_some_and(|stopped| !stopped.written.is_empty())
+                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart)) => {}
+                    None => return Err("There is no known active Codex turn to interrupt".into()),
+                }
+                self.stop_queue();
+            }
             // The client's form of the model's own `interrupt_agent`: a child
             // is a thread of its own, so interrupting its turn reaches neither
             // the parent nor its siblings. Unlike input, this is not refused
@@ -589,15 +597,28 @@ impl Codex {
             return Err("This Codex thread does not advertise direct input support".into());
         }
         let input = self.input(text, attachments.clone())?;
-        match mode {
+        let steered = matches!(mode, PromptMode::Steer);
+        let mode = match mode {
             PromptMode::Send if self.activity.is_busy() => {
                 return Err("A Codex turn is active; explicitly steer or queue instead".into());
             }
+            // Written for a turn that has just ended, it starts the next one.
+            PromptMode::Steer if !self.activity.is_busy() => PromptMode::Send,
+            // Codex has yet to name the turn a steered message must target.
             PromptMode::Steer if self.turn().is_none() => {
-                return Err("There is no known active Codex turn to steer".into());
+                if !self.queue_available {
+                    return Err(
+                        "Codex is still starting this turn; send the message again in a moment."
+                            .into(),
+                    );
+                }
+                PromptMode::Queue
             }
-            _ => {}
-        }
+            // With nothing to wait for, it starts the turn itself. Codex would
+            // leave it in the queue after a stop.
+            PromptMode::Queue if self.nothing_ahead() => PromptMode::Send,
+            mode => mode,
+        };
         for attachment in &attachments {
             crate::chat::attachment_assets::retain(attachment)?;
         }
@@ -624,10 +645,14 @@ impl Codex {
                         tier: self.service_tier.clone(),
                         early: BTreeMap::new(),
                         terminal_ids_overflowed: false,
+                        steered,
                     },
                 )?;
-                self.submissions
-                    .sent(client, sent_request(step, "turn/start")?, Some(input));
+                let request = sent_request(step, "turn/start")?;
+                self.submissions.sent(client, request.clone(), Some(input));
+                if steered {
+                    step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
+                }
                 self.activity.set_reserved(true);
                 self.turn_boundary.retire();
                 step.notification_preview = Some(Default::default());
@@ -655,6 +680,9 @@ impl Codex {
                     step,
                     "thread/queue/add",
                 )?));
+                if let Some(stopped) = &mut self.stopped {
+                    stopped.written.push(client);
+                }
             }
         }
         Ok(())

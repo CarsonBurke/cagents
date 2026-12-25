@@ -869,18 +869,20 @@ pub(super) fn reply(
     original: &Message,
     body: String,
     wait_ms: Option<u64>,
+    id: MessageId,
 ) -> Result<RelayedDelivery, AcceptanceError> {
     let connected = |deadline| {
         let link = trust::relay_link(device).map_err(|error| answered(refusal(error)))?;
         connect(device, link, deadline, |_| Ok(())).map(|(client, _)| client)
     };
     reply_over(
-        connected, registry, device, replier, original, body, wait_ms,
+        connected, registry, device, replier, original, body, wait_ms, id,
     )
 }
 
 /// [`reply`] over the proved relays to `device` that `connect` makes by the
 /// deadline it is given.
+#[allow(clippy::too_many_arguments)]
 fn reply_over(
     mut connect: impl FnMut(Instant) -> Result<ControlClient, Failure>,
     registry: &SharedRegistry,
@@ -889,8 +891,8 @@ fn reply_over(
     original: &Message,
     body: String,
     wait_ms: Option<u64>,
+    id: MessageId,
 ) -> Result<RelayedDelivery, AcceptanceError> {
-    let id = MessageId::new();
     let request = Relay::Reply {
         id,
         lineage: replier.lineage,
@@ -1225,6 +1227,7 @@ mod tests {
             kept_answer,
             "Thanks, fixing it".into(),
             Some(30_000),
+            MessageId::new(),
         )
         .and_then(RelayedDelivery::record)
         .unwrap_or_else(|error| panic!("{error}"));

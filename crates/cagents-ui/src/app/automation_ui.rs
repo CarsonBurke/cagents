@@ -344,7 +344,7 @@ impl Cagents {
         }
         let (path, _) = crate::document_link::file_position(link);
         if path.starts_with("~/") || std::path::Path::new(path).is_absolute() {
-            return self.open_clicked_document_link_from(self.placement_anchor(), None, link);
+            return self.open_clicked_document_link_from(None, None, link);
         }
         let refusal = if url::Url::parse(path).is_ok() {
             "Only web links and files can be opened from here.".to_owned()
@@ -374,7 +374,11 @@ impl Cagents {
         } else {
             Task::none()
         };
+        let sends = matches!(action, Action::Save);
         let task = self.apply_automation_ui(action, None, None);
+        if sends {
+            self.save_unsent_text();
+        }
         // Decisions name the sessions open here that they answered.
         if self.automation_ui.shows_decisions() {
             let titles = self
@@ -391,7 +395,7 @@ impl Cagents {
                 .collect();
             self.automation_ui.set_session_titles(titles);
         }
-        Task::batch([task, answering])
+        Task::batch([task, answering, self.save_unsent_text_soon()])
     }
 
     /// Applies a daemon's reply. One that shows a run on an account added
@@ -403,6 +407,7 @@ impl Cagents {
         open_from: Option<(CardId, u64)>,
     ) -> Task<Message> {
         let task = self.apply_automation_ui(action, receipt_source, open_from);
+        self.save_unsent_text();
         if self.automation_ui.take_unlisted_account() {
             Task::batch([task, self.reload_registry()])
         } else {

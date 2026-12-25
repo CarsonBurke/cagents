@@ -18,12 +18,13 @@
 //! Its run is held as an unsent one, and is sent its own prompt.
 //!
 //! An automation's run has no owner who would hear of its failure and decide
-//! what to do. So it is held whatever about its account stopped it, and waits
-//! for as long as that takes.
+//! what to do. So it is held whatever about its account, or the connection to
+//! its provider, stopped it, and waits for as long as that takes.
 
 use super::{
     AWAITS_CONTINUATION, ExecutionError, Registry, Settler, advance_agent_run_in,
     continuation_forgone, decode, encode, read_agent, resumes_after_update, take_back_in,
+    update_suspension,
 };
 use crate::{
     agent::Provider,
@@ -31,7 +32,7 @@ use crate::{
         Agent, HostedSession, MAX_RESULT_BYTES, Origin, ResultSummary, Run, State, Update, truncate,
     },
     chat::{
-        CODEX_REFUSED_PREFIX, Usage,
+        CODEX_REFUSED_PREFIX, LAST_ERROR_OUTPUT, Usage,
         failure::{Failure, FailureKind},
     },
     host::model::AccountWait,
@@ -44,10 +45,15 @@ use std::collections::BTreeSet;
 /// Stops of one run closer together than this count as one trouble, which
 /// carrying on hasn't ended.
 const RECURS_WITHIN_MS: u64 = 10 * 60 * 1000;
+/// The same of lost connections. An agent whose requests vanish, as behind a
+/// network that wants a sign-in, tries for many minutes before it gives up.
+const CONNECTION_RECURS_WITHIN_MS: u64 = 60 * 60 * 1000;
 /// How many stops in one trouble are carried on.
 const MOST_STOPS: u32 = 4;
-/// How many times in a row a provider without capacity is asked again.
-const MOST_CAPACITY_STOPS: u32 = 8;
+/// How many times in a row a provider that has no capacity, or can't be
+/// reached, is asked again, which is through a night. Both count alike, as one
+/// that comes back often has too little capacity at first.
+const MOST_PROVIDER_STOPS: u32 = 24;
 /// What a run says that was to carry on past a usage limit and could not,
 /// followed by why.
 pub(crate) const NOT_CARRIED_ON: &str =
@@ -63,8 +69,8 @@ const MOST_CUTS: u32 = 3;
 const CUT_OFF: &str = "The agent was cut off while it worked on this, so its last step may be incomplete. Inspect the conversation before sending more work";
 const CUT_NOT_CARRIED_ON: &str = "cagents could not carry it on";
 
-/// What about its account or model stopped a run, which can go on once that has
-/// passed.
+/// What about its account, model or network stopped a run, which can go on once
+/// that has passed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::host) enum Cause {
     /// The account's allowance is spent.
@@ -74,6 +80,8 @@ pub(in crate::host) enum Cause {
     SignIn,
     /// The provider had no capacity for the model.
     Capacity,
+    /// The provider could not be reached.
+    Connection,
 }
 
 impl Cause {
@@ -81,11 +89,61 @@ impl Cause {
         if !matches!(provider, Provider::Claude | Provider::Codex) {
             return None;
         }
-        match Failure::parse(provider, result.diagnostic.as_deref()?)?.kind {
+        let diagnostic = result.diagnostic.as_deref()?;
+        match Failure::parse(provider, diagnostic)?.kind {
             FailureKind::AccountLimit => Some(Self::Usage),
             FailureKind::Authentication => Some(Self::SignIn),
             FailureKind::Capacity => Some(Self::Capacity),
+            // What a process printed before it crashed may tell of a
+            // connection to something else.
+            FailureKind::Connection if !diagnostic.contains(LAST_ERROR_OUTPUT) => {
+                Some(Self::Connection)
+            }
             _ => None,
+        }
+    }
+
+    /// How long to wait before the provider is asked again after the `stops`th
+    /// such stop in a row, in milliseconds. `None` where what is known of the
+    /// account says when.
+    fn asks_again_after(self, stops: u32) -> Option<u64> {
+        match self {
+            Self::Usage | Self::SignIn => None,
+            Self::Capacity | Self::Connection => Some(wait_ms(stops)),
+        }
+    }
+
+    /// Whether such a stop at `now_ms` is one trouble with the `last` one:
+    /// soon after the run went on from it, and not over its account where that
+    /// was over its provider, or the other way round.
+    fn recurs(self, last: &Stopped, now_ms: u64) -> bool {
+        // How long it had waited since it was last stopped, before it went on.
+        let waited = self.asks_again_after(last.stops);
+        !last.cut
+            && last
+                .cause
+                .is_none_or(|before| before.asks_again_after(1).is_some() == waited.is_some())
+            && now_ms
+                < last
+                    .stopped_ms
+                    .saturating_add(waited.unwrap_or(0))
+                    .saturating_add(self.recurs_within_ms())
+    }
+
+    /// How long after a run went on such a stop still counts as the same
+    /// trouble, in milliseconds.
+    fn recurs_within_ms(self) -> u64 {
+        match self {
+            Self::Usage | Self::SignIn | Self::Capacity => RECURS_WITHIN_MS,
+            Self::Connection => CONNECTION_RECURS_WITHIN_MS,
+        }
+    }
+
+    /// How many such stops close together are carried on.
+    fn most_stops(self) -> u32 {
+        match self {
+            Self::Usage | Self::SignIn => MOST_STOPS,
+            Self::Capacity | Self::Connection => MOST_PROVIDER_STOPS,
         }
     }
 }
@@ -99,13 +157,16 @@ fn not_carried_on(cause: Option<Cause>) -> &'static str {
         Some(Cause::Capacity) => {
             "Stopped because its model had no capacity, and cagents could not carry it on"
         }
+        Some(Cause::Connection) => {
+            "Stopped because its connection was lost, and cagents could not carry it on"
+        }
         Some(Cause::Usage) | None => NOT_CARRIED_ON,
     }
 }
 
-/// How long a provider has to find capacity again after the `stops`th refusal
-/// in a row, in milliseconds.
-fn capacity_wait_ms(stops: u32) -> u64 {
+/// How long a provider has to find capacity, or to be reached, again after the
+/// `stops`th failure in a row, in milliseconds.
+fn wait_ms(stops: u32) -> u64 {
     60_000 * (1 << stops.saturating_sub(1).min(5)).min(30)
 }
 
@@ -171,11 +232,16 @@ pub(in crate::host::model) fn downgrade(tx: &Transaction<'_>) -> Result<(), Stri
 
 /// A run can be cut off rather than stopped at a limit, unless it was asked to
 /// stop first, and an agent keeps the permission mode it had.
+///
+/// The daemon before this kept neither a stop nor a mode, so a run under way
+/// may have been asked to stop, or to do less than the agent was started
+/// with. If its process is lost it ends, as it did there, rather than go on.
 pub(in crate::host::model) fn migrate_cuts(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
         "ALTER TABLE agent_run_limits ADD COLUMN cut INTEGER NOT NULL DEFAULT 0;
          ALTER TABLE agent_policies ADD COLUMN permission_mode TEXT;
-         ALTER TABLE agent_runs ADD COLUMN stop_asked INTEGER NOT NULL DEFAULT 0;",
+         ALTER TABLE agent_runs ADD COLUMN stop_asked INTEGER NOT NULL DEFAULT 0;
+         UPDATE agent_runs SET stop_asked = 1 WHERE state IN ('running', 'waiting');",
     )
     .map_err(|error| error.to_string())
 }
@@ -494,30 +560,12 @@ pub(super) fn hold(
     if !may_go_on(tx, &agent)? {
         return Ok(None);
     }
-    // How long it had waited since it was last stopped, before it went on.
-    let waited = |stops| match cause {
-        Cause::Capacity => capacity_wait_ms(stops),
-        Cause::Usage | Cause::SignIn => 0,
-    };
-    let most = match cause {
-        Cause::Capacity => MOST_CAPACITY_STOPS,
-        Cause::Usage | Cause::SignIn => MOST_STOPS,
-    };
     let last = left(tx, run.id)?;
     let stops = match &last {
-        Some(last)
-            if !last.cut
-                && now_ms
-                    < last
-                        .stopped_ms
-                        .saturating_add(waited(last.stops))
-                        .saturating_add(RECURS_WITHIN_MS) =>
-        {
-            last.stops + 1
-        }
+        Some(last) if cause.recurs(last, now_ms) => last.stops + 1,
         _ => 1,
     };
-    if stops > most {
+    if stops > cause.most_stops() {
         return Ok(None);
     }
     let mut result = result.clone();
@@ -599,6 +647,40 @@ pub(super) fn cut_off(
     Ok(Some(run))
 }
 
+/// Cuts `run` off, whose provider says its turn ended short, where the
+/// computer ends the agents' processes along with this daemon: at a logout or
+/// a shutdown, one can be gone before the daemon has
+/// [cut off](Registry::cut_off_agent_runs) what is under way. `None` where its
+/// provider's word stands.
+pub(super) fn ended_with_computer(
+    tx: &Transaction<'_>,
+    run: &Run,
+    now_ms: u64,
+) -> Result<Option<Run>, ExecutionError> {
+    if !told_to_end()
+        || !matches!(run.state, State::Running | State::Waiting)
+        || update_suspension(tx, run.id)?.is_some()
+    {
+        return Ok(None);
+    }
+    cut_off(tx, run, now_ms)
+}
+
+/// Whether the computer told this daemon to end.
+fn told_to_end() -> bool {
+    #[cfg(test)]
+    if TOLD_TO_END.get() {
+        return true;
+    }
+    crate::daemon::termination_requested()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Has the registry of a test act as the computer's word to end would.
+    static TOLD_TO_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether someone asked that `run` stop, which it had not when last heard of.
 pub(super) fn stop_asked(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
     Ok(db.query_row(
@@ -635,7 +717,7 @@ pub(in crate::host) struct HeldRun {
     pub session: TerminalId,
     pub stopped_ms: u64,
     pub cause: Cause,
-    /// When a provider without capacity is asked again.
+    /// When a provider without capacity, or out of reach, is asked again.
     pub again_ms: Option<u64>,
     /// Whether the daemon still decides what the agent does next, not a
     /// person who took it over.
@@ -682,8 +764,9 @@ impl Registry {
                     session: session.parse().map_err(|_| "Invalid stored session ID")?,
                     stopped_ms,
                     cause,
-                    again_ms: (cause == Cause::Capacity)
-                        .then(|| stopped_ms.saturating_add(capacity_wait_ms(stops))),
+                    again_ms: cause
+                        .asks_again_after(stops)
+                        .map(|wait| stopped_ms.saturating_add(wait)),
                 })
             })
             .collect()

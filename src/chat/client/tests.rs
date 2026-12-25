@@ -8064,6 +8064,40 @@ fn attached_for_find(
 }
 
 #[test]
+fn a_message_too_large_to_send_is_refused_and_the_chat_goes_on() {
+    use crate::chat::{PromptMode, failure::delivery::OVERSIZED_INPUT};
+
+    let (client, peer) = attached_for_find(false, |server, codec| {
+        // Nothing of the large one came before it.
+        let next: ClientEnvelope = codec.read(server).unwrap().unwrap();
+        assert!(matches!(&next.request, ClientRequest::ChatCommand {
+            command: Command::Prompt { text, .. }, ..
+        } if text == "shorter"));
+        handoff_reply(
+            server,
+            codec,
+            Some(next.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::Accepted,
+            },
+        );
+    });
+    let send = |text: String| {
+        client.send(Command::Prompt {
+            text,
+            attachments: vec![],
+            mode: PromptMode::Send,
+        })
+    };
+    let refused = send("x".repeat(ipc::MAX_CLIENT_FRAME_BYTES));
+    assert_eq!(refused.unwrap_err(), OVERSIZED_INPUT);
+    assert!(client.is_connected());
+    send("shorter".into()).unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
 fn find_is_answered_on_the_chats_own_connection() {
     use crate::chat::find::{Earlier, Found, Place};
     use ipc::named::{ChatFind, ChatFindReply, Frame, NamedEnvelope};
@@ -8563,6 +8597,45 @@ fn text_copy_expired_deadline_does_not_wait_for_writer_or_send_a_frame() {
     )
     .unwrap_err();
     assert!(error.contains("timed out"));
+}
+
+/// The daemon would read the next frame as the rest of one cut short.
+#[test]
+fn a_request_cut_short_by_a_full_socket_ends_the_connection() {
+    let (stream, mut server) = UnixStream::pair().unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let wire = Mutex::new(Wire {
+        stream,
+        codec: FrameCodec::new(ipc::MAX_CLIENT_FRAME_BYTES),
+        body_requested: Arc::new(AtomicBool::new(true)),
+        announced: false,
+        hidings: 0,
+        waiting_finds: Vec::new(),
+    });
+    let text = "x".repeat(ipc::MAX_CLIENT_FRAME_BYTES / 2);
+    let length = text.len();
+    transmit(
+        &wire,
+        &host_proof("cut-short"),
+        1,
+        ClientRequest::ChatCommand {
+            chat_id: TerminalId::new(),
+            command: Command::Prompt {
+                text,
+                attachments: vec![],
+                mode: super::super::PromptMode::Send,
+            },
+        },
+    )
+    .unwrap_err();
+    let mut sent = Vec::new();
+    io::Read::read_to_end(&mut server, &mut sent).expect("the connection ends");
+    assert!(!sent.is_empty() && sent.len() < length);
 }
 
 #[test]
