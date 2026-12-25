@@ -57,6 +57,10 @@ pub fn is_account_recovery(source: &Session, replacement: &Session) -> bool {
     let mut candidate = replacement.clone();
     original.reset_owned_codex_listener();
     candidate.reset_owned_codex_listener();
+    // One that named no server asked for the account's shared daemon, and its
+    // replacement may have been given a server of its own.
+    original.launch.recipe.arguments = original.codex_arguments_naming_remote();
+    candidate.launch.recipe.arguments = candidate.codex_arguments_naming_remote();
     let original = &mut original.launch.recipe;
     let candidate = &mut candidate.launch.recipe;
     let marker = crate::account::routing::AUTOMATIC_MARKER;

@@ -13,7 +13,7 @@ use crate::terminal_ipc::named::{
     ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, ChatReopens, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
     ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
-    CheckoutChannel, HostedChat, InterruptAgent, LimitWaits, MergePullRequest,
+    CheckoutChannel, EndCodexForChat, HostedChat, InterruptAgent, LimitWaits, MergePullRequest,
     MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
     Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
     PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
@@ -203,6 +203,9 @@ fn dispatch(
         Some(ChatSent::CAPABILITY) => chats::sent(host, client_id, frame, proof),
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
         Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
+        Some(EndCodexForChat::CAPABILITY) => {
+            terminals::end_codex_for_chat(host, client_id, frame, proof)
+        }
         Some(ChatStop::CAPABILITY) => chats::stop(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)

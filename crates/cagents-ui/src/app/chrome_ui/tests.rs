@@ -3105,13 +3105,7 @@ fn the_tabs_chat_switch_says_why_it_is_unavailable() {
     }
 
     let (app, card, _directory) = super::super::tests::live_agent_app("codex");
-    assert_eq!(
-        switch(&app, card),
-        (
-            false,
-            Some(super::super::chat_ui::CODEX_TERMINAL_KEEPS_CONVERSATION.to_owned())
-        )
-    );
+    assert_eq!(switch(&app, card), (true, None));
 
     let (app, card, _directory) = super::super::tests::live_codex_view_app();
     assert_eq!(switch(&app, card), (true, None));
