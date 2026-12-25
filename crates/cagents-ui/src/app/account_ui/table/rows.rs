@@ -1278,10 +1278,8 @@ pub(super) fn account_cell<'a>(
             .then(|| account.account.resolved_home())
             .flatten()
             .map(|home| {
-                format!(
-                    "Linked home: {}",
-                    state.address_display.path(&home.to_string_lossy())
-                )
+                let abbreviated = crate::ui_controls::display_path(&home);
+                format!("Linked home: {}", state.address_display.path(&abbreviated))
             })
     };
     if let Some((id, draft)) = renaming {

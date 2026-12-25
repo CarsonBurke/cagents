@@ -282,10 +282,13 @@ impl Cagents {
     pub(super) fn account_details_origin(&self, account: &AccountState) -> Option<String> {
         if account.account.is_linked() {
             return Some(match account.account.resolved_home() {
-                Some(home) => format!(
-                    "Linked folder: {}",
-                    self.account_ui.display_home_path(&home.to_string_lossy())
-                ),
+                Some(home) => {
+                    let abbreviated = crate::ui_controls::display_path(&home);
+                    format!(
+                        "Linked folder: {}",
+                        self.account_ui.display_home_path(&abbreviated)
+                    )
+                }
                 None => "Linked folder".to_owned(),
             });
         }
