@@ -364,6 +364,22 @@ pub(super) fn names_unknown_provider(encoded: &str) -> bool {
     })
 }
 
+/// The pane and helper such a row names. An inspection of what still runs has
+/// to count that helper, whatever it runs.
+pub(in crate::host) fn unknown_providers_owner(
+    encoded: &str,
+) -> Option<(crate::model::TerminalId, Record)> {
+    if !names_unknown_provider(encoded) {
+        return None;
+    }
+    let row: serde_json::Value = serde_json::from_str(encoded).ok()?;
+    let row = row.get("pending").unwrap_or(&row);
+    Some((
+        crate::model::TerminalId::deserialize(&row["source"]["id"]).ok()?,
+        Record::deserialize(&row["owner"]).ok()?,
+    ))
+}
+
 pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS native_actor_ownerships(actor TEXT PRIMARY KEY, ownership TEXT NOT NULL) STRICT; CREATE TABLE IF NOT EXISTS native_actor_retirements(actor TEXT PRIMARY KEY REFERENCES native_actor_ownerships(actor), receipt TEXT NOT NULL) STRICT;")
         .map_err(|error| error.to_string())
