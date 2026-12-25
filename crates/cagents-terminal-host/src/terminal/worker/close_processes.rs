@@ -360,10 +360,14 @@ impl FrozenFamily {
         }
         let daemon = this_daemon();
         let daemon_session = read_process(daemon).ok().map(|process| process.session);
+        let holders = session_holders()?;
         let mut family = Self::exited_root(root)?;
         for member in pinned {
             check_deadline(deadline)?;
-            if member.pid == daemon || member.pidfd.exited().unwrap_or(true) {
+            if member.pid == daemon
+                || holders.contains(&(member.pid, member.start))
+                || member.pidfd.exited().unwrap_or(true)
+            {
                 continue;
             }
             if family.targets.iter().skip(1).any(|known| {
@@ -1853,6 +1857,20 @@ fn session_members(
 fn this_daemon() -> libc::pid_t {
     // SAFETY: getpid has no preconditions and cannot fail.
     unsafe { libc::getpid() }
+}
+
+/// The holders of this daemon's sessions, each by pid and start time. One
+/// whose daemon was started from inside a terminal and then died is adopted
+/// by that terminal's holder, but it and all it holds are no job of that
+/// terminal.
+fn session_holders() -> Result<std::collections::HashSet<(libc::pid_t, u64)>, String> {
+    let holders = crate::daemon::hosted_work::holders().map_err(|error| {
+        format!("Cannot tell this terminal's jobs from other sessions: {error}")
+    })?;
+    Ok(holders
+        .into_iter()
+        .map(|holder| (holder.pid, holder.start))
+        .collect())
 }
 
 /// A daemon started from inside a terminal (for example by a CLI that found

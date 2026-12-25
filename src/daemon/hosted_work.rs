@@ -84,6 +84,16 @@ impl HostedWork {
     }
 }
 
+/// The holders of this daemon's sessions, and of any an earlier daemon left.
+/// Another instance keeps its own runtime directory, so none of its are here.
+pub fn holders() -> io::Result<Vec<Process>> {
+    match RuntimePaths::discover() {
+        Ok(paths) => holder_registry::holders(&paths.directory),
+        Err(PlatformError::MissingRuntimeDirectory) => Ok(Vec::new()),
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
 /// One process's place in the process table.
 #[cfg(any(test, target_os = "macos"))]
 pub(super) struct Row {

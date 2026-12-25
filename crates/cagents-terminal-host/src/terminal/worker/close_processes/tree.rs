@@ -59,7 +59,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use super::{
     CENSUS_UNSTABLE, CloseProcess, FrozenFamily, MAX_FAMILY_PASSES, MAX_PROCESSES, RootIdentity,
     SessionStatus, census_identity_changed, check_deadline, open_target, read_process,
-    same_identity, this_daemon,
+    same_identity, session_holders, this_daemon,
 };
 use crate::pinned_process::PinnedProcess;
 use std::{
@@ -406,6 +406,8 @@ pub(super) struct Walk<'a, P: Procfs> {
     holder_start: u64,
     scope: Scope,
     daemon: libc::pid_t,
+    /// The holders of other sessions, which are never this terminal's jobs.
+    holders: HashSet<(libc::pid_t, u64)>,
     /// Relevant zombies the previous pass saw. Their orphans moved before
     /// they died, so before this pass began.
     zombies: HashSet<(libc::pid_t, u64)>,
@@ -429,10 +431,17 @@ impl<'a, P: Procfs> Walk<'a, P> {
             holder_start,
             scope,
             daemon,
+            holders: HashSet::new(),
             zombies: HashSet::new(),
             stopped: HashMap::new(),
             unclean: 0,
         }
+    }
+
+    /// Leaves out these holders, and with them everything they hold.
+    pub(super) fn sparing(mut self, holders: HashSet<(libc::pid_t, u64)>) -> Self {
+        self.holders = holders;
+        self
     }
 
     /// Records a stopped member's threads, as the baseline that shows
@@ -582,9 +591,10 @@ impl<'a, P: Procfs> Walk<'a, P> {
                 return Ok(Pass::Fallback("the terminal's process tree is too large"));
             }
             for child in children {
-                if child.pid == self.daemon {
+                if child.pid == self.daemon || self.holders.contains(&(child.pid, child.start)) {
                     // A daemon started from inside the terminal, and the
-                    // other terminals it hosts, are never this one's jobs.
+                    // other sessions it hosts, are never this one's jobs. The
+                    // holder adopts those sessions if that daemon dies.
                     continue;
                 }
                 let in_session = child.session == self.scope.session;
@@ -975,7 +985,8 @@ fn capture_family(
         descent: true,
         orphaned: false,
     };
-    let mut walk = Walk::new(&procfs, holder.pid, holder.start, scope, this_daemon());
+    let mut walk = Walk::new(&procfs, holder.pid, holder.start, scope, this_daemon())
+        .sparing(session_holders()?);
     walk.baseline(root.process.pid, deadline)?;
     let mut admitted_passes = 0;
     let mut backoff = Backoff::new();
@@ -1037,7 +1048,8 @@ fn capture_orphaned_family(
         descent: true,
         orphaned: true,
     };
-    let mut walk = Walk::new(&procfs, holder.pid, holder.start, scope, this_daemon());
+    let mut walk = Walk::new(&procfs, holder.pid, holder.start, scope, this_daemon())
+        .sparing(session_holders()?);
     let mut admitted_passes = 0;
     let mut backoff = Backoff::new();
     loop {
@@ -1881,6 +1893,30 @@ mod tests {
         let mut walk = capture(&fake);
         assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Clean));
         assert!(stopped.borrow().is_empty());
+    }
+
+    #[test]
+    fn after_the_root_exits_the_sessions_of_a_dead_daemon_are_left_alone() {
+        // A command in the terminal started the daemon. It died, and the
+        // terminal's holder adopted the holders of its sessions beside a job
+        // the terminal did start.
+        let fake = Fake::default();
+        fake.add(HOLDER, 1, 1, HOLDER_START, b'S');
+        fake.add(400, HOLDER, 400, 1_050, b'S');
+        fake.add(500, HOLDER, 500, 1_060, b'S');
+        fake.add(510, 500, 510, 1_070, b'S');
+        // A record left by a holder whose pid a job of the terminal now has.
+        fake.add(600, HOLDER, 600, 1_080, b'S');
+        let stopped = RefCell::new(Vec::new());
+        let mut walk = orphaned(&fake).sparing(HashSet::from([(500, 1_060), (600, 900)]));
+
+        assert_eq!(
+            walk.pass(deadline(), stopping(&stopped)),
+            Ok(Pass::Admitted)
+        );
+        assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Clean));
+        assert_eq!(*stopped.borrow(), [400, 600]);
+        assert_eq!(fake.count("threads 500"), 0);
     }
 
     #[test]
