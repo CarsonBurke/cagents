@@ -737,10 +737,23 @@ fn note_destination<'a>(
 }
 
 impl State {
+    /// What `text` says, which cagents or a provider reported.
     fn metadata(
         provider: Provider,
         text: &str,
         known_only: bool,
+        context: &str,
+    ) -> Option<Metadata> {
+        Self::read(provider, text, known_only, true, context)
+    }
+
+    /// What `text` says. Only where it `can_be_ours` is it taken for a report
+    /// of cagents' own workings.
+    fn read(
+        provider: Provider,
+        text: &str,
+        known_only: bool,
+        can_be_ours: bool,
         context: &str,
     ) -> Option<Metadata> {
         if text.trim().is_empty() {
@@ -780,7 +793,9 @@ impl State {
                 )
             } else if known_only {
                 return None;
-            } else if let Some((summary, action)) = chat::failure::internal_failure(provider, text)
+            } else if let Some((summary, action)) = can_be_ours
+                .then(|| chat::failure::internal_failure(provider, text))
+                .flatten()
             {
                 (diagnostic_key(text), summary, action, None, None, false)
             } else {
@@ -902,9 +917,11 @@ impl State {
             }
             return Some(meta);
         }
-        Self::metadata(
+        // These are the provider's own words, whatever they are.
+        Self::read(
             runtime.session.launch.provider,
             provider_item_text(runtime.session.launch.provider, item)?,
+            false,
             false,
             context,
         )

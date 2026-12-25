@@ -954,9 +954,9 @@ pub fn internal_failure(provider: Provider, message: &str) -> Option<(String, &'
     /// Words only cagents' own reports use. Each is a phrase, as a provider
     /// can say "native", "daemon" or "protocol" of something of its own.
     const OURS: &[&str] = &[
-        "another writer",
+        "chat client command capacity",
+        "closed its protocol stream",
         "command acknowledgement",
-        "command capacity",
         "daemon identity",
         "daemon proof",
         "exact chat",
@@ -968,6 +968,7 @@ pub fn internal_failure(provider: Provider, message: &str) -> Option<(String, &'
         "exact reservation",
         "exact session",
         "exact source",
+        "file changes request capacity",
         "native chat protocol",
         "native chat teardown",
         "native chat worker",
@@ -977,12 +978,13 @@ pub fn internal_failure(provider: Provider, message: &str) -> Option<(String, &'
         "native startup",
         "native writer",
         "ownership acknowledgement",
-        "protocol stream",
         "provider actor",
         "provider stdin",
         "provider stdout",
-        "request capacity",
+        "search request capacity",
+        "starting another writer",
         "terminal handoff",
+        "text copy request capacity",
     ];
     // An envelope marks the provider's own words.
     if reported_text(message) != message
@@ -1879,6 +1881,7 @@ mod tests {
             "Claude Code native binary not installed",
             "Provider returned error: model is overloaded",
             "Unsupported protocol version 7",
+            "The model has reached its request capacity",
             "API Error: 400 {\"error\":{\"message\":\"exact conversation id required\"}}",
             "The first message arrived.\n\nChat command queue is full",
         ] {

@@ -265,6 +265,11 @@ fn a_delivery_outcome_notice_shows_its_own_next_step_once() {
         "It may still go through, so check the chat before trying again."
     );
     assert!(!lost.explained);
+    // The same words from the provider itself are shown as it wrote them.
+    let quoted = "The native holder is gone";
+    let read = |ours| State::read(Provider::Codex, quoted, false, ours, "").unwrap();
+    assert_eq!(read(true).summary, "Something went wrong with this chat.");
+    assert_eq!(read(false).summary, quoted);
     // Other unrecognised failures keep the general guidance and their
     // details, and a filter for known failures still drops them.
     let other = State::metadata(Provider::Claude, "Something else broke", false, "").unwrap();

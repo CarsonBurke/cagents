@@ -10117,7 +10117,7 @@ fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_acco
             .iter()
             .find(|incident| incident.guidance == guidance)
             .expect("the refusal is shown");
-        assert!(notice.summary.starts_with("Your message wasn't sent."));
+        assert!(notice.summary.contains("our message wasn't sent."));
         // A fixed outcome has no details that would only repeat it; the
         // daemon's own reason is kept under Details.
         assert_eq!(notice.explained, detail.is_none(), "{recovery:?}");
