@@ -100,9 +100,12 @@ impl Fixture {
     #[cfg(target_os = "linux")]
     fn refresh(&self) {
         let handle = self.service.handle();
+        // Under another ordinal the next board would take it for a project
+        // closed since, and forget all that is known of it.
+        let ordinal = handle.resolve(&self.host, &Scope::All).unwrap()[0].ordinal;
         let sequence = {
             let mut shared = handle.shared();
-            let tracked = shared.track(&self.repository, "repo", 0, None);
+            let tracked = shared.track(&self.repository, "repo", ordinal, None);
             tracked
                 .pending
                 .get_or_insert_with(Default::default)
