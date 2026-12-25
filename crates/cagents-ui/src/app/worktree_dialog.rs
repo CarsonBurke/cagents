@@ -4913,7 +4913,7 @@ mod tests {
     fn trusting_setup_commands_keeps_keyboard_focus_through_in_flight_and_completion() {
         use cosmic::iced::advanced::{
             Layout, layout,
-            widget::{Tree, operation, operation::focusable},
+            widget::{Operation as _, Tree, operation, operation::focusable},
         };
 
         fn focused_id(
@@ -4972,7 +4972,7 @@ mod tests {
             trust_error: None,
         };
         let mut el = worktree_setup_section(&in_flight, true).expect("in-flight setup section");
-        tree.diff(el.as_widget());
+        tree.diff_isolated(el.as_widget_mut());
         let node = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
         assert_eq!(
             focused_id(&mut el, &mut tree, &node, &renderer),
@@ -4990,7 +4990,7 @@ mod tests {
             trust_error: None,
         };
         let mut el = worktree_setup_section(&after, true).expect("trusted setup section");
-        tree.diff(el.as_widget());
+        tree.diff_isolated(el.as_widget_mut());
         let node = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
         assert_eq!(
             focused_id(&mut el, &mut tree, &node, &renderer),
