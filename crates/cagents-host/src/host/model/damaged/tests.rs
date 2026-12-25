@@ -186,7 +186,7 @@ fn start(path: &Path, what: &str) -> Registry {
     // As the check of a service that ran would leave it: not every start reads
     // the page.
     damaged_database::note(path);
-    let mut registry = Registry::open_or_repair_at(path)
+    let registry = Registry::open_or_repair_at(path)
         .unwrap_or_else(|error| panic!("{what} is damaged: {error}"));
     let orphans = count(
         &registry.db,
