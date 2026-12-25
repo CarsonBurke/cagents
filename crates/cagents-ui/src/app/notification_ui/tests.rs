@@ -2415,10 +2415,230 @@ fn scheduled_attention_activation_waits_for_modal_and_preserves_local_close() {
             reason: Some("closed locally".into()),
         },
     };
+    app.status = None;
     drop(app.update_notifications(Action::Activated(Target::Session(session))));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     assert_eq!(app.durable.cards.len(), 1);
     assert!(app.notification_ui.session_activation.is_none());
+    assert_eq!(said(&app), Some(CLOSED_HERE));
+}
+
+const CLOSED_HERE: &str = "This agent's pane was closed in this window.";
+const NOT_OPEN: &str = "This agent's pane is not open in this window.";
+
+fn said(app: &Cagents) -> Option<&str> {
+    app.status.as_ref().map(|notice| notice.message.as_str())
+}
+
+/// The pane of a chat that ran in `directory`, closed by the person.
+fn closed_chat(directory: &std::path::Path) -> CardState {
+    let mut session = crate::chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        directory.into(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    session.launch.session_id = Some("f0e49307-af96-4edd-b23f-60b185fe4fea".into());
+    session.proof = Some(HostSessionProof {
+        host_session_id: "closed-owner".into(),
+        boot_id: "closed-boot".into(),
+        host_incarnation: "closed-incarnation".into(),
+    });
+    CardState {
+        kind: CardKind::Chat(session),
+        existence: super::super::project_ui::removed_existence("closed by user"),
+        ..super::super::tests::terminal_card_state()
+    }
+}
+
+/// How many open panes show the conversation of `closed`.
+fn open_panes_of(app: &Cagents, closed: &CardState) -> usize {
+    let CardKind::Chat(closed) = &closed.kind else {
+        unreachable!()
+    };
+    let shows = |card: &&CardState| {
+        card.existence.is_open()
+            && matches!(&card.kind, CardKind::Chat(session)
+                if session.launch.session_id == closed.launch.session_id)
+    };
+    app.durable.cards.iter().filter(shows).count()
+}
+
+/// A pane closed a while ago is kept with the window's panes, or only on the
+/// list Reopen closed pane reads.
+#[test]
+fn an_alert_for_a_closed_chat_reopens_it_once_the_registry_is_known() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for listed in [false, true] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let closed = closed_chat(&root);
+        let session = card_session(&closed).unwrap();
+        if listed {
+            app.recently_closed.push((closed.clone(), None));
+        } else {
+            Arc::make_mut(&mut app.durable).cards.push(closed.clone());
+        }
+        drop(app.update_notifications(Action::Activated(Target::Session(session))));
+        assert_eq!(open_panes_of(&app, &closed), 0, "an agent may yet have it");
+        assert!(app.notification_ui.awaits_session());
+
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        drop(app.retry_notification_activation());
+        assert_eq!(open_panes_of(&app, &closed), 1, "listed: {listed}");
+        assert!(!app.notification_ui.awaits_session());
+        assert_ne!(said(&app), Some(CLOSED_HERE));
+    }
+}
+
+/// The conversation of a closed pane can be open in another, under the same
+/// session or a later one. The alert goes there, and nothing opens beside it.
+#[test]
+fn an_alert_for_a_closed_chat_goes_to_the_open_pane_that_has_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for resumed in [false, true] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        let closed = closed_chat(&root);
+        let mut twin = closed.clone();
+        twin.id = CardId::new();
+        twin.existence = Existence::Open;
+        if resumed && let CardKind::Chat(session) = &mut twin.kind {
+            session.id = TerminalId::new();
+        }
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.extend([closed.clone(), twin.clone()]);
+        assert!(app.active_workspace.is_none());
+
+        let session = card_session(&closed).unwrap();
+        drop(app.update_notifications(Action::Activated(Target::Session(session))));
+        assert_eq!(app.durable.cards.len(), 2, "resumed: {resumed}");
+        assert_eq!(app.active_workspace.as_deref(), Some(root.as_path()));
+        assert!(app.workspace.order().any(|card| card == twin.id));
+        assert!(!app.notification_ui.awaits_session());
+        assert_eq!(said(&app), None);
+    }
+}
+
+/// An alert, the agent's row in a chat, a link to it and a command's history
+/// answer alike, whether or not the agent still runs. An automation's run
+/// could still be writing its conversation, so its pane stays closed.
+#[test]
+fn every_way_to_a_closed_agent_gives_the_same_answer() {
+    use crate::agent_execution::{Agent, HostedSession, Origin};
+    type Way = fn(&mut Cagents, &Agent);
+    let ways: [(&str, Way); 4] = [
+        ("alert", |app, agent| {
+            let session = agent.session.as_ref().unwrap().id();
+            drop(app.update_notifications(Action::Activated(Target::Session(session))));
+        }),
+        ("row", |app, agent| drop(app.open_agent_pane(agent, ""))),
+        ("link", |app, agent| {
+            drop(app.open_agent_tab(&agent.id.to_string()));
+        }),
+        ("command history", |app, agent| {
+            let open = crate::command_ui::Effect::OpenAgent(agent.id);
+            drop(app.command_pane_effect(Some(open)));
+        }),
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let automation = Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
+    for (origin, reopens) in [(Origin::User, true), (automation, false)] {
+        for ended in [false, true] {
+            for (way, open) in &ways {
+                let mut app = super::super::tests::context_inspector_test_app(false);
+                app.workspace_model.identity = uuid::Uuid::new_v4();
+                let mut agent = Agent::fixture_placed_in(ChannelId::new());
+                agent.origin = origin.clone();
+                agent.closed = ended;
+                let mut closed = closed_chat(&root);
+                closed.id = CardId::from_uuid(agent.id.as_uuid());
+                let CardKind::Chat(session) = &closed.kind else {
+                    unreachable!()
+                };
+                agent.session = Some(HostedSession::Chat(session.clone()));
+                app.workspace_model.agents.push(agent.clone());
+                Arc::make_mut(&mut app.durable).cards.push(closed.clone());
+
+                open(&mut app, &agent);
+                let case = format!("{way}, reopens: {reopens}, ended: {ended}");
+                assert_eq!(open_panes_of(&app, &closed), usize::from(reopens), "{case}");
+                assert_eq!(
+                    said(&app).is_some_and(|said| said.starts_with(CLOSED_HERE)),
+                    !reopens,
+                    "{case}"
+                );
+                assert!(!app.notification_ui.awaits_session(), "{case}");
+            }
+        }
+    }
+}
+
+/// The agent is there, but no pane of its arrives. The person is told, and
+/// one arriving after that doesn't take the window.
+#[test]
+fn an_alert_for_an_agent_whose_pane_never_arrives_says_so_and_ends() {
+    let (mut app, mut agent) = scheduled_attention_fixture();
+    agent.origin = crate::agent_execution::Origin::User;
+    let session = agent.console.as_ref().unwrap().id;
+    app.workspace_model.agents.push(agent.clone());
+    drop(app.update_notifications(Action::Activated(Target::Session(session))));
+    let expired = || Action::SessionActivationExpired {
+        session,
+        generation: 1,
+    };
+    assert_eq!(app.notification_ui.activation_generation, 1);
+
+    // Behind a dialog it goes on waiting, and asks again later.
+    app.settings_ui.reset_confirm = true;
+    assert!(app.update_notifications(expired()).units() > 0);
+    assert!(app.notification_ui.awaits_session());
+    assert_eq!(said(&app), None);
+
+    app.settings_ui.reset_confirm = false;
+    drop(app.update_notifications(expired()));
+    assert!(!app.notification_ui.awaits_session());
+    assert_eq!(said(&app), Some(NOT_OPEN));
+}
+
+/// A pane that is open, in a project this window hasn't loaded, isn't said to
+/// be missing.
+#[test]
+fn an_alert_for_a_pane_whose_project_never_loads_names_the_project() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let target = super::super::tests::terminal_card_state();
+    let session = card_session(&target).unwrap();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.channels.push(ProjectChannel {
+        title_source: Default::default(),
+        id: ChannelId::new(),
+        project_id: ProjectId::new(),
+        title: "Not loaded".into(),
+        ordinal: 0,
+        shared: false,
+        cards: vec![target.id],
+        focused: Some(target.id),
+        checkout: None,
+    });
+    durable.cards.push(target);
+    drop(app.update_notifications(Action::Activated(Target::Session(session))));
+    let generation = app.notification_ui.activation_generation;
+    drop(app.update_notifications(Action::SessionActivationExpired {
+        session,
+        generation,
+    }));
+    assert!(!app.notification_ui.awaits_session());
+    assert_eq!(
+        said(&app),
+        Some(
+            "The agent's project and channel are not loaded in this window. Open the project, then try again."
+        )
+    );
 }
 
 /// An agent moved to another project's channel than the one it works in

@@ -1528,10 +1528,7 @@ impl Cagents {
                     })
                 {
                     self.notification_ui.merged_worktree_activation = None;
-                    let blocked = self.window_exit.exit.is_some()
-                        || self.workspace_inputs_blocked()
-                        || self.focused_repository_is_saving()
-                        || self.window_exit.update_prepared;
+                    let blocked = self.activation_blocked();
                     let message = if blocked {
                         "Finish any open dialog or edit, then find this merged worktree in Projects."
                     } else {
@@ -1586,13 +1583,7 @@ impl Cagents {
                 let generation = self.notification_ui.activation_generation;
                 let focus = self.retry_notification_activation();
                 let expiry = if self.notification_ui.session_activation.is_some() {
-                    cosmic::task::future(async move {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
-                        Message::NotificationUi(Action::SessionActivationExpired {
-                            session,
-                            generation,
-                        })
-                    })
+                    expire_session_activation(session, generation)
                 } else {
                     Task::none()
                 };
@@ -1602,22 +1593,33 @@ impl Cagents {
                 session,
                 generation,
             } => {
-                if self.notification_ui.session_activation == Some(session)
-                    && self.notification_ui.activation_generation == generation
-                    && self.resolved_activation_agent(session).is_none()
-                    && !self
-                        .durable
-                        .cards
-                        .iter()
-                        .any(|card| card.existence.is_open() && card_session(card) == Some(session))
+                if self.notification_ui.session_activation != Some(session)
+                    || self.notification_ui.activation_generation != generation
                 {
-                    self.notification_ui.session_activation = None;
-                    self.notification_ui.activation_attempt = None;
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "This agent's pane is not open in this window.",
-                    ));
+                    return Task::none();
                 }
+                // What is open in front was never the pane's fault: once that
+                // is finished, the pane may still come forward.
+                if self.activation_blocked() {
+                    return expire_session_activation(session, generation);
+                }
+                // Told, the person goes on. A pane arriving later must not
+                // take the window from what they went on to.
+                self.notification_ui.session_activation = None;
+                self.notification_ui.activation_attempt = None;
+                let unloaded = self.durable.cards.iter().any(|card| {
+                    card.existence.is_open()
+                        && card_session(card) == Some(session)
+                        && self.awaits_project(card.id)
+                });
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    if unloaded {
+                        "The agent's project and channel are not loaded in this window. Open the project, then try again."
+                    } else {
+                        "This agent's pane is not open in this window."
+                    },
+                ));
                 Task::none()
             }
             Action::Activated(Target::AgentRun(run)) => {
@@ -1672,11 +1674,7 @@ impl Cagents {
         let Some((worktree, _)) = self.notification_ui.merged_worktree_activation.clone() else {
             return Task::none();
         };
-        let blocked = self.window_exit.exit.is_some()
-            || self.workspace_inputs_blocked()
-            || self.focused_repository_is_saving()
-            || self.window_exit.update_prepared;
-        if blocked {
+        if self.activation_blocked() {
             return Task::none();
         }
         let found = self.sidebar_model.projects.iter().find_map(|project| {
@@ -1724,6 +1722,72 @@ impl Cagents {
         }
     }
 
+    /// Whether something in front keeps a clicked notice from opening yet.
+    fn activation_blocked(&self) -> bool {
+        self.window_exit.exit.is_some()
+            || self.workspace_inputs_blocked()
+            || self.focused_repository_is_saving()
+            || self.window_exit.update_prepared
+    }
+
+    /// Whether `card` is in a channel whose project this window has yet to load.
+    fn awaits_project(&self, card: CardId) -> bool {
+        self.durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card))
+            .is_some_and(|channel| self.sidebar_model.project(channel.project_id).is_none())
+    }
+
+    /// The agents not closed that run `session`, more than one where the
+    /// registry is in doubt.
+    fn session_owners(
+        &self,
+        session: TerminalId,
+    ) -> impl Iterator<Item = &crate::agent_execution::Agent> {
+        self.workspace_model.agents.iter().filter(move |agent| {
+            !agent.closed
+                && (agent
+                    .session
+                    .as_ref()
+                    .is_some_and(|owner| owner.id() == session)
+                    || agent
+                        .console
+                        .as_ref()
+                        .is_some_and(|owner| owner.id == session))
+        })
+    }
+
+    /// The pane that showed `session` and that this window closed. An agent's
+    /// own pane answers for it, whatever another pane shows; for a session
+    /// without an agent, an open pane does before a closed one.
+    fn closed_session_pane(&self, session: TerminalId) -> Option<&CardState> {
+        let mut owners = self.session_owners(session);
+        if let Some(agent) = owners.next() {
+            if owners.next().is_some() {
+                return None;
+            }
+            // One a save only left out is mounted again like one never shown.
+            return self
+                .closed_pane(CardId::from_uuid(agent.id.as_uuid()))
+                .filter(|card| !cagents_window_store::chat_may_return(card));
+        }
+        // Until the registry is read, an agent may yet turn out to have it.
+        if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
+            return None;
+        }
+        let shows = |card: &&CardState| card_session(card) == Some(session);
+        let panes: Vec<_> = self.durable.cards.iter().filter(shows).collect();
+        if panes
+            .iter()
+            .any(|card| card.existence.is_open() && !self.returned_close_is_hidden(card.id))
+        {
+            return None;
+        }
+        let mut recent = self.recently_closed.iter().rev().map(|(card, _)| card);
+        panes.first().copied().or_else(|| recent.find(shows))
+    }
+
     pub(super) fn retry_notification_activation(&mut self) -> Task<Message> {
         if self.notification_ui.merged_worktree_activation.is_some() {
             return self.try_merged_worktree_activation();
@@ -1731,10 +1795,7 @@ impl Cagents {
         let Some(session) = self.notification_ui.session_activation else {
             return Task::none();
         };
-        let blocked = self.window_exit.exit.is_some()
-            || self.workspace_inputs_blocked()
-            || self.focused_repository_is_saving()
-            || self.window_exit.update_prepared;
+        let blocked = self.activation_blocked();
         if self
             .notification_ui
             .activation_attempt
@@ -1761,22 +1822,19 @@ impl Cagents {
         {
             self.notification_ui.activation_attempts += 1;
         }
+        // Straight to the saved chat: a session link would come back here for
+        // the open pane it may find.
+        if let Some(closed) = self.closed_session_pane(session).cloned() {
+            self.notification_ui.session_activation = None;
+            self.notification_ui.activation_attempt = None;
+            return self
+                .reopen_closed_chat(&closed, "")
+                .unwrap_or_else(Task::none);
+        }
         // A scheduled agent can remain headless in this window. Only this
         // explicit user activation may mount its exact authenticated descriptor.
         let managed = self.resolved_activation_agent(session);
-        if managed.is_none()
-            && self.workspace_model.agents.iter().any(|agent| {
-                !agent.closed
-                    && (agent
-                        .session
-                        .as_ref()
-                        .is_some_and(|owner| owner.id() == session)
-                        || agent
-                            .console
-                            .as_ref()
-                            .is_some_and(|owner| owner.id == session))
-            })
-        {
+        if managed.is_none() && self.session_owners(session).next().is_some() {
             // Invalid authoritative membership also fences a retained local
             // projection. It cannot silently downgrade to an unmanaged pane.
             return Task::none();
@@ -1796,18 +1854,7 @@ impl Cagents {
                 .cards
                 .iter()
                 .find(|card| card.existence.is_open() && card_session(card) == Some(session))
-                .or_else(|| {
-                    self.durable
-                        .cards
-                        .iter()
-                        .find(|card| card_session(card) == Some(session))
-                })
         };
-        if existing.is_some_and(|card| !card.existence.is_open()) {
-            self.notification_ui.session_activation = None;
-            self.notification_ui.activation_attempt = None;
-            return Task::none();
-        }
         if let (Some(activation), Some(card)) = (&managed, existing) {
             let current = match &card.kind {
                 CardKind::Chat(session) => {
@@ -1881,13 +1928,7 @@ impl Cagents {
             self.persist();
             CardId::from_uuid(activation.agent.id.as_uuid())
         };
-        if self
-            .durable
-            .channels
-            .iter()
-            .find(|channel| channel.cards.contains(&id))
-            .is_some_and(|channel| self.sidebar_model.project(channel.project_id).is_none())
-        {
+        if self.awaits_project(id) {
             return Task::none();
         }
         let focus = self.focus_attention_card(id);
@@ -2043,17 +2084,7 @@ impl Cagents {
         }
         // Count raw owners before projection. A rejected duplicate must not
         // disappear from the ambiguity fence merely because one pane matches.
-        let mut owners = self.workspace_model.agents.iter().filter(|agent| {
-            !agent.closed
-                && (agent
-                    .session
-                    .as_ref()
-                    .is_some_and(|owner| owner.id() == session)
-                    || agent
-                        .console
-                        .as_ref()
-                        .is_some_and(|owner| owner.id == session))
-        });
+        let mut owners = self.session_owners(session);
         let agent = owners.next()?;
         if owners.next().is_some() {
             return None;
@@ -2129,6 +2160,17 @@ fn activation_session(
     } else {
         agent.session.clone()
     }
+}
+
+/// Asks again in a minute whether what was clicked for `session` still waits.
+fn expire_session_activation(session: TerminalId, generation: u64) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Message::NotificationUi(Action::SessionActivationExpired {
+            session,
+            generation,
+        })
+    })
 }
 
 fn test_notice(outcome: Result<TestOutcome, String>) -> TransientNotice {

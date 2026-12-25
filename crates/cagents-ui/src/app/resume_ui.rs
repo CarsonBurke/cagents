@@ -3017,6 +3017,52 @@ impl Cagents {
         })
     }
 
+    /// The pane `card` where this window closed it, as it remembers it. One
+    /// a shared view put back and keeps out of sight counts as closed.
+    pub(super) fn closed_pane(&self, card: CardId) -> Option<&CardState> {
+        match self.card_state(card) {
+            Some(state) => {
+                (!state.existence.is_open() || self.returned_close_is_hidden(card)).then_some(state)
+            }
+            // An automation's run is taken out of the window and shown anew.
+            None if self.automation_for_card(card).is_some() => None,
+            None => self
+                .recently_closed
+                .iter()
+                .rev()
+                .map(|(state, _)| state)
+                .find(|state| state.id == card),
+        }
+    }
+
+    /// Reopens the chat of `closed`, a pane this window closed, or goes to the
+    /// open pane that has it since. `None` for a pane that stays closed, with a
+    /// notice saying so that ends in `remains`: one without a conversation to
+    /// resume, and an automation's, whose run could still be writing its own.
+    pub(super) fn reopen_closed_chat(
+        &mut self,
+        closed: &CardState,
+        remains: &str,
+    ) -> Option<Task<Message>> {
+        if let CardKind::Chat(session) = &closed.kind
+            && session.launch.session_id.is_some()
+            && self.automation_for_card(closed.id).is_none()
+        {
+            return Some(self.resume_saved_conversation(SavedConversation {
+                card: closed.id,
+                title: closed.title.clone(),
+                session: session.clone(),
+                open: false,
+                updated_at_unix_ms: 0,
+            }));
+        }
+        self.status = Some(TransientNotice::warning(
+            Raised::Asked,
+            format!("This agent's pane was closed in this window.{remains}"),
+        ));
+        None
+    }
+
     fn resume_while_workspace_held(&mut self, entry: &SavedConversation) -> Option<Task<Message>> {
         if !self.workspace_write_held() {
             return None;

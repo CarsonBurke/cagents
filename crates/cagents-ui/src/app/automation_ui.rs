@@ -656,24 +656,26 @@ impl Cagents {
 
     /// Brings forward managed `agent`'s own pane, `CardId::from_uuid` of its
     /// ID, in the channel or worktree view it was placed in, adopting it into
-    /// that view when this window has not shown it yet. `None` when this
-    /// window cannot show it, with a notice saying why that ends in `remains`.
+    /// that view when this window has not shown it yet. A chat closed here
+    /// reopens. `None` when this window cannot show it, with a notice saying
+    /// why that ends in `remains`.
     pub(super) fn open_agent_pane(
         &mut self,
         agent: &crate::agent_execution::Agent,
         remains: &str,
     ) -> Option<Task<Message>> {
-        let shown = self
-            .card_state(CardId::from_uuid(agent.id.as_uuid()))
-            .filter(|card| !cagents_window_store::chat_may_return(card))
-            .map(|card| card.existence.is_open());
-        if shown == Some(false) {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                format!("This agent's pane was closed in this window.{remains}"),
-            ));
-            return None;
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        // One a save only left out is shown again like one never shown.
+        if let Some(closed) = self
+            .closed_pane(card)
+            .filter(|closed| !cagents_window_store::chat_may_return(closed))
+            .cloned()
+        {
+            return self.reopen_closed_chat(&closed, remains);
         }
+        let shown = self
+            .card_state(card)
+            .is_some_and(|state| state.existence.is_open());
         let Some(placement) = self.workspace_model.agent_view_scope(agent).cloned() else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
@@ -683,7 +685,7 @@ impl Cagents {
             ));
             return None;
         };
-        if shown.is_none() && self.refuse_workspace_write() {
+        if !shown && self.refuse_workspace_write() {
             return None;
         }
         let selected = match &placement {
@@ -717,7 +719,7 @@ impl Cagents {
             }
         };
         let adopted = self.adopt_execution_agent(agent).unwrap_or_else(Task::none);
-        let focus = self.dispatch(Message::FocusCard(CardId::from_uuid(agent.id.as_uuid())));
+        let focus = self.dispatch(Message::FocusCard(card));
         Some(Task::batch([adopted, selected, focus]))
     }
 }

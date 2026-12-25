@@ -30,7 +30,8 @@ fn unique_destination(
 impl Cagents {
     /// Brings forward the tab of the open agent whose ID starts with
     /// `prefix`, wherever its channel is. An agent whose session has not
-    /// started yet has no tab to show, so its channel opens instead.
+    /// started yet has no tab to show, so its channel opens instead. One
+    /// closed since is reopened from the pane this window closed.
     pub(in crate::app) fn open_agent_tab(&mut self, prefix: &str) -> Task<Message> {
         let mut agents = self
             .workspace_model
@@ -45,6 +46,16 @@ impl Cagents {
             return Task::none();
         };
         let Some(agent) = agent else {
+            if let Ok(id) = prefix.parse::<crate::model::AgentId>()
+                && let Some(closed) = self.closed_pane(CardId::from_uuid(id.as_uuid())).cloned()
+            {
+                if self.session_link_held() {
+                    return Task::none();
+                }
+                return self
+                    .reopen_closed_chat(&closed, "")
+                    .unwrap_or_else(Task::none);
+            }
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 "This agent is closed or not open on this device.",
