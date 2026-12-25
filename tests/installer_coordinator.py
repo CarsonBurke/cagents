@@ -419,6 +419,26 @@ class InstallerCoordinator(unittest.TestCase):
         for name in ("curl", "wget", "gh"):
             self.executable(self.tools / name, '#!/bin/sh\nexit 97\n')
         self.executable(self.tools / "cagentsd", '#!/bin/sh\nexit 96\n')
+        # The installer keeps every version while a program that may be ours hides which one it is.
+        # Some tests start such a program, and the suite's parts run side by side, so each test sees
+        # only those that it started itself.
+        find, awk = (shutil.which(name, path=os.defpath) for name in ("find", "awk"))
+        self.executable(self.tools / "find", f"""#!/bin/sh
+[ "$1" = /proc ] || exec {find} "$@"
+{find} "$@" | {awk} -F '\\t' '
+    $2 == "" {{
+        pid = $1
+        sub(".*/", "", pid)
+        while (pid + 0 > 1 && pid + 0 != {os.getpid()}) {{
+            status = "/proc/" pid "/status"
+            pid = 0
+            while ((getline line < status) > 0) if (split(line, field) == 2 && field[1] == "PPid:") pid = field[2]
+            close(status)
+        }}
+        if (pid + 0 != {os.getpid()}) next
+    }}
+    {{ print }}'
+""")
         # The real user manager must never see a fixture's boot unit.
         self.systemctl_calls = self.directory / "systemctl-calls"
         self.executable(

@@ -121,6 +121,7 @@ pub struct Startup {
     pub(super) bootstrap: Bootstrap,
     pub(super) window_view: Option<WindowView>,
     pub(super) pull_request_memory: pull_request_ui::PullRequestMemory,
+    pub(super) carried: super::carried_state::State,
 }
 
 #[derive(Debug, Clone, Default)]

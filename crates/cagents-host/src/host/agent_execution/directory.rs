@@ -5,7 +5,9 @@ mod hosted;
 mod relayed;
 
 use hosted::hosted_sessions;
-pub(in crate::host) use hosted::{Live, live_session, live_sessions, tally};
+#[cfg(test)]
+pub(in crate::host) use hosted::tests::add_chat as fixture_chat;
+pub(in crate::host) use hosted::{Live, everything_live, live_session, live_sessions, tally};
 pub(super) use relayed::relayed;
 
 use super::{SharedHost, caller, registry};

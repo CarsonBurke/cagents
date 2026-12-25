@@ -874,6 +874,7 @@ impl Cagents {
         // state: a draft written once would otherwise differ from durable at
         // every later save, each of which then copied the whole workspace.
         let unsent_text = self.unsent_text();
+        self.carried.carry_snapshot(&unsent_text, &self.durable);
         if unsent_text != self.durable.unsent_text {
             Arc::make_mut(&mut self.durable).unsent_text = unsent_text;
         }
@@ -911,6 +912,7 @@ impl Cagents {
                 }
             }
         }
+        self.carried.mark(&mut self.durable);
         let mut admission_sources = self
             .chat_ui
             .phases

@@ -1357,6 +1357,227 @@ mod tests {
         })));
         assert!(state.pages.error.is_none());
     }
+
+    fn fail_page(state: &mut State, cursor: &str, error: &str) {
+        drop(state.update(Action::FilePage(PageAction::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            cursor: cursor.into(),
+            result: Err(error.into()),
+        })));
+    }
+
+    #[test]
+    fn next_unviewed_and_mark_viewed_and_advance_retry_after_page_error() {
+        let next_path = RepoPath::parse("file-0100.rs").unwrap();
+
+        // NextUnviewed clears a prior page error and retries loading the next page.
+        let mut review = thousand_files();
+        drop(review.update(Action::FilePage(PageAction::More)));
+        fail_page(&mut review, "page-2", "network");
+        assert_eq!(review.pages.error.as_deref(), Some("network"));
+        assert!(!review.pages.loading);
+        drop(review.update(Action::NextUnviewed));
+        assert!(review.pages.error.is_none());
+        assert!(review.pages.seek_unviewed);
+        assert!(review.pages.loading);
+        answer(&mut review, vec![remote_file("file-0100.rs", false)], "me");
+        assert_eq!(review.selected.as_ref(), Some(&next_path));
+
+        // MarkViewedAndAdvance on an unknown file clears a prior page error and retries.
+        let mut review = thousand_files();
+        drop(review.update(Action::FilePage(PageAction::More)));
+        fail_page(&mut review, "page-2", "network");
+        drop(review.update(Action::SelectFile(next_path.clone())));
+        assert_eq!(review.pages.error.as_deref(), Some("network"));
+        assert!(!review.pages.loading);
+        drop(review.update(Action::MarkViewedAndAdvance));
+        assert!(review.pages.error.is_none());
+        assert!(review.pages.hydrate_all);
+        assert!(review.pages.loading);
+        answer(&mut review, vec![remote_file("file-0100.rs", false)], "me");
+        assert_eq!(review.files[100].sync, ViewedSync::Settled);
+        assert!(!review.files[100].viewed);
+
+        // MarkViewedAndAdvance on the last known unviewed file retries when advancing
+        // into unknown marks.
+        let (mut review, _) = state();
+        drop(review.update(Action::Open(target(1))));
+        let mut snapshot = loaded(
+            (0..105)
+                .map(|i| entry(&format!("file-{i:04}.rs"), ChangeKind::Modified))
+                .collect(),
+            (0..100)
+                .map(|i| remote_file(&format!("file-{i:04}.rs"), i != 99))
+                .collect(),
+        );
+        snapshot.next_file_cursor = Some("page-2".into());
+        finish_load(&mut review, snapshot);
+        drop(review.update(Action::FilePage(PageAction::More)));
+        fail_page(&mut review, "page-2", "network");
+        drop(review.update(Action::SelectFile(RepoPath::parse("file-0099.rs").unwrap())));
+        assert_eq!(review.pages.error.as_deref(), Some("network"));
+        assert!(!review.pages.loading);
+        drop(review.update(Action::MarkViewedAndAdvance));
+        assert!(review.files[99].viewed);
+        assert!(review.pages.error.is_none());
+        assert!(review.pages.seek_unviewed);
+        assert!(review.pages.loading);
+        answer(&mut review, vec![remote_file("file-0100.rs", false)], "me");
+        assert_eq!(review.selected.as_ref(), Some(&next_path));
+
+        // ReviewChanges from the description also clears a prior page error and retries.
+        let mut review = thousand_files();
+        drop(review.update(Action::FilePage(PageAction::More)));
+        fail_page(&mut review, "page-2", "network");
+        assert_eq!(review.pages.error.as_deref(), Some("network"));
+        assert!(!review.pages.loading);
+        drop(review.update(Action::ReviewChanges(1)));
+        assert!(review.pages.error.is_none());
+        assert!(review.pages.seek_unviewed);
+        assert!(review.pages.loading);
+        answer(&mut review, vec![remote_file("file-0100.rs", false)], "me");
+        assert_eq!(review.selected.as_ref(), Some(&next_path));
+    }
+
+    #[test]
+    fn unchanged_refresh_preserves_later_page_github_only_files_and_revalidates_them() {
+        let (mut state, _) = state();
+        drop(state.update(Action::Open(target(1))));
+        let mut snapshot = loaded(
+            (0..100)
+                .map(|i| entry(&format!("file-{i:04}.rs"), ChangeKind::Modified))
+                .collect(),
+            (0..100)
+                .map(|i| remote_file(&format!("file-{i:04}.rs"), true))
+                .collect(),
+        );
+        snapshot.next_file_cursor = Some("page-2".into());
+        finish_load(&mut state, snapshot.clone());
+        assert_eq!(state.files.len(), 100);
+
+        let gh_viewed = |viewed: bool| crate::github::PullRequestFile {
+            path: "github-only-0100.rs".into(),
+            additions: 12,
+            deletions: 3,
+            change_type: Some(crate::github::RemoteValue("ADDED".into())),
+            viewer_viewed_state: if viewed {
+                FileViewedState::Viewed
+            } else {
+                FileViewedState::Unviewed
+            },
+        };
+        let gh_unviewed = |viewed: bool| crate::github::PullRequestFile {
+            path: "github-only-0101.rs".into(),
+            additions: 5,
+            deletions: 1,
+            change_type: Some(crate::github::RemoteValue("MODIFIED".into())),
+            viewer_viewed_state: if viewed {
+                FileViewedState::Viewed
+            } else {
+                FileViewedState::Unviewed
+            },
+        };
+
+        drop(state.update(Action::FilePage(PageAction::More)));
+        answer(&mut state, vec![gh_viewed(true), gh_unviewed(false)], "me");
+        assert_eq!(state.files.len(), 102);
+        assert!(state.pages.cursor.is_none());
+
+        let viewed_path = RepoPath::parse("github-only-0100.rs").unwrap();
+        let unviewed_path = RepoPath::parse("github-only-0101.rs").unwrap();
+        drop(state.update(Action::SelectFile(unviewed_path.clone())));
+        drop(state.take_effects());
+
+        // A 30-second unchanged-revision refresh carries only page 1; it must
+        // keep page-2+ GitHub-only files, their diff metadata, selection, and
+        // viewed baselines, and revalidate them on demand.
+        let due = state.last_refresh.unwrap() + REVIEW_REFRESH_INTERVAL;
+        let load = state.load_generation;
+        drop(state.update(Action::RefreshIfDue(due)));
+        assert_eq!(state.load_generation, load + 1);
+        finish_load(&mut state, snapshot.clone());
+
+        assert_eq!(state.files.len(), 102);
+        assert_eq!(state.selected.as_ref(), Some(&unviewed_path));
+        assert!(
+            !state.take_effects().contains(&Effect::CloseFile),
+            "unchanged refresh must not close an open page-2+ GitHub-only file"
+        );
+        let retained_viewed = &state.files[state.file_index(&viewed_path).unwrap()];
+        assert_eq!(retained_viewed.entry.kind, ChangeKind::Added);
+        assert_eq!(retained_viewed.entry.added_lines, Some(12));
+        assert_eq!(retained_viewed.entry.removed_lines, Some(3));
+        assert!(retained_viewed.viewed);
+        assert_eq!(retained_viewed.sync, ViewedSync::Settled);
+        let retained_unviewed = &state.files[state.file_index(&unviewed_path).unwrap()];
+        assert_eq!(retained_unviewed.entry.kind, ChangeKind::Modified);
+        assert_eq!(retained_unviewed.entry.added_lines, Some(5));
+        assert_eq!(retained_unviewed.entry.removed_lines, Some(1));
+        assert!(!retained_unviewed.viewed);
+        assert_eq!(retained_unviewed.sync, ViewedSync::Settled);
+        assert!(
+            state
+                .seen
+                .of_viewer("me")
+                .iter()
+                .any(|at| at.paths.contains(&viewed_path)),
+            "viewed baseline for a retained GitHub-only file must not be pruned"
+        );
+        assert!(state.pages.cursor.is_none());
+        assert!(state.pages.loading);
+        assert_eq!(state.pages.revalidating.as_deref(), Some("page-2"));
+
+        // Revalidating page 2 updates marks in place without duplicating rows.
+        answer(&mut state, vec![gh_viewed(false), gh_unviewed(true)], "me");
+        assert_eq!(state.files.len(), 102);
+        assert!(!state.files[state.file_index(&viewed_path).unwrap()].viewed);
+        assert!(state.files[state.file_index(&unviewed_path).unwrap()].viewed);
+        assert!(state.pages.revalidate.is_empty());
+
+        // An unverified mark on a page-2+ GitHub-only file survives an
+        // unchanged refresh and reopens pagination to reconcile it.
+        drop(state.update(Action::ToggleViewed(unviewed_path.clone())));
+        let outcome = viewed_answer(
+            &state,
+            vec![(
+                unviewed_path.clone(),
+                false,
+                ViewedOutcome::Unknown("lost receipt".into()),
+            )],
+        );
+        drop(state.update(outcome));
+        assert_eq!(
+            state.files[state.file_index(&unviewed_path).unwrap()].sync,
+            ViewedSync::Unverified
+        );
+        drop(state.update(Action::Refresh));
+        finish_load(&mut state, snapshot.clone());
+        assert_eq!(state.files.len(), 102);
+        assert_eq!(
+            state.files[state.file_index(&unviewed_path).unwrap()].sync,
+            ViewedSync::Unknown
+        );
+        assert!(!state.files[state.file_index(&unviewed_path).unwrap()].viewed);
+        assert_eq!(state.pages.cursor.as_deref(), Some("page-2"));
+        assert!(state.pages.loading);
+        answer(&mut state, vec![gh_viewed(false), gh_unviewed(true)], "me");
+        assert_eq!(state.files.len(), 102);
+        assert!(state.files[state.file_index(&unviewed_path).unwrap()].viewed);
+        assert_eq!(
+            state.files[state.file_index(&unviewed_path).unwrap()].sync,
+            ViewedSync::Settled
+        );
+
+        // A new head resets pagination and does not carry over old GitHub-only files.
+        snapshot.context.head_oid = "d".repeat(40);
+        snapshot.range.head = Oid::parse(&snapshot.context.head_oid).unwrap();
+        finish_load(&mut state, snapshot);
+        assert_eq!(state.files.len(), 100);
+        assert!(state.file_index(&viewed_path).is_none());
+        assert!(state.file_index(&unviewed_path).is_none());
+        assert!(state.pages.loading);
+    }
 }
 
 pub(super) const OVERSCAN: usize = 8;
