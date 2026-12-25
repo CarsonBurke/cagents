@@ -1267,6 +1267,84 @@ fn the_browser_answers_the_chords_its_toolbar_shows() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn browser_shortcuts_do_not_fire_while_typing_in_sidebar_search() {
+    use keyboard::key::{Code, Named};
+
+    let (mut app, card) = app_showing_a_page();
+    app.refresh_ui.focused = true;
+    with_a_project(&mut app);
+    let mut window = Keyboard::new(&mut app);
+    window.update(Message::FocusProjectSearch);
+    let search = sidebar::search_focus_id();
+    assert_eq!(window.focused().as_ref(), Some(&search));
+
+    let drain_commands = |app: &Cagents| match app.cards.get(&card) {
+        Some(CardRuntime::Browser(browser)) => {
+            std::iter::from_fn(|| browser.handle.mailbox.try_recv())
+                .map(|command| format!("{command:?}"))
+                .filter(|command| command != "WakeCoalesced")
+                .collect::<Vec<_>>()
+        }
+        _ => panic!("the pane has a browser"),
+    };
+    let _ = drain_commands(window.app);
+
+    let primary = keyboard::Modifiers::COMMAND;
+    for key in [
+        KeyPress::character("l").code(Code::KeyL).modifiers(primary),
+        KeyPress::named(Named::ArrowLeft)
+            .code(Code::ArrowLeft)
+            .modifiers(keyboard::Modifiers::ALT),
+        KeyPress::named(Named::F5).code(Code::F5),
+    ] {
+        let event = key.event();
+        let (messages, heard) = window.deliver_event(event.clone());
+        assert_eq!(
+            window.app.input_focus.input_trace.keyboard(&event),
+            crate::input_trace::KeyboardPlace::SidebarField
+        );
+        assert!(messages.is_empty(), "pane must not answer {event:?}");
+        window.update(heard);
+        // Even if the focused field leaves the chord uncaptured (as a
+        // multi-line inspector editor does), `answer_key` must not dispatch it
+        // to the browser pane behind it.
+        window.update(Message::KeyEvent {
+            event,
+            captured: false,
+        });
+        assert_eq!(window.focused().as_ref(), Some(&search));
+        assert!(
+            matches!(
+                window.app.cards.get(&card),
+                Some(CardRuntime::Browser(browser)) if browser.typing.is_none()
+            ),
+            "sidebar search must keep focus"
+        );
+        assert!(
+            drain_commands(window.app).is_empty(),
+            "browser must not navigate or reload"
+        );
+    }
+
+    // Inside the browser's own find field, Ctrl+L still focuses the address bar.
+    window.update(Message::BrowserView(card, browser_view::Action::OpenFind));
+    assert_eq!(
+        window.focused(),
+        Some(card_control_id(card, "browser.find"))
+    );
+    window.press_key(KeyPress::character("l").code(Code::KeyL).modifiers(primary));
+    assert_eq!(
+        window.focused(),
+        Some(card_control_id(card, "browser.address"))
+    );
+    assert!(matches!(
+        window.app.cards.get(&card),
+        Some(CardRuntime::Browser(browser)) if browser.typing == Some(ChromeControl::Address)
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn reported_navigation_preserves_draft_until_submission() {
     let current = Url::parse("https://example.test/redirect").unwrap();
     let destination = Url::parse("https://destination.test/next").unwrap();
@@ -21770,6 +21848,55 @@ fn configured_command_takes_priority_over_the_editor_staging_shortcut() {
     drop(app.update(key()));
     assert!(app.palette.is_open());
     assert!(app.source_control_mutations.is_empty(), "nothing is staged");
+}
+
+#[test]
+fn staging_shortcut_does_not_fire_while_typing_in_sidebar_search() {
+    let mut app = context_inspector_test_app(true);
+    let worktree = install_panel(&mut app);
+    let card = app.workspace.focused().unwrap();
+    app.card_state_mut(card).unwrap().kind = CardKind::Repository(RepositoryView {
+        selected_file: None,
+        project: worktree.project_id,
+        repository: PathBuf::from("/repo/cagents/.git"),
+        worktree: worktree.canonical_path.clone(),
+        reveal: None,
+    });
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "notes.txt");
+    runtime.descriptor.worktree = worktree.canonical_path.clone();
+    assert!(runtime.selected_staging_selection(true).is_some());
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    drop(app.workspace.resize_viewport(1600.0));
+
+    let mut window = Keyboard::new(&mut app);
+    window.update(Message::FocusProjectSearch);
+    let search = sidebar::search_focus_id();
+    assert_eq!(window.focused().as_ref(), Some(&search));
+
+    let event = KeyPress::character("s")
+        .modified("S")
+        .code(keyboard::key::Code::KeyS)
+        .modifiers(keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT)
+        .event();
+    let (messages, heard) = window.deliver_event(event.clone());
+    assert_eq!(
+        window.app.input_focus.input_trace.keyboard(&event),
+        crate::input_trace::KeyboardPlace::SidebarField
+    );
+    assert!(messages.is_empty());
+    window.update(heard);
+    // Even if the focused field leaves the chord uncaptured (as a multi-line
+    // inspector editor does), `answer_key` must not stage the repository file.
+    window.update(Message::KeyEvent {
+        event,
+        captured: false,
+    });
+    assert!(
+        window.app.source_control_mutations.is_empty(),
+        "staging shortcut must not fire while typing in sidebar search"
+    );
+    assert_eq!(window.focused().as_ref(), Some(&search));
 }
 
 #[test]
