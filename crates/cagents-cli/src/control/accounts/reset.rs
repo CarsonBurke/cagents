@@ -586,22 +586,29 @@ fn output(
         lines.push(message.clone());
     }
     // Windows the reset cleared whose refill the reading doesn't show yet.
-    let behind: Vec<String> = outcome
+    let behind_windows: Vec<&cagents::account::UsageWindow> = outcome
         .snapshot
         .iter()
         .filter(|_| outcome.status == ConsumeStatus::Reset)
         .flat_map(|snapshot| unrefilled(cleared, &snapshot.windows))
-        .map(|window| cagents::account::display_window_label(window).into_owned())
+        .collect();
+    let behind: Vec<&str> = behind_windows
+        .iter()
+        .map(|window| window.label.as_str())
         .collect();
     if let Some(snapshot) = &outcome.snapshot {
-        if behind.is_empty() {
+        if behind_windows.is_empty() {
             lines.push("Usage now:".into());
         } else {
+            let behind_human: Vec<String> = behind_windows
+                .iter()
+                .map(|window| cagents::account::display_window_label(window).into_owned())
+                .collect();
             lines.push(format!(
                 "The reset was used. {} doesn't show the refill of {} yet; the new numbers can take a few minutes. Don't spend another reset; in a few minutes, read them with `cagents account info {} --refresh`. Usage as last read:",
                 super::provider_of(&request.account)
                     .map_or("The provider", |provider| provider.label()),
-                behind.join(" and "),
+                behind_human.join(" and "),
                 request.account
             ));
         }
