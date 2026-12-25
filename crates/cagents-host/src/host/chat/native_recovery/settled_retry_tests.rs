@@ -427,8 +427,16 @@ fn sent_run(fixture: &Fixture, source: &Session) -> crate::model::RunId {
     use crate::agent_execution::{
         Destination, HostedSession, Origin, Spec, Submit, Surface, Target, Update,
     };
+    let project = fixture.root.join("project");
     let registry = crate::host::agent_execution::registry(fixture.host()).unwrap();
     let mut registry = registry.lock().unwrap();
+    registry
+        .apply(&crate::workspace_model::ModelEdit::OpenProject {
+            repository: project.clone(),
+            name: "Fixture".into(),
+            kind: crate::model::ProjectKind::Folder,
+        })
+        .unwrap();
     let accepted = registry
         .submit_agent(
             &Origin::User,
@@ -438,8 +446,8 @@ fn sent_run(fixture: &Fixture, source: &Session) -> crate::model::RunId {
                     provider: Provider::Claude,
                     account: None,
                     target: Target {
-                        repository: fixture.root.join("project"),
-                        directory: fixture.root.join("project"),
+                        repository: project.clone(),
+                        directory: project,
                         placement: None,
                     },
                     surface: Surface::Chat,
