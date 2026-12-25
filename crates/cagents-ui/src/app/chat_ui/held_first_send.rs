@@ -723,7 +723,10 @@ mod tests {
             |app, card| {
                 chat_runtime_mut(app, card).answers.insert(
                     ("request".into(), "question".into()),
-                    vec!["half an answer".into()],
+                    FieldValue {
+                        typed: "half an answer".into(),
+                        ..FieldValue::default()
+                    },
                 );
             },
             |app, card| {
