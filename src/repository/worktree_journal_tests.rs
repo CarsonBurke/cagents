@@ -333,6 +333,51 @@ fn missing_or_replaced_creation_lease_keeps_the_lock_unknown() {
     assert_eq!(fs::read(marker).unwrap(), original);
 }
 
+/// Btrfs gets another device number each time the computer starts.
+#[test]
+fn a_creation_lease_on_another_device_is_proof_only_after_a_restart() {
+    let boot = crate::model::current_boot_id().unwrap();
+    for (recorded, same_file, proved) in [
+        ("an earlier boot\n".to_owned(), true, true),
+        ("an earlier boot\n".to_owned(), false, false),
+        (format!("{boot}\n"), true, false),
+        ("cut sho".to_owned(), true, false),
+        (String::new(), true, false),
+    ] {
+        let fixture = Fixture::new();
+        let (mut journal, lease) = fixture.interrupted_locked_checkout();
+        let id = fixture.request.operation_id;
+        fs::write(&journal.lease_path, &recorded).unwrap();
+        let (device, inode) = journal.lease_identity.unwrap();
+        journal.lease_identity = Some((device + 1, if same_file { inode } else { inode + 1 }));
+        let operation = fixture
+            .store
+            .journaled_worktree_operation(id)
+            .unwrap()
+            .unwrap();
+        journal.persist(&fixture.store, &operation.payload).unwrap();
+        let expected = if proved {
+            // Whatever the file says, a lock on it is somebody's.
+            assert_eq!(fixture.lock_status(), WorktreeLockStatus::Active);
+            (
+                WorktreeLockStatus::Stale(id),
+                WorktreeOperationState::Created,
+            )
+        } else {
+            (
+                WorktreeLockStatus::Unknown,
+                WorktreeOperationState::OutcomeUnknown,
+            )
+        };
+        drop(lease);
+        assert_eq!(fixture.lock_status(), expected.0, "{recorded:?}");
+        fixture
+            .service
+            .settle_worktree_journal(&mut journal, Duration::from_secs(5));
+        assert_eq!(journal.state, expected.1, "{recorded:?}");
+    }
+}
+
 #[test]
 fn a_foreign_reason_or_unjournaled_operation_cannot_authorize_unlock() {
     let fixture = Fixture::new();

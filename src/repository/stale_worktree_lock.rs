@@ -437,10 +437,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
 fn named_lease_matches(file: &fs::File, journal: &WorktreeJournal) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let Some(identity) = journal.lease_identity else {
+    let (Some(recorded), Ok(identity)) = (journal.lease_identity, lease_file_identity(file)) else {
         return false;
     };
-    lease_file_identity(file).ok() == Some(identity)
+    is_recorded_lease(file, recorded)
         && fs::symlink_metadata(&journal.lease_path).is_ok_and(|metadata| {
             metadata.is_file() && (metadata.dev(), metadata.ino()) == identity
         })

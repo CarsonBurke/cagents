@@ -738,6 +738,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 return finish_worktree_journal(store, &journal, &payload, created_at, &emit);
             }
         };
+        if let Err(error) = record_boot(&lease) {
+            // Only settling this creation after a restart may need it.
+            tracing::warn!(%error, "could not note when a worktree creation began");
+        }
         journal.lease_identity = match lease_file_identity(&lease) {
             Ok(identity) => Some(identity),
             Err(error) => {
@@ -1251,8 +1255,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         journal.outcome = None;
         let (_lease, alone) = match settlement_lease(journal, lease_grace) {
             Ok((lease, alone)) => {
-                if journal.lease_identity.is_some()
-                    && lease_file_identity(&lease).ok() != journal.lease_identity
+                if journal
+                    .lease_identity
+                    .is_some_and(|recorded| !is_recorded_lease(&lease, recorded))
                 {
                     journal.state = WorktreeOperationState::OutcomeUnknown;
                     journal.detail =
@@ -1730,6 +1735,41 @@ pub(super) fn lease_file_identity(file: &fs::File) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
     Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Notes in a creation's lease file which boot it began in. The file is the
+/// creation's own, and whatever could hold its lock ends with that boot.
+fn record_boot(lease: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let boot = crate::model::current_boot_id()?;
+    lease.write_all_at(format!("{}\n", boot.as_str()).as_bytes(), 0)?;
+    lease.sync_all()
+}
+
+/// Whether the creation with this lease file began before the computer last
+/// started. One that doesn't say so, or not completely, may still run.
+fn is_from_an_earlier_boot(lease: &fs::File) -> bool {
+    use std::os::unix::fs::FileExt;
+    let mut bytes = [0_u8; 256];
+    let Ok(length) = lease.read_at(&mut bytes, 0) else {
+        return false;
+    };
+    bytes[..length].strip_suffix(b"\n").is_some_and(|recorded| {
+        !recorded.is_empty()
+            && crate::model::current_boot_id()
+                .is_ok_and(|current| current.as_str().as_bytes() != recorded)
+    })
+}
+
+/// Whether `lease` is the file whose device and inode a creation recorded. The
+/// device tells a file from its copy in another filesystem, which something
+/// may still hold instead. It says nothing once the computer has restarted:
+/// nothing held then is held now, and some filesystems, as Btrfs, get another
+/// device number each time.
+pub(super) fn is_recorded_lease(lease: &fs::File, recorded: (u64, u64)) -> bool {
+    lease_file_identity(lease).is_ok_and(|identity| {
+        identity == recorded || (identity.1 == recorded.1 && is_from_an_earlier_boot(lease))
+    })
 }
 
 /// Whether an unfinished `git rebase --update-refs` in some worktree moves

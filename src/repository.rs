@@ -58,7 +58,9 @@ use worktree_journal::{
     destination_within_managed_root, inherited_worktree_lease, journal_identity,
 };
 #[cfg(any(feature = "ui", feature = "host"))]
-use worktree_journal::{lease_file_identity, lock_worktree_lease, open_worktree_lease};
+use worktree_journal::{
+    is_recorded_lease, lease_file_identity, lock_worktree_lease, open_worktree_lease,
+};
 mod private_index;
 pub use private_index::{IndexCopy, PrivateIndexes};
 #[cfg(any(feature = "ui", feature = "host"))]
