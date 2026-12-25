@@ -209,7 +209,7 @@ fn states(live: &[Live]) -> BTreeMap<TerminalId, &'static str> {
     for live in live {
         if let Some(state) = state(live) {
             let known = states.entry(live.id).or_insert(state);
-            *known = busier(*known, state);
+            *known = busier(known, state);
         }
     }
     states
@@ -362,16 +362,13 @@ fn stop(
                 {
                     return Err(again("A chat or terminal is just starting"));
                 }
+                // Before the chats are asked what they do: one sent by then
+                // has made its chat say that it works.
+                if is_sending(host) {
+                    return Err(again("A message is just being sent"));
+                }
                 if let Some(why) = loss(&status(host)) {
                     return Err(Refused::because(Refused::WORK, why));
-                }
-                let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if state
-                    .chats
-                    .iter()
-                    .any(|(&id, record)| is_handed_work(&state, id, record))
-                {
-                    return Err(again("A message is just being sent"));
                 }
             }
             let outcome = host
@@ -404,6 +401,15 @@ fn stop(
         }
         _ => Err(again("The background service can't stop now")),
     }
+}
+
+/// Whether a message is on its way to a provider.
+fn is_sending(host: &SharedHost) -> bool {
+    let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    state
+        .chats
+        .iter()
+        .any(|(&id, record)| is_handed_work(&state, id, record))
 }
 
 /// Answers for a service that ends without this question. One that ends
