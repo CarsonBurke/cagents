@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod conflict;
 #[cfg(test)]
 mod tests;
 
@@ -787,6 +788,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
             let (restorable, saved) = match self.save_tracked(
                 &checkout,
                 &git,
+                &index,
                 &tracked,
                 &saveable,
                 &mut recovery,
@@ -846,7 +848,11 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                 if let MutationOutcome::PartiallyApplied { failures: all, .. } = &mut outcome {
                     all.append(&mut failures);
                 }
-                return Ok(Discarded { outcome, recovery });
+                return Ok(Discarded {
+                    outcome,
+                    recovery,
+                    conflict: false,
+                });
             }
         }
 
@@ -972,6 +978,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         Ok(Discarded {
             outcome: report_discard(applied, failures),
             recovery,
+            conflict: false,
         })
     }
 
@@ -983,6 +990,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         &self,
         checkout: &DiscardCheckout,
         git: &CommandSpec,
+        index: &Path,
         tracked: &[RepoPath],
         saveable: &[RepoPath],
         recovery: &mut Option<(Store, Batch)>,
@@ -1031,12 +1039,13 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
             }
         }
         if let Some((store, batch)) = recovery {
-            let expected = self.expected(checkout, git, store, tracked, &stamps, cancellation)?;
+            let expected =
+                self.expected(checkout, git, index, store, tracked, &stamps, cancellation)?;
             let mut written = Vec::with_capacity(expected.len());
             for ((position, stamp), expected) in
                 std::mem::take(&mut stamps).into_iter().zip(expected)
             {
-                if expected != discard_recovery::NOT_A_FILE {
+                if expected != cagents::repository::conflict::NOT_A_FILE {
                     written.push((position, expected));
                     stamps.push((position, stamp));
                     continue;
@@ -1090,33 +1099,56 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         Ok((restorable, saved))
     }
 
-    /// The [`discard_recovery::fingerprint`] of what Git will write at each
+    /// The [`fingerprint`](cagents::repository::conflict::fingerprint) of what
+    /// Git will write at each
     /// saved path, from checking them out elsewhere. Comparing the worktree
     /// with the index afterwards would not do: a filter that doesn't round-trip
     /// makes Git's own file look changed.
+    #[allow(clippy::too_many_arguments)]
     fn expected(
         &self,
         checkout: &DiscardCheckout,
         git: &CommandSpec,
+        index: &Path,
         store: &Store,
         tracked: &[RepoPath],
         saved: &[(usize, TrackedStamp)],
         cancellation: &CancellationToken,
     ) -> Result<Vec<String>, String> {
-        let failed = |error: String| format!("could not tell what Git will restore: {error}");
-        let export = store
-            .export_directory()
-            .map_err(|error| failed(error.to_string()))?;
         let paths = saved
             .iter()
             .map(|(position, _)| tracked[*position].clone())
             .collect::<Vec<_>>();
+        let (_export, root) = self.export(checkout, git, index, store, &paths, cancellation)?;
+        paths
+            .iter()
+            .map(|path| {
+                cagents::repository::conflict::fingerprint(&root, path.as_path())
+                    .map_err(|error| cannot_export(&error))
+            })
+            .collect()
+    }
+
+    /// Has Git write `paths` elsewhere on the checkout's filesystem, exactly
+    /// as it would in the checkout. They go when the directory is dropped.
+    fn export(
+        &self,
+        checkout: &DiscardCheckout,
+        git: &CommandSpec,
+        index: &Path,
+        store: &Store,
+        paths: &[RepoPath],
+        cancellation: &CancellationToken,
+    ) -> Result<(tempfile::TempDir, Root), String> {
+        let export = store
+            .export_directory()
+            .map_err(|error| cannot_export(&error))?;
         let restores_attributes = paths
             .iter()
             .any(|path| path.as_path().file_name() == Some(OsStr::new(ATTRIBUTES)));
         let command = if restores_attributes {
-            rehearsed_restore(checkout, git, export.path(), &paths)
-                .map_err(|error| failed(error.to_string()))?
+            rehearsed_restore(checkout, git, index, export.path(), paths)
+                .map_err(|error| cannot_export(&error))?
         } else {
             let mut prefix = OsString::from("--prefix=");
             prefix.push(export.path());
@@ -1129,19 +1161,13 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                     "--stdin",
                 ])
                 .arg(prefix)
-                .stdin(pathspec_input(&paths))
+                .stdin(pathspec_input(paths))
         };
         self.repository
             .run_checked(&command, cancellation)
-            .map_err(|error| failed(error.to_string()))?;
-        let root = Root::open_local(export.path()).map_err(|error| failed(error.to_string()))?;
-        paths
-            .iter()
-            .map(|path| {
-                discard_recovery::fingerprint(&root, path.as_path())
-                    .map_err(|error| failed(error.to_string()))
-            })
-            .collect()
+            .map_err(|error| cannot_export(&error))?;
+        let root = Root::open_local(export.path()).map_err(|error| cannot_export(&error))?;
+        Ok((export, root))
     }
 
     fn is_submodule(
@@ -1272,6 +1298,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
             }));
         };
         let left = discard_recovery::left_by_git(&batch).map_err(io_error)?;
+        let conflict = discard_recovery::conflict_record(&batch).map_err(io_error)?;
         let mut restored = Vec::new();
         let mut failures = Vec::new();
         for (slot, path) in paths {
@@ -1282,15 +1309,36 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                     .check_locations()
                     .map_err(|error| error.to_string())
                     .and_then(|()| index_lock.check())
+                    .and_then(|()| match &conflict {
+                        Some(record) => self
+                            .reopen_conflict(
+                                &checkout,
+                                record,
+                                left.get(&slot).map(String::as_str),
+                                &path,
+                                &index_lock,
+                                cancellation,
+                            )
+                            .map_err(|reason| match record.file {
+                                true => discard_recovery::still_kept(&batch, &slot, &reason),
+                                false => reason,
+                            }),
+                        None => Ok(()),
+                    })
                     .and_then(|()| {
-                        discard_recovery::restore_path(
-                            &batch,
-                            &slot,
-                            left.get(&slot).map(String::as_str),
-                            checkout.root(),
-                            &path,
-                        )
-                        .map_err(|error| error.to_string())
+                        let put_back = match &conflict {
+                            Some(record) if !record.file => {
+                                discard_recovery::forget_nothing(&batch, &slot)
+                            }
+                            _ => discard_recovery::restore_path(
+                                &batch,
+                                &slot,
+                                left.get(&slot).map(String::as_str),
+                                checkout.root(),
+                                &path,
+                            ),
+                        };
+                        put_back.map_err(|error| error.to_string())
                     })
             };
             match outcome {
@@ -1319,6 +1367,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         Ok(Discarded {
             outcome: report_discard(restored, failures),
             recovery: (!done).then(|| id.to_owned()),
+            conflict: conflict.is_some(),
         })
     }
 }
@@ -1402,6 +1451,7 @@ const ATTRIBUTES: &str = ".gitattributes";
 fn rehearsed_restore(
     checkout: &DiscardCheckout,
     git: &CommandSpec,
+    index: &Path,
     export: &Path,
     paths: &[RepoPath],
 ) -> io::Result<CommandSpec> {
@@ -1428,8 +1478,13 @@ fn rehearsed_restore(
     // No tracked path can be named `.git`, so nothing is written over this.
     let git_directory = export.join(".git");
     std::fs::create_dir(&git_directory)?;
-    let index = git_directory.join("index");
-    checkout.copy_index(&index).map_err(io::Error::other)?;
+    let copy = git_directory.join("index");
+    fs::copy(index, &copy)?;
+    // As `copy_index` keeps it, and for the same reason.
+    fs::File::options()
+        .write(true)
+        .open(&copy)?
+        .set_modified(fs::metadata(index)?.modified()?)?;
     Ok(read_options(git.clone())
         .args(["-c", "core.hooksPath=/dev/null"])
         .args([
@@ -1440,7 +1495,7 @@ fn rehearsed_restore(
             "--pathspec-file-nul",
         ])
         .env("GIT_WORK_TREE", export)
-        .env("GIT_INDEX_FILE", index)
+        .env("GIT_INDEX_FILE", copy)
         .stdin(pathspec_input(paths)))
 }
 
@@ -1454,6 +1509,9 @@ fn listed_discards(checkout: &DiscardCheckout) -> io::Result<Vec<Listed>> {
     Ok(listed)
 }
 
+fn cannot_export(error: &dyn std::fmt::Display) -> String {
+    format!("could not tell what Git will restore: {error}")
+}
 /// The batch this discard saves into, begun when the first file needs it.
 fn prepare_recovery<'a>(
     recovery: &'a mut Option<(Store, Batch)>,

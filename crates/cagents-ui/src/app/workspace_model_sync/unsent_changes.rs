@@ -13,6 +13,22 @@ const ANSWERED_WITHIN: Duration = Duration::from_secs(2);
 /// How many changes the question names before it only counts them.
 const NAMED: usize = 5;
 
+/// How much of a name is shown, so that a long one leaves room for others.
+const NAME_CHARS: usize = 80;
+
+/// Ends the refusal of an update that would lose changes. The window that
+/// shows it finds it by this, and can be another build than the one that
+/// refused, so it stays as released.
+pub(in crate::app) const CLOSE_TO_UPDATE: &str =
+    "To update without that, close the window it was done in.";
+
+fn shown_name(name: &str) -> Cow<'_, str> {
+    match name.char_indices().nth(NAME_CHARS) {
+        Some((end, _)) => format!("{}…", &name[..end]).into(),
+        None => name.into(),
+    }
+}
+
 /// What ends the window, and with it what only its publisher holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum LeavingBy {
@@ -95,20 +111,22 @@ impl Change {
 
     fn describe(&self) -> String {
         match self {
-            Self::ChannelNamed { name, .. } => format!("naming a channel “{name}”"),
+            Self::ChannelNamed { name, .. } => format!("naming a channel “{}”", shown_name(name)),
             Self::ChannelNameRemoved { name, .. } if name.is_empty() => {
                 "removing a channel's name".into()
             }
             Self::ChannelNameRemoved { name, .. } => {
-                format!("removing the channel name “{name}”")
+                format!("removing the channel name “{}”", shown_name(name))
             }
             Self::ChannelDeleted { name, .. } if name.is_empty() => {
                 "deleting an unnamed channel".into()
             }
-            Self::ChannelDeleted { name, .. } => format!("deleting the channel “{name}”"),
+            Self::ChannelDeleted { name, .. } => {
+                format!("deleting the channel “{}”", shown_name(name))
+            }
             Self::ProjectsReordered => "reordering the projects".into(),
             Self::SidebarReordered { project, .. } => {
-                format!("reordering the contents of “{project}”")
+                format!("reordering the contents of “{}”", shown_name(project))
             }
         }
     }
@@ -124,11 +142,14 @@ impl UnsentChanges {
         self.0.push(change);
     }
 
+    /// Those still held, oldest first.
+    fn held(&self) -> impl Iterator<Item = Arc<UnsentChange>> + '_ {
+        self.0.iter().filter_map(Weak::upgrade)
+    }
+
     /// Those the person hasn't given up by `leaving`, oldest first.
     fn lost_by(&self, leaving: LeavingBy) -> impl Iterator<Item = Arc<UnsentChange>> + '_ {
-        self.0
-            .iter()
-            .filter_map(Weak::upgrade)
+        self.held()
             .filter(move |change| change.given_up.load(Ordering::Relaxed) & leaving.mark() == 0)
     }
 }
@@ -190,6 +211,29 @@ impl Cagents {
     }
 
     fn unsent_changes_at(&self, now: Instant, leaving: LeavingBy) -> Option<String> {
+        name_lost(&self.changes_lost_at(now, leaving), NAMED, leaving)
+    }
+
+    /// Answers an update that would lose changes, and that nobody was asked
+    /// about here: it was started in another window or a terminal, or they
+    /// were made since. Where it is read there is no question to look at, so
+    /// it names every change, or as many as fit the one line of an answer.
+    pub(in crate::app) fn unsent_changes_refusing_update(&self) -> Option<String> {
+        let lost = self.changes_lost_at(Instant::now(), LeavingBy::Update);
+        let refusal = |named| {
+            let lost = name_lost(&lost, named, LeavingBy::Update)?.replace(['\n', '\r'], " ");
+            Some(format!("error: {lost} {CLOSE_TO_UPDATE}"))
+        };
+        (2..=lost.len())
+            .map_while(refusal)
+            .take_while(|refusal| refusal.len() <= crate::instance::MAX_UPDATE_ANSWER_BYTES)
+            .last()
+            .or_else(|| refusal(1))
+    }
+
+    /// What leaving now loses, oldest first, without what a later change
+    /// replaces. Nothing while the changes are going through.
+    fn changes_lost_at(&self, now: Instant, leaving: LeavingBy) -> Vec<Arc<UnsentChange>> {
         let unsent: Vec<_> = self.workspace_model_tx.unsent.lost_by(leaving).collect();
         // They go in order, so one held up holds up those behind it.
         let held_up = self.daemon_health_ui.health.unavailable()
@@ -197,37 +241,14 @@ impl Cagents {
                 .iter()
                 .any(|change| now.saturating_duration_since(change.queued) >= ANSWERED_WITHIN);
         if !held_up {
-            return None;
+            return Vec::new();
         }
-        let mut lost: Vec<&Change> = Vec::new();
-        for UnsentChange { change, .. } in unsent.iter().map(|unsent| &**unsent) {
-            lost.retain(|earlier| !change.replaces(earlier));
-            lost.push(change);
+        let mut lost: Vec<Arc<UnsentChange>> = Vec::new();
+        for unsent in unsent {
+            lost.retain(|earlier| !unsent.change.replaces(&earlier.change));
+            lost.push(unsent);
         }
-        let mut named: Vec<_> = lost
-            .iter()
-            .take(NAMED)
-            .map(|change| change.describe())
-            .collect();
-        if lost.len() > NAMED {
-            named.push(format!("{} more", lost.len() - NAMED));
-        }
-        let last = named.pop()?;
-        let (these, have, named) = if named.is_empty() {
-            ("This change", "hasn't", last)
-        } else {
-            (
-                "These changes",
-                "haven't",
-                format!("{} and {last}", named.join(", ")),
-            )
-        };
-        let place = crate::device::selected()
-            .map_or("the background service", |device| device.name.as_str());
-        Some(format!(
-            "{these} {have} reached {place} and will be lost if you {} now: {named}.",
-            leaving.verb()
-        ))
+        lost
     }
 
     /// The person goes on `leaving` although it loses these. A change made
@@ -237,6 +258,46 @@ impl Cagents {
             change.given_up.fetch_or(leaving.mark(), Ordering::Relaxed);
         }
     }
+
+    /// The window stays after all, so the next time the person is `leaving`
+    /// asks about these again.
+    pub(in crate::app) fn keep_unsent_changes(&self, leaving: LeavingBy) {
+        for change in self.workspace_model_tx.unsent.held() {
+            change
+                .given_up
+                .fetch_and(!leaving.mark(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Says that `leaving` loses these changes, if there are any: names the first
+/// `named` of them, and counts the rest.
+fn name_lost(lost: &[Arc<UnsentChange>], named: usize, leaving: LeavingBy) -> Option<String> {
+    let mut names: Vec<_> = lost
+        .iter()
+        .take(named)
+        .map(|unsent| unsent.change.describe())
+        .collect();
+    if lost.len() > named {
+        names.push(format!("{} more", lost.len() - named));
+    }
+    let last = names.pop()?;
+    let (these, have, names) = if names.is_empty() {
+        ("This change", "hasn't", last)
+    } else {
+        (
+            "These changes",
+            "haven't",
+            format!("{} and {last}", names.join(", ")),
+        )
+    };
+    let place = crate::device::selected().map_or("the background service".into(), |device| {
+        shown_name(&device.name)
+    });
+    Some(format!(
+        "{these} {have} reached {place} and will be lost if you {} now: {names}.",
+        leaving.verb()
+    ))
 }
 
 #[cfg(test)]
@@ -376,6 +437,15 @@ mod tests {
         assert!(app.window_exit.exit.is_none());
         drop(app.update(Message::Device(Action::FinishSwitch)));
         assert!(!app.device_ui.busy(), "the banner asks first");
+        let (_, said) = app.device_switch_said();
+        assert_eq!(
+            said.as_deref(),
+            Some(
+                "This change hasn't reached the background service and will be lost if you \
+                 switch now: naming a channel “Lexer”."
+            ),
+            "a screen reader hears what the banner shows"
+        );
 
         drop(app.update(Message::Device(Action::SwitchAnyway)));
         assert!(app.device_ui.busy());
@@ -437,6 +507,53 @@ mod tests {
         );
     }
 
+    /// The window stays open when the update is held up, and while one that
+    /// goes ahead is fetched. The control it was asked for from may be gone,
+    /// as one in a popover is, so the answer gives the pane the keyboard.
+    #[test]
+    fn answering_before_an_update_gives_the_keyboard_back() {
+        use crate::app::tests::{Keyboard, context_inspector_test_app};
+        use crate::app::update_ui::Action;
+
+        for held_up in [false, true] {
+            let mut app = context_inspector_test_app(false);
+            app.core.set_main_window_id(Some(window::Id::unique()));
+            let (publisher, _requests) = test_model_channel();
+            app.workspace_model_tx = publisher;
+            drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));
+            drop(app.workspace.resize_viewport(1600.0));
+            app.daemon_health_ui.health = DAEMON_OUTAGE;
+            rename(&mut app, ChannelId::new(), "Lexer");
+            app.update_ui.superseded = Some("/nonexistent/current/bin/cagents-ui".into());
+
+            let mut window = Keyboard::new(&mut app);
+            window.update(Message::UpdateUi(Action::Restart));
+            let question = window
+                .app
+                .modal_focus_target(ModalLayer::TransientWorkClose)
+                .unwrap();
+            assert_eq!(window.focused(), Some(question));
+
+            // Nothing to install any more, so the test starts no update.
+            window.app.update_ui.superseded = None;
+            if held_up {
+                let typed = (1, "1.25".to_owned());
+                let pending = &mut window.app.settings_ui.pending;
+                pending.insert(SettingsField::UiScale, typed);
+            }
+            let asked = window.app.dialogs.automation_close_generation;
+            window.update(Message::DiscardUnsentChangesAndClose(asked));
+            assert!(window.app.dialogs.transient_work_close.is_none());
+            let kept = window.app.unsent_changes_lost_by(LeavingBy::Update);
+            assert_eq!(kept.is_some(), held_up);
+            assert_eq!(
+                window.focused(),
+                Some(crate::settings_widgets::search_id()),
+                "held up: {held_up}"
+            );
+        }
+    }
+
     #[test]
     fn the_question_names_each_lost_change_once_as_it_was_left() {
         let (mut app, _window, channel, _requests, _directory) = fixture();
@@ -473,6 +590,69 @@ mod tests {
         assert!(
             lost.ends_with("naming a channel “Channel 4” and 2 more."),
             "{lost}"
+        );
+    }
+
+    fn prepare_update(app: &mut Cagents) -> Option<String> {
+        let (response, answer) = std::sync::mpsc::sync_channel(1);
+        drop(
+            app.update(Message::UiUpdate(crate::instance::UiUpdateRequest {
+                action: crate::instance::UiUpdateAction::Prepare,
+                response,
+            })),
+        );
+        answer.try_recv().ok()
+    }
+
+    /// Who started the update elsewhere sees no question, so the refusal names
+    /// more than one does, and holds until the changes are settled here.
+    #[tokio::test]
+    async fn an_update_started_elsewhere_is_refused_with_every_change() {
+        let (mut app, _window, _channel, requests, _directory) = fixture();
+        app.daemon_health_ui.health = DAEMON_OUTAGE;
+        for name in 0..NAMED + 2 {
+            rename(&mut app, ChannelId::new(), &format!("Channel {name}"));
+        }
+        let refused = prepare_update(&mut app).unwrap();
+        assert!(
+            refused.starts_with("error: These changes haven't reached the background service"),
+            "{refused}"
+        );
+        assert!(
+            refused.ends_with(&format!(
+                "“Channel 5” and naming a channel “Channel 6”. {CLOSE_TO_UPDATE}"
+            )),
+            "{refused}"
+        );
+        assert_eq!(refused.matches("naming a channel").count(), NAMED + 2);
+        assert_eq!(prepare_update(&mut app), Some(refused));
+        assert!(!app.window_exit.update_prepared);
+        assert!(app.dialogs.transient_work_close.is_none());
+
+        while requests.try_recv_request().is_ok() {}
+        assert_eq!(prepare_update(&mut app), None, "it is saving the window");
+        assert!(app.window_exit.update_prepared);
+    }
+
+    /// The updater reads one line of a limited length.
+    #[test]
+    fn a_refused_update_counts_the_changes_that_do_not_fit() {
+        const LONG: usize = 40;
+        let (mut app, _window, _channel, _requests, _directory) = fixture();
+        app.daemon_health_ui.health = DAEMON_OUTAGE;
+        for name in 0..LONG {
+            let name = format!("{name:02}{}", "长\n".repeat(400));
+            rename(&mut app, ChannelId::new(), &name);
+        }
+        let refused = prepare_update(&mut app).unwrap();
+        assert!(refused.len() <= crate::instance::MAX_UPDATE_ANSWER_BYTES);
+        assert!(!refused.contains('\n'));
+        assert!(refused.ends_with(CLOSE_TO_UPDATE));
+        let named = refused.matches("naming a channel “").count();
+        assert!(named > NAMED, "{refused}");
+        assert!(
+            refused.contains(&format!(" and {} more.", LONG - named)),
+            "{refused}"
         );
     }
 }

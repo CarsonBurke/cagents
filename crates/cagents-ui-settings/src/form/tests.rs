@@ -290,6 +290,66 @@ fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
             "Most panes side by side must be 2–8.",
         ),
         (
+            SettingsField::UiScale,
+            "2.0",
+            "Interface size must be 80%–150%.",
+        ),
+        (
+            SettingsField::UiScale,
+            "huge",
+            "Interface size must be 80%–150%.",
+        ),
+        (
+            SettingsField::TerminalFontSize,
+            "100",
+            "Font size must be 8–40 px.",
+        ),
+        (
+            SettingsField::TerminalLineHeight,
+            "3.0",
+            "Line height must be 100%–200%.",
+        ),
+        (
+            SettingsField::TerminalPadding,
+            "30",
+            "Space around the text must be 0–24 px.",
+        ),
+        (
+            SettingsField::TerminalScrollSpeed,
+            "10",
+            "Scroll speed must be 25%–400%.",
+        ),
+        (
+            SettingsField::DefaultColumnFraction,
+            "1.5",
+            "New panes must take 25%–100% of the window.",
+        ),
+        (
+            SettingsField::DefaultColumnFraction,
+            "not a number",
+            "New panes must take 25%–100% of the window.",
+        ),
+        (
+            SettingsField::ChatContentFraction,
+            "0.1",
+            "Chat content width must be 25%–100%.",
+        ),
+        (
+            SettingsField::InspectorWidth,
+            "not a number",
+            "Width must be 200–480 px.",
+        ),
+        (
+            SettingsField::InspectorWidth,
+            "NaN",
+            "Width must be 200–480 px.",
+        ),
+        (
+            SettingsField::TerminalTheme,
+            "custom",
+            "Choose one of the listed color themes, or define a custom theme in settings.toml.",
+        ),
+        (
             SettingsField::PanesSideBySide,
             "lots",
             "Most panes side by side must be 2–8.",
@@ -297,10 +357,385 @@ fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
     ] {
         assert_eq!(refusal(field, value), explanation, "{value:?}");
     }
-    assert!(refusal(SettingsField::DefaultColumnFraction, "not a number").contains("number"));
     let message = refusal(SettingsField::ShortcutNewTerminal, "Ctrl+");
     assert!(!message.contains('_'), "{message} quotes a settings key");
     assert!(message.ends_with('.'), "{message} is not a sentence");
+}
+
+fn contains_toml_key(message: &str) -> bool {
+    message.as_bytes().windows(3).any(|window| {
+        window[0].is_ascii_lowercase() && window[1] == b'_' && window[2].is_ascii_lowercase()
+    })
+}
+
+/// Invalid inputs that exercise both parse-error and `AppSettings::validate()`
+/// refusals for every [`SettingsField`] variant. Kept exhaustive (no wildcard)
+/// so adding a new [`SettingsField`] cannot bypass the plain-language check.
+fn invalid_inputs_for(field: SettingsField) -> Vec<String> {
+    let too_long = "F".repeat(settings::MAX_TERMINAL_FONT_FAMILY_BYTES + 1);
+    match field {
+        SettingsField::Notifications(_)
+        | SettingsField::TerminalScrollOnInput
+        | SettingsField::TerminalClipboardWrite
+        | SettingsField::CandidatesEnabled
+        | SettingsField::TerminalKeepsShellKeys
+        | SettingsField::ConfirmMultilinePaste
+        | SettingsField::NotifyMergedWorktrees
+        | SettingsField::DeleteFinishedWorktrees
+        | SettingsField::EditorAutoSave
+        | SettingsField::EditorAutoClose
+        | SettingsField::EditorWrapLines
+        | SettingsField::EditorWrapProse
+        | SettingsField::DiffHideUnchanged
+        | SettingsField::DiffIgnoreWhitespace
+        | SettingsField::ChatEnterSends
+        | SettingsField::ChatExpandToolGroups
+        | SettingsField::ComposerStatusBar(_)
+        | SettingsField::DictationSends
+        | SettingsField::ShowStatusBar
+        | SettingsField::ShowWorktreeChangesIcons
+        | SettingsField::ShowMentionedPullRequests
+        | SettingsField::InspectorOpenByDefault
+        | SettingsField::InspectorShowWork
+        | SettingsField::RelaunchAgentsOnUpgrade
+        | SettingsField::ResumeSessionsAfterReboot
+        | SettingsField::CreditCagentsInCommits
+        | SettingsField::SendProblemsBack
+        | SettingsField::TrustProjectsInChats
+        | SettingsField::CheckForUpdates
+        | SettingsField::Confirm(_)
+        | SettingsField::UseProvider(_)
+        | SettingsField::Experiment(_)
+        | SettingsField::FocusFollowsMouse => vec!["maybe".into()],
+        SettingsField::AppTheme
+        | SettingsField::TerminalCursorStyle
+        | SettingsField::TerminalMinimumContrast
+        | SettingsField::WorktreeSort
+        | SettingsField::SidebarWorktrees
+        | SettingsField::DefaultWorktreePane
+        | SettingsField::DefaultChannelPane
+        | SettingsField::LinkOpenDestination
+        | SettingsField::DictationModel
+        | SettingsField::AccountUsageDisplay
+        | SettingsField::ContextUsageDisplay
+        | SettingsField::SidebarTitles
+        | SettingsField::PullRequestCopyFormat
+        | SettingsField::EditorSyntaxTheme
+        | SettingsField::LinkOpenGesture
+        | SettingsField::PullRequestOpenTarget => vec!["not-a-choice".into()],
+        SettingsField::TerminalTheme => vec!["not-a-theme".into(), "custom".into()],
+        SettingsField::UiScale => vec![
+            "not a number".into(),
+            "0.5".into(),
+            "2.0".into(),
+            "NaN".into(),
+        ],
+        SettingsField::TerminalLineHeight => {
+            vec![
+                "not a number".into(),
+                "0.5".into(),
+                "3.0".into(),
+                "NaN".into(),
+            ]
+        }
+        SettingsField::TerminalPadding => {
+            vec![
+                "not a number".into(),
+                "-1".into(),
+                "30".into(),
+                "NaN".into(),
+            ]
+        }
+        SettingsField::TerminalScrollSize => vec!["lots".into(), "0".into(), "11".into()],
+        SettingsField::TerminalScrollSpeed => {
+            vec![
+                "not a number".into(),
+                "0.1".into(),
+                "5.0".into(),
+                "NaN".into(),
+            ]
+        }
+        SettingsField::WorkStaleAfterDays => vec!["soon".into(), "0".into(), "999".into()],
+        SettingsField::TerminalFontSize => {
+            vec!["big".into(), "4".into(), "100".into(), "NaN".into()]
+        }
+        SettingsField::EditorFontSize => {
+            vec!["big".into(), "4".into(), "100".into(), "NaN".into()]
+        }
+        SettingsField::TerminalFontFamily | SettingsField::EditorFontFamily => vec![too_long],
+        SettingsField::BrowserSearchUrl => {
+            vec!["not-a-url".into(), "https://example.com/search".into()]
+        }
+        SettingsField::TerminalScrollbackMib => vec!["lots".into(), "2000".into()],
+        SettingsField::ManagedWorktreeDirectory => vec![" ".into(), "\x07bad".into()],
+        SettingsField::DefaultColumnFraction | SettingsField::ChatContentFraction => {
+            vec![
+                "not a number".into(),
+                "0.1".into(),
+                "1.5".into(),
+                "NaN".into(),
+            ]
+        }
+        SettingsField::PanesSideBySide => {
+            vec!["lots".into(), "1".into(), "9".into(), "4.5".into()]
+        }
+        SettingsField::InspectorWidth => vec!["wide".into(), "NaN".into()],
+        // One-shot reset action that ignores its value and always succeeds.
+        SettingsField::ResetComposerStatusBar => Vec::new(),
+        SettingsField::ShortcutNewTerminal
+        | SettingsField::ShortcutNewChannel
+        | SettingsField::ShortcutClonePane
+        | SettingsField::ShortcutCloseFocusedColumn
+        | SettingsField::ShortcutSearchProjects
+        | SettingsField::ShortcutFindInPane
+        | SettingsField::ShortcutPreviousColumn
+        | SettingsField::ShortcutNextColumn
+        | SettingsField::ShortcutCyclePaneWidth
+        | SettingsField::ShortcutFitPanes
+        | SettingsField::ShortcutPreviousWorkspace
+        | SettingsField::ShortcutNextWorkspace
+        | SettingsField::ShortcutReviewToggleViewed
+        | SettingsField::ShortcutReviewNextFile
+        | SettingsField::ShortcutReviewPreviousFile
+        | SettingsField::ShortcutReviewNextUnviewed
+        | SettingsField::ShortcutReviewNextChange
+        | SettingsField::ShortcutReviewPreviousChange
+        | SettingsField::ShortcutCommandPalette
+        | SettingsField::ShortcutNewThread
+        | SettingsField::ShortcutChatPermissions
+        | SettingsField::ShortcutChatModel
+        | SettingsField::ShortcutChatAccount
+        | SettingsField::ShortcutToggleInspector
+        | SettingsField::ShortcutOpenSettings
+        | SettingsField::ShortcutMovePaneLeft
+        | SettingsField::ShortcutMovePaneRight
+        | SettingsField::ShortcutReopenPane
+        | SettingsField::ShortcutFocusPane1
+        | SettingsField::ShortcutFocusPane2
+        | SettingsField::ShortcutFocusPane3
+        | SettingsField::ShortcutFocusPane4
+        | SettingsField::ShortcutFocusPane5
+        | SettingsField::ShortcutFocusPane6
+        | SettingsField::ShortcutFocusPane7
+        | SettingsField::ShortcutFocusPane8
+        | SettingsField::ShortcutFocusPane9
+        | SettingsField::ShortcutToggleProjects
+        | SettingsField::ShortcutRenamePane
+        | SettingsField::ShortcutOpenWorktrees
+        | SettingsField::ShortcutDictate
+        | SettingsField::ShortcutFilterAttention
+        | SettingsField::ShortcutOpenProject
+        | SettingsField::ShortcutToggleCheckouts
+        | SettingsField::ShortcutRunCommand
+        | SettingsField::ShortcutToggleAllInspectors
+        | SettingsField::ShortcutToggleWorkspace
+        | SettingsField::ShortcutAssignSlot1
+        | SettingsField::ShortcutAssignSlot2
+        | SettingsField::ShortcutAssignSlot3
+        | SettingsField::ShortcutAssignSlot4
+        | SettingsField::ShortcutAssignSlot5
+        | SettingsField::ShortcutAssignSlot6
+        | SettingsField::ShortcutAssignSlot7
+        | SettingsField::ShortcutAssignSlot8
+        | SettingsField::ShortcutAssignSlot9
+        | SettingsField::ShortcutOpenCandidates
+        | SettingsField::ShortcutNewEditor
+        | SettingsField::ShortcutToggleTabFocus
+        | SettingsField::ShortcutNextDecision
+        | SettingsField::ShortcutEndChat
+        | SettingsField::ShortcutPreviousDecision
+        | SettingsField::ShortcutQuickChat
+        | SettingsField::ShortcutGoBack
+        | SettingsField::ShortcutGoForward
+        | SettingsField::ShortcutGoToLine
+        | SettingsField::ShortcutSearchFiles
+        | SettingsField::ShortcutReviewNextPullRequest
+        | SettingsField::ShortcutReviewPreviousPullRequest => vec!["Ctrl+".into()],
+    }
+}
+
+#[test]
+fn every_settings_field_refusal_is_plain_language_without_toml_keys() {
+    use notifications::Field as Notify;
+
+    let mut settings = AppSettings::default();
+    for &experiment in settings::Experiment::ALL {
+        settings.set_experiment(experiment, true);
+    }
+    settings.set_candidates_enabled(true);
+
+    let mut fields = vec![
+        SettingsField::AppTheme,
+        SettingsField::UiScale,
+        SettingsField::TerminalLineHeight,
+        SettingsField::TerminalPadding,
+        SettingsField::TerminalScrollSize,
+        SettingsField::TerminalScrollSpeed,
+        SettingsField::TerminalScrollOnInput,
+        SettingsField::TerminalClipboardWrite,
+        SettingsField::TerminalCursorStyle,
+        SettingsField::TerminalTheme,
+        SettingsField::TerminalMinimumContrast,
+        SettingsField::WorkStaleAfterDays,
+        SettingsField::CandidatesEnabled,
+        SettingsField::TerminalKeepsShellKeys,
+        SettingsField::TerminalFontSize,
+        SettingsField::TerminalFontFamily,
+        SettingsField::ConfirmMultilinePaste,
+        SettingsField::BrowserSearchUrl,
+        SettingsField::EditorFontFamily,
+        SettingsField::EditorFontSize,
+        SettingsField::TerminalScrollbackMib,
+        SettingsField::ManagedWorktreeDirectory,
+        SettingsField::NotifyMergedWorktrees,
+        SettingsField::DeleteFinishedWorktrees,
+        SettingsField::WorktreeSort,
+        SettingsField::SidebarWorktrees,
+        SettingsField::DefaultWorktreePane,
+        SettingsField::DefaultChannelPane,
+        SettingsField::DefaultColumnFraction,
+        SettingsField::LinkOpenDestination,
+        SettingsField::EditorAutoSave,
+        SettingsField::EditorAutoClose,
+        SettingsField::EditorWrapLines,
+        SettingsField::EditorWrapProse,
+        SettingsField::DiffHideUnchanged,
+        SettingsField::DiffIgnoreWhitespace,
+        SettingsField::ChatEnterSends,
+        SettingsField::ChatExpandToolGroups,
+        SettingsField::ChatContentFraction,
+        SettingsField::ResetComposerStatusBar,
+        SettingsField::DictationModel,
+        SettingsField::DictationSends,
+        SettingsField::PanesSideBySide,
+        SettingsField::ShowStatusBar,
+        SettingsField::AccountUsageDisplay,
+        SettingsField::ContextUsageDisplay,
+        SettingsField::ShowWorktreeChangesIcons,
+        SettingsField::SidebarTitles,
+        SettingsField::ShowMentionedPullRequests,
+        SettingsField::PullRequestCopyFormat,
+        SettingsField::InspectorOpenByDefault,
+        SettingsField::InspectorShowWork,
+        SettingsField::InspectorWidth,
+        SettingsField::RelaunchAgentsOnUpgrade,
+        SettingsField::ResumeSessionsAfterReboot,
+        SettingsField::CreditCagentsInCommits,
+        SettingsField::SendProblemsBack,
+        SettingsField::TrustProjectsInChats,
+        SettingsField::CheckForUpdates,
+        SettingsField::EditorSyntaxTheme,
+        SettingsField::FocusFollowsMouse,
+        SettingsField::LinkOpenGesture,
+        SettingsField::PullRequestOpenTarget,
+    ];
+    for notify in [
+        Notify::Enabled,
+        Notify::Success,
+        Notify::Failure,
+        Notify::Waiting,
+        Notify::WhileFocused,
+        Notify::ReviewRequests,
+        Notify::MessagePreviews,
+    ] {
+        fields.push(SettingsField::Notifications(notify));
+    }
+    for item in settings::ComposerStatusBarItem::ALL {
+        fields.push(SettingsField::ComposerStatusBar(item));
+    }
+    for kind in settings::Confirmation::ALL {
+        fields.push(SettingsField::Confirm(kind));
+    }
+    for provider in agent::Provider::ALL {
+        fields.push(SettingsField::UseProvider(provider));
+    }
+    for &experiment in settings::Experiment::ALL {
+        fields.push(SettingsField::Experiment(experiment));
+    }
+    fields.extend(SettingsField::SHORTCUTS);
+
+    for field in fields {
+        for bad in invalid_inputs_for(field) {
+            let SettingsDecision::Invalid(message) = settings_update(&settings, field, &bad) else {
+                panic!("{field:?} did not refuse {bad:?}");
+            };
+            assert!(
+                !message.is_empty(),
+                "{field:?} produced an empty refusal for {bad:?}"
+            );
+            assert!(
+                !contains_toml_key(&message),
+                "{field:?} refusal for {bad:?} leaked a TOML key: {message:?}"
+            );
+            assert!(
+                !message.starts_with("invalid settings:"),
+                "{field:?} refusal for {bad:?} leaked a raw validator error: {message:?}"
+            );
+        }
+    }
+
+    // `settings_update` trims whitespace before validation, so cover the
+    // blank-spaces `TerminalFontFamily` refusal arm directly as well.
+    let blank_font = AppSettings {
+        terminal_font_family: "   ".into(),
+        ..AppSettings::default()
+    };
+    let blank_refusal = refusal(SettingsField::TerminalFontFamily, &blank_font)
+        .expect("blank terminal font family has a plain-language refusal");
+    assert_eq!(
+        blank_refusal,
+        "Font must be the name of a font, or empty for the system monospace font."
+    );
+    assert!(!contains_toml_key(&blank_refusal));
+}
+
+#[test]
+fn editor_font_size_steps_within_bounds_and_resets_to_follow_terminal() {
+    let settings = AppSettings::default();
+    assert_eq!(settings.editor_font_size, None);
+
+    // Step up from unset (terminal default 14 -> 15).
+    let SettingsDecision::Persist(up) =
+        settings_update(&settings, SettingsField::EditorFontSize, "15")
+    else {
+        panic!("stepping editor font size up must persist");
+    };
+    assert_eq!(up.editor_font_size, Some(15.0));
+
+    // Step down to minimum bound 8 and up to maximum bound 40.
+    let SettingsDecision::Persist(at_min) =
+        settings_update(&up, SettingsField::EditorFontSize, "8")
+    else {
+        panic!("minimum editor font size 8 must persist");
+    };
+    assert_eq!(at_min.editor_font_size, Some(8.0));
+    assert!(matches!(
+        settings_update(&at_min, SettingsField::EditorFontSize, "7"),
+        SettingsDecision::Invalid(_)
+    ));
+
+    let SettingsDecision::Persist(at_max) =
+        settings_update(&at_min, SettingsField::EditorFontSize, "40")
+    else {
+        panic!("maximum editor font size 40 must persist");
+    };
+    assert_eq!(at_max.editor_font_size, Some(40.0));
+    assert!(matches!(
+        settings_update(&at_max, SettingsField::EditorFontSize, "41"),
+        SettingsDecision::Invalid(_)
+    ));
+
+    // Resetting to empty returns to following the terminal.
+    let SettingsDecision::Persist(reset) =
+        settings_update(&at_max, SettingsField::EditorFontSize, "")
+    else {
+        panic!("resetting editor font size to follow terminal must persist");
+    };
+    assert_eq!(reset.editor_font_size, None);
+    assert_eq!(
+        settings_update(&reset, SettingsField::EditorFontSize, ""),
+        SettingsDecision::Unchanged
+    );
 }
 
 #[test]
@@ -608,4 +1043,15 @@ fn long_sidebar_titles_are_chosen_by_name() {
         settings_update(&settings, field, "three_lines"),
         SettingsDecision::Persist(_)
     ));
+}
+
+#[test]
+fn resume_sessions_refusal_uses_chats_and_agents_wording() {
+    let settings = AppSettings::default();
+    assert_eq!(
+        settings_update(&settings, SettingsField::ResumeSessionsAfterReboot, "maybe"),
+        SettingsDecision::Invalid(
+            "Choose whether chats and agents reopen when this computer starts.".to_owned()
+        )
+    );
 }

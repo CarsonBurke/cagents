@@ -564,6 +564,9 @@ fn menu_nodes(menus: Vec<widget::context_menu::OpenMenu>) -> A11yTree {
                 None => Role::MenuItem,
             });
             node.set_label(item.name.as_ref());
+            if let Some(shortcut) = &item.shortcut {
+                node.set_description(format!("Shortcut: {}", KeyChord::from(shortcut).spoken()));
+            }
             if let Some(checked) = item.checked {
                 node.set_toggled(checked.into());
             }
@@ -626,6 +629,13 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
         if *self.escaped {
             return;
         }
+        // A key held on an item chooses once: its repeats neither choose from
+        // the submenu it opened nor go on into a field it opened. The menu
+        // takes the release too, which ends a Space press here.
+        if super::repeats_space_press(event) || super::is_held_activation(event) {
+            shell.capture_event();
+            return;
+        }
         // Escape closes the innermost menu, before anything behind it, such as
         // a message box beside the menu's row, can take the key for its own.
         let restated;
@@ -642,7 +652,7 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
             if *repeat || !self.submenu {
                 // Held down, it closes no more than the menu it was pressed on.
                 *self.escaped = !*repeat;
-                super::note_menu_key(event);
+                super::rest_menu_key(event);
                 shell.capture_event();
                 shell.request_redraw();
                 return;
@@ -729,7 +739,10 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
         self.inner
             .as_overlay_mut()
             .update(event, layout, cursor, renderer, clipboard, shell);
-        if matches!(event, Event::Keyboard(_)) {
+        if let Event::Keyboard(key) = event {
+            if super::is_space(key) && shell.is_event_captured() {
+                super::note_space_press();
+            }
             // A key came before the menu's first frame. Measuring it for that
             // frame captures its own motion, which says nothing of the key.
             if motion.is_layout_invalid() {
@@ -745,7 +758,7 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
             shell.capture_event();
         }
         if shell.is_event_captured() {
-            super::note_menu_key(event);
+            super::rest_menu_key(event);
         }
     }
     fn draw(
@@ -1420,7 +1433,7 @@ mod tests {
         let viewport = Rectangle::with_size(window);
         let anchor = mouse::Cursor::Available(Point::new(20.0, 20.0));
         let mut element = surface(widget::menu::items(
-            &std::collections::HashMap::new(),
+            &crate::interaction::menu_shortcuts([(&["Shift+F2".to_owned()][..], RowAction(0))]),
             vec![
                 Item::Button("Rename…", None, RowAction(0)),
                 Item::ButtonDisabled("Copy path", None, RowAction(1)),
@@ -1518,6 +1531,11 @@ mod tests {
         assert_eq!(named(&nodes, "Context menu").children().len(), 3);
         assert_eq!(named(&nodes, "Rename…").role(), Role::MenuItem);
         assert!(!named(&nodes, "Rename…").is_disabled());
+        assert_eq!(
+            named(&nodes, "Rename…").description(),
+            Some("Shortcut: Shift F2")
+        );
+        assert_eq!(named(&nodes, "Copy path").description(), None);
         assert!(named(&nodes, "Copy path").is_disabled());
         assert_eq!(named(&nodes, "Worktrees").is_expanded(), Some(false));
 

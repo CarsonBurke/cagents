@@ -224,7 +224,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let info = fs_safety::create_directories_beneath(&common, Path::new("info"), 0o777)
             .map_err(|error| ValidationError::Io(error.to_string()))?;
         let deadline = Instant::now() + EXCLUDE_LOCK_GRACE;
-        let mut lock = loop {
+        let lock = loop {
             match GitFileLock::acquire_beneath(&info, OsStr::new("exclude")) {
                 Ok(lock) => break lock,
                 Err(_) if Instant::now() < deadline && !cancellation.is_cancelled() => {
@@ -282,22 +282,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
         bytes.extend_from_slice(&pattern);
         bytes.push(b'\n');
-        lock.file
+        let mut new = lock.replacement().map_err(ValidationError::Io)?;
+        new.file
             .write_all(&bytes)
-            .and_then(|_| lock.file.sync_all())
             .map_err(|error| ValidationError::Io(error.to_string()))?;
-        lock.version = GitFileLock::version(
-            &lock
-                .file
-                .metadata()
-                .map_err(|error| ValidationError::Io(error.to_string()))?,
-        );
-        lock.check().map_err(ValidationError::Io)?;
-        fs_safety::rename_within(&lock.parent, &lock.name, OsStr::new("exclude"))
-            .map_err(|error| ValidationError::Io(error.to_string()))?;
-        lock.active = false;
+        new.publish().map_err(ValidationError::Io)?;
         fs_safety::sync_directory(&lock.parent)
             .map_err(|error| ValidationError::Io(error.to_string()))?;
+        drop(lock);
         let effective = self.run(&check, cancellation)?;
         if !effective.success {
             if effective.exit_code != Some(1) {
@@ -1014,13 +1006,59 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         git(&root, &["init", "-b", "main"]);
-        let refused = || {
-            let refused = RepositoryService::system("git")
+        let resolve = |base: &str| {
+            RepositoryService::system("git").resolve_worktree_request(
+                &WorktreeInput {
+                    repository: root.clone(),
+                    input: "first".into(),
+                    base: base.into(),
+                    managed_directory: String::new(),
+                    destination: String::new(),
+                    operation_id: OperationId::new(),
+                },
+                &CancellationToken::new(),
+            )
+        };
+        let refused = |base: &str| match resolve(base).unwrap_err() {
+            RepositoryError::Validation(refused) => refused,
+            other => panic!("{other}"),
+        };
+        for base in ["", "refs/heads/main", "main"] {
+            assert_eq!(refused(base), ValidationError::NoCommits, "base {base:?}");
+        }
+        git(&root, &["remote", "add", "origin", "/nowhere"]);
+        for base in ["", "refs/heads/main", "main"] {
+            assert_eq!(
+                refused(base),
+                ValidationError::NothingFetched("origin".into()),
+                "the remote may have commits, or be as empty as this repository (base {base:?})"
+            );
+        }
+        assert_eq!(
+            resolve("origin/main").unwrap().base,
+            BaseRevision::remote_ref("refs/remotes/origin/main").unwrap(),
+            "an explicit configured remote base still defers fetching to creation"
+        );
+    }
+
+    #[test]
+    fn a_detached_repository_with_a_commit_reports_missing_local_base() {
+        let Some(_git_fixture) = isolated_git_test(concat!(
+            module_path!(),
+            "::a_detached_repository_with_a_commit_reports_missing_local_base"
+        )) else {
+            return;
+        };
+        let (_directory, root) = fixture();
+        git(&root, &["checkout", "--quiet", "--detach"]);
+        git(&root, &["branch", "-D", "main"]);
+        for base in ["refs/heads/main", "main"] {
+            let err = RepositoryService::system("git")
                 .resolve_worktree_request(
                     &WorktreeInput {
                         repository: root.clone(),
                         input: "first".into(),
-                        base: String::new(),
+                        base: base.into(),
                         managed_directory: String::new(),
                         destination: String::new(),
                         operation_id: OperationId::new(),
@@ -1028,18 +1066,14 @@ mod tests {
                     &CancellationToken::new(),
                 )
                 .unwrap_err();
-            match refused {
-                RepositoryError::Validation(refused) => refused,
-                other => panic!("{other}"),
-            }
-        };
-        assert_eq!(refused(), ValidationError::NoCommits);
-        git(&root, &["remote", "add", "origin", "/nowhere"]);
-        assert_eq!(
-            refused(),
-            ValidationError::NothingFetched("origin".into()),
-            "the remote may have commits, or be as empty as this repository"
-        );
+            assert!(
+                matches!(
+                    err,
+                    RepositoryError::Validation(ValidationError::InvalidBase(_))
+                ),
+                "detached HEAD has a commit, so missing {base:?} is InvalidBase: {err:?}"
+            );
+        }
     }
 
     #[cfg(feature = "ui")]

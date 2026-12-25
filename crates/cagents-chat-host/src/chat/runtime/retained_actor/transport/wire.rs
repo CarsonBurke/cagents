@@ -1,4 +1,5 @@
 use super::*;
+use crate::chat::UnreadPrompts;
 
 impl Drop for Remote {
     fn drop(&mut self) {
@@ -126,6 +127,39 @@ pub(super) struct ReservedInput {
     pub(super) response: crossbeam_channel::Receiver<Result<(), Rejection>>,
 }
 
+/// What the answer to `newest` holds beside the snapshot, for a daemon that
+/// asks: [`Snapshot::unread_prompts`], null where some may be lost and left
+/// out where nothing says.
+const UNREAD_PROMPTS: &str = "unread_prompts";
+
+pub(super) fn newest_answer(mut snapshot: Snapshot) -> Result<Value, String> {
+    let unread = std::mem::take(&mut snapshot.unread_prompts);
+    let mut answer = serde_json::to_value(snapshot).map_err(|error| error.to_string())?;
+    match unread {
+        UnreadPrompts::Unsaid => {}
+        UnreadPrompts::Lost => answer[UNREAD_PROMPTS] = Value::Null,
+        UnreadPrompts::Known(unread) => {
+            answer[UNREAD_PROMPTS] =
+                serde_json::to_value(unread).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(answer)
+}
+
+/// Reads what [`newest_answer`] wrote. A helper that predates the messages
+/// says nothing of them; one that words them otherwise may know of some.
+pub(super) fn read_newest(mut answer: Value) -> Result<Snapshot, String> {
+    let unread = answer
+        .as_object_mut()
+        .and_then(|answer| answer.remove(UNREAD_PROMPTS))
+        .map_or(UnreadPrompts::Unsaid, |unread| {
+            serde_json::from_value(unread).map_or(UnreadPrompts::Lost, UnreadPrompts::Known)
+        });
+    let mut snapshot: Snapshot = reading::read(answer)?;
+    snapshot.unread_prompts = unread;
+    Ok(snapshot)
+}
+
 pub(super) fn close_only_refusal() -> String {
     "This retained actor attachment is close-only; provider input and ownership preservation are refused".into()
 }
@@ -138,12 +172,17 @@ pub(super) fn close_only_method(method: &str) -> bool {
             | "exit_recovery_queue"
             | "recognize_sources"
             | "snapshot"
+            | "newest"
             | "presentation"
             | "presentation_codec"
             | "presentation_binary"
+            | "own_window"
+            | "own_window_codec"
+            | "own_window_binary"
             | "visible"
             | "observe"
             | "readiness"
+            | "mode_wait"
             | "outbox"
             | "outbox_unacked"
             | "ack_loss"
@@ -200,7 +239,7 @@ pub(super) fn validate_pair(
                     .proof
                     .as_ref()
                     .is_none_or(|proof| proof.boot_id != record.boot)
-                || previous.is_some_and(|old| old != record)
+                || previous.is_some_and(|old| !old.same_holder(record))
         })
     {
         return Err("Paired view does not retain the exact original terminal holder".into());
@@ -287,7 +326,7 @@ pub(super) fn verify_replied_peer(control: &UnixStream, record: &Record) -> Resu
 }
 pub(super) fn authorize_reader(proof: &HostSessionProof) -> Result<(), String> {
     let paths = crate::daemon::RuntimePaths::discover().map_err(|error| error.to_string())?;
-    let owner = authority_result(crate::daemon::lease_owner(&paths.lock, proof))?;
+    let owner = lease_result(crate::daemon::lease_owner(&paths.lock, proof))?;
     if owner != std::process::id() {
         return Err("Retained evidence reader does not own the current daemon lease".into());
     }
@@ -310,7 +349,7 @@ pub(super) fn validate_evidence_record(
 pub(super) fn authorize(control: &UnixStream, proof: &HostSessionProof) -> Result<(), String> {
     let credentials = peer(control)?;
     let paths = crate::daemon::RuntimePaths::discover().map_err(|error| error.to_string())?;
-    let owner = authority_result(crate::daemon::lease_owner(&paths.lock, proof))?;
+    let owner = lease_result(crate::daemon::lease_owner(&paths.lock, proof))?;
     if credentials.uid != crate::daemon::current_uid() || credentials.pid != owner {
         return Err("CAGENTS_ACTOR_AUTHORITY_UNCONFIRMED: Retained actor caller does not own the current daemon lease".into());
     }
@@ -666,6 +705,19 @@ pub(super) fn confirm_installed_snapshot_with(
 }
 pub(super) fn authority_result<T, E: std::fmt::Display>(result: Result<T, E>) -> Result<T, String> {
     result.map_err(|error| format!("CAGENTS_ACTOR_AUTHORITY_UNCONFIRMED: {error}"))
+}
+/// [`authority_result`] for a look at who holds the daemon lease. A shortage
+/// of descriptors or memory says nothing about that: the request is refused
+/// all the same, but the caller may ask again.
+pub(super) fn lease_result<T>(
+    result: Result<T, crate::daemon::PlatformError>,
+) -> Result<T, String> {
+    match result {
+        Err(crate::daemon::PlatformError::Io(error)) if crate::descriptor::is_shortage(&error) => {
+            Err(format!("Cannot read the daemon lease right now: {error}"))
+        }
+        result => authority_result(result),
+    }
 }
 pub(super) fn terminal_endpoint_error(error: &str, holder_current: bool) -> bool {
     !holder_current

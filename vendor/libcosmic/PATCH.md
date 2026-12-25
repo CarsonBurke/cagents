@@ -71,6 +71,21 @@ The application regression `disabled_buttons_are_not_focus_stops` in
 directions, locating, disabling a focused button and one kept a stop. Those in
 `icon_button.rs` there cover a disabled button's focus and release.
 
+`Button::tab_stop(false)` passes over a button that can be pressed, for one
+that does what the control beside it does, such as a project's chevron beside
+a heading that folds. `a_chevron_is_a_tab_stop_only_where_its_heading_does_not_fold`
+in `crates/cagents-ui-kit/src/sidebar/tests.rs` covers it.
+
+# A button can say it is the selected one
+
+`Button::selected` only draws a button as selected. `Button::current` also
+sets `selected` on its accessibility node. It is set apart because a toggle is
+drawn the same way and says `toggled` instead, and an option in a list already
+says it is selected. `current_rows_say_they_are_selected` in
+`crates/cagents-ui-kit/src/sidebar/tests.rs` and
+`the_current_tab_says_it_is_selected` in
+`crates/cagents-ui-kit/src/ui_controls/tabs.rs` cover it.
+
 # The settings portal reconnects with a backoff
 
 `desktop_settings` reconnected to the desktop settings portal as soon as both
@@ -261,13 +276,30 @@ A context menu is an overlay, which iced's accessibility tree never reads, and
 its rows are shared widgets with no names of their own (cagents #9687).
 `menu_items` now names each row it makes and `Tree::named` names a custom one;
 `ContextMenu::open_menus` lists the menus open now with their rows' names,
-states and bounds. cagents' menu surface makes its accessibility nodes from it.
+states, key bindings and bounds. cagents' menu surface makes its accessibility
+nodes from it, each item described by its shortcut in words (cagents #4751).
 `ContextMenu::activation` is the message a row sends, for the surface to publish
 when a screen reader chooses that row's node.
 
 `interaction::context_menu::tests::an_open_menu_reads_as_a_menu_of_its_items`
 and `a_reader_chooses_an_item_of_an_open_menu` in `crates/cagents-ui-kit` cover
 it.
+
+# A screen reader can use a text field's own menu
+
+The menu with Cut, Copy, Paste and Select All that `text_input`, `text_editor`
+and `selectable_text` open had no accessibility nodes (cagents #9687). On
+Wayland it is a popup, whose widget now makes them, as a modal menu so that the
+popup holds the reader's focus. Elsewhere it is an overlay over the window,
+which only the widget that opened it can speak for: `text_editor` and
+`selectable_text` add the menu's nodes to their own, and `text_input`, which has
+no nodes, gives them to the widget around it with `TextInput::open_menu_nodes`,
+as cagents' field does. Either menu does what a reader chooses in it.
+
+`a_reader_reads_a_fields_open_menu_and_chooses_from_it` and
+`a_reader_reads_the_open_menu_of_selectable_text_and_copies_from_it` in
+`crates/cagents-ui-kit/src/ui_controls/editable.rs` cover the overlay, and the
+nodes and choices both kinds share. No test opens the popup.
 
 # Applications hear that Tab moved the focus
 
@@ -354,3 +386,40 @@ cut, and Shift+Delete still deletes there.
 
 `shift_delete_and_ctrl_x_cut_the_selection_once_and_nothing_without_one` in
 `crates/cagents-ui-kit/src/ui_controls/editable.rs` covers it.
+
+# Selectable text is a Tab stop only where asked
+
+`SelectableText::focus_stop` passes on to iced's `Text::focus_stop`
+(`vendor/iced-core/README.cagents.md`, "Focus stops"), which is off by default.
+The ring of text focused from the keyboard is drawn 3 px outside it: around the
+text's own bounds it ran through the first and last letters. A scrollable the
+text fills cuts the ring at its edge.
+
+`a_questions_words_are_no_stop_and_are_named_once_clicked` in
+`crates/cagents-ui/src/app/chat_ui/request_keys.rs` covers the default.
+
+# A double click takes one word in a text input
+
+A double click on the outer half of a word's first or last letter put the caret
+on the word's edge, and the selection then reached past that edge to the word
+beside it. `Value::word_at` now asks cosmic-text for the bounds it gives a word
+selection in a text editor, so a field and an editor select the same word (see
+`vendor/cosmic-text/LOCAL_CHANGES.md`). As there, punctuation is no word of its
+own. Moving and deleting by word are unchanged.
+
+`a_double_click_in_a_field_takes_only_the_word_under_it` in
+`crates/cagents-ui-kit/src/ui_controls/editable.rs` covers it.
+
+# Window shortcuts act only without other modifiers
+
+`keyboard_nav` moved the focus on Tab with Alt or Super held, and toggled the
+window's maximized state on F11 with any modifier, so Alt+Tab switched
+workspace and moved the focus too, and a shortcut bound to Shift+F11 or
+Ctrl+F11 also maximized the window. `keyboard_nav::action` now decides each
+press: Tab, Shift+Tab, Escape and F11 act only on their own, and Ctrl+F only
+with Ctrl alone. Ctrl+Tab is left to the application, as before. Caps Lock is
+ignored.
+
+`tab_moves_the_focus_alone_or_with_shift_and_ctrl_tab_only_switches_tabs` and
+`libcosmic_shortcuts_ignore_chords_with_other_modifiers` in
+`crates/cagents-ui-kit/src/tab_history.rs` cover every combination.

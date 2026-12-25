@@ -263,6 +263,14 @@ impl Claude {
                 .map(Some)
             })
             .collect::<Result<Vec<_>, String>>()?;
+        // The latest results are read for first: how the last commands ended
+        // matters most.
+        self.saved_outputs.begin();
+        for (record, message) in records.iter().zip(&messages).rev() {
+            if message.is_some() {
+                self.read_saved_outputs(&record.frame);
+            }
+        }
         let mut step = Step::default();
         let mut marked = None;
         for (index, (record, message)) in records.iter().zip(messages).enumerate() {
@@ -318,8 +326,23 @@ impl Claude {
             && self.recovered_tail_base(carrier).is_none();
         self.retract(&frame["supersedes"], step)?;
         let message = PreparedMessage::prepare(frame, carrier, None, history, &mut HashMap::new())?;
+        // Saved history is read for ahead, latest results first.
+        if !history {
+            self.saved_outputs.begin();
+            self.read_saved_outputs(frame);
+        }
         self.apply_message(message, step, history, fresh_live_carrier);
         Ok(())
+    }
+    /// Reads the outputs `frame`'s results say Claude Code saved, for
+    /// [`Self::apply_message`] to show.
+    pub(super) fn read_saved_outputs(&mut self, frame: &Value) {
+        // A transcript and the wire spell the conversation's ID differently.
+        let session = frame["sessionId"]
+            .as_str()
+            .or_else(|| frame["session_id"].as_str())
+            .or(self.session_id.as_deref());
+        self.saved_outputs.read(frame, session);
     }
     pub(super) fn apply_message(
         &mut self,
@@ -524,7 +547,10 @@ impl Claude {
         // compaction boundary.
         let compaction = context
             && (frame["isCompactSummary"].as_bool() == Some(true)
-                || (!history && child.is_none() && self.compaction_summary_due));
+                || (!history
+                    && child.is_none()
+                    && self.compaction_summary_due
+                    && !from_another(frame)));
         if !history && child.is_none() {
             self.compaction_summary_due = false;
         }
@@ -584,6 +610,12 @@ impl Claude {
                     at: None,
                 }));
             }
+        } else if let VisibleContent::Text(content) = content
+            && !context
+            && role == Role::User
+            && let Some(items) = terminal_command(format!("{id}:0"), &frame["origin"], content)
+        {
+            step.events.extend(items.into_iter().map(Event::Item));
         } else if let VisibleContent::Text(content) = content {
             let local = (!context && role == Role::User)
                 .then(|| local_command_output(content))
@@ -779,6 +811,15 @@ impl Claude {
                                 description.clone_from(reason);
                             }
                             step.events.push(Event::Item(item));
+                            continue;
+                        }
+                        if !context
+                            && !thinking
+                            && role == Role::User
+                            && let Some(items) =
+                                terminal_command(format!("{id}:{index}"), &frame["origin"], text)
+                        {
+                            step.events.extend(items.into_iter().map(Event::Item));
                             continue;
                         }
                         let local = (!context && !thinking && role == Role::User)
@@ -1037,7 +1078,13 @@ impl Claude {
                                     } else {
                                         String::new()
                                     };
-                                    command_content(String::new(), command, String::new(), action)
+                                    // With no directory it would read as still being written.
+                                    command_content(
+                                        String::new(),
+                                        command,
+                                        self.cwd.to_string_lossy().into_owned(),
+                                        action,
+                                    )
                                 }
                                 Some(ToolKind::Changes) => ItemContent::Changes {
                                     changes: Vec::new(),
@@ -1073,7 +1120,10 @@ impl Claude {
                                 ItemContent::Tool { output, .. } => output.clone(),
                                 _ => String::new(),
                             });
-                        let text = content_text(&block["content"]);
+                        let text = self
+                            .saved_outputs
+                            .take(carrier, string(block, "tool_use_id"))
+                            .unwrap_or_else(|| content_text(&block["content"]));
                         let proposed = matches!(
                             &item.content,
                             ItemContent::Tool { name, .. } if name == plan::TOOL

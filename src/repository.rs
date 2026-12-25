@@ -96,6 +96,8 @@ mod complete_inventory;
 mod created_base;
 mod default_branch;
 pub use default_branch::{KEEPING_REFS, is_ref_of_branch};
+pub mod conflict;
+pub use conflict::{Conflict, ConflictSide, IndexVersion, ResolveConflictRequest, ShownConflict};
 mod discard_checkout;
 pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
@@ -139,7 +141,9 @@ use crate::fs_safety;
 use crate::model::{OperationId, WorktreeId};
 #[cfg(all(test, feature = "ui"))]
 use crate::persistence::StateStore;
-pub use cagents_repository::git::{RemoteRecord, ValidatedBranchName, ValidationError};
+pub use cagents_repository::git::{
+    RemoteRecord, ValidatedBranchName, ValidationError, preferred_remote, preferred_remote_name,
+};
 #[doc(hidden)]
 pub use cagents_repository::git_read;
 use serde::{Deserialize, Serialize};
@@ -1480,6 +1484,17 @@ impl OperationKind {
             Self::Revert => "revert",
         }
     }
+
+    /// The short status phrase naming this in-progress operation, such as
+    /// `"Merge in progress"`.
+    pub const fn in_progress(self) -> &'static str {
+        match self {
+            Self::Merge => "Merge in progress",
+            Self::Rebase => "Rebase in progress",
+            Self::CherryPick => "Cherry-pick in progress",
+            Self::Revert => "Revert in progress",
+        }
+    }
 }
 
 /// The operation a worktree is in the middle of, read from the state files
@@ -1799,6 +1814,10 @@ pub enum DiffContent {
         ours: DiffSide,
         theirs: DiffSide,
         worktree: DiffSide,
+        /// What choosing a side takes, read before the sides. `None` when it
+        /// couldn't be read, or from a device that predates it.
+        #[serde(default)]
+        conflict: Option<Box<Conflict>>,
     },
 }
 
@@ -3031,6 +3050,11 @@ pub struct WorktreeHeadLock(GitFileLock);
 impl WorktreeHeadLock {
     pub fn check(&self) -> Result<(), String> {
         self.0.check()
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn file(&self) -> &GitFileLock {
+        &self.0
     }
 
     /// Successful removal already took the containing directory.

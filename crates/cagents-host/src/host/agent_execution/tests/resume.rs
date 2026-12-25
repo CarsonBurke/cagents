@@ -179,7 +179,7 @@ fn resume(host: &SharedHost, handle: String) -> Result<Resumed, String> {
 }
 
 /// The chat each pane in the workspace shows.
-fn panes(host: &SharedHost) -> Vec<chat::Session> {
+pub(super) fn panes(host: &SharedHost) -> Vec<chat::Session> {
     registry(host)
         .unwrap()
         .lock()
@@ -1765,7 +1765,7 @@ exit 3
     let attach =
         crate::host::chat::process(&host, 7, ClientRequest::ChatAttach { session }).unwrap_err();
     assert!(
-        attach.message.contains("ownership is changing"),
+        attach.message.starts_with(crate::chat::OWNERSHIP_CHANGING),
         "{attach:?}"
     );
     // Hold the fake provider past the old synchronous settling budget. The
@@ -1946,7 +1946,7 @@ while IFS= read -r frame; do :; done
         let attach = crate::host::chat::process(&host, 7, ClientRequest::ChatAttach { session })
             .unwrap_err();
         assert!(
-            attach.message.contains("ownership is changing"),
+            attach.message.starts_with(crate::chat::OWNERSHIP_CHANGING),
             "{attach:?}"
         );
         None

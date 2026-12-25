@@ -71,11 +71,9 @@ pub(super) struct State {
     wait_started: bool,
     /// Hand-overs this window asked for that the model doesn't show yet.
     requested: HashMap<BrowserId, BrowserControl>,
-    /// Agent panes whose take-over failed. Pressing in one again no longer
-    /// asks, so a refusal that lasts doesn't repeat with every key; its
-    /// button still does. Cleared when the pane's control changes.
-    #[cfg(target_os = "linux")]
-    refused: HashSet<BrowserId>,
+    /// When the person's last try at taking over each page that is still its
+    /// agent's failed.
+    refused: HashMap<BrowserId, Instant>,
     /// The notices under a browser pane's toolbar, oldest first, while any
     /// show: at most that the person took the page over, and one other.
     #[cfg(target_os = "linux")]
@@ -167,13 +165,6 @@ impl State {
         self.through = None;
     }
 
-    /// The window connected to the daemon again: a take-over it refused
-    /// before may be granted now.
-    pub(super) fn reconnected(&mut self) {
-        #[cfg(target_os = "linux")]
-        self.refused.clear();
-    }
-
     /// The state of a window whose workspace is saved at `database`, with
     /// the owners an earlier run recorded beside it.
     #[cfg(target_os = "linux")]
@@ -229,6 +220,10 @@ impl State {
 /// window answers first.
 #[cfg(target_os = "linux")]
 pub(super) const OWNERS_OVERDUE: Duration = Duration::from_secs(5);
+
+/// How long after a take-over failed input in the page asks again, so a full
+/// disk isn't asked at every key.
+const TAKE_OVER_PAUSE: Duration = Duration::from_secs(1);
 
 /// Points `session` at the blank page, with no history, and answers the
 /// address it had.
@@ -944,17 +939,21 @@ impl Cagents {
                         && agent.control != BrowserControl::Ended
                 })
             });
-            #[cfg(target_os = "linux")]
-            let seen = &self.browser_agents.seen;
-            #[cfg(target_os = "linux")]
-            self.browser_agents.refused.retain(|browser| {
-                let control = |list: &[BrowserAgent]| {
-                    list.iter()
-                        .find(|agent| agent.browser == *browser)
-                        .map(|agent| agent.control)
-                };
-                control(&agents).is_some() && control(&agents) == control(seen)
-            });
+            let settled: Vec<BrowserId> = self
+                .browser_agents
+                .refused
+                .keys()
+                .copied()
+                .filter(|browser| {
+                    !agents.iter().any(|agent| {
+                        agent.browser == *browser && agent.control == BrowserControl::Agent
+                    })
+                })
+                .collect();
+            for browser in settled {
+                self.browser_agents.refused.remove(&browser);
+                self.resolve_notice(NoticeKey::BrowserTakeOver(browser));
+            }
             #[cfg(target_os = "linux")]
             self.remember_agents_browsers(&agents);
             #[cfg(target_os = "linux")]
@@ -1151,19 +1150,29 @@ impl Cagents {
 
     /// The message the person's first press or key in agent pane `card`
     /// sends, while the agent controls it: it takes the page over, and the
-    /// input still reaches the page.
+    /// input still reaches the page. If that fails, the next one asks again:
+    /// see [`Self::browser_holds_input`].
     #[cfg(target_os = "linux")]
     pub(super) fn browser_take_over_on_input(&self, card: CardId) -> Option<Message> {
         let agent = self.card_browser_agent(card)?;
         (agent.control == BrowserControl::Agent
             && !self.workspace_write_held()
-            && !self.browser_agents.requested.contains_key(&agent.browser)
-            && !self.browser_agents.refused.contains(&agent.browser))
+            && !self.browser_agents.requested.contains_key(&agent.browser))
         .then_some(Message::BrowserAgent(Action::SetControl {
             browser: agent.browser,
             control: BrowserControl::Person,
             pressed: true,
         }))
+    }
+
+    /// Whether what the person presses and types in agent pane `card` is kept
+    /// from the page: taking it over failed, and it is still the agent's.
+    #[cfg(target_os = "linux")]
+    pub(super) fn browser_holds_input(&self, card: CardId) -> bool {
+        self.card_browser_agent(card).is_some_and(|agent| {
+            agent.control == BrowserControl::Agent
+                && self.browser_agents.refused.contains_key(&agent.browser)
+        })
     }
 
     /// Input in an agent-controlled page needs the same hand-over as its button.
@@ -1254,6 +1263,15 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                if pressed
+                    && self
+                        .browser_agents
+                        .refused
+                        .get(&browser)
+                        .is_some_and(|refused| refused.elapsed() < TAKE_OVER_PAUSE)
+                {
+                    return Task::none();
+                }
                 if self.refuse_workspace_write() {
                     return Task::none();
                 }
@@ -1273,6 +1291,18 @@ impl Cagents {
                 pressed,
                 result,
             } => {
+                // The daemon may save a hand-over and then fail to read the
+                // pane back. What the model shows happened didn't fail.
+                let result = match result {
+                    Err(_)
+                        if self
+                            .browser_agent(browser)
+                            .is_some_and(|agent| agent.control == control) =>
+                    {
+                        Ok(())
+                    }
+                    result => result,
+                };
                 // Granted: the model already shows it, or its edge will.
                 if result.is_ok()
                     && self.browser_agent(browser).is_none_or(|agent| {
@@ -1299,21 +1329,21 @@ impl Cagents {
                     if self.browser_agents.requested.get(&browser) == Some(&control) {
                         self.browser_agents.requested.remove(&browser);
                     }
-                    #[cfg(target_os = "linux")]
-                    if control == BrowserControl::Person {
-                        self.browser_agents.refused.insert(browser);
-                    }
                     tracing::warn!(%browser, ?control, message = %failure.message, details = failure.details, "an agent browser pane's hand-over failed");
-                    self.status = Some(
-                        TransientNotice::error(
-                            Raised::Asked,
-                            match control {
-                                BrowserControl::Person => "Couldn't take over this page",
-                                _ => "Couldn't return this page",
-                            },
-                        )
-                        .with_details(failure.cause()),
-                    );
+                    let notice = match control {
+                        BrowserControl::Person => {
+                            if self
+                                .browser_agent(browser)
+                                .is_some_and(|agent| agent.control == BrowserControl::Agent)
+                            {
+                                self.browser_agents.refused.insert(browser, Instant::now());
+                            }
+                            TransientNotice::error(Raised::Asked, "Couldn't take over this page")
+                                .with_key(NoticeKey::BrowserTakeOver(browser))
+                        }
+                        _ => TransientNotice::error(Raised::Asked, "Couldn't return this page"),
+                    };
+                    self.status = Some(notice.with_details(failure.cause()));
                 }
                 Task::none()
             }

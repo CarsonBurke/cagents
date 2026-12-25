@@ -1579,17 +1579,20 @@ fn staged_update_always_uses_the_candidate_worker() {
         "new"
     );
     // Preserve no-op refusal once both window and daemon are already served.
-    for (owner, proof) in [(None, None), (Some(&new), Some(&proof))] {
-        assert!(
-            installed_candidate_version(
-                &new,
-                &new.version_root,
-                owner,
-                crate::terminal_ipc::PROTOCOL_VERSION,
-                proof
-            )
-            .is_err()
-        );
+    for (owner, proof, refusal) in [
+        (None, None, "background service isn't running"),
+        (Some(&new), Some(&proof), "already running"),
+    ] {
+        let error = installed_candidate_version(
+            &new,
+            &new.version_root,
+            owner,
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            proof,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(refusal), "{error}");
     }
     let error = installed_candidate_version(&new, &new.version_root, Some(&old), 127, Some(&proof))
         .unwrap_err()

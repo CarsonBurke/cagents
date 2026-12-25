@@ -456,6 +456,7 @@ print(read(struct.unpack('<I',read(4))[0]).decode())
         run: None,
         command: Command::Refresh,
         decline_only: false,
+        by_agent: false,
     })
     .unwrap();
     let input = crate::chat::runtime::retained_actor::journal::InputIdentity {
@@ -496,6 +497,7 @@ print(read(struct.unpack('<I',read(4))[0]).decode())
             valid_after.text,
             crate::chat::runtime::CourierEntry::Prompt,
             Some(evidence),
+            Vec::new(),
             TIMEOUT,
         )
         .unwrap();

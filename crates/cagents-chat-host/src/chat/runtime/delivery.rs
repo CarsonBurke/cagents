@@ -2,8 +2,8 @@
 //! Record each key before admitting work, then save the acknowledgement before
 //! returning it to the sender. A crash can leave a reservation without an
 //! acknowledgement. That key can never prove that its work was refused.
-//! If the file is unavailable, the daemon can still remember keys in memory
-//! until it can open the file again.
+//! Daemons over the same data share the file. If it is unavailable, the daemon
+//! can still remember keys in memory until it can open the file again.
 //!
 //! The file forgets old keys to stay small. The daemon that settled a key
 //! remembers it for as long as it runs, so a message that is late, or asked
@@ -21,15 +21,20 @@ use crate::{
     instance::OwnedLock,
     model::TerminalId,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
     collections::{HashMap, hash_map::Entry},
-    path::{Path, PathBuf},
+    io,
+    path::Path,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
 type Outcome = Result<(), Rejection>;
+type Connect = fn(&Path) -> Result<Connection, String>;
+/// Opens the database at a path as given, once one that is damaged was replaced
+/// by what can still be read of it.
+type OpenOrRepair = fn(&Path, Connect) -> Result<Connection, String>;
 pub(crate) type Reply = crossbeam_channel::Receiver<Outcome>;
 
 const KEPT_PER_CHAT: i64 = 64;
@@ -151,12 +156,12 @@ impl Drop for Unanswered {
 }
 
 impl Deliveries {
-    pub fn open() -> Result<Self, String> {
-        Self::at(&ledger_path()?)
-    }
+    pub const FILE_NAME: &str = "chat-deliveries.sqlite3";
 
-    fn at(path: &Path) -> Result<Self, String> {
-        Ledger::at(path).map(Self::new)
+    /// Opens the ledger at `path`, by `open_or_repair` where no other daemon
+    /// uses it.
+    pub fn open(path: &Path, open_or_repair: OpenOrRepair) -> Result<Self, String> {
+        Ledger::at(path, open_or_repair).map(Self::new)
     }
 
     pub fn in_memory() -> Result<Self, String> {
@@ -172,14 +177,16 @@ impl Deliveries {
         }
     }
 
-    pub fn restore_persistence(&self) -> Result<(), String> {
-        self.restore_at(&ledger_path()?)
-    }
-
-    fn restore_at(&self, path: &Path) -> Result<(), String> {
+    /// Goes on in the ledger at `path`, opened as by [`Self::open`], with what
+    /// was only in memory until now.
+    pub fn restore_persistence(
+        &self,
+        path: &Path,
+        open_or_repair: OpenOrRepair,
+    ) -> Result<(), String> {
         // Opening a file that is still unavailable must leave the fallback
         // free to serve sends. Only the final copy and switch need its guard.
-        let mut disk = Ledger::at(path)?;
+        let mut disk = Ledger::at(path, open_or_repair)?;
         let mut current = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
         disk.import(&current).map_err(|error| error.to_string())?;
         *current = disk;
@@ -446,11 +453,6 @@ impl Deliveries {
     }
 }
 
-fn ledger_path() -> Result<PathBuf, String> {
-    let dirs = crate::instance::project_dirs().ok_or("the data directory is unavailable")?;
-    Ok(dirs.data_dir().join("chat-deliveries.sqlite3"))
-}
-
 fn initialize(db: &Connection) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
     tx.execute_batch(
@@ -476,6 +478,65 @@ fn stored_outcome(error: Option<String>) -> Outcome {
     error.map_or(Ok(()), |error| Err(Rejection::Unacknowledged(error)))
 }
 
+/// Opens the ledger, which another daemon may have open.
+fn connect(path: &Path) -> Result<Connection, String> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        crate::secure_file::migrate_existing_private_file(Path::new(&sidecar))
+            .map_err(|error| error.to_string())?;
+    }
+    drop(crate::secure_file::open_private_append_file(path).map_err(|error| error.to_string())?);
+    let db = Connection::open_with_flags(
+        crate::secure_file::sqlite_path(path),
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| error.to_string())?;
+    // Only another daemon's write is waited for, which syncs nothing.
+    db.busy_timeout(Duration::from_secs(1))
+        .map_err(|error| error.to_string())?;
+    let version: u32 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if version > SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported message delivery ledger schema {version}"
+        ));
+    }
+    let mode: String = db
+        .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(format!(
+            "message delivery ledger requires WAL, found {mode}"
+        ));
+    }
+    // WAL with NORMAL survives a daemon crash without forcing a disk sync for
+    // every send. A power cut can take the last keys, and a key an earlier
+    // daemon was given and nothing here knows is answered as unknown.
+    db.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(|error| error.to_string())?;
+    if version < SCHEMA_VERSION {
+        initialize(&db).map_err(|error| error.to_string())?;
+    }
+    Ok(db)
+}
+
+/// Opens the ledger, and settles the reservations the previous daemon left:
+/// none of them received a durable final acknowledgement. That reads every
+/// row, so damage shows here.
+fn connect_as_owner(path: &Path) -> Result<Connection, String> {
+    let db = connect(path)?;
+    db.execute(
+        "UPDATE chat_deliveries SET settled=1, error=?1 WHERE settled=0",
+        [LOST_DELIVERY_OUTCOME],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(db)
+}
+
 enum Reservation {
     New,
     Known(Outcome),
@@ -483,69 +544,29 @@ enum Reservation {
 }
 
 impl Ledger {
-    fn at(path: &Path) -> Result<Self, String> {
+    fn at(path: &Path, open_or_repair: OpenOrRepair) -> Result<Self, String> {
         crate::secure_file::prepare_private_directory(path.parent().expect("ledger directory"))
             .map_err(|error| error.to_string())?;
         // Daemons with distinct runtime directories can share this data
-        // directory. Only the lock owner may touch the database or its WAL.
-        let lock = crate::instance::owned_lock(
+        // directory, and then the file. Only the lock owner may replace it, or
+        // settle what it finds unsettled, which may be another's.
+        let lock = match crate::instance::owned_lock(
             &path.with_extension("lock"),
             libc::LOCK_EX | libc::LOCK_NB,
-        )
-        .map_err(|error| error.to_string())?;
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let mut sidecar = path.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            crate::secure_file::migrate_existing_private_file(Path::new(&sidecar))
-                .map_err(|error| error.to_string())?;
-        }
-        drop(
-            crate::secure_file::open_private_append_file(path)
-                .map_err(|error| error.to_string())?,
-        );
-        let db = Connection::open_with_flags(
-            crate::secure_file::sqlite_path(path),
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|error| error.to_string())?;
-        db.busy_timeout(Duration::ZERO)
-            .map_err(|error| error.to_string())?;
-        let version: u32 = db
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|error| error.to_string())?;
-        if version > SCHEMA_VERSION {
-            return Err(format!(
-                "unsupported message delivery ledger schema {version}"
-            ));
-        }
-        let mode: String = db
-            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
-            .map_err(|error| error.to_string())?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            return Err(format!(
-                "message delivery ledger requires WAL, found {mode}"
-            ));
-        }
-        // WAL with NORMAL survives a daemon crash without forcing a disk
-        // sync for every send. Clients keep delivery keys only in memory.
-        db.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(|error| error.to_string())?;
-        if version < SCHEMA_VERSION {
-            initialize(&db).map_err(|error| error.to_string())?;
-        }
-        // Reservations left by the previous daemon did not receive a
-        // durable final acknowledgement.
-        db.execute(
-            "UPDATE chat_deliveries SET settled=1, error=?1 WHERE settled=0",
-            [LOST_DELIVERY_OUTCOME],
-        )
-        .map_err(|error| error.to_string())?;
-        Ok(Self {
-            db,
-            _lock: Some(lock),
-        })
+        ) {
+            Ok(lock) => Some(lock),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                tracing::info!("another daemon uses this message delivery ledger too");
+                None
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let db = if lock.is_some() {
+            open_or_repair(path, connect_as_owner)?
+        } else {
+            connect(path)?
+        };
+        Ok(Self { db, _lock: lock })
     }
 
     fn import(&mut self, fallback: &Self) -> rusqlite::Result<()> {
@@ -596,25 +617,37 @@ impl Ledger {
 
     fn reserve(&mut self, key: Key, retry: bool) -> rusqlite::Result<Reservation> {
         let (chat, delivery) = key.sql();
-        if let Some((settled, error)) = self
-            .db
-            .query_row(
+        let known = |db: &Connection| {
+            db.query_row(
                 "SELECT settled, error FROM chat_deliveries WHERE chat=?1 AND key=?2",
                 params![chat, delivery],
                 |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
             )
-            .optional()?
-        {
-            let result = match (settled, error) {
-                (true, error) => stored_outcome(error),
-                (false, _) if retry => return Ok(Reservation::New),
-                // A reservation outlives a failed attempt to write its outcome.
-                (false, _) => Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into())),
-            };
-            return Ok(Reservation::Known(result));
+            .optional()
+            .map(|row| {
+                row.map(|(settled, error)| match (settled, error) {
+                    (true, error) => Reservation::Known(stored_outcome(error)),
+                    (false, _) if retry => Reservation::New,
+                    // A reservation outlives a failed attempt to write its outcome.
+                    (false, _) => Reservation::Known(Err(Rejection::Unacknowledged(
+                        LOST_DELIVERY_OUTCOME.into(),
+                    ))),
+                })
+            })
+        };
+        // A known key is answered even while the file can't be written.
+        if let Some(known) = known(&self.db)? {
+            return Ok(known);
         }
 
-        let transaction = self.db.transaction()?;
+        // Reads what it goes by after any write of another daemon, which may
+        // have been given this very key meanwhile.
+        let transaction = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(known) = known(&transaction)? {
+            return Ok(known);
+        }
         let in_chat: i64 = transaction.query_row(
             "SELECT count(*) FROM chat_deliveries WHERE chat=?1",
             [&chat],
@@ -714,6 +747,14 @@ mod tests {
     use std::cell::Cell;
 
     const WAIT: Duration = Duration::from_millis(20);
+
+    fn as_is(path: &Path, connect: Connect) -> Result<Connection, String> {
+        connect(path)
+    }
+
+    fn open(path: &Path) -> Result<Deliveries, String> {
+        Deliveries::open(path, as_is)
+    }
 
     fn unknown() -> Rejection {
         Rejection::Unacknowledged("not confirmed".into())
@@ -972,7 +1013,7 @@ mod tests {
         let taken = DeliveryKey::new_v4();
         let unanswered = DeliveryKey::new_v4();
         {
-            let deliveries = Arc::new(Deliveries::at(&path).unwrap());
+            let deliveries = Arc::new(open(&path).unwrap());
             let (acknowledge, admit) = admitted();
             acknowledge.send(Ok(())).unwrap();
             assert_eq!(
@@ -986,7 +1027,7 @@ mod tests {
                     .is_err()
             );
         }
-        let deliveries = Deliveries::at(&path).unwrap();
+        let deliveries = open(&path).unwrap();
         assert_eq!(deliveries.became(taken, false), Became::Taken);
         assert_eq!(deliveries.became(unanswered, false), Became::Unknown);
         assert_eq!(
@@ -1097,7 +1138,7 @@ mod tests {
     fn restoration_preserves_disk_history_and_deliveries_made_in_memory() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("deliveries.sqlite3");
-        let disk = Arc::new(Deliveries::at(&path).unwrap());
+        let disk = Arc::new(open(&path).unwrap());
         let chat = TerminalId::new();
         let on_disk = DeliveryKey::new_v4();
         let in_memory = DeliveryKey::new_v4();
@@ -1107,9 +1148,11 @@ mod tests {
         assert_eq!(disk.deliver(chat, on_disk, WAIT, unknown, admit), Ok(()));
 
         let fallback = Arc::new(Deliveries::in_memory().unwrap());
+        let unusable = directory.path().join("unusable");
+        std::fs::create_dir(&unusable).unwrap();
         assert!(
-            fallback.restore_at(&path).is_err(),
-            "the disk ledger is busy"
+            fallback.restore_persistence(&unusable, as_is).is_err(),
+            "a directory is no ledger"
         );
         let (acknowledge, admit) = admitted();
         acknowledge.send(Ok(())).unwrap();
@@ -1123,7 +1166,7 @@ mod tests {
             Err(unknown()),
         );
         drop(disk);
-        fallback.restore_at(&path).unwrap();
+        fallback.restore_persistence(&path, as_is).unwrap();
         let do_not_send = || panic!("the delivery already reached the provider");
         assert_eq!(
             fallback.deliver(chat, in_flight, Duration::ZERO, unknown, do_not_send),
@@ -1136,7 +1179,7 @@ mod tests {
         );
         drop(fallback);
 
-        let reopened = Arc::new(Deliveries::at(&path).unwrap());
+        let reopened = Arc::new(open(&path).unwrap());
         for key in [on_disk, in_memory, in_flight] {
             assert_eq!(
                 reopened.deliver(chat, key, WAIT, unknown, do_not_send),
@@ -1149,7 +1192,7 @@ mod tests {
     fn a_late_fallback_refusal_cannot_erase_an_earlier_disk_receipt() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("deliveries.sqlite3");
-        let disk = Arc::new(Deliveries::at(&path).unwrap());
+        let disk = Arc::new(open(&path).unwrap());
         let chat = TerminalId::new();
         let key = DeliveryKey::new_v4();
         let (acknowledge, admit) = admitted();
@@ -1163,7 +1206,7 @@ mod tests {
             fallback.deliver(chat, key, Duration::ZERO, unknown, admit),
             Err(unknown()),
         );
-        fallback.restore_at(&path).unwrap();
+        fallback.restore_persistence(&path, as_is).unwrap();
         late.send(Err(Rejection::Refused("busy".into()))).unwrap();
         assert_eq!(
             fallback.deliver(chat, key, WAIT, unknown, || panic!("disk receipt was lost")),
@@ -1175,7 +1218,7 @@ mod tests {
     fn disk_ledger_uses_versioned_schema_and_wal_with_normal_sync() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("deliveries.sqlite3");
-        let deliveries = Arc::new(Deliveries::at(&path).unwrap());
+        let deliveries = Arc::new(open(&path).unwrap());
         {
             let ledger = deliveries.ledger.lock().unwrap();
             let db = &ledger.db;
@@ -1193,12 +1236,95 @@ mod tests {
                 .unwrap();
         }
         drop(deliveries);
-        assert!(Deliveries::at(&path).is_err());
+        assert!(open(&path).is_err());
         let db = Connection::open(&path).unwrap();
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION + 1);
+    }
+
+    /// A second daemon over the same data, as while the one before it is still
+    /// going, knows what was sent and saves what it sends.
+    #[test]
+    fn daemons_over_the_same_data_share_the_ledger() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deliveries.sqlite3");
+        let chat = TerminalId::new();
+        let [taken, sending, later] = std::array::from_fn(|_| DeliveryKey::new_v4());
+        let do_not_send = || panic!("the other daemon sent it");
+        let accepted = || {
+            let (acknowledge, admit) = admitted();
+            acknowledge.send(Ok(())).unwrap();
+            admit
+        };
+        let first = Arc::new(open(&path).unwrap());
+        assert_eq!(
+            first.deliver(chat, taken, WAIT, unknown, accepted()),
+            Ok(())
+        );
+        let (refuse, admit) = admitted();
+        assert_eq!(
+            first.deliver(chat, sending, WAIT, unknown, admit),
+            Err(unknown())
+        );
+
+        fn repair(_: &Path, _: Connect) -> Result<Connection, String> {
+            panic!("another daemon has the file open")
+        }
+        let second = Arc::new(Deliveries::open(&path, repair).unwrap());
+        assert_eq!(
+            second.deliver(chat, taken, WAIT, unknown, do_not_send),
+            Ok(())
+        );
+        assert_eq!(
+            second.deliver(chat, sending, WAIT, unknown, do_not_send),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into()))
+        );
+        assert_eq!(
+            second.deliver(chat, later, WAIT, unknown, accepted()),
+            Ok(())
+        );
+
+        // It settled nothing of the first one's, so what was refused there can
+        // be sent again.
+        refuse.send(Err(Rejection::Refused("busy".into()))).unwrap();
+        assert_eq!(
+            first.deliver(chat, sending, WAIT, unknown, accepted()),
+            Ok(())
+        );
+        drop((first, second));
+        let next = Arc::new(open(&path).unwrap());
+        for key in [taken, sending, later] {
+            assert_eq!(next.deliver(chat, key, WAIT, unknown, do_not_send), Ok(()));
+        }
+    }
+
+    /// Told that it wasn't sent, a window would send it a second time.
+    #[test]
+    fn a_key_another_daemon_reserves_meanwhile_is_not_called_unsent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deliveries.sqlite3");
+        let (chat, key) = (TerminalId::new(), DeliveryKey::new_v4());
+        let deliveries = Arc::new(open(&path).unwrap());
+        let other = connect(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        other
+            .execute(
+                "INSERT INTO chat_deliveries(chat, key, settled) VALUES (?1, ?2, 0)",
+                params![chat.to_string(), key.to_string()],
+            )
+            .unwrap();
+        // It isn't there yet when this daemon first looks.
+        let committed = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        assert_eq!(
+            deliveries.deliver(chat, key, WAIT, unknown, || panic!("the other sent it")),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into()))
+        );
+        committed.join().unwrap();
     }
 
     #[test]
@@ -1210,11 +1336,7 @@ mod tests {
         let pending = DeliveryKey::new_v4();
         let refused = DeliveryKey::new_v4();
         {
-            let deliveries = Arc::new(Deliveries::at(&path).unwrap());
-            assert!(
-                Deliveries::at(&path).is_err(),
-                "only the owner may settle reservations"
-            );
+            let deliveries = Arc::new(open(&path).unwrap());
             let (acknowledge, admit) = admitted();
             acknowledge.send(Ok(())).unwrap();
             assert_eq!(
@@ -1232,7 +1354,7 @@ mod tests {
                 Err(Rejection::Refused("busy".into()))
             );
         }
-        let deliveries = Arc::new(Deliveries::at(&path).unwrap());
+        let deliveries = Arc::new(open(&path).unwrap());
         let do_not_send = || panic!("an earlier send may have reached the provider");
         assert_eq!(
             deliveries.deliver(chat, accepted, WAIT, unknown, do_not_send),

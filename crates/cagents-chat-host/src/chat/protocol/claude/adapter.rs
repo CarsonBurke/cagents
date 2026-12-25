@@ -9,6 +9,13 @@ impl Adapter for Claude {
         }
     }
 
+    fn restrict(&mut self, limits: &serde_json::Map<String, Value>) {
+        if let Some(prepared) = &self.prepared_identity {
+            self.restore_settings = prepared.settings.restricted(limits).controls();
+        }
+        self.limits.clone_from(limits);
+    }
+
     fn approval_line(&self, request: &Request) -> Option<chat::ApprovalLine> {
         if request.kind != chat::RequestKind::Approval {
             return None;
@@ -75,19 +82,29 @@ impl Adapter for Claude {
     }
     fn stopped_continuity(&self) -> super::super::StoppedContinuity {
         // A failed restart may have confirmed its session on another frame.
-        // Keep the last complete overlay for a retry if only part was applied.
+        // Keep the last complete overlay for a retry if only part was applied,
+        // with the mode the person chose since, if Claude took one.
+        let prepared = self
+            .prepared_identity
+            .as_ref()
+            .map(|prepared| &prepared.settings);
         let settings = if self.ready {
-            &self.settings
+            self.settings
+                .without(&self.limits, prepared, &self.added_rules)
         } else {
-            let Some(prepared) = self.prepared_identity.as_ref() else {
+            let Some(prepared) = prepared else {
                 return super::super::StoppedContinuity::None;
             };
-            &prepared.settings
+            let mut settings = prepared.clone();
+            if let Some(mode) = &self.settings.permission_mode {
+                settings.permission_mode = Some(mode.clone());
+            }
+            settings
         };
         if settings.is_empty() {
             super::super::StoppedContinuity::None
         } else {
-            super::super::StoppedContinuity::Claude(settings.clone())
+            super::super::StoppedContinuity::Claude(settings)
         }
     }
     fn outcome_pending(&self) -> bool {
@@ -97,9 +114,29 @@ impl Adapter for Claude {
         !self.controls.is_empty()
     }
     fn mode_pending(&self) -> bool {
-        self.controls
-            .values()
-            .any(|request| request["subtype"] == "set_permission_mode")
+        self.bypass_awaited
+            || self
+                .controls
+                .values()
+                .any(|request| request["subtype"] == "set_permission_mode")
+    }
+    fn mode_wait(&self) -> Option<String> {
+        (!self.activity.is_busy() && self.restart_holders() > 0)
+            .then(|| self.restart_wait())
+            .flatten()
+            .map(|wait| format!("{wait}. Ask Claude to stop that work or choose another mode"))
+    }
+    fn take_restart(&mut self) -> Option<Result<super::super::ProviderRestart, String>> {
+        if !self.bypass_awaited || !self.ready_to_restart(Instant::now()) {
+            return None;
+        }
+        self.bypass_awaited = false;
+        let restarted = self.restarted();
+        if restarted.is_err() {
+            // Nothing takes them on, so they wait for the reader.
+            self.held_for_restart = false;
+        }
+        Some(restarted)
     }
     fn outcome_deadline(&self) -> Option<Instant> {
         self.deferred_attention
@@ -107,11 +144,25 @@ impl Adapter for Claude {
             .map(|ended| ended.deadline)
             .chain(self.idle_result_deadline())
             .chain(self.stranded_deadline())
+            .chain(self.send_now_deadline())
+            .chain(self.restart_deadline())
             .min()
     }
     fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
         if let Some(step) = self.expire_stranded_agent(now) {
             return Some(step);
+        }
+        if let Some(step) = self.expire_send_now(now) {
+            return Some(step);
+        }
+        if self.bypass_awaited && self.change_given_up_at().is_some_and(|at| at <= now) {
+            let mut step = Step::default();
+            self.retire_permission_requests(&mut step);
+            return Some(step);
+        }
+        if self.background_reported.is_some_and(|at| at <= now) {
+            // The restart goes ahead from here.
+            self.background_reported = None;
         }
         if self.idle_result_deadline().is_some_and(|at| at <= now) {
             self.idle_result = None;
@@ -209,6 +260,10 @@ impl Adapter for Claude {
         if self.activity.is_busy() {
             return None;
         }
+        // The title can wait for the page someone asked for.
+        if let Some(rest) = self.history_rest.wake() {
+            return Some(rest);
+        }
         let title = self
             .titles
             .as_ref()
@@ -251,6 +306,9 @@ impl Adapter for Claude {
         if self.activity.is_busy() {
             return None;
         }
+        if self.history_rest.wake().is_some() {
+            return self.earlier_page_read();
+        }
         let title = self.session_id.as_ref().and_then(|id| {
             self.titles
                 .as_mut()?
@@ -275,9 +333,8 @@ impl Adapter for Claude {
         let mut step = if self.history_only {
             Step::default()
         } else {
-            self.control(
-                json!({"subtype":"initialize", "forwardSubagentText":true, "supportedDialogKinds":[], "promptSuggestions":true}),
-            ).map_err(super::super::SetupError::Invalid)?
+            self.handshake()
+                .map_err(super::super::SetupError::Invalid)?
         };
         if let Some(error) = self.history_error.take() {
             step.events.push(Event::Item(history_notice(
@@ -383,6 +440,10 @@ impl Adapter for Claude {
                     description,
                     status: history.agent_status.get(&parent).copied(),
                 });
+                // Shares what the page it opens beside may read.
+                for frame in frames.iter().rev() {
+                    self.read_saved_outputs(frame);
+                }
                 for mut frame in frames {
                     frame["parent_tool_use_id"] = json!(parent);
                     self.observe_nested(&frame);
@@ -508,7 +569,11 @@ impl Adapter for Claude {
                 has_earlier: history.offset > 0,
             });
             step.events.extend(children);
-            step.events.extend(plan.map(|steps| Event::Plan { steps }));
+            // The indexed end can lack tasks the plan began with.
+            step.events.extend(
+                plan.filter(|_| history.ending.is_none())
+                    .map(|steps| Event::Plan { steps }),
+            );
             self.history = Some(history);
         }
         if self.history_only {
@@ -588,7 +653,9 @@ impl Adapter for Claude {
                 let resumes = !text.trim_start().starts_with('/');
                 let waiting = self.queued.len();
                 let mut step = self.send_prompt(text, attachments, mode)?;
-                if resumes {
+                if resumes && self.restart_takes_queue() {
+                    self.leave_held_to_restart(&mut step);
+                } else if resumes {
                     let written = step.writes.len();
                     let listed = self.queued.len() > waiting;
                     self.release_held(&mut step);
@@ -600,6 +667,9 @@ impl Adapter for Claude {
                             step.events.push(self.queue_listing());
                         }
                     }
+                }
+                if mode == PromptMode::Queue {
+                    self.queue_for_restart(&mut step)?;
                 }
                 Ok(step)
             }
@@ -703,7 +773,19 @@ impl Adapter for Claude {
                 if !MODES.contains(&mode.as_str()) {
                     return Err("Unsupported Claude permission mode".into());
                 }
-                self.control(json!({"subtype":"set_permission_mode", "mode":mode}))
+                if mode == BYPASS {
+                    // Marked as the person's own choice, the one thing that
+                    // may restart the process.
+                    let mut step = self.control(json!({
+                        "subtype":"set_permission_mode", "mode":mode, (restart::CHOSEN):true,
+                    }))?;
+                    self.mode_chosen(&mode, &mut step);
+                    return Ok(step);
+                }
+                let mut step =
+                    self.control(json!({"subtype":"set_permission_mode", "mode":mode}))?;
+                self.mode_chosen(&mode, &mut step);
+                Ok(step)
             }
             Command::DismissPermissionDenial { tool_use_id } => {
                 if tool_use_id.is_empty() || tool_use_id.len() > 4096 {
@@ -724,13 +806,27 @@ impl Adapter for Claude {
                 // A read or change already asked for reports the settings as
                 // they are once it is answered, so asking again adds nothing.
                 let mut step = Step::default();
-                if !self.asking_permissions(&mut step) {
+                if self.restoring_settings() {
+                    self.permissions_wanted = true;
+                } else if !self.asking_permissions(&mut step) {
                     let read = self.ask_permissions(json!({"subtype":"get_settings"}))?;
                     step.writes.extend(read.writes);
                 }
                 Ok(step)
             }
             Command::UpdatePermissionSettings { update } => {
+                // One that starts and has yet to answer for the mode the person
+                // chose may still be given its earlier one.
+                if self.restoring_settings() || (!self.ready && self.chosen_mode_asked()) {
+                    return Err("Claude is still starting, so the permission settings weren't changed. Make the change again once it's ready.".into());
+                }
+                if let chat::PermissionSettingsUpdate::RemoveRule { behavior, rule } = &update
+                    && self.limits_with(*behavior, rule)
+                {
+                    return Err(
+                        "This rule is the project’s. It stays while the project is off.".into(),
+                    );
+                }
                 let mut step = Step::default();
                 let asking = self.asking_permissions(&mut step);
                 let mut pending = self
@@ -747,19 +843,28 @@ impl Adapter for Claude {
                             && read.get("_cagents_deferred_update").is_none() =>
                     {
                         read["_cagents_deferred_update"] = json!(update);
+                        // The change gets its own time, not what is left of
+                        // the read's.
+                        self.permissions_asked = Some(Instant::now());
                         Ok(step)
                     }
                     Some(_) if asking => Err(
                         "Wait for Claude to confirm the previous permission settings change".into(),
                     ),
                     _ => {
-                        let settings = self
-                            .permissions
-                            .as_ref()
-                            .ok_or("Claude hasn't reported its permission settings yet")?
-                            .update(&update)?;
-                        let change = self.ask_permissions(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))?;
-                        step.writes.extend(change.writes);
+                        let request = match &self.permissions {
+                            Some(settings) => {
+                                json!({"subtype":"apply_flag_settings", "settings":settings.update(&update)?, "_cagents_permissions":true, "_cagents_permission_update":update})
+                            }
+                            // A chat that just came back has no settings yet,
+                            // nor has one whose last change is unconfirmed.
+                            // The change is made to what this read reports.
+                            None => {
+                                json!({"subtype":"get_settings", "_cagents_deferred_update":update})
+                            }
+                        };
+                        let asked = self.ask_permissions(request)?;
+                        step.writes.extend(asked.writes);
                         Ok(step)
                     }
                 }
@@ -798,48 +903,11 @@ impl Adapter for Claude {
             }
             Command::ResumeAfterLogin { failure, .. } => self.verify_login(failure),
             Command::Refresh => self.control(json!({"subtype":"get_context_usage"})),
-            Command::LoadEarlier => {
-                let Some(mut history) = self.history.take() else {
-                    return Err("Claude has no earlier persisted history".into());
-                };
-                let from = history.offset;
-                // An earlier page replays launches whose agents settled long
-                // ago; which agents are still running is already known.
-                let running = self.background_agents.clone();
-                // Nor does it change the plan the newer history left: its
-                // tasks were created before the ones the plan already has.
-                let plan_tasks = std::mem::take(&mut self.plan_tasks);
-                let plan_calls = std::mem::take(&mut self.plan_calls);
-                let replay = history
-                    .page()
-                    .and_then(|frames| self.replay_history_page(&frames));
-                self.plan_tasks = plan_tasks;
-                self.plan_calls = plan_calls;
-                let step = match replay {
-                    Ok(step) => step,
-                    Err(error) => {
-                        // Validation refused the page. Retry reads the same records.
-                        history.offset = from;
-                        self.history = Some(history);
-                        return Err(error);
-                    }
-                };
-                self.background_agents = running;
-                let mut items = settled(step.events);
-                self.stop_earlier_steps(&mut items);
-                let has_earlier = history.offset > 0;
-                let unfetched = Some(history.unfetched(from - history.offset, items.len()));
-                self.history = Some(history);
-                Ok(Step {
-                    events: vec![Event::History {
-                        items,
-                        has_earlier,
-                        unfetched,
-                    }],
-                    ..Step::default()
-                })
-            }
+            Command::LoadEarlier => Ok(self.load_earlier(true)?.unwrap_or_default()),
         }
+    }
+    fn fill_earlier(&mut self) -> Result<Option<Step>, String> {
+        self.load_earlier(false)
     }
     fn expendable_write(&self, frame: &Value) -> bool {
         frame["type"] == "control_request"
@@ -863,8 +931,26 @@ impl Adapter for Claude {
         Ok(step)
     }
 
+    fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
+        let raw = self.pending.get(request_id)?;
+        let offered = if string(&raw["request"], "subtype") == "elicitation" {
+            matches!(action, "accept" | "decline" | "cancel")
+        } else if plan::is_plan(raw) {
+            // The mode a plan is approved into is limited where the agent's
+            // own mode is known.
+            action == chat::DENY || plan::offers(raw, action)
+        } else {
+            matches!(action, "allow" | "allow_session") || action == chat::DENY
+        };
+        offered.then_some(action == "allow_session")
+    }
     fn compaction_pending(&self) -> bool {
         self.tracked_compaction.is_some()
+    }
+
+    fn unread_prompts(&self) -> chat::UnreadPrompts {
+        // Its queue lists those too.
+        chat::UnreadPrompts::Known(Vec::new())
     }
 
     /// Claude Code reports a compaction, its own or `/compact`'s, by its
@@ -887,6 +973,7 @@ impl Adapter for Claude {
             && self.execution.is_none()
             && self.interruption.is_none()
             && self.send_now.is_none()
+            && self.send_now_request.is_none()
             && self.hand_over.is_none()
             && self.tracked_compaction.is_none()
             && self.courier_steer.is_none()
@@ -926,6 +1013,19 @@ impl Adapter for Claude {
         self.courier_steer_pending()
     }
 
+    fn unkept_change_at_exit(&self) -> Option<Item> {
+        let unkept = !self.unconfirmed_permissions.is_empty()
+            || self.controls.values().any(changes_permissions);
+        unkept.then(|| {
+            notice_item(
+                format!("permission-settings:{}", uuid::Uuid::new_v4()),
+                "The permission settings change wasn't kept",
+                "Claude closed before it confirmed the change. Make it again if you still want it."
+                    .into(),
+            )
+        })
+    }
+
     fn busy_only_for_courier(&self) -> bool {
         // A turn Claude Code started since, of its own or for something
         // ahead of the message, is one to stop.
@@ -934,6 +1034,7 @@ impl Adapter for Claude {
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let held = self.holds_for_reader();
+        let at_work = self.restart_holders() > 0;
         let mut step = self.receive_frame(frame)?;
         self.publish_hold_change(held, &mut step);
         step.events.retain_mut(|event| {
@@ -988,6 +1089,15 @@ impl Adapter for Claude {
             self.published_background_tasks = live;
             step.events.push(Event::BackgroundTasks(live));
         }
+        if self.restart_holders() > 0 {
+            self.background_reported = None;
+        } else if at_work {
+            self.background_reported = Some(Instant::now() + BACKGROUND_REPORT_GRACE);
+            // What was queued behind work that kept the process goes to the
+            // next one after all.
+            self.queue_for_restart(&mut step)?;
+        }
+        self.settle_restart_wait(&mut step);
         self.publish_level_tasks(&mut step);
         // A conversation whose schedule cagents keeps shows that one.
         if let Some(schedule) = self.schedule.take_change()

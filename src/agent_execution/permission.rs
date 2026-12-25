@@ -418,6 +418,16 @@ pub fn nearest_stricter<'a>(
         .map(|(mode, _)| mode)
 }
 
+/// Whether the agents a session starts, and those they start, keep to its
+/// sandbox (#7872).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum KeepsSandbox {
+    No,
+    /// Its settings, or what runs in it, can't be read.
+    Unknown,
+    Yes,
+}
+
 /// The most a spawning agent session may give the agents it starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ceiling {
@@ -447,6 +457,11 @@ pub struct Ceiling {
     /// child terminal contributed to this ceiling, disabling Linux unconfined
     /// sandbox bypass even when `provider` is `Some(...)`.
     unproven_origin: bool,
+    /// Whether the agents it starts keep to its sandbox, whatever their own
+    /// provider. Muse enables its sandbox by default unless
+    /// `--disable-sandbox` is passed; an Antigravity agent takes `--sandbox`
+    /// for it.
+    keeps_sandbox: KeepsSandbox,
 }
 
 /// What restricts a session beyond what its provider reports of its mode,
@@ -528,6 +543,7 @@ impl Ceiling {
                 .flatten(),
             provider_sandbox: provider == Provider::Muse,
             unproven_origin: false,
+            keeps_sandbox: KeepsSandbox::No,
         }
     }
 
@@ -541,6 +557,7 @@ impl Ceiling {
             sandbox: None,
             provider_sandbox: false,
             unproven_origin: false,
+            keeps_sandbox: KeepsSandbox::Unknown,
         }
     }
 
@@ -606,14 +623,15 @@ impl Ceiling {
         let Some((provider, arguments)) = Provider::launched(recipe) else {
             return Self::unknown();
         };
-        let muse_sandboxed = muse_sandbox(provider, arguments);
+        let options = launched_options(provider, arguments);
+        let muse_sandboxed = muse_sandbox(provider, options.as_deref());
         let observed = matches!(claude_settings_policy, ClaudeSettings::CappedAtAsk);
         let mut ceiling = Self {
             provider: Some(provider),
             mode: launched_mode(
                 provider,
                 recipe,
-                arguments,
+                options.as_deref(),
                 || crate::chat::claude_settings_default_mode(recipe),
                 claude_settings_policy,
                 settings,
@@ -623,6 +641,7 @@ impl Ceiling {
             sandbox: muse_sandboxed.and_then(|restriction| restriction.sandbox(Some(provider))),
             provider_sandbox: muse_sandboxed.is_some(),
             unproven_origin: false,
+            keeps_sandbox: KeepsSandbox::No,
         };
         if let Some(restriction) = claude_sandbox(provider, recipe, arguments, observed) {
             ceiling = ceiling.restricted(restriction);
@@ -648,7 +667,8 @@ impl Ceiling {
         confirmed: Option<&str>,
         recipe: &crate::model::LaunchRecipe,
     ) -> Self {
-        let muse_sandboxed = muse_sandbox(provider, &recipe.arguments);
+        let options = launched_options(provider, &recipe.arguments);
+        let muse_sandboxed = muse_sandbox(provider, options.as_deref());
         let confirmed = Self {
             sandbox: muse_sandboxed.and_then(|restriction| restriction.sandbox(Some(provider))),
             provider_sandbox: muse_sandboxed.is_some(),
@@ -664,7 +684,7 @@ impl Ceiling {
                 mode: launched_mode(
                     provider,
                     recipe,
-                    &recipe.arguments,
+                    options.as_deref(),
                     || crate::chat::claude_settings_default_mode(recipe),
                     ClaudeSettings::Configured,
                     Settings::Unread,
@@ -674,6 +694,7 @@ impl Ceiling {
                 sandbox: confirmed.sandbox.clone(),
                 provider_sandbox: confirmed.provider_sandbox,
                 unproven_origin: false,
+                keeps_sandbox: KeepsSandbox::No,
             };
             if launched.mode.is_some() && launched.tier() <= Tier::Ask {
                 launched
@@ -688,6 +709,24 @@ impl Ceiling {
             ceiling = ceiling.restricted(restriction);
         }
         ceiling
+    }
+
+    /// [`Self::conversation`] for one whose process has ended, by the `mode`
+    /// it last had.
+    #[cfg(feature = "host")]
+    pub fn ended_conversation(
+        provider: Provider,
+        mode: &str,
+        recipe: &crate::model::LaunchRecipe,
+    ) -> Self {
+        let ceiling = Self::conversation(provider, Some(mode), recipe);
+        if provider != Provider::Antigravity {
+            return ceiling;
+        }
+        // A running one's process says how its settings restrict it.
+        antigravity_terminal_restrictions(recipe, &recipe.arguments)
+            .into_iter()
+            .fold(ceiling, Self::restricted)
     }
 
     /// The Claude Code sandbox restriction present when a native conversation
@@ -715,6 +754,13 @@ impl Ceiling {
     /// stopped. A sandbox also keeps the session from starting its own
     /// terminals; see [`Ceiling::sandbox`].
     pub fn restricted(mut self, restriction: Restriction) -> Self {
+        if self.provider == Some(Provider::Antigravity) {
+            self.keeps_sandbox = self.keeps_sandbox.max(match restriction {
+                Restriction::Sandbox => KeepsSandbox::Yes,
+                Restriction::UnreadableSettings => KeepsSandbox::Unknown,
+                _ => KeepsSandbox::No,
+            });
+        }
         if restriction == Restriction::Sandbox
             && matches!(
                 self.provider,
@@ -747,14 +793,10 @@ impl Ceiling {
         }
     }
 
-    /// Whether a child of `provider` started under this ceiling must run with
-    /// `--sandbox` to stay inside this session's sandbox (#7872). Muse enables
-    /// its sandbox by default unless `--disable-sandbox` is passed; Antigravity
-    /// requires `--sandbox` explicitly.
-    pub fn requires_sandbox(&self, provider: Provider) -> bool {
-        self.provider_sandbox
-            && self.provider == Some(Provider::Antigravity)
-            && provider == Provider::Antigravity
+    /// Whether the agents started under this ceiling, and those they start,
+    /// keep to its sandbox.
+    pub fn keeps_sandbox(&self) -> KeepsSandbox {
+        self.keeps_sandbox
     }
 
     /// The stricter of two ceilings on one caller, as on an agent CLI running
@@ -796,6 +838,7 @@ impl Ceiling {
         if looser.unproven_origin || looser.provider.is_none() || stricter.provider.is_none() {
             stricter.unproven_origin = true;
         }
+        stricter.keeps_sandbox = stricter.keeps_sandbox.max(looser.keeps_sandbox);
         stricter
     }
 
@@ -922,6 +965,34 @@ impl Ceiling {
     /// pinned mode's no looser than accepting edits: a policy named alone asks
     /// for that policy, not for leaving the sandbox.
     pub fn child(&self, provider: Provider, requested: Option<&str>) -> Result<String, String> {
+        self.child_of("This agent", provider, requested)
+    }
+
+    /// Whether this is held to a mode a session was seen in, rather than only
+    /// to asking because none could be confirmed.
+    #[cfg(feature = "host")]
+    pub fn names_mode(&self) -> bool {
+        self.mode.is_some() || self.reported.is_some() || self.capped.is_some()
+    }
+
+    /// [`Self::child`] for one that this session asked for earlier. A person
+    /// can read its refusal too.
+    #[cfg(feature = "host")]
+    pub fn waiting_child(
+        &self,
+        provider: Provider,
+        requested: Option<&str>,
+    ) -> Result<String, String> {
+        self.child_of("The agent that asked for it", provider, requested)
+    }
+
+    /// [`Self::child`], whose refusal calls this session `agent`.
+    fn child_of(
+        &self,
+        agent: &str,
+        provider: Provider,
+        requested: Option<&str>,
+    ) -> Result<String, String> {
         let Some(requested) = requested else {
             return self.omitted(provider).map(Mode::name);
         };
@@ -965,7 +1036,7 @@ impl Ceiling {
             };
             return Err(format!(
                 "{}, {} it can't start {article} {child}child in {}.{instead} Only a person can start it in that mode.",
-                self.describe("This agent"),
+                self.describe(agent),
                 if self.mode.is_some() { "so" } else { "and" },
                 if provider == Provider::Codex {
                     mode.name()
@@ -984,11 +1055,12 @@ impl Ceiling {
     /// terminal's own commands, and the `cagents` requests made from it, count
     /// as its launch's mode, so it may run nothing looser than this session's
     /// own: a provider CLI is a child, as with `agent spawn`, and any other
-    /// program, or a provider CLI whose mode cagents can't tell, counts as
-    /// asking. Settings files could change after the terminal starts, so a
-    /// cap Antigravity's account settings set doesn't count, and a Claude
-    /// Code mode its settings choose is named on the command line unless
-    /// nothing asks this session.
+    /// program, or a provider CLI whose mode is left to its settings, counts
+    /// as asking. One whose command line cagents can't read, or that names
+    /// permissions it can't rank, is refused. Settings files could change
+    /// after the terminal starts, so a cap Antigravity's account settings set
+    /// doesn't count, and a Claude Code mode its settings choose is named on
+    /// the command line unless nothing asks this session.
     #[cfg(feature = "host")]
     pub fn terminal_child(&self, recipe: &crate::model::LaunchRecipe) -> Result<(), String> {
         // Nothing runs looser than nothing asking.
@@ -996,7 +1068,9 @@ impl Ceiling {
             return Ok(());
         }
         let so = if self.mode.is_some() { "so" } else { "and" };
-        let Some((provider, arguments)) = Provider::launched(recipe) else {
+        let agent = Provider::launched(recipe)
+            .filter(|(provider, arguments)| !only_prints(*provider, arguments));
+        let Some((provider, arguments)) = agent else {
             return if self.tier() >= Tier::Ask {
                 Ok(())
             } else {
@@ -1032,32 +1106,42 @@ impl Ceiling {
                     ));
                 }
             }
-            if launched_options(provider, arguments).is_none() {
-                return Err(format!(
-                    "{}, {so} it can't start a {} terminal with options cagents can't confirm. Ask the person to start the terminal.",
-                    self.describe("This agent"),
-                    provider.label(),
-                ));
-            }
         }
+        let Some(options) = terminal_options(provider, arguments) else {
+            return Err(format!(
+                "{}, {so} it can't start a {} terminal with options cagents can't confirm. Ask the person to start the terminal.",
+                self.describe("This agent"),
+                provider.label(),
+            ));
+        };
         // Before any cap its account settings set, which can change after the
         // terminal starts.
         let mode = launched_mode(
             provider,
             recipe,
-            arguments,
+            Some(&options),
             || crate::chat::claude_settings_default_mode(recipe),
             ClaudeSettings::Configured,
             Settings::Current,
         );
         let mode = match provider {
             Provider::Antigravity => antigravity_terminal_mode(recipe, arguments, mode)?,
+            // Either approves everything, whatever `--approval-mode` says.
+            Provider::Muse
+                if options
+                    .iter()
+                    .any(|(flag, _)| matches!(*flag, "--yolo" | "--disable-approval")) =>
+            {
+                Mode::parse(provider, BYPASS)
+            }
             _ => mode,
         };
+        let unranked = names_unranked_permissions(provider, &options, mode);
+        let mode = mode.filter(|_| !unranked);
         let within = match mode {
             Some(mode) if self.provider_sandbox && self.provider == Some(provider) => {
                 let child_sandboxed = match provider {
-                    Provider::Muse => muse_sandbox(provider, arguments).is_some(),
+                    Provider::Muse => muse_sandbox(provider, Some(&options)).is_some(),
                     Provider::Antigravity => crate::agent::antigravity::names_sandbox(arguments),
                     _ => false,
                 };
@@ -1068,7 +1152,7 @@ impl Ceiling {
                 }
             }
             Some(mode) => self.admits(provider, mode),
-            None => self.tier() >= Tier::Ask,
+            None => !unranked && self.tier() >= Tier::Ask,
         };
         if !within {
             let mode = mode.map_or_else(
@@ -1085,7 +1169,7 @@ impl Ceiling {
         launched_mode(
             provider,
             recipe,
-            arguments,
+            Some(&options),
             || {
                 from_settings.set(true);
                 None
@@ -1167,7 +1251,7 @@ impl Ceiling {
 
     /// Whether a same-provider child is guaranteed to remain inside this
     /// session's sandbox (Muse enables its sandbox by default; Antigravity
-    /// inherits `--sandbox` via [`Self::requires_sandbox`]). Claude Code's
+    /// inherits `--sandbox` via [`Self::keeps_sandbox`]). Claude Code's
     /// sandbox is controlled by per-directory settings rather than inherited,
     /// so same-provider delegation is capped at [`Self::tier`] too (#8594).
     fn same_provider_keeps_sandbox(&self) -> bool {
@@ -1243,9 +1327,10 @@ fn antigravity_terminal_mode(
         );
     }
     // Its bypass switch approves what cagents' review policy would review.
-    if antigravity::terminal_permission_override(arguments).is_some()
-        && antigravity::bypass_options(arguments).next().is_none()
-    {
+    if antigravity::bypass_options(arguments).next().is_some() {
+        return Ok(Some(Mode::Acp(Claude::BypassPermissions, BYPASS)));
+    }
+    if antigravity::terminal_permission_override(arguments).is_some() {
         return Ok(named.filter(|mode| mode.tier() <= Tier::Ask));
     }
     if crate::chat::antigravity_names_permissions(recipe) {
@@ -1273,11 +1358,11 @@ fn antigravity_terminal_mode(
 /// cagents' sight keeps it. It confines the session's own commands without
 /// ranking its mode lower.
 #[cfg(feature = "host")]
-fn muse_sandbox(provider: Provider, arguments: &[String]) -> Option<Restriction> {
+fn muse_sandbox(provider: Provider, options: Option<Options<'_>>) -> Option<Restriction> {
     if provider != Provider::Muse {
         return None;
     }
-    let disabled = launched_options(provider, arguments).is_some_and(|options| {
+    let disabled = options.is_some_and(|options| {
         options
             .iter()
             .any(|(flag, value)| value.is_none() && matches!(*flag, "--disable-sandbox" | "--yolo"))
@@ -1312,8 +1397,9 @@ fn antigravity_terminal_restrictions(
         return active;
     }
     // Its bypass switch approves what the settings would review, but keeps
-    // their sandbox and rules.
-    let reviewed = antigravity::bypass_options(arguments).next().is_none();
+    // their sandbox and rules. With a value, it doesn't lift the review here.
+    let reviewed = !antigravity::bypass_options(arguments)
+        .any(|range| arguments[range.start] == antigravity::BYPASS_SWITCH);
     match crate::chat::antigravity_account_settings(recipe) {
         Ok(settings) => {
             for restriction in
@@ -1341,6 +1427,24 @@ fn antigravity_terminal_restrictions(
         }
     }
     active
+}
+
+/// Whether an Antigravity session started from `recipe` with `arguments` runs
+/// in its sandbox, by its command line or its account's settings. `None` when
+/// those can't be read.
+#[cfg(feature = "host")]
+pub fn antigravity_launch_sandboxed(
+    recipe: &crate::model::LaunchRecipe,
+    arguments: &[String],
+) -> Option<bool> {
+    let active = antigravity_terminal_restrictions(recipe, arguments);
+    if active.contains(&Restriction::Sandbox) {
+        Some(true)
+    } else if active.contains(&Restriction::UnreadableSettings) {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 /// Whether a Muse command line withholds writes or the shell, whatever the
@@ -1410,6 +1514,10 @@ enum ClaudeSettings {
     CappedAtAsk,
 }
 
+/// The options of a provider command line, as [`launched_options`] reads them.
+#[cfg(feature = "host")]
+type Options<'a> = &'a [(&'a str, Option<&'a str>)];
+
 /// The mode a provider CLI's command line and environment start it in, when
 /// they name one cagents can rank, falling back to the mode Claude's settings
 /// choose, which `claude_settings` reads, or Oh My Pi's, as `omp_settings`
@@ -1418,7 +1526,7 @@ enum ClaudeSettings {
 fn launched_mode(
     provider: Provider,
     recipe: &crate::model::LaunchRecipe,
-    arguments: &[String],
+    options: Option<Options<'_>>,
     claude_settings: impl FnOnce() -> Option<String>,
     claude_settings_policy: ClaudeSettings,
     omp_settings: Settings<'_>,
@@ -1428,7 +1536,7 @@ fn launched_mode(
             .then(|| recipe.environment.get(name).cloned())
             .flatten()
     };
-    let options = launched_options(provider, arguments)?;
+    let options = options?;
     let last = |flags: &[&str]| {
         options
             .iter()
@@ -1447,8 +1555,9 @@ fn launched_mode(
                 .map(str::to_owned)
                 .or_else(|| environment("CLAUDE_CODE_PERMISSION_MODE"));
             // Settings the command line names or leaves out decide the rest,
-            // which the account's own settings then do not show.
-            if named.is_none() && switch(&["--bare", "--settings", "--setting-sources"]) {
+            // which the account's own settings then do not show. `--bare` and
+            // `--safe-mode` leave none out.
+            if named.is_none() && switch(&["--settings", "--setting-sources"]) {
                 return None;
             }
             let (named, from_settings) = match named {
@@ -1563,6 +1672,78 @@ fn claude_sandbox(
     }
 }
 
+/// Whether a provider's command line has it only print its help or version,
+/// so that it starts no agent and is a program like any other. Codex reads the
+/// option after any words, Claude after a command's own name.
+#[cfg(feature = "host")]
+fn only_prints(provider: Provider, arguments: &[String]) -> bool {
+    arguments.split_last().is_some_and(|(last, words)| {
+        matches!(last.as_str(), "--help" | "-h" | "--version" | "-V")
+            && match provider {
+                Provider::Codex => words.iter().all(|word| !word.starts_with('-')),
+                Provider::Claude if words.len() == 1 => {
+                    matches!(words[0].as_str(), "mcp" | "plugin")
+                }
+                _ => words.is_empty(),
+            }
+    })
+}
+
+/// Whether a terminal's command line, which starts it in `mode` as far as
+/// cagents can tell, also names permissions that could let it do more: part
+/// of a Codex mode, or a configuration value or profile that sets one. What a
+/// Codex profile, a project it is told to trust or a feature may do isn't
+/// known from here.
+#[cfg(feature = "host")]
+fn names_unranked_permissions(
+    provider: Provider,
+    options: Options<'_>,
+    mode: Option<Mode>,
+) -> bool {
+    let named = |flags: &[&str]| {
+        options
+            .iter()
+            .rev()
+            .find(|(flag, _)| flags.contains(flag))
+            .and_then(|(_, value)| *value)
+    };
+    let configures = |matches: fn(&str) -> bool| {
+        options.iter().any(|(flag, value)| {
+            matches!(*flag, "-c" | "--config")
+                && value.is_some_and(|value| {
+                    let key = value.split_once('=').map_or(value, |(key, _)| key);
+                    matches(key.trim())
+                })
+        })
+    };
+    fn names_permission(key: &str) -> bool {
+        ["approval", "sandbox", "permission"]
+            .iter()
+            .any(|part| key.contains(part))
+    }
+    match provider {
+        Provider::Codex if mode.is_none() => {
+            let sandbox = named(&["-s", "--sandbox"]);
+            options
+                .iter()
+                .any(|(flag, _)| matches!(*flag, "-p" | "--profile"))
+                || configures(|key| {
+                    names_permission(key)
+                        || ["profile", "projects", "features"]
+                            .iter()
+                            .any(|start| key.starts_with(start))
+                })
+                || sandbox == Some("danger-full-access")
+                || (named(&["-a", "--ask-for-approval"]) == Some("never")
+                    && sandbox != Some("read-only"))
+        }
+        Provider::Muse => {
+            configures(names_permission) || named(&["--permission-profile"]).is_some()
+        }
+        _ => false,
+    }
+}
+
 /// The options a provider command line passes, as `(flag, value)`, the last
 /// of each counting as in each CLI. A positional argument, such as a prompt or
 /// a subcommand, is skipped, and everything after `--` is the prompt's. An
@@ -1573,6 +1754,106 @@ pub(crate) fn launched_options(
     provider: Provider,
     arguments: &[String],
 ) -> Option<Vec<(&str, Option<&str>)>> {
+    read_options(provider, arguments, |_| None).map(|(options, _)| options)
+}
+
+/// [`launched_options`] for a terminal an agent asks to start, which also
+/// knows the options that have no part in what it may do: refusing those
+/// would refuse ordinary launches. What each takes is from its CLI's help. A
+/// session's own ceiling isn't read with these, so none is raised by them.
+#[cfg(feature = "host")]
+fn terminal_options(provider: Provider, arguments: &[String]) -> Option<Vec<(&str, Option<&str>)>> {
+    use crate::chat::fresh::ArgumentArity::{Switch, Value, Values};
+    let (mut options, words) = read_options(provider, arguments, |flag| match provider {
+        Provider::Claude => None,
+        Provider::Codex => match flag {
+            "--image" | "-i" => Some(Values),
+            "--color"
+            | "--local-provider"
+            | "--output-last-message"
+            | "-o"
+            | "--output-schema"
+            | "--thread-source"
+            // `review`
+            | "--base"
+            | "--commit"
+            | "--title" => Some(Value),
+            "--all"
+            | "--device-auth"
+            | "--ephemeral"
+            | "--include-non-interactive"
+            | "--json"
+            | "--no-daemon"
+            | "--oss"
+            | "--skip-git-repo-check"
+            | "--strict-config"
+            | "--uncommitted"
+            | "--with-api-key"
+            | "--worktree" => Some(Switch),
+            _ => None,
+        },
+        Provider::Omp => match flag {
+            "--alias"
+            | "--api-key"
+            | "--export"
+            | "--max-time"
+            | "--prewalk-into"
+            | "--system-prompt-template" => Some(Value),
+            "--allow-home"
+            | "--external-thinking"
+            | "--from-claude"
+            | "--from-codex"
+            | "--no-prewalk"
+            | "--no-session"
+            | "--prewalk"
+            | "--print"
+            | "-p"
+            | "--print-thoughts" => Some(Switch),
+            _ => None,
+        },
+        Provider::Antigravity => match flag {
+            "--disable-slash-commands"
+            | "--hub"
+            | "--new-project"
+            | "--no-server"
+            | "--remote-agent"
+            | "--remote-control"
+            | "--server" => Some(Switch),
+            "--hub-port" => Some(Value),
+            _ => crate::agent::antigravity::takes_value(flag).then_some(Value),
+        },
+        Provider::Muse => match flag {
+            "--echo-delay-ms" | "--image" => Some(Value),
+            // Its optional value reads as a prompt.
+            "--worktree" | "-w" => Some(Switch),
+            _ => None,
+        },
+    })?;
+    // `codex exec` asks nobody: whatever its approval policy, it runs what
+    // its sandbox allows and turns down the rest. So does a review, which
+    // takes a prompt too. Codex reads either after other words, as in
+    // `codex hi exec`; one that is only a word here is refused as well.
+    let asks_nobody = provider == Provider::Codex
+        && words
+            .iter()
+            .any(|word| matches!(*word, "exec" | "e" | "review"));
+    if asks_nobody {
+        options.push(("--ask-for-approval", Some("never")));
+    }
+    Some(options)
+}
+
+#[cfg(feature = "host")]
+type ReadOptions<'a> = Vec<(&'a str, Option<&'a str>)>;
+
+/// The options `arguments` pass, and the other words, any of which may be a
+/// subcommand.
+#[cfg(feature = "host")]
+fn read_options<'a>(
+    provider: Provider,
+    arguments: &'a [String],
+    unlisted: impl Fn(&str) -> Option<crate::chat::fresh::ArgumentArity>,
+) -> Option<(ReadOptions<'a>, Vec<&'a str>)> {
     use crate::chat::fresh::{ArgumentArity, claude_arity};
     let arity = |flag: &str| {
         let acp = provider.acp();
@@ -1600,16 +1881,18 @@ pub(crate) fn launched_options(
         } else if provider == Provider::Omp && flag == "--mode" {
             Some(ArgumentArity::Value)
         } else {
-            None
+            unlisted(flag)
         }
     };
     let mut options = Vec::new();
+    let mut words = Vec::new();
     let mut arguments = arguments.iter().map(String::as_str).peekable();
     while let Some(argument) = arguments.next() {
         if argument == "--" {
             break;
         }
         if !argument.starts_with('-') || argument == "-" {
+            words.push(argument);
             continue;
         }
         let (flag, inline) = argument
@@ -1628,13 +1911,15 @@ pub(crate) fn launched_options(
             (ArgumentArity::Value, None) => Some(arguments.next()?),
             (ArgumentArity::Values, None) => {
                 let first = arguments.next_if(|next| !next.starts_with('-'));
-                while arguments.next_if(|next| !next.starts_with('-')).is_some() {}
+                while let Some(word) = arguments.next_if(|next| !next.starts_with('-')) {
+                    words.push(word);
+                }
                 first
             }
         };
         options.push((flag, value));
     }
-    Some(options)
+    Some((options, words))
 }
 
 /// A session's ceiling as its own daemon states it to a linked device, which
@@ -1714,6 +1999,11 @@ impl Ceiling {
             sandbox: None,
             provider_sandbox: false,
             unproven_origin: false,
+            keeps_sandbox: if stated.provider.is_some() {
+                KeepsSandbox::No
+            } else {
+                KeepsSandbox::Unknown
+            },
         })
     }
 }

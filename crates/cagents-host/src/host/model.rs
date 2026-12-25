@@ -36,7 +36,7 @@ mod automation_audit;
 mod automation_changes;
 pub(super) mod automation_merges;
 pub(super) use archived_history::ArchivedHistory;
-pub(super) use automation_attention::AutomationAttentionReceipt;
+pub(super) use automation_attention::{AutomationAttentionReceipt, ITS_AUTOMATION_IS_PAUSED};
 pub(crate) use automation_changes::AutomationsChanged;
 pub(super) mod automation_notifications;
 mod automation_proposals;
@@ -71,8 +71,8 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, Cause, EARLIER_MESSAGES, Forgone, HeldRun, RESUMED_SIGN_IN_KEY, Selection,
-    UNVERIFIED_BEHIND, UpdateSuspension,
+    AgentRunUpdateRisk, Cause, CutRun, EARLIER_MESSAGES, Forgone, HeldRun, RESUMED_SIGN_IN_KEY,
+    Selection, UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(in crate::host) use late_sync::LateSync;
 pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
@@ -116,7 +116,9 @@ mod workspace_snapshot_tests;
 mod worktree_repair;
 pub(in crate::host) use worktree_repair::strip_checkout;
 
-const SCHEMA_VERSION: u32 = 71;
+/// The number this version leaves a store at: the oldest schema that may use it.
+/// Added tables [don't raise it](schema).
+const SCHEMA_VERSION: u32 = 73;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -153,7 +155,13 @@ const AUTOMATION_STEWARD_SCHEMA: u32 = 65;
 const STEWARD_QUEUE_RETIRED_SCHEMA: u32 = 67;
 /// The steward queue came back, for branches and pull requests alike.
 const STEWARD_QUEUE_SCHEMA: u32 = 71;
+/// An agent keeps its sandbox setting, and whether an agent started it.
+const AGENT_SANDBOX_SCHEMA: u32 = 72;
+/// A release leaves the tables it doesn't know as they are, so that a later one
+/// can add its own and still be followed by this one.
+const ADDITIONS_SCHEMA: u32 = 73;
 pub(in crate::host) use execution::live_agent_source;
+pub(in crate::host) use execution::sandbox::{Led, Sandbox, started_by_person};
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -507,14 +515,7 @@ impl Registry {
     /// Has the next start repair this installation's registry if it is
     /// damaged, which one that reads only its sound pages wouldn't find.
     pub(crate) fn look_for_damage() -> Result<(), String> {
-        let path = Self::installed_path()?;
-        if let Some(damage) =
-            crate::damaged_database::find(&path).map_err(|error| error.to_string())?
-        {
-            tracing::error!(%damage, "the workspace registry is damaged; the next start repairs it");
-            crate::damaged_database::note(&path);
-        }
-        Ok(())
+        crate::host::damaged::look(&Self::installed_path()?)
     }
 
     /// Opens or creates the registry at `path`.
@@ -605,6 +606,16 @@ impl Registry {
     /// [`schema::stored_version`].
     pub(crate) fn stored_schema() -> Result<Option<u32>, String> {
         schema::stored_version(&Self::installed_path()?)
+    }
+
+    /// The schema of this installation's store, if only a newer release can use
+    /// it.
+    pub(crate) fn newer_schema() -> Result<Option<u32>, String> {
+        Self::newer_schema_at(&Self::installed_path()?)
+    }
+
+    fn newer_schema_at(path: &Path) -> Result<Option<u32>, String> {
+        Ok(schema::stored_version(path)?.filter(|&stored| stored > SCHEMA_VERSION))
     }
 
     /// Converts this installation's store back to schema `target`; see
@@ -776,7 +787,11 @@ impl Registry {
         &self,
         id: crate::model::TerminalId,
     ) -> Result<Option<ChannelId>, String> {
-        self.title_channel(views::store::chat_pane(&self.db, id)?)
+        let card = match views::store::chat_pane(&self.db, id)? {
+            Some(card) => Some(card),
+            None => views::store::terminal_pane(&self.db, id)?,
+        };
+        self.title_channel(card)
     }
 
     pub(crate) fn title_channel_for_terminal(
@@ -1115,7 +1130,7 @@ impl Registry {
         chat_source: Option<ChatSourceEdit<'_>>,
         guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
     ) -> Result<DeltaApplied, EditError> {
-        self.apply_chat_source_delta(edit, serving, None, |seen, sql| {
+        self.apply_chat_source_delta(edit, serving, None, false, |seen, sql| {
             guard(seen, sql).map(|guard| (guard, chat_source))
         })
     }
@@ -1125,6 +1140,7 @@ impl Registry {
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
         creator: Option<crate::agent_execution::Lineage>,
+        fire_before_commit: bool,
         guard: impl FnOnce(
             bool,
             &rusqlite::Connection,
@@ -1137,6 +1153,7 @@ impl Registry {
             creator,
             |seen, sql| guard(seen, sql).map(|(guard, source)| (guard, false, source)),
             true,
+            fire_before_commit,
         )
     }
 
@@ -1146,6 +1163,7 @@ impl Registry {
         &mut self,
         edit: &ModelEdit,
         observed: crate::workspace_model::ProjectCloseObservation,
+        fire_before_commit: bool,
         withdrawn: impl FnOnce() -> bool,
     ) -> Result<DeltaApplied, EditError> {
         debug_assert!(matches!(edit, ModelEdit::ReopenProject { .. }));
@@ -1156,6 +1174,7 @@ impl Registry {
             None,
             |_, _| unless_withdrawn(withdrawn),
             true,
+            fire_before_commit,
         )
     }
 
@@ -1165,6 +1184,7 @@ impl Registry {
     pub(super) fn apply_title_delta<G, E>(
         &mut self,
         edit: &ModelEdit,
+        fire_before_commit: bool,
         guard: impl FnOnce(&rusqlite::Connection) -> Result<(G, bool), E>,
     ) -> Result<DeltaApplied, E>
     where
@@ -1177,6 +1197,7 @@ impl Registry {
             None,
             |_, sql| guard(sql).map(|(guard, cleared)| (guard, cleared, None)),
             true,
+            fire_before_commit,
         )
     }
 
@@ -1203,6 +1224,7 @@ impl Registry {
             &rusqlite::Connection,
         ) -> Result<(G, bool, Option<ChatSourceEdit<'edit>>), E>,
         check_schema: bool,
+        fire_before_commit: bool,
     ) -> Result<DeltaApplied, E>
     where
         E: From<String> + From<EditError>,
@@ -1540,6 +1562,10 @@ impl Registry {
         execution_deltas::discard_execution_delta_in(&transaction)?;
         #[cfg(test)]
         pause(Pause::BeforeCommit);
+        crate::host::torture_fault::hit_if(
+            fire_before_commit && changed,
+            crate::host::torture_fault::WORKSPACE_EDIT_BEFORE_COMMIT,
+        );
         transaction.commit().map_err(|error| error.to_string())?;
         drop(resident_guard);
         if changed && !self.provisional_channels.is_empty() {
@@ -2360,6 +2386,15 @@ fn migrate_through(
         steward_queue::migrate(tx)?;
         schema::migration_checkpoint(STEWARD_QUEUE_SCHEMA)?;
     }
+    if version < AGENT_SANDBOX_SCHEMA && target >= AGENT_SANDBOX_SCHEMA {
+        execution::sandbox::migrate(tx)?;
+        schema::migration_checkpoint(AGENT_SANDBOX_SCHEMA)?;
+    }
+    // Changes nothing the store has. An earlier release refuses one with any
+    // table it doesn't know.
+    if version < ADDITIONS_SCHEMA && target >= ADDITIONS_SCHEMA {
+        schema::migration_checkpoint(ADDITIONS_SCHEMA)?;
+    }
     Ok(())
 }
 
@@ -2970,7 +3005,7 @@ mod tests {
         );
         assert!(registry.apply(&fallback("")).is_err());
         let removed = registry
-            .apply_title_delta::<_, String>(&fallback(""), |_| Ok(((), true)))
+            .apply_title_delta::<_, String>(&fallback(""), false, |_| Ok(((), true)))
             .unwrap();
         assert!(removed.changed);
         let channel = &removed.receipt.effects.channels[0];
@@ -3213,7 +3248,7 @@ mod tests {
             through: first.sequence,
         };
         let checked = |registry: &mut Registry, observation| {
-            registry.apply_observed_project_reopen(&reopen, observation, || false)
+            registry.apply_observed_project_reopen(&reopen, observation, false, || false)
         };
         registry.apply(&open("/unrelated")).unwrap();
         assert!(!registry.apply(&close).unwrap().changed);

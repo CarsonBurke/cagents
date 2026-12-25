@@ -104,7 +104,7 @@ fn each_snapshot_is_asked_for_by_name_and_one_refusal_stops_no_other() {
     assert_eq!(results[0], Err(refused()));
     assert_eq!(results[1], Ok(restored(None)));
     assert!(results[2].is_err());
-    assert_eq!(results[3], Err(Unrestored::Refused(OUTDATED.into())));
+    assert_eq!(results[3], Err(Unrestored::Refused(outdated())));
 }
 
 /// Pressed once it runs once; a refusal leaves the way to try again.
@@ -321,4 +321,38 @@ fn restoring_one_of_two_namesakes_leaves_the_other_deleted() {
         .map(|gone| gone.snapshot.clone())
         .collect();
     assert_eq!(left, [first.saved.refname]);
+}
+
+/// Restore is gone from the status bar once pressed, and the pane in front
+/// has the keyboard then, unless the person has gone elsewhere.
+#[test]
+fn restoring_gives_the_pane_in_front_the_keyboard() {
+    use crate::app::tests::Keyboard;
+    use keyboard::key::Named;
+
+    for left in [false, true] {
+        // Its project gives the sidebar a search to go to.
+        let (mut app, _) = crate::app::tests::pull_request_test_app(&[]);
+        drop(app.new_native_chat(crate::agent::Provider::Claude, Some("/repo".into())));
+        drop(app.workspace.resize_viewport(1600.0));
+        let chat = app.workspace.focused().unwrap();
+        let id = offer(&mut app, vec![deleted("feature")]).unwrap();
+        let entry = app.notices.recent().next().unwrap().id;
+        let button = widget::Id::from(format!("row.{}", chrome_ui::notice_restore_id(entry)));
+        let mut window = Keyboard::new(&mut app);
+        window.press(Named::Shift);
+        window.focus(&button);
+        if left {
+            window.update(Message::FocusProjectSearch);
+        }
+        let (keyboard, restored) = window.app.restore_offered(id);
+        drop(restored);
+        window.run_operations(keyboard);
+        let expected = if left {
+            crate::sidebar::search_focus_id()
+        } else {
+            window.app.card_keyboard_focus(chat)
+        };
+        assert_eq!(window.focused(), Some(expected), "left: {left}");
+    }
 }

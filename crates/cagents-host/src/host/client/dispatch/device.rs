@@ -182,10 +182,7 @@ fn execute(
                 Operation::AccountsRead | Operation::AccountsRefresh => {
                     device_service::accounts(|| drop(shared))
                 }
-                Operation::Repository(request) => cagents_source_control::device::execute_for_peer(
-                    request,
-                    stream.map(AsFd::as_fd),
-                ),
+                Operation::Repository(request) => repository(shared, &request, stream),
                 Operation::RepositorySave(part) => {
                     device_service::editor_save::receive(client_id, part, |write| {
                         cagents_source_control::device::execute_request_for_peer(
@@ -259,6 +256,22 @@ fn check_worktree_removal(
     Ok(Reply::Text(kept.err().unwrap_or_default()))
 }
 
+/// Git and GitHub can take over a minute to answer, and a terminal can't close
+/// while the gate is held. A read lets it go. A change keeps it, so that a
+/// shutdown or an upgrade doesn't cut it off; so does creating a pull request,
+/// which changes only GitHub.
+fn repository(
+    shared: Option<Shared<'_>>,
+    request: &str,
+    stream: Option<&UnixStream>,
+) -> Result<crate::device_service::Reply, String> {
+    use crate::repository::RepositoryRequest;
+    let request = cagents_source_control::device::read_request(request)?;
+    let changes =
+        request.mutates() || matches!(request, RepositoryRequest::CreatePullRequest { .. });
+    let _shared = shared.filter(|_| changes);
+    cagents_source_control::device::execute_request_for_peer(request, stream.map(AsFd::as_fd))
+}
 /// A page reads up to hundreds of transcripts, which must not hold back
 /// shutdown or an upgrade, so reading lets the gate go. Asking an agent starts
 /// it in its account home, so that keeps the gate an account operation waits

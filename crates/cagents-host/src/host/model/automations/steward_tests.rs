@@ -77,7 +77,7 @@ mod steward {
         fn mark(&mut self, branches: &[&str], mode: Mode) {
             let items: Vec<_> = branches.iter().map(|branch| self.item(branch)).collect();
             self.registry
-                .mark_for_steward(&items, mode, self.now)
+                .mark_for_steward(&items, mode, None, self.now)
                 .unwrap();
         }
 
@@ -228,7 +228,14 @@ mod steward {
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(prompt, format!("Review branch-{turn} (none), soft"));
+            assert!(
+                prompt.starts_with("Review <branch> (none), soft\n\n"),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains(&format!("\"branch\": \"branch-{turn}\"")),
+                "{prompt}"
+            );
             // The same item isn't started twice, nor another beside it.
             assert!(!queue.claim(&next).unwrap().created);
             assert!(!queue.registry.stewards().unwrap()[0].has_room);
@@ -409,9 +416,10 @@ mod steward {
         assert!(refused.is_err());
         assert!(queue.registry.move_in_steward_queue(b, Some(a)).is_err());
         assert!(queue.registry.remove_from_steward_queue(&[a]).is_err());
-        let again = queue
-            .registry
-            .mark_for_steward(&[queue.item("a")], Mode::Merge, queue.now);
+        let again =
+            queue
+                .registry
+                .mark_for_steward(&[queue.item("a")], Mode::Merge, None, queue.now);
         assert!(again.is_err());
         assert_eq!(queue.entry("a").mode, Mode::Soft);
         queue.registry.remove_from_steward_queue(&[b, a]).unwrap();
@@ -425,6 +433,50 @@ mod steward {
         assert_eq!(queue.waiting(), ["c", "a"]);
         assert_eq!(queue.registry.steward_queue().unwrap().entries.len(), 2);
         assert_ne!(id(&queue, "a"), a);
+    }
+
+    #[test]
+    fn an_item_says_which_agent_queued_it_until_someone_changes_its_mode() {
+        let mut queue = Queue::new(1);
+        let agent = crate::model::TerminalId::new();
+        let mark = |queue: &mut Queue, mode, by| {
+            let items = [queue.item("a")];
+            queue
+                .registry
+                .mark_for_steward(&items, mode, by, queue.now)
+                .unwrap();
+            let kept: String = queue
+                .registry
+                .db
+                .query_row("SELECT item FROM automation_steward_queue", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            // What a daemon that knows of no agents reads.
+            assert_eq!(
+                serde_json::from_str::<ItemRef>(&kept).unwrap(),
+                queue.item("a")
+            );
+            assert_eq!(
+                kept.contains("queued_by"),
+                queue.entry("a").queued_by.is_some()
+            );
+            queue.entry("a").queued_by
+        };
+        assert_eq!(mark(&mut queue, Mode::Soft, Some(agent)), Some(agent));
+        assert_eq!(mark(&mut queue, Mode::Soft, None), Some(agent));
+        assert_eq!(mark(&mut queue, Mode::Merge, None), None);
+        assert_eq!(mark(&mut queue, Mode::Merge, Some(agent)), None);
+        assert_eq!(mark(&mut queue, Mode::Soft, Some(agent)), Some(agent));
+
+        // Its run is the automation's, whoever queued it.
+        let id = queue.entry("a").id;
+        let claimed = queue.take();
+        assert!(claimed.accepted.is_some());
+        let entry = queue.entry("a");
+        assert_eq!((entry.id, entry.state), (id, State::Running));
+        assert_eq!(entry.automation.unwrap().id, queue.automation.id);
+        assert_eq!(entry.queued_by, Some(agent));
     }
 
     #[test]
@@ -500,6 +552,7 @@ mod steward {
     #[test]
     fn a_finished_item_carries_what_its_agent_said_and_what_ended_with_its_chat() {
         use crate::agent_execution::{ResultSummary, State as RunState, Update};
+        let went_on = "It was cut off, and cagents had it go on by itself.";
         let mut queue = Queue::new(1);
         queue.mark(&["a", "b"], Mode::Merge);
         let claim = queue.take();
@@ -514,6 +567,7 @@ mod steward {
                 state: RunState::Succeeded,
                 result: ResultSummary {
                     text: "Waiting for the checks before I merge.".into(),
+                    diagnostic: Some(went_on.into()),
                     ..Default::default()
                 },
             },
@@ -565,6 +619,8 @@ mod steward {
             Some(format!("{stopped}gh pr checks. {said}")),
             "kept once the run is let go of"
         );
+        let run = queue.registry.agent_run(accepted.run.id).unwrap();
+        assert_eq!(run.result.diagnostic.as_deref(), Some(went_on));
         assert_eq!(queue.registry.stewards().unwrap()[0].holds_ended_ms, None);
     }
 
@@ -684,7 +740,7 @@ mod steward {
         };
         queue
             .registry
-            .mark_for_steward(&[marked], Mode::Soft, queue.now)
+            .mark_for_steward(&[marked], Mode::Soft, None, queue.now)
             .unwrap();
         let ids: Vec<_> = {
             let entries = queue.registry.steward_queue().unwrap().entries;
@@ -953,5 +1009,44 @@ mod steward {
                 .entries
                 .is_empty()
         );
+    }
+
+    /// A run the queue started that was never sent would read, on an older
+    /// daemon, as one whose prompt may have had effects.
+    #[test]
+    fn going_back_a_release_settles_the_queues_runs_that_were_never_sent() {
+        let mut queue = Queue::new(2);
+        queue.mark(&["a", "b"], Mode::Soft);
+        let held = [queue.take(), queue.take()];
+        let automation = queue.registry.automation(queue.automation.id).unwrap();
+        assert_eq!(automation.held().count(), 2);
+        let path = queue.directory.path().join("model.sqlite3");
+        drop(queue.registry);
+        Registry::downgrade_at(&path, 65).unwrap();
+        let db = super::super::super::schema::open_readonly(&path).unwrap();
+        for claimed in held {
+            let run = claimed.accepted.as_ref().expect("a run").run.id;
+            let record: String = db
+                .query_row(
+                    "SELECT record FROM agent_runs WHERE id=?1",
+                    [run.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let run: crate::agent_execution::Run = decode(&record).unwrap();
+            assert_eq!(run.state, crate::agent_execution::State::Failed);
+            let said = run.result.diagnostic.unwrap();
+            assert!(said.contains("hadn't started"), "{said}");
+            let record: String = db
+                .query_row(
+                    "SELECT record FROM automation_firings WHERE id=?1",
+                    [claimed.firing.id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let firing: Firing = decode(&record).unwrap();
+            assert_eq!(firing.state, FiringState::Failed);
+            assert_eq!(firing.diagnostic, Some(said));
+        }
     }
 }

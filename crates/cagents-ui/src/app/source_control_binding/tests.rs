@@ -137,6 +137,7 @@ fn saved(recovery: &str, names: &[&str]) -> SavedDiscard {
     SavedDiscard {
         recovery: recovery.into(),
         paths: names.iter().copied().map(path).collect(),
+        conflict: false,
     }
 }
 
@@ -201,6 +202,7 @@ fn a_finished_discard_offers_what_it_saved() {
         Ok(RepositoryReply::Discarded(Discarded {
             outcome: applied.clone(),
             recovery: Some("2".into()),
+            conflict: false,
         })),
     ]);
     assert_eq!(outcome, Ok(applied));

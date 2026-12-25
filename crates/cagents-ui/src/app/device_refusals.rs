@@ -223,7 +223,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::SetWorktreePanel { .. }
         | A::CancelDiscard
         | A::CancelGitConfirmation
-        | A::CancelPublish
+        | A::CancelPublish { .. }
         | A::Resize { .. }
         | A::ResizeFinished => Reach::Window,
     }
@@ -1168,8 +1168,9 @@ mod tests {
         );
     }
 
-    /// A pane on another device offers its toolbar's shell, editor and
-    /// folder actions disabled, saying why, rather than refusing a click;
+    /// A pane on another device says which at the head of its inspector, and
+    /// offers its menu's shell, editor and folder actions disabled, saying
+    /// why, rather than refusing a click;
     /// a link in it opens no file of this computer's.
     #[test]
     fn a_repository_pane_elsewhere_offers_nothing_of_this_computers() {
@@ -1189,6 +1190,13 @@ mod tests {
                 entry.kind
             );
         }
+        let names = super::super::context_sections::tests::card_names(&app, card);
+        assert!(
+            names
+                .iter()
+                .any(|name| name.starts_with("Another computer, environment, ")),
+            "{names:?}"
+        );
         drop(app.open_document_link(Some(card), "docs/notes.md"));
         assert!(refused(&app));
         assert!(app.pending_panel_open.is_none());
@@ -1239,6 +1247,7 @@ mod tests {
             pane_move_notice(DeviceKey::Primary),
             "This pane runs on refusal-test and stays there. Open a new pane in that channel instead."
         );
+        assert_eq!(computer_name(DeviceKey::Primary), "refusal-test");
     }
 
     /// What a device window refuses before any handler runs is said by the

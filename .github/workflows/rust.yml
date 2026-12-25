@@ -1,7 +1,10 @@
 name: Rust
 # GitHub lists a run that another one started at main's newest commit, so what
 # reads the runs takes the commit from here; see `tested` in scripts/github_runs.py.
-run-name: ${{ github.event_name == 'workflow_run' && format('Rust at {0}', github.event.workflow_run.head_sha) || 'Rust' }}
+# A dispatch says which places its lanes took, for `Requests.places` in scripts/rust-ci.
+run-name: >-
+  ${{ github.event_name == 'workflow_run' && format('Rust at {0}', github.event.workflow_run.head_sha)
+  || inputs.places && format('Rust in {0}', inputs.places) || 'Rust' }}
 
 # Builds, lints and tests the Rust lanes scripts/rust-ci covers, on main and for
 # a branch when asked. The other lanes, and every measurement, run on the build
@@ -28,6 +31,9 @@ on:
       sha:
         description: The commit to test, which must be the branch's own
         required: true
+        type: string
+      places:
+        description: The place each lane waits its turn in, as scripts/rust-ci chose it
         type: string
 
 permissions:
@@ -67,6 +73,13 @@ jobs:
       github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
       && (github.event.workflow_run.run_attempt == 1 || github.event.workflow_run.head_sha == github.sha)
     timeout-minutes: 60
+    concurrency:
+      # The account's 20 machines go to any job that waits, not to the one that
+      # has waited longest, so main would wait among everything branches ask for.
+      # Their jobs therefore take turns in fewer places than there are machines.
+      # A job of main has a group of its own.
+      group: rust-${{ fromJSON(inputs.places || '{}')[matrix.lane] || format('{0}-{1}', github.run_id, matrix.lane) }}
+      queue: max
     env:
       TESTED: ${{ github.event.workflow_run.head_sha || github.sha }}
     strategy:
