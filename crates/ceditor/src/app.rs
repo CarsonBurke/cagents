@@ -7,7 +7,7 @@ use cagents::{
         CancellationToken, CommitOutcome, CommitRequest, DiffBasis, Discarded, MutationFailure,
         MutationOutcome, Oid, OperationKind, PathSelection, PushOutcome, PushRequest, RepoPath,
         RepositoryError, RepositoryId, RepositoryService, RepositorySnapshot, SavedDiscard,
-        StageRequest, UnstageRequest,
+        StageRequest, UnstageRequest, editor_file::ReplaceRefusal,
     },
     settings::{self, AppSettings, AppTheme},
 };
@@ -431,16 +431,17 @@ pub struct SavedNote {
 
 impl SavedNote {
     /// Brings the file up to `text`, unless something else has written it
-    /// since the note was saved there.
-    fn write_since(&self, text: &str) -> Result<(), String> {
+    /// since the note was saved there. Answers as [`replace_version`] does.
+    ///
+    /// [`replace_version`]: cagents_ui_kit::editor::replace_version
+    fn write_since(&self, text: &str) -> Result<Option<String>, ReplaceRefusal> {
+        // Taken first, so that a write after the read makes it another version.
+        let version = file_version(&self.path).ok_or(ReplaceRefusal::Changed)?;
         let on_disk = std::fs::read(&self.path).map_err(|error| error.to_string())?;
         if on_disk != self.text.as_bytes() {
-            return Err(
-                "The file changed after the note was saved there. What you typed since is still in the note."
-                    .into(),
-            );
+            return Err(ReplaceRefusal::Changed);
         }
-        std::fs::write(&self.path, text).map_err(|error| error.to_string())
+        cagents_ui_kit::editor::replace_version(&self.path, version, text)
     }
 }
 
@@ -1746,6 +1747,13 @@ fn file_version(path: &Path) -> Option<FileRevision> {
     std::fs::metadata(path)
         .ok()
         .map(|metadata| FileRevision::from_metadata(&metadata))
+}
+
+/// What to say of a save to `path` that went through and left another version
+/// beside the file, as `kept` tells. A link's file is elsewhere than the link.
+fn kept_version_notice(path: &Path, kept: &str) -> String {
+    let file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    format!("Saved {}, but {kept}.", file.display())
 }
 
 /// Writes `text` to a file made at `path`. Answers whether it did, or something

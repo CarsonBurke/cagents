@@ -841,15 +841,16 @@ impl Editor {
             (std::mem::take(&mut pending.text), pending.language.take())
         };
         let written = match pending.replaces.take() {
-            Some(version) => cagents_ui_kit::editor::replace_version(&path, version, &text)
-                .map_err(|error| error.to_string()),
-            None => create_new_file(&path, &text),
+            Some(version) => cagents_ui_kit::editor::replace_version(&path, version, &text),
+            None => create_new_file(&path, &text)
+                .map_err(ReplaceRefusal::Failed)
+                .and_then(|made| made.then_some(None).ok_or(ReplaceRefusal::Changed)),
         };
-        match written {
-            Ok(true) => {}
+        let kept = match written {
+            Ok(kept) => kept,
             // Not the file the reader agreed to replace, so the chooser asks
             // about the one there now.
-            Ok(false) => {
+            Err(ReplaceRefusal::Changed) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 self.set_notice(
                     NoticeSource::SaveAs,
@@ -870,9 +871,19 @@ impl Editor {
                 );
                 return place;
             }
-            Err(error) => {
-                self.push_notice(error);
+            Err(ReplaceRefusal::Failed(error)) => {
+                let file = path.canonicalize().unwrap_or(path);
+                self.push_notice(format!("Couldn’t save {}: {error}.", file.display()));
                 return Task::none();
+            }
+        };
+        let mut stayed = Task::none();
+        if let Some(kept) = kept {
+            self.push_notice(kept_version_notice(&path, &kept));
+            // Nothing else says where that version is, so the window stays
+            // open to say it.
+            if self.exiting {
+                stayed = self.cancel_exit();
             }
         }
         if self.exiting {
@@ -902,7 +913,7 @@ impl Editor {
             view,
             waits: 0,
         };
-        cosmic::task::future(async move {
+        let opening = cosmic::task::future(async move {
             // The saved note reads as the reader chose, unless its new name
             // now decides its language.
             let result = tokio::task::spawn_blocking(move || Self::resolve_open(path))
@@ -911,7 +922,8 @@ impl Editor {
                 .and_then(|result| result)
                 .map(|opened| Opened { language, ..opened });
             Message::NoteSaved(Box::new(note), result)
-        })
+        });
+        Task::batch([stayed, opening])
     }
 
     /// Opens a note's new file in the tab that showed the note, where the
@@ -981,11 +993,24 @@ impl Editor {
         // Anything typed while the file was being opened belongs in it too:
         // the note is about to close.
         let text = self.untitled_text(note.card);
-        if text != note.text
-            && let Err(error) = note.write_since(&text)
-        {
-            self.push_notice(format!("{}: {error}", note.path.display()));
-            return Task::none();
+        if text != note.text {
+            match note.write_since(&text) {
+                Ok(None) => {}
+                Ok(Some(kept)) => self.push_notice(kept_version_notice(&note.path, &kept)),
+                Err(refusal) => {
+                    let reason = match refusal {
+                        ReplaceRefusal::Changed => {
+                            "The file changed after the note was saved there.".into()
+                        }
+                        ReplaceRefusal::Failed(error) => format!("Couldn’t save it: {error}."),
+                    };
+                    self.push_notice(format!(
+                        "{}: {reason} What you typed since is still in the note.",
+                        note.path.display()
+                    ));
+                    return Task::none();
+                }
+            }
         }
         let active = self.active == Some(note.card);
         if close && self.closing == Some(note.card) {

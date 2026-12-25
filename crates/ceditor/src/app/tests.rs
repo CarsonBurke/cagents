@@ -9593,6 +9593,12 @@ fn a_note_saved_as_keeps_what_was_typed_while_its_file_opened() {
 
 #[test]
 fn a_note_saved_as_leaves_what_something_else_wrote_there_since() {
+    for as_it_lands in [false, true] {
+        leaves_what_something_else_wrote(as_it_lands);
+    }
+}
+
+fn leaves_what_something_else_wrote(as_it_lands: bool) {
     let directory = tempfile::tempdir().unwrap();
     let mut app = configured(&directory);
     drop(app.update(Message::NewTab));
@@ -9603,10 +9609,14 @@ fn a_note_saved_as_leaves_what_something_else_wrote_there_since() {
     let destination = directory.path().join("later.txt");
     let saved = app.finish_save_as(id, Ok(Some(destination.clone())));
     paste(&mut app, id, "second\n");
-    std::fs::write(&destination, "agent\n").unwrap();
+    if as_it_lands {
+        write_as_the_save_lands(&destination);
+    } else {
+        std::fs::write(&destination, "newer\n").unwrap();
+    }
     run_tasks(&mut app, saved);
 
-    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "agent\n");
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "newer\n");
     assert_eq!(app.untitled_text(id), "first\nsecond\n");
     assert!(app.notice.as_deref().unwrap().contains("later.txt"));
 }
@@ -9833,6 +9843,108 @@ fn save_as_asks_again_about_a_file_that_changed_since() {
         run_tasks(&mut app, task);
         assert_eq!(std::fs::read_to_string(&destination).unwrap(), "mine\n");
         assert!(!app.sourced_notices.contains_key(&NoticeSource::SaveAs));
+    }
+}
+
+/// Has another program write "newer" as this thread's next save lands, after
+/// the last look at `file`.
+fn write_as_the_save_lands(file: &Path) {
+    let file = file.to_path_buf();
+    cagents::repository::editor_file::fixture_before_exchange(move || {
+        std::fs::write(file, "newer\n").unwrap();
+    });
+}
+
+/// The files beside `file` that saves left there, by name and text.
+fn left_beside(file: &Path) -> Vec<(String, String)> {
+    std::fs::read_dir(file.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().unwrap().is_file() && entry.path() != file)
+        .map(|entry| {
+            let name = entry.file_name().into_string().unwrap();
+            (name, std::fs::read_to_string(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn save_as_asks_again_about_a_file_written_as_the_save_lands() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    drop(app.update(Message::NewTab));
+    let id = app.active.unwrap();
+    load_selected(&mut app, id);
+    paste(&mut app, id, "mine\n");
+    let destination = directory.path().join("existing.md");
+    std::fs::write(&destination, "original\n").unwrap();
+    drop(app.save_as(id));
+    let agreed = file_version(&destination);
+    write_as_the_save_lands(&destination);
+    // The chooser it opens again is not answered.
+    drop(app.update(Message::SavedAs(id, Ok(Some(destination.clone())), agreed)));
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "newer\n");
+    assert_eq!(app.untitled_text(id), "mine\n");
+    assert!(app.pending_save_as.contains_key(&id), "it asks again");
+    assert!(app.notices_text().unwrap().contains("existing.md"));
+}
+
+/// Nothing else names the version left beside the file, so the window that
+/// was closing stays open to do it.
+#[test]
+fn a_version_save_as_left_beside_the_file_is_named() {
+    for saved in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let chosen = tempfile::tempdir().unwrap();
+        let mut app = configured(&directory);
+        app.owns_session = true;
+        drop(app.update(Message::NewTab));
+        let id = app.active.unwrap();
+        load_selected(&mut app, id);
+        paste(&mut app, id, "mine\n");
+        let destination = chosen.path().canonicalize().unwrap().join("existing.md");
+        std::fs::write(&destination, "original\n").unwrap();
+        drop(app.update(Message::CloseWindow));
+        assert_eq!(app.closing, Some(id));
+        drop(app.update(Message::SaveClose));
+
+        let agreed = file_version(&destination);
+        write_as_the_save_lands(&destination);
+        // Either the files can't be exchanged back, or a third version has
+        // the name by then.
+        let fault = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (held, newest) = (fault.clone(), destination.clone());
+        cagents::repository::editor_file::fixture_after_exchange(move || {
+            if saved {
+                *held.borrow_mut() = Some(cagents::fs_safety::fixture_no_exchange());
+            } else {
+                let staged = newest.with_extension("staged");
+                std::fs::write(&staged, "newest\n").unwrap();
+                std::fs::rename(staged, newest).unwrap();
+            }
+        });
+        let task = app.update(Message::SavedAs(id, Ok(Some(destination.clone())), agreed));
+        drop(fault.take());
+
+        let text = if saved { "mine\n" } else { "newest\n" };
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), text);
+        let left = left_beside(&destination);
+        let [(name, kept)] = &left[..] else {
+            panic!("{left:?}");
+        };
+        assert_eq!(kept, "newer\n");
+        let notice = app.notices_text().unwrap();
+        assert!(notice.contains(name), "{notice}");
+        assert!(notice.contains(destination.to_str().unwrap()), "{notice}");
+        if saved {
+            assert!(!app.exiting, "the window stays open to say it");
+            run_tasks(&mut app, task);
+            assert!(app.tabs.is_empty(), "the note was saved and closed");
+            assert_eq!(app.closing, None);
+            assert!(app.notices_text().unwrap().contains(name));
+        } else {
+            assert_eq!(app.untitled_text(id), "mine\n");
+        }
     }
 }
 

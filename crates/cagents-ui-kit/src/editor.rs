@@ -9,6 +9,9 @@ use std::{
 use thiserror::Error;
 
 use crate::fs_safety::{self, ResolveError, Root};
+use crate::repository::editor_file::{
+    ReplaceRefusal, kept_another_version, names_kept_version, publish_replacement,
+};
 
 mod image_load;
 pub mod language;
@@ -1237,220 +1240,78 @@ fn check_svg_layers(
     Ok(())
 }
 
-/// Replaces a regular file's contents atomically, preserving its permissions,
-/// its POSIX access ACL and its content extended attributes.
-///
-/// The destination is compared against the baseline the buffer was loaded from
-/// unless `overwrite` is set, and a mismatch is reported rather than
-/// overwritten.
-pub fn save_file(
-    worktree: &Path,
-    relative_path: &Path,
-    text: &str,
-    expected_disk_hash: blake3::Hash,
-    overwrite: bool,
-) -> Result<SaveOutcome, FileIoError> {
-    let _protection = crate::worktree_cleanup::protect(worktree).map_err(io_error)?;
-    save_file_with_hooks(
-        worktree,
-        relative_path,
-        text,
-        expected_disk_hash,
-        overwrite,
-        || Ok(()),
-        fs_safety::sync_directory,
-    )
-}
-
-fn save_file_with_hooks(
-    worktree: &Path,
-    relative_path: &Path,
-    text: &str,
-    expected_disk_hash: blake3::Hash,
-    overwrite: bool,
-    before_publish: impl FnOnce() -> io::Result<()>,
-    sync_parent: impl FnOnce(&Root) -> io::Result<()>,
-) -> Result<SaveOutcome, FileIoError> {
-    validate_repo_path(relative_path)?;
-    let root = worktree_root(worktree)?;
-    let (parent, name) =
-        fs_safety::open_parent_beneath(&root, relative_path).map_err(resolve_error)?;
-    let name = Path::new(&name);
-    // The destination is classified by name once, only to refuse a symlink
-    // without opening it, and then opened; every decision that follows — its
-    // mode, its ACL, its attributes and the bytes the conflict check hashes —
-    // is taken from that one descriptor, so nothing can be swapped in behind
-    // the name between the check and the save.
-    let listed = fs_safety::metadata_beneath(&parent, name).map_err(resolve_error)?;
-    if listed.file_type().is_symlink() {
-        return Err(FileIoError::Io(
-            "the destination is no longer a regular file".into(),
-        ));
-    }
-    let mut destination = fs_safety::open_beneath(&parent, name).map_err(resolve_error)?;
-    let metadata = fs_safety::metadata_of(&destination).map_err(io_error)?;
-    if !metadata.is_file() {
-        return Err(FileIoError::Io(
-            "the destination is no longer a regular file".into(),
-        ));
-    }
-
-    // A forced save compares nothing, so it reads nothing. An ordinary save
-    // bounds the read the way `load_file` does rather than reading whatever is
-    // there now: this worktree is shared with coding agents, so the
-    // destination can have been replaced by a file far larger than the editor
-    // would ever open. Reading one byte past the limit is enough to answer the
-    // only question being asked, because a buffer can never have been loaded
-    // from a file that long and the hashes therefore cannot match.
-    if !overwrite {
-        let disk =
-            fs_safety::read_bounded(&mut destination, MAX_EDITABLE_FILE_BYTES).map_err(io_error)?;
-        let disk_hash = blake3::hash(&disk);
-        if disk_hash != expected_disk_hash {
-            return Ok(SaveOutcome::Conflict { disk_hash });
-        }
-    }
-
-    let durability = publish_replacement(
-        &parent,
-        name,
-        &destination,
-        text.as_bytes(),
-        metadata.permissions(),
-        before_publish,
-        sync_parent,
-    )?;
-    Ok(SaveOutcome::Saved {
-        content_hash: blake3::hash(text.as_bytes()),
-        durability,
-    })
-}
-
 /// Replaces the regular file at `path`, or the one a link there leads to, with
-/// `text` as [`save_file`] does, if it is still at `version`. Answers whether
-/// it was; another file, or none, is left as it is.
+/// `text`, if it is still at `version`; see [`publish_replacement`]. Another
+/// file, or none, is left as it is, and refused as [`ReplaceRefusal::Changed`].
+///
+/// Answers what to tell the person when the save went through and another
+/// version was kept beside the file. A failure names one kept there itself.
 pub fn replace_version(
     path: &Path,
     version: fs_safety::FileRevision,
     text: &str,
-) -> Result<bool, FileIoError> {
+) -> Result<Option<String>, ReplaceRefusal> {
     let path = match fs::canonicalize(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        path => path.map_err(io_error)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(ReplaceRefusal::Changed);
+        }
+        path => path.map_err(|error| error.to_string())?,
     };
     let (Some(parent), Some(name)) = (path.parent(), path.file_name().map(Path::new)) else {
-        return Err(FileIoError::Io("the path names no file".into()));
+        return Err(ReplaceRefusal::Failed("the path names no file".into()));
     };
-    let _protection = crate::worktree_cleanup::protect(parent).map_err(io_error)?;
-    let parent = worktree_root(parent)?;
-    let current = || {
+    let _protection =
+        crate::worktree_cleanup::protect(parent).map_err(|error| error.to_string())?;
+    let parent = worktree_root(parent).map_err(|error| error.to_string())?;
+    let unchanged = || {
         fs_safety::metadata_beneath(&parent, name)
             .is_ok_and(|entry| fs_safety::FileRevision::from_metadata(&entry) == version)
+            .then_some(())
+            .ok_or(ReplaceRefusal::Changed)
     };
-    if !current() {
-        return Ok(false);
-    }
+    unchanged()?;
     let Some(destination) =
-        fs_safety::open_beneath_writable(&parent, name).map_err(resolve_error)?
+        fs_safety::open_beneath_writable(&parent, name).map_err(|error| error.to_string())?
     else {
-        return Err(FileIoError::Io("the file is read-only".into()));
+        return Err(ReplaceRefusal::Failed("the file is read-only".into()));
     };
-    let metadata = fs_safety::metadata_of(&destination).map_err(io_error)?;
-    if !metadata.is_file() {
-        return Err(FileIoError::Io("the path names no regular file".into()));
+    if !fs_safety::metadata_of(&destination)
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err(ReplaceRefusal::Failed(
+            "the path names no regular file".into(),
+        ));
     }
     let published = publish_replacement(
         &parent,
         name,
-        &destination,
         text.as_bytes(),
-        metadata.permissions(),
-        || {
-            current()
-                .then_some(())
-                .ok_or_else(|| io::Error::other("the file changed"))
-        },
+        unchanged,
+        // Its version alone, which is compared anyway: the person agreed to
+        // replace the file whatever it holds, and it can be of any size.
+        |_, _| true,
         fs_safety::sync_directory,
     );
     match published {
-        Ok(durability) => {
-            if let SaveDurability::Unconfirmed { error } = durability {
-                tracing::warn!(path = %path.display(), %error, "the disk did not confirm a save");
+        Ok(published) => {
+            let Some(warning) = published.durability_error else {
+                return Ok(None);
+            };
+            if kept_another_version(&warning) {
+                return Ok(Some(warning));
             }
-            Ok(true)
+            tracing::warn!(path = %path.display(), %warning, "the disk did not confirm a save");
+            Ok(None)
         }
-        Err(_) if !current() => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-/// Writes `bytes` into a temporary sibling that carries the destination's
-/// ownership, permissions, access ACL and content attributes, then renames it over the
-/// destination.
-///
-/// The replacement is a new inode, so every piece of metadata the old one
-/// carried has to be reproduced deliberately — `st_mode` alone leaves an
-/// ACL-bearing file readable by the wrong people and silently drops the user's
-/// extended attributes.
-fn publish_replacement(
-    parent: &Root,
-    name: &Path,
-    destination: &File,
-    bytes: &[u8],
-    permissions: Permissions,
-    before_publish: impl FnOnce() -> io::Result<()>,
-    sync_parent: impl FnOnce(&Root) -> io::Result<()>,
-) -> Result<SaveDurability, FileIoError> {
-    let (mut temporary, temporary_name) =
-        fs_safety::create_temporary_in(parent, 0o600).map_err(resolve_error)?;
-    let result = (|| {
-        // Establish access rules before any sensitive bytes exist: otherwise
-        // the final chmod could briefly expose a mode-only view of an ACL.
-        fs_safety::copy_ownership(destination, &temporary).map_err(io_error)?;
-        fs_safety::copy_access_acl(destination, &temporary).map_err(io_error)?;
-        temporary.write_all(bytes).map_err(io_error)?;
-        // Set the mode after writing: writing can clear set-ID permission bits.
-        temporary.set_permissions(permissions).map_err(io_error)?;
-        // ...and reinstate the ACL after it, because the kernel rewrites the
-        // ACL's mask from the mode.
-        fs_safety::copy_access_acl(destination, &temporary).map_err(io_error)?;
-        let lost = fs_safety::copy_extended_attributes(destination, &temporary);
-        temporary.sync_all().map_err(io_error)?;
-        before_publish().map_err(io_error)?;
-        fs_safety::rename_within(parent, &temporary_name, name.as_os_str())
-            .map_err(resolve_error)?;
-        Ok(lost)
-    })();
-    let lost = match result {
-        Ok(lost) => lost,
-        Err(error) => {
-            if let Err(cleanup_error) = fs_safety::unlink_within(parent, &temporary_name) {
-                return Err(FileIoError::Io(format!(
-                    "{error}; could not remove partial save: {cleanup_error}"
-                )));
-            }
-            return Err(error);
+        // Deleted, say, in the last moment.
+        Err(ReplaceRefusal::Failed(error))
+            if !names_kept_version(&error) && unchanged().is_err() =>
+        {
+            Err(ReplaceRefusal::Changed)
         }
-    };
-    // The bytes are published. Losing an optional attribute is not worth
-    // failing a save that already succeeded, but it must not be silent either.
-    for attribute in lost {
-        tracing::warn!(
-            path = %parent.path().join(name).display(),
-            %attribute,
-            "saved file did not receive one of its extended attributes"
-        );
+        Err(refusal) => Err(refusal),
     }
-    // The rename has replaced the destination. From this point onward, an I/O
-    // failure must be reported as a successful replacement with unconfirmed
-    // durability; returning `Err` would falsely tell callers the old baseline
-    // is still on disk.
-    Ok(match sync_parent(parent) {
-        Ok(()) => SaveDurability::Durable,
-        Err(error) => SaveDurability::Unconfirmed {
-            error: error.to_string(),
-        },
-    })
 }
 
 /// Moves a regular file to a new repository-relative name without replacing
