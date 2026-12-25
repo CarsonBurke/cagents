@@ -1050,12 +1050,30 @@ pub fn chat_may_return(card: &CardState) -> bool {
     matches!(card.kind, CardKind::Chat(_)) && is_snapshot_absence(&card.existence)
 }
 
-/// Whether `card` is a chat or terminal left out of a snapshot (or whose close
-/// was retracted) that may return as an open chat, subject to conversion checks
-/// in storage.
+/// Whether `terminal` is an archived terminal whose live recipe was
+/// transferred to another card.
+fn is_archived_terminal(terminal: &TerminalSession) -> bool {
+    matches!(
+        &terminal.continuity,
+        TerminalContinuity::Failed { typed_error, .. } if typed_error.code == "archived_transcript"
+    )
+}
+
+/// Whether a closed card of `kind` can return as an open chat, subject to
+/// conversion checks in storage.
+pub fn card_kind_may_return_as_chat(kind: &CardKind) -> bool {
+    match kind {
+        CardKind::Chat(_) => true,
+        CardKind::Terminal(terminal) => !is_archived_terminal(terminal),
+        _ => false,
+    }
+}
+
+/// Whether `card` is a chat or non-archived terminal left out of a snapshot
+/// (or whose close was retracted) that may return as an open chat, subject to
+/// conversion checks in storage.
 pub fn card_may_return_as_chat(card: &CardState) -> bool {
-    matches!(card.kind, CardKind::Chat(_) | CardKind::Terminal(_))
-        && is_snapshot_absence(&card.existence)
+    card_kind_may_return_as_chat(&card.kind) && is_snapshot_absence(&card.existence)
 }
 
 pub(super) fn is_explicit_close(existence: &Existence) -> bool {

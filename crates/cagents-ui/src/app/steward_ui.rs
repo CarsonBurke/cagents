@@ -255,9 +255,19 @@ impl Cagents {
                         Task::none()
                     } else {
                         let card_id = CardId::from_uuid(agent.id.as_uuid());
+                        let returning_as_chat = matches!(
+                            agent.session,
+                            Some(crate::agent_execution::HostedSession::Chat(_))
+                        ) && agent.console.is_none();
                         if let Some(closed) = self
                             .closed_pane(card_id)
-                            .filter(|card| !cagents_window_store::card_may_return_as_chat(card))
+                            .filter(|card| {
+                                !(if returning_as_chat {
+                                    cagents_window_store::card_may_return_as_chat(card)
+                                } else {
+                                    cagents_window_store::chat_may_return(card)
+                                })
+                            })
                             .cloned()
                         {
                             if active || self.steward_run_is_active(agent.id) {
@@ -334,9 +344,27 @@ impl Cagents {
         });
         let run_active = self.steward_run_is_active(agent);
         if run_active {
+            let returning_as_chat = self
+                .workspace_model
+                .agents
+                .iter()
+                .find(|listed| listed.id == agent)
+                .or_else(|| self.withdrawn_automation_agent(card_id))
+                .is_some_and(|listed| {
+                    matches!(
+                        listed.session,
+                        Some(crate::agent_execution::HostedSession::Chat(_))
+                    ) && listed.console.is_none()
+                });
             if let Some(closed) = self
                 .closed_pane(card_id)
-                .filter(|card| !cagents_window_store::card_may_return_as_chat(card))
+                .filter(|card| {
+                    !(if returning_as_chat {
+                        cagents_window_store::card_may_return_as_chat(card)
+                    } else {
+                        cagents_window_store::chat_may_return(card)
+                    })
+                })
                 .cloned()
             {
                 if let Some(why) = self.session_link_held() {

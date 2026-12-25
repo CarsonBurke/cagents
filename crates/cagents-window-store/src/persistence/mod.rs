@@ -54,8 +54,8 @@ use save::{
     save_workspace_transaction,
 };
 pub use save::{
-    SNAPSHOT_ABSENCE_REASON, card_may_return_as_chat, chat_identity_change, chat_may_return,
-    is_snapshot_absence,
+    SNAPSHOT_ABSENCE_REASON, card_kind_may_return_as_chat, card_may_return_as_chat,
+    chat_identity_change, chat_may_return, is_snapshot_absence,
 };
 mod transcripts;
 #[cfg(feature = "host")]

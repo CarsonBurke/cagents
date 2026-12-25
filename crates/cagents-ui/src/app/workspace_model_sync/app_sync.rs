@@ -374,8 +374,9 @@ impl Cagents {
             );
             self.shared_views.deferred_project_order = Some((snapshot_sequence, read));
         }
-        if same_registry {
-            self.admit_reopened_panes(&model.views);
+        if same_registry && !self.shared_views.closed.is_empty() {
+            let admitted: Vec<&crate::workspace_model::views::View> = model.views.iter().collect();
+            self.admit_reopened_panes(&admitted);
         }
         // `model.sequence` may retain a newer receipt's high watermark; the
         // caller's original read sequence is the complete baseline's floor.
@@ -2222,7 +2223,28 @@ impl Cagents {
         changes: ViewChanges,
         current: bool,
     ) -> bool {
-        self.admit_reopened_panes(&changes.views);
+        if !self.shared_views.closed.is_empty() && !changes.views.is_empty() {
+            let admitted: Vec<&crate::workspace_model::views::View> = changes
+                .views
+                .iter()
+                .filter(|view| {
+                    let sequence = changes
+                        .observed
+                        .get(&view.scope)
+                        .copied()
+                        .unwrap_or(changes.sequence);
+                    !self
+                        .shared_views
+                        .scope_absences
+                        .get(&view.scope)
+                        .is_some_and(|absence| *absence >= sequence)
+                        && !changes.removed.iter().any(|(scope, revision)| {
+                            *scope == view.scope && view.revision <= *revision
+                        })
+                })
+                .collect();
+            self.admit_reopened_panes(&admitted);
+        }
         let shared_views = &mut self.shared_views;
         let retirements = &mut shared_views.terminal_retirements;
         let changed = crate::workspace_model::registry_copy::install_view_changes(
