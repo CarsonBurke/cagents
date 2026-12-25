@@ -593,12 +593,11 @@ The Source control, Files and Search views:
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for
-action buttons on hover. A row too narrow for its file's path shows the whole of
-it in a tooltip. **Untracked** leaves out ignored files. **Add to .gitignore**, in
-an untracked file's right-click menu, adds that one file or folder to the
-`.gitignore` at the top of the checkout. If another rule still includes it, a
-notice names that rule. Lists and counts update by themselves; where cagents
-can't watch the files, as on a network drive, they can be a minute behind.
+action buttons on hover. **Untracked** leaves out ignored files. **Add to
+.gitignore**, in an untracked file's right-click menu, adds that one file or folder
+to the `.gitignore` at the top of the checkout. If another rule still includes it, a
+notice names that rule. Lists and counts update by themselves; where cagents can't
+watch the files, as on a network drive, they can be a minute behind.
 
 ### If creating a pull request fails
 

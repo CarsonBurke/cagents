@@ -557,23 +557,6 @@ struct Measured {
     /// Where wrapped text is held to fewer lines than it takes, or was cut
     /// to a budget, the last line it shows, which fades.
     last: Option<LastLine>,
-    /// Some of the text isn't drawn whole: it fades, is elided or is left out.
-    short: bool,
-}
-
-/// Whether a [`FadeText`] under `tree`, as last laid out, draws less than its
-/// whole text. A line with marks isn't asked.
-pub(crate) fn draws_text_short(tree: &Tree) -> bool {
-    (tree.tag == tree::Tag::of::<Measured>() && tree.state.downcast_ref::<Measured>().short)
-        || tree.children.iter().any(draws_text_short)
-}
-
-/// Whether the shaper set an ellipsis in `buffer`'s text. Its glyph covers
-/// none of the line's own text.
-fn is_elided(buffer: &cosmic::iced::advanced::graphics::text::cosmic_text::Buffer) -> bool {
-    buffer
-        .layout_runs()
-        .any(|run| run.glyphs.iter().any(|glyph| glyph.start == glyph.end))
 }
 
 /// The last line a wrapped text shows, from the text's top left.
@@ -822,7 +805,6 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
             *tree.state.downcast_mut::<Measured>() = Measured {
                 natural: node.size().width,
                 last,
-                short: last.is_some(),
             };
             return layout::Node::new(Size::new(
                 node.size().width,
@@ -846,22 +828,11 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
                 .min_bounds()
                 .width
         });
-        // An elided line is laid out as wide as what it keeps.
-        let elided = plain
-            && self.edge == FadeEdge::Middle
-            && is_elided(
-                line.state
-                    .downcast_ref::<TextState>()
-                    .paragraph
-                    .raw()
-                    .buffer(),
-            );
-        let width = node.size().width;
         *tree.state.downcast_mut::<Measured>() = Measured {
             natural,
             last: None,
-            short: elided || self.cut || natural > width + 0.5,
         };
+        let width = node.size().width;
         if width < self.least && natural > width + 0.5 {
             return layout::Node::new(Size::new(0.0, node.size().height));
         }
@@ -1286,19 +1257,6 @@ mod tests {
         let (head, tail) = elided.split_once('\u{2026}').expect(&elided);
         assert!(name.starts_with(head) && head.len() > 4, "{elided}");
         assert!(name.ends_with(tail) && tail.ends_with("07.md"), "{elided}");
-        let is_short = |label: &'static str, room| {
-            let mut line: Element<'_, ()> = file_label(label).width(Length::Fill).into();
-            let mut tree = Tree::new(line.as_widget());
-            line.as_widget_mut().layout(
-                &mut tree,
-                &headless_renderer(),
-                &layout::Limits::new(Size::ZERO, Size::new(room, 100.0)),
-            );
-            draws_text_short(&tree)
-        };
-        assert!(!is_short(name, 2000.0) && is_short(name, room));
-        let path = "notes/overnight_macro_plan_20261207.md";
-        assert!(!is_short(path, 2000.0) && is_short(path, room));
         // A path still gives way at its start, by fading.
         let (path, _) = shown(
             file_label("notes/overnight_macro_plan_20261207.md").width(Length::Fill),

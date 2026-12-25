@@ -18,7 +18,6 @@ mod editable;
 mod fade_text;
 #[cfg(test)]
 pub(crate) use fade_text::SHAPED as TWO_LINE_TITLES_SHAPED;
-pub(crate) use fade_text::draws_text_short;
 pub use fade_text::{FadeEdge, FadeText, MeasuredWidth, Stretch, fade_text, file_label};
 pub mod field;
 mod find_options;

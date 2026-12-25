@@ -7589,51 +7589,6 @@ fn space_stages_one_file_after_another_and_delete_asks_about_the_focused_one() {
     assert_eq!(panel.space(&source), Some(("unstage", "a.rs".to_owned())));
 }
 
-/// A row whose name or folder is drawn short says the whole path when pointed
-/// at; one that shows all of it has nothing to add.
-#[test]
-fn a_change_row_cut_short_shows_its_whole_path() {
-    use cosmic::iced::{Event, Point, advanced::mouse, time::Instant, window};
-    use std::time::Duration;
-
-    let folder = "a/deep/folder/with/more/levels/than/a/narrow/panel/has/room/for";
-    let deep = format!("{folder}/a.rs");
-    let long = format!("src/{}.rs", "a_long_name_".repeat(8));
-    let paths = ["b.rs", "src/c.rs", &deep, &long];
-    let source = changed_files(&[], &paths);
-    // Beneath its folders in a tree, a short name shows in full.
-    for (mut panel, short) in [
-        (PanelKeys::new(), [false, false, true, true]),
-        (PanelKeys::tree(), [false, false, false, true]),
-    ] {
-        for (path, short) in paths.into_iter().zip(short) {
-            let mark = change_row_mark(
-                &source.key,
-                PanelSection::for_area(ChangeArea::Unstaged),
-                crate::interaction::RowKind::Item,
-                repo_path(path),
-            );
-            let mut found = MarkedControls::default();
-            panel.show(&source, Some(&mut found), &[]);
-            let row = found.controls.iter().find(|row| row.mark == mark);
-            let at = Point::new(100.0, row.expect("the row is listed").middle);
-            panel.send(
-                &source,
-                None,
-                mouse::Cursor::Available(at),
-                vec![
-                    Event::Mouse(mouse::Event::CursorMoved { position: at }),
-                    Event::Window(window::Event::RedrawRequested(
-                        Instant::now() + Duration::from_secs(2),
-                    )),
-                ],
-            );
-            let open = crate::interaction::open_tooltips(panel.tree.as_ref().unwrap());
-            assert_eq!(open, usize::from(short), "{path}");
-        }
-    }
-}
-
 #[test]
 fn staging_goes_on_from_the_changed_files_to_the_new_ones() {
     let source = |unstaged: &[&str]| {

@@ -3003,7 +3003,6 @@ fn branch_changes_section<'a>(
             ),
             modal_open,
         );
-        let button = crate::interaction::tooltip_where_short(button, &*row.label);
         rows.push(crate::sticky_tree::Row {
             depth: file.depth,
             directory: false,
@@ -3220,7 +3219,6 @@ fn change_row_view<'a>(
         selected,
         modal_open,
     );
-    let identity = crate::interaction::tooltip_where_short(identity, &*chrome.label);
     let identity = if modal_open {
         identity
     } else {
@@ -5040,7 +5038,7 @@ fn commit_changes_section<'a>(
                     0,
                     widget::row::with_children(vec![
                         crate::file_icon::icon(entry.path.as_path()).into(),
-                        crate::ui_controls::file_label(label.clone())
+                        crate::ui_controls::file_label(label)
                             .width(Length::Fill)
                             .into(),
                         semantic_caption(change_kind_label(entry.kind), tone),
@@ -5061,7 +5059,7 @@ fn commit_changes_section<'a>(
                     modal_open,
                 );
                 column = column.push(RowInteraction::listed(
-                    crate::interaction::tooltip_where_short(button, label),
+                    button,
                     review_row_mark(key, &scope, RowKind::Item, &entry.path),
                     None,
                 ));
