@@ -481,8 +481,8 @@ fn a_statement_signed_as_something_else_says_nothing() {
 #[test]
 fn the_version_somebody_asked_for_comes_first() {
     let world = World::new("0.2.19", &old());
-    world.publish("0.2.21", &new(), &old());
     world.publish("0.2.20", &old(), &old());
+    world.publish("0.2.21", &new(), &old());
     let ask = |version: &str| {
         let lock = world.install.lock().unwrap();
         let wanted = Wanted {
@@ -497,13 +497,17 @@ fn the_version_somebody_asked_for_comes_first() {
             .unwrap();
     };
     let offered = || world.prepare().unwrap().unwrap().version().to_owned();
-    ask("0.2.21");
-    assert_eq!(offered(), "0.2.21");
-    // One that is not there, or not newer, does not keep the others away.
-    for useless in ["0.2.30", "0.2.18"] {
+    ask("0.2.20");
+    assert_eq!(offered(), "0.2.20");
+    // One that is not there, not newer or not offered does not keep the others
+    // away.
+    for useless in ["0.2.20-1", "0.2.18", "0.2.30"] {
         ask(useless);
-        assert_eq!(offered(), "0.2.20");
+        assert_eq!(offered(), "0.2.21");
     }
+    world.latest("0.2.20");
+    ask("0.2.21");
+    assert_eq!(offered(), "0.2.20");
     // Another computer runs that one, and it is to be ready here as well.
     let only = Stager {
         first: Some("0.2.21"),

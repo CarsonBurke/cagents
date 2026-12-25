@@ -2,7 +2,7 @@
 //! what is stored here, that it works.
 
 use crate::{Error, Event, Result, Stager, failed, newer, only_one};
-use cagents_install::{Install, Tree};
+use cagents_install::{Install, Lock, State, Tree};
 use serde::Deserialize;
 use std::{
     fs::{self, File},
@@ -162,35 +162,46 @@ impl Stager<'_> {
     fn tidy(&self) -> Result<()> {
         let install = self.install;
         let lock = install.lock()?;
-        let current = install.current()?;
+        // Unknown without a network.
         let state = install.state();
-        // Unknown after a look that failed.
         let latest = state.checked.as_ref();
         let latest = latest.and_then(|checked| checked.version.as_deref());
+        self.take_back(&lock, &state, latest)?;
+        install.write_starter(&lock)?;
+        install.collect(lock)?;
+        Ok(())
+    }
+
+    /// Forgets an offer that is none any more, and that somebody wants a
+    /// version that is not offered, while `latest` is what everybody is.
+    pub(crate) fn take_back(&self, lock: &Lock, state: &State, latest: Option<&str>) -> Result<()> {
+        let install = self.install;
+        let current = install.current()?;
         let after = |version: &str| newer(version, current.version());
+        let offered =
+            |version: &str| latest.is_none_or(|latest| self.offered(state, version, latest));
         // A damaged list, or a folder somebody deleted, is no version either.
         let stands = match install.next() {
             Ok(None) => true,
             Ok(Some(next)) => {
                 after(next.version()).unwrap_or(false)
                     && !state.refuses(next.name(), next.version())
-                    && latest.is_none_or(|latest| {
-                        self.offered(&state, next.name(), next.version(), latest)
-                    })
+                    && offered(next.version())
                     && next.complete().is_ok()
             }
             Err(_) => false,
         };
         if !stands {
-            install.set_next(&lock, None)?;
+            install.set_next(lock, None)?;
         }
         if let Some(wanted) = &state.wanted
-            && !after(&wanted.version).unwrap_or(false)
+            && !(after(&wanted.version).unwrap_or(false) && offered(&wanted.version))
         {
-            install.update_state(&lock, |state| state.wanted = None)?;
+            // Somebody may want another one since.
+            install.update_state(lock, |state| {
+                state.wanted.take_if(|it| it == wanted);
+            })?;
         }
-        install.write_starter(&lock)?;
-        install.collect(lock)?;
         Ok(())
     }
 }
