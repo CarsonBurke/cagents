@@ -1,6 +1,6 @@
 //! Bringing a branch up to date with the remote branch it tracks.
 
-use crate::replaced_folders::{self, RAW_WRITTEN, Written, written};
+use crate::replaced_folders::{self, RAW_WRITTEN, Written, listing, written};
 use cagents::{
     process::CommandSpec,
     repository::{
@@ -301,11 +301,12 @@ fn written_by_joining<E: ProcessExecutor>(
     let mut arguments = vec!["diff-tree", "-r"];
     arguments.extend(RAW_WRITTEN);
     arguments.extend(["HEAD", upstream]);
-    let listed = repository.run_checked(
-        &repository.git_literal_read(worktree, arguments),
+    let listed = listing(
+        repository,
+        repository.git_literal_read(worktree, arguments),
         cancellation,
     )?;
-    let mut files: Vec<Written> = written(&listed.stdout).collect();
+    let mut files: Vec<Written> = written(&listed).collect();
     if how == PullHow::Merge {
         files = changed_since_merge_base(repository, worktree, upstream, files, cancellation)?;
     }
@@ -320,11 +321,12 @@ fn written_by_joining<E: ProcessExecutor>(
         ];
         arguments.extend(RAW_WRITTEN);
         arguments.extend(["HEAD", &excluded]);
-        let replayed = repository.run_checked(
-            &repository.git_literal_read(worktree, arguments),
+        let replayed = listing(
+            repository,
+            repository.git_literal_read(worktree, arguments),
             cancellation,
         )?;
-        files.extend(written(&replayed.stdout));
+        files.extend(written(&replayed));
     }
     Ok(files)
 }
@@ -363,8 +365,9 @@ fn ignored_in_the_way<E: ProcessExecutor>(
             "-z",
             "--",
         ];
-        let listed = repository.run_checked(
-            &repository.git_literal_read(
+        let listed = listing(
+            repository,
+            repository.git_literal_read(
                 worktree,
                 arguments
                     .into_iter()
@@ -375,7 +378,6 @@ fn ignored_in_the_way<E: ProcessExecutor>(
         )?;
         ignored.extend(
             listed
-                .stdout
                 .split(|byte| *byte == 0)
                 .filter_map(|name| RepoPath::from_bytes(name).ok()),
         );
@@ -408,8 +410,9 @@ fn changed_since_merge_base<E: ProcessExecutor>(
     let (Some(base), None) = (bases.next(), bases.next()) else {
         return Ok(files);
     };
-    let listed = repository.run_checked(
-        &repository.git_literal_read(
+    let listed = listing(
+        repository,
+        repository.git_literal_read(
             worktree,
             [
                 "diff-tree",
@@ -423,7 +426,7 @@ fn changed_since_merge_base<E: ProcessExecutor>(
         ),
         cancellation,
     )?;
-    let changed: BTreeSet<_> = listed.stdout.split(|byte| *byte == 0).collect();
+    let changed: BTreeSet<_> = listed.split(|byte| *byte == 0).collect();
     files.retain(|file| changed.contains(file.path.as_bytes()));
     Ok(files)
 }

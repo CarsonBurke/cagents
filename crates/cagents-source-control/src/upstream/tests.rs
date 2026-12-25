@@ -816,3 +816,67 @@ fn a_pull_does_not_delete_files_in_a_submodule_that_is_not_checked_out() {
         }
     }
 }
+
+/// A commit after HEAD that adds this many files, whose names alone are more
+/// than a command may print by default. None of them is on the disk.
+fn commit_much(worktree: &Path) -> (String, usize) {
+    const FILES: usize = 5000;
+    let run = |arguments: &[&str], input: String| {
+        let service = service();
+        let output = service
+            .run_checked(
+                &service
+                    .git_read(worktree, arguments.iter().copied())
+                    .stdin(input),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let blob = run(&["hash-object", "-w", "--stdin"], String::new());
+    let files = (0..FILES).map(|file| format!("100644 blob {blob}\t{file}\n"));
+    let mut tree = run(&["mktree"], files.collect());
+    let folder = "folder".repeat(40);
+    for _ in 0..15 {
+        tree = run(&["mktree"], format!("040000 tree {tree}\t{folder}\n"));
+    }
+    let commit = run(
+        &["commit-tree", &tree, "-p", "HEAD", "-m", "much"],
+        String::new(),
+    );
+    (commit, FILES)
+}
+
+/// Failing to read these would leave no way to pull, or out of what a pull
+/// left stopped.
+#[test]
+fn a_commit_with_very_many_files_can_be_looked_through() {
+    let fixture = Fixture::new();
+    let work = &fixture.work;
+    let service = service();
+    let cancel = CancellationToken::new();
+    let (much, files) = commit_much(work);
+    for how in [PullHow::FastForward, PullHow::Merge] {
+        let written = written_by_joining(&service, work, &much, how, &cancel).unwrap();
+        assert_eq!(written.len(), files, "{how:?}");
+    }
+
+    let sequencer = work.join(".git/sequencer");
+    std::fs::create_dir(&sequencer).unwrap();
+    std::fs::write(
+        sequencer.join("todo"),
+        format!("pick {much} stopped\npick {much} later\n"),
+    )
+    .unwrap();
+    let kind = OperationKind::CherryPick;
+    let written = replaced_folders::written_by_later_steps(&service, work, kind, &cancel).unwrap();
+    assert_eq!(written.len(), files);
+
+    git(work, &["update-ref", "HEAD", &much]);
+    let written =
+        written_by_joining(&service, work, "origin/main", PullHow::Rebase, &cancel).unwrap();
+    assert_eq!(written.len(), files);
+    let kind = OperationKind::Merge;
+    let written = replaced_folders::put_back_by_abort(&service, work, kind, &cancel).unwrap();
+    assert_eq!(written.len(), files);
+}

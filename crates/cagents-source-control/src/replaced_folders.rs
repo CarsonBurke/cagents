@@ -4,10 +4,13 @@
 //! beside files it tracks nor a submodule: they go with all that is in them,
 //! and Git reports success.
 
-use crate::stash::{listed_submodules, repository_in_the_way};
-use cagents::repository::{
-    CancellationToken, MutationFailure, MutationOutcome, Oid, OperationKind, ProcessExecutor,
-    RepoPath, RepositoryError, RepositoryService, ValidationError, git_read::NO_SIGNATURES,
+use crate::stash::{LISTING_LIMIT, listed_submodules, repository_in_the_way};
+use cagents::{
+    process::{CommandSpec, DEFAULT_STDERR_LIMIT},
+    repository::{
+        CancellationToken, MutationFailure, MutationOutcome, Oid, OperationKind, ProcessExecutor,
+        RepoPath, RepositoryError, RepositoryService, ValidationError, git_read::NO_SIGNATURES,
+    },
 };
 use std::{
     ffi::OsStr,
@@ -55,6 +58,16 @@ pub(crate) fn written(listed: &[u8]) -> impl Iterator<Item = Written> {
     })
 }
 
+/// What `command` lists, which grows with the repository.
+pub(crate) fn listing<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    command: CommandSpec,
+    cancellation: &CancellationToken,
+) -> Result<Vec<u8>, RepositoryError> {
+    let command = command.output_limits(LISTING_LIMIT, DEFAULT_STDERR_LIMIT);
+    Ok(repository.run_checked(&command, cancellation)?.stdout)
+}
+
 /// A refusal of `doing` where one of `files` would take the place of a folder
 /// with a repository in it, or with files in a submodule that isn't checked
 /// out. Only such a folder is looked through.
@@ -82,8 +95,9 @@ pub(crate) fn refusal<E: ProcessExecutor>(
             continue;
         };
         let nested = nested.strip_prefix(worktree).unwrap_or(&nested);
-        let tracked = repository.run_checked(
-            &repository.git_literal_read(
+        let tracked = listing(
+            repository,
+            repository.git_literal_read(
                 worktree,
                 ["ls-files", "-z", "--"]
                     .map(OsStr::new)
@@ -95,7 +109,6 @@ pub(crate) fn refusal<E: ProcessExecutor>(
         // Moving away a folder whose files are tracked would delete those. For
         // a submodule, or a file it took the place of, Git lists only itself.
         let beside = tracked
-            .stdout
             .split(|byte| *byte == 0)
             .any(|name| name.len() > nested.as_os_str().len());
         let reason = if beside {
@@ -108,13 +121,14 @@ pub(crate) fn refusal<E: ProcessExecutor>(
         }));
     }
     for some in folders.chunks(64) {
-        let tracked = repository.run_checked(
-            &repository
+        let tracked = listing(
+            repository,
+            repository
                 .git_literal_read(worktree, ["ls-files", "--stage", "-z", "--"])
                 .args(some.iter().map(|folder| folder.as_os_str())),
             cancellation,
         )?;
-        let filled = listed_submodules(&tracked.stdout).find(|submodule| {
+        let filled = listed_submodules(&tracked).find(|submodule| {
             worktree
                 .join(submodule.as_path())
                 .read_dir()
@@ -238,8 +252,12 @@ pub(crate) fn put_back_by_abort<E: ProcessExecutor>(
         arguments.push("--cached");
     }
     arguments.extend([begun_at.as_str(), "--"]);
-    let listed = repository.run_checked(&repository.git_read(worktree, arguments), cancellation)?;
-    Ok(written(&listed.stdout).collect())
+    let listed = listing(
+        repository,
+        repository.git_read(worktree, arguments),
+        cancellation,
+    )?;
+    Ok(written(&listed).collect())
 }
 
 /// What the steps of `operation` that are still to come write.
@@ -289,11 +307,12 @@ pub(crate) fn written_by_later_steps<E: ProcessExecutor>(
         commits
     };
     arguments.push("--stdin");
-    let listed = repository.run_checked(
-        &repository.git_read(worktree, arguments).stdin(revisions),
+    let listed = listing(
+        repository,
+        repository.git_read(worktree, arguments).stdin(revisions),
         cancellation,
     )?;
-    Ok(written(&listed.stdout).collect())
+    Ok(written(&listed).collect())
 }
 
 /// The commit that a line of a to-do list applies.

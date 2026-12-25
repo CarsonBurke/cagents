@@ -42,7 +42,7 @@ struct Entry {
 }
 
 /// The most one listing of a repository's files may take.
-const LISTING_LIMIT: usize = 64 * 1024 * 1024;
+pub(crate) const LISTING_LIMIT: usize = 64 * 1024 * 1024;
 
 /// How often a drop is tried while others change the list.
 const DROPS: usize = 3;
