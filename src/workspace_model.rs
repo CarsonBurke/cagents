@@ -411,6 +411,20 @@ pub const NO_REGISTRY: Uuid = Uuid::nil();
 /// one whose registry failed a single read.
 pub const REGISTRY_UNAVAILABLE: &str = "the shared workspace model store is unavailable";
 pub const WORKSPACE_WRITER_UNAVAILABLE: &str = "The workspace model writer is unavailable";
+/// Why the daemon refuses to start an agent whose project is closed. The app
+/// recognizes it by these words (see [`refused_for_closed_project`]), and
+/// daemons of other versions say them too, so they stay as they are.
+pub const TARGET_PROJECT_NOT_OPEN: &str = "The target project is not open";
+
+/// Whether `message`, a refused start's, gives [`TARGET_PROJECT_NOT_OPEN`] as
+/// its reason. The client may first say what did not reopen, in sentences of
+/// its own.
+pub fn refused_for_closed_project(message: &str) -> bool {
+    message
+        .strip_suffix(TARGET_PROJECT_NOT_OPEN)
+        .is_some_and(|before| before.is_empty() || before.ends_with(". "))
+}
+
 /// An observer can repeat its rejected watch on this connection for a read-only snapshot.
 pub const REOPENING_WATCH_AVAILABLE: &str =
     "The replacement is reopening the shared workspace and can serve a read-only observation";
@@ -1518,6 +1532,26 @@ impl CheckoutFixture {
 mod tests {
     use super::*;
     use crate::model::ChannelTitleSource;
+
+    /// Daemons of other versions refuse in the same words, so the literal is
+    /// the contract rather than the constant.
+    #[test]
+    fn a_start_refused_for_its_closed_project_is_told_from_any_other() {
+        for refused in [
+            "The target project is not open",
+            "The saved native conversation could not be reattached. The target project is not open",
+        ] {
+            assert!(refused_for_closed_project(refused), "{refused}");
+        }
+        for other in [
+            "",
+            "The approved agent directory changed: /repo no longer names it",
+            "The provider said: The target project is not open",
+            "The target project is not open yet",
+        ] {
+            assert!(!refused_for_closed_project(other), "{other}");
+        }
+    }
 
     #[test]
     fn linked_worktrees_are_only_those_whose_checkout_names_the_repository_back() {

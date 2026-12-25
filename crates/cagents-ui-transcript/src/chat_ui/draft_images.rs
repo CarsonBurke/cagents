@@ -62,7 +62,7 @@ impl Detached {
         let find = |neighbour: &Attachment| {
             attachments
                 .iter()
-                .position(|attachment| same(attachment, neighbour))
+                .position(|attachment| attachment.is_same(neighbour))
         };
         match &self.before {
             None => 0,
@@ -706,16 +706,6 @@ pub fn remove(attachments: &mut Vec<Attachment>, index: usize) -> Option<Beside>
     })
 }
 
-/// Whether two attachments are the same one: the same receipt, or the same
-/// file.
-fn same(left: &Attachment, right: &Attachment) -> bool {
-    match (&left.reference, &right.reference) {
-        (Some(left), Some(right)) => left.id == right.id && left.device == right.device,
-        (None, None) => left.path == right.path,
-        _ => false,
-    }
-}
-
 /// The draft as the composer's undo history replays it: its text, the
 /// insertions still loading, which follow the text as they follow any edit,
 /// and its attachments and quotes, for the tiles a step added or took off.
@@ -777,7 +767,7 @@ impl EditBuffer<Beside> for Draft<'_> {
         let held = self
             .attachments
             .iter()
-            .position(|attachment| same(attachment, &entry.attachment));
+            .position(|attachment| attachment.is_same(&entry.attachment));
         match (undone, held) {
             (true, None) => {
                 let index = entry.place(self.attachments);

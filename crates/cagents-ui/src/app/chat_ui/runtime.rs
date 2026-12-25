@@ -153,15 +153,7 @@ impl Runtime {
     ) {
         let before = self.attachments.len();
         for attachment in attachments {
-            if !self
-                .attachments
-                .iter()
-                .any(|old| match (&old.reference, &attachment.reference) {
-                    (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
-                    (None, None) => old.path == attachment.path,
-                    _ => false,
-                })
-            {
+            if !self.attachments.iter().any(|old| old.is_same(&attachment)) {
                 self.attachments.push(attachment);
             }
         }
@@ -1617,15 +1609,7 @@ impl Runtime {
         // The same image or file already in the draft stays where it is.
         let fresh: Vec<Attachment> = attachments
             .into_iter()
-            .filter(|attachment| {
-                !files
-                    .iter()
-                    .any(|old| match (&old.reference, &attachment.reference) {
-                        (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
-                        (None, None) => old.path == attachment.path,
-                        _ => false,
-                    })
-            })
+            .filter(|attachment| !files.iter().any(|old| old.is_same(attachment)))
             .collect();
         let added = fresh.len();
         files.splice(file_offset..file_offset, fresh);
@@ -1927,6 +1911,15 @@ impl Runtime {
                     attachments.push(attachment.clone());
                 }
             }
+        }
+        // A side question given back is saved as the draft where there is no
+        // other. OMP's refused prompts are saved apart.
+        if text.trim().is_empty()
+            && attachments.is_empty()
+            && self.session.launch.provider != Provider::Omp
+            && let Some(question) = self.history.last_recoverable()
+        {
+            text.clone_from(&question.text);
         }
         (text, attachments)
     }

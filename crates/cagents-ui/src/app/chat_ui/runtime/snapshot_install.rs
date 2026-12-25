@@ -341,7 +341,7 @@ impl Runtime {
             }
         }
         self.history
-            .refresh(self.session.launch.provider, &snapshot.items);
+            .refresh(self.session.launch.provider, &snapshot);
         if self
             .selected_subagent
             .as_ref()

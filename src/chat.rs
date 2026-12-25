@@ -606,6 +606,15 @@ impl Attachment {
         }
     }
 
+    /// Whether both are the same image, by its receipt, or the same file.
+    pub fn is_same(&self, other: &Self) -> bool {
+        match (&self.reference, &other.reference) {
+            (Some(one), Some(other)) => one.id == other.id && one.device == other.device,
+            (None, None) => self.path == other.path,
+            _ => false,
+        }
+    }
+
     pub fn label(&self) -> String {
         self.reference
             .as_ref()
