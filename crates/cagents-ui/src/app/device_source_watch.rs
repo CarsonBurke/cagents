@@ -177,7 +177,8 @@ impl Cagents {
         self.refresh_ui.device_source_watch.armed(id);
         if !self.refresh_ui.device_source_watch.reports() {
             // The bound worktree's next read catches these up with it.
-            self.inspector_sources.mark_changed();
+            self.inspector_sources
+                .mark_changed(self.sidebar_state.files_query());
         }
         self.schedule_device_source_read()
     }
@@ -189,13 +190,16 @@ impl Cagents {
             return;
         }
         // The other panes' are read as this update ends.
-        self.inspector_sources.mark_changed();
+        self.inspector_sources
+            .mark_changed(self.sidebar_state.files_query());
         // A folder's search results stand while its filter does.
-        if !self
+        let reading = self.refresh_ui.source_cancel.is_some();
+        let query = self.sidebar_state.files_query();
+        if self
             .sidebar_model
             .source_control
             .as_ref()
-            .is_some_and(source_control_ui::searched)
+            .is_none_or(|source| source_control_ui::follows_changes(source, reading, query))
         {
             self.refresh_ui.source_reload.owe(Instant::now(), false);
         }

@@ -2141,6 +2141,94 @@ mod tests {
         assert!(due <= Instant::now() + SOURCE_RELOAD_DELAY);
     }
 
+    /// While the whole folder is read again for a cleared filter, the rows are
+    /// still what the filter found. A change reported then is owed a read.
+    #[test]
+    fn a_change_during_a_cleared_filters_read_is_not_lost() {
+        use crate::file_watch::{FileWatch, Reply, device::DeviceWatches};
+
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_change_during_a_cleared_filters_read_is_not_lost",
+        ) {
+            return;
+        }
+        let (mut app, card, bound, other) = showing_two_device_folders();
+        let watches = DeviceWatches::asking(|_, _| Ok(Reply { observed: vec![] }));
+        let watch = FileWatch::through(&watches);
+        app.refresh_ui.device_source_watch =
+            device_source_watch::DeviceSourceWatch::through(watch.clone());
+        let changed = || Message::RefreshUi(Action::DeviceSourceChanged(watch.id()));
+        let filter = |app: &mut Cagents, query: &str| {
+            drop(app.update(Message::InspectorSidebar(
+                card,
+                SidebarAction::FilesQueryChanged {
+                    key: other.clone(),
+                    query: query.into(),
+                },
+            )));
+        };
+        filter(&mut app, "to");
+        land_folders(&mut app, &bound, &other, "to");
+
+        // Another search under way is not owed one for each change.
+        filter(&mut app, "tod");
+        let due = app.inspector_sources.entries[&other].read_at.unwrap();
+        drop(app.update(Message::RefreshUi(Action::SecondarySourcesDue(due))));
+        assert!(app.inspector_sources.entries[&other].cancel.is_some());
+        drop(app.update(changed()));
+        assert!(!app.inspector_sources.entries[&other].dirty);
+
+        drop(
+            app.update(Message::Sidebar(SidebarAction::ToggleFilesFilter {
+                key: other.clone(),
+            })),
+        );
+        let due = app.refresh_ui.source_reload.due().expect("read again");
+        drop(app.update(Message::RefreshUi(Action::SourceReload(due))));
+        assert!(app.refresh_ui.source_cancel.is_some());
+        assert!(app.inspector_sources.entries[&other].cancel.is_some());
+        assert_eq!(app.refresh_ui.source_reload.due(), None);
+
+        drop(app.update(changed()));
+        land_folders(&mut app, &bound, &other, "");
+        assert!(app.inspector_sources.entries[&other].cancel.is_some());
+        let due = app.refresh_ui.source_reload.due().expect("read once more");
+        assert!(due <= Instant::now() + SOURCE_RELOAD_DELAY);
+    }
+
+    /// A pane whose rows outlasted a failed read goes on saying that they may
+    /// be out of date as it becomes the first pane, until a read lands.
+    #[test]
+    fn a_failed_read_is_still_said_as_its_pane_becomes_the_first() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_failed_read_is_still_said_as_its_pane_becomes_the_first",
+        ) {
+            return;
+        }
+        let (mut app, _, bound, other) = showing_two_device_folders();
+        land_folders(&mut app, &bound, &other, "");
+        drop(app.reload_secondary_source_control(&other));
+        drop(app.update(Message::SecondaryDirectoryFilesLoaded {
+            key: other.clone(),
+            request: app.inspector_sources.entries[&other].generation,
+            result: Err("Lost the connection to poll-test.".into()),
+        }));
+        assert!(app.source_read_failed(&other));
+
+        app.active_workspace = Some(other.canonical_path.clone());
+        drop(app.rebind_source_control());
+        assert!(app.source_control_is_bound(&other));
+        assert!(app.refresh_ui.source_cancel.is_some(), "it is read again");
+        assert!(app.source_read_failed(&other), "the rows are still old");
+
+        drop(app.update(Message::DirectoryFilesLoaded {
+            key: other.clone(),
+            request: app.refresh_ui.source_generation,
+            result: folder_found(&other, ""),
+        }));
+        assert!(!app.source_read_failed(&other));
+    }
+
     /// Every pane shares one filter. Clearing it in one reads the folder of
     /// the other again, whose rows are only what the filter found.
     #[test]

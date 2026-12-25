@@ -87,10 +87,17 @@ impl SecondarySource {
 }
 
 /// Whether `source` shows what a folder project's filter found.
-pub(super) fn searched(source: &SourceControlModel) -> bool {
+fn searched(source: &SourceControlModel) -> bool {
     source
         .folder_listing()
         .is_some_and(|listing| !listing.query.is_empty())
+}
+
+/// Whether `source` is read again when its device reports a change, which a
+/// filter's results are not. Once the filter is cleared, a read under way is
+/// of the whole folder, though the rows are still what the filter found.
+pub(super) fn follows_changes(source: &SourceControlModel, reading: bool, query: &str) -> bool {
+    !searched(source) || (reading && query.is_empty())
 }
 
 impl InspectorSources {
@@ -102,11 +109,11 @@ impl InspectorSources {
             .min()
     }
 
-    /// The device's files changed. The results of a folder's filter stand
-    /// all the same, as the bound folder's do.
-    pub(super) fn mark_changed(&mut self) {
+    /// The device's files changed. The results of a folder's filter, `query`,
+    /// stand all the same, as the bound folder's do.
+    pub(super) fn mark_changed(&mut self, query: &str) {
         for entry in self.entries.values_mut() {
-            if !searched(&entry.model) {
+            if follows_changes(&entry.model, entry.cancel.is_some(), query) {
                 entry.dirty = true;
             }
         }
@@ -117,10 +124,12 @@ impl InspectorSources {
         self.next_generation
     }
 
+    /// Takes the model of a pane the window is now bound to, with whether it
+    /// must be read again and whether its last read failed.
     pub(super) fn take_model(
         &mut self,
         key: &ActiveWorktreeKey,
-    ) -> Option<(SourceControlModel, bool)> {
+    ) -> Option<(SourceControlModel, bool, bool)> {
         let entry = self.entries.remove(key)?;
         let had_inflight = entry.cancel.is_some();
         if let Some(cancel) = entry.cancel {
@@ -131,7 +140,7 @@ impl InspectorSources {
             || had_inflight
             || matches!(entry.model.data_state, sidebar::SidebarDataState::Loading)
             || entry.model.is_reloading();
-        Some((entry.model, needs_reload))
+        Some((entry.model, needs_reload, entry.failed))
     }
 
     /// Keeps the model the window was bound to for another pane that shows
@@ -2085,8 +2094,8 @@ mod tests {
         sources.store_demoted(key_b.clone(), ready, false);
         assert!(!sources.entries[&key_b].dirty);
         sources.entries.get_mut(&key_b).unwrap().dirty = true;
-        let (_, needs_reload) = sources.take_model(&key_b).expect("promoted");
-        assert!(needs_reload);
+        let (_, needs_reload, failed) = sources.take_model(&key_b).expect("promoted");
+        assert!(needs_reload && !failed);
 
         // A pane whose last read failed is read again under either role.
         let failed = SourceControlModel::failed(key_a.clone(), "Lost the connection");
@@ -2096,8 +2105,8 @@ mod tests {
         sources.store_demoted(key_b.clone(), kept, true);
         assert!(sources.entries[&key_b].dirty);
         sources.entries.get_mut(&key_b).unwrap().dirty = false;
-        let (_, needs_reload) = sources.take_model(&key_b).expect("promoted");
-        assert!(needs_reload);
+        let (_, needs_reload, failed) = sources.take_model(&key_b).expect("promoted");
+        assert!(needs_reload && failed);
     }
 
     #[test]
