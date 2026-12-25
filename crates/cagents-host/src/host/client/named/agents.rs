@@ -232,10 +232,15 @@ pub(super) fn interrupt(
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     let InterruptAgent {
-        authority,
+        mut authority,
         agent,
         including_subagents,
     } = payload::<InterruptAgent>(frame)?;
+    // Tells the person typing in a shell, or an agent run in another's
+    // terminal, from the session whose terminal it is.
+    if let Some(presenter) = host.client_standing().presenter(client_id) {
+        authority.presented_by(presenter);
+    }
     let gate = control_gate(host);
     let _shared = gate.shared();
     // Admitted as the baseline interrupt is.
@@ -327,7 +332,12 @@ pub(super) fn lost(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    let AgentsLost { authority } = payload::<AgentsLost>(frame)?;
+    let AgentsLost { mut authority } = payload::<AgentsLost>(frame)?;
+    // Tells the person typing in a shell, or an agent run in another's
+    // terminal, from the session whose terminal it is.
+    if let Some(presenter) = host.client_standing().presenter(client_id) {
+        authority.presented_by(presenter);
+    }
     let gate = control_gate(host);
     let _shared = gate.shared();
     // Admitted as the baseline listing of the caller's own agents is.

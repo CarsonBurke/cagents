@@ -10,9 +10,9 @@ use cagents::{
         Accepted, Agent, Authority, Control, Destination, HostedSession, Operation, Placement,
         ProviderExit, Reply, Run, Spec, State, Submit, Summary, Surface,
         TAKEN_OVER_AFTER_INTERRUPTION, Target,
-        directory::{Member, Scope, UsageLimit},
+        directory::{self, Member, Relation, Scope, UsageLimit},
     },
-    model::{AgentId, RunId},
+    model::{AgentId, RunId, TerminalId},
     terminal::ipc::{capabilities::Capability, named::AgentLost},
     workspace_model::primary_checkout,
 };
@@ -1083,6 +1083,75 @@ fn resolve(summaries: &[Summary], handle: &str) -> Result<Option<Handle>, AppErr
     }
 }
 
+/// What the commands that act on any session's agent take: an agent, or a
+/// conversation no agent record is of, such as one the person started.
+#[derive(Debug, Clone, PartialEq)]
+enum Named {
+    Agent(AgentId),
+    Chat(Box<Member>),
+}
+
+impl Named {
+    /// The ID the daemon takes, which for a chat is its session's.
+    fn id(&self) -> AgentId {
+        match self {
+            Self::Agent(agent) => *agent,
+            Self::Chat(member) => AgentId::from_uuid(member.session.id.as_uuid()),
+        }
+    }
+}
+
+/// How much of an ID names a session the caller didn't start.
+const ELSEWHERE_PREFIX: usize = 4;
+
+/// What `handle` names among `members`, the listed sessions, whoever started
+/// them: by the session, its lineage, its agent or that agent's run, as a
+/// whole ID or as the start of only one session's. A terminal without an
+/// agent is `cagents terminal`'s. Whether the caller may act on it is the
+/// daemon's to say.
+fn named_elsewhere(members: Vec<Member>, handle: &str) -> Result<Option<Named>, AppError> {
+    let wanted = handle.trim().to_ascii_lowercase();
+    if wanted.len() < ELSEWHERE_PREFIX {
+        return Ok(None);
+    }
+    let mut found: Vec<Member> = members
+        .into_iter()
+        .filter(|member| {
+            let session = &member.session;
+            let delegation = session.delegation.as_ref();
+            session.relation != Relation::Myself
+                && (delegation.is_some() || session.surface == directory::Surface::Chat)
+                && [
+                    Some(session.id.to_string()),
+                    Some(session.lineage.0.to_string()),
+                    delegation.map(|delegation| delegation.agent.to_string()),
+                    delegation
+                        .and_then(|delegation| delegation.run)
+                        .map(|run| run.to_string()),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|id| id.starts_with(&wanted))
+        })
+        .collect();
+    if found.len() > 1 {
+        return Err(AppError::new(
+            "handle",
+            format!(
+                "{handle} matches {} sessions; type more of the ID",
+                found.len()
+            ),
+        ));
+    }
+    Ok(found.pop().map(|member| {
+        let agent = member.session.delegation.as_ref();
+        match agent.map(|delegation| delegation.agent) {
+            Some(agent) => Named::Agent(agent),
+            None => Named::Chat(Box::new(member)),
+        }
+    }))
+}
+
 /// The caller's authority and, once a command first needs the daemon, a
 /// connection to it and the caller's agents.
 struct Session {
@@ -1269,6 +1338,45 @@ impl Session {
         }
     }
 
+    /// An agent as [`Self::agent`] names it, or any other session's agent or
+    /// chat by its ID, for the commands that may act on those too. Without a
+    /// listing, only the caller's own agents have handles.
+    fn any_agent(&mut self, handle: &str) -> Result<Named, AppError> {
+        let own = resolve(self.summaries()?, handle);
+        if let Ok(Some(_)) = own {
+            return self.agent(handle).map(Named::Agent);
+        }
+        let wanted = handle.trim().to_ascii_lowercase();
+        let several = own.is_err()
+            && self.summaries()?.iter().any(|summary| {
+                summary.agent.id.to_string().starts_with(&wanted)
+                    || summary.run.to_string().starts_with(&wanted)
+            });
+        if !several && let Some(named) = named_elsewhere(self.listed(), handle)? {
+            return Ok(named);
+        }
+        self.agent(handle).map(Named::Agent)
+    }
+
+    /// Closes a conversation no agent record is of, as its pane's Close does.
+    fn close_chat(&mut self, chat: TerminalId) -> Result<(), AppError> {
+        let authority = self
+            .context
+            .scoped()
+            .then(|| self.context.authority.clone());
+        let client = self.client()?;
+        if let Some(authority) = authority {
+            client.authenticate(authority).map_err(protocol_error)?;
+        }
+        let session = client
+            .list_chats()
+            .map_err(protocol_error)?
+            .into_iter()
+            .find(|session| session.id == chat)
+            .ok_or_else(|| AppError::new("agent.close", "That chat is closed already"))?;
+        client.close_chat(session).map_err(protocol_error)
+    }
+
     /// The interrupted run of `agent` that `given`, a run ID or the start of
     /// one, names. A whole ID is the daemon's to judge: it may name a run
     /// acknowledged already, whose submission is being retried.
@@ -1321,6 +1429,21 @@ impl Session {
     /// one's usage limit and account. A listing is context for a status, so
     /// one that fails leaves the status as it was rather than failing it.
     fn members(&mut self, agents: &[AgentId]) -> Vec<Member> {
+        self.listed()
+            .into_iter()
+            .filter(|member| {
+                member
+                    .session
+                    .delegation
+                    .as_ref()
+                    .is_some_and(|delegation| agents.contains(&delegation.agent))
+            })
+            .collect()
+    }
+
+    /// Every session the daemon lists, the caller's own first; none if it
+    /// can't say.
+    fn listed(&mut self) -> Vec<Member> {
         let Ok(Reply::Sessions(mut listing)) = self.call(Operation::Sessions(Scope::All)) else {
             return Vec::new();
         };
@@ -1343,18 +1466,7 @@ impl Session {
                 self.connection = None;
             }
         }
-        listing
-            .caller
-            .into_iter()
-            .chain(listing.sessions)
-            .filter(|member| {
-                member
-                    .session
-                    .delegation
-                    .as_ref()
-                    .is_some_and(|delegation| agents.contains(&delegation.agent))
-            })
-            .collect()
+        listing.caller.into_iter().chain(listing.sessions).collect()
     }
 
     /// The daemon's Accounts, which says what new agents start with there.
@@ -1770,7 +1882,10 @@ pub(super) fn execute_with_context(
             Ok(output)
         }
         AgentCommand::Status { agent, show } => {
-            let agent = session.agent(&agent)?;
+            let agent = match session.any_agent(&agent)? {
+                Named::Agent(agent) => agent,
+                Named::Chat(member) => return chat_status(&mut session, &member),
+            };
             let reply = session.call(Operation::Status(agent))?;
             let mut status = status_reply(reply)?;
             status.observe_turn(
@@ -1989,7 +2104,7 @@ pub(super) fn execute_with_context(
             })
         }
         AgentCommand::Requests { agent } => {
-            let agent = session.agent(&agent)?;
+            let agent = session.any_agent(&agent)?.id();
             let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
             Ok(CommandOutput {
                 command: "agent.requests",
@@ -2003,7 +2118,7 @@ pub(super) fn execute_with_context(
             action,
             fields,
         } => {
-            let agent = session.agent(&agent)?;
+            let agent = session.any_agent(&agent)?.id();
             let answers = answers(&fields)?;
             let requests = requests_reply(session.call(Operation::Control {
                 agent,
@@ -2032,7 +2147,7 @@ pub(super) fn execute_with_context(
             agent,
             including_subagents,
         } => {
-            let agent = session.agent(&agent)?;
+            let agent = session.any_agent(&agent)?.id();
             let (requests, interrupted) = session.interrupt(agent, including_subagents)?;
             let mut human = format!(
                 "Interrupted agent {}{}",
@@ -2072,7 +2187,21 @@ pub(super) fn execute_with_context(
                     "Name an agent or pass --interrupted",
                 ));
             };
-            let agent = session.agent(&agent)?;
+            let agent = match session.any_agent(&agent)? {
+                Named::Agent(agent) => agent,
+                Named::Chat(member) => {
+                    let chat = member.session.id;
+                    session.close_chat(chat)?;
+                    return Ok(CommandOutput {
+                        command: "agent.close",
+                        human: format!(
+                            "Closed chat {}",
+                            session.handles(&[chat.to_string()]).name(chat)
+                        ),
+                        data: json!({"chat": chat}),
+                    });
+                }
+            };
             let Reply::Closed(agent) = session.call(Operation::Close(agent))? else {
                 return Err(AppError::new("agent.close", "Unexpected close response"));
             };
@@ -2086,6 +2215,35 @@ pub(super) fn execute_with_context(
             })
         }
     }
+}
+
+/// The status of a conversation no agent record is of, which has no runs: its
+/// line in the listing of sessions, and what it waits on.
+fn chat_status(session: &mut Session, member: &Member) -> Result<CommandOutput, AppError> {
+    let chat = member.session.id;
+    let agent = AgentId::from_uuid(chat.as_uuid());
+    let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
+    let mut human = super::sessions::format_member_line(member);
+    if !requests.is_empty() {
+        human.push_str("\n\n");
+        human.push_str(&requests_lines(
+            agent,
+            &requests,
+            session.handles(&[chat.to_string()]),
+        ));
+    }
+    human.push_str(&format!(
+        "\nRead its conversation with `{} transcript {chat}`",
+        super::format::program()
+    ));
+    Ok(CommandOutput {
+        command: "agent.status",
+        data: json!({
+            "session": super::sessions::session_json(member, super::sessions::now_ms()),
+            "requests": requests,
+        }),
+        human,
+    })
 }
 
 /// What an interrupt did to the runs waiting behind the one it stopped, said
@@ -2112,7 +2270,7 @@ fn interrupted_queue(
     }
     if let Some(next) = interrupted.next {
         said.push_str(&format!(
-            "\nA message that was waiting runs next: run {}",
+            "\nWhat was waiting runs next: run {}",
             handles.name(next)
         ));
     }

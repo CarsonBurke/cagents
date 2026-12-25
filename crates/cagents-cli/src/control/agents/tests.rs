@@ -1732,7 +1732,7 @@ fn an_interrupt_says_what_it_withdrew_and_what_runs_next() {
     assert_eq!(
         said(&[one], Some(message)),
         format!(
-            "\nWithdrew your waiting prompt, never sent: run {}\nA message that was waiting runs next: run {}",
+            "\nWithdrew your waiting prompt, never sent: run {}\nWhat was waiting runs next: run {}",
             name(one),
             name(message)
         )
@@ -2271,6 +2271,32 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         background: None,
         standing: None,
     };
+    // Any session's agent has its session's ID for a handle, and a chat no
+    // agent record is of has only that.
+    let mut other = member.clone();
+    other.session.id = cagents::model::TerminalId::new();
+    other.session.lineage = cagents::agent_execution::Lineage(other.session.id);
+    other.session.delegation = None;
+    let listed = || vec![member.clone(), other.clone()];
+    for handle in [id.to_string(), agent.to_string()] {
+        assert_eq!(
+            named_elsewhere(listed(), &handle).unwrap(),
+            Some(Named::Agent(agent))
+        );
+    }
+    let chat = other.session.id.to_string();
+    let named = named_elsewhere(listed(), &chat).unwrap().unwrap();
+    assert_eq!(named, Named::Chat(Box::new(other.clone())));
+    assert_eq!(named.id().to_string(), chat);
+    assert_eq!(named_elsewhere(listed(), &chat[..3]).unwrap(), None);
+    assert_eq!(
+        named_elsewhere(listed(), &AgentId::new().to_string()).unwrap(),
+        None
+    );
+    assert!(named_elsewhere(vec![other.clone(), other.clone()], &chat).is_err());
+    other.session.relation = Relation::Myself;
+    assert_eq!(named_elsewhere(vec![other], &chat).unwrap(), None);
+
     let members = [member];
     assert!(member_of(&members, AgentId::new()).is_none());
     let found = member_of(&members, agent);

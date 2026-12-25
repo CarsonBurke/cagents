@@ -1788,8 +1788,9 @@ stopped**. Hovering over a row whose run ended shows what was stopped and the la
 thing its agent said, or why the run failed.
 
 Answer a run's question in its chat, or with `cagents agent requests` and `cagents
-agent answer`; other items go on meanwhile, with at most 8 runs open. An item waits
-while another agent is working in its worktree or needs you there, while one a usage
+agent answer`, which an agent with Full approvals can also run; other items go on
+meanwhile, with at most 8 runs open. An item waits while another agent is working in
+its worktree or needs you there, while one a usage
 limit stopped there is to go on by itself, and while subagents of the run before it
 are still at work. A row that waits for more than its turn says that it is held up, or
 that it waits for an automation to be on, and hovering over it says why. While an item
@@ -1936,8 +1937,9 @@ copies, Codex's independent configuration option, and keyring isolation.
 Close the chats and terminals that use an account before you remove it. An agent
 that has no pane, such as one waiting for a free slot to start on the account, also
 keeps it from being removed. The refusal names the agent and its channel, says how
-many there are, and gives the command that closes it: `cagents agent close` works
-only from where the agent was started. Deleting its channel also ends an agent that
+many there are, and gives the command that closes it, `cagents agent close`, which
+you run in a terminal outside cagents. An agent with Full approvals can also close
+it. Deleting its channel also ends an agent that
 has not started, within about 15 seconds, and closes the channel's chats and
 terminals. Removing a Claude or Codex account signs it out and
 moves it to **Archived**. Its files stay on the computer it is on, where you can

@@ -463,3 +463,332 @@ fn an_agents_connection_takes_no_cagents_agent_over() {
     interrupt(USER).unwrap();
     assert!(interactive());
 }
+
+/// With Full approvals an agent reads, answers, stops and closes an agent of
+/// another session, also once a person took that one over, and leaves it its
+/// owner's. One whose approvals are limited does none of it, and neither does
+/// one whose own session ended.
+#[test]
+fn a_full_agent_answers_stops_and_closes_any_sessions_agent() {
+    if isolated("host::agent_execution::tests::full_access::a_full_agent_answers_stops_and_closes_any_sessions_agent").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap().to_owned();
+    let person = Authority::default();
+    let start = |authority: &Authority, key: &str, mode: &str, prompt: &str| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some(mode.into());
+        request.prompt = prompt.into();
+        request.idempotency_key = key.into();
+        submit(&host, authority, request).unwrap()
+    };
+    let session = |key: &str, mode: &str| {
+        let accepted = start(&person, key, mode, key);
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        (accepted.agent.id, agent_authority(&host, accepted.agent.id))
+    };
+    let (lead_agent, lead) = session("lead", "bypassPermissions");
+    let (limited_agent, limited) = session("limited", "default");
+    let (_, owner) = session("owner", "default");
+    let courier = mailbox::Courier::start(&host).unwrap();
+
+    let turn_opens = || {
+        eventually(
+            || root.join("turn-open").exists(),
+            "the provider never began its open turn",
+        );
+    };
+    let worker = start(&owner, "worker", "default", "HOLD_UNTIL_INTERRUPT");
+    turn_opens();
+    let agent = worker.agent.id;
+    let origin = worker.agent.origin.clone();
+    let prompt = |text: &str| {
+        submit(
+            &host,
+            &owner,
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: text.into(),
+                idempotency_key: text.into(),
+            },
+        )
+        .unwrap()
+        .run
+        .id
+    };
+    let waiting = prompt("ASK_PERMISSION next");
+
+    let stop = || Operation::Control {
+        agent,
+        command: Control::Interrupt {
+            including_subagents: false,
+        },
+    };
+    for operation in [
+        Operation::Status(agent),
+        Operation::Run(worker.run.id),
+        Operation::Requests(agent),
+        Operation::Close(agent),
+        stop(),
+    ] {
+        let error = process(&host, limited.clone(), operation).unwrap_err();
+        assert!(
+            error.contains("does not own") && error.contains("approvals are limited"),
+            "{error}"
+        );
+    }
+    for operation in [Operation::Status(agent), Operation::Run(worker.run.id)] {
+        let reply = process(&host, lead.clone(), operation);
+        assert!(matches!(reply, Ok(Reply::Status { .. })), "{reply:?}");
+    }
+
+    // Its stop ends the turn alone, as the person's in the pane does: what
+    // the owner had waiting runs next, and the owner reads who stopped it.
+    let interrupted = interrupt(&host, &lead, agent, false).unwrap();
+    assert!(interrupted.withdrawn.is_empty(), "{interrupted:?}");
+    assert_eq!(interrupted.next, Some(waiting));
+    let stopped = settled(&host, worker.run.id);
+    assert_eq!(stopped.state, State::Cancelled, "{stopped:?}");
+    let said = stopped.result.diagnostic.unwrap_or_default();
+    assert!(said.contains("Another agent stopped this run"), "{said}");
+
+    let asked = pending(&host, &lead, agent);
+    let allow = || Operation::Control {
+        agent,
+        command: Control::Answer {
+            request_id: asked[0].id.clone(),
+            action: "allow".into(),
+            answers: Vec::new(),
+        },
+    };
+    let error = process(&host, limited.clone(), allow()).unwrap_err();
+    assert!(error.contains("does not own"), "{error}");
+    process(&host, lead.clone(), allow()).unwrap();
+    assert_eq!(settled(&host, waiting).state, State::Succeeded);
+    // It is answered once.
+    process(&host, lead.clone(), allow()).unwrap_err();
+    assert_eq!(
+        std::fs::read_to_string(root.join("decisions")).unwrap(),
+        "allow\n"
+    );
+
+    // Taken over by a person, it is out of its limited owner's hands, not
+    // out of the lead's, whose stop leaves it with the person.
+    let interactive = || {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_is_interactive(agent)
+            .unwrap()
+    };
+    assert!(!interactive(), "answering is no takeover");
+    std::fs::remove_file(root.join("turn-open")).unwrap();
+    let held = prompt("HOLD_UNTIL_INTERRUPT again");
+    turn_opens();
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .claim_agent_interaction(agent, None)
+        .unwrap();
+    let error = process(&host, owner.clone(), stop()).unwrap_err();
+    assert!(error.contains("took this agent over"), "{error}");
+    process(&host, lead.clone(), stop()).unwrap();
+    assert!(settled(&host, held).state.is_terminal());
+    assert!(interactive());
+
+    let closed = close(&host, &lead, agent).unwrap();
+    assert!(closed.closed);
+    assert_eq!(closed.origin, origin, "it stays its owner's");
+
+    // Once its own session is closed, its capability reaches nothing.
+    close(&host, &person, lead_agent).unwrap();
+    for operation in [
+        Operation::Status(limited_agent),
+        Operation::Requests(limited_agent),
+        Operation::Close(limited_agent),
+    ] {
+        process(&host, lead.clone(), operation).unwrap_err();
+    }
+    drop(courier);
+}
+
+/// A chat the person started has no agent record: its session ID names it to
+/// an agent with Full approvals, which also closes any session, and a channel
+/// with what is in it.
+#[test]
+fn a_full_agent_answers_a_persons_chat_and_closes_any_session_and_channel() {
+    if isolated("host::agent_execution::tests::full_access::a_full_agent_answers_a_persons_chat_and_closes_any_session_and_channel").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap().to_owned();
+    let project = root.join("project");
+    for client in [USER, FULL, LIMITED] {
+        host.lock().unwrap().register_client(client);
+    }
+    let request_as = |client: u64, request: ClientRequest| {
+        process_request(&host, client, request).map(|(response, _, _)| response)
+    };
+    let connect = |client: u64, key: &str, mode: &str| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some(mode.into());
+        request.idempotency_key = key.into();
+        let accepted = submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let authority = agent_authority(&host, accepted.agent.id);
+        request_as(
+            client,
+            ClientRequest::Authenticate {
+                authority: authority.clone(),
+            },
+        )
+        .unwrap();
+        authority
+    };
+    let lead = connect(FULL, "lead", "bypassPermissions");
+    let limited = connect(LIMITED, "limited", "default");
+
+    let session = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        project.clone(),
+        &Account::system(Provider::Claude),
+    )
+    .unwrap();
+    let ServerResponse::ChatAttached { session, .. } = request_as(
+        USER,
+        ClientRequest::ChatStart {
+            session,
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap() else {
+        panic!("the chat did not start");
+    };
+    let handle = host.lock().unwrap().chats[&session.id].handle();
+    eventually(|| handle.is_ready(), "the chat never became ready");
+    let prompt = |text: &str| {
+        request_as(
+            USER,
+            ClientRequest::ChatCommand {
+                chat_id: session.id,
+                command: Command::Prompt {
+                    text: text.into(),
+                    attachments: Vec::new(),
+                    mode: chat::PromptMode::Send,
+                },
+            },
+        )
+        .unwrap();
+    };
+    let named = AgentId::from_uuid(session.id.as_uuid());
+    prompt("ASK_PERMISSION");
+    let asked = pending(&host, &lead, named);
+    let answer = |authority: &Authority| {
+        process(
+            &host,
+            authority.clone(),
+            Operation::Control {
+                agent: named,
+                command: Control::Answer {
+                    request_id: asked[0].id.clone(),
+                    action: "allow".into(),
+                    answers: Vec::new(),
+                },
+            },
+        )
+    };
+    process(&host, limited.clone(), Operation::Requests(named)).unwrap_err();
+    answer(&limited).unwrap_err();
+    // In the conversation itself it would be the person's answer.
+    let raw = ClientRequest::ChatCommand {
+        chat_id: session.id,
+        command: Command::Answer {
+            request_id: asked[0].id.clone(),
+            action: "allow".into(),
+            answers: Vec::new(),
+        },
+    };
+    let message = refusal(super::terminals::admit(&host, FULL, &raw));
+    assert!(message.contains("`cagents agent answer`"), "{message}");
+    answer(&lead).unwrap();
+    eventually(|| handle.is_idle(), "the answered turn never ended");
+    assert_eq!(
+        std::fs::read_to_string(root.join("decisions")).unwrap(),
+        "allow\n"
+    );
+    let error = interrupt(&host, &lead, named, false).unwrap_err();
+    assert!(error.contains("isn't working"), "{error}");
+    prompt("HOLD_UNTIL_INTERRUPT");
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    interrupt(&host, &limited, named, false).unwrap_err();
+    interrupt(&host, &lead, named, false).unwrap();
+    eventually(|| handle.is_idle(), "the turn went on");
+
+    // The sessions a channel or project closes with, whoever started them,
+    // and then the channel or project itself.
+    let mut worker = request.clone();
+    worker.idempotency_key = "worker".into();
+    let worker = submit(&host, &limited, worker).unwrap();
+    assert_eq!(settled(&host, worker.run.id).state, State::Succeeded);
+    let (worker, _) = answerable_status(&host, &lead, worker.agent.id).unwrap();
+    let Some(HostedSession::Chat(delegated)) = worker.session else {
+        panic!("expected the agent's chat");
+    };
+    for closed in [&session, &delegated] {
+        for request in closing_requests(closed, &project) {
+            super::terminals::admit(&host, FULL, &request).unwrap();
+        }
+    }
+    for request in closing_requests(&session, &project) {
+        let message = refusal(super::terminals::admit(&host, LIMITED, &request));
+        assert!(message.contains("approvals are limited"), "{message}");
+    }
+    let channel = ChannelId::new();
+    request_as(
+        USER,
+        ClientRequest::EditWorkspaceModel {
+            edit: ModelEdit::CreateChannel {
+                id: channel,
+                repository: project.clone(),
+                title: "Done".into(),
+                title_source: Default::default(),
+                checkout: None,
+            },
+        },
+    )
+    .unwrap();
+    for closed in [&session, &delegated] {
+        request_as(
+            FULL,
+            ClientRequest::ChatAttach {
+                session: closed.clone(),
+            },
+        )
+        .unwrap();
+        request_as(FULL, ClientRequest::ChatClose { chat_id: closed.id }).unwrap();
+    }
+    assert!(!host.lock().unwrap().chats.contains_key(&session.id));
+    request_as(
+        FULL,
+        ClientRequest::ApplyWorkspaceEdit {
+            edit: ModelEdit::DeleteChannel { id: channel },
+        },
+    )
+    .unwrap();
+}
