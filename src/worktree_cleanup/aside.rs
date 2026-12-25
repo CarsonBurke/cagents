@@ -460,7 +460,7 @@ impl Removal {
 
     /// Puts the folder back, after `reason` stopped the removal.
     pub(super) fn put_back(mut self, reason: &str) -> String {
-        // It is let go of before Git's record goes, which may have failed.
+        // Someone may have unlocked it.
         if matches!(self.is_known(), Ok(true))
             && !matches!(self.holds(), Ok(true))
             && let Err(error) = self.hold()
@@ -603,7 +603,7 @@ impl Removal {
 
     /// Takes back [`Self::hold`], and no lock of anyone else. While that
     /// fails the record has to stay, as nothing else will ever try again.
-    pub(super) fn let_go(&self) -> io::Result<()> {
+    fn let_go(&self) -> io::Result<()> {
         let mark = self.mark();
         let removed = self.holds().and_then(|holds| {
             if holds {
@@ -650,6 +650,95 @@ impl Removal {
         Ok(())
     }
 
+    /// Takes Git's record of the worktree away, once its files may go. The
+    /// lock of this removal keeps Git from making another worktree there or
+    /// changing this one until then. Returns whether the files can go now, or
+    /// only once [`recover`] has found out where Git's record is.
+    ///
+    /// # Errors
+    ///
+    /// Returns why Git still has it.
+    pub(super) fn retire(&self) -> io::Result<bool> {
+        if self.is_known()? {
+            if !self.holds()? {
+                return Err(io::Error::other("it has been unlocked"));
+            }
+            let place = self.place();
+            if !is_free(&place) && self.is_back(&place)? {
+                return Err(io::Error::other("its folder is back"));
+            }
+        }
+        match self.store_admin() {
+            Ok(()) => Ok(true),
+            Err((error, Whereabouts::Unknown)) => {
+                leave(self.id);
+                tracing::warn!(path = %self.place().display(), %error, "it isn't certain whether Git still has its record of a deleted worktree; the daemon looks again later");
+                Ok(false)
+            }
+            Err((error, _)) => Err(error),
+        }
+    }
+
+    /// Moves Git's own directory for the worktree to where it is deleted, in
+    /// one step and with its lock. `git worktree remove` goes by path, so it
+    /// could take a worktree that was made there in between. Whatever else it
+    /// would delete is in that directory, such as the repositories of
+    /// submodules. An error comes with where the directory is then.
+    fn store_admin(&self) -> Result<(), (io::Error, Whereabouts)> {
+        let (admin, stored) = (self.admin(), self.stored_admin());
+        let known = self
+            .is_known()
+            .map_err(|error| (error, Whereabouts::Kept))?;
+        if !known {
+            // Something else removed it.
+            return Ok(());
+        }
+        if let Err((error, whereabouts)) = missing::carry(admin, &stored) {
+            if !is_unanswered(&error) && is_free(admin) && is_free(&stored) {
+                return Ok(());
+            }
+            return Err((error, whereabouts));
+        }
+        match look(&stored) {
+            Ok(Some(found)) if Made::of(&found) == self.record.made => {}
+            // The name went to another worktree since it was looked at.
+            Ok(Some(_)) => {
+                let returned = if is_free(admin) {
+                    missing::carry(&stored, admin).map_err(|(error, _)| error)
+                } else {
+                    Err(io::Error::other("something else is there"))
+                };
+                return returned.map_err(|error| {
+                    let error = format!(
+                        "Git's record of a later worktree is in {} and couldn't be put back to {}: {error}",
+                        stored.display(),
+                        admin.display()
+                    );
+                    (io::Error::other(error), Whereabouts::Kept)
+                });
+            }
+            Ok(None) => {
+                let error = io::Error::other("Git's record can't be found again");
+                return Err((error, Whereabouts::Unknown));
+            }
+            Err(error) => return Err((error, Whereabouts::Unknown)),
+        }
+        if let Err(error) =
+            Root::open(&records(&self.common)).and_then(|directory| sync_directory(&directory))
+        {
+            // The record of the removal says how to go on in either case.
+            tracing::debug!(%error, "Git's record of a deleted worktree may be back after a power loss");
+        }
+        Ok(())
+    }
+
+    /// Whether what is stored as Git's directory is that of this worktree. One
+    /// being made is only known by its lock, which its record doesn't name.
+    fn is_own_admin(&self) -> bool {
+        self.record.being_made
+            || matches!(look(&self.stored_admin()), Ok(Some(found)) if Made::of(&found) == self.record.made)
+    }
+
     /// Deletes the files behind the caller's back, one worktree at a time.
     pub(super) fn delete_in_background(self) {
         static WAITING: Mutex<(VecDeque<Removal>, bool)> = Mutex::new((VecDeque::new(), false));
@@ -690,8 +779,9 @@ impl Removal {
         records(&self.common).join(format!("{}.files", self.id))
     }
 
-    /// Where Git's directory for a worktree that isn't to be made after all
-    /// goes, in one step, so that its lock is there for as long as it is.
+    /// Where Git's directory for a worktree that goes, or isn't to be made
+    /// after all, is moved in one step, so that its lock is there for as long
+    /// as it is.
     fn stored_admin(&self) -> PathBuf {
         records(&self.common).join(format!("{}.admin", self.id))
     }
@@ -716,7 +806,12 @@ impl Removal {
             if is_free(&place) {
                 continue;
             }
-            if let Err(error) = remove_tree(&place) {
+            let removed = if place == self.stored_admin() && !self.is_own_admin() {
+                Err(io::Error::other("it is Git's record of another worktree"))
+            } else {
+                remove_tree(&place)
+            };
+            if let Err(error) = removed {
                 leave(self.id);
                 tracing::warn!(path = %place.display(), %error, "files of a deleted worktree are left; the daemon tries again later");
                 return;
@@ -1349,9 +1444,9 @@ impl Removal {
         }
         self.keep = true;
         self.release_locks()?;
-        self.let_go()?;
         if self.is_known()? {
             if self.is_gone() && !self.is_lost() {
+                self.let_go()?;
                 // Files only go once Git's record has, so they are on a disk
                 // that isn't there yet.
                 return Err(io::Error::other(format!(
@@ -1359,18 +1454,18 @@ impl Removal {
                     path.display()
                 )));
             }
-            if is_free(path) {
-                let service = crate::repository::RepositoryService::system("git");
-                super::retire(&service, &self.common, path).map_err(io::Error::other)?;
-            } else if !self.is_back(path)?
-                // A later worktree's record can have the same inode.
-                && crate::workspace_model::names_checkout(self.admin(), path)
+            // Git doesn't remove its record of a worktree while something else
+            // is in its place, and would hold on to the branch. A later
+            // worktree's record can have the same inode, and an older daemon
+            // took the lock away before Git's record went.
+            if crate::workspace_model::names_checkout(self.admin(), path)
+                && (is_free(path) || !self.is_back(path)?)
             {
-                // Git doesn't remove its record of a worktree while something
-                // else is in its place, and would hold on to the branch.
-                fs::remove_dir_all(self.admin())?;
+                self.store_admin().map_err(|(error, _)| error)?;
             }
         }
+        // Whatever stays isn't on its way out any more.
+        self.let_go()?;
         self.delete_rest(path);
         Ok(())
     }

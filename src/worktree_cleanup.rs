@@ -163,19 +163,6 @@ fn cleanup_status_command(path: &Path) -> crate::process::CommandSpec {
         .args(["status", "--porcelain", "--ignore-submodules=none"])
 }
 
-/// Removes Git's record of a worktree whose folder has been taken away. Git
-/// isn't told to force it, so it keeps a folder with work in it that comes to
-/// be there in between.
-#[cfg(feature = "host")]
-fn cleanup_retire_command(repository: &Path, path: &Path) -> crate::process::CommandSpec {
-    crate::repository::RepositoryService::system("git")
-        .git_base(repository, false)
-        .args(["-c", "status.showUntrackedFiles=all"])
-        .args(["worktree", "remove", "--"])
-        .arg(path.as_os_str())
-        .output_limits(64 * 1024, 64 * 1024)
-}
-
 /// The record of the worktree whose canonical path is `path`. Git may know it
 /// by a path that leads there through a link.
 #[cfg(feature = "host")]
@@ -188,37 +175,6 @@ fn record_at<'a>(
             || crate::project_location::canonicalize_with_missing_tail(&record.path)
                 .is_ok_and(|resolved| resolved == path)
     })
-}
-
-/// [`cleanup_retire_command`] for the worktree whose canonical path was
-/// `path`, unless Git has no such record any more.
-#[cfg(feature = "host")]
-fn retire(
-    service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
-    repository: &Path,
-    path: &Path,
-) -> Result<(), String> {
-    let cancellation = crate::process::CancellationToken::new();
-    let registered = || {
-        service
-            .list_worktrees(repository, &cancellation)
-            .map(|records| record_at(&records, path).map(|record| record.path.clone()))
-            .map_err(|error| error.to_string())
-    };
-    let Some(known) = registered()? else {
-        return Ok(());
-    };
-    let command = cleanup_retire_command(repository, &known);
-    let result = service
-        .executor()
-        .execute(&command, &cancellation)
-        .and_then(|output| output.require_success(&command.program));
-    if let Err(error) = result
-        && registered()?.is_some()
-    {
-        return Err(error.reported_detail());
-    }
-    Ok(())
 }
 
 /// Removes a worktree behind every fence that keeps its content from changing
@@ -473,16 +429,19 @@ fn remove_fenced_checkout(
             })
         })
         .and_then(|()| {
-            removal.let_go().map_err(|error| {
-                format!("Git's lock on the worktree couldn't be removed: {error}. Nothing was deleted.")
-            })?;
-            retire(service, &target.repository, path)
+            removal.retire().map_err(|error| {
+                format!("Git's record of the worktree couldn't be removed: {error}. Nothing was deleted.")
+            })
         });
-    if let Err(reason) = settled {
-        return Err(removal.put_back(&reason));
+    match settled {
+        Ok(true) => {
+            removal.delete_in_background();
+            head.retired_with_directory();
+        }
+        // It was decided, and its record stays until that is done.
+        Ok(false) => {}
+        Err(reason) => return Err(removal.put_back(&reason)),
     }
-    removal.delete_in_background();
-    head.retired_with_directory();
     Ok(crate::repository::RemovedWorktree {
         common_dir: target.common_dir,
         admin_dir: target.admin.path().to_owned(),
@@ -1293,58 +1252,6 @@ mod tests {
 
     #[cfg(feature = "host")]
     #[test]
-    fn retiring_a_record_keeps_untracked_files_a_repository_hides() {
-        use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
-
-        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
-            module_path!(),
-            "::retiring_a_record_keeps_untracked_files_a_repository_hides"
-        )) else {
-            return;
-        };
-        let fixture = crate::repository::retained_managed_fixture_directory();
-        let repository = fixture.path().canonicalize().unwrap();
-        let checkout = repository.join("linked");
-        for arguments in [
-            &["init", "-b", "main"][..],
-            &["config", "status.showUntrackedFiles", "no"],
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "initial",
-            ],
-            &["worktree", "add", "-b", "feature", "linked"],
-        ] {
-            let output = fixture_git(&repository).args(arguments).output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        let remove = || {
-            let command = cleanup_retire_command(&repository, &checkout);
-            SystemProcessExecutor
-                .execute(&command, &CancellationToken::new())
-                .unwrap()
-                .success
-        };
-        let notes = checkout.join("notes.txt");
-        std::fs::write(&notes, "new work").unwrap();
-        assert!(!remove());
-        assert_eq!(std::fs::read(&notes).unwrap(), b"new work");
-        std::fs::remove_file(&notes).unwrap();
-        assert!(remove());
-        assert!(!checkout.exists());
-    }
-
-    #[cfg(feature = "host")]
-    #[test]
     fn cleanup_commands_ignore_inherited_git_redirection() {
         use crate::process::ProcessExecutor;
         const FIXTURE: &str = "CAGENTS_CLEANUP_REDIRECT_FIXTURE";
@@ -1362,14 +1269,15 @@ mod tests {
                 output.stdout.is_empty(),
                 "foreign ref storage must not be read"
             );
-            let command = cleanup_retire_command(&root.join("primary"), &root.join("worktree"));
-            let removed = crate::process::SystemProcessExecutor
+            let command = cleanup_status_command(&root.join("worktree"));
+            let changes = crate::process::SystemProcessExecutor
                 .execute(&command, &cancellation)
                 .unwrap();
-            assert!(
-                removed.success,
+            assert_eq!(
+                (changes.success, String::from_utf8_lossy(&changes.stdout)),
+                (true, "?? notes.txt\n".into()),
                 "{}",
-                String::from_utf8_lossy(&removed.stderr)
+                String::from_utf8_lossy(&changes.stderr)
             );
             std::fs::write(root.join("child-completed"), "ok").unwrap();
             return;
@@ -1410,6 +1318,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        std::fs::write(root.join("worktree/notes.txt"), "new work").unwrap();
         let foreign = root.join("foreign");
         let output = fixture_git(&foreign)
             .args(["config", "extensions.refStorage", "reftable"])
@@ -1439,7 +1348,6 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(root.join("child-completed").exists());
-        assert!(!root.join("worktree").exists());
         assert_eq!(
             std::fs::read(foreign.join(".git/config")).unwrap(),
             foreign_config

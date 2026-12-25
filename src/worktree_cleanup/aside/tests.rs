@@ -183,6 +183,26 @@ impl Fixture {
         empty(&records(&self.common), false) && empty(&self.repository, true)
     }
 
+    /// Waits until the files of the removed worktree are gone, and checks that
+    /// one on the branch `later` is in its place.
+    fn assert_later_stays(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.settled() {
+            assert!(Instant::now() < deadline, "the files are still there");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let worktree = self.worktree.to_str().unwrap();
+        assert_eq!(
+            self.git(&["-C", worktree, "status", "--porcelain", "--branch"]),
+            "## later\n"
+        );
+        assert_eq!(
+            fs::read_to_string(self.worktree.join("notes.txt")).unwrap(),
+            "old"
+        );
+        self.git(&["branch", "-D", "feature"]);
+    }
+
     fn assert_gone(&self) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while !self.settled() {
@@ -292,6 +312,108 @@ fn a_decided_removal_never_takes_what_came_after_it() {
         fs::read_to_string(fixture.worktree.join("later.txt")).unwrap(),
         "later"
     );
+}
+
+/// Its Git directory gets the name that the one which goes had.
+#[test]
+fn a_worktree_made_there_during_a_removal_stays() {
+    isolated!("a_worktree_made_there_during_a_removal_stays");
+    let fixture = Fixture::new();
+    fixture
+        .remove(|_| {
+            let refused = fixture_git(&fixture.repository)
+                .args(["worktree", "add", "--force", "-b", "refused", "linked"])
+                .output()
+                .unwrap();
+            assert!(!refused.status.success(), "it is locked until it is gone");
+            // Told twice, Git replaces even a locked worktree.
+            fixture.git(&[
+                "worktree", "add", "--force", "--force", "-b", "later", "linked",
+            ]);
+            Ok(())
+        })
+        .unwrap();
+    fixture.assert_later_stays();
+}
+
+#[test]
+fn a_worktree_made_there_after_a_removal_was_cut_short_stays() {
+    isolated!("a_worktree_made_there_after_a_removal_was_cut_short_stays");
+    let fixture = Fixture::new();
+    let mut stored = PathBuf::new();
+    fixture.interrupted(|removal| {
+        removal.set_aside().unwrap();
+        removal.decide().unwrap();
+        assert!(removal.retire().unwrap());
+        stored = removal.stored_admin();
+    });
+    assert!(stored.join("index").exists());
+    fixture.git(&["worktree", "add", "-b", "later", "linked"]);
+    recover(&fixture.repository);
+    fixture.assert_later_stays();
+    assert!(!stored.exists());
+}
+
+/// An older daemon unlocked the worktree before it had Git remove its record.
+#[test]
+fn a_removal_an_older_daemon_decided_is_ended() {
+    isolated!("a_removal_an_older_daemon_decided_is_ended");
+    let fixture = Fixture::new();
+    fixture.interrupted(|removal| {
+        removal.set_aside().unwrap();
+        removal.decide().unwrap();
+        removal.let_go().unwrap();
+    });
+    recover(&fixture.repository);
+    fixture.assert_gone();
+}
+
+#[test]
+fn a_worktree_whose_git_record_cannot_be_taken_away_is_put_back() {
+    isolated!("a_worktree_whose_git_record_cannot_be_taken_away_is_put_back");
+    let fixture = Fixture::new();
+    let refusal = fixture
+        .remove(|_| {
+            fixture.git(&["worktree", "unlock", "linked"]);
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(refusal.contains("it has been unlocked"), "{refusal}");
+    fixture.assert_whole();
+
+    let admin = fixture.common.join("worktrees/linked");
+    let allow = |mode| fs::set_permissions(&admin, fs::Permissions::from_mode(mode)).unwrap();
+    let refusal = fixture
+        .remove(|_| {
+            allow(0o500);
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(refusal.contains("couldn't be removed"), "{refusal}");
+    assert!(fixture.worktree.join("notes.txt").exists());
+    allow(0o700);
+    // Its lock couldn't be removed either.
+    fixture.recover();
+    fixture.assert_whole();
+}
+
+#[test]
+fn only_the_removed_worktrees_own_git_directory_is_deleted() {
+    isolated!("only_the_removed_worktrees_own_git_directory_is_deleted");
+    let fixture = Fixture::new();
+    let checkout = Root::open(&fixture.worktree).unwrap();
+    let admin = Root::open(&fixture.common.join("worktrees/linked")).unwrap();
+    let mut removal = Removal::begin(&fixture.common, &checkout, &admin, &[]).unwrap();
+    removal.set_aside().unwrap();
+    removal.decide().unwrap();
+    let (stored, record) = (
+        removal.stored_admin(),
+        records(&fixture.common).join(removal.id.to_string()),
+    );
+    fs::create_dir(&stored).unwrap();
+    fs::write(stored.join("HEAD"), "another").unwrap();
+    removal.delete();
+    assert!(stored.join("HEAD").exists() && record.exists());
 }
 
 #[test]
