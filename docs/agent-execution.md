@@ -433,7 +433,7 @@ or the app.
 Hosted sessions can list, snapshot and wait on any terminal. A session whose
 approvals are limited can close only terminals its lineage controls. These
 include its own terminal, terminals it started, and the sessions and consoles
-of delegated agents. A limited agent can use `cagents agent message` to reach
+of delegated agents. A limited agent can use `cagents send` to reach
 another session; anything else outside its lineage is refused with "its
 approvals are limited". The daemon records terminal ownership across
 reconnects, restarts and relaunches in the same card.
@@ -505,7 +505,16 @@ limited owner may have, by choosing them or by answering what the agent asks,
 takes no more prompts or answers from that owner, whose waiting prompts end
 unsent. That lasts until the person chooses its mode or the owner has Full
 permission too; where only its mode was wider, it also ends once an agent
-chooses one the owner may give.
+chooses one the owner may give. A change that gave no answer counts as made,
+since it may have been.
+
+The owner's approvals are read as they are at the time. One whose idle provider
+was stopped has those its conversation goes on in. They aren't known for one
+whose conversation is closed, one this daemon hasn't opened since it started,
+and one on a linked computer while it isn't connected. A prompt such an owner
+left waiting stays waiting, with those behind it, until its next request to the
+agent: that sends it, or ends it where the owner's approvals turn out not to
+allow what the agent was given.
 
 Each such change is written to the daemon log with the agent's lineage, and a
 request that names an authority must carry the session's own, so commands,
