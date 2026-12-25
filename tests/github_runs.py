@@ -678,6 +678,12 @@ Post job cleanup."""))
         self.assertEqual(asked(due + 74 * hour - 300), [])
         self.assertEqual(asked(due + 74 * hour + 1), [runs, start])
 
+        # One started while the clock was a day ahead stands for none that comes due once it is right.
+        self.answers[-1] = [start, 204, {}, ""]
+        self.assertEqual(asked(due + 121 * hour + 1), [runs, start])
+        self.assertEqual(asked(due + 97 * hour + 1), [runs, start])
+        self.assertEqual(asked(due + 98 * hour + 1), [])
+
     def test_the_files_no_rust_run_is_for_are_the_workflows_own(self):
         listed = (ROOT / COMPILES).read_text().partition("paths-ignore:\n")[2]
         self.assertEqual(tuple(re.findall(r'^ +- "(.+)"\n', listed.partition("  # ")[0], re.MULTILINE)), github_runs.RUST_IGNORES)

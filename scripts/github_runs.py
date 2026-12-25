@@ -38,8 +38,8 @@ that go on, with what their failed jobs `said` so far. That stands beside what
 WORKFLOWS last said until the run or a later one is judged, and clears nothing.
 
 GitHub starts some workflows by itself each day, or leaves one out without a word.
-`read` starts one that is an hour late. `daily` has when the newest run of each was
-`created`, as far as known, and when that was last `tried`.
+`read` starts one that is an hour late. `daily` has the last time each was due that
+its run `came` for, and when starting one was last `tried`.
 
 One request lists every workflow's runs, conditionally, so that an unchanged
 answer costs no quota. Only a failed run is asked for its jobs and their logs,
@@ -714,17 +714,15 @@ def standing(known, noted):
     return stands
 
 
-def started_since(repository, runs, path, said, moment):
-    """Whether main's workflow at PATH has a run since MOMENT, by RUNS and what was SAID of it before."""
-    said["created"] = max([said.get("created", 0), *(calendar.timegm(time.strptime(run["created_at"], "%Y-%m-%dT%H:%M:%SZ"))
-                                                     for run in on_main(repository, runs, path))])
-    return said["created"] >= moment
+def created_since(repository, runs, path, moment):
+    """Whether one of RUNS is of main's own workflow at PATH, and from MOMENT or later."""
+    return any(calendar.timegm(time.strptime(run["created_at"], "%Y-%m-%dT%H:%M:%SZ")) >= moment for run in on_main(repository, runs, path))
 
 
 def start_missed(checkout, repository, runs, daily, keep):
     """Starts each of main's daily workflows that GitHub hasn't LATE after its time, calling KEEP
     before it asks for anything. DAILY is what is known of their runs, and RUNS main's newest ones."""
-    now = time.time()
+    now = int(time.time())
     for path in [path for path, events in EVENTS.items() if "schedule" in events]:
         workflow = subprocess.run(["git", "-C", str(checkout), "show", f"origin/main:{path}"],
                                   capture_output=True, text=True, errors="replace").stdout
@@ -733,25 +731,28 @@ def start_missed(checkout, repository, runs, daily, keep):
         # The last time it was due, unless that is less than LATE ago.
         due_at = now - LATE - (now - LATE - (int(at[2]) * 60 + int(at[1])) * 60) % DAY
         said = daily.setdefault(path, {})
-        if started_since(repository, runs, path, said, due_at) or now < said.get("tried", 0) + LATE <= now + LONGEST_WAIT:
+        # Not one due earlier or later: a clock that was ahead may have saved a time that has yet to come.
+        if said.get("came") == due_at:
             continue
-        said["tried"] = now
-        keep()
-        workflow, how = f"repos/{repository}/actions/workflows/{path.rpartition('/')[2]}", "started, as GitHub had not"
-        try:
-            # Its last run may have left the list of main's newest.
-            if started_since(repository, fetch(f"{workflow}/runs?branch=main&per_page=20")["workflow_runs"], path, said, due_at):
+        if not created_since(repository, runs, path, due_at):
+            if now < said.get("tried", 0) + LATE <= now + LONGEST_WAIT:
                 continue
-            status, _, body = ask(f"{workflow}/dispatches", "--method", "POST", "-f", "ref=main")
-            if status != 204:
-                raise Refused(f"HTTP {status} {body[:LINE_CHARACTERS]}")
-            # Not by this clock, which may be ahead: that would keep later ones from being started.
-            said["created"] = due_at
-        except Refused as error:
-            if error.retry_at:
-                raise
-            how = f"could not be started: {error}"
-        print(f"main-build-sentinel: {WORKFLOWS[path]} {how}", file=sys.stderr, flush=True)
+            said["tried"] = now
+            keep()
+            workflow = f"repos/{repository}/actions/workflows/{path.rpartition('/')[2]}"
+            try:
+                # Its last run may have left the list of main's newest.
+                if not created_since(repository, fetch(f"{workflow}/runs?branch=main&per_page=20")["workflow_runs"], path, due_at):
+                    status, _, body = ask(f"{workflow}/dispatches", "--method", "POST", "-f", "ref=main")
+                    if status != 204:
+                        raise Refused(f"HTTP {status} {body[:LINE_CHARACTERS]}")
+                    print(f"main-build-sentinel: {WORKFLOWS[path]} started, as GitHub had not", file=sys.stderr, flush=True)
+            except Refused as error:
+                if error.retry_at:
+                    raise
+                print(f"main-build-sentinel: {WORKFLOWS[path]} could not be started: {error}", file=sys.stderr, flush=True)
+                continue
+        said["came"] = due_at
 
 
 def quiet(checkout, directory):
