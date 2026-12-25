@@ -46,9 +46,9 @@ const MIN_INTERVAL: Duration = Duration::from_secs(5);
 /// How long an alert nobody has read yet is still worth sending, as after the
 /// network was away. It doesn't run while the computer sleeps.
 const MAX_AGE: Duration = Duration::from_secs(60 * 60);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
-/// Part of [`HTTP_TIMEOUT`], so a failure to connect is told from an answer
-/// that never came.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(7);
+/// For the lookup and for the connection each. Both fit in [`HTTP_TIMEOUT`],
+/// so a failure to connect is told from an answer that never came.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Attempts that may have reached the relay, which would alert again at each.
 const MAX_ATTEMPTS: u32 = 3;
@@ -446,7 +446,8 @@ fn before_sending(error: &ureq::Error) -> bool {
         | ureq::Error::Timeout(Timeout::Resolve | Timeout::Connect) => true,
         ureq::Error::Io(error) => matches!(
             error.kind(),
-            io::ErrorKind::ConnectionRefused
+            io::ErrorKind::AddrNotAvailable
+                | io::ErrorKind::ConnectionRefused
                 | io::ErrorKind::HostUnreachable
                 | io::ErrorKind::NetworkUnreachable
                 | io::ErrorKind::NetworkDown
