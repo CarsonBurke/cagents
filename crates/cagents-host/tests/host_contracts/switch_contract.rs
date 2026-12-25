@@ -283,7 +283,7 @@ impl Callers {
 #[test]
 fn another_version_takes_the_place_of_a_running_one() {
     let service = Service::start_with(|daemon| {
-        daemon.env(TRIAL_ENV, "3");
+        daemon.env(TRIAL_ENV, "10");
     });
     let first = service.first.id();
     let supervisor = service.supervisor();
@@ -356,36 +356,92 @@ fn a_version_that_ends_in_its_trial_leaves_the_one_before() {
     echo.shows(&service, "heard before");
 }
 
-#[test]
-fn a_version_stays_when_the_one_before_it_cannot_use_what_is_saved() {
-    let service = Service::start();
+/// Ends a version in its trial while `spoil` keeps the one from before from
+/// going on, and returns the service once that version serves again. What
+/// `spoil` did is undone by `mend` before that.
+fn goes_on_without_the_one_before<T>(
+    spoil: impl FnOnce(&Service) -> T,
+    mend: impl FnOnce(&Service, T),
+) -> (Service, Version) {
+    let service = Service::start_with(|daemon| {
+        daemon.env(TRIAL_ENV, "5");
+    });
     let hold = service.fixture.root.path().join("hold");
     let version = Version::that_waits_for(&hold);
     service.update(version.tree());
     let second = service.served_by_another_than(service.first.id());
 
-    // For the one from before, the store is a newer version's by now. The one
-    // on trial can use it, which here takes the test putting it back.
     fs::write(&hold, "").unwrap();
-    let known = service.change_layout(1_000_000);
+    let spoilt = spoil(&service);
     kill_and_see_it_gone(second);
     service.eventually("way on without the one from before", || {
         service.log().contains("can't go on").then_some(())
     });
-    service.change_layout(known);
+    mend(&service, spoilt);
     fs::remove_file(&hold).unwrap();
 
-    let third = service.served_by_another_than(second);
+    service.served_by_another_than(second);
     assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
+    let trouble = service.status().trouble.unwrap();
+    assert!(
+        trouble.starts_with("This version goes on although it ended"),
+        "{trouble}"
+    );
+    (service, version)
+}
+
+#[test]
+fn a_version_stays_when_the_one_before_it_cannot_use_what_is_saved() {
+    // For the one from before, the store is a newer version's by now. The one
+    // on trial can use it, which here takes the test putting it back.
+    let (service, version) = goes_on_without_the_one_before(
+        |service| service.change_layout(1_000_000),
+        |service, known| {
+            service.change_layout(known);
+        },
+    );
+    // Not before it has lived as long as in a trial.
+    assert_eq!(version.linked("current"), Some("versions/one".into()));
+    let supervisor = service.supervisor();
     service.eventually("selected version", || {
         (version.linked("current") == Some("versions/two".into())).then_some(())
     });
     // From now on it is an ordinary service, which comes back as itself.
-    let own = service.supervisor();
+    service.eventually("supervisor of its own", || {
+        Some(service.supervisor()).filter(|now| *now != supervisor)
+    });
+    let third = service.hello().pid;
     kill_and_see_it_gone(third);
     service.served_by_another_than(third);
     assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
-    assert_eq!(service.supervisor(), own);
+    assert_eq!(service.status().trouble, None);
+}
+
+#[test]
+fn a_version_goes_on_but_is_not_selected_when_the_one_before_it_does_not_start() {
+    let data = |service: &Service| {
+        service
+            .fixture
+            .root
+            .path()
+            .join("data")
+            .join(cagents::instance::STORAGE_NAME)
+    };
+    let allow = |folder: &Path, mode| {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let (service, version) = goes_on_without_the_one_before(
+        |service| allow(&data(service), 0o000),
+        |service, ()| allow(&data(service), 0o700),
+    );
+    // What was in the way may pass, so the next ordinary start tries the one
+    // from before. Until then this one comes back as itself.
+    let third = service.hello().pid;
+    kill_and_see_it_gone(third);
+    service.served_by_another_than(third);
+    assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
+    thread::sleep(Duration::from_secs(6));
+    assert_eq!(version.linked("current"), Some("versions/one".into()));
 }
 
 #[test]
