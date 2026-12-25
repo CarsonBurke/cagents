@@ -13395,6 +13395,115 @@ fn in_progress_rows_say_where_they_are() {
     );
 }
 
+#[test]
+fn in_progress_and_pane_rows_carry_provider_marks() {
+    use crate::agent::standing::Standing;
+    use crate::agent::{Activity, ActivityState, Provider};
+    let channel_id = ChannelId::from_uuid(Uuid::from_u128(190));
+    let mut members = ChannelMembers::default();
+    members.add_lead(ChannelMember::Agent(Provider::Claude, Standing::Working));
+    members.add(ChannelMember::Agent(Provider::Codex, Standing::Working));
+    let mut entry = project();
+    entry.channels.push(
+        SidebarChannel::new(
+            channel_id,
+            "Release prep".into(),
+            false,
+            Some(ActivityState::Working),
+            false,
+            2,
+            true,
+            1,
+        )
+        .with_members(members)
+        .with_attention(AttentionSummary::card(
+            Some(ActivityState::Working),
+            false,
+            None,
+        )),
+    );
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    let project = project_id(1);
+    let main = model.projects[0].worktrees[0].clone();
+    let card = CardId::from_uuid(Uuid::from_u128(191));
+    let durable = pane_workspace(&[(card, &main.path)]);
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    state.set_agent_activity(
+        card,
+        project,
+        main.id,
+        Activity::new(Provider::Codex, ActivityState::Working),
+    );
+    refresh_attention(&mut state, &mut model, &durable);
+
+    // Unchanneled pane row preserves the provider of its live agent.
+    assert_eq!(
+        model.projects[0]
+            .panes
+            .iter()
+            .find(|pane| pane.id == card)
+            .and_then(|pane| pane.provider),
+        Some(Provider::Codex)
+    );
+
+    // Working channel row renders its members' counted mark rather than a
+    // generic channel icon.
+    let rows = in_progress_rows(&model, &state, false);
+    let section = in_progress_section(&rows, &state.nav, state.drawn_followed_card(), false, false);
+    let texts: Vec<String> = drawn_texts(section, 260.0)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    // Header has count "2" (2 working rows) AND the channel's member mark has
+    // its own count badge "2".
+    assert!(
+        texts.iter().filter(|text| *text == "2").count() >= 2,
+        "{texts:?}"
+    );
+
+    // Changing a plain terminal's live agent provider without changing its
+    // attention summary still invalidates the cached attention projection.
+    state.set_agent_activity(
+        card,
+        project,
+        main.id,
+        Activity::new(Provider::Claude, ActivityState::Working),
+    );
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(
+        model.projects[0]
+            .panes
+            .iter()
+            .find(|pane| pane.id == card)
+            .and_then(|pane| pane.provider),
+        Some(Provider::Claude)
+    );
+    state.set_card_activity(
+        card,
+        Activity::new(Provider::Antigravity, ActivityState::Idle),
+    );
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(
+        model.projects[0]
+            .panes
+            .iter()
+            .find(|pane| pane.id == card)
+            .and_then(|pane| pane.provider),
+        Some(Provider::Antigravity)
+    );
+    state.clear_agent_activity(card);
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(
+        model.projects[0]
+            .panes
+            .iter()
+            .find(|pane| pane.id == card)
+            .and_then(|pane| pane.provider),
+        None
+    );
+}
+
 /// A pane row matches a search for the checkout it runs in, as that
 /// checkout's own row did, in both sections of the Attention list.
 #[test]
