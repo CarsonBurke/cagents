@@ -2105,6 +2105,59 @@ fn a_failed_send_can_be_dismissed_on_its_page() {
     assert!(state.unsent_feedback().is_empty());
 }
 
+/// A review is sent from Files changed, so its failure is said there too, once
+/// on each tab, with its comments still to be sent.
+#[test]
+fn a_review_that_failed_says_so_on_every_tab() {
+    let mut state = page_on(candidate(1, "First", 100), Vec::new());
+    state.set_local(true);
+    state.update(Action::Page(page::Action::Tab(PageTab::Files)));
+    state.update(Action::Page(page::Action::Compared(Ok(Arc::new(
+        one_changed_file(),
+    )))));
+    state.update(Action::Page(page::Action::Comment(0, 3)));
+    state.update(Action::Page(page::Action::Draft(
+        text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new("Rename this".into()))),
+    )));
+    state.update(Action::Page(page::Action::SaveDraft));
+    let review = sent(&state.update(Action::Page(page::Action::SendReview)));
+    state.update(Action::Page(page::Action::Sent(
+        review.id,
+        Err("the review is too long".into()),
+    )));
+    for tab in [PageTab::Files, PageTab::Commits, PageTab::Conversation] {
+        state.update(Action::Page(page::Action::Tab(tab)));
+        let work = work_ui::State::default();
+        let controls = crate::ui_controls::accessibility_probe::control_bounds(
+            state.view(&work, false, &crate::daemon_health::State::Responsive),
+            900.0,
+        );
+        for name in ["Try again", "Send to a new chat", "Dismiss this error"] {
+            assert_eq!(
+                controls.iter().filter(|(shown, _)| shown == name).count(),
+                1,
+                "{name} on {tab:?}: {controls:?}"
+            );
+        }
+    }
+    assert_eq!(state.page().unwrap().drafts()[0].text, "Rename this");
+
+    // Dismissing it leaves the keyboard on something the tab shows.
+    for (tab, focused) in [
+        (PageTab::Conversation, page::COMPOSER_ID),
+        (PageTab::Files, page::BACK_ID),
+    ] {
+        state.update(Action::Page(page::Action::Tab(tab)));
+        let effects = state.update(Action::Page(page::Action::DismissFailure));
+        assert!(
+            matches!(&effects[..], [Effect::Page(page::Effect::Focus(id))]
+                if *id == widget::Id::new(focused)),
+            "{effects:?}"
+        );
+    }
+    assert_eq!(state.page().unwrap().drafts().len(), 1);
+}
+
 /// The daemon's word that it took `outgoing` and is delivering it.
 fn receipt(outgoing: &page::Outgoing) -> FeedbackReceipt {
     FeedbackReceipt {

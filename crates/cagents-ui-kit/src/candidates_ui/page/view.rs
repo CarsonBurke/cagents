@@ -196,6 +196,7 @@ impl Page {
                     .into(),
             );
         }
+        lines.extend(self.failure(context));
         if let Some(error) = self.read.error() {
             lines.push(crate::live_read::stale_notice(
                 "this candidate",
@@ -216,6 +217,48 @@ impl Page {
             })
             .width(Length::Fill)
             .into()
+    }
+
+    /// Feedback that failed, and what can be done about it. It is in the
+    /// header as a review is sent from Files changed, where the composer
+    /// isn't shown.
+    fn failure<'a>(&'a self, context: Context<'a>) -> Option<Element<'a, Action>> {
+        let (outgoing, error) = self.failed.as_ref()?;
+        let trouble = if error == UNHEARD {
+            format!("This may have been sent: {UNHEARD}")
+        } else {
+            format!("Not sent: {}", design::failure_cause(error))
+        };
+        let mut row = vec![
+            design::caption(trouble)
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .width(Length::Fill)
+                .into(),
+            crate::ui_controls::button::secondary("Try again")
+                .on_press_maybe(self.gated(context, Action::Retry))
+                .into(),
+        ];
+        // A stopped author cannot take it; a new session in its worktree
+        // can.
+        if matches!(outgoing.destination, FeedbackDestination::Author) {
+            row.push(
+                crate::ui_controls::button::primary("Send to a new chat")
+                    .on_press_maybe(self.gated(context, Action::SendElsewhere))
+                    .into(),
+            );
+        }
+        row.push(
+            icon_button(Icon::Close, "Dismiss this error")
+                .compact()
+                .on_press_maybe(self.gated(context, Action::DismissFailure))
+                .into(),
+        );
+        Some(
+            widget::row::with_children(row)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+        )
     }
 
     /// Who filed the candidate, in which channel, and when, each a way
@@ -976,7 +1019,7 @@ impl Page {
             send,
             crate::interaction::RichTip::new("Send").shortcut(SEND_CHORD),
         ));
-        let mut rows = vec![
+        let rows = vec![
             editor.into(),
             widget::row::with_children(footer)
                 .spacing(space::S)
@@ -984,43 +1027,6 @@ impl Page {
                 .wrap()
                 .into(),
         ];
-        if let Some((outgoing, error)) = &self.failed {
-            let trouble = if error == UNHEARD {
-                format!("This may have been sent: {UNHEARD}")
-            } else {
-                format!("Not sent: {}", design::failure_cause(error))
-            };
-            let mut row = vec![
-                design::caption(trouble)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .width(Length::Fill)
-                    .into(),
-                crate::ui_controls::button::secondary("Try again")
-                    .on_press_maybe(self.gated(context, Action::Retry))
-                    .into(),
-            ];
-            // A stopped author cannot take it; a new session in its
-            // worktree can.
-            if matches!(outgoing.destination, FeedbackDestination::Author) {
-                row.push(
-                    crate::ui_controls::button::primary("Send to a new chat")
-                        .on_press_maybe(self.gated(context, Action::SendElsewhere))
-                        .into(),
-                );
-            }
-            row.push(
-                icon_button(Icon::Close, "Dismiss this error")
-                    .compact()
-                    .on_press_maybe(self.gated(context, Action::DismissFailure))
-                    .into(),
-            );
-            rows.push(
-                widget::row::with_children(row)
-                    .spacing(space::S)
-                    .align_y(Alignment::Center)
-                    .into(),
-            );
-        }
         // The menu opens above the composer, over the timeline, as the
         // conversation's own composer menu does, rather than over the text
         // being written.

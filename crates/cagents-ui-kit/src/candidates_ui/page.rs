@@ -997,7 +997,12 @@ impl Page {
             },
             Action::DismissFailure => {
                 self.failed = None;
-                vec![Effect::Focus(widget::Id::new(COMPOSER_ID))]
+                // Only the conversation has the composer.
+                let focus = match self.tab {
+                    PageTab::Conversation => COMPOSER_ID,
+                    PageTab::Commits | PageTab::Files => BACK_ID,
+                };
+                vec![Effect::Focus(widget::Id::new(focus))]
             }
             Action::RetryRead => {
                 let mut effects = if self.candidate.is_none() || self.read.error().is_some() {
