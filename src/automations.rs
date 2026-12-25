@@ -791,6 +791,10 @@ pub struct UnsentAutomation {
         skip_serializing_if = "Option::is_none"
     )]
     pub saved: Option<Box<Definition>>,
+    /// Whether the person was told that saving it replaces an edit made
+    /// elsewhere.
+    #[serde(default)]
+    pub replaces: bool,
     /// The built-in it began as.
     pub builtin: Option<builtin::Reference>,
     pub name: String,

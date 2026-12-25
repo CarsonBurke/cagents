@@ -2246,6 +2246,7 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
                 },
             )
             .map(Box::new),
+            replaces: true,
             builtin: None,
             name: "Morning review".into(),
             prompt: "Read the failed checks.".into(),

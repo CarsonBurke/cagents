@@ -7859,6 +7859,27 @@ fn an_edit_that_came_back_tells_another_edit_from_a_pause() {
     }
 }
 
+/// What saving it replaces is still said once its window has closed and opened
+/// again.
+#[test]
+fn an_edit_that_came_back_still_says_that_it_replaces_another() {
+    let (mut state, mut now) = editing(None, None);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    now.revision += 1;
+    now.definition.prompt.push_str(" And say so.");
+    assert!(refuse_save(&mut state, "Automation changed; reload it", Ok(now.clone())).is_none());
+    now.revision += 1;
+    now.enabled = !now.enabled;
+    let left = serde_json::to_value(state.unsent()).unwrap();
+    reopen_edit(&mut state, &now, left);
+    assert!(
+        Outline::of(&state, 900.0, 2400.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text.contains("changed elsewhere"))
+    );
+}
+
 /// Without the definition it began from, as one kept by an older cagents, or
 /// with one this can't read, an edit still comes back, and asks before it
 /// replaces a later revision.
@@ -7871,6 +7892,7 @@ fn an_edit_kept_without_what_it_began_from_asks_before_it_replaces() {
         let mut left = serde_json::to_value(state.unsent()).unwrap();
         let record = left[0].as_object_mut().unwrap();
         assert!(record.remove("saved").is_some());
+        assert!(record.remove("replaces").is_some());
         if let Some(unreadable) = unreadable {
             record.insert("saved".into(), unreadable);
         }

@@ -19,6 +19,7 @@ impl Draft {
                 .saved
                 .clone()
                 .filter(|saved| can_be_kept(&saved.agent.target)),
+            replaces: self.replaces,
             builtin: self.builtin.clone(),
             name: self.name.clone(),
             prompt: self.prompt.text(),
@@ -87,6 +88,7 @@ impl Draft {
             self.base = unsent.base;
             self.saved = unsent.saved;
         }
+        self.replaces = unsent.replaces;
         self.builtin = unsent.builtin;
         self.name = unsent.name;
         self.prompt = text_editor::Content::with_text(&unsent.prompt);
