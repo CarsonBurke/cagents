@@ -949,8 +949,9 @@ impl Cagents {
                             // when the reader never saw the intermediate draft.
                             // What the runtime shows decides, not the stored
                             // descriptor, which may already name a started
-                            // conversation. Text written to a started
-                            // conversation is not handed to a different one.
+                            // conversation. Text written to a connected
+                            // conversation is not handed to a different one;
+                            // one still opening keeps it, and says so.
                             if let CardKind::Chat(canonical) = &pane.kind
                                 && matches!(self.cards.get(&pane.id),
                                     Some(CardRuntime::Chat(runtime)) if runtime.session.is_unstarted())
