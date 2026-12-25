@@ -5835,6 +5835,7 @@ fn pull_request_failures() -> [Result<PullRequestCreationOutcome, PullRequestNot
 fn not_created() -> Result<PullRequestCreationOutcome, PullRequestNotSent> {
     Ok(PullRequestCreationOutcome::NotCreated {
         failure: pull_request_test_failure(4),
+        existing: None,
     })
 }
 
@@ -6109,6 +6110,97 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     drop(app.update(Message::PullRequestTitleChanged("Again".into())));
     drop(app.update(Message::PullRequestTitleChanged(String::new())));
     assert!(app.unsent_text().is_empty());
+}
+
+/// A pull request that was there already ends what was written for it only
+/// when it says the same, and is the candidate's only when it is from the
+/// checkout's branch, where that is pushed.
+#[test]
+fn a_pull_request_that_was_there_already_drops_only_text_it_says() {
+    let mut app = context_inspector_test_app(false);
+    let dialog = PullRequestDialog {
+        worktree: Some("/repo/topic".into()),
+        ..pull_request_test_dialog()
+    };
+    authorize_pull_request_test(&mut app, &dialog);
+    let mut existing = crate::github::fixture_pull_request(7);
+    existing.title = dialog.title.clone();
+    existing.body = Some(dialog.body.0.text().replace('\n', "\r\n"));
+    let answer = |existing: Option<&crate::github::PullRequest>| {
+        let mut failure = pull_request_test_failure(1);
+        failure.stderr = b"a pull request for branch \"topic\" into branch \"main\" already exists:\nhttps://github.com/o/r/pull/7\n".to_vec();
+        Ok(PullRequestCreationOutcome::NotCreated {
+            failure,
+            existing: existing.cloned().map(Box::new),
+        })
+    };
+
+    // It says something else, or nobody knows what it says: all is kept.
+    let mut other = existing.clone();
+    other.body = Some("Somebody else's.".into());
+    let mut retitled = existing.clone();
+    retitled.title = "Another title".into();
+    let mut unread = existing.clone();
+    unread.body = None;
+    for there in [Some(&other), Some(&retitled), Some(&unread), None] {
+        app.dialogs.pull_request = Some(dialog.clone());
+        drop(app.update(Message::SubmitPullRequest));
+        drop(app.update(pull_request_completion(&app, &dialog, answer(there))));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+        let kept = app.unsent_text().pull_requests;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].body, dialog.body.0.text());
+        assert!(!kept[0].sent);
+        let said = &latest_notice(&app).message;
+        assert!(said.starts_with("Your text is kept."), "{said}");
+    }
+
+    // It says the same: it is what was sent before, and nothing is kept.
+    drop(app.update(Message::SubmitPullRequest));
+    drop(app.update(pull_request_completion(
+        &app,
+        &dialog,
+        answer(Some(&existing)),
+    )));
+    assert!(app.dialogs.pull_request.is_none());
+    assert!(app.unsent_text().is_empty());
+
+    // Whose it is doesn't depend on what it says.
+    let pushed = GitHubRepoKey::new("github.com", None, "me", "r").unwrap();
+    let mut row = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        "/repo/topic".into(),
+        Some("topic".into()),
+    );
+    row.head_repository = Some(pushed);
+    app.sidebar_model.projects.push(SidebarProject::new(
+        dialog.project_id,
+        RepositoryId::new(),
+        "repo".into(),
+        "/repo".into(),
+        vec![row],
+        Vec::new(),
+    ));
+    let from = |owner: &str, branch: &str| {
+        let mut found = other.clone();
+        found.head_ref_name = branch.into();
+        found.head_repository = Some(crate::github::GitHubHeadRepository { name: "r".into() });
+        found.head_repository_owner = Some(crate::github::GitHubActor {
+            login: owner.into(),
+            name: None,
+            is_bot: false,
+        });
+        found
+    };
+    assert!(app.is_from_checkout(&dialog, &from("me", "topic")));
+    assert!(!app.is_from_checkout(&dialog, &from("me", "another")));
+    assert!(!app.is_from_checkout(&dialog, &from("someone", "topic")));
+    assert!(!app.is_from_checkout(&dialog, &other), "it doesn't say");
+    let elsewhere = PullRequestDialog {
+        worktree: None,
+        ..dialog.clone()
+    };
+    assert!(!app.is_from_checkout(&elsewhere, &from("me", "topic")));
 }
 
 /// Escape, Cancel and a click outside all leave what was written for the

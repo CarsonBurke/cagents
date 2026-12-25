@@ -876,6 +876,10 @@ pub enum PullRequestCreationOutcome {
     },
     NotCreated {
         failure: ProcessFailure,
+        /// The open pull request that was there already, where it could be
+        /// read. An older device never says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        existing: Option<Box<PullRequest>>,
     },
     OutcomeUnknown {
         failure: ProcessFailure,
@@ -2512,15 +2516,23 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     return Ok(PullRequestCreationOutcome::OutcomeUnknown { failure });
                 }
                 Err(failure) => {
-                    return Ok(PullRequestCreationOutcome::NotCreated { failure });
+                    return Ok(PullRequestCreationOutcome::NotCreated {
+                        failure,
+                        existing: None,
+                    });
                 }
             };
             if !output.success {
                 let failure = output.require_success(&self.gh).unwrap_err();
-                let refused =
-                    failure.exit_code == Some(4) || CreationRefusal::of(&failure).is_some();
-                return Ok(if refused {
-                    PullRequestCreationOutcome::NotCreated { failure }
+                let refusal = CreationRefusal::of(&failure);
+                return Ok(if failure.exit_code == Some(4) || refusal.is_some() {
+                    let existing = match refusal {
+                        Some(CreationRefusal::AlreadyOpen { url: Some(url) }) => {
+                            self.view_existing(&url, &request.repository)
+                        }
+                        _ => None,
+                    };
+                    PullRequestCreationOutcome::NotCreated { failure, existing }
                 } else {
                     PullRequestCreationOutcome::OutcomeUnknown { failure }
                 });
@@ -2580,6 +2592,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 normalization_warning: normalization_warning.map(Box::new),
             })
         })
+    }
+
+    /// The pull request gh said is at `url` already. Reading it is best-effort,
+    /// with a fresh token as the answer it adds to is known.
+    fn view_existing(&self, url: &Url, repository: &GitHubRepoKey) -> Option<Box<PullRequest>> {
+        let number = pull_request_number(url, repository).ok()?;
+        let key = PullRequestKey::new(repository.clone(), number).ok()?;
+        self.view(&key, &CancellationToken::new())
+            .ok()
+            .map(Box::new)
     }
 
     /// Every `gh` process goes through here so the concurrency bound holds for

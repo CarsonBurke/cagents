@@ -880,10 +880,10 @@ pub(super) fn not_created_notice(failure: &crate::process::ProcessFailure) -> Tr
     if let Some(refusal) = CreationRefusal::of(failure) {
         let message = match refusal {
             CreationRefusal::AlreadyOpen { url: Some(url) } => {
-                format!("This branch already has an open pull request: {url}")
+                format!("Your text is kept. This branch already has an open pull request: {url}")
             }
             CreationRefusal::AlreadyOpen { url: None } => {
-                "This branch already has an open pull request. Refresh to see it.".into()
+                "Your text is kept. This branch already has an open pull request. Refresh to see it.".into()
             }
             CreationRefusal::HeadMissing => "GitHub doesn't have this head branch. Check its name, or publish it from Changes, then try again.".into(),
             CreationRefusal::BaseMissing => {

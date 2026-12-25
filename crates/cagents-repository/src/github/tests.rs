@@ -972,6 +972,56 @@ fn create_normalizes_the_returned_url_with_pr_view_json() {
 }
 
 #[test]
+fn create_reads_the_pull_request_that_is_open_already() {
+    let detail = br#"{"number":7,"title":"Title","body":"Body","state":"OPEN","isDraft":false,"headRefName":"feature","headRefOid":"abc","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"},"baseRefName":"main","author":null,"createdAt":"now","updatedAt":"now","url":"https://github.com/owner/repo/pull/7","labels":[]}"#;
+    let request = CreatePullRequestRequest {
+        repository: repository(),
+        base: "main".into(),
+        head: "feature".into(),
+        title: "Title".into(),
+        body: "Body".into(),
+        draft: false,
+        labels: Vec::new(),
+        reviewers: Vec::new(),
+    };
+    for (address, read) in [
+        ("https://github.com/owner/repo/pull/7", true),
+        // Another repository's is not one to ask about here.
+        ("https://github.com/other/repo/pull/7", false),
+    ] {
+        let refused = Ok(ProcessOutput {
+            exit_code: Some(1),
+            signal: None,
+            success: false,
+            stdout: Vec::new(),
+            stderr: format!(
+                "a pull request for branch \"feature\" into branch \"main\" already exists:\n{address}\n"
+            )
+            .into_bytes(),
+        });
+        let fake = Arc::new(FakeExecutor::with_outputs(vec![refused, success(detail)]));
+        let service = GitHubService::new("gh", fake.clone());
+        let outcome = service.create(&request, &CancellationToken::new()).unwrap();
+        let PullRequestCreationOutcome::NotCreated { existing, .. } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(existing.as_ref().map(|it| it.number), read.then_some(7));
+        assert_eq!(fake.commands.lock().unwrap().len(), 1 + usize::from(read));
+
+        // A device's answer carries it, and an older one's lacks it.
+        let mut sent = serde_json::to_value(&outcome).unwrap();
+        let received: PullRequestCreationOutcome = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(received, outcome);
+        sent.as_object_mut().unwrap().remove("existing");
+        let older: PullRequestCreationOutcome = serde_json::from_value(sent).unwrap();
+        assert!(matches!(
+            older,
+            PullRequestCreationOutcome::NotCreated { existing: None, .. }
+        ));
+    }
+}
+
+#[test]
 fn started_cancellation_is_an_unknown_create_outcome() {
     let failure = ProcessFailure {
         kind: ProcessFailureKind::Cancelled,
@@ -1105,17 +1155,25 @@ fn a_refused_creation_is_told_from_an_unknown_one() {
             None,
         ),
     ] {
-        let fake = Arc::new(FakeExecutor::with_outputs(vec![Ok(ProcessOutput {
+        let refused = Ok(ProcessOutput {
             exit_code: Some(1),
             signal: None,
             success: false,
             stdout: Vec::new(),
             stderr: stderr.into(),
-        })]));
+        });
+        // What the one there already says can't be read, which changes nothing.
+        let fake = Arc::new(FakeExecutor::with_outputs(vec![refused, success(b"")]));
         let service = GitHubService::new("gh", fake);
         let outcome = service.create(&request, &CancellationToken::new()).unwrap();
         match (&outcome, &refusal) {
-            (PullRequestCreationOutcome::NotCreated { failure }, Some(_))
+            (
+                PullRequestCreationOutcome::NotCreated {
+                    failure,
+                    existing: None,
+                },
+                Some(_),
+            )
             | (PullRequestCreationOutcome::OutcomeUnknown { failure }, None) => {
                 assert_eq!(CreationRefusal::of(failure), refusal, "{stderr}");
             }
