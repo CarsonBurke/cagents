@@ -1,6 +1,5 @@
 use super::{LOST_READ_RETRY_BUDGET, read_device_project};
 use cagents::{
-    agent_execution::Authority,
     device::test_support::ExistingOnlyDevice,
     device_service::{Navigation, NavigationWorktree, Operation, Reply},
     instance::{WindowRestorePolicy, initialize_window_restore_policy, window_restore_policy},
@@ -91,14 +90,6 @@ fn answer_project(peer: &mut UnixStream, navigation: Navigation) {
             resumed: vec![],
         },
     );
-    let auth = receive(peer, Some(host.clone()));
-    assert_eq!(
-        auth.request,
-        ClientRequest::Authenticate {
-            authority: Authority::default()
-        }
-    );
-    reply(peer, auth.request_id, &host, ServerResponse::Accepted);
     let read = receive(peer, Some(host.clone()));
     assert_eq!(
         read.request,

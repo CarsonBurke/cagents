@@ -110,5 +110,5 @@ impl Steps {
 pub(super) fn connect<E: From<String>>(
     describe: impl FnMut(ControlError) -> E,
 ) -> Result<ControlClient, E> {
-    super::connect_selected(describe)
+    super::connect_selected(super::kept::Carries::Anything, describe)
 }

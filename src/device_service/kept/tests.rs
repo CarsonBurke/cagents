@@ -1,9 +1,13 @@
 use super::*;
 use crate::agent_execution::Authority;
-use crate::device_service::request_tests::{accepted, proof, reply};
+use crate::device_service::request_tests::proof;
+use crate::device_service::{ReadyError, connect_carrying, request_read_on_socket_until};
 use crate::terminal_ipc::{
-    ClientEnvelope, ClientRequest, ProtocolError, ProtocolErrorCode, ServerMessage, ServerResponse,
-    read_frame,
+    ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION, ProtocolError,
+    ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse,
+    capabilities::Capabilities,
+    named::{Frame, NamedEnvelope, Operation as _},
+    read_frame, write_frame,
 };
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -26,12 +30,16 @@ enum Does {
 struct Seen {
     connections: usize,
     open: usize,
-    authentications: usize,
+    /// Each time a connection said who asks.
+    authentications: Vec<(usize, Authority)>,
     /// Each operation, with the connection it came on.
     operations: Vec<(usize, Operation)>,
+    /// How many of them came as the editor's own request.
+    from_editor: usize,
 }
 
-/// A device's daemon that answers each listing with the path asked for.
+/// A device's daemon that answers each listing and file with the path asked
+/// for, and lets no session in.
 struct Device {
     socket: PathBuf,
     seen: Arc<Mutex<Seen>>,
@@ -43,13 +51,21 @@ struct Device {
 impl Device {
     /// `does` is given the connection and which of its operations this is.
     fn new(does: fn(usize, usize) -> Does) -> Self {
+        Self::supporting(None, does)
+    }
+
+    fn supporting(capabilities: Option<Capabilities>, does: fn(usize, usize) -> Does) -> Self {
         let directory = tempfile::Builder::new().prefix("kr-").tempdir().unwrap();
-        let mut device = Self::at(directory.path().join("daemon.sock"), does);
+        let mut device = Self::at(directory.path().join("daemon.sock"), capabilities, does);
         device._directory = Some(directory);
         device
     }
 
-    fn at(socket: PathBuf, does: fn(usize, usize) -> Does) -> Self {
+    fn at(
+        socket: PathBuf,
+        capabilities: Option<Capabilities>,
+        does: fn(usize, usize) -> Does,
+    ) -> Self {
         let listener: UnixListener = crate::descriptor::bind(&socket).unwrap();
         let seen = Arc::new(Mutex::new(Seen::default()));
         let stopping = Arc::new(AtomicBool::new(false));
@@ -67,7 +83,7 @@ impl Device {
                 };
                 let saw = saw.clone();
                 thread::spawn(move || {
-                    serve(peer.unwrap(), connection, &saw, does);
+                    serve(peer.unwrap(), connection, capabilities, &saw, does);
                     saw.lock().unwrap().open -= 1;
                 });
             }
@@ -81,14 +97,18 @@ impl Device {
         }
     }
 
-    fn connect(&self) -> Result<ControlClient, ControlError> {
+    /// As a person's window connects.
+    fn connect(&self, carries: Carries) -> Result<ControlClient, ControlError> {
+        let authority = Authority::default();
         let mut client = ControlClient::connect(&self.socket)?;
-        client.authenticate(Authority::default())?;
+        if carries.says_who_asks(&authority) {
+            client.authenticate(authority)?;
+        }
         Ok(client)
     }
 
     fn open(&self, kept: &Arc<Kept>) -> Reader {
-        Reader::open(Some(kept.clone()), || self.connect()).unwrap()
+        Reader::open(Some(kept.clone()), |carries| self.connect(carries)).unwrap()
     }
 
     fn ask(
@@ -100,9 +120,17 @@ impl Device {
         reader.request(
             operation,
             Some(Instant::now() + within),
-            || self.connect(),
+            |carries| self.connect(carries),
             |error| error,
         )
+    }
+
+    fn file(&self, kept: &Arc<Kept>, path: &str) -> Result<String, ControlError> {
+        let mut reader = self.open(kept);
+        let connect = |carries| self.connect(carries);
+        reader
+            .read_file("/checkout".as_ref(), path.as_ref(), connect, |error| error)
+            .map(|loaded| loaded.text)
     }
 
     fn read(&self, kept: &Arc<Kept>, path: &str) -> Result<Reply, ControlError> {
@@ -111,6 +139,12 @@ impl Device {
 
     fn connections(&self) -> usize {
         self.seen.lock().unwrap().connections
+    }
+
+    /// The connections that said who asks.
+    fn said_who(&self) -> Vec<usize> {
+        let seen = self.seen.lock().unwrap();
+        seen.authentications.iter().map(|(on, _)| *on).collect()
     }
 
     /// The connection each operation came on.
@@ -135,57 +169,127 @@ impl Drop for Device {
 fn serve(
     mut peer: UnixStream,
     connection: usize,
+    capabilities: Option<Capabilities>,
     seen: &Mutex<Seen>,
     does: fn(usize, usize) -> Does,
 ) {
-    let mut nth = 0;
-    while let Ok(Some(request)) = read_frame::<ClientEnvelope>(&mut peer) {
-        let operation = match &request.request {
-            ClientRequest::Connect { .. } => {
-                let response = ServerResponse::Connected {
-                    proof: proof(),
-                    resumed: vec![],
+    // A window that only looked whether the device answers says nothing.
+    let Ok(Some(hello)) = read_frame::<ClientEnvelope>(&mut peer) else {
+        return;
+    };
+    let welcome = message(
+        hello.request_id,
+        ServerMessage::Response {
+            response: ServerResponse::Connected {
+                proof: proof(),
+                resumed: vec![],
+            },
+        },
+    );
+    match capabilities {
+        Some(capabilities) => write_frame(&mut peer, &capabilities.with_frame(welcome)).unwrap(),
+        None => write_frame(&mut peer, &welcome).unwrap(),
+    }
+
+    let (mut nth, mut said_who) = (0, false);
+    let mut frames = FrameCodec::new(MAX_FRAME_BYTES);
+    while let Ok(Some(frame)) = frames.read_decoding(&mut peer, Frame::<ClientEnvelope>::decode) {
+        let (request_id, operation, from_editor) = match frame {
+            Frame::Baseline(ClientEnvelope {
+                request_id,
+                request: ClientRequest::Authenticate { authority },
+                ..
+            }) => {
+                let answer = match authority.token() {
+                    None => ServerMessage::Response {
+                        response: ServerResponse::Accepted,
+                    },
+                    Some(_) => refusal(ProtocolErrorCode::PermissionDenied),
                 };
-                reply(&mut peer, &request, ServerMessage::Response { response });
+                said_who = true;
+                let said = (connection, authority);
+                seen.lock().unwrap().authentications.push(said);
+                write_frame(&mut peer, &message(request_id, answer)).unwrap();
                 continue;
             }
-            ClientRequest::Authenticate { .. } => {
-                seen.lock().unwrap().authentications += 1;
-                accepted(&mut peer, &request);
-                continue;
+            Frame::Baseline(ClientEnvelope {
+                request_id,
+                request: ClientRequest::DeviceOperation { operation },
+                ..
+            }) => (request_id, operation, false),
+            Frame::Named(frame) if frame.capability() == Some(editor::Request::CAPABILITY) => {
+                let editor::Request::Read { root, path } = frame.decode_payload().unwrap() else {
+                    panic!("only files are read as the editor does");
+                };
+                (frame.request_id, Operation::Read { root, path }, true)
             }
-            ClientRequest::DeviceOperation { operation } => operation.clone(),
             _ => panic!("only device operations are sent here"),
         };
-        let answer = ServerMessage::Response {
-            response: ServerResponse::DeviceOperation {
-                reply: match &operation {
-                    Operation::List { path } => answer(path),
-                    _ => Reply::Saved,
-                },
-            },
+        assert!(
+            said_who || Read::of(&operation).is_some(),
+            "a change came before who asks: {operation:?}"
+        );
+        let text = match &operation {
+            Operation::List { path } | Operation::Read { path, .. } => Some(answer(path)),
+            _ => None,
         };
-        seen.lock()
-            .unwrap()
-            .operations
-            .push((connection, operation));
+        {
+            let mut seen = seen.lock().unwrap();
+            seen.operations.push((connection, operation));
+            seen.from_editor += usize::from(from_editor);
+        }
+        let mut respond = || match (&text, from_editor) {
+            (Some(Reply::Text(text)), true) => {
+                let loaded = editor::Loaded {
+                    text: text.clone(),
+                    revision: None,
+                };
+                let reply = NamedEnvelope::new(
+                    PROTOCOL_VERSION,
+                    request_id,
+                    proof(),
+                    editor::Request::CAPABILITY,
+                    editor::Reply::Read(loaded),
+                )
+                .unwrap();
+                write_frame(&mut peer, &reply.wire()).unwrap();
+            }
+            _ => {
+                let response = ServerResponse::DeviceOperation {
+                    reply: text.clone().unwrap_or(Reply::Saved),
+                };
+                let reply = message(request_id, ServerMessage::Response { response });
+                write_frame(&mut peer, &reply).unwrap();
+            }
+        };
         let does = does(connection, nth);
         nth += 1;
         match does {
-            Does::Answer => reply(&mut peer, &request, answer),
+            Does::Answer => respond(),
             Does::AnswerAndClose => {
-                reply(&mut peer, &request, answer);
+                respond();
                 return;
             }
             Does::Close => return,
             Does::Nothing => {}
-            Does::Refuse(code) => reply(
-                &mut peer,
-                &request,
-                ServerMessage::Error(ProtocolError::new(code, "refused", false)),
-            ),
+            Does::Refuse(code) => {
+                write_frame(&mut peer, &message(request_id, refusal(code))).unwrap();
+            }
         }
     }
+}
+
+fn message(request_id: u64, message: ServerMessage) -> ServerEnvelope {
+    ServerEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: Some(request_id),
+        proof: proof(),
+        message,
+    }
+}
+
+fn refusal(code: ProtocolErrorCode) -> ServerMessage {
+    ServerMessage::Error(ProtocolError::new(code, "refused", false))
 }
 
 fn list(path: &str) -> Operation {
@@ -217,14 +321,14 @@ fn eventually(condition: impl Fn() -> bool) -> bool {
 }
 
 #[test]
-fn reads_in_turn_share_one_connection_and_its_authentication() {
+fn reads_in_turn_share_one_connection_and_need_not_say_who_asks() {
     let device = Device::new(|_, _| Does::Answer);
     let kept = Arc::<Kept>::default();
     for path in ["/one", "/two", "/three"] {
         assert_eq!(device.read(&kept, path).unwrap(), answer(path.as_ref()));
     }
     assert_eq!(device.connections(), 1);
-    assert_eq!(device.seen.lock().unwrap().authentications, 1);
+    assert!(device.said_who().is_empty());
     assert_eq!(device.went_on(), [0, 0, 0]);
     kept.close();
 }
@@ -267,6 +371,7 @@ fn a_change_is_sent_once_on_a_connection_made_for_it() {
     assert!(error.is_connection_closed(), "{error}");
     drop(reader);
     assert_eq!(device.went_on(), [0, 1]);
+    assert_eq!(device.said_who(), [1]);
     assert_eq!(kept.held(), 0);
 }
 
@@ -280,7 +385,128 @@ fn a_change_after_an_answered_read_has_a_connection_of_its_own() {
     }
     drop(reader);
     assert_eq!(device.went_on(), [0, 1, 2, 2]);
+    assert_eq!(device.said_who(), [1, 2], "each change says who asks first");
     assert_eq!(kept.held(), 0, "a change's connection isn't kept");
+}
+
+#[test]
+fn only_reads_by_the_person_leave_out_who_asks() {
+    let person = Authority::default();
+    assert!(!Carries::Reads.says_who_asks(&person));
+    assert!(Carries::Anything.says_who_asks(&person));
+    // One that can't be right still isn't the person's.
+    for token in ["fixture-session", ""] {
+        let session = Authority::session(token.into());
+        assert!(Carries::Reads.says_who_asks(&session));
+        assert!(Carries::Anything.says_who_asks(&session));
+    }
+}
+
+#[test]
+fn a_session_says_who_it_is_before_it_reads() {
+    let device = Device::new(|_, _| Does::Answer);
+    let soon = || Instant::now() + WAIT;
+    let kept = Arc::<Kept>::default();
+    let mut presented = Vec::new();
+    for token in ["fixture-session", ""] {
+        let session = Authority::session(token.into());
+        let connect = |carries| {
+            connect_carrying(
+                carries,
+                session.clone(),
+                false,
+                || Ok(device.socket.clone()),
+                || panic!("a session never connects as the person"),
+                |error| error.to_string(),
+            )
+        };
+        // A session's window keeps none; it couldn't use them to skip this.
+        assert!(Reader::open(Some(kept.clone()), connect).is_err());
+        assert!(Reader::open(None, connect).is_err());
+        for kept in [Some(kept.clone()), None] {
+            let session = session.clone();
+            request_read_on_socket_until(kept, &device.socket, session, list("/one"), soon())
+                .unwrap_err();
+        }
+        presented.extend(std::iter::repeat_n(session, 4));
+    }
+    {
+        let seen = device.seen.lock().unwrap();
+        let said: Vec<_> = seen.authentications.iter().map(|(_, who)| who).collect();
+        assert_eq!(said, presented.iter().collect::<Vec<_>>());
+        assert!(seen.operations.is_empty(), "a refused session read");
+    }
+    assert_eq!(kept.held(), 0);
+
+    let before = device.said_who().len();
+    let connect = |carries| {
+        connect_carrying(
+            carries,
+            Authority::default(),
+            false,
+            || panic!("a person's window uses the device's usual connection"),
+            || ControlClient::connect(&device.socket).map_err(ReadyError::Control),
+            |error| error.to_string(),
+        )
+    };
+    let mut reader = Reader::open(Some(kept.clone()), connect).unwrap();
+    let read = reader.request(list("/one"), None, connect, |error| error.to_string());
+    assert_eq!(read.unwrap(), answer("/one".as_ref()));
+    drop(reader);
+    kept.renew();
+    let person = Authority::default();
+    let read = request_read_on_socket_until(
+        Some(kept.clone()),
+        &device.socket,
+        person,
+        list("/two"),
+        soon(),
+    );
+    assert_eq!(read.unwrap(), answer("/two".as_ref()));
+    assert_eq!(device.said_who().len(), before);
+
+    // One that isn't kept, as to this computer, says so as it always did.
+    drop(Reader::open(None, connect).unwrap());
+    assert_eq!(device.said_who().len(), before + 1);
+    kept.close();
+}
+
+#[test]
+fn a_file_is_read_as_its_editor_does_on_a_kept_connection() {
+    // An older device is asked for its text alone.
+    for (capabilities, from_editor) in [(Some(Capabilities::supported()), 2), (None, 0)] {
+        let device = Device::supporting(capabilities, |_, _| Does::Answer);
+        let kept = Arc::<Kept>::default();
+        device.read(&kept, "/folder").unwrap();
+        for path in ["one", "two"] {
+            assert_eq!(device.file(&kept, path).unwrap(), path);
+        }
+        assert_eq!(device.went_on(), [0, 0, 0]);
+        assert!(device.said_who().is_empty());
+        assert_eq!(device.seen.lock().unwrap().from_editor, from_editor);
+        assert_eq!(kept.held(), 1);
+        kept.close();
+    }
+}
+
+#[test]
+fn a_file_on_a_dead_kept_connection_is_read_again_once() {
+    let device = Device::supporting(Some(Capabilities::supported()), |connection, nth| {
+        match (connection, nth) {
+            (0, 1) => Does::Close,
+            (1, 1) => Does::Refuse(ProtocolErrorCode::InvalidRequest),
+            _ => Does::Answer,
+        }
+    });
+    let kept = Arc::<Kept>::default();
+    device.read(&kept, "/folder").unwrap();
+    assert_eq!(device.file(&kept, "one").unwrap(), "one");
+    assert_eq!(device.went_on(), [0, 0, 1]);
+    // The device's own refusal is its answer.
+    assert!(device.file(&kept, "missing").is_err());
+    assert_eq!(device.went_on(), [0, 0, 1, 1]);
+    assert_eq!(kept.held(), 1);
+    kept.close();
 }
 
 #[test]
@@ -459,7 +685,7 @@ fn a_dead_kept_connection_says_nothing_about_the_device() {
 
     let socket = crate::terminal::ipc::daemon_socket_path().unwrap();
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-    let device = Device::at(socket, |connection, nth| match (connection, nth) {
+    let device = Device::at(socket, None, |connection, nth| match (connection, nth) {
         (0, 1) | (1, 1) | (2, _) => Does::Close,
         _ => Does::Answer,
     });

@@ -927,6 +927,132 @@ fn no_connection_an_agent_opens_can_merge_a_pull_request() {
     server.finish();
 }
 
+/// A window reads from another computer without first saying that the person
+/// asks. An agent that leaves it out is refused as one that says it falsely,
+/// and the person is answered the same either way.
+#[test]
+fn a_read_that_does_not_say_who_asks_is_admitted_as_one_that_says_the_person() {
+    use crate::{
+        device_service::{GitOperation, Operation as Device, editor},
+        model::ProjectKind,
+        repository::RepositoryRequest,
+    };
+
+    const SOCKET: &str = "CAGENTS_TEST_UNSAID_READER_SOCKET";
+    let connect = |socket: &std::ffi::OsStr| ControlClient::connect(Path::new(socket)).unwrap();
+    let denied = |error: ControlError, asked: &dyn std::fmt::Debug| {
+        let refused = matches!(
+            error,
+            ControlError::Remote {
+                code: ProtocolErrorCode::PermissionDenied,
+                ..
+            }
+        );
+        assert!(refused, "{asked:?}: {error:?}");
+    };
+    let name = thread::current().name().unwrap().to_owned();
+    if let Some(socket) = std::env::var_os(SOCKET) {
+        let root = std::env::current_dir().unwrap();
+        fs::write(root.join("file"), "text").unwrap();
+        let mut unsaid = connect(&socket);
+        let mut said = connect(&socket);
+        denied(said.authenticate(Authority::default()).unwrap_err(), &"who");
+        let repository = |request| Device::Repository(serde_json::to_string(&request).unwrap());
+        for read in [
+            Device::List { path: root.clone() },
+            Device::ListPage {
+                path: root.clone(),
+                after: None,
+            },
+            Device::Read {
+                root: root.clone(),
+                path: "file".into(),
+            },
+            Device::ReadImage {
+                root: root.clone(),
+                path: "file".into(),
+            },
+            Device::ProjectNavigation {
+                repository: root.clone(),
+                kind: ProjectKind::Git,
+            },
+            Device::Git {
+                root: root.clone(),
+                operation: GitOperation::Status,
+            },
+            repository(RepositoryRequest::Stashes {
+                worktree: root.clone(),
+            }),
+        ] {
+            for client in [&mut unsaid, &mut said] {
+                denied(client.device_operation(read.clone()).unwrap_err(), &read);
+            }
+        }
+        let file = editor::Request::Read {
+            root: root.clone(),
+            path: "file".into(),
+        };
+        for client in [&mut unsaid, &mut said] {
+            let error = client.device_editor_operation(file.clone()).unwrap_err();
+            denied(error, &file);
+        }
+        // What every session may look up, it may either way.
+        let discover = Device::Discover { path: root.clone() };
+        assert_eq!(
+            unsaid.device_operation(discover.clone()).unwrap(),
+            said.device_operation(discover).unwrap()
+        );
+        fs::write(root.join("reads-checked"), b"ok").unwrap();
+        return;
+    }
+
+    let Some(root) = crate::host::exit_drain_tests::private_runtime_case(&name, None) else {
+        return;
+    };
+    let (mut server, mut bootstrap) = PrivateServer::start(&root, false);
+    let mut agent = terminal(&root, "reading-agent");
+    agent.launch.program = std::env::current_exe().unwrap().to_str().unwrap().into();
+    agent.launch.arguments = vec!["--exact".into(), name, "--nocapture".into()];
+    agent
+        .launch
+        .environment
+        .insert(SOCKET.into(), server.socket.to_str().unwrap().into());
+    agent.continuity = TerminalContinuity::RelaunchAvailable {
+        recipe: agent.launch.clone(),
+        last_exit: None,
+    };
+    let folder = agent.launch.working_directory.clone();
+    bootstrap.spawn(agent, Default::default()).unwrap();
+    wait_until("the agent's reads are refused both ways", || {
+        folder.join("reads-checked").exists()
+    });
+
+    // The person's connection, before and after it says so.
+    let file = editor::Request::Read {
+        root: folder.clone(),
+        path: "file".into(),
+    };
+    let mut answers = Vec::new();
+    for says in [false, true] {
+        if says {
+            bootstrap.authenticate(Authority::default()).unwrap();
+        }
+        let listed = Device::List {
+            path: folder.clone(),
+        };
+        let listed = bootstrap.device_operation(listed).unwrap();
+        let read = bootstrap.device_editor_operation(file.clone()).unwrap();
+        let Some(editor::Reply::Read(loaded)) = read else {
+            panic!("the file was not read");
+        };
+        assert_eq!(loaded.text, "text");
+        answers.push(listed);
+    }
+    assert_eq!(answers[0], answers[1]);
+    drop(bootstrap);
+    server.finish();
+}
+
 #[test]
 fn actual_server_refuses_foreign_input_and_reused_or_changed_original_sources_before_effects() {
     let name = thread::current().name().unwrap().to_owned();
