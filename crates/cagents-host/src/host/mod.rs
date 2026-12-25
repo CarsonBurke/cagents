@@ -1567,6 +1567,14 @@ fn initialize_serving_host(
     };
     collect_transcript_caches(&paths.directory);
     look_for_damage();
+    // Git may take long over it on a slow disk.
+    let creations = host.services().worktree_creations();
+    let recovering = std::thread::Builder::new()
+        .name("cagents-worktree-creations".into())
+        .spawn(move || creations.recover());
+    if let Err(error) = recovering {
+        tracing::warn!(%error, "interrupted worktree creations are settled when a window asks");
+    }
     // There can be thousands, and nothing waits for them.
     let swept = std::thread::Builder::new()
         .name("cagents-codex-temp".into())
