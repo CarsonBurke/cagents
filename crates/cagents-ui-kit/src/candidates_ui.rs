@@ -384,9 +384,9 @@ pub enum Action {
     SettleSelected,
     /// The person says they need not open the selected rows.
     ReadSelected,
-    /// The daemon's answer to that.
-    /// These rows were marked as read, or why they weren't.
-    MarkedRead(Vec<CardRef>, Result<(), String>),
+    /// The daemon's answer to that for these rows: those it refused, each
+    /// with the reason, or why it took none of them.
+    MarkedRead(Vec<CardRef>, Result<Vec<(CardRef, String)>, String>),
     /// Copies a comment that didn't surely arrive on work no longer listed.
     CopyComment(uuid::Uuid),
     /// Drops it.
@@ -531,8 +531,9 @@ pub enum Effect {
     Settle(Vec<TerminalId>),
     /// Remember that the person opened this work. Nothing answers it.
     Opened(Read),
-    /// Mark this work as read, answering [`Action::MarkedRead`] with its rows.
-    MarkRead(Read, Vec<CardRef>),
+    /// Mark the work of each of these rows as read, whatever becomes of the
+    /// others, answering [`Action::MarkedRead`].
+    MarkRead(Vec<(CardRef, Read)>),
     /// Change the steward queue, or open the agent that works on it. Once the
     /// queue changed, [`State::steward_answered`] is told of these rows.
     Steward(steward_ui::Command, Vec<CardRef>),
@@ -1065,6 +1066,11 @@ impl State {
 
     /// Shows `read` as read at once. The daemon's own account of it follows.
     pub fn take_read(&mut self, read: &Read) {
+        self.take_look(read);
+        self.find_unread();
+    }
+
+    fn take_look(&mut self, read: &Read) {
         if let Some(looks) = &mut self.looks {
             // As the daemon does, it keeps the later of two looks: a pull
             // request can open on an older one than was marked as read.
@@ -1080,7 +1086,51 @@ impl State {
                 candidate.last_viewed_ms = candidate.last_viewed_ms.max(Some(*through_ms));
             }
         }
-        self.find_unread();
+    }
+
+    /// Lets go of the rows that were marked as read. Those that weren't stay
+    /// selected, so that the same button tries them again.
+    fn marked_read(
+        &mut self,
+        rows: &[CardRef],
+        result: Result<Vec<(CardRef, String)>, String>,
+    ) -> Vec<Effect> {
+        let refused = result.unwrap_or_else(|error| {
+            let all = rows.iter().cloned();
+            all.map(|row| (row, error.clone())).collect()
+        });
+        let kept: HashSet<_> = refused.iter().map(|(row, _)| row).collect();
+        for row in rows.iter().filter(|row| !kept.contains(row)) {
+            self.selection.remove(row);
+        }
+        let Some((first, _)) = refused.first() else {
+            return Vec::new();
+        };
+        let title = self.rows.iter().find(|row| row.card == *first);
+        let text = match (refused.len(), title) {
+            (1, Some(row)) => format!("“{}” couldn’t be marked as read.", row.title),
+            (some, _) if some < rows.len() => format!(
+                "{some} of the {} selected couldn’t be marked as read.",
+                rows.len()
+            ),
+            _ => "The selected work couldn’t be marked as read.".to_owned(),
+        };
+        let mut reasons: Vec<&str> = Vec::new();
+        for (_, reason) in &refused {
+            let reason = design::failure_cause(reason);
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+        let details = Some(reasons.join("\n"));
+        self.look_refused = true;
+        let mut effects = self.update(Action::Refresh);
+        effects.push(Effect::Notice {
+            text,
+            details,
+            warning: true,
+        });
+        effects
     }
 
     /// Shows the pull request at this address as read, as it opens on GitHub,
@@ -1798,44 +1848,36 @@ impl State {
                 effects
             }
             Action::ReadSelected => {
-                let mut read = Read::default();
-                let mut rows = Vec::new();
-                for row in self.selected_unread() {
-                    rows.push(row.card.clone());
-                    match (self.filed_page(row), self.item(row)) {
-                        (Some(filed), _) => read.filed.push((filed.id, filed.updated_ms)),
-                        (None, Some(item)) => read.items.push(self.as_listed(row, item)),
-                        (None, None) => {}
-                    }
-                }
-                if read == Read::default() {
+                let rows: Vec<_> = self
+                    .selected_unread()
+                    .filter_map(|row| {
+                        let mut read = Read::default();
+                        match (self.filed_page(row), self.item(row)) {
+                            (Some(filed), _) => read.filed.push((filed.id, filed.updated_ms)),
+                            (None, Some(item)) => read.items.push(self.as_listed(row, item)),
+                            (None, None) => return None,
+                        }
+                        Some((row.card.clone(), read))
+                    })
+                    .collect();
+                if rows.is_empty() {
                     return Vec::new();
                 }
-                self.take_read(&read);
+                for (_, read) in &rows {
+                    self.take_look(read);
+                }
+                self.find_unread();
                 // Its button goes, and the keyboard with it.
-                let mut effects = vec![Effect::MarkRead(read, rows)];
+                let mut effects = vec![Effect::MarkRead(rows)];
                 effects.extend(self.left_on());
                 effects
             }
-            Action::MarkedRead(rows, Ok(())) => {
-                self.let_go(&rows);
-                Vec::new()
-            }
+            Action::MarkedRead(rows, result) => self.marked_read(&rows, result),
             Action::LookKept(Ok(())) => Vec::new(),
             // The work opened all the same. Its title goes back to bold.
             Action::LookKept(Err(_)) => {
                 self.look_refused = true;
                 self.update(Action::Refresh)
-            }
-            Action::MarkedRead(_, Err(error)) => {
-                self.look_refused = true;
-                let mut effects = self.update(Action::Refresh);
-                effects.push(Effect::Notice {
-                    text: "The selected work couldn’t be marked as read.".to_owned(),
-                    details: Some(design::failure_cause(&error).to_owned()),
-                    warning: true,
-                });
-                effects
             }
             Action::StewardSelected(mode) => {
                 let (rows, items) = self.selected_to_steward();

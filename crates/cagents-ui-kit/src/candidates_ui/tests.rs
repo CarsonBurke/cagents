@@ -1635,7 +1635,10 @@ fn a_look_outlives_answers_that_miss_it_but_not_a_refusal() {
     state.update(Action::Listed(ticket, Ok(Some(listed))));
     assert!(unread(&state).is_empty());
 
-    let effects = state.update(Action::MarkedRead(Vec::new(), Err("gone".into())));
+    let effects = state.update(Action::MarkedRead(
+        vec![CardRef::of(&items[0])],
+        Err("gone".into()),
+    ));
     // The refused look moved no revision, so the read may not name one.
     let [Effect::List(ticket, None), ..] = effects[..] else {
         panic!("{effects:?}");
@@ -1908,19 +1911,26 @@ fn a_selection_is_marked_as_read() {
     read_looks(&mut state, vec![fresh.clone()], looks);
     state.update(Action::SelectAll);
     let effects = state.update(Action::ReadSelected);
-    let [Effect::MarkRead(read, rows), Effect::LeaveKeyboardOn(_)] = &effects[..] else {
+    let [Effect::MarkRead(marked), Effect::LeaveKeyboardOn(_)] = &effects[..] else {
         panic!("{effects:?}");
     };
     let look = Look {
         at_unix_ms: SCANNED,
         head: Some("a".repeat(40)),
     };
-    assert_eq!(read.items, [(named(&items[1]), look)]);
-    assert_eq!(read.filed, [(fresh.id, fresh.updated_ms)]);
+    // Each row by itself, so that one refused doesn't hold up the others.
+    let second = CardRef::of(&items[1]);
+    let of = |card: &CardRef| {
+        let mut marked = marked.iter();
+        &marked.find(|(row, _)| row == card).expect("it is marked").1
+    };
+    assert_eq!(marked.len(), 2);
+    assert_eq!(of(&second).items, [(named(&items[1]), look)]);
+    assert_eq!(of(&filed(1)).filed, [(fresh.id, fresh.updated_ms)]);
     assert!(unread(&state).is_empty());
     assert!(state.update(Action::ReadSelected).is_empty());
 
-    let rows = rows.clone();
+    let rows: Vec<_> = marked.iter().map(|(row, _)| row.clone()).collect();
     let refused = Action::MarkedRead(rows.clone(), Err("gone".into()));
     let effects = state.update(refused);
     assert!(
@@ -1935,7 +1945,27 @@ fn a_selection_is_marked_as_read() {
         3,
         "a refusal leaves them all selected"
     );
-    state.update(Action::MarkedRead(rows, Ok(())));
+    let refused = vec![(second.clone(), "It is gone".to_owned())];
+    let effects = state.update(Action::MarkedRead(rows, Ok(refused)));
+    let [
+        ..,
+        Effect::Notice {
+            text,
+            details: Some(details),
+            warning: true,
+        },
+    ] = &effects[..]
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(text, "“Second” couldn’t be marked as read.");
+    assert_eq!(details, "It is gone");
+    assert_eq!(picked(&state).len(), 2, "only the refused one stays");
+    assert!(
+        state
+            .update(Action::MarkedRead(vec![second], Ok(Vec::new())))
+            .is_empty()
+    );
     assert_eq!(
         picked(&state),
         ["First"],
@@ -1994,10 +2024,10 @@ fn work_marked_as_read_is_so_later_than_it_was_last_opened() {
     assert_eq!(unread(&state), ["First"]);
     state.update(Action::SelectAll);
     let effects = state.update(Action::ReadSelected);
-    let [Effect::MarkRead(read, _), ..] = &effects[..] else {
+    let [Effect::MarkRead(marked), ..] = &effects[..] else {
         panic!("{effects:?}");
     };
-    assert!(read.items[0].1.at_unix_ms > opened.at_unix_ms);
+    assert!(marked[0].1.items[0].1.at_unix_ms > opened.at_unix_ms);
     // An answer that missed it doesn't undo it.
     read_looks(&mut state, Vec::new(), known());
     assert!(unread(&state).is_empty());

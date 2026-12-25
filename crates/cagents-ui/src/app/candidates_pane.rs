@@ -490,9 +490,7 @@ impl Cagents {
             }
             Effect::Settle(chats) => self.mark_chats_done(&chats),
             Effect::Opened(read) => remember_read(read, Action::LookKept),
-            Effect::MarkRead(read, rows) => {
-                remember_read(read, move |result| Action::MarkedRead(rows, result))
-            }
+            Effect::MarkRead(rows) => mark_read(rows),
             Effect::Steward(command, rows) => {
                 self.steward_command(command, steward_ui::Place::Candidates(rows))
             }
@@ -1182,22 +1180,76 @@ fn remember_read(
         false,
         transport::Purpose::Mutation,
         super::request_failure::Activity::ChangeCandidates,
-        move |client, authority| {
-            for (item, look) in read.items {
-                let seen = ItemRequest::Seen {
-                    item,
-                    head: look.head,
-                    at_unix_ms: Some(look.at_unix_ms),
-                };
-                client.candidate_items(authority.clone(), seen)?;
-            }
-            for (id, through_ms) in read.filed {
-                client.candidates(authority.clone(), Request::MarkViewed { id, through_ms })?;
-            }
-            Ok(())
-        },
+        move |client, authority| send_read(client, &authority, read),
         answer,
     )
+}
+
+fn send_read(
+    client: &mut crate::control::ControlClient,
+    authority: &crate::agent_execution::Authority,
+    read: Read,
+) -> Result<(), crate::control::ControlError> {
+    for (item, look) in read.items {
+        let seen = ItemRequest::Seen {
+            item,
+            head: look.head,
+            at_unix_ms: Some(look.at_unix_ms),
+        };
+        client.candidate_items(authority.clone(), seen)?;
+    }
+    for (id, through_ms) in read.filed {
+        client.candidates(authority.clone(), Request::MarkViewed { id, through_ms })?;
+    }
+    Ok(())
+}
+
+/// Has the daemon mark the work of these rows as read, one row at a time.
+fn mark_read(rows: Vec<(CardRef, Read)>) -> Task<Message> {
+    let activity = super::request_failure::Activity::ChangeCandidates;
+    let scoped = transport::Context::capture().is_scoped();
+    let cards = rows.iter().map(|(card, _)| card.clone()).collect();
+    candidates_request(
+        false,
+        transport::Purpose::Mutation,
+        activity,
+        move |client, authority| {
+            Ok(refusals(
+                rows,
+                |read| send_read(client, &authority, read),
+                |error| super::request_failure::message(error, activity, scoped),
+            ))
+        },
+        move |result| Action::MarkedRead(cards, result),
+    )
+}
+
+/// Sends each row's request, and answers those that failed with the reason.
+/// What the daemon refuses holds up no other row. Once it doesn't answer, the
+/// rest fail with it rather than each wait as long.
+fn refusals<T>(
+    rows: Vec<(CardRef, T)>,
+    mut send: impl FnMut(T) -> Result<(), crate::control::ControlError>,
+    reason: impl Fn(crate::control::ControlError) -> String,
+) -> Vec<(CardRef, String)> {
+    let mut refused = Vec::new();
+    let mut unanswered: Option<String> = None;
+    for (card, request) in rows {
+        if let Some(reason) = &unanswered {
+            refused.push((card, reason.clone()));
+            continue;
+        }
+        let Err(error) = send(request) else {
+            continue;
+        };
+        let answered = matches!(error, crate::control::ControlError::Remote { .. });
+        let reason = reason(error);
+        if !answered {
+            unanswered = Some(reason.clone());
+        }
+        refused.push((card, reason));
+    }
+    refused
 }
 
 /// One candidate, its newest events and who is working; `None` when
@@ -1499,6 +1551,62 @@ mod tests {
 
         app.account_ui.set_provisional_for_test();
         assert!(!app.unusable_providers().contains(&Provider::Codex));
+    }
+
+    /// One row the daemon refuses holds up no other, and each keeps its own
+    /// reason. A daemon that stopped answering isn't asked for the rest.
+    #[test]
+    fn marking_as_read_tries_every_row_the_daemon_answers_for() {
+        use crate::control::ControlError;
+        let card = |id: u32| CardRef {
+            project: "/src/acme/.git".into(),
+            key: crate::work::ItemKey::Branch(format!("topic-{id}")),
+        };
+        let rows = || -> Vec<(CardRef, u32)> { (1..=4).map(|id| (card(id), id)).collect() };
+        let refusal = |id: u32| ControlError::Remote {
+            code: crate::terminal_ipc::ProtocolErrorCode::Internal,
+            message: format!("no {id}"),
+            retryable: false,
+        };
+        let said = |error: ControlError| match error {
+            ControlError::Remote { message, .. } => message,
+            error => error.to_string(),
+        };
+        let mut asked = Vec::new();
+        let refused = refusals(
+            rows(),
+            |id| {
+                asked.push(id);
+                if id % 2 == 0 {
+                    Err(refusal(id))
+                } else {
+                    Ok(())
+                }
+            },
+            said,
+        );
+        assert_eq!(asked, [1, 2, 3, 4]);
+        assert_eq!(
+            refused,
+            [(card(2), "no 2".to_owned()), (card(4), "no 4".to_owned())]
+        );
+
+        let mut asked = Vec::new();
+        let refused = refusals(
+            rows(),
+            |id| {
+                asked.push(id);
+                if id == 1 {
+                    Ok(())
+                } else {
+                    Err(ControlError::ConnectionClosed)
+                }
+            },
+            said,
+        );
+        assert_eq!(asked, [1, 2]);
+        let closed = ControlError::ConnectionClosed.to_string();
+        assert_eq!(refused, [2, 3, 4].map(|id| (card(id), closed.clone())));
     }
 
     /// Work filed for review has a page to read, which its row opens and
