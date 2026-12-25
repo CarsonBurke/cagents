@@ -752,9 +752,9 @@ menu.
 a worktree. Commits that you or an agent push from there go to that pull request.
 If you can't push to it, or its branch was deleted, you get a local `pr/N` branch
 instead, as you do if your own branch of that name has commits the pull request
-doesn't, or belongs to something else, as `main` does when a fork's pull request
-comes from its `main`. If a worktree already has the branch, you can update it or keep your
-local work. Cagents uses its regular worktree creation flow;
+doesn't, or doesn't track the pull request, as `main` doesn't when a fork's pull
+request comes from its `main`. If a worktree already has the branch, you can
+update it or keep your local work. Cagents uses its regular worktree creation flow;
 Ceditor previews the resolved destination, creates the worktree, and offers
 **Open worktree**. Both preserve the original checkout and record interrupted
 creation for reconciliation instead of silently repeating it.

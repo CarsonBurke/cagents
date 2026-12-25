@@ -7,7 +7,7 @@ use crate::{
     repository::{
         CancellationToken, CommandSpec, CreateWorktreeRequest, ExistingPrCheckoutPlan,
         ExistingPrCheckoutRequest, LocalRefRecord, Oid, PrCheckoutDisposition, PrCheckoutTracking,
-        PrWorktreeCreationConsent, ProcessExecutor, RemoteRecord, RepositoryError,
+        PrWorktreeCreationConsent, ProcessExecutor, RefListing, RemoteRecord, RepositoryError,
         RepositoryService, SystemProcessExecutor, ValidatedBranchName, VerifiedPrCheckout,
         WorktreeInput, WorktreeOperationReport, WorktreeOperationStore, WorktreeProgress,
         WorktreeRecord,
@@ -237,7 +237,7 @@ pub fn verified_existing_path(
 
 pub trait CheckoutGit {
     fn remotes(&self) -> Result<Vec<RemoteRecord>, String>;
-    fn local_refs(&self) -> Result<Vec<LocalRefRecord>, String>;
+    fn refs(&self) -> Result<RefListing, String>;
     fn worktrees(&self) -> Result<Vec<WorktreeRecord>, String>;
     fn add_remote(&self, name: &str, url: &str) -> Result<(), String>;
     /// Whether `commit` is known to have history that `head` doesn't.
@@ -254,7 +254,7 @@ impl CheckoutGit for LocalGit<'_> {
             .remotes(self.repository, self.cancellation)
             .map_err(|error| error.to_string())
     }
-    fn local_refs(&self) -> Result<Vec<LocalRefRecord>, String> {
+    fn refs(&self) -> Result<RefListing, String> {
         let command = RepositoryService::system("git").refs_command(self.repository);
         let output = SystemProcessExecutor
             .execute(&command, self.cancellation)
@@ -262,9 +262,7 @@ impl CheckoutGit for LocalGit<'_> {
         let output = output
             .require_success(Path::new("git"))
             .map_err(|error| error.to_string())?;
-        crate::repository::parse_refs(&output.stdout)
-            .map(|refs| refs.local)
-            .map_err(|error| error.to_string())
+        crate::repository::parse_refs(&output.stdout).map_err(|error| error.to_string())
     }
     fn worktrees(&self) -> Result<Vec<WorktreeRecord>, String> {
         RepositoryService::system("git")
@@ -391,7 +389,11 @@ pub fn plan(
         );
     }
     let remotes = git.remotes()?;
-    let refs = git.local_refs()?;
+    let RefListing {
+        local: refs,
+        remote: remote_refs,
+        ..
+    } = git.refs()?;
     let worktrees = git.worktrees()?;
     let matches_remote = |remote: &RemoteRecord| {
         let matches = |url: &str| {
@@ -425,20 +427,24 @@ pub fn plan(
             })
             .map(|remote| remote.name.clone())
     };
-    // A fork's branch can share its name with one that has nothing to do with
-    // it, as `main` does, so only the upstream says that it is the same.
-    let from_fork = !target
-        .pull_request
-        .as_ref()
-        .is_some_and(|key| key.repository.same_repository(&head.repository));
+    // A branch without an upstream is of the repository this clone fetches
+    // from, so its name alone makes it the pull request's only there. Anywhere
+    // else it can be one that has nothing to do with it, as `main` is.
+    let default_remote = remotes
+        .iter()
+        .find(|remote| remote.name == "origin")
+        .or_else(|| (remotes.len() == 1).then(|| &remotes[0]));
+    let default_is_head = default_remote.is_some_and(matches_remote);
+    let head_reference = format!("refs/heads/{}", head.branch);
+    let is_head_branch = |local: &LocalRefRecord| {
+        tracked_remote(local).is_some()
+            || (default_is_head
+                && local.upstream.is_none()
+                && local.name.as_str() == head_reference)
+    };
     let existing = refs
         .iter()
-        .filter(|local| {
-            tracked_remote(local).is_some()
-                || (!from_fork
-                    && local.name.as_str() == format!("refs/heads/{}", head.branch)
-                    && local.upstream.is_none())
-        })
+        .filter(|local| is_head_branch(local))
         .find_map(|local| {
             worktrees
                 .iter()
@@ -501,24 +507,50 @@ pub fn plan(
     let pushable = head.can_push && !head.branch_deleted;
     let named = refs
         .iter()
-        .find(|local| local.name.as_str() == format!("refs/heads/{}", head.branch));
+        .find(|local| local.name.as_str() == head_reference);
     let checked_out = |reference: &str| {
         worktrees
             .iter()
             .find(|worktree| worktree.branch.as_deref() == Some(reference))
     };
+    // Another repository's branch of that name, which a new local one would
+    // be mistaken for.
+    let other_remote = || {
+        remotes
+            .iter()
+            .filter(|remote| {
+                !matches_remote(remote)
+                    && default_remote.is_none_or(|default| default.name == remote.name)
+            })
+            .find(|remote| {
+                let reference = format!("refs/remotes/{}/{}", remote.name, head.branch);
+                remote_refs
+                    .iter()
+                    .any(|known| known.name.as_str() == reference)
+            })
+    };
     // Why commits can't be pushed from a branch of the pull request's name.
     let set_aside = match named {
-        Some(local) if pushable && from_fork && tracked_remote(local).is_none() => {
-            Some("isn't this pull request's")
-        }
+        Some(local) if pushable && !is_head_branch(local) => Some(format!(
+            "Your local branch {} doesn't track this pull request, so it stays as it is.",
+            head.branch
+        )),
         Some(local)
             if pushable
                 && checked_out(local.name.as_str()).is_none()
                 && git.holds_other_commits(&local.oid, &target.head)? =>
         {
-            Some("has commits that this pull request doesn't")
+            Some(format!(
+                "Your local branch {} has commits that this pull request doesn't, so it stays as it is.",
+                head.branch
+            ))
         }
+        None if pushable => other_remote().map(|remote| {
+            format!(
+                "{} has a branch {} of its own, so this pull request's doesn't take that name here.",
+                remote.name, head.branch
+            )
+        }),
         _ => None,
     };
     if !pushable || set_aside.is_some() {
@@ -582,8 +614,7 @@ pub fn plan(
             }),
             notice: if let Some(reason) = set_aside {
                 format!(
-                    "Your local branch {} {reason}, so it stays as it is. This checks out the reviewed commit on a separate local branch, {branch}; commits there cannot be pushed to the PR.",
-                    head.branch
+                    "{reason} This checks out the reviewed commit on a separate local branch, {branch}; commits there cannot be pushed to the PR."
                 )
             } else if head.branch_deleted {
                 format!(
@@ -627,11 +658,15 @@ pub fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{github::checkout::CheckoutHead, repository::ValidatedRefName};
+    use crate::{
+        github::checkout::CheckoutHead,
+        repository::{RemoteRefRecord, ValidatedRefName},
+    };
     use std::cell::RefCell;
     struct FakeGit {
         remotes: Vec<RemoteRecord>,
         refs: Vec<LocalRefRecord>,
+        remote_refs: Vec<RemoteRefRecord>,
         worktrees: Vec<WorktreeRecord>,
         added: RefCell<Vec<(String, String)>>,
         /// Commits with history the pull request lacks.
@@ -641,8 +676,12 @@ mod tests {
         fn remotes(&self) -> Result<Vec<RemoteRecord>, String> {
             Ok(self.remotes.clone())
         }
-        fn local_refs(&self) -> Result<Vec<LocalRefRecord>, String> {
-            Ok(self.refs.clone())
+        fn refs(&self) -> Result<RefListing, String> {
+            Ok(RefListing {
+                local: self.refs.clone(),
+                remote: self.remote_refs.clone(),
+                ..RefListing::default()
+            })
         }
         fn worktrees(&self) -> Result<Vec<WorktreeRecord>, String> {
             Ok(self.worktrees.clone())
@@ -679,6 +718,7 @@ mod tests {
                 gh_resolved: None,
             }],
             refs: Vec::new(),
+            remote_refs: Vec::new(),
             worktrees: Vec::new(),
             added: RefCell::new(Vec::new()),
             others: Vec::new(),
@@ -831,6 +871,65 @@ mod tests {
             "pr-contributor/feature/x",
             "the branch an earlier checkout of the fork left is used again"
         );
+    }
+
+    /// `origin` is the person's own fork, and they pushed without `-u`.
+    #[test]
+    fn a_branch_of_the_clones_own_fork_is_its_pull_requests() {
+        let (mut target, mut head, mut git) = fixture();
+        head.repository.owner = "contributor".into();
+        head.clone_url = "https://github.com/contributor/repo.git".into();
+        target.head_repository = Some(head.repository.clone());
+        git.remotes[0].fetch_url = Some(head.clone_url.clone());
+        git.refs.push(local_branch("feature/x", 'b', None));
+        let prepared = plan(&target, &head, &git).unwrap();
+        assert_eq!(prepared.branch_input, "origin/feature/x");
+        assert!(prepared.creation_consent.unwrap().tracks_remote());
+
+        git.worktrees = crate::repository::parse_worktree_list(
+            format!(
+                "worktree /existing\0HEAD {}\0branch refs/heads/feature/x\0\0",
+                "b".repeat(40)
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let request = plan(&target, &head, &git)
+            .unwrap()
+            .existing_request
+            .unwrap();
+        assert_eq!(request.worktree, PathBuf::from("/existing"));
+        assert_eq!(request.remote, "origin");
+        assert_eq!(request.tracking, PrCheckoutTracking::RemoteBranch);
+
+        // The parent's branch of the same name isn't the fork's here.
+        let (target, head, _) = fixture();
+        let prepared = plan(&target, &head, &git).unwrap();
+        assert_eq!(prepared.branch_input, "pr/7");
+        assert_eq!(prepared.existing_worktree, None);
+        assert!(prepared.notice.contains("doesn't track this pull request"));
+    }
+
+    /// A new `main` that tracks the fork would be taken for `origin`'s.
+    #[test]
+    fn a_forks_branch_never_takes_a_name_that_the_clones_own_remote_has() {
+        let (mut target, mut head, mut git) = fixture();
+        head.repository.owner = "contributor".into();
+        head.clone_url = "https://github.com/contributor/repo.git".into();
+        target.head_repository = Some(head.repository.clone());
+        assert_eq!(
+            plan(&target, &head, &git).unwrap().branch_input,
+            "pr-contributor/feature/x"
+        );
+        git.remote_refs.push(RemoteRefRecord {
+            name: ValidatedRefName::parse("refs/remotes/origin/feature/x").unwrap(),
+            oid: Oid::parse("b".repeat(40)).unwrap(),
+            remote: "origin".into(),
+            branch: "feature/x".into(),
+        });
+        let prepared = plan(&target, &head, &git).unwrap();
+        assert_eq!(prepared.branch_input, "pr/7");
+        assert!(prepared.notice.starts_with("origin has a branch feature/x"));
     }
 
     /// As every rewritten pull request is to who has checked it out before.
