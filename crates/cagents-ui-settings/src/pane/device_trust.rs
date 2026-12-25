@@ -125,7 +125,7 @@ pub fn reset_trust_detail(device: &str, unreadable: bool) -> String {
 /// The master switch in words, where `off` is what chats do when it's off.
 pub(super) fn detail(off: &str) -> String {
     format!(
-        "Uses the permission rules, tools and settings a project brings. When off, {off}, unless you already trusted the project in the agent. In a terminal, the agent asks you itself."
+        "Uses the permission rules, tools and settings a project brings. When off, {off}, unless you already trusted the project in the agent. Claude Code runs a project’s hooks, variables, helpers and most MCP servers without asking; to stop them, turn the project off. In a terminal, the agent asks you itself."
     )
 }
 
@@ -155,18 +155,13 @@ fn switches<'a>(
         .keywords(KEYWORDS),
     ];
     if !projects.is_empty() {
-        let switches = projects
-            .iter()
-            .map(|answer| project_switch(answer, enabled));
         settings.push(
             setting_field(
                 "Trusted projects",
                 format!(
                     "New chats on {device} leave out what a project you turn off brings, even if you trusted it in the agent. Muse, Antigravity and Oh My Pi can still run some of it."
                 ),
-                widget::column::with_children(switches)
-                    .spacing(space::S)
-                    .into(),
+                project_rows(projects, enabled),
             )
             .stacked()
             .keywords("trust project_trust"),

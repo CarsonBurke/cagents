@@ -17,6 +17,7 @@ fn asking() -> Claude {
         session_id: SESSION.into(),
         resumed: true,
         settings: ResumeSettings::default(),
+        limits: serde_json::Map::new(),
     });
     adapter.reported_permission_mode = Some("manual".into());
     adapter

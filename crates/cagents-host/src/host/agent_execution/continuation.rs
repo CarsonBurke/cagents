@@ -2487,8 +2487,10 @@ impl<'a> Attempt<'a> {
     }
 
     /// What the next process of the conversation, `session`, is given of
-    /// `kept`. A project that is off may leave less of the permission mode,
-    /// unless the person chose it for when the conversation goes on.
+    /// `kept`. A project that is off may leave less of a permission mode that
+    /// was only read from the last process, unless the launch names one
+    /// somebody asked for. One the person chose for when the conversation goes
+    /// on stands.
     fn given_back(&self, kept: &Kept, session: &chat::Session) -> Kept {
         let mut given = kept.clone();
         given.permission_mode = given
@@ -2510,7 +2512,8 @@ impl<'a> Attempt<'a> {
         if self.chose_for_later(&mode, session) {
             mode
         } else {
-            super::super::chat::mode_within_limits(self.host, &session.launch, mode)
+            let source = &self.wait.session;
+            super::super::chat::mode_within_limits(self.host, source, &session.launch, mode)
         }
     }
 
@@ -3537,8 +3540,8 @@ impl Carried {
     /// Takes the settings of `source`, which runs in `original` and hasn't
     /// been asked to close, to the process `next` launches. A project that is
     /// off may leave less of the permission mode there, unless the person
-    /// chose it for when the conversation goes on. A refusal leaves everything as it was. The caller holds
-    /// neither the registry nor the host.
+    /// chose it for when the conversation goes on. A refusal leaves everything
+    /// as it was. The caller holds neither the registry nor the host.
     pub(in crate::host) fn take(
         host: &SharedHost,
         source: &chat::Session,
@@ -3582,7 +3585,7 @@ impl Carried {
             carried.kept.permission_mode = Some(if chosen.as_ref() == Some(&mode) {
                 mode
             } else {
-                super::super::chat::mode_within_limits(host, next, mode)
+                super::super::chat::mode_within_limits(host, source, next, mode)
             });
             carried.owe(host, carried.kept.permission_mode.as_deref())
         });
@@ -4494,7 +4497,7 @@ pub(in crate::host) fn narrowed_elsewhere(
     let modes = host.services().owed_modes();
     let conversation = conversation_of(session);
     modes.offers_nothing(&conversation);
-    let Some(saved) = saved.or_else(|| started_elsewhere(host, &conversation, launch)) else {
+    let Some(saved) = saved.or_else(|| started_elsewhere(host, session, launch)) else {
         return;
     };
     // Whoever holds it knows its mode.
@@ -4593,7 +4596,9 @@ pub(in crate::host) fn opens(host: &SharedHost, session: &chat::Session, chosen:
     if let Some(kept) = modes.kept(&conversation) {
         let given = match chosen_for_later(host, session.id) {
             Ok(Some(chosen)) if chosen == kept => return,
-            _ => super::super::chat::mode_within_limits(host, &session.launch, kept.clone()),
+            _ => {
+                super::super::chat::mode_within_limits(host, session, &session.launch, kept.clone())
+            }
         };
         if given != kept {
             modes.limits(&conversation, given);
@@ -4603,7 +4608,7 @@ pub(in crate::host) fn opens(host: &SharedHost, session: &chat::Session, chosen:
         }
         return;
     }
-    let started = || started_elsewhere(host, &conversation, &session.launch);
+    let started = || started_elsewhere(host, session, &session.launch);
     let Some(mode) = chosen.map(str::to_owned).or_else(started) else {
         return;
     };
@@ -4638,20 +4643,23 @@ pub(in crate::host) fn mode_to_open_in(
     if decided && is(chosen) || chosen_for_later(host, session.id).is_ok_and(is) {
         return mode;
     }
-    super::super::chat::mode_within_limits(host, launch, mode)
+    super::super::chat::mode_within_limits(host, session, launch, mode)
 }
 
-/// The mode `conversation` [started in](owed_modes::OwedModes::started_elsewhere)
-/// on another account, or what a project that is off leaves of it in a process
-/// that `launch` starts. The caller doesn't hold the registry.
+/// The mode the conversation of `session`
+/// [started in](owed_modes::OwedModes::started_elsewhere) on another account,
+/// or what a project that is off leaves of it in a process that `launch` starts.
+/// The caller doesn't hold the registry.
 fn started_elsewhere(
     host: &SharedHost,
-    conversation: &str,
+    session: &chat::Session,
     launch: &chat::Launch,
 ) -> Option<String> {
     let modes = host.services().owed_modes();
-    let mode = modes.started_elsewhere(conversation)?;
-    Some(super::super::chat::mode_within_limits(host, launch, mode))
+    let mode = modes.started_elsewhere(&conversation_of(session))?;
+    Some(super::super::chat::mode_within_limits(
+        host, session, launch, mode,
+    ))
 }
 
 /// The conversation of `source` is about to be opened under another account.
@@ -5238,7 +5246,7 @@ pub(super) fn owe_chosen_mode(
     let Some(mode) = with_registry(host, |registry| registry.agent_chosen_mode(agent.id))? else {
         return Ok(());
     };
-    let mode = super::super::chat::mode_within_limits(host, &session.launch, mode);
+    let mode = super::super::chat::mode_within_limits(host, session, &session.launch, mode);
     let conversation =
         place(host, session.id).map_or_else(|| conversation_of(session), |place| place.name);
     let modes = host.services().owed_modes();
@@ -5291,7 +5299,8 @@ pub(in crate::host) fn ended_mode_unknown(
 }
 
 /// Owes each Codex conversation whose server ended by itself the permission
-/// mode [it goes on in](mode_to_keep). The next daemon opens it again without naming one.
+/// mode [it goes on in](mode_to_keep), or what a project that is off leaves of
+/// it. The next daemon opens it again without naming one.
 pub(in crate::host) fn owe_ended_modes(
     host: &SharedHost,
     chats: &[(chat::Session, runtime::Handle, uuid::Uuid)],
@@ -5314,8 +5323,7 @@ pub(in crate::host) fn owe_ended_modes(
             // One it is still owed came first, and it never had that.
             && modes.kept(&conversation).is_none()
         {
-            // The next daemon gives it back as it stands here.
-            let mode = super::super::chat::mode_within_limits(host, &session.launch, mode);
+            let mode = super::super::chat::mode_within_limits(host, session, &session.launch, mode);
             modes.note(&conversation, Some(&mode));
             noted = true;
         }

@@ -3074,6 +3074,94 @@ fn mail_for_a_linked_computers_session_reaches_it_while_that_computer_relays() {
     assert!(relayed.message.wait_until_ms.is_some());
 }
 
+/// The message is tried again on every pass, so whoever can do something about
+/// it hears it once: a retry says nothing new.
+#[test]
+fn whoever_can_help_is_told_once_that_a_parked_conversation_stays_shut() {
+    use crate::agent_execution::HostedSession;
+
+    let name = "host::agent_execution::mailbox::tests::whoever_can_help_is_told_once_that_a_parked_conversation_stays_shut";
+    if super::super::tests::isolated(name).is_some() {
+        return;
+    }
+    let (host, request, path) = super::super::tests::fixture();
+    let store = registry(&host).unwrap();
+    let (lead, sender) = (Lineage(TerminalId::new()), Lineage(TerminalId::new()));
+    let child = TerminalId::new();
+    let agent = {
+        let mut store = store.lock().unwrap();
+        let origin = Origin::Child { parent: lead };
+        let agent = store.submit_agent(&origin, &request, 1).unwrap().agent.id;
+        let recipe = crate::model::LaunchRecipe::shell(path.with_file_name("project")).unwrap();
+        let session = HostedSession::Chat(chat::Session {
+            id: child,
+            proof: None,
+            terminal: None,
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            launch: chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe,
+                session_id: None,
+                draft_model: None,
+            },
+        });
+        store.bind_agent(agent, None, session).unwrap();
+        agent
+    };
+    let party = |lineage| Party {
+        lineage,
+        ..Party::user()
+    };
+    let told = |from: Option<Lineage>, recipient: Lineage| {
+        let message = Message {
+            id: MessageId::new(),
+            from: party(from),
+            to: party(Some(recipient)),
+            reply_to: None,
+            body: "Continue".into(),
+            wait_until_ms: None,
+            state: State::Pending,
+            created_ms: super::super::now(),
+        };
+        let kept = || {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let mut rows = db
+                .prepare("SELECT id, recipient_lineage, body FROM messages")
+                .unwrap();
+            rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<Result<Vec<(String, Option<String>, String)>, _>>()
+                .unwrap()
+        };
+        let before = kept();
+        for _ in 0..2 {
+            tell_it_stays_shut(&store, &message, recipient).unwrap();
+        }
+        let mut new = kept();
+        new.retain(|row| !before.contains(row));
+        assert_eq!(new.len(), 1, "it is said once");
+        let (_, recipient, body) = new.remove(0);
+        (recipient, body)
+    };
+
+    // The agent that started it can close it, whoever sent the message.
+    let close = format!("`cagents agent close {agent}`");
+    for from in [None, Some(lead), Some(sender)] {
+        let (recipient, body) = told(from, Lineage(child));
+        assert_eq!(recipient, Some(lead.to_string()));
+        assert!(body.contains(&close), "{body}");
+    }
+    // Nobody started this one, so its sender hears that no answer comes.
+    let chat = Lineage(TerminalId::new());
+    let (recipient, body) = told(Some(sender), chat);
+    assert_eq!(recipient, Some(sender.to_string()));
+    assert!(body.contains("Go on without its answer"), "{body}");
+    let (recipient, body) = told(None, chat);
+    assert_eq!(recipient, None);
+    assert!(body.contains("open it again from Resume"), "{body}");
+}
+
 /// A linked computer is told of the sessions here over the relay it proved,
 /// beside any mail but no more often than the pace, and no more once it is forgotten, even while it waits.
 #[test]

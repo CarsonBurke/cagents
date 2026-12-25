@@ -1893,8 +1893,14 @@ impl Operation for crate::mobile::access::Request {
 /// Reads and changes which projects chats on the daemon's computer trust: see
 /// [`crate::device_service::project_trust`].
 impl Operation for crate::device_service::project_trust::Request {
-    const CAPABILITY: Capability = Capability::ProjectTrust;
+    const CAPABILITY: Capability = Capability::ProjectTrustV2;
     type Reply = crate::device_service::project_trust::Reply;
+}
+
+/// The same for a window that predates a project without an answer.
+impl Operation for crate::device_service::project_trust::v1::Request {
+    const CAPABILITY: Capability = Capability::ProjectTrust;
+    type Reply = crate::device_service::project_trust::v1::Reply;
 }
 
 /// How long a [`PhoneWatching`] report that the phone is watching holds
@@ -6329,11 +6335,84 @@ mod tests {
     }
 
     #[test]
+    fn project_trust_frames_for_an_older_window_match_the_recording() {
+        use crate::device_service::project_trust::{
+            self,
+            v1::{Answers, InForce, Reply, Request},
+        };
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/project.trust.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Request::CAPABILITY;
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 322;
+        let frame = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests = [
+            project_trust::Request::Read,
+            project_trust::Request::SetAutomatic(false),
+            project_trust::Request::SetProject {
+                project: "/work/example".into(),
+                trusted: true,
+            },
+        ]
+        .map(Request);
+        let replies = [
+            Reply::Answers(Answers {
+                automatic: true,
+                projects: [
+                    (
+                        "/work/example".to_owned(),
+                        InForce {
+                            trusted: false,
+                            off_with: Some("/work".into()),
+                        },
+                    ),
+                    (
+                        "/work/other".to_owned(),
+                        InForce {
+                            trusted: true,
+                            off_with: None,
+                        },
+                    ),
+                ]
+                .into(),
+            }),
+            Reply::Unusable,
+        ];
+        let recording = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests.iter().map(|request| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, request).unwrap())
+            }).collect::<Vec<_>>(),
+            "responses": replies.iter().map(|reply| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, reply).unwrap())
+            }).collect::<Vec<_>>(),
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&recording).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(recording, recorded);
+    }
+
+    #[test]
     fn project_trust_frames_match_the_recording() {
         use crate::device_service::project_trust::{Answers, InForce, Reply, Request};
 
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/wire-formats/capabilities/project.trust.v1.json");
+            .join("tests/fixtures/wire-formats/capabilities/project.trust.v2.json");
         let proof = HostSessionProof {
             host_session_id: "session".into(),
             boot_id: "boot".into(),
@@ -6362,14 +6441,21 @@ mod tests {
                     (
                         "/work/example".to_owned(),
                         InForce {
-                            trusted: false,
+                            trusted: Some(false),
                             off_with: Some("/work".into()),
                         },
                     ),
                     (
                         "/work/other".to_owned(),
                         InForce {
-                            trusted: true,
+                            trusted: Some(true),
+                            off_with: None,
+                        },
+                    ),
+                    (
+                        "/work/unanswered".to_owned(),
+                        InForce {
+                            trusted: None,
                             off_with: None,
                         },
                     ),

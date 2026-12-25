@@ -105,7 +105,8 @@ pub(crate) use session_launch::{
 };
 #[cfg(feature = "host")]
 pub use session_launch::{
-    antigravity_account_settings, claude_own_default_mode, managed_claude_attribution,
+    antigravity_account_settings, claude_environment_names_mode, claude_own_default_mode,
+    managed_claude_attribution,
 };
 #[cfg(any(feature = "host", feature = "ui"))]
 pub use session_launch::{
@@ -384,7 +385,7 @@ use launch::*;
 pub use launch::{
     ANTIGRAVITY_BYPASS, Launch, acp_permission_mode, apply_acp_permission_mode,
     apply_claude_permission_mode, apply_native_permission_mode, apply_terminal_permission_mode,
-    clear_claude_permission_mode,
+    clear_claude_mode_options, clear_claude_permission_mode,
 };
 
 /// What a card is asking the daemon to do with a conversation.

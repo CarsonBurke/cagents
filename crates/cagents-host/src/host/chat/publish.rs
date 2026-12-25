@@ -2361,7 +2361,8 @@ fn chosen_mode_within_limits(
     session: &Session,
     launch: &chat::Launch,
 ) -> Option<String> {
-    chosen_mode_for_resume(host, session).map(|mode| trust::mode_within_limits(host, launch, mode))
+    chosen_mode_for_resume(host, session)
+        .map(|mode| trust::mode_within_limits(host, session, launch, mode))
 }
 
 /// `settings`, which the last process of `session` had, for the one that

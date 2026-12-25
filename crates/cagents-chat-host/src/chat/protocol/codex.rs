@@ -813,7 +813,7 @@ fn create_inner(
             trust: None,
             without_project: None,
             chose_permissions: false,
-            project_notice: None,
+            project_notices: Vec::new(),
             alias,
             cwd: launch.recipe.working_directory.clone(),
             expected_home,
@@ -1152,6 +1152,12 @@ enum Pending {
         id: String,
         turn: String,
     },
+    /// Whether a goal or, with `queue`, a waiting message sets this thread
+    /// going as soon as it is resumed, asked before that.
+    BeforeResume {
+        queue: bool,
+        renamed: Option<Option<String>>,
+    },
     /// A `thread/settings/update` that holds a resumed thread to a project's
     /// limits. Nothing is sent to it before Codex answers, and a refusal ends
     /// the start.
@@ -1266,6 +1272,11 @@ const SANDBOXES: [(&str, &str); 3] = [
 
 const APPROVALS: [&str; 4] = ["untrusted", "on-request", "on-failure", "never"];
 
+/// The place of `mode` among `modes`, the strictest first.
+fn rank(modes: &[&str], mode: &str) -> Option<usize> {
+    modes.iter().position(|known| *known == mode)
+}
+
 /// Whether `current` lets a thread do more than `limit`, by `modes`, the
 /// strictest first. One Codex doesn't name may, and one cagents doesn't know,
 /// such as a granular policy, is left as it is.
@@ -1273,11 +1284,10 @@ fn looser(modes: &[&str], limit: &str, current: &Value) -> bool {
     if current.is_null() {
         return true;
     }
-    let rank = |mode: &str| modes.iter().position(|known| *known == mode);
     current
         .as_str()
-        .and_then(rank)
-        .is_some_and(|current| rank(limit).is_some_and(|limit| limit < current))
+        .and_then(|current| rank(modes, current))
+        .is_some_and(|current| rank(modes, limit).is_some_and(|limit| limit < current))
 }
 
 /// Codex's setting for what the workspace-write sandbox gives beyond its name.
@@ -1307,6 +1317,88 @@ fn beyond_limits(
         looser.then(|| ((*setting).into(), json!(limit)))
     });
     limits.collect()
+}
+
+/// The sandbox a resumed thread may have at most by `trust`, as Codex's app
+/// server names it.
+fn sandbox_limit(trust: &crate::project_trust::CodexTrust) -> Option<&'static str> {
+    let named = trust.saved.as_ref().and_then(|saved| saved.mode);
+    let limit = trust.limits.get("sandbox").copied().or(named)?;
+    let mut kinds = SANDBOXES.iter();
+    kinds
+        .find(|(spelled, _)| *spelled == limit)
+        .map(|(_, kind)| *kind)
+}
+
+/// Whether a thread with the sandbox of the kind `sandbox` may do more than a
+/// resumed one by `trust`.
+fn beyond_sandbox(trust: &crate::project_trust::CodexTrust, sandbox: &Value) -> bool {
+    sandbox_limit(trust)
+        .is_some_and(|limit| looser(&SANDBOXES.map(|(_, kind)| kind), limit, sandbox))
+}
+
+/// The permission profile of the configuration that a resumed thread goes by,
+/// by `reply`. Codex takes its rules from today's configuration, never from the
+/// saved sandbox. Its own profiles, whose names begin with a colon, are
+/// ordinary sandboxes, and an older Codex names none.
+fn configured_profile(reply: &Value) -> Option<&str> {
+    let profile = reply["activePermissionProfile"]["id"].as_str()?;
+    (!profile.starts_with(':')).then_some(profile)
+}
+
+/// What `trust` leaves a resumed thread of its sandbox, by `reply`, `None`
+/// where that is all of it.
+fn held_sandbox(trust: &crate::project_trust::CodexTrust, reply: &Value) -> Option<Value> {
+    let sandbox = &reply["sandbox"];
+    let mut held = match sandbox_limit(trust) {
+        Some(limit) if beyond_sandbox(trust, &sandbox["type"]) => json!({"type": limit}),
+        // A sandbox in its place would lose what else the profile forbids.
+        _ if configured_profile(reply).is_some() => return None,
+        _ => sandbox.clone(),
+    };
+    if held["type"] == "workspaceWrite"
+        && let Some(saved) = &trust.saved
+    {
+        for (setting, on) in &saved.workspace {
+            // One that isn't named is off.
+            if (held[*setting] == true) != *on {
+                held[*setting] = json!(on);
+            }
+        }
+    }
+    (held != *sandbox).then_some(held)
+}
+
+/// The row for what a resumed thread keeps by `reply`, once `limits` hold, that
+/// can have come from the project of `trust` while that was on.
+fn kept_from_project(
+    trust: &crate::project_trust::CodexTrust,
+    reply: &Value,
+    limits: &serde_json::Map<String, Value>,
+) -> Option<Item> {
+    let saved = trust.saved.as_ref()?;
+    let held = limits.contains_key("sandboxPolicy");
+    let profile =
+        configured_profile(reply).filter(|profile| !held && !saved.profiles.contains(*profile));
+    let own = reply["cwd"].as_str().map(std::path::Path::new);
+    let roots = reply["runtimeWorkspaceRoots"].as_array();
+    // They stay with the thread in every mode, also one that only reads now.
+    let folders: Vec<_> = roots
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|folder| {
+            let folder = std::path::Path::new(folder);
+            let real = std::fs::canonicalize(folder);
+            let real = real.as_deref().unwrap_or(folder);
+            !own.is_some_and(|own| folder.starts_with(own))
+                && !saved
+                    .folders
+                    .iter()
+                    .any(|allowed| real.starts_with(allowed))
+        })
+        .collect();
+    crate::project_trust::kept_from_project(profile, &folders)
 }
 
 /// `mode` with the limits of `trust` in place of what does more than those, or
@@ -1487,12 +1579,83 @@ pub struct IdleResumePolicy {
     service_tier: Value,
 }
 
+/// Said where a parked conversation would come back with more than it may do, or
+/// with another model.
+pub const OPENS_DIFFERENTLY: &str = "Codex would open this chat with other settings than it had. Copy your draft, close the chat and open it again from Resume.";
+
 impl IdleResumePolicy {
     /// Whether a thread that opens with this is known to allow no more than
     /// `mode`, also where no mode stands for what it allows.
     pub fn allows_no_more_than(&self, mode: &str) -> bool {
         policy_within(&self.approval, &self.sandbox, mode)
     }
+    /// Whether a conversation opened again as `reopened` may do no more than
+    /// before. It may do less: its project can have been turned off while it
+    /// was parked. The service tier isn't a permission, and can have come from
+    /// the project too.
+    pub fn is_kept_by(&self, reopened: &Self) -> bool {
+        approval_within(&self.approval, &reopened.approval)
+            && sandbox_within(&self.sandbox, &reopened.sandbox)
+    }
+}
+
+/// Whether `reopened` is the approval policy `kept`, or a stricter one. None
+/// is stricter than "untrusted". What "on-failure" and granular policies allow
+/// can't be ranked among the others.
+fn approval_within(kept: &Value, reopened: &Value) -> bool {
+    let rank = |policy: &Value| {
+        let policy = policy.as_str().filter(|policy| *policy != "on-failure")?;
+        rank(&APPROVALS, policy)
+    };
+    kept == reopened
+        || reopened == APPROVALS[0]
+        || rank(kept)
+            .zip(rank(reopened))
+            .is_some_and(|(kept, reopened)| reopened < kept)
+}
+
+/// Whether `reopened` is the sandbox `kept`, or one that allows no more in any
+/// of its settings. A kind cagents doesn't know can't be ranked.
+fn sandbox_within(kept: &Value, reopened: &Value) -> bool {
+    const NETWORK: &str = "networkAccess";
+    const ROOTS: &str = "writableRoots";
+    /// Folders that a sandbox can write to unless these are on.
+    const EXCLUDES: [&str; 2] = ["excludeTmpdirEnvVar", "excludeSlashTmp"];
+    if kept == reopened {
+        return true;
+    }
+    let kinds = SANDBOXES.map(|(_, kind)| kind);
+    let kind = |sandbox: &Value| rank(&kinds, sandbox["type"].as_str()?);
+    let (Some(from), Some(to)) = (kind(kept), kind(reopened)) else {
+        return false;
+    };
+    if to < from && kept["type"] == "dangerFullAccess" {
+        return true;
+    }
+    let on = |sandbox: &Value, setting: &str| sandbox[setting] == true;
+    if to > from || on(reopened, NETWORK) && !on(kept, NETWORK) {
+        return false;
+    }
+    if to < from {
+        return true;
+    }
+    let roots = |sandbox: &Value| sandbox[ROOTS].as_array().cloned().unwrap_or_default();
+    let writable = roots(kept);
+    let others = |sandbox: &Value| {
+        let mut others = sandbox.clone();
+        if let Some(settings) = others.as_object_mut() {
+            settings.retain(|name, _| {
+                let name = name.as_str();
+                name != NETWORK && name != ROOTS && !EXCLUDES.contains(&name)
+            });
+        }
+        others
+    };
+    roots(reopened).iter().all(|root| writable.contains(root))
+        && EXCLUDES
+            .iter()
+            .all(|setting| on(reopened, setting) || !on(kept, setting))
+        && others(kept) == others(reopened)
 }
 
 impl IdleRetirement {
@@ -1597,7 +1760,7 @@ struct Codex {
     /// longer held to those either. The mode itself is the chat's alone.
     chose_permissions: bool,
     /// What to say of the project once the thread started without it.
-    project_notice: Option<Item>,
+    project_notices: Vec<Item>,
     alias: Option<PathBuf>,
     cwd: PathBuf,
     expected_home: PathBuf,

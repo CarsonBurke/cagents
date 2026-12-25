@@ -791,6 +791,7 @@ mod tests {
         parked_codex_account(
             "a_parked_codex_successor_keeps_its_account_when_the_window_selects_another",
             false,
+            Meanwhile::Nothing,
         );
     }
 
@@ -800,7 +801,75 @@ mod tests {
         parked_codex_account(
             "a_parked_codex_reopens_after_explicit_prepare_on_the_replacement_daemon",
             true,
+            Meanwhile::Nothing,
         );
+    }
+
+    /// The mode it was parked in came from the project's own file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parked_codex_reopens_in_the_persons_own_mode_once_its_project_is_off() {
+        parked_codex_account(
+            "a_parked_codex_reopens_in_the_persons_own_mode_once_its_project_is_off",
+            false,
+            Meanwhile::ProjectOff,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parked_codex_reopens_on_the_replacement_daemon_once_its_project_is_off() {
+        parked_codex_account(
+            "a_parked_codex_reopens_on_the_replacement_daemon_once_its_project_is_off",
+            true,
+            Meanwhile::ProjectOff,
+        );
+    }
+
+    /// Codex restores the sandbox a thread was saved with, the project's
+    /// network access with it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parked_codex_reopens_without_the_network_of_a_project_that_is_off() {
+        parked_codex_account(
+            "a_parked_codex_reopens_without_the_network_of_a_project_that_is_off",
+            false,
+            Meanwhile::ProjectWithNetworkOff,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parked_codex_reopens_on_the_replacement_daemon_without_the_projects_network() {
+        parked_codex_account(
+            "a_parked_codex_reopens_on_the_replacement_daemon_without_the_projects_network",
+            true,
+            Meanwhile::ProjectWithNetworkOff,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parked_codex_that_stays_shut_opens_from_resume_once_it_is_closed() {
+        parked_codex_account(
+            "a_parked_codex_that_stays_shut_opens_from_resume_once_it_is_closed",
+            false,
+            Meanwhile::OpensLooser,
+        );
+    }
+
+    /// What happens while a Codex chat is parked.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, PartialEq)]
+    enum Meanwhile {
+        Nothing,
+        /// The project's file allows more than the person's own mode, and they
+        /// turn the project off.
+        ProjectOff,
+        /// The same where the project lets commands use the network.
+        ProjectWithNetworkOff,
+        /// Codex comes to open it with full access, whatever it is told.
+        OpensLooser,
     }
 
     #[cfg(target_os = "linux")]
@@ -1540,8 +1609,14 @@ mod tests {
         drop(host_lease);
     }
 
+    /// Parks a Codex chat and opens it again, on another daemon with
+    /// `replace_daemon`.
     #[cfg(target_os = "linux")]
-    fn parked_codex_account(test_name: &str, replace_daemon: bool) {
+    fn parked_codex_account(test_name: &str, replace_daemon: bool, meanwhile: Meanwhile) {
+        use std::io::Write as _;
+
+        let network = meanwhile == Meanwhile::ProjectWithNetworkOff;
+        let turn_off = network || meanwhile == Meanwhile::ProjectOff;
         let exact = format!("host::chat::capacity::provider_retirement::tests::{test_name}");
         if agent_execution::tests::isolated(&exact).is_some() {
             return;
@@ -1554,7 +1629,33 @@ mod tests {
         let alternate = root.join("home/alternate-codex");
         std::fs::create_dir(&alternate).unwrap();
         std::fs::write(alternate.join("fixture-idle-goal.json"), "null").unwrap();
-        let (_, source, handle) = codex_agent(&host, request, root);
+        let project = root.join("project");
+        if turn_off {
+            std::fs::create_dir(project.join(".codex")).unwrap();
+            std::fs::write(
+                project.join(".codex/config.toml"),
+                if network {
+                    "[sandbox_workspace_write]\nnetwork_access = true\n"
+                } else {
+                    "sandbox_mode = \"workspace-write\"\n"
+                },
+            )
+            .unwrap();
+            if network {
+                let own = "sandbox_mode = \"workspace-write\"\n";
+                std::fs::write(home.join("config.toml"), own).unwrap();
+            }
+            std::fs::write(
+                home.join("fixture-permissions.json"),
+                serde_json::json!({
+                    "approvalPolicy": "on-request",
+                    "sandbox": {"type": "workspaceWrite", "networkAccess": network},
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let (agent, source, handle) = codex_agent(&host, request, root);
         let thread = CODEX_THREAD;
 
         agent_execution::tests::eventually(
@@ -1566,6 +1667,30 @@ mod tests {
             },
             "Codex did not park after confirming its goal was absent",
         );
+        if turn_off {
+            assert_eq!(handle.permission_mode().as_deref(), Some("workspaceWrite"));
+            // Codex records what a turn ran with.
+            let turn = serde_json::json!({
+                "timestamp": "2020-01-01T00:00:00.000Z", "type": "turn_context", "payload": {
+                    "approval_policy": "on-request",
+                    "sandbox_policy": {"type": "workspace-write", "network_access": network},
+                },
+            });
+            let rollouts = crate::account::handoff::codex_histories(&home, thread).unwrap();
+            let [rollout] = &rollouts[..] else {
+                panic!("Codex did not save its thread once");
+            };
+            let mut rollout = std::fs::File::options().append(true).open(rollout).unwrap();
+            writeln!(rollout, "{turn}").unwrap();
+            let mut settings = crate::settings::AppSettings::default();
+            let project = project.canonicalize().unwrap();
+            settings
+                .project_trust
+                .insert(project.to_str().unwrap().to_owned(), false);
+            let path = crate::instance::settings_path().unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::settings::save(&path, &settings).unwrap();
+        }
         let client = 17;
         let ServerResponse::ChatAttached { session, snapshot } = crate::host::chat::process(
             &host,
@@ -1583,6 +1708,71 @@ mod tests {
         {
             let state = host.lock().unwrap();
             assert!(state.provider_ended(source.id, &state.chats[&source.id]));
+        }
+        if meanwhile == Meanwhile::OpensLooser {
+            std::fs::write(
+                home.join("fixture-permissions.json"),
+                serde_json::json!({
+                    "approvalPolicy": "on-request",
+                    "sandbox": {"type": "dangerFullAccess"},
+                    "ignoresResume": true,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let refused = crate::host::chat::process(
+                &host,
+                client,
+                ClientRequest::ChatResumeDirect {
+                    source: source.clone(),
+                    execution_environment: Default::default(),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                refused.message,
+                chat::protocol::codex::OPENS_DIFFERENTLY,
+                "{refused:?}"
+            );
+            // What it says to do.
+            agent_execution::process(
+                &host,
+                Authority::default(),
+                crate::agent_execution::Operation::Close(agent),
+            )
+            .unwrap();
+            let mut again = source.clone();
+            // As the Resume list offers it: its old server's address goes.
+            again.reset_owned_codex_listener();
+            again.id = TerminalId::new();
+            again.proof = None;
+            again.native_continuity = Default::default();
+            again.launch.session_id = Some(thread.into());
+            let ServerResponse::ChatAttached { session, .. } = crate::host::chat::process(
+                &host,
+                client,
+                ClientRequest::ChatStart {
+                    session: again,
+                    source: None,
+                    terminate_source: false,
+                    execution_environment: Default::default(),
+                },
+            )
+            .unwrap() else {
+                panic!("the closed conversation did not open from Resume");
+            };
+            let reopened = host.lock().unwrap().chats[&session.id].handle();
+            agent_execution::tests::eventually(
+                || {
+                    reopened.confirmed_session_id().as_deref() == Some(thread)
+                        && reopened.permission_mode().as_deref() == Some("readOnly")
+                },
+                "the closed conversation did not open in the mode it had",
+            );
+            crate::host::finish_chat_shutdown(&host).unwrap();
+            drop(broker);
+            drop(host_lease);
+            return;
         }
         if replace_daemon {
             use crate::{
@@ -1699,6 +1889,29 @@ mod tests {
             || successor.confirmed_session_id().as_deref() == Some(thread),
             "Codex did not confirm its original thread",
         );
+        if network {
+            assert_eq!(
+                successor.permission_mode().as_deref(),
+                Some("workspaceWrite")
+            );
+            let policies = [&handle, &successor].map(|chat| chat.codex_idle_policy().unwrap());
+            let [had, has] = policies;
+            assert!(had.is_kept_by(&has) && !has.is_kept_by(&had));
+        } else if turn_off {
+            assert_eq!(successor.permission_mode().as_deref(), Some("readOnly"));
+            let says = |item: &chat::Item| {
+                matches!(&item.content, chat::ItemContent::Delivery { body, .. }
+                    if body.contains("doesn’t start in it"))
+            };
+            agent_execution::tests::eventually(
+                || {
+                    successor
+                        .snapshot(None)
+                        .is_some_and(|snapshot| snapshot.items.iter().any(|item| says(item)))
+                },
+                "the chat doesn't say which mode it is held to",
+            );
+        }
         assert_eq!(
             successor.launch_account_scope().unwrap().canonical_home,
             home.canonicalize().unwrap()

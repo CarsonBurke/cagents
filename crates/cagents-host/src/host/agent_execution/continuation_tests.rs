@@ -8321,7 +8321,7 @@ fn a_moved_chat_started_in_full_access_stays_within_a_project_that_is_off() {
         Some("yolo")
     );
     assert_eq!(
-        started_elsewhere(&chat.host, &conversation, &session.launch).as_deref(),
+        started_elsewhere(&chat.host, &session, &session.launch).as_deref(),
         Some("untrusted/read-only")
     );
     let opened = chat.opened_from_before(&session);

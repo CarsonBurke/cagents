@@ -86,16 +86,21 @@ agent mid-task, such as a test run still going.
 CODEX_HOME/fixture-permissions.json may hold the "approvalPolicy" and
 "sandbox" a started or resumed thread reports, such as on-request with
 {"type": "dangerFullAccess"}, instead of on-request in a read-only sandbox.
-A choice made since with thread/settings/update is reported instead of either,
-by later servers too with CODEX_HOME/fixture-rollouts, unless the file's
-"forgetsPermissions" is true: only the server that took the choice has it then.
-A resume that names an approvalPolicy or sandbox gets that instead, unless the
-file's "ignoresResume" is true. A workspace-write sandbox takes what it allows
-from the resume's config.sandbox_workspace_write, and what that leaves out from
-the file's own "sandbox_workspace_write", as from the account's config.toml.
+A choice made since with thread/settings/update, or named by a resume, is
+reported instead of either, by later servers too with
+CODEX_HOME/fixture-rollouts, unless the file's "forgetsPermissions" is true:
+only the server that took the choice has it then. A resume that names an
+approvalPolicy or sandbox gets that, unless the file's "ignoresResume" is true.
+A workspace-write sandbox takes what it allows from the resume's
+config.sandbox_workspace_write, and what that leaves out from the file's own
+"sandbox_workspace_write", as from the account's config.toml. As Codex does, a
+resume that has any of those settings but names no sandbox gives up the one the
+thread was saved with for the one config.toml names, or read-only. With
+CODEX_HOME/fixture-forgets-sandbox present, every resume that names none does,
+as in Codex 0.157.1.
 A mode set with thread/settings/update that names "permissions" instead of a
 sandbox puts the thread in that profile, a workspace-write sandbox with the
-account's own rules.
+account's own rules. Either setting may also be set alone, and the other stays.
 CODEX_HOME/fixture-mode-updates may say that the server leaves each of those
 "unanswered", or that it has them "refused". Neither changes the mode.
 Optional "tokenUsage" publishes the turn's prompt and context counts in the
@@ -180,6 +185,9 @@ _spec.loader.exec_module(transport)
 PAUSE = float(os.environ.get("CAGENTS_TOOL_ROWS_PAUSE", "6"))
 # The turns a goal takes, few enough that no scene is left running.
 GOAL_TURNS = 2
+# Codex's sandboxes, as a configuration spells them and as its app server does.
+SANDBOXES = {"read-only": "readOnly", "workspace-write": "workspaceWrite",
+             "danger-full-access": "dangerFullAccess"}
 # Codex refuses a method it doesn't know by naming each one it does, some
 # kilobytes of them.
 KNOWN_METHODS = ", ".join(f"`fixture/method/{index}`" for index in range(200))
@@ -485,8 +493,7 @@ def workspace_sandbox(allowed):
 def resumed_sandbox(params, configured):
     """The sandbox a thread/resume names, with what its config leaves out from
     `configured`, the account's own table."""
-    kind = {"read-only": "readOnly", "workspace-write": "workspaceWrite",
-            "danger-full-access": "dangerFullAccess"}[params["sandbox"]]
+    kind = SANDBOXES[params["sandbox"]]
     if kind != "workspaceWrite":
         return {"type": kind}
     return workspace_sandbox({**configured, **params.get("config", {}).get("sandbox_workspace_write", {})})
@@ -1174,16 +1181,25 @@ class Scenario:
                 chosen = {}
             result.update(copy.deepcopy(self.permissions))
             if method == "thread/resume" and not chosen.get("ignoresResume"):
-                if "approvalPolicy" in params:
-                    result["approvalPolicy"] = params["approvalPolicy"]
-                if "approvalsReviewer" in params:
-                    result["approvalsReviewer"] = params["approvalsReviewer"]
-                if "sandbox" in params:
-                    result["sandbox"] = resumed_sandbox(params, chosen.get("sandbox_workspace_write", {}))
+                named = {setting: params[setting] for setting in ("approvalPolicy", "approvalsReviewer")
+                         if setting in params}
+                sandbox = params.get("sandbox")
+                if sandbox is None and (
+                        (Path(codex_home) / "fixture-forgets-sandbox").is_file()
+                        or any(key.split(".")[0] == "sandbox_workspace_write"
+                               for key in params.get("config") or {})):
+                    sandbox = self.config(codex_home).get("sandbox_mode", "read-only")
+                if sandbox is not None:
+                    named["sandbox"] = resumed_sandbox({**params, "sandbox": sandbox},
+                                                       chosen.get("sandbox_workspace_write", {}))
+                    named["activePermissionProfile"] = None
                 if "permissions" in params:
                     # A profile brings its own sandbox, here the workspace's.
-                    result["activePermissionProfile"] = {"id": params["permissions"], "extends": ":workspace"}
-                    result["sandbox"] = workspace_sandbox({})
+                    named["activePermissionProfile"] = {"id": params["permissions"], "extends": ":workspace"}
+                    named["sandbox"] = workspace_sandbox({})
+                result.update(copy.deepcopy(named))
+                if thread == self.thread:
+                    self.permissions.update(named)
             resume_audit = Path(codex_home) / "fixture-resume-audit"
             if method == "thread/resume" and resume_audit.is_file():
                 with open_fixture_write("CODEX_HOME", resume_audit, "a") as audit:
@@ -1212,8 +1228,8 @@ class Scenario:
                     "threadId": self.thread,
                     "threadSettings": {"model": self.model, "effort": self.reasoning}}}]
         elif method == "thread/settings/update" \
-                and params.keys() in ({"threadId", "approvalPolicy", "sandboxPolicy"},
-                                      {"threadId", "approvalPolicy", "permissions"}):
+                and ({"threadId"} < params.keys() <= {"threadId", "approvalPolicy", "sandboxPolicy"}
+                     or params.keys() == {"threadId", "approvalPolicy", "permissions"}):
             updates = Path(codex_home) / "fixture-mode-updates"
             fault = updates.read_text().strip() if updates.is_file() else ""
             if fault == "unanswered":
@@ -1223,19 +1239,30 @@ class Scenario:
                     "code": -32600, "message": "Fixture Codex refuses this permission mode"}}]
             if fault:
                 raise ValueError('fixture-mode-updates must be "unanswered" or "refused"')
-            profile = {"id": params["permissions"]} if "permissions" in params else None
-            sandbox = {"type": "workspaceWrite"} if profile else params["sandboxPolicy"]
-            if sandbox["type"] == "workspaceWrite":
-                sandbox = {**workspace_sandbox({}), **sandbox}
-            self.permissions = {"approvalPolicy": params["approvalPolicy"], "sandbox": sandbox,
-                                "activePermissionProfile": profile}
+            # Either may be set alone, and the other stays.
+            if "approvalPolicy" in params:
+                self.permissions["approvalPolicy"] = params["approvalPolicy"]
+            if "permissions" in params:
+                self.permissions["sandbox"] = workspace_sandbox({})
+                self.permissions["activePermissionProfile"] = {"id": params["permissions"]}
+            elif "sandboxPolicy" in params:
+                sandbox = params["sandboxPolicy"]
+                if sandbox["type"] == "workspaceWrite":
+                    sandbox = {**workspace_sandbox({}), **sandbox}
+                self.permissions["sandbox"] = sandbox
+                self.permissions["activePermissionProfile"] = None
             if (Path(codex_home) / "fixture-rollouts").is_file():
                 save_state(codex_home, self.state())
+            permissions = Path(codex_home) / "fixture-permissions.json"
+            current = {"approvalPolicy": "on-request", "sandbox": {"type": "readOnly"},
+                       **(json.loads(permissions.read_text()) if permissions.is_file() else {}),
+                       **copy.deepcopy(self.permissions)}
             result = {}
             after = [{"method": "thread/settings/updated", "params": {
                 "threadId": params["threadId"], "threadSettings": {
-                    "approvalPolicy": params["approvalPolicy"], "sandboxPolicy": sandbox,
-                    "activePermissionProfile": profile, "model": self.model, "effort": self.reasoning}}}]
+                    "approvalPolicy": current["approvalPolicy"], "sandboxPolicy": current["sandbox"],
+                    "activePermissionProfile": current.get("activePermissionProfile"),
+                    "model": self.model, "effort": self.reasoning}}}]
         elif method == "thread/goal/get" and idle_goal.is_file():
             # Codex also answers for a saved thread that it hasn't loaded.
             asked = params.get("threadId")

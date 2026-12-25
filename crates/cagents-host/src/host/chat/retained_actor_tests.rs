@@ -1901,6 +1901,18 @@ def on_shutdown(_signal, _frame):
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGTERM)
 signal.signal(signal.SIGTERM, on_shutdown)
+# The settings of the launch, by the last option as Claude Code reads them: JSON or a file.
+given=[value for flag,value in zip(sys.argv,sys.argv[1:]) if flag=='--settings'][-1:]
+flags=json.loads(given[0] if given[0].lstrip().startswith('{') else pathlib.Path(given[0]).read_text()) if given else {}
+def control(request):
+    if request.get('subtype')=='apply_flag_settings':
+        # Each replaces the one of its name whole.
+        flags.update(request['settings'])
+        if 'permissions' in request['settings']:
+            with (root/'applied-permissions').open('a') as log: log.write(json.dumps(request['settings']['permissions'])+'\n')
+    elif request.get('subtype')=='get_settings':
+        return {'effective':flags,'sources':[{'source':'flagSettings','settings':flags}]}
+    return {}
 for line in sys.stdin:
     frame=json.loads(line)
     request=frame.get('request')
@@ -1909,7 +1921,7 @@ for line in sys.stdin:
         send({'type':'control_response','response':{'subtype':'error','request_id':frame['request_id'],'error':'not now'}})
         (root/'mode-refused').write_text('refused')
     elif frame.get('type')=='control_request':
-        send({'type':'control_response','response':{'subtype':'success','request_id':frame['request_id'],'response':{}}})
+        send({'type':'control_response','response':{'subtype':'success','request_id':frame['request_id'],'response':control(request)}})
     elif frame.get('type')=='user':
         with (root/'prompts').open('a') as log: log.write('prompt\n')
         if (root/'leave-detached-work').exists():
@@ -3608,6 +3620,287 @@ fn a_helpers_chat_says_that_its_project_is_not_trusted() {
     handle.close().unwrap();
     retained_actor::finish_close(&successor, &handle, &replacement).unwrap();
     drop(lease);
+}
+
+/// What a project that is off forbids holds in a chat that a helper serves,
+/// also over the rules saved with the chat, and is never saved as the chat's.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_helpers_chat_keeps_to_what_a_project_that_is_off_forbids() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let _helper_executable = retained_helper_executable();
+    const MODE: &str = "CAGENTS_OFF_PROJECT_ACTOR_TEST";
+    if std::env::var_os(MODE).is_none() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = directory.path();
+        for path in [
+            "home/.claude",
+            "run",
+            "data",
+            "config",
+            "cache",
+            "bin",
+            "project/.claude",
+        ] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        fs::write(root.join("persist-history"), "").unwrap();
+        let test = thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env_clear()
+            .envs(crate::retained_fixture::owner_env())
+            .env(
+                "CAGENTS_TEST_RETAINED_ACTOR_HELPER",
+                retained_helper_executable(),
+            )
+            .env(MODE, "1")
+            .env("CAGENTS_RETAINED_ACTOR_FIXTURE", "1")
+            .env("CAGENTS_HOLDER_ROOT", root)
+            .env("HOME", root.join("home"))
+            .env("CLAUDE_CONFIG_DIR", root.join("home/.claude"))
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "off project fixture failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    use chat::{PermissionBehavior as Behavior, PermissionSettingsUpdate as Update};
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());
+    install_provider(&root.join("bin/claude"));
+    let project = fs::canonicalize(root.join("project")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions": {"deny": ["Bash(curl:*)"], "ask": ["Bash(git push:*)"]}}"#,
+    )
+    .unwrap();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("off-project-fixture"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: HostIncarnation::new("only"),
+    };
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut state = HostState::new(proof);
+    state.enable_holder_recovery();
+    state.install_model(super::super::model::Registry::at(&root.join("registry.sqlite3")).unwrap());
+    let host = Arc::new(HostLock::new(state));
+    let notifications = super::super::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.services()
+        .set_notifications(Some(notifications.handle()));
+    struct Cleanup(crate::daemon::holder_registry::Record);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for process in [&self.0.root, &self.0.holder] {
+                if process.is_current() {
+                    unsafe {
+                        libc::kill(process.pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+    let served = |id: TerminalId| {
+        let handle = host.lock().unwrap().chats[&id].handle();
+        let identity = handle.actor_identity().expect("a helper serves the chat");
+        handle.set_visible(true);
+        wait_until(
+            || handle.attachment_snapshot().ready,
+            "the chat never started",
+        );
+        (handle, Cleanup(identity.record))
+    };
+    let prompt = |handle: &Handle| {
+        handle
+            .command(chat::Command::Prompt {
+                text: "A turn".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            })
+            .unwrap();
+    };
+    // Has the chat's provider stop, and resumes the chat with what it saved.
+    let resumed = |id: TerminalId, handle: &Handle| {
+        let _ = fs::remove_file(root.join("provider-done"));
+        prompt(handle);
+        wait_until(
+            || {
+                root.join("provider-done").exists()
+                    && handle.confirmed_session_id().is_some()
+                    && matches!(
+                        handle.check_update_readiness(),
+                        Ok(chat::runtime::UpdateReadiness::Idle)
+                    )
+            },
+            "the turn never finished",
+        );
+        let source = host.lock().unwrap().chats[&id].current_session();
+        fs::write(root.join("stop-on-prompt"), "").unwrap();
+        prompt(handle);
+        wait_until(
+            || handle.is_completed() && handle.attachment_snapshot().exited,
+            "the provider never stopped",
+        );
+        let ServerResponse::ChatResumePrepared { session } =
+            process_inner(&host, 2, ClientRequest::ChatPrepareResume { source }).unwrap()
+        else {
+            panic!("a stopped chat must prepare its resume");
+        };
+        let ServerResponse::ChatAttached { session, .. } = process(
+            &host,
+            2,
+            ClientRequest::ChatStart {
+                session,
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            },
+        )
+        .unwrap() else {
+            panic!("the prepared resume did not start");
+        };
+        session.id
+    };
+    let change = |handle: &Handle, update: Update| {
+        handle.command(chat::Command::UpdatePermissionSettings { update })
+    };
+    let shows = |handle: &Handle, expected: &[(Behavior, &str, &str)]| {
+        wait_until(
+            || {
+                handle
+                    .snapshot(None)
+                    .and_then(|snapshot| snapshot.permissions)
+                    .is_some_and(|shown| {
+                        shown
+                            .rules
+                            .iter()
+                            .map(|rule| (rule.behavior, rule.rule.as_str(), rule.source.as_str()))
+                            .eq(expected.iter().copied())
+                    })
+            },
+            &format!("the chat never showed {expected:?}"),
+        );
+    };
+    // The permissions the last provider was given while it ran.
+    let applied = || {
+        let log = fs::read_to_string(root.join("applied-permissions")).unwrap();
+        serde_json::from_str::<serde_json::Value>(log.lines().last().unwrap()).unwrap()
+    };
+    let settings = crate::instance::settings_path().unwrap();
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let (curl, push, rm, make) = (
+        "Bash(curl:*)",
+        "Bash(git push:*)",
+        "Bash(rm:*)",
+        "Bash(make)",
+    );
+
+    // The chat gets a rule of its own while nobody turned the project off.
+    let launch = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        project.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    let id = launch.id;
+    start_execution(
+        &host,
+        0,
+        launch,
+        Arc::new(chat::protocol::ExecutionContext::capture(&project).unwrap()),
+    )
+    .unwrap();
+    let (handle, _first) = served(id);
+    let add = Update::AddRule {
+        behavior: Behavior::Deny,
+        rule: rm.into(),
+    };
+    change(&handle, add).unwrap();
+    shows(&handle, &[(Behavior::Deny, rm, "flagSettings")]);
+
+    // Once it is off, the saved rule joins the project's and doesn't replace
+    // them.
+    let mut off = crate::settings::AppSettings::default();
+    off.project_trust
+        .insert(project.to_string_lossy().into_owned(), false);
+    crate::settings::save(&settings, &off).unwrap();
+    let id = resumed(id, &handle);
+    let (handle, _second) = served(id);
+    assert_eq!(
+        applied(),
+        serde_json::json!({"deny": [rm, curl], "ask": [push]})
+    );
+    handle.command(chat::Command::RefreshPermissions).unwrap();
+    shows(
+        &handle,
+        &[
+            (Behavior::Ask, push, "projectSettings"),
+            (Behavior::Deny, rm, "flagSettings"),
+            (Behavior::Deny, curl, "projectSettings"),
+        ],
+    );
+    // The project's rule stays, however the refusal is reported.
+    let _ = change(
+        &handle,
+        Update::RemoveRule {
+            behavior: Behavior::Deny,
+            rule: curl.into(),
+        },
+    );
+    let remove = Update::RemoveRule {
+        behavior: Behavior::Deny,
+        rule: rm.into(),
+    };
+    change(&handle, remove).unwrap();
+    shows(
+        &handle,
+        &[
+            (Behavior::Ask, push, "projectSettings"),
+            (Behavior::Deny, curl, "projectSettings"),
+        ],
+    );
+    let add = Update::AddRule {
+        behavior: Behavior::Allow,
+        rule: make.into(),
+    };
+    change(&handle, add).unwrap();
+    shows(
+        &handle,
+        &[
+            (Behavior::Allow, make, "flagSettings"),
+            (Behavior::Ask, push, "projectSettings"),
+            (Behavior::Deny, curl, "projectSettings"),
+        ],
+    );
+
+    // No longer off, the chat comes back with its own changes alone.
+    crate::settings::save(&settings, &crate::settings::AppSettings::default()).unwrap();
+    let id = resumed(id, &handle);
+    let (_handle, _third) = served(id);
+    assert_eq!(applied(), serde_json::json!({"allow": [make]}));
+    process(&host, 2, ClientRequest::ChatClose { chat_id: id }).unwrap();
 }
 
 /// Kill the actual host after the helper has durably retired but before the

@@ -121,6 +121,10 @@ impl Codex {
                 return Ok(step);
             }
             let pending = match pending {
+                Pending::BeforeResume { queue, renamed } => {
+                    self.looked_before_resume(queue, renamed, &frame, &mut step)?;
+                    return Ok(step);
+                }
                 Pending::Goal(request) => {
                     self.goal_answered(request, &frame, &mut step)?;
                     return Ok(step);
@@ -265,7 +269,7 @@ impl Codex {
                     // for the thread.
                     let (trust, notice) = fallback.without_project(refusal);
                     self.trust_project(trust);
-                    self.project_notice = Some(notice);
+                    self.project_notices.push(notice);
                     self.attach(renamed.clone(), &mut step)?;
                     return Ok(step);
                 }
@@ -596,6 +600,7 @@ impl Codex {
                 .ok_or("Codex RPC response is missing result/error")?;
             match pending {
                 Pending::IdleGoal { .. }
+                | Pending::BeforeResume { .. }
                 | Pending::Goal(_)
                 | Pending::GoalModel
                 | Pending::GoalStop { .. }
@@ -796,15 +801,21 @@ impl Codex {
                     if !fresh && self.terminals.joined_server {
                         self.list_terminals(&mut step)?;
                     }
-                    if let Some(notice) = self.project_notice.take() {
-                        step.events.push(Event::Item(notice));
-                    }
+                    let notices = self.project_notices.drain(..).map(Event::Item);
+                    step.events.extend(notices);
+                    let looser = self.looser_than_limits(result, !fresh);
+                    let kept = self
+                        .trust
+                        .as_ref()
+                        .filter(|_| !fresh)
+                        .and_then(|trust| kept_from_project(trust, result, &looser));
+                    step.events.extend(kept.map(Event::Item));
                     // The person can have chosen more, and a mode on its way is
                     // within them.
                     let looser = if self.chose_permissions || mode.is_some() {
                         serde_json::Map::new()
                     } else {
-                        self.looser_than_limits(result)
+                        looser
                     };
                     // The policy may be one the configuration asks for.
                     let policy = &result["approvalPolicy"];
@@ -1417,7 +1428,7 @@ impl Codex {
                         }
                         self.read_child_name(&id, &result["thread"], &mut step);
                         self.check_child(&id, result, &mut step);
-                        let looser = self.looser_than_limits(result);
+                        let looser = self.looser_than_limits(result, true);
                         if !self.chose_permissions && !looser.is_empty() {
                             self.hold_to_limits(&id, looser, &mut step)?;
                         }
@@ -1781,10 +1792,12 @@ impl Codex {
                             }
                         });
                     } else if changed
-                        && let Some(Pending::Attach { renamed, .. }) = self
-                            .pending
-                            .values_mut()
-                            .find(|pending| matches!(pending, Pending::Attach { .. }))
+                        && let Some(renamed) =
+                            self.pending.values_mut().find_map(|pending| match pending {
+                                Pending::Attach { renamed, .. }
+                                | Pending::BeforeResume { renamed, .. } => Some(renamed),
+                                _ => None,
+                            })
                     {
                         *renamed = Some(title);
                     }
@@ -2561,6 +2574,67 @@ impl Codex {
         renamed: Option<Option<String>>,
         step: &mut Step,
     ) -> Result<(), String> {
+        // Codex starts a turn of its own right after its answer, before
+        // anything can hold the thread to the limits of a project that is off.
+        // Only reading needs no look: it goes with the resume. Nor does a mode
+        // that the person just chose for a chat that isn't loaded.
+        let held_after = self.thread.is_some()
+            && !self.unloaded
+            && self.trust.as_ref().is_some_and(|trust| {
+                trust.saved.is_some() && !trust.resumed.contains_key("sandbox")
+            });
+        if held_after {
+            if self.goals.unread {
+                return self.open_thread(renamed, true, step);
+            }
+            let pending = Pending::BeforeResume {
+                queue: false,
+                renamed,
+            };
+            let params = json!({"threadId":self.thread});
+            return self.call(step, "thread/goal/get", params, pending);
+        }
+        self.open_thread(renamed, false, step)
+    }
+
+    /// Takes the answer whether something sets the thread going by itself. Such
+    /// a one is resumed only reading, since that is the one sandbox sure not to
+    /// allow more than it may have.
+    fn looked_before_resume(
+        &mut self,
+        queue: bool,
+        renamed: Option<Option<String>>,
+        frame: &Value,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        let result = &frame["result"];
+        let waits = match frame.get("error") {
+            // This Codex, or this thread, has none.
+            Some(error) => !matches!(error["code"].as_i64(), Some(-32600 | -32601)),
+            None if queue => result["data"]
+                .as_array()
+                .is_none_or(|waiting| !waiting.is_empty()),
+            None => result["goal"]["status"] == "active",
+        };
+        if waits || queue {
+            return self.open_thread(renamed, waits, step);
+        }
+        let pending = Pending::BeforeResume {
+            queue: true,
+            renamed,
+        };
+        let params = json!({"threadId":self.thread,"limit":1});
+        self.call(step, "thread/queue/list", params, pending)
+    }
+
+    /// Starts or resumes it, where it can go on by itself with nothing but
+    /// reading.
+    fn open_thread(
+        &mut self,
+        renamed: Option<Option<String>>,
+        only_reads: bool,
+        step: &mut Step,
+    ) -> Result<(), String> {
         let (method, mut params) = if self.thread.is_some() {
             (
                 "thread/resume",
@@ -2575,6 +2649,24 @@ impl Codex {
         // The project may have been settled anew since they were found.
         let opening = self.opening.take();
         self.opening = opening.map(|settings| self.within_limits(settings));
+        // What a permission profile denies would be lost with it, and its mode
+        // is within the limits, or nothing goes on before that is set.
+        let asked = self.restore.as_ref().map(|restore| &restore.settings);
+        let under_profile = asked
+            .or(self.opening.as_ref())
+            .is_some_and(resume_settings::ResumeSettings::names_profile);
+        let only_reads = only_reads && !under_profile;
+        if only_reads {
+            self.project_notices
+                .push(crate::project_trust::reads_until_chosen());
+            if let Some(restore) = &mut self.restore {
+                restore.only_read();
+            }
+            self.opening = self
+                .opening
+                .take()
+                .map(resume_settings::ResumeSettings::only_reading);
+        }
         let named = match (&self.restore, &self.opening) {
             (Some(restore), _) => {
                 restore.request(&mut params);
@@ -2588,6 +2680,9 @@ impl Codex {
         };
         // What is named is within the project's limits already.
         self.settle_project(&mut params, self.thread.is_some() && !named);
+        if only_reads {
+            params["sandbox"] = SANDBOXES[0].0.into();
+        }
         let pending = Pending::Attach {
             renamed,
             source_order: self.next_id.saturating_add(1),
@@ -2595,23 +2690,26 @@ impl Codex {
         self.call(step, method, params, pending)
     }
 
-    /// Tells the thread `params` starts or resumes what is settled about its
-    /// project, and `limited` one the strictest modes with it.
+    /// Tells the thread `params` starts, resumes or branches off what is settled
+    /// about its project, and `limited` one the strictest modes with it.
     pub(super) fn settle_project(&self, params: &mut Value, limited: bool) {
         let Some(trust) = &self.trust else {
             return;
         };
         for (setting, value) in trust.configuration() {
-            let own = &mut params["config"][setting.as_str()];
-            // Folders and network access are named beside those limits.
-            if setting == super::WORKSPACE_WRITE
-                && let Some(own) = own.as_object_mut()
-                && let Value::Object(limits) = value
-            {
-                own.extend(limits);
-            } else {
-                *own = value;
+            if setting == super::WORKSPACE_WRITE {
+                // Folders and network access are named beside those limits.
+                let named = params["config"].get_mut(super::WORKSPACE_WRITE);
+                if let (Some(Value::Object(named)), Value::Object(limits)) = (named, &value) {
+                    named.extend(limits.clone());
+                    continue;
+                }
+                // With any of these, Codex doesn't restore the thread's sandbox.
+                if params.get("threadId").is_some() {
+                    continue;
+                }
             }
+            params["config"][setting] = value;
         }
         if limited {
             for (setting, mode) in &trust.resumed {
@@ -2621,12 +2719,18 @@ impl Codex {
     }
 
     /// The limits of a project that is off that the thread does more than, by
-    /// `reply`, as Codex's settings.
-    fn looser_than_limits(&self, reply: &Value) -> serde_json::Map<String, Value> {
-        self.trust
-            .as_ref()
-            .map(|trust| beyond_limits(trust, &reply["approvalPolicy"], &reply["sandbox"]["type"]))
-            .unwrap_or_default()
+    /// `reply`, as Codex's settings. One that is `resumed` can have more of its
+    /// sandbox from the project than the kind.
+    fn looser_than_limits(&self, reply: &Value, resumed: bool) -> serde_json::Map<String, Value> {
+        let Some(trust) = &self.trust else {
+            return Default::default();
+        };
+        let sandbox = &reply["sandbox"];
+        let mut limits = beyond_limits(trust, &reply["approvalPolicy"], &sandbox["type"]);
+        if resumed && let Some(held) = held_sandbox(trust, reply) {
+            limits.insert("sandboxPolicy".into(), held);
+        }
+        limits
     }
 
     /// Holds the resumed `thread` to `limits`, the conversation's own before
@@ -2638,6 +2742,18 @@ impl Codex {
         step: &mut Step,
     ) -> Result<(), String> {
         let own = self.thread.as_deref() == Some(thread);
+        if own {
+            // What it goes on with is what a parked chat is compared by.
+            let held = &mut self.idle_retirement;
+            for (setting, kept) in [
+                ("approvalPolicy", &mut held.launch_approval),
+                ("sandboxPolicy", &mut held.launch_sandbox),
+            ] {
+                if let Some(limit) = limits.get(setting) {
+                    kept.clone_from(limit);
+                }
+            }
+        }
         let mut params = Value::Object(limits);
         params["threadId"] = thread.into();
         // A subagent that can't be held to them says so, and leaves the
