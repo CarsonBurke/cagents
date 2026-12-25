@@ -425,10 +425,14 @@ impl Cagents {
             })
             .collect::<Vec<_>>();
         for wait in over {
-            if wait == Wait::DeviceOperation {
-                self.device_ui.withdraw_wait();
-            }
             self.resolve_notice(NoticeKey::Wait(wait));
+        }
+        // Said in a dialog as well, where it stays when the notice is closed.
+        if !self.wait_holds(&Wait::DeviceOperation) {
+            self.device_ui.withdraw_wait();
+        }
+        if !self.wait_holds(&Wait::Resume) {
+            self.resume_ui.withdraw_wait();
         }
     }
 

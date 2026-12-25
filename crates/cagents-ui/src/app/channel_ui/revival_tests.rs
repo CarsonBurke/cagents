@@ -1136,7 +1136,8 @@ fn a_deferred_reopen_refuses_another_request_and_remains_pending() {
     let refusal = TransientNotice::error(
         Raised::Asked,
         "A chat is already opening. Wait for it to open, then try again.",
-    );
+    )
+    .with_key(NoticeKey::Wait(Wait::Resume));
     fixture.reopen_pane();
     assert_eq!(fixture.app.status.take(), Some(refusal.clone()));
     assert_eq!(fixture.app.recently_closed.len(), 2);

@@ -200,7 +200,8 @@ pub(super) struct State {
 }
 
 impl State {
-    /// Takes back what the dialog said about waiting for a device.
+    /// Takes back what the dialog said about waiting for a device, which is
+    /// done.
     pub(super) fn withdraw_wait(&mut self) {
         self.notice
             .take_if(|notice| notice.as_str() == WAIT_FOR_OPERATION);

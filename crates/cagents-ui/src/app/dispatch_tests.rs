@@ -330,9 +330,9 @@ fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
     }
     // A save is over before the refusal could be read. A change to many files
     // may not be, so going to another pane is answered.
-    app.status = None;
+    app.notices.clear();
     drop(app.update(Message::PaneWidgetFocused(second)));
-    assert!(app.status.is_none());
+    assert!(app.notices.is_empty());
     let directory = tempfile::tempdir().unwrap();
     let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&first) else {
         panic!("the editor pane");
@@ -347,14 +347,17 @@ fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
         },
     };
     drop(app.update(pressed(first)));
-    assert!(app.status.is_none(), "a press in the editor goes nowhere");
+    assert!(app.notices.is_empty(), "a press in the editor goes nowhere");
     for message in [Message::PaneWidgetFocused(second), pressed(second)] {
-        app.status = None;
+        app.notices.clear();
         drop(app.update(message));
         assert_eq!(app.workspace.focused(), Some(first));
         assert_eq!(
-            app.status.as_ref().map(|notice| notice.message.as_str()),
-            Some("Wait for the files to be changed, then try again.")
+            app.notices
+                .recent()
+                .map(|entry| entry.notice.message.as_str())
+                .collect::<Vec<_>>(),
+            ["Wait for the files to be changed, then try again."]
         );
     }
 
@@ -378,9 +381,7 @@ fn a_refusal_to_wait_for_a_save_goes_when_the_save_ends() {
     fn said(app: &Cagents) -> bool {
         app.notices
             .recent()
-            .map(|entry| &entry.notice)
-            .chain(&app.status)
-            .any(|notice| notice.message == WAIT)
+            .any(|entry| entry.notice.message == WAIT)
     }
     // The settled save reloads the pane's diff on the runtime.
     let executor = tests::current_thread_runtime();

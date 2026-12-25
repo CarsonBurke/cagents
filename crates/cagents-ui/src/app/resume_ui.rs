@@ -21,6 +21,8 @@ mod view;
 /// appear at once, and between later listings.
 const FIRST_BATCH: usize = 64;
 const BATCH: usize = 512;
+/// Why a second chat isn't opened from the list of saved ones.
+const ALREADY_OPENING: &str = "A chat is already opening. Wait for it to open, then try again.";
 /// Rows Page Up and Page Down move the selection by.
 const PAGE_STEP: usize = 8;
 /// A conversation written to this recently may still be running elsewhere.
@@ -144,6 +146,12 @@ impl Selection {
 }
 
 impl State {
+    /// Takes back what the picker said about a chat that was opening.
+    pub(super) fn withdraw_wait(&mut self) {
+        self.error
+            .take_if(|error| error.as_str() == ALREADY_OPENING);
+    }
+
     fn row_at(&self, index: usize) -> Option<&Row> {
         self.visible
             .get(index)
@@ -2826,12 +2834,13 @@ impl Cagents {
         if !self.resume_ui.loading {
             return false;
         }
-        let error = "A chat is already opening. Wait for it to open, then try again.";
-        self.resume_error(error);
-        if self.resume_ui.open {
-            // The first request can close the picker before its error is drawn.
-            self.report_wait(Wait::Resume, TransientNotice::error(Raised::Asked, error));
-        }
+        self.resume_ui.error = Some(ALREADY_OPENING.into());
+        // Beside the picker too, which the first request can close before its
+        // error is drawn.
+        self.report_wait(
+            Wait::Resume,
+            TransientNotice::error(Raised::Asked, ALREADY_OPENING),
+        );
         true
     }
 
