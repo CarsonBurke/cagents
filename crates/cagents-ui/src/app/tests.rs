@@ -14950,7 +14950,7 @@ fn a_current_unbacked_refusal_keeps_its_reason_and_a_closed_one_is_ignored() {
 fn indexing(percentage: Option<u32>, done: bool) -> crate::lsp::LspProgress {
     crate::lsp::LspProgress {
         token: "indexing".into(),
-        title: Some("Indexing".into()),
+        title: "Indexing".into(),
         message: None,
         percentage,
         done,
@@ -14974,6 +14974,23 @@ async fn progress_occupies_the_notice_slot_until_it_is_done() {
     );
 
     app.apply_lsp_event(publisher.publish(indexing(Some(100), true)).await);
+    assert!(app.lsp_ui.contexts[&card].context.notice.is_none());
+
+    // A server that died isn't working on anything either.
+    app.apply_lsp_event(publisher.publish(indexing(Some(10), false)).await);
+    assert!(app.lsp_ui.contexts[&card].context.notice.is_some());
+    publisher
+        .handle
+        .write_raw(b"Content-Length: invalid\r\n\r\n".to_vec());
+    let failed = crate::lsp::test_support::next_matching(&publisher.events, |event| match event {
+        LspEvent::Status {
+            status: LspStatus::Failed { .. },
+            ..
+        } => Some(event.clone()),
+        _ => None,
+    })
+    .await;
+    app.apply_lsp_event(failed);
     assert!(app.lsp_ui.contexts[&card].context.notice.is_none());
     app.lsp_ui.manager.begin_shutdown().await;
 }
