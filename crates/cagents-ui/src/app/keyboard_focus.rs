@@ -1142,6 +1142,21 @@ impl Cagents {
         // keystroke by the time this runs, and what it does with one
         // is its own affair.
         if self.workspace_inputs_blocked() {
+            // The description of a pull request is dictated by the shortcut
+            // its microphone names, whichever pane is behind the dialog.
+            if self.top_modal() == Some(overlay_stack::ModalLayer::PullRequest)
+                && workspace_widget::global_shortcut(
+                    &event,
+                    &self.settings.keyboard_shortcuts,
+                    workspace_widget::FocusedPane::Chat,
+                ) == Some(workspace_widget::GlobalShortcut::Dictate)
+                && let keyboard::Event::KeyPressed { physical_key, .. } = event
+            {
+                return (
+                    self.pull_request_dictation_toggle(Some(physical_key)),
+                    Projection::Full,
+                );
+            }
             // The dialog's own fields answer what is typed at it, as their own
             // messages: this changed nothing.
             return (Task::none(), Projection::Unchanged);
@@ -1278,14 +1293,7 @@ impl Cagents {
                     keyboard::Event::KeyPressed { physical_key, .. } => Some(physical_key),
                     _ => None,
                 };
-                let task = if self.dialogs.pull_request.is_some() {
-                    self.pull_request_dictation_toggle(held)
-                } else if self.workspace_inputs_blocked() {
-                    Task::none()
-                } else {
-                    self.dictate_focused(held)
-                };
-                (task, Projection::Full)
+                (self.dictate_focused(held), Projection::Full)
             }
             Some(
                 command @ (workspace_widget::GlobalShortcut::CommandPalette
