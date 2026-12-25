@@ -1969,7 +1969,7 @@ fn launches_describe_only_what_was_reported() {
     spawn.channel = Some(channel);
     assert_eq!(
         spawn_details(&reading, &spawn, &runs_on(&spawn, None)),
-        "cagents agent · codex · gpt-reported · low effort",
+        "cagents agent · Codex · gpt-reported · Low effort",
         "a channel's ID is no name to show"
     );
     spawn.placement = Some(crate::agent_execution::Placement::Worktree {
@@ -1979,7 +1979,72 @@ fn launches_describe_only_what_was_reported() {
     spawn.directory = "/repo".into();
     assert_eq!(
         spawn_details(&reading, &spawn, &runs_on(&spawn, None)),
-        "cagents agent · codex · gpt-reported · low effort · Worktree view /repo/tree · in /repo"
+        "cagents agent · Codex · gpt-reported · Low effort · Worktree view /repo/tree · in /repo"
+    );
+}
+
+#[test]
+fn runs_on_uses_human_provider_model_and_effort_names() {
+    let mut catalogs_map = BTreeMap::new();
+    catalogs_map.insert(
+        Provider::Antigravity,
+        vec![chat::Model {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            reasoning: vec!["low".into(), "high".into(), "xhigh".into()],
+        }],
+    );
+    let catalogs = view::ModelCatalogs::new(1, catalogs_map);
+
+    let spawn = Spawn {
+        provider: "agy".into(),
+        model: "gemini-4-neon-xhigh".into(),
+        effort: String::new(),
+        ..Spawn::default()
+    };
+    assert_eq!(
+        runs_on_with(&spawn, None, &catalogs, &[], None),
+        ["Antigravity", "Gemini 4 Neon", "Extra high effort"]
+    );
+
+    // An explicit effort matching the split suffix is not repeated twice.
+    let with_explicit_effort = Spawn {
+        effort: "xhigh".into(),
+        ..spawn
+    };
+    assert_eq!(
+        runs_on_with(&with_explicit_effort, None, &catalogs, &[], None),
+        ["Antigravity", "Gemini 4 Neon", "Extra high effort"]
+    );
+
+    let omp = Spawn {
+        provider: "omp".into(),
+        model: "custom-model".into(),
+        effort: "medium".into(),
+        ..Spawn::default()
+    };
+    assert_eq!(
+        runs_on_with(&omp, None, &catalogs, &[], None),
+        ["Oh My Pi", "custom-model", "Medium effort"]
+    );
+
+    // An unrecognized explicit provider must not fall back to the parent
+    // provider's catalog.
+    let unknown_provider = Spawn {
+        provider: "custom-cli".into(),
+        model: "gemini-4-neon-xhigh".into(),
+        effort: String::new(),
+        ..Spawn::default()
+    };
+    assert_eq!(
+        runs_on_with(
+            &unknown_provider,
+            None,
+            &catalogs,
+            &[],
+            Some(Provider::Antigravity),
+        ),
+        ["custom-cli", "gemini-4-neon-xhigh"]
     );
 }
 

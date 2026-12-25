@@ -715,11 +715,15 @@ fn a_row_names_its_model_only_where_it_differs() {
         );
     }
     assert_eq!(
-        runtime.other_model(with_model(Some("claude-haiku-4-5")).model.as_deref()),
+        runtime
+            .other_model(with_model(Some("claude-haiku-4-5")).model.as_deref())
+            .as_deref(),
         Some("Haiku 4.5")
     );
     assert_eq!(
-        runtime.other_model(with_model(Some("sonnet")).model.as_deref()),
+        runtime
+            .other_model(with_model(Some("sonnet")).model.as_deref())
+            .as_deref(),
         Some("sonnet")
     );
 }
@@ -1154,6 +1158,59 @@ fn rows_show_whose_each_agent_is_once_the_list_holds_started_agents() {
             format!("Elsewhere · Running · {label} · shared-model, opens its pane"),
             format!("Default · Running · {label}, opens its pane"),
         ]
+    );
+}
+
+#[test]
+fn rows_and_tooltips_name_models_in_human_words_across_providers() {
+    use crate::agent::Provider;
+    use crate::agent_execution::State;
+    use std::collections::BTreeMap;
+
+    let mut sub = child("sub", Running, false);
+    sub.model = Some("claude-haiku-4-5-20251001".into());
+    let (mut runtime, _handle) = runtime_with(vec![active(sub, 2_000, 2_500)]);
+    Arc::make_mut(&mut runtime.snapshot).models = vec![chat::Model {
+        id: "haiku".into(),
+        label: "Haiku 4.5".into(),
+        reasoning: Vec::new(),
+    }];
+    let mut catalogs = BTreeMap::new();
+    catalogs.insert(
+        Provider::Antigravity,
+        vec![chat::Model {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            reasoning: vec!["low".into(), "high".into(), "xhigh".into()],
+        }],
+    );
+    runtime
+        .model_catalogs
+        .replace(Arc::new(view::ModelCatalogs::new(1, catalogs)));
+
+    let mut neon = started("neon2", State::Running, false, 3_000, None);
+    neon.provider = Provider::Antigravity;
+    neon.model = Some("gemini-4-neon-xhigh".into());
+    with_started(&mut runtime, vec![neon]);
+
+    let rows = row_names(&runtime);
+    let neon_row = rows
+        .iter()
+        .find(|(id, _)| *id == started_control(&runtime.activity.children[0]))
+        .map(|(_, name)| name.as_str())
+        .unwrap();
+    assert_eq!(
+        neon_row,
+        "neon2 · Running · Antigravity · Gemini 4 Neon · Extra high, opens its pane"
+    );
+    let sub_description = runtime.child_description(&runtime.snapshot.subagents[0], "sub");
+    assert!(
+        sub_description.contains("Model: Haiku 4.5"),
+        "{sub_description}"
+    );
+    assert!(
+        !sub_description.contains("claude-haiku-4-5-20251001"),
+        "{sub_description}"
     );
 }
 

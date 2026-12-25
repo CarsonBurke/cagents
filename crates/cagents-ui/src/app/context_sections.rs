@@ -1732,6 +1732,11 @@ impl Cagents {
             return None;
         }
         let open = self.context_sections.is_open(Section::Agents);
+        if open {
+            runtime
+                .model_catalogs
+                .replace(self.account_ui.model_catalogs());
+        }
         let count = runtime.agents_count();
         Some(Pane {
             section: Section::Agents,

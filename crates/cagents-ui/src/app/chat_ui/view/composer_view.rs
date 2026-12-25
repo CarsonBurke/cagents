@@ -1275,6 +1275,21 @@ impl Runtime {
         // avatar only repeats the name beside it. An account with no current
         // figure keeps the avatar.
         let gauge = accounts.gauge;
+        let shorter_warning = || -> Option<Element<'a, Message>> {
+            if !named || self.said_out_of_usage().is_some() {
+                return None;
+            }
+            let (words, tone) = gauge?.shorter_warning.as_ref()?;
+            let text =
+                crate::ui_controls::FadeText::caption(words.as_str()).class(tone.alert_class());
+            Some(if fit == FooterFit::Wide {
+                text.into()
+            } else {
+                text.limit(fit.label_limit())
+                    .least(FOOTER_NAME_LEAST)
+                    .into()
+            })
+        };
         let glyph = |passive: bool| -> Element<'a, Message> {
             match gauge {
                 Some(gauge) => {
@@ -1307,7 +1322,9 @@ impl Runtime {
             return crate::interaction::tooltip_above(
                 footer_cell(crate::ui_controls::labelled(
                     widget::row::with_children(
-                        std::iter::once(glyph(true)).chain(named.then(label)),
+                        std::iter::once(glyph(true))
+                            .chain(named.then(label))
+                            .chain(shorter_warning()),
                     )
                     .spacing(step::GAP_XS)
                     .align_y(Alignment::Center),
@@ -1346,7 +1363,14 @@ impl Runtime {
                 // The name gives way where the row is short; the chevron
                 // that says this is a picker keeps its place.
                 if named {
-                    crate::ui_controls::trailing(label(), chevron, step::GAP_XS)
+                    let body: Element<'a, Message> = match shorter_warning() {
+                        Some(warning) => widget::row::with_children([label(), warning])
+                            .spacing(step::GAP_XS)
+                            .align_y(Alignment::Center)
+                            .into(),
+                        None => label(),
+                    };
+                    crate::ui_controls::trailing(body, chevron, step::GAP_XS)
                 } else {
                     chevron
                 },
@@ -1443,10 +1467,26 @@ impl Runtime {
                     }
                     let mut text: Vec<Element<'a, Message>> =
                         vec![crate::ui_controls::fade_text(choice.label).into()];
+                    let mut captions: Vec<Element<'a, Message>> = Vec::new();
                     if !choice.detail.is_empty() {
-                        text.push(
+                        captions.push(
                             design::caption(choice.detail)
                                 .class(choice.tone.text_class())
+                                .into(),
+                        );
+                    }
+                    if let Some(shorter) = choice.shorter {
+                        captions.push(
+                            design::caption(shorter.text.as_str())
+                                .class(shorter.tone.alert_class())
+                                .into(),
+                        );
+                    }
+                    if !captions.is_empty() {
+                        text.push(
+                            widget::row::with_children(captions)
+                                .spacing(space::S)
+                                .wrap()
                                 .into(),
                         );
                     }

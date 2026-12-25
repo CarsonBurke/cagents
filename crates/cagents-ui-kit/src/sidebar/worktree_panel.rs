@@ -4677,6 +4677,12 @@ fn changes_footer<'a>(
     };
     let submit = commit_action.clone();
     let subject_submit = commit_action.clone();
+    let subject_selected = draft
+        .subject_composer
+        .0
+        .selection_span()
+        .selection
+        .is_some();
     let mut subject_input =
         crate::ui_controls::field::editor("Commit subject", &draft.subject_composer.0)
             .placeholder("Commit subject")
@@ -4692,20 +4698,13 @@ fn changes_footer<'a>(
             .padding([space::S, 10.0])
             .style(commit_description_style)
             .key_binding(move |press| {
-                if matches!(
-                    press.key,
-                    cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Enter)
-                ) {
-                    if press.modifiers.command() && can_commit {
-                        Some(cosmic::iced::widget::text_editor::Binding::Custom(
-                            subject_submit.clone(),
-                        ))
-                    } else {
-                        None
-                    }
-                } else {
-                    cosmic::iced::widget::text_editor::Binding::from_key_press(press)
-                }
+                commit_subject_key_binding_for(
+                    press,
+                    can_commit,
+                    &subject_submit,
+                    subject_selected,
+                    cfg!(target_os = "macos"),
+                )
             });
     if !modal_open {
         let key = key.clone();
@@ -4725,6 +4724,7 @@ fn changes_footer<'a>(
         .push(passing_to_rows(key, subject_input));
     let has_subject = !draft.subject.trim().is_empty();
 
+    let description_selected = draft.composer.0.selection_span().selection.is_some();
     let mut commit_input =
         crate::ui_controls::field::editor("Commit description", &draft.composer.0)
             .placeholder("Description (optional)")
@@ -4741,19 +4741,13 @@ fn changes_footer<'a>(
             .size(design::TEXT_BODY)
             .padding([space::XS, space::S])
             .key_binding(move |press| {
-                if press.modifiers.command()
-                    && matches!(
-                        press.key,
-                        cosmic::iced::keyboard::Key::Named(
-                            cosmic::iced::keyboard::key::Named::Enter
-                        )
-                    )
-                {
-                    can_commit
-                        .then(|| cosmic::iced::widget::text_editor::Binding::Custom(submit.clone()))
-                } else {
-                    cosmic::iced::widget::text_editor::Binding::from_key_press(press)
-                }
+                commit_description_key_binding_for(
+                    press,
+                    can_commit,
+                    &submit,
+                    description_selected,
+                    cfg!(target_os = "macos"),
+                )
             });
     if !modal_open {
         let cursor_key = input_key.clone();
@@ -6011,4 +6005,206 @@ pub fn focus_and_reveal_file_row<T: Send + 'static>(
         in_target: false,
         bounds: None,
     })
+}
+
+fn commit_subject_key_binding_for(
+    press: cosmic::iced::widget::text_editor::KeyPress,
+    can_commit: bool,
+    submit: &SidebarAction,
+    selected: bool,
+    macos: bool,
+) -> Option<cosmic::iced::widget::text_editor::Binding<SidebarAction>> {
+    if matches!(
+        press.key,
+        cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Enter)
+    ) {
+        if press.modifiers.command() && can_commit {
+            Some(cosmic::iced::widget::text_editor::Binding::Custom(
+                submit.clone(),
+            ))
+        } else {
+            None
+        }
+    } else {
+        crate::repository_widget::text_editor::deletion_for(&press, selected, macos)
+            .or_else(|| cosmic::iced::widget::text_editor::Binding::from_key_press(press))
+    }
+}
+
+fn commit_description_key_binding_for(
+    press: cosmic::iced::widget::text_editor::KeyPress,
+    can_commit: bool,
+    submit: &SidebarAction,
+    selected: bool,
+    macos: bool,
+) -> Option<cosmic::iced::widget::text_editor::Binding<SidebarAction>> {
+    if press.modifiers.command()
+        && matches!(
+            press.key,
+            cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Enter)
+        )
+    {
+        can_commit.then(|| cosmic::iced::widget::text_editor::Binding::Custom(submit.clone()))
+    } else {
+        crate::repository_widget::text_editor::deletion_for(&press, selected, macos)
+            .or_else(|| cosmic::iced::widget::text_editor::Binding::from_key_press(press))
+    }
+}
+
+#[cfg(test)]
+mod commit_editor_key_binding_tests {
+    use super::*;
+    use cosmic::iced::{
+        keyboard::{Key, Modifiers, key::Named},
+        widget::text_editor::{Binding, KeyPress, Motion, Status},
+    };
+
+    fn focused(named: Named, modifiers: Modifiers) -> KeyPress {
+        KeyPress {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: cosmic::iced::keyboard::key::Physical::Unidentified(
+                cosmic::iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            modifiers,
+            text: None,
+            status: Status::Focused { is_hovered: false },
+            repeat: false,
+            composing: false,
+        }
+    }
+
+    #[test]
+    fn commit_subject_and_description_wire_platform_deletions() {
+        let submit = SidebarAction::Refresh;
+
+        for binding in [
+            commit_subject_key_binding_for(
+                focused(Named::Backspace, Modifiers::ALT),
+                true,
+                &submit,
+                false,
+                true,
+            ),
+            commit_description_key_binding_for(
+                focused(Named::Backspace, Modifiers::ALT),
+                true,
+                &submit,
+                false,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                binding,
+                Some(Binding::Sequence(vec![
+                    Binding::Select(Motion::WordLeft),
+                    Binding::Backspace,
+                ])),
+            );
+        }
+
+        for binding in [
+            commit_subject_key_binding_for(
+                focused(Named::Backspace, Modifiers::LOGO),
+                true,
+                &submit,
+                false,
+                true,
+            ),
+            commit_description_key_binding_for(
+                focused(Named::Backspace, Modifiers::LOGO),
+                true,
+                &submit,
+                false,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                binding,
+                Some(Binding::Sequence(vec![
+                    Binding::Select(Motion::Home),
+                    Binding::Backspace,
+                ])),
+            );
+        }
+
+        for binding in [
+            commit_subject_key_binding_for(
+                focused(Named::Delete, Modifiers::LOGO),
+                true,
+                &submit,
+                false,
+                true,
+            ),
+            commit_description_key_binding_for(
+                focused(Named::Delete, Modifiers::LOGO),
+                true,
+                &submit,
+                false,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                binding,
+                Some(Binding::Sequence(vec![
+                    Binding::Select(Motion::End),
+                    Binding::Delete,
+                ])),
+            );
+        }
+
+        assert_eq!(
+            commit_subject_key_binding_for(
+                focused(Named::Backspace, Modifiers::ALT),
+                true,
+                &submit,
+                true,
+                true,
+            ),
+            Some(Binding::Backspace),
+        );
+        assert_eq!(
+            commit_description_key_binding_for(
+                focused(Named::Backspace, Modifiers::CTRL),
+                true,
+                &submit,
+                false,
+                false,
+            ),
+            Some(Binding::Sequence(vec![
+                Binding::Select(Motion::WordLeft),
+                Binding::Backspace,
+            ])),
+        );
+        assert_eq!(
+            commit_subject_key_binding_for(
+                focused(Named::Enter, Modifiers::empty()),
+                true,
+                &submit,
+                false,
+                true,
+            ),
+            None,
+        );
+        assert_eq!(
+            commit_subject_key_binding_for(
+                focused(Named::Enter, Modifiers::COMMAND),
+                true,
+                &submit,
+                false,
+                cfg!(target_os = "macos"),
+            ),
+            Some(Binding::Custom(submit.clone())),
+        );
+        assert_eq!(
+            commit_description_key_binding_for(
+                focused(Named::Enter, Modifiers::COMMAND),
+                true,
+                &submit,
+                false,
+                cfg!(target_os = "macos"),
+            ),
+            Some(Binding::Custom(submit)),
+        );
+    }
 }

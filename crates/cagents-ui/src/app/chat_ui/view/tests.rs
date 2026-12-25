@@ -9444,6 +9444,7 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
         tone: crate::app::account_ui::ChipTone::Exhausted,
         out: false,
         label: "Session usage: 5% left".into(),
+        shorter_warning: None,
         rows: Vec::new(),
         notes: Vec::new(),
     };
@@ -9502,6 +9503,64 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 "the name is given beside the ring unless the footer is tight, at {width}"
             );
         }
+    }
+}
+
+#[test]
+fn the_footer_shows_a_critical_shorter_limit_beside_the_weekly_ring() {
+    let gauge = crate::app::account_ui::AccountGauge {
+        fraction: 0.48,
+        tone: crate::app::account_ui::ChipTone::Current,
+        out: false,
+        label: "Weekly usage: 48% left, 5-hour: 6% left · 55m".into(),
+        shorter_warning: Some((
+            "5-hour: 6% left · 55m".into(),
+            crate::app::account_ui::ChipTone::Low,
+        )),
+        rows: Vec::new(),
+        notes: Vec::new(),
+    };
+    let name = "Account 2";
+    for width in [280.0_f32, 440.0, 600.0, 900.0] {
+        let fit = FooterFit::for_width(width);
+        let (mut runtime, _handle) = furnished_runtime();
+        runtime.connection = Connection::Draft;
+        let accounts = ChatAccounts {
+            current: name,
+            gauge: Some(&gauge),
+            choosable: true,
+            choices: Default::default(),
+            held: None,
+            rerouted: None,
+        };
+        let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
+        let expected_name =
+            format!("Choose an account, now {name}, Weekly usage: 48% left, 5-hour: 6% left · 55m");
+        let (bounds, _) = laid
+            .footer_name_bounds
+            .iter()
+            .zip(&laid.footer_names)
+            .find(|(_, said)| **said == expected_name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "shorter warning is spoken at {width}: {:?}",
+                    laid.footer_names
+                )
+            });
+        assert!(
+            bounds.x >= laid.footer.x
+                && bounds.x + bounds.width <= laid.footer.x + laid.footer.width,
+            "the ring and shorter warning stay in the footer at {width}: {bounds:?} in {:?}",
+            laid.footer
+        );
+        assert_eq!(
+            laid.footer_text
+                .iter()
+                .any(|text| text.contains("5-hour: 6%")),
+            fit != FooterFit::Tight,
+            "shorter warning shows beside the ring unless the footer is tight, at {width}: {:?}",
+            laid.footer_text
+        );
     }
 }
 
@@ -15416,6 +15475,87 @@ fn footer_effort_labels_and_default_row_use_person_facing_names() {
         (None, "Default (Medium)".into())
     );
     assert_eq!(effort_label("future-effort"), "future-effort");
+}
+
+#[test]
+fn resolve_model_label_names_acp_combined_and_concrete_claude_ids() {
+    let agy_models = vec![
+        chat::Model {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            reasoning: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+        },
+        chat::Model {
+            id: "gpt-oss-120b-medium".into(),
+            label: "GPT-OSS 120B (Medium)".into(),
+            reasoning: Vec::new(),
+        },
+    ];
+    assert_eq!(
+        resolve_model_label(
+            Provider::Antigravity,
+            "gemini-4-neon-xhigh",
+            [agy_models.as_slice()],
+        ),
+        "Gemini 4 Neon · Extra high"
+    );
+    assert_eq!(
+        resolve_model_label(
+            Provider::Antigravity,
+            "gpt-oss-120b-medium",
+            [agy_models.as_slice()],
+        ),
+        "GPT-OSS 120B (Medium)"
+    );
+    assert_eq!(
+        resolve_model_label(
+            Provider::Antigravity,
+            "unknown-future-model",
+            [agy_models.as_slice()],
+        ),
+        "unknown-future-model"
+    );
+
+    let claude_models = vec![
+        chat::Model {
+            id: "haiku".into(),
+            label: "Haiku 4.5".into(),
+            reasoning: Vec::new(),
+        },
+        chat::Model {
+            id: "opus".into(),
+            label: "Opus 4.6".into(),
+            reasoning: Vec::new(),
+        },
+    ];
+    assert_eq!(
+        resolve_model_label(
+            Provider::Claude,
+            "claude-haiku-4-5-20251001",
+            [claude_models.as_slice()],
+        ),
+        "Haiku 4.5"
+    );
+    assert_eq!(
+        resolve_model_label(Provider::Claude, "opus[1m]", [claude_models.as_slice()]),
+        "Opus 4.6"
+    );
+
+    // Non-ACP providers never embed reasoning effort in model IDs, so an
+    // unknown ID ending in an effort word is kept verbatim rather than split.
+    let codex_models = vec![chat::Model {
+        id: "gpt-5.1-codex".into(),
+        label: "GPT-5.1 Codex".into(),
+        reasoning: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+    }];
+    assert_eq!(
+        resolve_model_label(
+            Provider::Codex,
+            "gpt-5.1-codex-max",
+            [codex_models.as_slice()],
+        ),
+        "gpt-5.1-codex-max"
+    );
 }
 
 #[test]

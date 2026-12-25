@@ -117,7 +117,7 @@ impl Cagents {
                     );
                 }
                 UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited => {
-                    rows.extend(snapshot.windows.iter().map(|window| {
+                    rows.extend(snapshot.ordered_windows().into_iter().map(|window| {
                         let provider = account.account.provider;
                         let key = preview_window_key(provider, window);
                         let included = preview_row_included(
