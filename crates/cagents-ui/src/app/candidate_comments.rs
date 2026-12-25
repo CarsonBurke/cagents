@@ -7,13 +7,12 @@ use super::work_ui::transport::{Context, Purpose};
 use super::*;
 use crate::agent::Provider;
 use crate::agent_execution::{
-    self, Accepted, Destination, Operation, Placement, Reply, Run, Spec, Start, Submit, Surface,
-    Target, WAITS_FOR_SLOT,
+    self, Accepted, Agent, Destination, HostedSession, Operation, Placement, Reply, Run, Spec,
+    Start, Submit, Surface, Target, WAITS_FOR_SLOT,
     mailbox::{self, Handoff, Outgoing, To},
 };
 use crate::candidates::CommentOutcome;
 use crate::control::{ControlClient, ControlError};
-use crate::model::AgentId;
 use crate::pull_request_review::{
     Action as ReviewAction, AgentAsk, Answering, Triage, discussion_ui::Action as Discussion,
 };
@@ -273,9 +272,15 @@ fn deliver(
     if let Some(earlier) = started.as_deref()
         && let Some(agent) = started_under(context, &mut connect()?, earlier)?
     {
+        // The person went on with it in a terminal.
+        if matches!(agent.session, Some(HostedSession::Terminal(_))) {
+            let mut client = connect()?;
+            let session = reopen(context, &mut client, agent.id.to_string())?;
+            return hand_over(context, &mut client, session, body);
+        }
         let request = Submit {
             name: None,
-            destination: Destination::Existing(agent),
+            destination: Destination::Existing(agent.id),
             prompt: body,
             idempotency_key: key,
         };
@@ -294,18 +299,28 @@ fn started_under(
     context: &Context,
     client: &mut ControlClient,
     key: &str,
-) -> Result<Option<AgentId>, CommentOutcome> {
+) -> Result<Option<Agent>, CommentOutcome> {
     // An older one can't tell.
     if !client.continues_saved_conversations() {
         return Ok(None);
     }
-    match client.agent(context.authority(), Operation::Submitted(key.to_owned())) {
-        Ok(Reply::Submitted(kept)) => Ok(kept
-            .map(|kept| kept.accepted.agent)
-            .filter(|agent| !agent.closed)
-            .map(|agent| agent.id)),
+    let failed = |error| CommentOutcome::NotSent(failure(context, error));
+    let kept = match client.agent(context.authority(), Operation::Submitted(key.to_owned())) {
+        Ok(Reply::Submitted(kept)) => kept.map(|kept| kept.accepted.agent),
+        Ok(_) => return Err(CommentOutcome::NotSent(UNEXPECTED.to_owned())),
+        Err(error) => return Err(failed(error)),
+    };
+    let Some(agent) = kept.filter(|agent| !agent.closed) else {
+        return Ok(None);
+    };
+    match client.agent(context.authority(), Operation::Status(agent.id)) {
+        // It takes no more until the person has looked at what it did.
+        Ok(Reply::Status { run, .. }) if run.state == agent_execution::State::Interrupted => {
+            Err(CommentOutcome::NotSent(CUT_OFF.to_owned()))
+        }
+        Ok(Reply::Status { agent, .. }) => Ok(Some(agent)),
         Ok(_) => Err(CommentOutcome::NotSent(UNEXPECTED.to_owned())),
-        Err(error) => Err(CommentOutcome::NotSent(failure(context, error))),
+        Err(error) => Err(failed(error)),
     }
 }
 
@@ -365,7 +380,8 @@ fn ask(
     }
     let failed = |error: ControlError| failure(context, error);
     let key = request.idempotency_key.clone();
-    let answer = if matches!(request.destination, Destination::Existing(_)) {
+    let follows_up = matches!(request.destination, Destination::Existing(_));
+    let answer = if follows_up {
         let prompt = Operation::Prompt {
             request,
             interrupt: false,
@@ -393,7 +409,12 @@ fn ask(
                 Err(_) => return Err(CommentOutcome::Unsure(failed(error))),
             };
             let kept = client.agent(context.authority(), Operation::Submitted(key));
-            accepted_anyway(error, kept, failed)?
+            let accepted = accepted_anyway(error, kept, failed)?;
+            // It goes once what the agent is doing is done.
+            if follows_up && accepted.run.state == agent_execution::State::Accepted {
+                return Ok(waits_for_slot(&accepted.run));
+            }
+            accepted
         }
     };
     let deadline = Instant::now() + STARTS_WITHIN;
@@ -522,6 +543,7 @@ fn undelivered(error: ControlError, failed: impl Fn(ControlError) -> String) -> 
     }
 }
 
+const CUT_OFF: &str = "The chat started for this pull request was cut off before it was done. Go on there, or close it and send this again to start another.";
 const UNEXPECTED: &str = "The background service sent an unexpected answer.";
 
 /// What the daemon's answer to handing a comment over says of it. A message
