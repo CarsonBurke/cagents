@@ -116,22 +116,43 @@ pub fn update_in_progress() -> bool {
         .is_err()
 }
 
+/// What a window writes for its application when that takes too long.
+const WINDOW_SILENT: &str = "window did not respond";
+
 pub(super) fn update_window(
     runtime: &Path,
     slot: &str,
     action: &str,
     timeout: Duration,
 ) -> io::Result<()> {
+    ask_window(runtime, slot, action, timeout)?
+        .map_err(|reason| io::Error::other(format!("window {slot}: {reason}")))
+}
+
+/// Asks window `slot` for `action`, and returns its answer: the inner error
+/// is why it refused, and the outer one that it didn't answer.
+fn ask_window(
+    runtime: &Path,
+    slot: &str,
+    action: &str,
+    timeout: Duration,
+) -> io::Result<Result<(), String>> {
     let mut stream = connect_activation_socket(&runtime.join(slot_socket_name(slot)))?;
     stream.set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
     stream.set_write_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
     writeln!(stream, "{action}")?;
     let response = read_capped_line(&stream)?;
     if response == "ok" {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("window {slot}: {response}")))
+        return Ok(Ok(()));
     }
+    let reason = response.strip_prefix("error: ").unwrap_or(&response);
+    if reason == WINDOW_SILENT {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("window {slot} did not respond"),
+        ));
+    }
+    Ok(Err(reason.to_owned()))
 }
 
 /// Holds a launch fence while a detached updater cooperatively drains windows.
@@ -769,6 +790,13 @@ impl UiUpdateGuard {
 
     /// Flush and freeze windows while a candidate asks for destructive consent.
     /// Dropping the guard cancels preparation without closing a window.
+    ///
+    /// Once a window refuses, the update ends, but the others are still asked,
+    /// so that the person learns every reason at once. None of them is kept
+    /// waiting for the next: each is released as soon as it has answered.
+    ///
+    /// No window is asked after `timeout`. One that was asked is heard out,
+    /// because it says only once what an update would lose.
     pub(crate) fn prepare_windows(&mut self, timeout: Duration) -> io::Result<Vec<String>> {
         let deadline = std::time::Instant::now() + timeout;
         let slots = running_window_slots(&self.runtime)?;
@@ -783,14 +811,43 @@ impl UiUpdateGuard {
                 "The windows changed after the desktop check. Existing windows are still open.",
             ));
         }
+        let mut refusals = Vec::new();
         for slot in &slots {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                if refusals.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("saving the windows before window {slot} took too long"),
+                    ));
+                }
+                break;
+            }
             self.prepared.push(slot.clone());
-            update_window(
+            let answer = ask_window(
                 &self.runtime,
                 slot,
                 "update-prepare",
-                deadline.saturating_duration_since(std::time::Instant::now()),
-            )?;
+                left.max(WINDOW_ANSWER_LIMIT + ACTIVATION_IO_TIMEOUT),
+            );
+            match answer {
+                Ok(Ok(())) if refusals.is_empty() => {}
+                Ok(answer) => {
+                    if let Err(reason) = answer {
+                        refusals.push(format!("window {slot}: {reason}"));
+                    }
+                    self.release_prepared_windows();
+                }
+                Err(error) if refusals.is_empty() => return Err(error),
+                // It may still be preparing, which dropping the guard cancels.
+                Err(error) => {
+                    refusals.push(format!("window {slot}: {error}"));
+                    break;
+                }
+            }
+        }
+        if !refusals.is_empty() {
+            return Err(io::Error::other(refusals.join("\n")));
         }
         // Pin each prepared process now, while its identity is reviewed. A
         // window that cannot be pinned is never forced closed later.
@@ -811,6 +868,15 @@ impl UiUpdateGuard {
             ),
         }
         Ok(slots)
+    }
+
+    /// Cancels preparation in every window that still answers. Dropping the
+    /// guard tries the rest again.
+    fn release_prepared_windows(&mut self) {
+        let runtime = &self.runtime;
+        self.prepared.retain(|slot| {
+            update_window(runtime, slot, "update-cancel", Duration::from_secs(2)).is_err()
+        });
     }
 
     /// Finish draining the windows this update prepared, if any.

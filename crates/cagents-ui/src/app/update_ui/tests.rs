@@ -493,6 +493,31 @@ fn a_failure_told_in_the_machinerys_words_is_said_plainly() {
     assert_eq!(failure.notice.message, rolled_back);
 }
 
+/// The next start loses what a window said it would, so all of it is said,
+/// whatever the person called things and however long it is.
+#[test]
+fn a_refusal_that_names_what_would_be_lost_is_said_in_full() {
+    use crate::app::workspace_model_sync::START_UPDATE_AGAIN;
+    let refusal = |names: &str| {
+        format!("window primary: These changes would be lost: {names}. {START_UPDATE_AGAIN}")
+    };
+    let long = format!("deleting the channel “{}”", "Parser ".repeat(40));
+    let both = format!(
+        "{}\n{}",
+        refusal(&long),
+        refusal("naming a channel “keep the checkpoint; window-2: /tmp”")
+    );
+    for raw in [
+        refusal("naming a channel “Fix daemon socket”"),
+        refusal(&long),
+        both,
+    ] {
+        let failure = notice::present_update_failure(&failed_job(&raw));
+        assert_eq!(failure.notice.message, format!("Update failed: {raw}"));
+        assert_eq!(failure.record.technical_details, raw);
+    }
+}
+
 /// An update that left an agent without its console names that agent and the
 /// way back, and counts what else wasn't found.
 #[test]

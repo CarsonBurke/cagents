@@ -1540,6 +1540,9 @@ impl Cagents {
                         let _ = request.response.send(format!("error: {reason}"));
                         return Task::none();
                     }
+                    if self.refuse_update_for_unsent_changes(&request.response) {
+                        return Task::none();
+                    }
                     // The update restarts every window from what is on disk.
                     self.update_ui.confirmation = None;
                     let drafts = self.flush_settings_drafts();
@@ -1793,15 +1796,33 @@ impl Cagents {
                 self.dialogs.transient_work_close = None;
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }
-            Message::DiscardUnsentChangesAndClose(generation) => {
+            Message::DiscardUnsentChangesAndLeave(generation) => {
                 if generation != self.dialogs.automation_close_generation {
                     return Task::none();
                 }
                 let Some(window) = self.dialogs.transient_work_close.take() else {
                     return Task::none();
                 };
-                self.give_up_unsent_changes();
-                cosmic::task::message(Message::WindowCloseRequested(window))
+                let leaving = std::mem::take(&mut self.dialogs.leaving);
+                self.give_up_unsent_changes(&leaving);
+                // Each looks again at whatever else it waits for.
+                cosmic::task::message(match leaving {
+                    Leaving::Close => Message::WindowCloseRequested(window),
+                    Leaving::Switch(device) => {
+                        let Some(index) = self
+                            .device_ui
+                            .devices
+                            .iter()
+                            .position(|name| *name == device)
+                        else {
+                            return Task::none();
+                        };
+                        Message::Device(device_ui::Action::Device(index))
+                    }
+                    Leaving::FinishSwitch => Message::Device(device_ui::Action::FinishSwitch),
+                    Leaving::Update => Message::UpdateUi(update_ui::Action::Apply),
+                    Leaving::Reopen => Message::UpdateUi(update_ui::Action::Restart),
+                })
             }
             // A tab whose chat still has something going is only put away.
             Message::CloseCard(id) => self

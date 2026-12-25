@@ -585,8 +585,11 @@ or discard editor changes and automation drafts before switching. If you have
 unsaved work when the connection finishes, the device opens in a separate
 window, which says that the original one is still open and why, with **Show it**
 to go there. Save your work and select **Finish switching** in the original
-window, or choose **Keep both windows**. Each device row also has an
-open-in-a-new-window button for opening a device alongside your current window.
+window, or choose **Keep both windows**. If changes to the sidebar, such as a
+channel's new name, haven't reached the device you leave, cagents asks before the
+switch loses them, as it does when you close the window or update. Each device row
+also has an open-in-a-new-window button for opening a device alongside your
+current window.
 
 Choosing a device for a new chat keeps both windows open. Choosing again from
 the device's window brings forward the window you came from, or, in a device
