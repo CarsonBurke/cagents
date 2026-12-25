@@ -2239,6 +2239,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             let in_view = layout.bounds().intersection(viewport).is_some();
             let active_frame = flow_layout::active_redraw_frame(self.target);
             if in_view {
+                if state
+                    .inlines
+                    .as_ref()
+                    .is_some_and(|inlines| !inlines.formulas.is_empty())
+                {
+                    math::frame(*now);
+                }
                 state.last_visible_frame = active_frame;
                 if active_frame.is_some() {
                     flow_layout::note_scroll(self.target, viewport.y);
