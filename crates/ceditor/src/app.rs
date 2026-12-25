@@ -502,6 +502,10 @@ struct Tab {
     /// it: the step to take, and the selection it was asked for from, which
     /// any later choice of a file or tab supersedes.
     leaving_for_folder: Option<(Direction, u64)>,
+    /// The reader chose to discard this tab's edits as the window closes.
+    /// They go once every tab is settled, since cancelling a later question
+    /// keeps the window.
+    discard_on_exit: bool,
     /// The open file was deleted from the sidebar while it held unsaved
     /// edits: saving offers a new file rather than recreating it.
     deleted: bool,

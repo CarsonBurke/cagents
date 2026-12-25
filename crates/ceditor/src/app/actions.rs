@@ -554,6 +554,7 @@ impl Editor {
             snapshot_refresh_pending: false,
             close_when_saved: false,
             leaving_for_folder: None,
+            discard_on_exit: false,
             deleted: false,
             carried_text: None,
             pending_sidebar_focus: None,
@@ -1563,6 +1564,9 @@ impl Editor {
     /// background operation.
     pub(super) fn close_prompt_focus(&self, id: CardId) -> Option<&'static str> {
         let tab = self.tab(id)?;
+        if tab.discard_on_exit {
+            return None;
+        }
         // Window shutdown keeps untitled notes on disk for the next session,
         // so only closing one on its own asks what to do with its text. An
         // editor that doesn't keep the saved tabs has no next session.
@@ -1634,12 +1638,7 @@ impl Editor {
         }
         if self.exiting {
             // This tab is settled; shutdown closes it with the others once
-            // every tab is, so cancelling a later prompt keeps it open. A
-            // note the reader discarded where no session reopens it closes
-            // now, or the next prompt would ask about it again.
-            if !self.owns_session && self.tab(id).is_some_and(|tab| self.tab_is_untitled(tab)) {
-                self.remove_tab(id);
-            }
+            // every tab is, so cancelling a later prompt keeps it open.
             self.closing = None;
             self.close_confirmed = false;
             return self.continue_exit();
@@ -1718,6 +1717,9 @@ impl Editor {
             return self.request_close(id);
         }
         self.close_launch_requests();
+        for tab in self.tabs.iter_mut().filter(|tab| tab.discard_on_exit) {
+            let _ = tab.runtime.abandon_unsaved_changes();
+        }
         for id in self.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() {
             self.remove_tab(id);
         }

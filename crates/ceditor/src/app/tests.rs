@@ -6181,6 +6181,25 @@ fn an_editor_without_the_saved_tabs_asks_about_notes_when_it_closes() {
 }
 
 #[test]
+fn cancelling_window_close_keeps_a_note_already_discarded() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    app.owns_session = false;
+    let (first, first_scratch) = write_note(&mut app);
+    let (second, _) = write_note(&mut app);
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(app.closing, Some(first));
+    drop(app.update(Message::DiscardClose));
+    assert_eq!(app.closing, Some(second));
+    drop(app.update(Message::CancelClose));
+    assert!(
+        app.tab(first).is_some(),
+        "the window stayed without its note"
+    );
+    assert_eq!(std::fs::read_to_string(first_scratch).unwrap(), "draft\n");
+}
+
+#[test]
 fn an_editor_that_does_not_keep_the_saved_tabs_never_writes_them() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = editor();
@@ -10019,6 +10038,44 @@ fn closing_while_an_open_waits_on_the_save_just_closes() {
         std::fs::read_to_string(root.join("a.txt")).unwrap(),
         "typed alpha"
     );
+}
+
+#[test]
+fn cancelling_window_close_keeps_edits_already_discarded() {
+    let (_parent, root, mut app, first) = dirty_tab(false);
+    let task = app.add(
+        Opened {
+            root: root.clone(),
+            file: Some("b.txt".into()),
+            snapshot: None,
+            language: None,
+            symlinks: Vec::new(),
+        },
+        true,
+    );
+    run_tasks(&mut app, task);
+    let second = app.active.unwrap();
+    paste(&mut app, second, "typed ");
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(app.closing, Some(first));
+    drop(app.update(Message::DiscardClose));
+    assert_eq!(app.closing, Some(second));
+    drop(app.update(Message::CancelClose));
+    let runtime = &app.tab(first).unwrap().runtime;
+    assert!(runtime.is_dirty());
+    assert_eq!(runtime.editor_text().as_deref(), Some("typed alpha"));
+
+    // The next close asks about both again, and discards them once every
+    // answer is in.
+    drop(app.update(Message::CloseWindow));
+    for id in [first, second] {
+        assert_eq!(app.closing, Some(id));
+        drop(app.update(Message::DiscardClose));
+    }
+    assert!(app.tabs.is_empty());
+    for (file, text) in [("a.txt", "alpha"), ("b.txt", "beta")] {
+        assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), text);
+    }
 }
 
 #[test]

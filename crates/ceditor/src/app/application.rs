@@ -825,6 +825,17 @@ impl Application for Editor {
                             *close = true;
                             return Task::none();
                         }
+                        if self.exiting
+                            && let Some(tab) = self.tab_mut(id)
+                            && tab.mutation.is_none()
+                            && (tab.runtime.can_abandon_unsaved_changes()
+                                || (untitled && !tab.runtime.blocks_navigation()))
+                        {
+                            tab.discard_on_exit = true;
+                            self.closing = None;
+                            self.close_confirmed = false;
+                            return self.continue_exit();
+                        }
                         if untitled {
                             if let Some(tab) = self.tab_mut(id)
                                 && tab.mutation.is_none()

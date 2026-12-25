@@ -91,6 +91,9 @@ impl Editor {
     /// Leaves the closing state and resumes any deferred targets belonging to
     /// this window.
     pub(super) fn cancel_exit(&mut self) -> Task<Message> {
+        for tab in &mut self.tabs {
+            tab.discard_on_exit = false;
+        }
         if std::mem::replace(&mut self.exiting, false) {
             self.open_deferred_launches()
         } else {
