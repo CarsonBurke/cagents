@@ -792,7 +792,7 @@ pub(super) fn hold(
     }
     let session_id = match &agent.session {
         Some(HostedSession::Chat(session)) => session.id.to_string(),
-        None if cause == Cause::Start => String::new(),
+        None if cause == Cause::Start && has_queued_behind(tx, run.id)? => String::new(),
         _ => return Ok(None),
     };
     if !may_go_on_with_cause(tx, &agent, cause)? {
@@ -840,6 +840,21 @@ pub(super) fn hold(
         result: ResultSummary::default(),
     };
     super::apply_run_update(tx, run, cancelled, now_ms, Settler::Daemon).map(Some)
+}
+
+/// Whether `run`'s agent has another accepted run waiting in its queue.
+fn has_queued_behind(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM agent_runs r
+             JOIN agent_runs other ON other.agent = r.agent
+             WHERE r.id = ?1
+               AND other.id != r.id
+               AND other.state = 'accepted'
+         )",
+        [run.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 /// Whether someone is known to have asked that `run` stop, rather than only an

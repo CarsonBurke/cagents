@@ -2599,6 +2599,31 @@ fn non_automation_launch_failure_holds_unsent_run_and_is_withdrawable_or_resumab
     );
     assert!(!registry.agent_run_is_held(head.run.id).unwrap());
     assert_eq!(registry.run_ahead_of(queued.run.id).unwrap(), None);
+
+    // Case 3: A single brand-new agent launch failure with nothing else queued
+    // behind it settles immediately as Failed instead of staying held.
+    let (mut registry, _directory, spawn) = fixture();
+    let solo = registry.submit_agent(&Origin::User, &spawn, 20).unwrap();
+    registry
+        .update_agent_run(
+            solo.run.id,
+            1,
+            Update::Finished {
+                state: State::Failed,
+                result: ResultSummary {
+                    diagnostic: Some(provider_not_installed("claude")),
+                    ..Default::default()
+                },
+            },
+            21,
+        )
+        .unwrap();
+    assert!(!registry.agent_run_is_held(solo.run.id).unwrap());
+    assert_eq!(
+        registry.agent_run(solo.run.id).unwrap().state,
+        State::Failed
+    );
+    assert!(registry.held_agent_runs().unwrap().is_empty());
 }
 
 /// Ordinary failures, provider crashes, and Stop MUST still settle immediately

@@ -2483,8 +2483,7 @@ impl Command {
     /// than only reading its conversation.
     pub fn directs_agent(&self) -> bool {
         match self {
-            Self::ResumeAfterLogin { .. }
-            | Self::Prompt { .. }
+            Self::Prompt { .. }
             | Self::Interrupt
             | Self::StopSubagent { .. }
             | Self::Answer { .. }
@@ -2512,6 +2511,10 @@ impl Command {
             | Self::ReadTextCopy { .. }
             | Self::ListBranches
             | Self::RefreshPermissions => false,
+            // Verifying sign-in recovery repairs the conversation's account
+            // state without sending work or speaking for the person, so held
+            // agent and automation runs keep their owner and can go on.
+            Self::ResumeAfterLogin { .. } => false,
             // A side question reads the conversation without joining it, so
             // asking one takes no agent over from its owner.
             Self::SideQuestion(_) => false,

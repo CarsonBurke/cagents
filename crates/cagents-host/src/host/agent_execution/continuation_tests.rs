@@ -13015,6 +13015,10 @@ fn a_queued_agent_send_behind_sign_in_stays_held_and_resumes_once_on_login_recov
     eventually("login recovery clearing the failure", || {
         handle.failure().is_none()
     });
+    assert!(
+        !agent.registry(|registry| registry.agent_is_interactive(agent.agent).unwrap()),
+        "verifying login recovery must not take over the agent"
+    );
     let (held, unattached) = held_runs(&agent.chat.host).unwrap();
     let stopped = held[&agent.chat.chat.id].stopped_ms;
     let sure = after(stopped, RETRY);

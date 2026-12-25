@@ -126,7 +126,9 @@ A prompt sent while the agent works waits, unsent, and starts once that work
 ends, in the order things were sent. If the head run stops because the provider
 requires sign-in, hit a usage or allowance limit, or its executable could not
 start, cagents holds that run and keeps later queued prompts behind it instead
-of draining them into the same failure. `cagents agent status` says why it
+of draining them into the same failure (a brand-new agent whose initial launch
+fails with nothing else queued behind it fails immediately as before).
+`cagents agent status` says why it
 waits (including when later prompts are queued behind the held head),
 `cagents agent interrupt` withdraws waiting prompts, and the held run goes on
 by itself once sign-in, usage, or the provider executable is available again.
