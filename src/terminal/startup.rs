@@ -109,7 +109,8 @@ pub enum HostedTerminalStartError {
     /// saved, or that it can't show to be this computer's and can't replay.
     /// Trying again meets the same refusal.
     #[error(
-        "The background service can't start. An update of Cagents hadn't finished when this computer restarted, or another computer that uses the same data is still updating. Cagents can't tell which. Your chats are kept."
+        "The background service can't start. An update of Cagents hadn't finished when this computer restarted, or another computer that uses the same data is still updating. Cagents can't tell which. Your chats are kept. To start without reopening them, first make sure that no other computer that uses this data is running or updating Cagents. Then run `{} daemon abandon-upgrade --yes` in a terminal and open Cagents again.",
+        crate::upgrade::this_command()
     )]
     UpdateFromAnotherBoot,
     /// A daemon in another runtime directory serves this instance's data.

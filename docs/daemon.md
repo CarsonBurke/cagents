@@ -635,6 +635,11 @@ restart of the computer leaves behind doesn't refuse. Between two daemons of an
 update on another computer, nothing here shows that update: close cagents there
 first.
 
+Without a window, the refusal names the command that does this,
+`cagents daemon abandon-upgrade --yes`. It checks what the button checks. As for
+the button, agent programs on another computer can't be seen, so run it only
+when no other computer that uses the data folder is running or updating cagents.
+
 Cleanup reads the archives too, for the sessions they name. One that this
 version can't decode is skipped with a warning, once per daemon. While it is
 there, cleanup removes no ended conversation's receipts or ownership records,

@@ -1501,3 +1501,17 @@ fn startup_lease_release_does_not_wait_for_concurrent_pre_exec() {
         "{result:?}"
     );
 }
+
+#[test]
+fn a_refused_update_of_another_boot_says_when_and_how_to_go_on_without_it() {
+    let told = HostedTerminalStartError::UpdateFromAnotherBoot.to_string();
+    let safe = told
+        .find("no other computer that uses this data is running or updating Cagents")
+        .unwrap();
+    let command = format!(
+        "`{} daemon abandon-upgrade --yes`",
+        crate::upgrade::this_command()
+    );
+    let command = told.find(&command).unwrap();
+    assert!(safe < command, "{told}");
+}
