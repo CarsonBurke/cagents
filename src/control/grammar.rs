@@ -486,6 +486,14 @@ pub enum TopCommand {
         #[arg(help = "Detached update job ID.")]
         job_id: String,
     },
+    /// Finish an update begun by an older version, whose updater waits for the
+    /// installer that runs this.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    TakeOverUpdate {
+        #[arg(help = "Detached update job ID.")]
+        job_id: String,
+    },
     /// Finish an accepted Linux application update after the updater exits.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
