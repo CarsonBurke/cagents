@@ -1260,8 +1260,7 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
         .on
         .as_ref()
         .and_then(|on| accounts.account(provider, on))
-        && (wait.unsaid_on(wait.on.as_ref()).is_some()
-            && accounts.stops(&own, model, effort).is_none()
+        && (wait.unsaid_on(wait.on.as_ref()).is_some() && accounts.may_take(&own, model, effort)
             || wait
                 .passed(&accounts, Some(&own), model, effort)
                 .unwrap_or_else(|| here && accounts.has_room(&own, wait.stopped_ms, model, effort))

@@ -1262,6 +1262,20 @@ impl AccountSelection {
         })
     }
 
+    /// Whether nothing read of `account` says that it can't take this work,
+    /// also where that is too long ago to go by.
+    pub(in crate::host) fn may_take(
+        &self,
+        account: &Account,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> bool {
+        self.stops(account, model, reasoning_effort).is_none()
+            && self
+                .stopped_when_read(account, model, reasoning_effort)
+                .is_none()
+    }
+
     /// A read of `account`, which was signed out when it stopped a run at
     /// `stopped`, that tells whether it is signed in now. None while one was
     /// made a moment ago.

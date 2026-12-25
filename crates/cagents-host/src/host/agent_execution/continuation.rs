@@ -1733,7 +1733,7 @@ impl<'a> Attempt<'a> {
         {
             // It was just moved there, for the room that account had, which
             // nothing newer denies.
-            return accounts.stops(current, model, effort).is_none();
+            return accounts.may_take(current, model, effort);
         }
         if let Some(passed) = self.wait.passed(accounts, current, model, effort) {
             return passed;

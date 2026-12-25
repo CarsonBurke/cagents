@@ -4092,6 +4092,35 @@ fn a_prompt_refused_after_a_move_still_says_where_the_run_went() {
     );
 }
 
+/// The account it moved to ran out before it was asked there, and can't be read
+/// any more. It would only refuse the prompt before its own reset.
+#[test]
+fn a_moved_run_is_not_asked_where_an_old_reading_shows_its_account_out() {
+    if isolated("host::agent_execution::continuation::tests::a_moved_run_is_not_asked_where_an_old_reading_shows_its_account_out").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent.takes_prompts(false);
+    let run = agent.submit("USAGE_LIMIT");
+    let chat = &agent.chat;
+    chat.failed_once();
+    chat.read_long_ago(now() + 15 * 3_600_000);
+    let read = now() - 8 * 3_600_000;
+    chat.accounts
+        .reported(&chat.accounts.other, UsageStatus::Limited, 1.0, 0.0, read);
+    agent.takes_prompts(true);
+    chat.look_now();
+    chat.settled();
+    let wait = chat.wait().unwrap();
+    assert!(
+        wait.unsaid_on(Some(&chat.accounts.other.id())).is_some(),
+        "{wait:?}"
+    );
+    assert!(wait.until_ms().is_some_and(|until| until > now()));
+    assert!(agent.is_held(run));
+    assert_eq!(chat.prompts().len(), 2);
+}
+
 /// A daemon that ends between the move and the prompt leaves the next one to say
 /// where the run went on and why.
 #[test]
