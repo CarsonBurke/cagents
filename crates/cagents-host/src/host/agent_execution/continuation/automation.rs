@@ -479,9 +479,12 @@ impl Continuations {
             cause: held.cause,
             again_ms: held.again_ms,
         });
-        with_registry(host, |registry| registry.follow_limit_stop(wait))?;
         let turn = Turn::of(host, chat).filter(|_| runs);
-        self.state().waits.insert(lineage, Followed::at(turn));
+        with_registry(host, |registry| {
+            registry.follow_limit_stop(wait)?;
+            self.state().waits.insert(lineage, Followed::at(turn));
+            Ok(())
+        })?;
         Ok(None)
     }
 
