@@ -2904,6 +2904,11 @@ fn a_delete_pressed_during_the_check_stops_at_anything_to_show() {
         ),
     ] {
         let (mut app, _directory, project, [first, _]) = two_worktrees();
+        list_pull_request_into(
+            &mut app,
+            "main",
+            crate::sidebar::WorktreePullRequestState::Open,
+        );
         let check = press_delete_early(&mut app, project, first.id);
         let opened = app.project_ui.dialog.as_ref().unwrap().opened;
         let task = answer_to(&mut app, first.id, check, answer.clone());
@@ -5272,6 +5277,7 @@ fn a_confirmation_waits_for_the_review_and_carries_it() {
 /// confirmed goes with the deletion.
 #[test]
 fn a_merged_branch_goes_with_its_worktree_unless_unticked() {
+    use crate::sidebar::WorktreePullRequestState as State;
     use crate::worktree_content::Verdict;
     let repository = PathBuf::from("/repo/.git");
     let primary =
@@ -5292,26 +5298,20 @@ fn a_merged_branch_goes_with_its_worktree_unless_unticked() {
     };
     inspection.verdict = Verdict::Landed;
     let merged = Answer::Reviewed(Arc::new(merged));
-    // A branch that an open pull request merges into isn't ticked either.
-    for (untick, base, deletes) in [
-        (false, "main", true),
-        (true, "main", false),
-        (false, "feature", false),
+    // Nor is a branch ticked that pull requests merge into, though none is
+    // open now, or one nobody can say that of before the list is read.
+    for (untick, listed, deletes) in [
+        (false, Some(("main", State::Open)), true),
+        (true, Some(("main", State::Open)), false),
+        (false, Some(("feature", State::Open)), false),
+        (false, Some(("feature", State::Merged)), false),
+        (false, Some(("feature", State::Closed)), true),
+        (false, None, false),
     ] {
         let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
-        let mut open = crate::sidebar::SidebarPullRequest::new(
-            project,
-            13,
-            "Part two".into(),
-            "https://github.com/example/repo/pull/13".parse().unwrap(),
-            "feature-part-two".into(),
-            None,
-            false,
-            crate::sidebar::CheckStatus::Unknown,
-        );
-        open.base_ref = base.into();
-        open.state = Some(crate::sidebar::WorktreePullRequestState::Open);
-        app.sidebar_model.projects[0].pull_requests = vec![open];
+        if let Some((base, state)) = listed {
+            list_pull_request_into(&mut app, base, state);
+        }
         // As after every reload, until GitHub answers again.
         app.sidebar_model.projects[0].revoke_github();
         drop(app.handle_project_action(Action::Command {
@@ -5364,6 +5364,11 @@ fn a_branch_choice_is_about_that_branch() {
     };
     for (merged, other) in [(Some(12), None), (None, Some(12))] {
         let (mut app, _directory, project, [first, _]) = two_worktrees();
+        list_pull_request_into(
+            &mut app,
+            "main",
+            crate::sidebar::WorktreePullRequestState::Open,
+        );
         drop(app.handle_project_action(Action::Command {
             project_id: project,
             worktree_id: Some(first.id),
@@ -5549,6 +5554,28 @@ fn enter_keeps_a_group_that_loses_something(
             "{said}"
         );
     }
+}
+
+/// Gives the only project a list read from GitHub, of one pull request.
+fn list_pull_request_into(
+    app: &mut Cagents,
+    base: &str,
+    state: crate::sidebar::WorktreePullRequestState,
+) {
+    let project = &mut app.sidebar_model.projects[0];
+    let mut listed = crate::sidebar::SidebarPullRequest::new(
+        project.id,
+        13,
+        "Part two".into(),
+        "https://github.com/example/repo/pull/13".parse().unwrap(),
+        "feature-part-two".into(),
+        None,
+        false,
+        crate::sidebar::CheckStatus::Unknown,
+    );
+    listed.base_ref = base.into();
+    listed.state = Some(state);
+    project.pull_requests = vec![listed];
 }
 
 fn two_worktrees() -> (Cagents, tempfile::TempDir, ProjectId, [SidebarWorktree; 2]) {

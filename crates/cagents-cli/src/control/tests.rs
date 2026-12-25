@@ -2264,6 +2264,11 @@ fn project_and_channel_open_name_a_separate_git_directory_from_its_checkout() {
 
     let mut model = model_with_channels(&metadata, &[]);
     model.projects[0].name = name;
+    // The key says nothing of the folder, but it was opened just now.
+    assert_eq!(
+        project_line(&model.projects[0]),
+        format!("{}\tprimary", primary.display())
+    );
     let ResolvedChannel::Spawn {
         repository, name, ..
     } = (ChannelCommand::Spawn {
