@@ -3,7 +3,7 @@
 //! RunId rather than consulting whichever turn happens to be current.
 use super::{
     control_gate::OwnedShared,
-    model::{ClaimCas, Forgone, Led, PreLaunchClaim, Registry, Sandbox, Selection},
+    model::{ClaimCas, Forgone, Led, PreLaunchClaim, PromptAtRisk, Registry, Sandbox, Selection},
     state::{ClientId, HostState, SharedHost},
     torture_fault,
     unfinished::Who,
@@ -3432,19 +3432,22 @@ fn lost_its_prompt(
     let at_risk = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .agent_run_prompt_at_risk(run)
+        .agent_run_prompt_at_risk(run, now())
         .map_err(failed)?;
-    let Some(key) = at_risk else {
+    let Some(PromptAtRisk { key, went_down }) = at_risk else {
         return Ok(false);
     };
     let chat = named_chat(registry, chat).map_err(failed)?;
     // Read outside the registry, as a long conversation takes a while.
-    Ok(
-        !transcript::has_prompt(host, &chat, &key).unwrap_or_else(|error| {
+    Ok(match transcript::has_prompt(host, &chat, &key) {
+        Ok(Some(has)) => !has,
+        // Then only a computer that is known to have gone down can have lost it.
+        Ok(None) => went_down,
+        Err(error) => {
             tracing::warn!(%run, %error, "cannot tell whether a conversation still has its prompt");
-            false
-        }),
-    )
+            true
+        }
+    })
 }
 
 /// The prompt of a run an agent session gave an agent it started, framed

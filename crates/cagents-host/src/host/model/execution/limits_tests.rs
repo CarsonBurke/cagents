@@ -1242,7 +1242,7 @@ fn only_a_power_cut_puts_the_prompt_of_a_run_at_risk() {
         registry
             .report_agent_run(run, revision, Update::Started { provider_key }, at)
             .unwrap();
-        assert_eq!(registry.agent_run_prompt_at_risk(run).unwrap(), None);
+        assert_eq!(registry.agent_run_prompt_at_risk(run, at).unwrap(), None);
     };
     for between in ["nothing", "limit", "update", "kill"] {
         let (mut registry, _directory, spawn) = fixture();
@@ -1260,25 +1260,85 @@ fn only_a_power_cut_puts_the_prompt_of_a_run_at_risk() {
             _ => {}
         }
         if between != "nothing" {
-            assert_eq!(registry.agent_run_prompt_at_risk(run).unwrap(), None);
+            assert_eq!(registry.agent_run_prompt_at_risk(run, 6).unwrap(), None);
             began(&mut registry, run, "asked to go on", 6);
         }
         registry.lose_power(10).unwrap();
-        let at_risk = registry.agent_run_prompt_at_risk(run).unwrap();
-        assert_eq!(at_risk, first, "{between}");
+        let at_risk = registry.agent_run_prompt_at_risk(run, 10).unwrap();
+        let at_risk = at_risk.filter(|at_risk| at_risk.went_down);
+        assert_eq!(at_risk.map(|at_risk| at_risk.key), first, "{between}");
 
         // It was gone, so the next turn has it.
         registry.ask_agent_run_again(run).unwrap();
         began(&mut registry, run, "asked again", 11);
         registry.interrupt_unproven_agent_runs(12).unwrap();
         assert_eq!(
-            registry.agent_run_prompt_at_risk(run).unwrap(),
+            registry.agent_run_prompt_at_risk(run, 12).unwrap(),
             None,
             "a process that is killed has written out what it was asked"
         );
         began(&mut registry, run, "asked to go on again", 13);
         let left = left(&registry.db, run).unwrap().unwrap();
         assert_eq!(left.prompt_key.as_deref(), Some("asked again"));
+    }
+}
+
+/// The power can fail before a run goes on from what stopped it, as in the
+/// middle of an update. Nothing marks the run then, but the computer started
+/// since. A shutdown writes out what the provider saved first.
+#[test]
+fn a_power_cut_before_a_run_goes_on_puts_its_prompt_at_risk() {
+    // This computer started long after the runs here were stopped.
+    let now = crate::chat::now_ms().unwrap();
+    for (stop, risk) in [
+        ("kill", true),
+        ("kill, twice", true),
+        ("update", true),
+        ("update that heard nothing", true),
+        ("shutdown", false),
+        ("shutdown, then kill", false),
+        ("limit", false),
+    ] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        let key = registry.agent_run(run).unwrap().provider_key.unwrap();
+        match stop {
+            "update" => update(&mut registry, run, 5, Some(said("Half.", 1, 1))),
+            "update that heard nothing" => update(&mut registry, run, 5, None),
+            "limit" => {
+                report(&mut registry, run, State::Failed, limited(), 5);
+                let chat = chat(&registry, run);
+                assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+            }
+            "shutdown" | "shutdown, then kill" => {
+                assert_eq!(registry.cut_off_agent_runs(5, |_| false).unwrap(), 1);
+            }
+            _ => registry.interrupt_unproven_agent_runs(5).unwrap(),
+        }
+        if stop.starts_with("kill") {
+            // What it said until then is read before it goes on.
+            assert!(
+                registry
+                    .count_cut_turn(run, &key, said("Half.", 1, 1))
+                    .unwrap()
+            );
+        }
+        // The daemon that was to have it go on is killed first, after the
+        // computer started.
+        if stop.contains(',') {
+            assert!(claim(&mut registry, run, now));
+            registry.interrupt_unproven_agent_runs(now).unwrap();
+        }
+        assert_eq!(registry.agent_run_prompt_at_risk(run, 6).unwrap(), None);
+        let at_risk = PromptAtRisk {
+            key,
+            went_down: false,
+        };
+        assert_eq!(
+            registry.agent_run_prompt_at_risk(run, now).unwrap(),
+            risk.then_some(at_risk),
+            "{stop}"
+        );
     }
 }
 

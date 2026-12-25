@@ -9,7 +9,7 @@ pub(super) mod saved_conversation;
 pub(in crate::host) use admission::Selection;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
-pub(in crate::host) use limits::{Cause, CutRun, HeldRun};
+pub(in crate::host) use limits::{Cause, CutRun, HeldRun, PromptAtRisk};
 
 use super::super::chat::{CodexListenerRoots, replays};
 use super::{
@@ -5763,14 +5763,18 @@ impl Registry {
             )?;
             return Ok(());
         }
-        let went_down = limits::went_down(&self.db, run, now_ms)?;
-        if suspension.is_none() && self.cut_off_agent_run(run, went_down, now_ms)? {
+        let lost = if limits::went_down(&self.db, run, now_ms)? {
+            limits::Lost::WentDown
+        } else {
+            limits::Lost::Process
+        };
+        if suspension.is_none() && self.cut_off_agent_run(run, lost, now_ms)? {
             return Ok(());
         }
         let (state, diagnostic) = if let Some(suspension) = suspension {
             (State::Cancelled, suspension.unconfirmed().to_owned())
         } else {
-            let over = limits::cut_and_over(&self.db, run, went_down, now_ms)?;
+            let over = limits::cut_and_over(&self.db, run, lost, now_ms)?;
             (
                 State::Interrupted,
                 over.unwrap_or_else(|| unproven.to_owned()),
@@ -5795,14 +5799,14 @@ impl Registry {
     fn cut_off_agent_run(
         &mut self,
         run: &Run,
-        went_down: bool,
+        lost: limits::Lost,
         now_ms: u64,
     ) -> Result<bool, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let goes_on = limits::cut_off(&tx, run, went_down, now_ms)?.is_some();
+        let goes_on = limits::cut_off(&tx, run, lost, now_ms)?.is_some();
         tx.commit().map_err(|error| error.to_string())?;
         Ok(goes_on)
     }
