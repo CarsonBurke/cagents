@@ -17,6 +17,7 @@ use std::{rc::Rc, sync::Weak};
 
 mod attachments;
 mod chats;
+mod editors;
 mod typed;
 
 /// Every facet this version keeps up to date. A facet that isn't listed is
@@ -30,6 +31,7 @@ const FACETS: &[&str] = &[
     chats::KEPT_ASIDE,
     typed::UNSENT,
     typed::UNSENT_ASIDE,
+    editors::PLACE,
 ];
 
 /// Those of them that hold what a person typed and hasn't sent.
@@ -68,6 +70,8 @@ pub(super) struct State {
     attachments: attachments::Attachments,
     chats: chats::Chats,
     typed: typed::Typed,
+    /// Where the editors were when that was last handed over.
+    editor_places: HashMap<CardId, crate::model::RepositoryNavigation>,
 }
 
 impl State {
@@ -171,6 +175,7 @@ impl Cagents {
         self.carry_chats();
         self.carry_attachments();
         self.carry_typed();
+        self.carry_editor_places();
         store.release();
     }
 }

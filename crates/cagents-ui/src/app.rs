@@ -1100,6 +1100,7 @@ impl Cagents {
             let workspace = &mut bootstrap.workspace;
             carried = carried_state::State::open(&session.operation_store(), workspace.id);
             carried.put_back_typed(workspace);
+            carried.put_back_editor_places(workspace);
             let unrestored = (bootstrap.restore_warnings.iter())
                 .map(|warning| warning.card)
                 .collect();
