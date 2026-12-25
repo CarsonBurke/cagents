@@ -893,7 +893,7 @@ fn long_conversation() -> Fixture {
         0 => {
             json!({"type":"user","message":{"role":"user","content":"Speed up the opening of long chats"}})
         }
-        1 => json!({"type":"assistant","message":{"role":"assistant","content":[
+        1 => json!({"type":"assistant","message":{"id":"message-1","role":"assistant","content":[
             {"type":"tool_use","id":"todo","name":"TodoWrite","input":{"todos":[
                 {"content":"Land the fix","status":"in_progress"}
             ]}}
@@ -906,14 +906,16 @@ fn long_conversation() -> Fixture {
         600 => agent("late"),
         601 => reviewed("late", "a0000000000000002"),
         // Every page has a call whose result follows it.
-        i if i % 10 == 5 => json!({"type":"assistant","message":{"role":"assistant","content":[
-            {"type":"tool_use","id":format!("call-{i}"),"name":"Bash","input":{"command":format!("make {i}")}}
-        ]}}),
+        i if i % 10 == 5 => {
+            json!({"type":"assistant","message":{"id":format!("message-{i}"),"role":"assistant","content":[
+                {"type":"tool_use","id":format!("call-{i}"),"name":"Bash","input":{"command":format!("make {i}")}}
+            ]}})
+        }
         i if i % 10 == 6 => json!({"type":"user","message":{"role":"user","content":[
             {"type":"tool_result","tool_use_id":format!("call-{}", i - 1),"content":format!("Built {i}")}
         ]}}),
         i => {
-            json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":format!("Work {i}")}]}})
+            json!({"type":"assistant","message":{"id":format!("message-{i}"),"role":"assistant","content":[{"type":"text","text":format!("Work {i}")}]}})
         }
     })
 }
