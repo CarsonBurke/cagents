@@ -3241,32 +3241,49 @@ impl HistoryEstimate {
 /// second half of a sentence in a monospaced block as though it were an
 /// argv. Where the description carries no boundary at all, the whole of it
 /// is prose: a payload set as a paragraph is untidy, where a sentence set as
-/// a command is a lie about what the provider said.
+/// a command is a lie about what the provider said. A description with a
+/// fence that [`fenced`] doesn't split at is all prose too, whatever blank
+/// lines it has, since they may be inside the fence.
+///
+/// The phone splits at a fence by the same rule (`DescriptionParts` in its
+/// `Decision.kt`).
 fn question_and_context(description: &str) -> (&str, &str) {
     let text = description.trim();
-    fenced(text)
-        .or_else(|| paragraphed(text))
-        .unwrap_or((text, ""))
+    match opening_fence(text) {
+        Some(start) => fenced(text, start),
+        None => paragraphed(text),
+    }
+    .unwrap_or((text, ""))
 }
 
-/// The question and material either side of the first fenced block.
+const FENCE: &str = "```";
+
+/// Where the first fence of `text` is, if it opens a line. Three backticks
+/// inside a sentence are being talked about rather than fencing anything.
+fn opening_fence(text: &str) -> Option<usize> {
+    text.find(FENCE)
+        .filter(|&start| start == 0 || text[..start].ends_with('\n'))
+}
+
+/// The question and material either side of the fence at `start`.
 ///
 /// A fence is the provider saying in so many words that what follows is not
 /// prose, so it is the boundary to prefer where there is one.
-fn fenced(text: &str) -> Option<(&str, &str)> {
-    const FENCE: &str = "```";
-    let start = text.find(FENCE)?;
-    // Only a fence that opens a line opens a block. Three backticks inside a
-    // sentence are being talked about rather than fencing anything.
-    if start != 0 && !text[..start].ends_with('\n') {
+fn fenced(text: &str, start: usize) -> Option<(&str, &str)> {
+    /// What cagents writes after a fence. Any other word is part of the
+    /// text, as in "```rm".
+    const LANGUAGES: [&str; 4] = ["", "sh", "text", "diff"];
+    let (language, body) = text[start + FENCE.len()..].split_once('\n')?;
+    let language = language.trim();
+    if !LANGUAGES
+        .iter()
+        .any(|known| language.eq_ignore_ascii_case(known))
+    {
         return None;
     }
-    // The rest of the opening fence names a language, which is markup rather
-    // than material, so the block starts at the line after it.
-    let (_, body) = text[start + FENCE.len()..].split_once('\n')?;
     let body = body.trim_end();
-    let body = body.strip_suffix(FENCE).unwrap_or(body);
-    Some((text[..start].trim_end(), body.trim()))
+    let body = body.strip_suffix(FENCE).unwrap_or(body).trim();
+    (!body.is_empty()).then(|| (text[..start].trim_end(), body))
 }
 
 /// The question and material either side of the first blank line.

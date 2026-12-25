@@ -13011,6 +13011,83 @@ fn a_question_is_split_only_where_the_provider_drew_a_boundary() {
     );
 }
 
+/// What a request in the conversation shows of `description`, above its
+/// answers.
+fn request_texts(description: &str) -> Vec<String> {
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_working(&mut runtime, &handle, |snapshot| {
+        snapshot.requests = vec![chat::Request {
+            kind: chat::RequestKind::Consent,
+            id: "asked".into(),
+            title: "A server asks".into(),
+            description: description.into(),
+            fields: vec![],
+            actions: vec![choice("accept"), choice("decline")],
+            subject: None,
+        }];
+    });
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = runtime.requests_view(true, 960.0, 900.0, None);
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        TextsAndProse::default(),
+    )
+    .0
+}
+
+/// Only a language cagents writes is markup. Whatever else a fence's line
+/// says, and a fence around nothing, is shown as it was sent.
+#[test]
+fn a_request_shows_its_text_whole() {
+    for description in [
+        "Continue?\n```production\nok\n```",
+        "Continue?\n```sh then restart\nok\n```",
+        "Continue?\n```text production\n```",
+        "Continue?\n```sh\n```",
+        "Continue?\n```\n  \n```",
+        "Continue?\n```production\nok",
+        "Continue?\n```production\nok\n```\nThen:\n```sh\nls\n```",
+        "Continue?\n\n```production\nfirst\n\nsecond\n```",
+        "```production\nok\n```",
+    ] {
+        let shown = request_texts(description);
+        assert!(
+            shown.iter().any(|text| text == description),
+            "{description:?}: {shown:?}"
+        );
+    }
+}
+
+/// A block whose fence names a language cagents writes, or none, is set
+/// apart without its fence, and holds everything down to the last one.
+#[test]
+fn a_request_sets_its_fenced_block_apart() {
+    for (description, block) in [
+        ("Continue?\n\n```sh\nls -a\n```", "ls -a"),
+        ("Continue?\n```diff\n-old\n+new\n```", "-old\n+new"),
+        ("Continue?\n```text\nname: a\n```", "name: a"),
+        ("Continue?\n``` SH \r\nls -a\n```", "ls -a"),
+        ("Continue?\n```\nls -a\n```", "ls -a"),
+        ("Continue?\n```sh\nls -a", "ls -a"),
+        (
+            "Continue?\n```sh\nls\n```\nThen:\n```production\nrm a\n```",
+            "ls\n```\nThen:\n```production\nrm a",
+        ),
+    ] {
+        let shown = request_texts(description);
+        for part in ["Continue?", block] {
+            assert!(
+                shown.iter().any(|text| text == part),
+                "{description:?}: {shown:?}"
+            );
+        }
+    }
+}
+
 fn choice(id: &str) -> chat::Choice {
     chat::Choice {
         id: id.into(),
