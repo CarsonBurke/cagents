@@ -5349,6 +5349,45 @@ pub fn discard_confirmation_dialog(
     )
 }
 
+/// What aborting `kind` does to the files of the checkout that `source` shows,
+/// and how many are changed in it.
+pub(super) fn abort_consequences(
+    kind: OperationKind,
+    source: Option<&SourceControlModel>,
+) -> String {
+    let noun = kind.noun();
+    let mut text = format!("The {noun} ends unfinished, and any conflicts you resolved are lost. ");
+    if kind == OperationKind::Rebase {
+        text.push_str("Commits made since it stopped leave the branch. ");
+    }
+    text.push_str("Changes to other files are kept, or saved elsewhere where they can't stay.");
+    let paths = |areas: &[ChangeArea]| {
+        source
+            .into_iter()
+            .flat_map(|source| &source.groups)
+            .filter(|group| areas.contains(&group.area))
+            .flat_map(|group| group.rows().iter().map(|row| &row.entry.path))
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    // Aborting leaves untracked files alone.
+    let changed = paths(&[
+        ChangeArea::Conflict,
+        ChangeArea::Staged,
+        ChangeArea::Unstaged,
+    ]);
+    if changed > 0 {
+        let files = super::source_control::file_count(changed);
+        text.push_str(&format!(" Changed now: {files}"));
+        let conflicts = paths(&[ChangeArea::Conflict]);
+        if conflicts > 0 {
+            text.push_str(&format!(" ({conflicts} in conflict)"));
+        }
+        text.push('.');
+    }
+    text
+}
+
 /// The confirmation the application mounts before a [`GitConfirmation`] runs,
 /// on the same terms as [`discard_confirmation_dialog`].
 pub fn git_confirmation_dialog<'a>(
@@ -5400,9 +5439,9 @@ pub fn git_confirmation_dialog<'a>(
             let noun = kind.noun();
             (
                 format!("Abort the {noun} in {worktree}?"),
-                format!(
-                    "The {noun} ends unfinished, and any conflicts you resolved are \
-                     lost. Your other changes are kept."
+                abort_consequences(
+                    *kind,
+                    source.filter(|source| source.key.canonical_path == key.canonical_path),
                 ),
                 "There is no undo for this.",
                 "Abort",

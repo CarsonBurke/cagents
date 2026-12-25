@@ -1,94 +1,128 @@
 //! Keeps a person's own changes through the abort of a stopped operation.
 //!
-//! Aborting resets every file that is staged, and in a rebase every tracked
-//! file, whether or not the operation had anything to do with it. What the
-//! operation itself left is on record as `AUTO_MERGE`, so what differs from
-//! that, apart from the conflicts, was changed since or was there before.
+//! Git decides whether it aborts, exactly as it would without this: nothing is
+//! changed first, so whatever Git refuses to overwrite still stops it. What it
+//! would overwrite or delete without a word is copied beforehand, byte for
+//! byte as it is on disk, because what Git stores of a file can lack what a
+//! filter leaves out. The copies are in the repository's own Git directory and
+//! outlive a crash.
 //!
-//! All of it goes into a snapshot first. The changes are then taken out of the
-//! index, where Git leaves alone what it doesn't have to put back, and are
-//! staged again afterwards. A rebase overwrites the files too, so those are
-//! copied, bytes and all, rather than read back through Git's filters. The
-//! snapshot stays only where something couldn't be put back.
+//! Afterwards a change goes back where the operation had left the file as it
+//! is again now, which is a change to a file it had nothing to do with. Any
+//! other stays among the copies, and the outcome says where.
 
-use crate::replaced_folders::{begun_at, leaves_files};
-use crate::stash::LISTING_LIMIT;
+use crate::{
+    replaced_folders::{begun_at, leaves_files},
+    stash::LISTING_LIMIT,
+};
 use cagents::{
     process::{CommandSpec, DEFAULT_STDERR_LIMIT},
     repository::{
         CancellationToken, MutationFailure, MutationOutcome, MutationScope, OperationKind,
         ProcessExecutor, RepoPath, RepositoryError, RepositoryService, ValidationError,
     },
-    worktree_content::Snapshot,
-    worktree_snapshot::Contents,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs, io,
-    os::unix::{ffi::OsStrExt as _, fs::symlink},
+    os::unix::{
+        ffi::OsStrExt as _,
+        fs::{MetadataExt as _, PermissionsExt as _, symlink},
+    },
     path::{Path, PathBuf},
 };
 
-/// Inspections of a worktree remove a folder of this name that a crash left
-/// behind. It is in the repository, so that copies can be renamed into place.
-const SCRATCH_PREFIX: &str = "cagents-content-";
+/// In the repository's Git directory, a folder for each abort that has copies.
+const KEPT: &str = "cagents-kept";
+/// In such a folder, the files as they were on disk and as they were staged.
+const FILES: &str = "files";
+const STAGED: &str = "staged";
+/// In such a folder until the abort has ended, naming its checkout. The abort
+/// holds a lock on it, so one that nobody holds is of an abort cut short.
+const UNFINISHED: &str = "unfinished";
 
 /// How many files a notice names.
 const NAMED: usize = 5;
 
-const SUBMODULE: &str = "160000";
+/// How many paths one Git command is given.
+const BATCH: usize = 256;
 
-/// What a tree has at a path, as Git's raw format says it.
+/// What the index or a tree has at a path, as Git's raw format says it.
+/// `None` where it has nothing.
+type Entry = Option<Object>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Entry {
+struct Object {
     mode: String,
     oid: String,
 }
 
-impl Entry {
-    fn exists(&self) -> bool {
-        self.mode != "000000"
+impl Object {
+    fn is_submodule(&self) -> bool {
+        self.mode == "160000"
     }
 }
 
-/// One path that somebody changed.
+fn entry(mode: &str, oid: &str) -> Entry {
+    (mode != "000000").then(|| Object {
+        mode: mode.into(),
+        oid: oid.into(),
+    })
+}
+
+/// What was on disk at a path.
+enum OnDisk {
+    /// A copy, and how the file looked just before it was made.
+    Copied(Looks),
+    /// Nothing, where the operation had left a file.
+    Deleted,
+    /// Nothing worth keeping: as the operation left it, or a submodule, whose
+    /// folder Git leaves alone.
+    Unchanged,
+}
+
+/// Tells whether a file was written to since.
+#[derive(PartialEq, Eq)]
+struct Looks {
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Looks {
+    fn of(file: &Path) -> io::Result<Self> {
+        let found = file.symlink_metadata()?;
+        Ok(Self {
+            inode: found.ino(),
+            size: found.size(),
+            modified: (found.mtime(), found.mtime_nsec()),
+            changed: (found.ctime(), found.ctime_nsec()),
+        })
+    }
+}
+
+/// A path where somebody's change would be taken away.
 struct Edit {
-    /// As the operation left it.
-    left: Entry,
+    on_disk: OnDisk,
     staged: Entry,
-    work: Entry,
-    /// As it is once aborted.
-    target: Entry,
-    /// Where the file is copied to, if aborting would overwrite it.
-    copy: Option<PathBuf>,
-}
-
-impl Edit {
-    /// Whether the change can go on top of what aborting puts back, as the
-    /// operation didn't touch the file.
-    fn returns(&self) -> bool {
-        self.left == self.target
-    }
-
-    /// Whether aborting takes away something that only this change has.
-    fn holds_content(&self) -> bool {
-        self.work.exists() && self.work != self.target
-            || self.staged.exists() && self.staged != self.left && self.staged != self.target
-    }
+    /// As the operation left it, if that is known.
+    left: Option<Entry>,
+    /// Whether the file is outside a sparse checkout. Staging it again would
+    /// make it look deleted.
+    sparse: bool,
 }
 
 pub(crate) struct KeptEdits<'a, E> {
     repository: &'a RepositoryService<E>,
     worktree: &'a Path,
     operation: OperationKind,
-    snapshot: Snapshot,
     edits: BTreeMap<RepoPath, Edit>,
-    /// The tree the operation left, if it is on record. Without it, its own
-    /// changes are among the edits.
-    left: Option<String>,
+    /// How long the names of this repository's objects are.
+    digits: usize,
     /// Holds the copies.
-    _scratch: tempfile::TempDir,
+    folder: tempfile::TempDir,
 }
 
 fn io_error(error: impl ToString) -> RepositoryError {
@@ -100,70 +134,103 @@ fn line(output: &[u8]) -> String {
 }
 
 /// The entries on both sides in what Git's raw `-z` format lists:
-/// ":<mode> <mode> <oid> <oid> <status>", then the path.
-fn changes(listed: &[u8]) -> impl Iterator<Item = (RepoPath, Entry, Entry)> {
+/// ":<mode> <mode> <oid> <oid> <status>", then the path. Those in conflict
+/// have none.
+fn changes(listed: &[u8]) -> BTreeMap<RepoPath, (Entry, Entry)> {
     let mut fields = listed.split(|byte| *byte == 0);
-    std::iter::from_fn(move || Some((fields.next()?, fields.next()?))).filter_map(
-        |(change, path)| {
+    std::iter::from_fn(move || Some((fields.next()?, fields.next()?)))
+        .filter_map(|(change, path)| {
             let change = std::str::from_utf8(change.strip_prefix(b":")?).ok()?;
-            let mut words = change.split(' ').map(str::to_owned);
+            let mut words = change.split(' ');
             let (from, to) = (words.next()?, words.next()?);
             let (old, new) = (words.next()?, words.next()?);
-            Some((
-                RepoPath::from_bytes(path).ok()?,
-                Entry {
-                    mode: from,
-                    oid: old,
-                },
-                Entry { mode: to, oid: new },
-            ))
-        },
-    )
+            if words.next()? == "U" {
+                return None;
+            }
+            let path = RepoPath::from_bytes(path).ok()?;
+            Some((path, (entry(from, old), entry(to, new))))
+        })
+        .collect()
 }
 
-/// The paths in what `ls-files` lists with a tab before each.
-fn paths_after_tab(listed: &[u8]) -> impl Iterator<Item = (&[u8], RepoPath)> {
+/// The words and the path of each entry that `ls-files` lists.
+fn listed_files(listed: &[u8]) -> impl Iterator<Item = (Vec<&str>, RepoPath)> {
     listed.split(|byte| *byte == 0).filter_map(|entry| {
         let tab = entry.iter().position(|byte| *byte == b'\t')?;
-        Some((&entry[..tab], RepoPath::from_bytes(&entry[tab + 1..]).ok()?))
+        let words = std::str::from_utf8(&entry[..tab]).ok()?;
+        let path = RepoPath::from_bytes(&entry[tab + 1..]).ok()?;
+        Some((words.split(' ').collect(), path))
     })
 }
 
 /// What `update-index -z --index-info` reads. A file can only take a folder's
 /// place, or the reverse, once what was there has gone.
-fn index_info<'e>(entries: impl Iterator<Item = (&'e RepoPath, &'e Entry)>) -> Vec<u8> {
-    let (added, removed): (Vec<_>, Vec<_>) = entries.partition(|(_, entry)| entry.exists());
-    removed
-        .into_iter()
-        .chain(added)
-        .fold(Vec::new(), |mut input, (path, entry)| {
-            input.extend_from_slice(format!("{} {}\t", entry.mode, entry.oid).as_bytes());
-            input.extend_from_slice(path.as_bytes());
-            input.push(0);
-            input
-        })
+fn index_info(entries: &[(&RepoPath, &Entry)], digits: usize) -> Vec<u8> {
+    let (added, removed): (Vec<_>, Vec<_>) = entries.iter().partition(|(_, entry)| entry.is_some());
+    let mut input = Vec::new();
+    for (path, entry) in removed.into_iter().chain(added) {
+        match entry {
+            Some(object) => {
+                input.extend_from_slice(format!("{} {}\t", object.mode, object.oid).as_bytes());
+            }
+            // The format wants an object here too, of the length it has.
+            None => input.extend_from_slice(format!("0 {:0<digits$}\t", 0).as_bytes()),
+        }
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    input
 }
 
-/// The paths where something is staged, rather than only taken away.
-fn with_content<'e>(staged: &[(&'e RepoPath, &'e Edit)]) -> Vec<&'e RepoPath> {
-    staged
-        .iter()
-        .filter(|(_, edit)| edit.staged.exists())
-        .map(|(path, _)| *path)
-        .collect()
+/// Nothing is there, or something that isn't a folder is in the way.
+fn is_missing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
-/// Copies the index with its modification time, by which Git knows which files
-/// it has to read again. A newer one would make it trust their times.
-fn copy_index(index: &Path, copy: &Path) -> io::Result<()> {
-    let mut original = fs::File::open(index)?;
-    let modified = original.metadata()?.modified()?;
-    let mut copy = fs::File::create(copy)?;
-    io::copy(&mut original, &mut copy)?;
-    copy.set_modified(modified)
+/// The files that would have to go for a file to be written at `path`: the one
+/// there, one that has the place of a folder above it, or all in a folder that
+/// has its place.
+fn occupants(worktree: &Path, path: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut above = path.ancestors().skip(1).collect::<Vec<_>>();
+    // The checkout itself.
+    above.pop();
+    for folder in above.into_iter().rev() {
+        match worktree.join(folder).symlink_metadata() {
+            Ok(found) if found.is_dir() => {}
+            Ok(_) => return Ok(vec![folder.to_owned()]),
+            Err(error) if is_missing(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        }
+    }
+    match worktree.join(path).symlink_metadata() {
+        Ok(found) if found.is_dir() => {}
+        Ok(_) => return Ok(vec![path.to_owned()]),
+        Err(error) if is_missing(&error) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    }
+    let mut files = Vec::new();
+    let mut folders = vec![path.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for found in worktree.join(&folder).read_dir()? {
+            let found = found?;
+            let path = folder.join(found.file_name());
+            if found.file_type()?.is_dir() {
+                folders.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
 }
 
 fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    if let Some(folder) = to.parent() {
+        fs::create_dir_all(folder)?;
+    }
     if from.symlink_metadata()?.is_symlink() {
         symlink(fs::read_link(from)?, to)
     } else {
@@ -172,120 +239,17 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn same_file(one: &Path, other: &Path) -> io::Result<bool> {
-    use std::os::unix::fs::PermissionsExt as _;
     let (first, second) = (one.symlink_metadata()?, other.symlink_metadata()?);
     if first.is_symlink() && second.is_symlink() {
         return Ok(fs::read_link(one)? == fs::read_link(other)?);
     }
+    // Git keeps no other permission than this one.
+    let executable = |file: &fs::Metadata| file.permissions().mode() & 0o100 != 0;
     Ok(first.is_file()
         && second.is_file()
         && first.len() == second.len()
-        && first.permissions().mode() == second.permissions().mode()
+        && executable(&first) == executable(&second)
         && fs::read(one)? == fs::read(other)?)
-}
-
-/// Moves `copy` to `place`, whatever file is there.
-fn put_in_place(copy: &Path, place: &Path) -> io::Result<()> {
-    if let Some(folder) = place.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    match fs::rename(copy, place) {
-        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-            // Through a link, the copy would land in what it leads to.
-            match fs::remove_file(place) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => copy_file(copy, place),
-            }
-        }
-        renamed => renamed,
-    }
-}
-
-/// The trees a snapshot is made of, read through a copy of the index.
-struct Trees<'a, E> {
-    repository: &'a RepositoryService<E>,
-    worktree: &'a Path,
-    index: PathBuf,
-    cancellation: &'a CancellationToken,
-}
-
-impl<E: ProcessExecutor> Trees<'_, E> {
-    fn run(&self, arguments: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8>, RepositoryError> {
-        let mut command = self
-            .repository
-            .git_mutation(
-                self.worktree,
-                ["-c", "core.splitIndex=false"]
-                    .iter()
-                    .chain(arguments)
-                    .copied(),
-            )
-            .env("GIT_INDEX_FILE", self.index.as_os_str())
-            .output_limits(LISTING_LIMIT, DEFAULT_STDERR_LIMIT);
-        if let Some(input) = input {
-            command = command.stdin(input);
-        }
-        Ok(self
-            .repository
-            .run_checked(&command, self.cancellation)?
-            .stdout)
-    }
-
-    /// Settles each conflict on this side's version. Git can't write a tree
-    /// otherwise, nor add a submodule in conflict that isn't checked out.
-    fn settle(&self, unmerged: &[u8]) -> Result<(), RepositoryError> {
-        let mut entries = BTreeMap::new();
-        for (entry, path) in paths_after_tab(unmerged) {
-            let entry = String::from_utf8_lossy(entry);
-            let mut words = entry.split(' ');
-            let (Some(mode), Some(oid), Some(stage)) = (words.next(), words.next(), words.next())
-            else {
-                continue;
-            };
-            let settled = entries.entry(path).or_insert_with(|| Entry {
-                mode: "000000".into(),
-                oid: "0".repeat(oid.len()),
-            });
-            if stage == "2" {
-                *settled = Entry {
-                    mode: mode.into(),
-                    oid: oid.into(),
-                };
-            }
-        }
-        if entries.is_empty() {
-            return Ok(());
-        }
-        self.run(
-            &["update-index", "-z", "--index-info"],
-            Some(index_info(entries.iter())),
-        )
-        .map(drop)
-    }
-
-    /// Has Git look at the files it was told to take as unchanged. Aborting a
-    /// rebase puts those back all the same.
-    fn look_everywhere(&self) -> Result<(), RepositoryError> {
-        let tagged = self.run(&["ls-files", "-v", "-z"], None)?;
-        let assumed = tagged
-            .split(|byte| *byte == 0)
-            .filter(|entry| entry.first().is_some_and(u8::is_ascii_lowercase))
-            .filter_map(|entry| entry.get(2..))
-            .flat_map(|path| path.iter().copied().chain([0]))
-            .collect::<Vec<_>>();
-        if assumed.is_empty() {
-            return Ok(());
-        }
-        self.run(
-            &["update-index", "--no-assume-unchanged", "-z", "--stdin"],
-            Some(assumed),
-        )
-        .map(drop)
-    }
-
-    fn write(&self) -> Result<String, RepositoryError> {
-        self.run(&["write-tree"], None).map(|tree| line(&tree))
-    }
 }
 
 fn read<E: ProcessExecutor>(
@@ -300,30 +264,71 @@ fn read<E: ProcessExecutor>(
     Ok(repository.run_checked(&command, cancellation)?.stdout)
 }
 
-fn compared<E: ProcessExecutor>(
+/// What `tree` and the index have, where that differs.
+fn staged_since<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
-    from: &str,
-    to: &str,
+    tree: &str,
     cancellation: &CancellationToken,
-) -> Result<Vec<(RepoPath, Entry, Entry)>, RepositoryError> {
-    let listed = read(
-        repository,
-        worktree,
-        &[
-            "diff-tree",
-            "-r",
-            "-z",
-            "--raw",
-            "--no-abbrev",
-            "--no-renames",
-            from,
-            to,
-            "--",
-        ],
-        cancellation,
-    )?;
-    Ok(changes(&listed).collect())
+) -> Result<BTreeMap<RepoPath, (Entry, Entry)>, RepositoryError> {
+    let arguments = [
+        "diff-index",
+        "--cached",
+        "-z",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "--ignore-submodules=none",
+        tree,
+        "--",
+    ];
+    read(repository, worktree, &arguments, cancellation).map(|listed| changes(&listed))
+}
+
+/// The files that Git didn't write last, with what the index has for them. It
+/// goes by their size and times alone, so that a change which a filter hides
+/// from it counts too.
+fn written_since<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    cancellation: &CancellationToken,
+) -> Result<BTreeMap<RepoPath, Entry>, RepositoryError> {
+    let arguments = [
+        "diff-files",
+        "-z",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "--ignore-submodules=all",
+    ];
+    let listed = read(repository, worktree, &arguments, cancellation)?;
+    Ok(changes(&listed)
+        .into_iter()
+        .map(|(path, (staged, _))| (path, staged))
+        .collect())
+}
+
+/// What the index has at each of `paths`, without those it has nothing for.
+fn staged_at<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    paths: &[&RepoPath],
+    cancellation: &CancellationToken,
+) -> Result<BTreeMap<RepoPath, Entry>, RepositoryError> {
+    let mut found = BTreeMap::new();
+    for some in paths.chunks(BATCH) {
+        let command = repository
+            .git_literal_read(worktree, ["ls-files", "--stage", "-z", "--"])
+            .args(some.iter().map(|path| path.as_os_str()))
+            .output_limits(LISTING_LIMIT, DEFAULT_STDERR_LIMIT);
+        let listed = repository.run_checked(&command, cancellation)?.stdout;
+        for (words, path) in listed_files(&listed) {
+            if let [mode, oid, _] = words[..] {
+                found.insert(path, entry(mode, oid));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The object `revision` names, if there is one.
@@ -338,36 +343,85 @@ fn named<E: ProcessExecutor>(
     Ok(output.success.then(|| line(&output.stdout)))
 }
 
-/// The tree that `operation` left the files as where Git recorded none: the
-/// last commit's, if it stopped between two steps. `None` if a strategy that
-/// keeps no record stopped at a conflict.
-fn left_unrecorded<E: ProcessExecutor>(
+/// When Git wrote the state file `name`, if there is one.
+fn written_at<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    name: &str,
+    cancellation: &CancellationToken,
+) -> Result<Option<(i64, i64)>, RepositoryError> {
+    let path = read(
+        repository,
+        worktree,
+        &["rev-parse", "--path-format=absolute", "--git-path", name],
+        cancellation,
+    )?;
+    let path = Path::new(OsStr::from_bytes(path.strip_suffix(b"\n").unwrap_or(&path)));
+    match path.symlink_metadata() {
+        Ok(found) => Ok(Some((found.mtime(), found.mtime_nsec()))),
+        Err(error) if is_missing(&error) => Ok(None),
+        Err(error) => Err(io_error(error)),
+    }
+}
+
+/// What `operation` left in the files.
+struct Stopped {
+    /// `None` where nothing tells it from what was changed since.
+    left: Option<String>,
+    /// Whether it stopped within a step rather than between two.
+    within_step: bool,
+}
+
+/// Git records what a step that stopped has left, with the conflict markers
+/// it wrote, as `AUTO_MERGE`. Unstashing over it replaces that record, so it
+/// counts only if it is no newer than what Git writes last as it stops.
+fn stopped<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
     operation: OperationKind,
     conflicted: bool,
     cancellation: &CancellationToken,
-) -> Result<Option<String>, RepositoryError> {
-    let uncommitted = match operation {
-        OperationKind::Merge => Some("MERGE_HEAD"),
-        OperationKind::CherryPick => Some("CHERRY_PICK_HEAD"),
-        OperationKind::Revert => Some("REVERT_HEAD"),
-        OperationKind::Rebase => None,
+) -> Result<Stopped, RepositoryError> {
+    let written_last: &[&str] = match operation {
+        OperationKind::Merge => &["MERGE_HEAD"],
+        OperationKind::CherryPick => &["CHERRY_PICK_HEAD"],
+        OperationKind::Revert => &["REVERT_HEAD"],
+        // One for each of its backends.
+        OperationKind::Rebase => &["REBASE_HEAD", "rebase-apply/orig-head"],
     };
-    if conflicted {
-        return Ok(None);
+    let mut stopped_at: Option<(i64, i64)> = None;
+    for name in written_last {
+        stopped_at = stopped_at.max(written_at(repository, worktree, name, cancellation)?);
     }
-    if let Some(revision) = uncommitted
-        && named(repository, worktree, revision, cancellation)?.is_some()
-    {
-        return Ok(None);
+    let recorded_at = written_at(repository, worktree, "AUTO_MERGE", cancellation)?;
+    if recorded_at.is_some() {
+        let left = if recorded_at <= stopped_at {
+            named(repository, worktree, "AUTO_MERGE^{tree}", cancellation)?
+        } else {
+            None
+        };
+        return Ok(Stopped {
+            left,
+            within_step: true,
+        });
     }
-    named(repository, worktree, "HEAD^{tree}", cancellation)
+    // Some strategies keep no record. A rebase also stops between two steps
+    // with nothing to commit, and still names the last one.
+    if conflicted || operation != OperationKind::Rebase && stopped_at.is_some() {
+        return Ok(Stopped {
+            left: None,
+            within_step: true,
+        });
+    }
+    Ok(Stopped {
+        left: named(repository, worktree, "HEAD^{tree}", cancellation)?,
+        within_step: false,
+    })
 }
 
 impl<'a, E: ProcessExecutor> KeptEdits<'a, E> {
-    /// Saves what aborting `operation` would take away though it isn't part of
-    /// it. `None` if there is nothing of the kind.
+    /// Copies what aborting `operation` would take away though it isn't part
+    /// of it. `None` if there is nothing of the kind.
     pub(crate) fn save(
         repository: &'a RepositoryService<E>,
         worktree: &'a Path,
@@ -381,394 +435,550 @@ impl<'a, E: ProcessExecutor> KeptEdits<'a, E> {
             return Ok(None);
         }
         let list = |arguments: &[&str]| read(repository, worktree, arguments, cancellation);
-        let unmerged = list(&["ls-files", "--unmerged", "-z"])?;
-        // With the conflict markers it wrote.
-        let recorded = named(repository, worktree, "AUTO_MERGE^{tree}", cancellation)?;
-        let head_tree = format!("{}^{{tree}}", head.as_str());
-        let mut conflicts = paths_after_tab(&unmerged)
+        let since = |tree: &str| staged_since(repository, worktree, tree, cancellation);
+        let mut conflicts = listed_files(&list(&["ls-files", "--unmerged", "-z"])?)
             .map(|(_, path)| path)
             .collect::<BTreeSet<_>>();
-        let left = if recorded.is_some() {
-            // Those staged since. Without the record, any that Git still lists
-            // are of a step that is committed.
-            let resolved = list(&["ls-files", "--resolve-undo", "-z"])?;
-            conflicts.extend(paths_after_tab(&resolved).map(|(_, path)| path));
-            recorded
-        } else {
-            left_unrecorded(
-                repository,
-                worktree,
-                operation,
-                !unmerged.is_empty(),
-                cancellation,
-            )?
-        };
-
-        let common = repository.common_dir(worktree, cancellation)?;
-        let scratch = tempfile::Builder::new()
-            .prefix(SCRATCH_PREFIX)
-            .tempdir_in(common)
-            .map_err(io_error)?;
-        let index = list(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
-        let index = PathBuf::from(OsStr::from_bytes(
-            index.strip_suffix(b"\n").unwrap_or(&index),
-        ));
-        let trees = Trees {
+        let stopped = stopped(
             repository,
             worktree,
-            index: scratch.path().join("index"),
+            operation,
+            !conflicts.is_empty(),
             cancellation,
-        };
-        copy_index(&index, &trees.index).map_err(io_error)?;
-        trees.settle(&unmerged)?;
-        let staged = trees.write()?;
-        trees.look_everywhere()?;
-        trees.run(&["add", "--update"], None)?;
-        let work = trees.write()?;
+        )?;
+        if stopped.within_step {
+            // Those staged since. Between two steps, any that Git still lists
+            // are of one that is committed.
+            let resolved = list(&["ls-files", "--resolve-undo", "-z"])?;
+            conflicts.extend(listed_files(&resolved).map(|(_, path)| path));
+        }
 
-        let base = left.as_deref().unwrap_or(&head_tree);
-        let compare = |to: &str| -> Result<_, RepositoryError> {
-            compared(repository, worktree, base, to, cancellation)
+        let target = begun_at(repository, worktree, operation, cancellation)?;
+        let since_target = since(target.as_ref().unwrap_or(&head).as_str())?;
+        let since_head = since(head.as_str())?;
+        let since_left = stopped.left.as_deref().map(since).transpose()?;
+        let written = written_since(repository, worktree, cancellation)?;
+        // Files Git was told not to look at, which the above leaves out.
+        let unseen = listed_files(&list(&["ls-files", "-v", "--stage", "-z"])?)
+            .filter_map(|(words, path)| match words[..] {
+                [tag, mode, oid, _] if tag == "S" || tag.starts_with(char::is_lowercase) => {
+                    Some((path, (tag.eq_ignore_ascii_case("S"), entry(mode, oid))))
+                }
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        let staged = |path: &RepoPath| -> Entry {
+            since_target
+                .get(path)
+                .or_else(|| since_head.get(path))
+                .or_else(|| since_left.as_ref()?.get(path))
+                .map(|(_, staged)| staged)
+                .or_else(|| written.get(path))
+                .or_else(|| unseen.get(path).map(|(_, staged)| staged))
+                .cloned()
+                .flatten()
         };
-        let mut edits = BTreeMap::new();
-        for (path, left, now) in compare(&work)? {
-            edits.insert(
-                path,
-                Edit {
-                    staged: left.clone(),
-                    target: left.clone(),
-                    left,
-                    work: now,
-                    copy: None,
-                },
+        let left = |path: &RepoPath| -> Option<Entry> {
+            Some(match since_left.as_ref()?.get(path) {
+                Some((left, _)) => left.clone(),
+                None => staged(path),
+            })
+        };
+
+        // Aborting puts back what is staged, and in a rebase whatever isn't as
+        // Git wrote it.
+        let mut overwritten = since_target.keys().collect::<BTreeSet<_>>();
+        if operation == OperationKind::Rebase {
+            overwritten.extend(written.keys());
+            overwritten.extend(
+                unseen
+                    .keys()
+                    .filter(|path| worktree.join(path.as_path()).symlink_metadata().is_ok()),
             );
         }
-        for (path, left, now) in compare(&staged)? {
-            edits
-                .entry(path)
-                .or_insert_with(|| Edit {
-                    work: left.clone(),
-                    staged: left.clone(),
-                    target: left.clone(),
-                    left,
-                    copy: None,
-                })
-                .staged = now;
+        let mut edits = BTreeMap::new();
+        // Those of which more than the file on disk is to be copied.
+        let mut staged_too = Vec::new();
+        for path in overwritten {
+            let (is_staged, was_left) = (staged(path), left(path));
+            let put_back = since_target
+                .get(path)
+                .and_then(|(target, _)| target.as_ref());
+            let submodule = [is_staged.as_ref(), put_back]
+                .into_iter()
+                .flatten()
+                .any(Object::is_submodule);
+            let there = if submodule {
+                Vec::new()
+            } else {
+                occupants(worktree, path.as_path()).map_err(io_error)?
+            };
+            if there.is_empty() && !conflicts.contains(path) {
+                let sparse = unseen.get(path).is_some_and(|(sparse, _)| *sparse);
+                let deleted =
+                    !submodule && !sparse && was_left.as_ref().is_some_and(Option::is_some);
+                let differs = match &was_left {
+                    Some(left) => is_staged != *left,
+                    None => is_staged.is_some() && since_head.contains_key(path),
+                };
+                if differs
+                    && is_staged
+                        .as_ref()
+                        .is_some_and(|staged| !staged.is_submodule())
+                {
+                    staged_too.push(path.clone());
+                }
+                if deleted || differs {
+                    edits.insert(
+                        path.clone(),
+                        Edit {
+                            on_disk: if deleted {
+                                OnDisk::Deleted
+                            } else {
+                                OnDisk::Unchanged
+                            },
+                            staged: is_staged,
+                            left: was_left,
+                            sparse,
+                        },
+                    );
+                }
+            }
+            for file in there {
+                let path = RepoPath::from_bytes(file.as_os_str().as_bytes()).map_err(io_error)?;
+                if conflicts.contains(&path) || edits.contains_key(&path) {
+                    continue;
+                }
+                let (staged, left) = (staged(&path), left(&path));
+                let as_staged =
+                    staged.is_some() && !written.contains_key(&path) && !unseen.contains_key(&path);
+                // What the operation left, or a commit has.
+                let known = left.as_ref() == Some(&staged) || !since_head.contains_key(&path);
+                if as_staged && known {
+                    continue;
+                }
+                if !as_staged && staged.is_some() && left.as_ref() != Some(&staged) {
+                    staged_too.push(path.clone());
+                }
+                let looks = Looks::of(&worktree.join(path.as_path())).map_err(io_error)?;
+                edits.insert(
+                    path,
+                    Edit {
+                        on_disk: OnDisk::Copied(looks),
+                        staged,
+                        left,
+                        sparse: false,
+                    },
+                );
+            }
         }
-        edits.retain(|path, _| !conflicts.contains(path));
         if edits.is_empty() {
             return Ok(None);
         }
-        let target = begun_at(repository, worktree, operation, cancellation)?
-            .as_ref()
-            .map_or_else(
-                || head_tree.clone(),
-                |commit| format!("{}^{{tree}}", commit.as_str()),
-            );
-        for (path, _, target) in compare(&target)? {
-            if let Some(edit) = edits.get_mut(&path) {
-                edit.target = target;
+
+        let kept = repository.common_dir(worktree, cancellation)?.join(KEPT);
+        fs::create_dir_all(&kept).map_err(io_error)?;
+        let folder = tempfile::Builder::new()
+            .prefix(&format!("{}-", operation.command()))
+            .tempdir_in(kept)
+            .map_err(io_error)?;
+        for (path, edit) in &edits {
+            if matches!(edit.on_disk, OnDisk::Copied(_)) {
+                let copy = folder.path().join(FILES).join(path.as_path());
+                copy_file(&worktree.join(path.as_path()), &copy).map_err(io_error)?;
             }
         }
-        if operation == OperationKind::Rebase {
-            for (number, (path, edit)) in edits.iter_mut().enumerate() {
-                if edit.returns() && edit.work.exists() && edit.work.mode != SUBMODULE {
-                    let copy = scratch.path().join(number.to_string());
-                    copy_file(&worktree.join(path.as_path()), &copy).map_err(io_error)?;
-                    edit.copy = Some(copy);
-                }
-            }
+        if !staged_too.is_empty() {
+            let mut prefix = OsStr::new("--prefix=").to_owned();
+            prefix.push(folder.path().join(STAGED));
+            prefix.push("/");
+            let paths = staged_too
+                .iter()
+                .flat_map(|path| path.as_bytes().iter().copied().chain([0]))
+                .collect::<Vec<_>>();
+            let command = repository
+                .git_mutation(worktree, ["checkout-index", "--ignore-skip-worktree-bits"])
+                .arg(prefix)
+                .args(["-z", "--stdin"])
+                .stdin(paths);
+            repository.run_checked(&command, cancellation)?;
         }
-        let branch = repository.symbolic_head(worktree, cancellation)?;
-        let snapshot = Contents {
-            repository: worktree,
-            worktree,
-            branch: branch
-                .as_ref()
-                .map(|name| name.as_str())
-                .map(|name| name.strip_prefix("refs/heads/").unwrap_or(name)),
-            head: head.as_str(),
-            index: &staged,
-            work: &work,
-            untracked: None,
-            abandoned: &[],
-        }
-        .store(cancellation)
-        .map_err(io_error)?;
         Ok(Some(Self {
             repository,
             worktree,
             operation,
-            snapshot,
             edits,
-            left,
-            _scratch: scratch,
+            digits: head.as_str().len(),
+            folder,
         }))
     }
 
-    /// Runs `abort` with the changes out of its way, then puts them back.
+    /// Runs `abort`, then puts back the changes that can go back.
     pub(crate) fn through(
         self,
         abort: &CommandSpec,
         cancellation: &CancellationToken,
     ) -> MutationOutcome {
-        let staged = self.returning().filter(|(_, edit)| {
-            // Git takes a new file it only knows the name of for a staged one.
-            edit.staged != edit.left || !edit.left.exists()
-        });
-        let input = index_info(staged.map(|(path, edit)| (path, &edit.left)));
-        if let Err(failure) = self.stage(input, cancellation) {
-            // One that was cut short may have gone through.
-            let failure = if self.put_back(false).is_empty() {
-                self.forget();
-                failure
-            } else {
-                self.with_snapshot(&failure)
-            };
-            return MutationOutcome::NotApplied { failure };
-        }
-        let outcome = self.repository.run_mutation(
-            abort,
-            Vec::new(),
-            MutationScope::AllOrNothing,
-            cancellation,
-        );
-        // However it ended, the changes go back.
-        let ended = matches!(outcome, MutationOutcome::Applied { .. })
-            || !matches!(
-                self.repository
-                    .operation_kind(self.worktree, &CancellationToken::new()),
-                Ok(Some(current)) if current == self.operation
-            );
-        let lost = self.put_back(ended);
-        let failure = match outcome {
-            // Git may have been at the files when it was cut short.
-            MutationOutcome::OutcomeUnknown { failure } if !ended => {
-                return MutationOutcome::OutcomeUnknown {
-                    failure: self.with_snapshot(&failure),
-                };
-            }
-            outcome if lost.is_empty() => {
-                self.forget();
-                return outcome;
-            }
-            MutationOutcome::NotApplied { failure } if !ended => {
+        let Self {
+            repository,
+            worktree,
+            operation,
+            mut edits,
+            digits,
+            folder,
+        } = self;
+        let ready = copy_again(worktree, folder.path(), &mut edits)
+            .and_then(|()| mark_unfinished(worktree, folder.path()));
+        let mark = match ready {
+            Ok(mark) => mark,
+            Err(error) => {
                 return MutationOutcome::NotApplied {
-                    failure: self.with_snapshot(&failure),
+                    failure: not_saved(error),
                 };
             }
-            MutationOutcome::NotApplied { failure }
-            | MutationOutcome::OutcomeUnknown { failure } => vec![failure],
-            MutationOutcome::PartiallyApplied { failures, .. } => failures,
-            MutationOutcome::Applied { .. } => Vec::new(),
         };
-        MutationOutcome::PartiallyApplied {
-            paths: Vec::new(),
-            failures: std::iter::once(MutationFailure::Rejected {
-                reason: self.not_put_back(&lost),
-            })
-            .chain(failure)
-            .collect(),
-        }
-    }
-
-    fn returning(&self) -> impl Iterator<Item = (&RepoPath, &Edit)> {
-        self.edits
-            .iter()
-            .filter(|(_, edit)| self.left.is_some() && edit.returns())
-    }
-
-    /// Changes the entries in the checkout's own index.
-    fn stage(
-        &self,
-        input: Vec<u8>,
-        cancellation: &CancellationToken,
-    ) -> Result<(), MutationFailure> {
-        if input.is_empty() {
-            return Ok(());
-        }
-        let command = self
-            .repository
-            .git_mutation(self.worktree, ["update-index", "-z", "--index-info"])
-            .stdin(input);
-        match self.repository.run_mutation(
-            &command,
-            Vec::new(),
-            MutationScope::AllOrNothing,
-            cancellation,
-        ) {
-            MutationOutcome::NotApplied { failure }
-            | MutationOutcome::OutcomeUnknown { failure } => Err(failure),
-            MutationOutcome::Applied { .. } | MutationOutcome::PartiallyApplied { .. } => Ok(()),
-        }
-    }
-
-    /// Puts back the files, then what was staged, wherever nobody else has
-    /// changed something since. Returns the paths whose changes are only in
-    /// the snapshot now.
-    fn put_back(&self, aborted: bool) -> Vec<&RepoPath> {
+        let kept = Kept {
+            repository,
+            worktree,
+            edits,
+            digits,
+            folder: folder.keep(),
+        };
+        let outcome =
+            repository.run_mutation(abort, Vec::new(), MutationScope::AllOrNothing, cancellation);
         // The caller giving up must not keep the changes away.
         let cancellation = &CancellationToken::new();
-        let mut lost = self
-            .edits
-            .iter()
-            .filter(|(_, edit)| aborted && !(self.left.is_some() && edit.returns()))
-            .filter(|(_, edit)| edit.holds_content())
-            .map(|(path, _)| path)
-            .collect::<BTreeSet<_>>();
-        lost.extend(self.put_back_files(cancellation));
-        lost.extend(self.put_back_staged(cancellation));
-        lost.into_iter().collect()
-    }
-
-    fn put_back_files(&self, cancellation: &CancellationToken) -> Vec<&RepoPath> {
-        // The others leave alone a file whose entry they don't change.
-        if self.operation != OperationKind::Rebase {
-            return Vec::new();
+        let ended = matches!(outcome, MutationOutcome::Applied { .. })
+            || !matches!(
+                repository.operation_kind(worktree, cancellation),
+                Ok(Some(current)) if current == operation
+            );
+        let not_back = kept.put_back(ended, cancellation);
+        // From here on nothing needs finishing, and the outcome names what is
+        // still in the folder.
+        let _ = fs::remove_file(kept.folder.join(UNFINISHED));
+        drop(mark);
+        if not_back.is_empty() {
+            let _ = fs::remove_dir_all(&kept.folder);
+            return outcome;
         }
-        // A rebase that set changes aside as it began has put those back.
-        let changed = read(
-            self.repository,
-            self.worktree,
-            &[
-                "-c",
-                "diff.autoRefreshIndex=true",
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-renames",
-                "--no-relative",
-                "--name-only",
-                "-z",
-            ],
-            cancellation,
-        )
-        .map(|listed| {
-            listed
-                .split(|byte| *byte == 0)
-                .filter_map(|path| RepoPath::from_bytes(path).ok())
-                .collect::<BTreeSet<_>>()
-        });
-        let mut lost = Vec::new();
-        for (path, edit) in self.returning() {
-            let place = self.worktree.join(path.as_path());
-            let there = place.symlink_metadata();
-            let untouched = edit.left.exists()
-                && changed
-                    .as_ref()
-                    .is_ok_and(|changed| !changed.contains(path));
-            if let Some(copy) = &edit.copy {
-                let done = match &there {
-                    Ok(_) => {
-                        same_file(copy, &place).unwrap_or(false)
-                            || untouched && put_in_place(copy, &place).is_ok()
-                    }
-                    Err(error) => {
-                        error.kind() == io::ErrorKind::NotFound
-                            && put_in_place(copy, &place).is_ok()
-                    }
-                };
-                if !done {
-                    lost.push(path);
-                }
-            } else if !edit.work.exists() && untouched && there.is_ok_and(|there| !there.is_dir()) {
-                // Left there, it is only what is committed.
-                let _ = fs::remove_file(&place);
+        kept.drop_copies_of_others(&not_back);
+        with_notice(outcome, kept.notice(&not_back, operation))
+    }
+}
+
+/// Copies those files again that were written to in the meantime.
+fn copy_again(
+    worktree: &Path,
+    folder: &Path,
+    edits: &mut BTreeMap<RepoPath, Edit>,
+) -> io::Result<()> {
+    for (path, edit) in edits {
+        let OnDisk::Copied(before) = &mut edit.on_disk else {
+            continue;
+        };
+        let file = worktree.join(path.as_path());
+        match Looks::of(&file) {
+            Ok(now) if now != *before => {
+                let copy = folder.join(FILES).join(path.as_path());
+                fs::remove_file(&copy)?;
+                copy_file(&file, &copy)?;
+                *before = now;
+            }
+            Ok(_) => {}
+            // Deleted since. The copy does no harm.
+            Err(error) if is_missing(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Has the folder say that its abort hasn't ended, for as long as it takes.
+fn mark_unfinished(worktree: &Path, folder: &Path) -> io::Result<fs::File> {
+    use io::Write as _;
+    let mut mark = fs::File::create(folder.join(UNFINISHED))?;
+    // Without locks here, a later abort can't tell and says nothing.
+    let _ = mark.lock();
+    mark.write_all(worktree.canonicalize()?.as_os_str().as_bytes())?;
+    Ok(mark)
+}
+
+/// Why nothing was aborted, where the changes couldn't be copied.
+pub(crate) fn not_saved(error: impl std::fmt::Display) -> MutationFailure {
+    MutationFailure::Rejected {
+        reason: format!(
+            "Your other changes couldn't be saved first, so nothing was aborted: {error}"
+        ),
+    }
+}
+
+/// The newest stash. Git puts there what it had set aside as an operation
+/// began, if it can't put it back as that is aborted, and reports success.
+pub(crate) fn newest_stash<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    cancellation: &CancellationToken,
+) -> Result<Option<String>, RepositoryError> {
+    named(repository, worktree, "refs/stash", cancellation)
+}
+
+/// `outcome`, with something that the person has to know besides.
+pub(crate) fn with_notice(outcome: MutationOutcome, notice: String) -> MutationOutcome {
+    let joined = |failure: MutationFailure| MutationFailure::Reconciliation {
+        reason: format!("{failure}\n{notice}"),
+    };
+    match outcome {
+        MutationOutcome::NotApplied { failure } => MutationOutcome::NotApplied {
+            failure: joined(failure),
+        },
+        MutationOutcome::OutcomeUnknown { failure } => MutationOutcome::OutcomeUnknown {
+            failure: joined(failure),
+        },
+        MutationOutcome::Applied { paths } => MutationOutcome::PartiallyApplied {
+            paths,
+            failures: vec![MutationFailure::Rejected { reason: notice }],
+        },
+        MutationOutcome::PartiallyApplied {
+            paths,
+            mut failures,
+        } => {
+            failures.push(MutationFailure::Rejected { reason: notice });
+            MutationOutcome::PartiallyApplied { paths, failures }
+        }
+    }
+}
+
+/// Adds to `outcome` where the copies are that an abort in `worktree` left
+/// behind when it was cut short. Each is named once.
+pub(crate) fn with_unfinished<E: ProcessExecutor>(
+    outcome: MutationOutcome,
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+) -> MutationOutcome {
+    let found = || -> Option<Vec<String>> {
+        let kept = repository
+            .common_dir(worktree, &CancellationToken::new())
+            .ok()?
+            .join(KEPT);
+        let checkout = worktree.canonicalize().ok()?;
+        let mut folders = Vec::new();
+        for folder in kept.read_dir().ok()?.flatten() {
+            let folder = folder.path();
+            let mark = folder.join(UNFINISHED);
+            if fs::read(&mark).is_ok_and(|named| named == checkout.as_os_str().as_bytes())
+                && fs::File::open(&mark).is_ok_and(|mark| mark.try_lock().is_ok())
+                && fs::remove_file(&mark).is_ok()
+            {
+                folders.push(folder.display().to_string());
             }
         }
-        lost
-    }
-
-    fn put_back_staged(&self, cancellation: &CancellationToken) -> Vec<&RepoPath> {
-        let staged = self
-            .returning()
-            .filter(|(_, edit)| edit.staged != edit.left)
-            .collect::<Vec<_>>();
-        let (Some(left), false) = (&self.left, staged.is_empty()) else {
-            return Vec::new();
-        };
-        let listed = read(
-            self.repository,
-            self.worktree,
-            &[
-                "diff-index",
-                "--cached",
-                "-z",
-                "--raw",
-                "--no-abbrev",
-                "--no-renames",
-                left,
-                "--",
-            ],
-            cancellation,
-        );
-        let known = listed.is_ok();
-        let now = changes(&listed.unwrap_or_default())
-            .map(|(path, _, entry)| (path, entry))
-            .collect::<BTreeMap<_, _>>();
-        // Somebody else's change to the entry stays.
-        let (free, taken): (Vec<_>, Vec<_>) = staged
-            .into_iter()
-            .filter(|(path, edit)| now.get(*path) != Some(&edit.staged))
-            .partition(|(path, _)| known && !now.contains_key(*path));
-        let mut lost = with_content(&taken);
-        let input = index_info(free.iter().map(|(path, edit)| (*path, &edit.staged)));
-        if self.stage(input, cancellation).is_err() {
-            lost.extend(with_content(&free));
-        }
-        lost
-    }
-
-    fn forget(&self) {
-        let command = self.repository.git_mutation(
-            self.worktree,
-            [
-                "update-ref",
-                "-d",
-                &self.snapshot.refname,
-                &self.snapshot.oid,
-            ],
-        );
-        // One that stays takes little space and does no harm.
-        let _ = self.repository.run(&command, &CancellationToken::new());
-    }
-
-    fn how_to_get_one(&self) -> String {
-        format!(
-            "To get one back, run git restore --source={} -- FILE",
-            self.snapshot.refname
-        )
-    }
-
-    fn with_snapshot(&self, failure: &MutationFailure) -> MutationFailure {
-        MutationFailure::Reconciliation {
-            reason: format!(
-                "{failure}\nThe files as they were before are saved. {}",
-                self.how_to_get_one()
+        (!folders.is_empty()).then_some(folders)
+    };
+    match found() {
+        Some(folders) => with_notice(
+            outcome,
+            format!(
+                "An earlier abort here was cut short. The files it could have changed are saved as they were before it in {}",
+                folders.join(" and ")
             ),
+        ),
+        None => outcome,
+    }
+}
+
+/// The copies while Git aborts and after.
+struct Kept<'a, E> {
+    repository: &'a RepositoryService<E>,
+    worktree: &'a Path,
+    edits: BTreeMap<RepoPath, Edit>,
+    digits: usize,
+    folder: PathBuf,
+}
+
+impl<E: ProcessExecutor> Kept<'_, E> {
+    fn copy(&self, path: &RepoPath) -> PathBuf {
+        self.folder.join(FILES).join(path.as_path())
+    }
+
+    /// Puts back what was on disk and staged, wherever the operation had left
+    /// what is there now. Returns the paths of which something is only among
+    /// the copies.
+    fn put_back(&self, ended: bool, cancellation: &CancellationToken) -> BTreeSet<&RepoPath> {
+        let paths = self.edits.keys().collect::<Vec<_>>();
+        let now = staged_at(self.repository, self.worktree, &paths, cancellation);
+        let written = written_since(self.repository, self.worktree, cancellation);
+        let mut not_back = BTreeSet::new();
+        let mut stage = Vec::new();
+        for (path, edit) in &self.edits {
+            let staged_now = now
+                .as_ref()
+                .ok()
+                .map(|now| now.get(path).cloned().flatten());
+            let returns = ended && !edit.sparse && staged_now.is_some() && edit.left == staged_now;
+            // Whether the file there is what Git has just put back.
+            let from_git = || {
+                staged_now.as_ref().is_some_and(Option::is_some)
+                    && written
+                        .as_ref()
+                        .is_ok_and(|written| !written.contains_key(path))
+            };
+            match &edit.on_disk {
+                OnDisk::Copied(_) => {
+                    if !self.put_back_file(path, returns, from_git)
+                        && !self.is_what_was_left(path, edit, cancellation)
+                    {
+                        not_back.insert(path);
+                        continue;
+                    }
+                }
+                OnDisk::Deleted => {
+                    let place = self.worktree.join(path.as_path());
+                    // Only what is committed goes: nothing was here before.
+                    if returns
+                        && from_git()
+                        && place.symlink_metadata().is_ok_and(|there| !there.is_dir())
+                    {
+                        let _ = fs::remove_file(place);
+                    }
+                }
+                OnDisk::Unchanged => {}
+            }
+            if !ended
+                || edit.left.as_ref() == Some(&edit.staged)
+                || staged_now.as_ref() == Some(&edit.staged)
+            {
+                continue;
+            }
+            if returns {
+                stage.push((path, &edit.staged));
+            } else if edit.staged.is_some() {
+                not_back.insert(path);
+            }
+        }
+        if !stage.is_empty() {
+            let command = self
+                .repository
+                .git_mutation(self.worktree, ["update-index", "-z", "--index-info"])
+                .stdin(index_info(&stage, self.digits));
+            if self.repository.run_checked(&command, cancellation).is_err() {
+                not_back.extend(
+                    stage
+                        .into_iter()
+                        .filter(|(_, staged)| staged.is_some())
+                        .map(|(path, _)| path),
+                );
+            }
+        }
+        not_back
+    }
+
+    /// Whether the file is as it was, once it has been put back if it may be.
+    fn put_back_file(&self, path: &RepoPath, returns: bool, from_git: impl Fn() -> bool) -> bool {
+        let (copy, place) = (self.copy(path), self.worktree.join(path.as_path()));
+        let same = || same_file(&copy, &place).unwrap_or(false);
+        if same() {
+            return true;
+        }
+        let free = match occupants(self.worktree, path.as_path()).as_deref() {
+            Ok([]) => true,
+            Ok([there]) => there == path.as_path() && from_git(),
+            _ => false,
+        };
+        returns && free && self.write(&copy, &place).is_ok() && same()
+    }
+
+    /// Writes a copy of `copy` to `place` in one step.
+    fn write(&self, copy: &Path, place: &Path) -> io::Result<()> {
+        let ready = self.folder.join("ready");
+        copy_file(copy, &ready)?;
+        if let Some(folder) = place.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        match fs::rename(&ready, place) {
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                fs::remove_file(&ready)?;
+                // Through a link, the copy would land in what it leads to.
+                match fs::remove_file(place) {
+                    Err(error) if !is_missing(&error) => Err(error),
+                    _ => copy_file(copy, place),
+                }
+            }
+            renamed => renamed,
         }
     }
 
-    fn not_put_back(&self, lost: &[&RepoPath]) -> String {
-        if self.left.is_none() {
+    /// Whether the copy has only what the operation itself wrote, though the
+    /// file was written again since.
+    fn is_what_was_left(
+        &self,
+        path: &RepoPath,
+        edit: &Edit,
+        cancellation: &CancellationToken,
+    ) -> bool {
+        let Some(Some(left)) = &edit.left else {
+            return false;
+        };
+        if edit.staged.as_ref() != Some(left) {
+            return false;
+        }
+        let mut option = OsStr::new("--path=").to_owned();
+        option.push(path.as_os_str());
+        let command = self
+            .repository
+            .git_mutation(self.worktree, ["cat-file", "--filters"])
+            .arg(option)
+            .arg(&left.oid)
+            .output_limits(LISTING_LIMIT, DEFAULT_STDERR_LIMIT);
+        let copy = self.copy(path);
+        let plain = copy.symlink_metadata().is_ok_and(|copy| copy.is_file());
+        plain
+            && self
+                .repository
+                .run_checked(&command, cancellation)
+                .is_ok_and(|written| fs::read(copy).is_ok_and(|copy| copy == written.stdout))
+    }
+
+    /// Leaves only what `not_back` names in the folder.
+    fn drop_copies_of_others(&self, not_back: &BTreeSet<&RepoPath>) {
+        for path in self.edits.keys().filter(|path| !not_back.contains(path)) {
+            for part in [FILES, STAGED] {
+                let part = self.folder.join(part);
+                let copy = part.join(path.as_path());
+                if fs::remove_file(&copy).is_err() {
+                    continue;
+                }
+                // Goes on until a folder still has something in it.
+                for folder in copy
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|folder| *folder != part)
+                {
+                    if fs::remove_dir(folder).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn notice(&self, not_back: &BTreeSet<&RepoPath>, operation: OperationKind) -> String {
+        let folder = self.folder.display();
+        if not_back.iter().any(|path| self.edits[*path].left.is_none()) {
             return format!(
-                "Your own changes couldn't be told from the {}'s, so all of the changed files are saved as they were. {}",
-                self.operation.noun(),
-                self.how_to_get_one()
+                "Your own changes couldn't be told from the {}'s, so the files are saved as they were in {folder}",
+                operation.noun()
             );
         }
-        let mut names = lost
+        let mut names = not_back
             .iter()
             .take(NAMED)
             .map(|path| path.display().into_owned())
             .collect::<Vec<_>>()
             .join(", ");
-        if let Some(more) = lost.len().checked_sub(NAMED).filter(|more| *more > 0) {
+        if let Some(more) = not_back.len().checked_sub(NAMED).filter(|more| *more > 0) {
             names.push_str(&format!(" and {more} more"));
         }
-        format!(
-            "Your changes to {names} couldn't be put back, but they are saved. {}",
-            self.how_to_get_one()
-        )
+        format!("Your changes to {names} aren't in the checkout now. They are saved in {folder}")
     }
 }

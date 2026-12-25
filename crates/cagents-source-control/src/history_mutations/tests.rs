@@ -2,7 +2,7 @@ use super::*;
 use cagents::repository::test_fixture::git::{
     exit, fake_service, git, git_output, launched_failure, oid, service, success,
 };
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 /// `--cleanup=strip` removes every line starting with `core.commentChar`,
 /// which is why Git's own default for `-F`/`--file` is `whitespace`: a
@@ -914,9 +914,19 @@ const BEGUN: [(OperationKind, &[&str]); 6] = [
     (OperationKind::Rebase, &["rebase", "--apply", "side"]),
 ];
 
+/// What the operations change themselves, apart from the two files of which
+/// one is in conflict.
+const CHANGED_BY_THEM: [&str; 3] = [".gitignore", "env", "picked"];
+
 /// A checkout where `begin` stopped at a conflict in `conflicted` after it
-/// changed `merged` without one. Nothing touched the other files.
+/// changed `merged` without one. `side` has also stopped tracking `env`, which
+/// it ignores. Nothing touched the other files.
 fn stopped_at_conflict(begin: &[&str]) -> tempfile::TempDir {
+    stopped_after(begin, |_| {})
+}
+
+/// The same, where `prepare` ran just before the operation began.
+fn stopped_after(begin: &[&str], prepare: impl Fn(&Path)) -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
     let work = directory.path();
     let commit = |files: &[(&str, &str)], name: &str| {
@@ -930,18 +940,27 @@ fn stopped_at_conflict(begin: &[&str]) -> tempfile::TempDir {
     // Git stores such a file without the lines that begin with "output".
     git(work, &["config", "filter.strip.clean", "sed /^output/d"]);
     let mut files = vec![
-        (".gitattributes", "notebook filter=strip\n"),
+        (
+            ".gitattributes",
+            "merged filter=strip\nnotebook filter=strip\n",
+        ),
         ("conflicted", "base\n"),
+        ("env", "tracked\n"),
+        ("folder/a", "base\n"),
+        ("folder/b", "base\n"),
         ("merged", "1\n2\n3\n4\n5\n6\n7\n8\n9\n"),
     ];
     files.extend(
         ["both", "gone", "notebook", "removed", "staged", "unstaged"].map(|file| (file, "base\n")),
     );
+    fs::create_dir(work.join("folder")).unwrap();
     commit(&files, "start");
     git(work, &["checkout", "--quiet", "-b", "side"]);
     commit(&[("picked", "picked\n")], "earlier");
+    fs::remove_file(work.join("env")).unwrap();
     commit(
         &[
+            (".gitignore", "env\n"),
             ("conflicted", "side\n"),
             ("merged", "side\n2\n3\n4\n5\n6\n7\n8\n9\n"),
         ],
@@ -957,6 +976,7 @@ fn stopped_at_conflict(begin: &[&str]) -> tempfile::TempDir {
     );
     git(work, &["tag", "undone"]);
     commit(&[("conflicted", "main\n")], "main");
+    prepare(work);
     let service = service();
     let stopped = service
         .run(
@@ -968,7 +988,8 @@ fn stopped_at_conflict(begin: &[&str]) -> tempfile::TempDir {
     directory
 }
 
-/// Changes files that the operation has nothing to do with, in every way.
+/// Changes files that the operation has nothing to do with, in every way that
+/// Git aborts with.
 fn edit_other_files(work: &Path) {
     let write = |file: &str, content: &str| fs::write(work.join(file), content).unwrap();
     write("staged", "staged\n");
@@ -976,7 +997,6 @@ fn edit_other_files(work: &Path) {
     write("new", "new\n");
     git(work, &["add", "staged", "both", "new"]);
     git(work, &["rm", "--quiet", "gone"]);
-    write("both", "unstaged\n");
     write("unstaged", "unstaged\n");
     write("notebook", "mine\noutput\n");
     fs::remove_file(work.join("removed")).unwrap();
@@ -988,10 +1008,114 @@ fn abort(work: &Path, kind: OperationKind) -> MutationOutcome {
         .unwrap()
 }
 
-fn snapshots(work: &Path) -> String {
-    let format = "--format=%(refname)";
-    let listed = git_output(work, &["for-each-ref", format, "refs/cagents/snapshots/"]);
-    String::from_utf8(listed).unwrap().trim_end().to_owned()
+/// Every file below `folder`, by its path there and without what a `.git` has.
+/// A link counts with what it leads to.
+fn files_below(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(next) = folders.pop() {
+        for found in fs::read_dir(next).unwrap() {
+            let path = found.unwrap().path();
+            let kind = path.symlink_metadata().unwrap();
+            if kind.is_dir() {
+                if !path.ends_with(".git") {
+                    folders.push(path);
+                }
+                continue;
+            }
+            let content = if kind.is_symlink() {
+                let target = fs::read_link(&path).unwrap();
+                target.into_os_string().into_encoded_bytes()
+            } else {
+                fs::read(&path).unwrap()
+            };
+            files.insert(path.strip_prefix(folder).unwrap().to_owned(), content);
+        }
+    }
+    files
+}
+
+/// The folders with copies that aborts have left.
+fn saved_folders(work: &Path) -> Vec<PathBuf> {
+    match fs::read_dir(work.join(".git/cagents-kept")) {
+        Ok(folders) => folders.map(|folder| folder.unwrap().path()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// What the person is told besides that it is aborted.
+fn notices(outcome: &MutationOutcome) -> Vec<&str> {
+    let failures = match outcome {
+        MutationOutcome::Applied { .. } => return Vec::new(),
+        MutationOutcome::PartiallyApplied { failures, .. } => failures,
+        _ => panic!("not aborted: {outcome:?}"),
+    };
+    failures
+        .iter()
+        .map(|failure| match failure {
+            MutationFailure::Rejected { reason } => reason.as_str(),
+            _ => panic!("{failure:?}"),
+        })
+        .collect()
+}
+
+/// Aborts, and checks that each file is either as it was or among copies that
+/// the outcome tells of. Returns these copies and what was told.
+fn abort_losing_nothing(
+    work: &Path,
+    kind: OperationKind,
+) -> (BTreeMap<PathBuf, Vec<u8>>, Vec<String>) {
+    let before = files_below(work);
+    let outcome = abort(work, kind);
+    let told = notices(&outcome)
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let saved = match saved_folders(work).as_slice() {
+        [] => BTreeMap::new(),
+        [folder] => {
+            let named = folder.display().to_string();
+            assert!(told.iter().any(|told| told.contains(&named)), "{told:?}");
+            files_below(folder)
+        }
+        folders => panic!("{folders:?}"),
+    };
+    let after = files_below(work);
+    let own = ["conflicted", "merged"].into_iter().chain(CHANGED_BY_THEM);
+    let own = own.map(PathBuf::from).collect::<Vec<_>>();
+    for (path, content) in &before {
+        assert!(
+            own.contains(path)
+                || after.get(path) == Some(content)
+                || saved.get(&Path::new("files").join(path)) == Some(content),
+            "{} is lost: {told:?}",
+            path.display()
+        );
+    }
+    (saved, told)
+}
+
+/// Aborts where Git refuses to, and checks that nothing has changed.
+fn abort_refused_by_git(work: &Path, kind: OperationKind) {
+    let state = || {
+        (
+            git_output(work, &["ls-files", "--stage"]),
+            git_output(work, &["rev-parse", "HEAD"]),
+            files_below(work),
+        )
+    };
+    let before = state();
+    let outcome = abort(work, kind);
+    assert!(
+        matches!(outcome, MutationOutcome::NotApplied { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(state(), before);
+    assert!(saved_folders(work).is_empty());
+}
+
+fn status(work: &Path) -> String {
+    String::from_utf8(git_output(work, &["status", "--porcelain"])).unwrap()
 }
 
 #[test]
@@ -1004,41 +1128,47 @@ fn an_abort_keeps_changes_to_other_files() {
         fs::write(work.join("conflicted"), "resolved\n").unwrap();
         git(work, &["add", "conflicted"]);
 
-        let outcome = abort(work, kind);
-        assert!(
-            matches!(outcome, MutationOutcome::Applied { .. }),
-            "{begin:?}: {outcome:?}"
-        );
+        let (saved, told) = abort_losing_nothing(work, kind);
+        assert!(saved.is_empty() && told.is_empty(), "{begin:?}: {told:?}");
         assert_eq!(
-            String::from_utf8(git_output(work, &["status", "--porcelain"])).unwrap(),
-            "MM both\nD  gone\nA  new\n M notebook\n D removed\nM  staged\n M unstaged\n",
+            status(work),
+            "M  both\nD  gone\nA  new\n M notebook\n D removed\nM  staged\n M unstaged\n",
             "{begin:?}"
         );
-        assert_eq!(git_output(work, &["show", ":both"]), b"staged\n");
-        for (file, content) in [
-            ("both", "unstaged\n"),
-            ("new", "new\n"),
-            // What Git stores of it lacks the second line.
-            ("notebook", "mine\noutput\n"),
-            ("staged", "staged\n"),
-            ("unstaged", "unstaged\n"),
-            ("conflicted", "main\n"),
-        ] {
-            assert_eq!(
-                fs::read_to_string(work.join(file)).unwrap(),
-                content,
-                "{file} after {begin:?}"
-            );
-        }
+        assert_eq!(
+            fs::read_to_string(work.join("conflicted")).unwrap(),
+            "main\n"
+        );
         assert_eq!(
             git_output(work, &["rev-parse", "HEAD"]),
             git_output(work, &["rev-parse", "main"])
         );
-        assert_eq!(snapshots(work), "", "nothing is left to keep");
     }
 }
 
-/// The change sits on top of one that the abort takes back.
+/// Git aborts only a rebase then, and would take both changes away.
+#[test]
+fn an_abort_keeps_a_file_changed_again_after_it_was_staged() {
+    for (kind, begin) in BEGUN {
+        let directory = stopped_at_conflict(begin);
+        let work = directory.path();
+        fs::write(work.join("both"), "staged\n").unwrap();
+        git(work, &["add", "both"]);
+        fs::write(work.join("both"), "unstaged\n").unwrap();
+
+        if kind != OperationKind::Rebase {
+            abort_refused_by_git(work, kind);
+            continue;
+        }
+        let (saved, _) = abort_losing_nothing(work, kind);
+        assert!(saved.is_empty(), "{begin:?}: {saved:?}");
+        assert_eq!(status(work), "MM both\n");
+        assert_eq!(git_output(work, &["show", ":both"]), b"staged\n");
+    }
+}
+
+/// The change sits on top of one that the abort takes back. Git would store
+/// the file without one of the lines.
 #[test]
 fn an_abort_saves_a_change_to_a_file_the_operation_changed() {
     for (kind, begin) in BEGUN {
@@ -1046,30 +1176,26 @@ fn an_abort_saves_a_change_to_a_file_the_operation_changed() {
         let work = directory.path();
         edit_other_files(work);
         let mut mine = fs::read_to_string(work.join("merged")).unwrap();
-        mine.push_str("mine\n");
+        mine.push_str("output precious\nmine\n");
         fs::write(work.join("merged"), &mine).unwrap();
         git(work, &["add", "merged"]);
 
-        let outcome = abort(work, kind);
-        let saved = snapshots(work);
-        let MutationOutcome::PartiallyApplied { failures, .. } = &outcome else {
-            panic!("{begin:?}: {outcome:?}");
-        };
-        let [MutationFailure::Rejected { reason }] = failures.as_slice() else {
-            panic!("{begin:?}: {failures:?}");
-        };
-        assert!(reason.contains("changes to merged couldn't"), "{reason}");
-        assert!(reason.contains(&format!("--source={saved} ")), "{reason}");
+        let (saved, told) = abort_losing_nothing(work, kind);
         assert_eq!(
-            git_output(work, &["show", &format!("{saved}:merged")]),
-            mine.as_bytes()
+            saved,
+            BTreeMap::from([(PathBuf::from("files/merged"), mine.into_bytes())]),
+            "{begin:?}"
+        );
+        assert!(
+            told[0].starts_with("Your changes to merged aren't in the checkout now."),
+            "{told:?}"
         );
         // The others are back all the same.
         assert_eq!(
-            fs::read_to_string(work.join("unstaged")).unwrap(),
-            "unstaged\n"
+            status(work),
+            "M  both\nD  gone\nA  new\n M notebook\n D removed\nM  staged\n M unstaged\n",
+            "{begin:?}"
         );
-        assert_eq!(git_output(work, &["show", ":staged"]), b"staged\n");
     }
 }
 
@@ -1081,16 +1207,15 @@ fn an_abort_that_cannot_save_other_changes_first_changes_nothing() {
         edit_other_files(work);
         let state = || {
             (
-                git_output(work, &["status", "--porcelain"]),
+                status(work),
                 git_output(work, &["ls-files", "--stage"]),
                 git_output(work, &["rev-parse", "HEAD"]),
-                fs::read(work.join("notebook")).unwrap(),
+                files_below(work),
             )
         };
         let before = state();
-        // No ref can be written below a file.
-        fs::create_dir_all(work.join(".git/refs/cagents")).unwrap();
-        fs::write(work.join(".git/refs/cagents/snapshots"), "").unwrap();
+        // No folder can be made below a file.
+        fs::write(work.join(".git/cagents-kept"), "").unwrap();
 
         let outcome = abort(work, kind);
         let MutationOutcome::NotApplied {
@@ -1107,5 +1232,228 @@ fn an_abort_that_cannot_save_other_changes_first_changes_nothing() {
                 .unwrap(),
             Some(kind)
         );
+    }
+}
+
+/// Git refuses to write over a file it doesn't track, and still can.
+#[test]
+fn an_abort_leaves_files_alone_that_git_no_longer_tracks() {
+    for (kind, begin) in BEGUN {
+        let directory = stopped_at_conflict(begin);
+        let work = directory.path();
+        git(work, &["rm", "--quiet", "--cached", "unstaged"]);
+        fs::write(work.join("unstaged"), "my own\n").unwrap();
+        abort_refused_by_git(work, kind);
+    }
+}
+
+#[test]
+fn an_abort_leaves_files_alone_that_are_in_a_file_s_place() {
+    for (kind, begin) in BEGUN {
+        let directory = stopped_at_conflict(begin);
+        let work = directory.path();
+        fs::remove_file(work.join("staged")).unwrap();
+        fs::create_dir(work.join("staged")).unwrap();
+        fs::write(work.join("staged/a"), "staged\n").unwrap();
+        git(work, &["add", "--all", "staged"]);
+        fs::write(work.join("staged/untracked"), "untracked\n").unwrap();
+        abort_refused_by_git(work, kind);
+    }
+}
+
+/// Git's reset in a rebase takes these away without a word.
+#[test]
+fn an_abort_loses_nothing_where_files_and_folders_took_each_other_s_place() {
+    let folder_for_file = |work: &Path| {
+        fs::remove_file(work.join("unstaged")).unwrap();
+        fs::create_dir(work.join("unstaged")).unwrap();
+        fs::write(work.join("unstaged/a"), "mine\n").unwrap();
+    };
+    let file_for_folder = |work: &Path| {
+        fs::remove_dir_all(work.join("folder")).unwrap();
+        fs::write(work.join("folder"), "mine\n").unwrap();
+    };
+    let link_for_folder = |work: &Path| {
+        fs::remove_dir_all(work.join("folder")).unwrap();
+        std::os::unix::fs::symlink("staged", work.join("folder")).unwrap();
+    };
+    let swaps: [(&str, &dyn Fn(&Path)); 3] = [
+        ("files/unstaged/a", &folder_for_file),
+        ("files/folder", &file_for_folder),
+        ("files/folder", &link_for_folder),
+    ];
+    for (kind, begin) in BEGUN {
+        for (copy, swap) in swaps {
+            let directory = stopped_at_conflict(begin);
+            let work = directory.path();
+            swap(work);
+            let (saved, _) = abort_losing_nothing(work, kind);
+            let copies = saved.keys().map(PathBuf::as_path).collect::<Vec<_>>();
+            if kind == OperationKind::Rebase {
+                assert_eq!(copies, [Path::new(copy)], "{begin:?}");
+            } else {
+                assert!(copies.is_empty(), "{begin:?}: {copies:?}");
+            }
+        }
+    }
+}
+
+/// Git's record of what the operation left has the unstashed changes too
+/// then, so it can't tell them apart.
+#[test]
+fn an_abort_loses_nothing_that_was_unstashed_during_the_operation() {
+    for (kind, begin) in BEGUN {
+        let directory = stopped_after(begin, |work| {
+            fs::write(work.join("staged"), "stashed\n").unwrap();
+            fs::write(work.join("brand new"), "stashed\n").unwrap();
+            git(work, &["stash", "--quiet", "--include-untracked"]);
+        });
+        let work = directory.path();
+        fs::write(work.join("conflicted"), "resolved\n").unwrap();
+        git(work, &["add", "conflicted"]);
+        git(work, &["stash", "pop", "--quiet"]);
+        git(work, &["add", "--all"]);
+
+        let (saved, told) = abort_losing_nothing(work, kind);
+        for file in ["files/staged", "files/brand new"] {
+            assert_eq!(
+                saved.get(Path::new(file)).map(Vec::as_slice),
+                Some(b"stashed\n".as_slice()),
+                "{file} after {begin:?}"
+            );
+        }
+        assert!(told[0].contains("couldn't be told from the"), "{told:?}");
+    }
+}
+
+/// To Git the file is as it was committed.
+#[test]
+fn an_abort_keeps_a_change_that_a_filter_hides() {
+    for (kind, begin) in BEGUN {
+        let directory = stopped_at_conflict(begin);
+        let work = directory.path();
+        fs::write(work.join("notebook"), "base\noutput\n").unwrap();
+        let (saved, _) = abort_losing_nothing(work, kind);
+        assert!(saved.is_empty(), "{begin:?}: {saved:?}");
+    }
+}
+
+#[test]
+fn an_abort_keeps_a_change_outside_a_sparse_checkout() {
+    for (kind, begin) in BEGUN {
+        let directory = stopped_after(begin, |work| {
+            let patterns = ["sparse-checkout", "set", "--no-cone", "/*", "!/folder/"];
+            git(work, &patterns);
+            assert!(!work.join("folder/a").exists());
+        });
+        let work = directory.path();
+        fs::create_dir_all(work.join("folder")).unwrap();
+        fs::write(work.join("folder/a"), "mine\n").unwrap();
+        let (saved, _) = abort_losing_nothing(work, kind);
+        assert!(saved.is_empty(), "{begin:?}: {saved:?}");
+    }
+}
+
+/// The copies of an abort that was killed are named once, and not while that
+/// abort is still running.
+#[test]
+fn an_abort_names_the_copies_of_one_that_was_cut_short() {
+    let (kind, begin) = BEGUN[4];
+    let directory = stopped_at_conflict(begin);
+    let work = directory.path();
+    let folder = |name: &str| {
+        let folder = work.join(".git/cagents-kept").join(name);
+        fs::create_dir_all(folder.join("files")).unwrap();
+        fs::write(folder.join("files/unstaged"), "mine\n").unwrap();
+        let checkout = work.canonicalize().unwrap();
+        fs::write(
+            folder.join("unfinished"),
+            checkout.as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        folder
+    };
+    let (killed, running) = (folder("rebase-killed"), folder("rebase-running"));
+    let held = fs::File::open(running.join("unfinished")).unwrap();
+    held.lock().unwrap();
+
+    let outcome = abort(work, kind);
+    let told = notices(&outcome).join("\n");
+    assert!(told.contains("cut short"), "{told}");
+    assert!(told.contains(&killed.display().to_string()), "{told}");
+    assert!(!told.contains(&running.display().to_string()), "{told}");
+    assert_eq!(
+        fs::read_to_string(killed.join("files/unstaged")).unwrap(),
+        "mine\n"
+    );
+
+    let MutationOutcome::NotApplied { failure } = abort(work, kind) else {
+        panic!("there is nothing left to abort");
+    };
+    assert!(!failure.to_string().contains("cut short"), "{failure}");
+}
+
+/// Git set changes aside as the merge began, and can't put them back over one
+/// made since. It says that it succeeded.
+#[test]
+fn an_abort_says_that_git_left_changes_in_the_stash() {
+    let begin = ["merge", "--autostash", "--no-edit", "side"];
+    let set_aside = |work: &Path| {
+        fs::write(work.join("both"), "set aside\n").unwrap();
+        fs::write(work.join("unstaged"), "set aside\n").unwrap();
+    };
+    let directory = stopped_after(&begin, set_aside);
+    let work = directory.path();
+    let outcome = abort(work, OperationKind::Merge);
+    assert!(notices(&outcome).is_empty(), "{outcome:?}");
+    assert_eq!(status(work), " M both\n M unstaged\n");
+
+    let directory = stopped_after(&begin, set_aside);
+    let work = directory.path();
+    fs::write(work.join("unstaged"), "during\n").unwrap();
+    let (_, told) = abort_losing_nothing(work, OperationKind::Merge);
+    assert!(
+        told.iter().any(|told| told.contains("your newest stash")),
+        "{told:?}"
+    );
+    assert_eq!(
+        git_output(work, &["show", "stash@{0}:both"]),
+        b"set aside\n"
+    );
+}
+
+/// The other side stopped tracking the file, so it is the person's own.
+#[test]
+fn an_abort_saves_an_ignored_file_in_the_place_of_one_that_was_tracked() {
+    for (kind, begin) in BEGUN {
+        let directory = stopped_at_conflict(begin);
+        let work = directory.path();
+        fs::write(work.join("env"), "local\n").unwrap();
+        let (saved, _) = abort_losing_nothing(work, kind);
+        if kind == OperationKind::Revert {
+            // Still tracked there.
+            assert!(saved.is_empty(), "{saved:?}");
+            assert_eq!(status(work), " M env\n");
+        } else {
+            assert_eq!(
+                saved,
+                BTreeMap::from([(PathBuf::from("files/env"), b"local\n".to_vec())]),
+                "{begin:?}"
+            );
+        }
+    }
+}
+
+/// With this setting Git refuses to store the file.
+#[test]
+fn an_abort_goes_through_with_line_endings_that_git_would_not_store() {
+    for (kind, begin) in BEGUN {
+        let directory = stopped_at_conflict(begin);
+        let work = directory.path();
+        git(work, &["config", "core.autocrlf", "input"]);
+        git(work, &["config", "core.safecrlf", "true"]);
+        fs::write(work.join("staged"), "one\r\ntwo\n").unwrap();
+        let (saved, _) = abort_losing_nothing(work, kind);
+        assert!(saved.is_empty(), "{begin:?}: {saved:?}");
     }
 }

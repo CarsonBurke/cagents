@@ -2075,14 +2075,20 @@ impl Application for Editor {
                             let why = sidebar::failure_text(&failure);
                             Some(format!("Git outcome is uncertain: {why}"))
                         }
-                        Ok(MutationOutcome::PartiallyApplied { failures, .. }) => Some(format!(
-                            "Some paths were not changed: {}",
-                            failures
+                        Ok(MutationOutcome::PartiallyApplied { paths, failures }) => {
+                            let why = failures
                                 .iter()
                                 .map(sidebar::failure_text)
                                 .collect::<Vec<_>>()
-                                .join("; ")
-                        )),
+                                .join("; ");
+                            // What isn't about paths went through, as an abort
+                            // that couldn't put everything back.
+                            Some(if paths.is_empty() {
+                                why
+                            } else {
+                                format!("Some paths were not changed: {why}")
+                            })
+                        }
                         Err(error) => Some(error),
                     };
                     self.finish_mutation(id, notice)

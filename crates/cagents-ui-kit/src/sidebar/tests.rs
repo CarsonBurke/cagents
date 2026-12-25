@@ -21189,6 +21189,31 @@ fn a_git_confirmation_runs_what_it_describes() {
     assert!(state.pending_git_confirmation().is_none());
 }
 
+/// The question before an abort counts each changed file once, and not the
+/// untracked ones, which stay.
+#[test]
+fn the_question_before_an_abort_says_how_many_files_are_changed() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = [
+        ("conflict.rs", ChangeArea::Conflict, ChangeKind::Unmerged),
+        ("both.rs", ChangeArea::Staged, ChangeKind::Modified),
+        ("both.rs", ChangeArea::Unstaged, ChangeKind::Modified),
+        ("new.rs", ChangeArea::Untracked, ChangeKind::Untracked),
+    ]
+    .map(|(path, area, kind)| changed(repo_path(path), area, kind, None))
+    .into();
+    let source = SourceControlModel::ready(main_key(), &snapshot);
+    assert_eq!(
+        worktree_panel::abort_consequences(OperationKind::Merge, Some(&source)),
+        "The merge ends unfinished, and any conflicts you resolved are lost. Changes to other \
+         files are kept, or saved elsewhere where they can't stay. Changed now: 2 files \
+         (1 in conflict)."
+    );
+    let unread = worktree_panel::abort_consequences(OperationKind::Rebase, None);
+    assert!(unread.contains("Commits made since it stopped leave the branch."));
+    assert!(!unread.contains("Changed now"), "{unread}");
+}
+
 /// A confirmation belongs to the worktree it was raised for: one raised for
 /// a worktree the panel does not show is not raised, and moving to another
 /// worktree takes a raised one down rather than letting it act there.

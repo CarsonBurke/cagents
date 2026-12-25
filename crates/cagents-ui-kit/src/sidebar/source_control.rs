@@ -1599,7 +1599,7 @@ impl MutationReport {
     }
 }
 
-fn file_count(count: usize) -> String {
+pub(super) fn file_count(count: usize) -> String {
     if count == 1 {
         "1 file".to_owned()
     } else {
