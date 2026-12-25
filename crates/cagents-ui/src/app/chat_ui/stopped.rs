@@ -184,6 +184,15 @@ impl Runtime {
         let unresumable = fresh_available;
         let saved_history = self.has_connected_saved_history(snapshot);
         let enabled = self.offer_enabled(transitioning, saved_history);
+        if self.waits_for_earlier_agent() {
+            // The card above says what for, and that it goes on by itself.
+            return Stopped {
+                guidance: "This chat takes messages again once its earlier agent has ended.".into(),
+                primary: None,
+                secondary: None,
+                primary_labels: &[],
+            };
+        }
         if let Some(reopen) = self.start_blocked {
             let guidance = reopen.guidance(unresumable, self.is_draft(), self.update_wait);
             if reopen == blocked_recovery::Reopen::UpdateRecovery {
@@ -506,6 +515,13 @@ impl Runtime {
                     .into(),
             ));
         }
+        if self.waits_for_earlier_agent() {
+            return Some((
+                SendRefusal::ConversationUnavailable,
+                "This chat takes messages again once its earlier agent has ended. Your message is kept."
+                    .into(),
+            ));
+        }
         if self.can_send_after_idle_resume()
             || self.sends_by_reconnecting()
             || self.sends_by_resuming_saved()
@@ -555,6 +571,7 @@ impl Runtime {
     /// connection was lost with it, asks for that first.
     pub(super) fn sends_by_reconnecting(&self) -> bool {
         self.connection_offer_stands()
+            && !self.waits_for_earlier_agent()
             && !self.provider_stopped()
             && self.snapshot.read_only_reason.is_none()
             && self.session.launch.session_id.is_some()
@@ -568,6 +585,7 @@ impl Runtime {
     /// and delivers the message once its provider is up.
     pub(super) fn sends_by_resuming_saved(&self) -> bool {
         self.has_connected_saved_history(&self.snapshot)
+            && !self.waits_for_earlier_agent()
             && !self.snapshot.history_loading
             && self.session.launch.session_id.is_some()
             && missing_folder(&self.snapshot).is_none()

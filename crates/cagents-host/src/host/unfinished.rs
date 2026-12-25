@@ -1131,7 +1131,7 @@ pub(super) fn left_running(host: &SharedHost) -> Vec<Chat> {
                 title: None,
                 fact: Fact {
                     kind: LEFT_RUNNING.into(),
-                    words: "waiting for its earlier agent to end".into(),
+                    words: "waiting to go on".into(),
                     unfinished: false,
                     at_ms: None,
                     restarted_at_ms: None,

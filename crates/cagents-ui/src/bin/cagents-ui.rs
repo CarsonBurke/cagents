@@ -138,7 +138,7 @@ impl StartupTrouble {
                 "An update was interrupted",
                 "cagents stopped while an update was reopening your chats. Your projects and chats are kept.".to_owned(),
                 vec![
-                    "You find your chats under Resume chat. Terminals that were running may need to be started again.",
+                    "Open cagents sets the update aside. Chats are under Resume chat in the + menu. Terminals that were running may need to be started again.",
                 ],
             ),
             Self::UpdateFromAnotherBoot => (
@@ -146,12 +146,10 @@ impl StartupTrouble {
                 "This happened before this computer last restarted, or on another computer that uses the same cagents data folder. Your projects and chats are kept.".to_owned(),
                 vec![
                     "If another computer uses that folder, close cagents there first. It may still be updating.",
-                    "You find your chats under Resume chat. Terminals that were running need to be started again.",
-                    // The rest, such as one that was cut off again and again,
-                    // wait for the person, and not every chat says so. In the
-                    // same boot more wait: for proof that their old program has
-                    // ended.
-                    "Most agents that were cut off carry on by themselves.",
+                    "Open cagents sets the update aside. Chats are under Resume chat in the + menu. Terminals that were running need to be started again.",
+                    // After an update from 0.2.19, which kept no stops, all of
+                    // them wait for the person, and not every chat says so.
+                    "Agents that were cut off go on by themselves or wait for you.",
                 ],
             ),
         }
@@ -1340,7 +1338,7 @@ fn startup_error_height(message: &str) -> f32 {
     const LINE_CHARACTERS: usize = 75;
     const LINE_HEIGHT: f32 = 20.0;
     let further = (message.chars().count() / LINE_CHARACTERS).min(20) as u8;
-    280.0 + LINE_HEIGHT * f32::from(further)
+    300.0 + LINE_HEIGHT * f32::from(further)
 }
 
 fn startup_dialog_height(trouble: StartupTrouble, message: &str) -> f32 {
@@ -1532,11 +1530,11 @@ mod startup_trouble_tests {
 
     #[test]
     fn a_longer_message_gets_a_taller_dialog() {
-        assert_eq!(startup_error_height("no such file"), 280.0);
-        assert_eq!(startup_error_height(&"a".repeat(450)), 400.0);
+        assert_eq!(startup_error_height("no such file"), 300.0);
+        assert_eq!(startup_error_height(&"a".repeat(450)), 420.0);
         assert_eq!(
             startup_error_height(&"a".repeat(MAX_REPORTED_ERROR_BYTES)),
-            680.0
+            700.0
         );
     }
 
@@ -1567,8 +1565,8 @@ mod startup_trouble_tests {
                 "This happened before this computer last restarted, or on another computer that uses the same cagents data folder. Your projects and chats are kept.".to_owned(),
                 vec![
                     "If another computer uses that folder, close cagents there first. It may still be updating.",
-                    "You find your chats under Resume chat. Terminals that were running need to be started again.",
-                    "Most agents that were cut off carry on by themselves.",
+                    "Open cagents sets the update aside. Chats are under Resume chat in the + menu. Terminals that were running need to be started again.",
+                    "Agents that were cut off go on by themselves or wait for you.",
                 ],
             )
         );

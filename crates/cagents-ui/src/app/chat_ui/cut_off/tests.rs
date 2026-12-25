@@ -137,9 +137,18 @@ fn a_chat_that_waits_for_its_earlier_agent_names_it_and_offers_nothing() {
     assert_eq!(runtime.cut_off_request(), None);
     assert_eq!(runtime.cut_off_request_beside_draft(), None);
 
+    // Nor does a pane that isn't connected ask for a message it can't send.
+    chat_runtime_mut(&mut app, card).disconnected = true;
+    let shown = visible_text(&app, card).join("\n");
+    assert!(shown.contains("takes messages again once"), "{shown}");
+    assert!(!shown.contains("Send a message"), "{shown}");
+    assert!(!shown.contains("Reconnect"), "{shown}");
+    assert!(!chat_runtime(&app, card).composer_submit_available());
+
     told(&mut app, card, None, None);
     let shown = visible_text(&app, card).join("\n");
     assert!(!shown.contains("PID 42"), "{shown}");
+    assert!(shown.contains("Reconnect"), "{shown}");
 
     // Without what still runs there is nothing to say.
     told(&mut app, card, Some(LEFT_RUNNING), None);

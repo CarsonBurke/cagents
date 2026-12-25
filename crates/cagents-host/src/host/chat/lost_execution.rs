@@ -535,57 +535,6 @@ fn goes_on(running: usize) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod left_running_tests {
-    use super::{goes_on, left_running_words};
-    use crate::terminal::ipc::{LostProcess, ProcessStart};
-
-    fn process(pid: i32, name: &str, proved: bool) -> LostProcess {
-        LostProcess {
-            process: ProcessStart { pid, start: 7 },
-            name: name.into(),
-            command: String::new(),
-            proved,
-        }
-    }
-
-    #[test]
-    fn what_still_runs_is_named_as_the_agent_only_where_it_is() {
-        let agent = process(42, "claude", true);
-        let child = process(43, "node", true);
-        assert_eq!(left_running_words(&[], &[agent.process]), None);
-        assert_eq!(
-            left_running_words(std::slice::from_ref(&agent), &[agent.process]).unwrap(),
-            format!(
-                "This chat's earlier agent is still running: claude (PID 42). {}",
-                goes_on(1)
-            )
-        );
-        assert_eq!(
-            left_running_words(
-                &[agent.clone(), child.clone(), process(44, "sleep", true)],
-                &[agent.process]
-            )
-            .unwrap(),
-            format!(
-                "This chat's earlier agent is still running: claude (PID 42). So is something it started: node (PID 43), sleep (PID 44). {}",
-                goes_on(3)
-            )
-        );
-        // Its PID is another process's by now.
-        let reused = ProcessStart { pid: 43, start: 1 };
-        assert_eq!(
-            left_running_words(std::slice::from_ref(&child), &[reused]).unwrap(),
-            format!(
-                "Something this chat's earlier agent started is still running: node (PID 43). {}",
-                goes_on(1)
-            )
-        );
-        let unproved = left_running_words(&[process(44, "", false)], &[]).unwrap();
-        assert!(unproved.contains("may have started"), "{unproved}");
-    }
-}
-
 /// The processes a person ending what `found` lists would choose: every one
 /// proved to be the conversation's, as the pane's action does.
 #[cfg(test)]
@@ -753,5 +702,56 @@ pub(super) fn what_holds_after_startup(
             Ok(Some(Holds::Running))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod left_running_tests {
+    use super::{goes_on, left_running_words};
+    use crate::terminal::ipc::{LostProcess, ProcessStart};
+
+    fn process(pid: i32, name: &str, proved: bool) -> LostProcess {
+        LostProcess {
+            process: ProcessStart { pid, start: 7 },
+            name: name.into(),
+            command: String::new(),
+            proved,
+        }
+    }
+
+    #[test]
+    fn what_still_runs_is_named_as_the_agent_only_where_it_is() {
+        let agent = process(42, "claude", true);
+        let child = process(43, "node", true);
+        assert_eq!(left_running_words(&[], &[agent.process]), None);
+        assert_eq!(
+            left_running_words(std::slice::from_ref(&agent), &[agent.process]).unwrap(),
+            format!(
+                "This chat's earlier agent is still running: claude (PID 42). {}",
+                goes_on(1)
+            )
+        );
+        assert_eq!(
+            left_running_words(
+                &[agent.clone(), child.clone(), process(44, "sleep", true)],
+                &[agent.process]
+            )
+            .unwrap(),
+            format!(
+                "This chat's earlier agent is still running: claude (PID 42). So is something it started: node (PID 43), sleep (PID 44). {}",
+                goes_on(3)
+            )
+        );
+        // Its PID is another process's by now.
+        let reused = ProcessStart { pid: 43, start: 1 };
+        assert_eq!(
+            left_running_words(std::slice::from_ref(&child), &[reused]).unwrap(),
+            format!(
+                "Something this chat's earlier agent started is still running: node (PID 43). {}",
+                goes_on(1)
+            )
+        );
+        let unproved = left_running_words(&[process(44, "", false)], &[]).unwrap();
+        assert!(unproved.contains("may have started"), "{unproved}");
     }
 }

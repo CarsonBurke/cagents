@@ -369,7 +369,8 @@ fn a_run_cut_off_says_what_still_runs_and_goes_on_once_that_ends() {
     let status = status.unwrap();
     assert!(status.contains(&format!("(PID {pid})")), "{status}");
     assert!(status.contains("earlier agent"), "{status}");
-    assert_eq!(chat.as_ref(), Some(&status));
+    // The status then says how often it was cut off.
+    assert_eq!(status.lines().next(), chat.as_deref(), "{status}");
     // It outlasts every attempt that another refusal would get.
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(work.state(work.run), State::Accepted);

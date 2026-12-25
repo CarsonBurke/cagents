@@ -626,8 +626,10 @@ running in chats, and names any it finds instead of starting. Then it sets the
 update aside and starts, and the daemon saves the conversation IDs as described
 above. It sets aside only the update it told you about: if that has changed
 since, starting cagents says what it finds. Terminals that were running need to
-be started again. Most agents that were cut off [carry on by
-themselves](agent-execution.md#results-and-retries). Other chats reopen by
+be started again. Agents that were cut off [go on by
+themselves](agent-execution.md#results-and-retries), except after an update from
+0.2.19: that version didn't record whether someone had asked an agent to stop, so
+they wait for you to continue them. Other chats reopen by
 themselves only if **Reopen chats and agents** is on
 ([`resume_sessions_after_reboot`](configuration.md)). You find your chats under
 **Resume chat** in the new tab (+) menu.

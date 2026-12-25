@@ -118,6 +118,14 @@ impl Runtime {
         .then_some(cut_off)
     }
 
+    /// Whether nothing can bring this chat back yet, as its earlier agent still
+    /// runs: a message would only be refused.
+    pub(super) fn waits_for_earlier_agent(&self) -> bool {
+        !self.is_draft()
+            && !self.snapshot.busy
+            && self.cut_off.borrow().as_ref().is_some_and(CutOff::waits)
+    }
+
     /// The request that has the agent look before it goes on, while there is
     /// no draft it would set aside.
     pub(super) fn cut_off_request(&self) -> Option<String> {
