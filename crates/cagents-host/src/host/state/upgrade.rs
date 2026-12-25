@@ -660,6 +660,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
         unfinished.exit_confirmed();
     }
     state.begin_shutdown();
+    state.stay_away();
     state.shutdown_capabilities.clear();
     Ok(counts)
 }

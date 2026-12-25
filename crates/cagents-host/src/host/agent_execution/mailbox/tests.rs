@@ -1,4 +1,5 @@
 mod interruption;
+mod wait_wakeup;
 
 use super::*;
 use crate::control::transcript_output::{Arrival, arrival_phrase};

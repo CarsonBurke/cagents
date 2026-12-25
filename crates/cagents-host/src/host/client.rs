@@ -887,6 +887,13 @@ fn serve_connection_inner<R: Into<Answer>>(
                     },
                     response => response,
                 };
+                if shutdown {
+                    // Before the answer, since whoever has it may end the
+                    // daemon at once.
+                    host.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .stay_away();
+                }
                 let response_failed =
                     push_response(&delivery, &proof, request_id, response).is_err();
                 if shutdown {

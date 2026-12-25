@@ -532,6 +532,7 @@ fn fixture_admission() -> DaemonAdmission {
         retirement_owned_by_updater: false,
         workspace_candidate: None,
         standby: None,
+        supervision: Default::default(),
         fixture_user: None,
         fixture_provider_scheduler: false,
     }
