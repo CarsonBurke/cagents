@@ -748,7 +748,10 @@ fn create_inner(
             thread: launch.session_id.clone(),
             name_revision: 0,
             start,
-            projects: None,
+            trust: None,
+            without_project: None,
+            chose_permissions: false,
+            project_notice: None,
             alias,
             cwd: launch.recipe.working_directory.clone(),
             expected_home,
@@ -988,6 +991,8 @@ enum Pending {
     },
     /// A typed `/goal`, whose answer settles what the composer sent.
     Goal(goal::Request),
+    /// The model chosen while a goal goes on, for the turns Codex starts.
+    GoalModel,
     /// The pause that goes with an interrupt, or Codex would start the goal's
     /// next turn.
     GoalStop {
@@ -1035,6 +1040,8 @@ enum Pending {
     /// answers.
     PermissionMode {
         mode: String,
+        /// Whether the mode does more than the project's limits.
+        beyond_limits: bool,
     },
     /// The model and effort asked for the rest of `turn`, whose answer says
     /// whether Codex took them into it.
@@ -1057,6 +1064,10 @@ enum Pending {
         id: String,
         turn: String,
     },
+    /// A `thread/settings/update` that holds a resumed thread to a project's
+    /// limits. Nothing is sent to it before Codex answers, and a refusal ends
+    /// the start.
+    Limits,
     /// A metadata-only lookup for a later side question after a stale sample.
     SideSource {
         source_order: u64,
@@ -1128,6 +1139,66 @@ const SANDBOXES: [(&str, &str); 3] = [
 
 const APPROVALS: [&str; 4] = ["untrusted", "on-request", "on-failure", "never"];
 
+/// Whether `current` lets a thread do more than `limit`, by `modes`, the
+/// strictest first. One Codex doesn't name may, and one cagents doesn't know,
+/// such as a granular policy, is left as it is.
+fn looser(modes: &[&str], limit: &str, current: &Value) -> bool {
+    if current.is_null() {
+        return true;
+    }
+    let rank = |mode: &str| modes.iter().position(|known| *known == mode);
+    current
+        .as_str()
+        .and_then(rank)
+        .is_some_and(|current| rank(limit).is_some_and(|limit| limit < current))
+}
+
+/// The limits of `trust`, those of a project that is off, that a thread with
+/// `approval` and `sandbox` does more than, as Codex's settings.
+fn beyond_limits(
+    trust: &crate::project_trust::CodexTrust,
+    approval: &Value,
+    sandbox: &Value,
+) -> serde_json::Map<String, Value> {
+    let limits = trust.limits.iter().filter_map(|(setting, limit)| {
+        if *setting == "sandbox" {
+            let (_, wanted) = SANDBOXES.iter().find(|(spelled, _)| spelled == limit)?;
+            let looser = looser(&SANDBOXES.map(|(_, kind)| kind), wanted, sandbox);
+            return looser.then(|| ("sandboxPolicy".into(), json!({"type":wanted})));
+        }
+        let looser = if trust.resumed.contains_key(setting) {
+            // Nothing else says what the project forbids.
+            approval != limit
+        } else {
+            // An agent that may not ask can't leave its sandbox either.
+            let kept = approval == "never" && sandbox != "dangerFullAccess";
+            !kept && looser(&APPROVALS, limit, approval)
+        };
+        looser.then(|| ((*setting).into(), json!(limit)))
+    });
+    limits.collect()
+}
+
+/// `mode` with the limits of `trust` in place of what does more than those, or
+/// as it is where cagents doesn't know it.
+pub fn mode_within(trust: &crate::project_trust::CodexTrust, mode: String) -> String {
+    let Some((approval, sandbox)) = permission_settings(&mode) else {
+        return mode;
+    };
+    let (mut approval, mut sandbox) = (json!(approval), json!({"type":sandbox}));
+    let mut limits = beyond_limits(trust, &approval, &sandbox["type"]);
+    if limits.is_empty() {
+        return mode;
+    }
+    if let Some(limit) = limits.remove("approvalPolicy") {
+        approval = limit;
+    }
+    if let Some(limit) = limits.remove("sandboxPolicy") {
+        sandbox = limit;
+    }
+    permission_mode(&approval, &sandbox).unwrap_or(mode)
+}
+
 /// How long a permission mode Codex took is still expected in its report.
 const MODE_REPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1166,6 +1237,8 @@ struct PendingRequest {
     frame: Value,
     actions: BTreeMap<String, Value>,
     kind: RequestKind,
+    /// See [`chat::Subject::is_for_a_person`].
+    for_a_person: bool,
 }
 fn execution_end(run: crate::model::RunId, outcome: crate::notifications::Kind, step: &mut Step) {
     for evidence in [
@@ -1308,7 +1381,16 @@ struct Codex {
     start: Value,
     /// Whether the project is trusted, as the thread's own configuration says
     /// it. Only for a server this conversation starts itself.
-    projects: Option<Value>,
+    trust: Option<crate::project_trust::CodexTrust>,
+    /// How the thread starts if Codex refuses the project's configuration.
+    /// Taken by the first refusal, so a second one ends the start.
+    without_project: Option<crate::project_trust::CodexFallback>,
+    /// Whether this chat was given a permission mode since it started that
+    /// does more than the project's limits. Subagents opened again are then no
+    /// longer held to those either. The mode itself is the chat's alone.
+    chose_permissions: bool,
+    /// What to say of the project once the thread started without it.
+    project_notice: Option<Item>,
     alias: Option<PathBuf>,
     cwd: PathBuf,
     expected_home: PathBuf,
@@ -1645,6 +1727,16 @@ fn provider_error_notice(text: String) -> Event {
     notice
 }
 
+/// What failed `turn`, where the conversation shows it: after the message it
+/// was answering and the work it had done.
+fn turn_failure(turn: &str, text: String) -> Event {
+    let mut notice = provider_error_notice(text);
+    if let Event::Item(item) = &mut notice {
+        item.id = format!("codex-error:{turn}");
+    }
+    notice
+}
+
 impl Codex {
     /// The item for a failure this child reported in `turn`. Codex gives a
     /// repeated error no ID of its own, so only the turn's first can be known
@@ -1692,6 +1784,10 @@ impl Codex {
             // Work observed after idle can belong to a different turn.
             self.turn_boundary.retire();
         }
+        if matches!(kind, Some("active" | "notLoaded")) && self.turn_boundary.errored().is_some() {
+            // Other work has begun, or nothing is left to complete the turn.
+            self.turn_boundary.retire();
+        }
         if lost_parent {
             self.notification_revision = self.notification_revision.wrapping_add(1);
             if let Some(turn) = self.turn_boundary.current() {
@@ -1699,7 +1795,12 @@ impl Codex {
                     self.model_turn_settled = true;
                 }
                 self.turn_diffs.remove(turn);
-                self.turn_boundary.retire();
+                if kind == Some("systemError") {
+                    // Codex says this before it completes the turn as failed.
+                    self.turn_boundary.end_on_error();
+                } else {
+                    self.turn_boundary.retire();
+                }
                 if !adopted || self.activity.turn_is_busy() {
                     TurnBoundary::Settled.publish(&mut step.events);
                 }
@@ -1867,14 +1968,18 @@ fn status_detail(status: &Value) -> String {
 /// Where the person stopped turn `turn`: one marker, whether the turn is
 /// seen ending or read back from history.
 fn stopped_marker(turn: &str) -> Item {
-    crate::chat::stopped_notice(format!("codex-stopped:{turn}"))
+    crate::chat::stopped_notice(stopped_id(turn))
+}
+
+fn stopped_id(turn: &str) -> String {
+    format!("codex-stopped:{turn}")
 }
 
 /// What turn `turn` failed on: one item, whether the turn is seen failing or
 /// read back from history.
 fn failed_marker(turn: &str, text: String) -> Item {
     let mut failure = Item {
-        id: format!("codex-notice:failed:{turn}"),
+        id: failed_id(turn),
         role: Role::System,
         content: ItemContent::Text {
             text,
@@ -1886,6 +1991,10 @@ fn failed_marker(turn: &str, text: String) -> Item {
     };
     chat::failure::mark_provider_error(crate::agent::Provider::Codex, &mut failure);
     failure
+}
+
+fn failed_id(turn: &str) -> String {
+    format!("codex-notice:failed:{turn}")
 }
 
 /// A turn status as a line a reader can act on.
@@ -1953,6 +2062,11 @@ fn plain_refusal(error: &mut Value) {
     let Some(message) = error["message"].as_str() else {
         return;
     };
+    // A setting's value may have a slash too, and the start needs to know that
+    // the configuration was refused.
+    if crate::project_trust::CodexFallback::applies_to(message) {
+        return;
+    }
     // A method has a slash; a parameter's value that Codex doesn't know hasn't.
     let method = message
         .split_once("unknown variant `")
@@ -2594,8 +2708,12 @@ fn parse_item_with_windows(
                     // whether because a later Codex introduced it or because
                     // the part never stated one. Showing the payload keeps the
                     // user's own input in the transcript, where rejecting it
-                    // would end the session that received it.
-                    _ => items.push(text(part_id, content.to_string(), false, Role::User)),
+                    // would end the session that received it. It is marked as
+                    // quoted, since what it holds may not be their words.
+                    _ => {
+                        let shown = chat::quotation::words(&content.to_string());
+                        items.push(text(part_id, shown.unwrap_or_default(), false, Role::User));
+                    }
                 }
             }
             items

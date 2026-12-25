@@ -25,6 +25,7 @@ pub struct Placeholder<'a, Message> {
     detail: Option<Cow<'a, str>>,
     action: Option<Element<'a, Message>>,
     height: Length,
+    announced: bool,
 }
 
 /// A centered statement that a pane is empty, unavailable or has failed.
@@ -35,6 +36,7 @@ pub fn placeholder<'a, Message>(title: impl Into<Cow<'a, str>>) -> Placeholder<'
         detail: None,
         action: None,
         height: Length::Fill,
+        announced: false,
     }
 }
 
@@ -63,6 +65,13 @@ impl<'a, Message> Placeholder<'a, Message> {
         self.height = height.into();
         self
     }
+
+    /// Has a screen reader say it as it appears, for a failure of something
+    /// the person waits for.
+    pub fn announced(mut self) -> Self {
+        self.announced = true;
+        self
+    }
 }
 
 /// The way on from a pane that is empty for want of a project.
@@ -81,7 +90,15 @@ impl<'a, Message: 'a> From<Placeholder<'a, Message>> for Element<'a, Message> {
             detail,
             action,
             height,
+            announced,
         } = placeholder;
+        let said = |text| {
+            if announced {
+                design::announced(text)
+            } else {
+                text
+            }
+        };
         let mut content = widget::column::with_capacity(4)
             .spacing(space::S)
             .align_x(Alignment::Center)
@@ -92,9 +109,11 @@ impl<'a, Message: 'a> From<Placeholder<'a, Message>> for Element<'a, Message> {
         let mut text = widget::column::with_capacity(2)
             .spacing(space::XXS)
             .align_x(Alignment::Center)
-            .push(design::heading(title).center());
+            .push(said(design::heading(title).center()));
         if let Some(detail) = detail {
-            text = text.push(design::caption(detail).wrapping(Wrapping::Word).center());
+            text = text.push(said(
+                design::caption(detail).wrapping(Wrapping::Word).center(),
+            ));
         }
         content = content.push(text);
         if let Some(action) = action {

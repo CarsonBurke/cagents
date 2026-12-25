@@ -11,13 +11,15 @@ use crate::{
 };
 
 /// `launch` is what a new agent starts with, on the account chosen and
-/// reserved for it; `request` keeps what was asked for.
+/// reserved for it; `request` keeps what was asked for. `led` is what the
+/// caller settles of it by what starts it.
 pub(in crate::host) fn submit_command(
     host: &SharedHost,
     origin: &Origin,
     request: Submit,
     command: &Prepared<'_>,
     launch: Option<(Spec, account_selection::ReservationGuard)>,
+    led: Led,
 ) -> Result<RunOutcome, RunError> {
     request
         .validate_client()
@@ -87,6 +89,7 @@ pub(in crate::host) fn submit_command(
                 &request,
                 selected.as_ref(),
                 recorded,
+                led,
                 command,
                 now(),
             );

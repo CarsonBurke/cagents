@@ -101,9 +101,9 @@ pub use project_list::{
     effective_width, files_block_id, files_block_id_for, files_filter_focus_id,
     files_filter_focus_id_for, files_scroll_id, files_scroll_id_for, focused_row,
     in_progress_focus_id, in_progress_holds_focus, opaque_row_fill, publish_branch_focus_id,
-    publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id, resize_handle_id,
-    search_focus_id, search_is_reachable, search_toggle_focus_id, selected_project, status_glyph,
-    view, view_in_window, workspace_mark, worktree_indicators,
+    publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id, push_focus_id,
+    resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
+    selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 use project_list::{
     FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls, folder_root, footer,
@@ -2086,6 +2086,7 @@ impl SidebarWorktree {
             folded_path: _,
             delete_name: _,
             paneless_accessible_name: _,
+            description: _,
         } = chrome;
         *id == other.id
             && *path == other.path
@@ -2148,6 +2149,10 @@ impl SidebarWorktree {
                 .as_ref()
                 .filter(|dirty| dirty.is_dirty())
                 .map(|dirty| dirty_label(dirty, false).into_boxed_str()),
+            // With no branch to name, the name has the path.
+            description: branch
+                .as_ref()
+                .map_or_else(Box::default, |_| path_label.into_boxed_str()),
             label: label.into_boxed_str(),
             pull_request: None,
         };
@@ -2403,11 +2408,14 @@ impl SidebarWorktree {
             self.chrome.label,
             self.path.display()
         );
+        let mut description = self.path.display().to_string();
         if let Some(pr) = &self.chrome.pull_request {
-            use std::fmt::Write as _;
-            let _ = write!(tooltip, "\nPull request #{}: {}", pr.number, pr.title);
+            let line = format!("\nPull request #{}: {}", pr.number, pr.title);
+            tooltip.push_str(&line);
+            description.push_str(&line);
         }
         self.chrome.tooltip = tooltip.into_boxed_str();
+        self.chrome.description = description.into_boxed_str();
     }
 }
 
@@ -2465,6 +2473,9 @@ struct WorktreeChrome {
     /// a long list, built once so naming them allocates nothing per frame.
     paneless_accessible_name: Box<str>,
     tooltip: Box<str>,
+    /// What `tooltip` says that `accessible_name` doesn't: where the worktree
+    /// is and what its pull request is called.
+    description: Box<str>,
     dirty_badge: Option<Box<str>>,
     pull_request: Option<SidebarPullRequest>,
 }
@@ -3136,8 +3147,10 @@ pub enum MutationKind {
     Stage,
     Unstage,
     Discard,
-    /// Undoing a discard.
+    /// Undoing a discard, or the choice of a conflict's side.
     RestoreDiscarded,
+    /// Keeping one side of a conflicted file.
+    ResolveConflict,
     Commit,
     Push,
     /// Reading what the remote holds, without changing the branch.
@@ -3165,6 +3178,7 @@ impl MutationKind {
             Self::Unstage => "Unstaging…",
             Self::Discard => "Discarding…",
             Self::RestoreDiscarded => "Restoring…",
+            Self::ResolveConflict => "Resolving…",
             Self::Commit => "Committing…",
             Self::Push => "Pushing…",
             Self::Fetch => "Fetching…",
@@ -3193,7 +3207,11 @@ impl MutationKind {
     pub fn rewrites_files(self) -> bool {
         matches!(
             self,
-            Self::Discard | Self::RestoreDiscarded | Self::Stash | Self::RestoreStash
+            Self::Discard
+                | Self::RestoreDiscarded
+                | Self::ResolveConflict
+                | Self::Stash
+                | Self::RestoreStash
         )
     }
 
@@ -4863,7 +4881,9 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         remote_branch: String,
     },
-    CancelPublish,
+    CancelPublish {
+        key: ActiveWorktreeKey,
+    },
     LoadMoreHistory {
         key: ActiveWorktreeKey,
         page: u32,
@@ -4939,11 +4959,11 @@ pub fn reveal<T: Send + 'static>(id: Id) -> cosmic::iced::Task<T> {
     reveal_navigation_row(id, false)
 }
 
-/// Focuses and reveals the row `next` as the rows of the channels `leaving`
-/// go, while one of them has the keyboard or nothing does any more. A control
-/// elsewhere that has it by then, such as the message being typed, keeps it.
-pub fn hand_on_from_channels<T: Send + 'static>(
-    leaving: impl IntoIterator<Item = ChannelId>,
+/// Focuses and reveals the row `next` as the rows `leaving` go, while one of
+/// them has the keyboard or nothing does any more. A control elsewhere that
+/// has it by then, such as the message being typed, keeps it.
+pub fn hand_on_from_rows<T: Send + 'static>(
+    leaving: impl IntoIterator<Item = SelectionRow>,
     next: SelectionRow,
 ) -> cosmic::iced::Task<T> {
     use cosmic::iced::advanced::widget::{Operation, operation};
@@ -4986,11 +5006,15 @@ pub fn hand_on_from_channels<T: Send + 'static>(
         // close.
         leaving: leaving
             .into_iter()
-            .flat_map(|id| {
-                [
-                    selection_row_focus_id(SelectionRow::Channel(id)),
-                    entity_id("channel.delete", id),
-                ]
+            .flat_map(|row| {
+                let delete = match row {
+                    SelectionRow::Channel(id) => Some(entity_id("channel.delete", id)),
+                    SelectionRow::Worktree(project, id) => {
+                        Some(worktree_row_id("worktree.delete", project, id))
+                    }
+                    SelectionRow::Project(_) | SelectionRow::Card(_) => None,
+                };
+                std::iter::once(selection_row_focus_id(row)).chain(delete)
             })
             .collect(),
         next: selection_row_focus_id(next),

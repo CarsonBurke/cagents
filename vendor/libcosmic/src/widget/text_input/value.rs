@@ -2,6 +2,7 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: MIT
 
+use iced::advanced::graphics::text::cosmic_text::{word_selection_end, word_selection_start};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// The value of a [`TextInput`].
@@ -72,6 +73,19 @@ impl Value {
                     + UnicodeSegmentation::graphemes(next_word, true).count()
                     + UnicodeSegmentation::graphemes(&next_string[..i] as &str, true).count()
             })
+    }
+
+    /// Returns the start and end of the word that a double click at the given
+    /// grapheme `index` selects, as it does in a text editor.
+    #[must_use]
+    pub fn word_at(&self, index: usize) -> (usize, usize) {
+        let text = self.to_string();
+        let index = self.byte_index_at_grapheme(index);
+
+        (
+            self.grapheme_index_at_byte(word_selection_start(&text, index)),
+            self.grapheme_index_at_byte(word_selection_end(&text, index)),
+        )
     }
 
     /// Returns a new [`Value`] containing the graphemes from `start` until the

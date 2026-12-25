@@ -204,8 +204,9 @@ fn decision_label(asked: Asked, id: &str, value: &Value) -> String {
         _ => id,
     };
     match name {
+        "accept" if asked == Asked::Folder => "Allow this folder in this chat",
         "accept" if asked == Asked::Page => "Submit",
-        "accept" => "Allow once",
+        "accept" => chat::subject::ALLOW_ONCE,
         chat::ALLOW_TOOL_IN_CHAT => "Allow in this chat",
         chat::ALLOW_TOOL_ALWAYS => chat::ALLOW_AND_REMEMBER,
         "acceptForSession" => {
@@ -216,10 +217,10 @@ fn decision_label(asked: Asked, id: &str, value: &Value) -> String {
             };
         }
         "decline" if asked == Asked::Page => "Decline",
-        "decline" | "deny" => "Deny",
+        "decline" | "deny" => chat::subject::DENY,
         "cancel" if asked == Asked::Page => "Cancel",
         "cancel" if asked == Asked::Form => "Deny and cancel",
-        "cancel" => "Deny and stop the turn",
+        "cancel" => chat::subject::DENY_AND_STOP,
         "grant-turn" => "Allow for this turn",
         "grant-session" => "Allow in this chat",
         "submit" => "Submit answers",
@@ -296,14 +297,12 @@ const TAKE_BACK: &str = "in this chat and every new one on this Codex account, a
      To take it back, remove it from rules/default.rules in the account's Codex folder.";
 
 /// What a decision does beyond answering this request, how long that lasts
-/// and where it applies; empty for one that only answers it.
+/// and where it applies; empty for one that only answers it. One that isn't
+/// known says so.
 fn decision_terms(asked: Asked, id: &str, value: &Value) -> String {
     match (id, value.as_str()) {
-        // Codex's protocol leaves open which answers grant the folder.
         (_, Some("accept")) if asked == Asked::Folder => {
-            return "Codex may also take this as leave to write in that folder until this chat \
-                    closes."
-                .into();
+            return chat::subject::ACCEPTS_FOLDER.into();
         }
         ("grant-turn", _) => {
             return "Codex keeps this access until it finishes this turn.".into();
@@ -343,8 +342,11 @@ fn decision_terms(asked: Asked, id: &str, value: &Value) -> String {
         }
         _ => {}
     }
-    let Some(decision) = value.as_object().filter(|_| offered(id)) else {
+    if !offered(id) || matches!(value.as_str(), Some("accept" | "decline" | "cancel")) {
         return String::new();
+    }
+    let Some(decision) = value.as_object() else {
+        return chat::subject::UNKNOWN_ANSWER.into();
     };
     if let Some(command) = command_rule(value) {
         // Codex runs a command its rules allow without its sandbox.
@@ -359,9 +361,14 @@ fn decision_terms(asked: Asked, id: &str, value: &Value) -> String {
             NetworkAction::Deny => format!("Refuses network access to {host}, {TAKE_BACK}"),
         };
     }
-    match decision.values().next() {
+    let terms = match decision.values().next() {
         Some(terms) if decision.len() == 1 => crate::chat::readable::value(terms),
         _ => crate::chat::readable::value(value),
+    };
+    if terms.trim().is_empty() {
+        chat::subject::UNKNOWN_ANSWER.into()
+    } else {
+        terms
     }
 }
 
@@ -436,9 +443,9 @@ pub(super) fn subject_details(
             "kind" if value == "writeStdin" => subject
                 .notes
                 .push("This is sent as input to a command that is already running.".into()),
-            "kind" if value == "humanCommand" => subject
-                .notes
-                .push("Managed checkpoint: a person has to decide each time.".into()),
+            "kind" if value == "humanCommand" => {
+                subject.notes.push(chat::subject::PERSON_DECIDES.into())
+            }
             // A later Codex's kind of request, which its card says it is.
             "kind" => subject.detail("Kind", crate::chat::readable::value(&value)),
             _ => {

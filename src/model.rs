@@ -80,12 +80,6 @@ pub enum Residency {
     },
 }
 
-impl Residency {
-    pub fn is_renderable(&self) -> bool {
-        matches!(self, Self::Hot)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CardState {
     pub id: CardId,
@@ -379,7 +373,7 @@ fn passwd_shell() -> Option<String> {
     }
 }
 
-fn is_valid_shell(candidate: &str) -> bool {
+pub(crate) fn is_valid_shell(candidate: &str) -> bool {
     let path = Path::new(candidate);
     if candidate.is_empty() || !path.is_absolute() {
         return false;
@@ -1368,10 +1362,6 @@ impl ChannelTitleSource {
     /// the channel's conversation.
     pub fn is_given(self) -> bool {
         matches!(self, Self::Manual | Self::Agent)
-    }
-
-    pub fn accepts(self, title: &str, suggested: Self) -> bool {
-        !suggested.is_given() && (title.is_empty() || suggested > self)
     }
 
     /// Refreshes from the same conversation only after its shared ownership has

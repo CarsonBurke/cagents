@@ -18,7 +18,7 @@ use memory::can_label_links;
 // The inspected conversation's chats label their links from the same list.
 pub(super) use conversation::Watch as ConversationWatch;
 pub(super) use conversation::copy_menu;
-pub(super) use conversation::watch_retry_delay;
+pub(super) use conversation::refusal_delay;
 pub(super) use copy::{CopyAs, Copying};
 
 /// How long the Work header's copy button says it copied.
@@ -894,12 +894,27 @@ impl Cagents {
     /// Scrolls `card`'s inspector to its source control, with the keyboard
     /// on its header when the keyboard asked.
     fn reveal_source_control(&self, card: CardId) -> Task<Message> {
-        crate::ui_controls::reveal_at_top(
-            context_sections::section_header_id(card, context_sections::Section::Workspace),
-            super::pane_inspector::card_sections_id(card),
-            !crate::interaction::pointer_pressed_last(),
-        )
-        .map(cosmic::Action::App)
+        let header =
+            context_sections::section_header_id(card, context_sections::Section::Workspace);
+        let list = super::pane_inspector::card_sections_id(card);
+        let focus = !crate::interaction::pointer_pressed_last();
+        if self.workspace_heads(card) {
+            // Its header stays above the list, which its changes start.
+            let start = iced::widget::scrollable::scroll_to(
+                list,
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(0.0),
+                },
+            )
+            .map(cosmic::Action::App);
+            if !focus {
+                return start;
+            }
+            let focus = iced::widget::operation::focus(header).map(cosmic::Action::App);
+            return Task::batch([start, focus]);
+        }
+        crate::ui_controls::reveal_at_top(header, list, focus).map(cosmic::Action::App)
     }
 
     /// The conversation a chat pane holds.

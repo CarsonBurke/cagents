@@ -226,7 +226,21 @@ pub fn walked_option_of<'a, Message: 'a>(
     })
 }
 
+/// `content`, a control for the pointer whose action the keyboard has another
+/// way to: Tab passes over it, while a reader still finds it.
+pub fn passed_by_tab<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(Semantics {
+        content: content.into(),
+        role: Kind::Own,
+        passed: true,
+    })
+}
+
 enum Kind<'a> {
+    /// Whatever the content says it is.
+    Own,
     List {
         /// A list box or a menu.
         role: Role,
@@ -470,6 +484,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Semantics<'_, Message> {
             .as_widget()
             .a11y_nodes(layout, &tree.children[0], cursor);
         match &self.role {
+            Kind::Own => accessible,
             Kind::List {
                 role,
                 id,

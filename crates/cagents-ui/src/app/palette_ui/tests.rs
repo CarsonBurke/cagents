@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::Provider;
 use crate::sidebar::SidebarChannel;
 
 /// Presses `event` in the open palette as the window does: the palette's
@@ -1151,6 +1152,7 @@ fn ranked_app() -> (Cagents, tempfile::TempDir) {
         ("Fix the login page", Vec::new()),
         ("keyboard shortcuts rewrite", Vec::new()),
         ("rename everything", Vec::new()),
+        ("Fix Actions cache", Vec::new()),
     ]
     .into_iter()
     .enumerate()
@@ -1243,6 +1245,66 @@ fn what_is_typed_finds_what_it_means_first() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The mode Claude Code calls Don't ask is found by that name and by the one
+/// cagents shows, however either is typed. A chat without the mode has
+/// nowhere for them to lead.
+#[test]
+fn a_permission_mode_s_names_find_where_it_is_chosen() {
+    const PICKER: &str = "Choose chat permissions";
+    for provider in [Provider::Claude, Provider::Codex] {
+        let (mut app, _directory) = palette_over_chat(provider);
+        assert!(found(&mut app, "permissions").contains(&PICKER.to_owned()));
+        for query in [
+            "Allowed actions only",
+            "allowed actions",
+            "allowed",
+            "Don't ask",
+            "don’t ask",
+            "dont ask",
+            "dontAsk",
+        ] {
+            let found = found(&mut app, query);
+            if provider == Provider::Claude {
+                assert_eq!(found.first().map(String::as_str), Some(PICKER), "{query}");
+            } else {
+                assert!(!found.contains(&PICKER.to_owned()), "{query}: {found:?}");
+            }
+        }
+    }
+}
+
+/// A word that is only part of a mode's name isn't asking for the mode: what
+/// has the word in its title comes first.
+#[test]
+fn part_of_a_permission_mode_s_name_leaves_titles_first() {
+    let (mut app, _directory) = palette_over_chat(Provider::Claude);
+    let found = found(&mut app, "actions");
+    assert_eq!(
+        found.first().map(String::as_str),
+        Some("Open channel: Fix Actions cache · cagents")
+    );
+    assert!(found.contains(&"Choose chat permissions".to_owned()));
+}
+
+/// The palette open over a new chat of `provider`, among [`ranked_app`]'s
+/// channels.
+fn palette_over_chat(provider: Provider) -> (Cagents, tempfile::TempDir) {
+    let (mut app, directory) = ranked_app();
+    drop(app.update_palette(Action::Close));
+    super::super::chat_ui::tests::draft_chat_for_provider(&mut app, provider);
+    drop(app.update_palette(Action::Open));
+    (app, directory)
+}
+
+/// What the palette lists for `query`, best first.
+fn found(app: &mut Cagents, query: &str) -> Vec<String> {
+    drop(app.update_palette(Action::Query(query.into())));
+    app.palette
+        .results()
+        .map(|entry| entry.label.clone())
+        .collect()
 }
 
 /// A command that would do nothing isn't offered, and comes back with what
@@ -1688,6 +1750,38 @@ fn held_palette_pane_action_refuses_deleting_workspaces_and_closing_projects() {
 }
 
 #[test]
+fn a_pane_or_workspace_chosen_during_a_save_says_to_wait() {
+    const WAIT: &str = "Wait for the file to finish saving, then try again.";
+    let (mut app, target, _) = inactive_palette_pane(false);
+    let focused = app.workspace.focused().unwrap();
+    let runtime = repository_widget::RepositoryRuntime::post_persist_failure_fixture(focused).0;
+    app.card_state_mut(focused).unwrap().kind = CardKind::Repository(runtime.descriptor.clone());
+    app.cards
+        .insert(focused, CardRuntime::Repository(Box::new(runtime)));
+    assert!(app.focused_repository_is_saving());
+    let recents = app.settings.palette_recents.clone();
+
+    drop(app.cycle_workspace(
+        crate::workspace::FocusDirection::Right,
+        keyboard::Modifiers::ALT,
+    ));
+    assert_eq!(
+        app.status.take().map(|notice| notice.message).as_deref(),
+        Some(WAIT)
+    );
+
+    drop(app.update(Message::Palette(Action::Open)));
+    drop(app.update(Message::Palette(Action::Query("@held pane".into()))));
+    assert_eq!(app.palette.selected, Some(EntryIdentity::Pane(target)));
+    drop(app.update(Message::Palette(Action::Submit)));
+
+    assert!(app.palette.is_open(), "the choice can be made again");
+    assert_eq!(app.palette_refusal(), Some(WAIT));
+    assert_eq!(app.workspace.focused(), Some(focused));
+    assert_eq!(app.settings.palette_recents, recents);
+}
+
+#[test]
 fn captured_pane_focus_refuses_a_closed_target_and_a_modal() {
     let mut app = settings_focus_fixture();
     let focused = app.workspace.focused();
@@ -2044,6 +2138,85 @@ fn palette_row_accessibility_keeps_actionable_full_labels_after_target_reset() {
     assert_button(&after, replacement, "Held new agent");
 }
 
+/// A screen reader goes through the open palette as it is drawn: the field,
+/// the results, then the keys that act on them, each as one phrase. A result
+/// says the shortcut its key caps show.
+#[test]
+fn the_palette_reads_in_the_order_it_is_drawn() {
+    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::{Size, mouse};
+    use iced_accessibility::accesskit::{Node, NodeId, Role};
+
+    let (mut app, _, _) = inactive_palette_pane(false);
+    drop(app.update_palette(Action::Open));
+    drop(app.update_palette(Action::Query(">toggle projects sidebar".into())));
+    let (label, chords) = app
+        .palette
+        .results()
+        .find_map(|entry| match &entry.detail {
+            Detail::Shortcut { chords, .. } if !chords.is_empty() => {
+                Some((entry.label.clone(), chords.clone()))
+            }
+            _ => None,
+        })
+        .expect("showing the projects sidebar has a shortcut");
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = app.palette_surface().unwrap();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(1000.0, 1600.0)),
+    );
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let tops: Vec<NodeId> = accessible
+        .root()
+        .iter()
+        .map(|node| node.id().clone().into())
+        .collect();
+    let nodes: Vec<(NodeId, Node)> = accessible.into();
+    fn read<'a>(nodes: &'a [(NodeId, Node)], id: NodeId, heard: &mut Vec<&'a Node>) {
+        let (_, node) = nodes
+            .iter()
+            .find(|(node, _)| *node == id)
+            .expect("every node is in the tree");
+        heard.push(node);
+        for child in node.children() {
+            read(nodes, *child, heard);
+        }
+    }
+    let mut heard = Vec::new();
+    for top in tops {
+        read(&nodes, top, &mut heard);
+    }
+    let place = |what: &str, found: &dyn Fn(&Node) -> bool| {
+        heard
+            .iter()
+            .position(|node| found(node))
+            .unwrap_or_else(|| panic!("{what} is read"))
+    };
+    let field = place("the field", &|node| node.role() == Role::EditableComboBox);
+    let option = place("the command", &|node| {
+        node.role() == Role::ListBoxOption && node.label() == Some(label.as_str())
+    });
+    let hint = place("the hint", &|node| node.label() == Some("Escape: close"));
+    assert!(field < option && option < hint, "{field} {option} {hint}");
+
+    let spoken = crate::interaction::spoken_chords(
+        chords
+            .iter()
+            .map(|chord| crate::interaction::KeyChord::new(chord.as_str())),
+    );
+    assert_eq!(
+        heard[option].description(),
+        Some(format!("Shortcut: {spoken}").as_str())
+    );
+    assert!(!spoken.contains('+'), "{spoken}");
+}
+
 #[test]
 fn native_palette_press_cannot_transfer_to_another_target_at_the_same_row() {
     use iced::advanced::widget::Tree;
@@ -2239,6 +2412,37 @@ fn keyboard_selection_refuses_a_removed_pane_and_a_replaced_workspace_path() {
             Some("That palette result is no longer available. Choose another result.")
         );
     }
+}
+
+#[test]
+fn a_highlighted_channel_stays_highlighted_when_its_checkout_is_first_read() {
+    use crate::{model::WorktreeId, sidebar::SidebarWorktree};
+
+    let (mut app, _, ids) = super::super::sidebar_selection_ui::tests::fixture();
+    Arc::make_mut(&mut app.durable).channels[0].checkout = Some("/selection-project/work".into());
+    app.refresh_sidebar_channels();
+    drop(app.update(Message::Palette(Action::Query("#Channel 0".into()))));
+    assert!(app.selected_palette_index().is_some());
+
+    app.sidebar_model.projects.last_mut().unwrap().worktrees = [
+        ("/selection-project", "main"),
+        ("/selection-project/work", "work"),
+    ]
+    .map(|(path, branch)| {
+        SidebarWorktree::from_durable(WorktreeId::new(), path.into(), Some(branch.into()))
+    })
+    .into();
+    app.refresh_sidebar_channels();
+    app.refresh_palette();
+
+    let index = app
+        .selected_palette_index()
+        .expect("the channel is still highlighted");
+    assert!(matches!(
+        &app.palette.results().nth(index).unwrap().message,
+        Message::Sidebar(SidebarAction::ActivateRow(activation))
+            if activation.row() == SelectionRow::Channel(ids[0])
+    ));
 }
 
 #[test]

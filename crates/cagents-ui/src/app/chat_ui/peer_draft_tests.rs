@@ -878,6 +878,85 @@ fn a_send_that_changes_account_survives_its_pane_changing_before_the_answer() {
     }
 }
 
+/// The question a chat asked goes with it to the terminal, so what was typed
+/// for it here is kept with the draft, and the secret beside it is not.
+#[test]
+fn a_peers_switch_to_the_terminal_keeps_the_answer_begun_here() {
+    use super::unsent_answers::tests::{assert_secret_is_nowhere, begin, type_secret};
+
+    let mut peer = peer();
+    let mut open = started(&peer.draft);
+    open.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    let snapshot = Snapshot {
+        session_id: open.launch.session_id.clone(),
+        ready: true,
+        ..Snapshot::default()
+    };
+    let handle = ClientHandle::fixture(open.clone(), snapshot.clone());
+    open.proof = handle.proof();
+    drop(project(
+        &mut peer.app,
+        peer.channel,
+        peer.card,
+        CardKind::Chat(open.clone()),
+    ));
+    let attach = attempt_target(&peer);
+    drop(peer.app.handle_chat_ui(Action::Ready(
+        attach,
+        Ready(Arc::new(Mutex::new(Some(Ok(Arc::new(handle)))))),
+    )));
+    begin(&mut peer.app, peer.card);
+    type_secret(&mut peer.app, peer.card);
+
+    let CardKind::Terminal(mut terminal) = crate::app::tests::terminal_card_state().kind else {
+        unreachable!()
+    };
+    terminal.launch = open
+        .launch
+        .terminal_recipe()
+        .expect("the chat has a terminal");
+    let source = terminal.id;
+    drop(project(
+        &mut peer.app,
+        peer.channel,
+        peer.card,
+        CardKind::Terminal(terminal),
+    ));
+    let origin = peer
+        .app
+        .terminal_return_draft(source, Some(&open))
+        .expect("the words are kept with their conversation");
+    assert_eq!(
+        peer.app.durable.kept_chat_drafts[&origin].text,
+        "It has the trace"
+    );
+    assert!(peer.app.chat_ui.unsent_answers.is_empty());
+    assert_secret_is_nowhere(&mut peer.app);
+
+    // Once it is a chat again they are in its message box.
+    let mut back = open.clone();
+    back.id = TerminalId::new();
+    back.proof = None;
+    drop(project(
+        &mut peer.app,
+        peer.channel,
+        peer.card,
+        CardKind::Chat(back.clone()),
+    ));
+    let attach = attempt_target(&peer);
+    let handle = ClientHandle::fixture(back, snapshot);
+    drop(peer.app.handle_chat_ui(Action::Ready(
+        attach,
+        Ready(Arc::new(Mutex::new(Some(Ok(Arc::new(handle)))))),
+    )));
+    assert_eq!(
+        super::tests::chat_runtime(&peer.app, peer.card)
+            .composer
+            .text(),
+        "It has the trace"
+    );
+}
+
 /// Another window switches the chat to its terminal and back. What is typed
 /// here returns with its conversation, and never opens in another one that the
 /// terminal went on to.
@@ -1847,35 +1926,41 @@ fn closes_waiting_on_a_question_go_on_when_it_ends_elsewhere() {
 /// question, which the reader has not seen.
 #[test]
 fn an_answer_to_a_question_that_ended_does_not_answer_the_next() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let mut working = |thread| super::tests::working_chat(&mut app, thread);
-    let asked = working("asked-thread");
-    let next = working("next-thread");
+    for answer in [
+        Message::ConfirmChatClose,
+        Message::EscapeDialog,
+        Message::CancelDialog,
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let mut working = |thread| super::tests::working_chat(&mut app, thread);
+        let asked = working("asked-thread");
+        let next = working("next-thread");
 
-    drop(app.update(Message::EndCard(asked)));
-    assert!(app.chat_close_asked(asked));
-    drop(app.begin_card_close(next));
-    assert_eq!(app.terminal_close_state.queued.len(), 1);
-    let Some(CardKind::Chat(session)) = app.card_state(asked).map(|state| state.kind.clone())
-    else {
-        panic!("expected a chat");
-    };
-    app.replace_chat_conversation(
-        asked,
-        chat::Session {
-            id: TerminalId::new(),
-            ..session
-        },
-    );
+        drop(app.update(Message::EndCard(asked)));
+        assert!(app.chat_close_asked(asked));
+        drop(app.begin_card_close(next));
+        assert_eq!(app.terminal_close_state.queued.len(), 1);
+        let Some(CardKind::Chat(session)) = app.card_state(asked).map(|state| state.kind.clone())
+        else {
+            panic!("expected a chat");
+        };
+        app.replace_chat_conversation(
+            asked,
+            chat::Session {
+                id: TerminalId::new(),
+                ..session
+            },
+        );
 
-    drop(app.update(Message::ConfirmChatClose));
+        drop(app.update(answer));
 
-    assert!(app.chat_close_asked(next));
-    assert!(!app.chat_close_owned(next));
-    assert!(
-        app.card_state(next)
-            .is_some_and(|state| state.existence.is_open())
-    );
+        assert!(app.chat_close_asked(next));
+        assert!(!app.chat_close_owned(next));
+        assert!(
+            app.card_state(next)
+                .is_some_and(|state| state.existence.is_open())
+        );
+    }
 }
 
 /// A window attached to a conversation another window is starting holds its
@@ -2030,11 +2115,11 @@ fn a_chat_with_history_that_lost_its_provider_does_not_hold_a_message() {
 }
 
 /// Esc goes through update like the dialog's buttons, so the close waiting
-/// behind the question gets its turn straight away. It answers the question
-/// even when the composer the question opened over captured it.
+/// behind the question gets its turn straight away, whether the question drawn
+/// answers it or the window does before the question's first frame.
 #[test]
 fn escape_on_the_question_lets_the_next_close_ask() {
-    for captured in [false, true] {
+    for drawn in [false, true] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let mut working = |thread| {
             let card =
@@ -2055,13 +2140,21 @@ fn escape_on_the_question_lets_the_next_close_ask() {
         assert!(app.chat_close_asked(asked));
 
         // Escape answers the question within its own update.
-        drop(app.update(Message::KeyEvent {
-            event: crate::app::dialog_ui::tests::key_press(iced::keyboard::key::Named::Escape),
-            captured,
-        }));
+        let event = crate::app::dialog_ui::tests::key_press(iced::keyboard::key::Named::Escape);
+        if drawn {
+            let confirm = widget::Id::new("dialog.chat-close.confirm");
+            drop(crate::app::dialog_ui::tests::press(
+                &mut app, confirm, event,
+            ));
+        } else {
+            drop(app.update(Message::KeyEvent {
+                event,
+                captured: false,
+            }));
+        }
 
-        assert!(app.chat_close_asked(next), "captured={captured}");
-        assert!(!app.chat_close_owned(asked), "captured={captured}");
+        assert!(app.chat_close_asked(next), "drawn={drawn}");
+        assert!(!app.chat_close_owned(asked), "drawn={drawn}");
     }
 }
 

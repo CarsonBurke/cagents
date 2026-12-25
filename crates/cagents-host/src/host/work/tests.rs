@@ -809,6 +809,7 @@ fn rate_limited(reset_in: Duration) -> forge::Outcome {
     forge::Outcome::Failed(forge::Failure {
         message: "GitHub rate limit reached. Retrying at 18:42 UTC".into(),
         retry_at: Some(crate::github::polling::now() + reset_in.as_secs()),
+        renamed: false,
     })
 }
 
@@ -936,7 +937,7 @@ fn only_a_persons_refresh_has_tickets_that_could_not_be_read_tried_again() {
     for (client, in_agent_session) in [(PERSON, false), (AGENT, true)] {
         host.lock().unwrap().register_client(client);
         host.client_standing()
-            .record_peer(client, None, in_agent_session, false, None);
+            .record_peer(client, None, None, in_agent_session, false, None);
     }
     let retries = |client, fresh| {
         crate::host::client::process_request(

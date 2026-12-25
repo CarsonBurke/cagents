@@ -1193,7 +1193,7 @@ impl Index {
     /// new. `None` if the file is not a continuation of what was indexed.
     fn grown(&self, rollout: &Rollout, capture_ids: bool) -> std::io::Result<Option<Self>> {
         // Changed at the same length, it was rewritten rather than continued.
-        if rollout.metadata().len() <= self.ending.end() || !rollout.continues(&self.ending) {
+        if rollout.bytes() <= self.ending.end() || !rollout.continues(&self.ending) {
             return Ok(None);
         }
         let ending = rollout.ending()?;
@@ -1347,7 +1347,7 @@ impl Rollouts {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        if revision.len <= BATCH_BYTES {
+        if rollout.bytes() <= BATCH_BYTES {
             let (items, closing) = rollout.read();
             let items = Arc::new(items);
             if closing.as_ref().and_then(FileRevision::of) == Some(revision) && cacheable(&items) {
@@ -2535,6 +2535,28 @@ mod tests {
         // None was seen, or none was looked for: the listing stands.
         assert_eq!(headed(Some(false)), (true, Some(Provider::Claude)));
         assert_eq!(headed(None), (true, Some(Provider::Claude)));
+    }
+
+    /// An agent running here is read by its ID, so its name is refused as an
+    /// unknown handle is, which must not send the caller to another computer.
+    #[test]
+    fn an_agents_name_is_not_a_handle() {
+        let mut agent = member(ORIGINAL, ORIGINAL, Relation::Child, false);
+        agent.session.title = Some("tests".into());
+        agent.session.delegation = Some(Delegation {
+            agent: "33334444-0000-4000-8000-000000000004".parse().unwrap(),
+            owner: Owner::User,
+            run: None,
+            run_state: None,
+        });
+        let listed = listing(vec![agent]);
+        let read = |handle| resolve(&listed, &HashMap::new(), &HashSet::new(), handle);
+        let refused = read("tests").unwrap_err();
+        assert!(
+            refused.starts_with(&format!("{NO_SESSION} tests;")),
+            "{refused}"
+        );
+        assert_eq!(read("33334444").unwrap().session.id.to_string(), ORIGINAL);
     }
 
     #[test]

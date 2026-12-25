@@ -4,15 +4,15 @@ use super::*;
 use cagents::control::grammar::agents::*;
 #[cfg(test)]
 use cagents::control::transcript_output::read_run;
-use cagents::control::transcript_output::{ARRIVED, PLACED_IN, PlacedIn};
+use cagents::control::transcript_output::{ARRIVED, PLACED_IN, PlacedIn, WORK_ACCEPTED};
 use cagents::{
     agent_execution::{
         Accepted, Agent, Authority, Control, Destination, HostedSession, Operation, Placement,
         ProviderExit, Reply, Run, Spec, State, Submit, Summary, Surface,
         TAKEN_OVER_AFTER_INTERRUPTION, Target,
-        directory::{Member, Scope},
+        directory::{self, Member, Relation, Scope},
     },
-    model::{AgentId, RunId},
+    model::{AgentId, RunId, TerminalId},
     terminal::ipc::{capabilities::Capability, named::AgentLost},
     workspace_model::primary_checkout,
 };
@@ -243,7 +243,7 @@ pub(super) fn state_label(state: cagents::agent_execution::State) -> &'static st
         cagents::agent_execution::State::Succeeded => "Succeeded",
         cagents::agent_execution::State::Failed => "Failed",
         cagents::agent_execution::State::Cancelled => "Cancelled",
-        cagents::agent_execution::State::Interrupted => "Outcome uncertain",
+        cagents::agent_execution::State::Interrupted => "Outcome unknown",
     }
 }
 
@@ -1083,6 +1083,75 @@ fn resolve(summaries: &[Summary], handle: &str) -> Result<Option<Handle>, AppErr
     }
 }
 
+/// What the commands that act on any session's agent take: an agent, or a
+/// conversation no agent record is of, such as one the person started.
+#[derive(Debug, Clone, PartialEq)]
+enum Named {
+    Agent(AgentId),
+    Chat(Box<Member>),
+}
+
+impl Named {
+    /// The ID the daemon takes, which for a chat is its session's.
+    fn id(&self) -> AgentId {
+        match self {
+            Self::Agent(agent) => *agent,
+            Self::Chat(member) => AgentId::from_uuid(member.session.id.as_uuid()),
+        }
+    }
+}
+
+/// How much of an ID names a session the caller didn't start.
+const ELSEWHERE_PREFIX: usize = 4;
+
+/// What `handle` names among `members`, the listed sessions, whoever started
+/// them: by the session, its lineage, its agent or that agent's run, as a
+/// whole ID or as the start of only one session's. A terminal without an
+/// agent is `cagents terminal`'s. Whether the caller may act on it is the
+/// daemon's to say.
+fn named_elsewhere(members: Vec<Member>, handle: &str) -> Result<Option<Named>, AppError> {
+    let wanted = handle.trim().to_ascii_lowercase();
+    if wanted.len() < ELSEWHERE_PREFIX {
+        return Ok(None);
+    }
+    let mut found: Vec<Member> = members
+        .into_iter()
+        .filter(|member| {
+            let session = &member.session;
+            let delegation = session.delegation.as_ref();
+            session.relation != Relation::Myself
+                && (delegation.is_some() || session.surface == directory::Surface::Chat)
+                && [
+                    Some(session.id.to_string()),
+                    Some(session.lineage.0.to_string()),
+                    delegation.map(|delegation| delegation.agent.to_string()),
+                    delegation
+                        .and_then(|delegation| delegation.run)
+                        .map(|run| run.to_string()),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|id| id.starts_with(&wanted))
+        })
+        .collect();
+    if found.len() > 1 {
+        return Err(AppError::new(
+            "handle",
+            format!(
+                "{handle} matches {} sessions; type more of the ID",
+                found.len()
+            ),
+        ));
+    }
+    Ok(found.pop().map(|member| {
+        let agent = member.session.delegation.as_ref();
+        match agent.map(|delegation| delegation.agent) {
+            Some(agent) => Named::Agent(agent),
+            None => Named::Chat(Box::new(member)),
+        }
+    }))
+}
+
 /// The caller's authority and, once a command first needs the daemon, a
 /// connection to it and the caller's agents.
 struct Session {
@@ -1110,9 +1179,17 @@ impl Session {
 
     fn call(&mut self, operation: Operation) -> Result<Reply, AppError> {
         let authority = self.context.authority.clone();
-        self.client()?
-            .agent(authority, operation)
-            .map_err(protocol_error)
+        let reply = self.client()?.agent(authority, operation);
+        if reply
+            .as_ref()
+            .is_err_and(|error| !matches!(error, ControlError::Remote { .. }))
+        {
+            // A refusal answered this request. After any other failure the
+            // answer may still come, and must not be taken for that of this
+            // session's next request, such as a prompt.
+            self.connection = None;
+        }
+        reply.map_err(protocol_error)
     }
 
     /// Changes `agent`'s settings, refused by a daemon too old to take them
@@ -1132,7 +1209,7 @@ impl Session {
             .ok_or_else(|| {
                 AppError::new(
                     "daemon_incompatible",
-                    "The running cagents background service is older than this command and can't change an agent's model, effort or fast mode. Restart cagents so the background service updates, then run the command again",
+                    older_service("The running cagents background service is older than this command and can't change an agent's model, effort or fast mode."),
                 )
             })
     }
@@ -1269,6 +1346,45 @@ impl Session {
         }
     }
 
+    /// An agent as [`Self::agent`] names it, or any other session's agent or
+    /// chat by its ID, for the commands that may act on those too. Without a
+    /// listing, only the caller's own agents have handles.
+    fn any_agent(&mut self, handle: &str) -> Result<Named, AppError> {
+        let own = resolve(self.summaries()?, handle);
+        if let Ok(Some(_)) = own {
+            return self.agent(handle).map(Named::Agent);
+        }
+        let wanted = handle.trim().to_ascii_lowercase();
+        let several = own.is_err()
+            && self.summaries()?.iter().any(|summary| {
+                summary.agent.id.to_string().starts_with(&wanted)
+                    || summary.run.to_string().starts_with(&wanted)
+            });
+        if !several && let Some(named) = named_elsewhere(self.listed(), handle)? {
+            return Ok(named);
+        }
+        self.agent(handle).map(Named::Agent)
+    }
+
+    /// Closes a conversation no agent record is of, as its pane's Close does.
+    fn close_chat(&mut self, chat: TerminalId) -> Result<(), AppError> {
+        let authority = self
+            .context
+            .scoped()
+            .then(|| self.context.authority.clone());
+        let client = self.client()?;
+        if let Some(authority) = authority {
+            client.authenticate(authority).map_err(protocol_error)?;
+        }
+        let session = client
+            .list_chats()
+            .map_err(protocol_error)?
+            .into_iter()
+            .find(|session| session.id == chat)
+            .ok_or_else(|| AppError::new("agent.close", "That chat is closed already"))?;
+        client.close_chat(session).map_err(protocol_error)
+    }
+
     /// The interrupted run of `agent` that `given`, a run ID or the start of
     /// one, names. A whole ID is the daemon's to judge: it may name a run
     /// acknowledged already, whose submission is being retried.
@@ -1321,6 +1437,21 @@ impl Session {
     /// one's usage limit and account. A listing is context for a status, so
     /// one that fails leaves the status as it was rather than failing it.
     fn members(&mut self, agents: &[AgentId]) -> Vec<Member> {
+        self.listed()
+            .into_iter()
+            .filter(|member| {
+                member
+                    .session
+                    .delegation
+                    .as_ref()
+                    .is_some_and(|delegation| agents.contains(&delegation.agent))
+            })
+            .collect()
+    }
+
+    /// Every session the daemon lists, the caller's own first; none if it
+    /// can't say.
+    fn listed(&mut self) -> Vec<Member> {
         let Ok(Reply::Sessions(mut listing)) = self.call(Operation::Sessions(Scope::All)) else {
             return Vec::new();
         };
@@ -1343,18 +1474,7 @@ impl Session {
                 self.connection = None;
             }
         }
-        listing
-            .caller
-            .into_iter()
-            .chain(listing.sessions)
-            .filter(|member| {
-                member
-                    .session
-                    .delegation
-                    .as_ref()
-                    .is_some_and(|delegation| agents.contains(&delegation.agent))
-            })
-            .collect()
+        listing.caller.into_iter().chain(listing.sessions).collect()
     }
 
     /// The daemon's Accounts, which says what new agents start with there.
@@ -1582,6 +1702,9 @@ pub(super) fn execute_with_context(
             };
             let owner = channel_repository.as_deref().unwrap_or(&repository);
             // The daemon refuses a checkout whose view it does not hold.
+            let channel = channel
+                .map(|channel| super::channels::channel_id(session.client()?, channel))
+                .transpose()?;
             let explicit = channel
                 .map(cagents::agent_execution::Placement::Channel)
                 .or_else(|| {
@@ -1697,6 +1820,12 @@ pub(super) fn execute_with_context(
             let acknowledge_interrupted = acknowledge_interrupted
                 .map(|run| session.interrupted_run(agent, &run))
                 .transpose()?;
+            // Before the settings, which would outlast a refused prompt.
+            let authority = session.context.authority.clone();
+            session
+                .client()?
+                .check_follow_up(&authority)
+                .map_err(protocol_error)?;
             // Before the prompt, so it runs under them; a refusal sends
             // nothing.
             let applied = match settings.settings() {
@@ -1758,13 +1887,15 @@ pub(super) fn execute_with_context(
             }
             if let Some(applied) = applied {
                 let name = session.handles(&[agent.to_string()]).name(agent);
-                output.human = format!("{}\n{}", settings_line(&name, &applied), output.human);
-                output.data["settings"] = json!(applied);
+                add_settings(&mut output, &name, &applied);
             }
             Ok(output)
         }
         AgentCommand::Status { agent, show } => {
-            let agent = session.agent(&agent)?;
+            let agent = match session.any_agent(&agent)? {
+                Named::Agent(agent) => agent,
+                Named::Chat(member) => return chat_status(&mut session, &member),
+            };
             let reply = session.call(Operation::Status(agent))?;
             let mut status = status_reply(reply)?;
             status.observe_turn(
@@ -1983,7 +2114,7 @@ pub(super) fn execute_with_context(
             })
         }
         AgentCommand::Requests { agent } => {
-            let agent = session.agent(&agent)?;
+            let agent = session.any_agent(&agent)?.id();
             let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
             Ok(CommandOutput {
                 command: "agent.requests",
@@ -1997,17 +2128,35 @@ pub(super) fn execute_with_context(
             action,
             fields,
         } => {
-            let agent = session.agent(&agent)?;
+            let agent = session.any_agent(&agent)?.id();
             let answers = answers(&fields)?;
-            let requests = requests_reply(session.call(Operation::Control {
+            // The ID alone wouldn't say what was answered.
+            let title = if super::human_output() {
+                session
+                    .call(Operation::Requests(agent))
+                    .and_then(requests_reply)
+                    .ok()
+                    .and_then(|asked| asked.into_iter().find(|asked| asked.id == request))
+                    .map(|asked| asked.title)
+            } else {
+                None
+            };
+            let answered = session.call(Operation::Control {
                 agent,
                 command: Control::Answer {
                     request_id: request.clone(),
                     action: action.clone(),
                     answers,
                 },
-            })?)?;
-            let mut human = format!("Answered {request} with {action}");
+            });
+            let requests = match answered {
+                Ok(reply) => requests_reply(reply)?,
+                Err(error) => {
+                    let handles = session.handles_about(agent, None);
+                    return Err(unanswered(error, &handles.name(agent)));
+                }
+            };
+            let mut human = answered_line(title.as_deref(), &request, &action);
             if !requests.is_empty() {
                 human.push_str("\n\n");
                 human.push_str(&requests_lines(
@@ -2026,7 +2175,7 @@ pub(super) fn execute_with_context(
             agent,
             including_subagents,
         } => {
-            let agent = session.agent(&agent)?;
+            let agent = session.any_agent(&agent)?.id();
             let (requests, interrupted) = session.interrupt(agent, including_subagents)?;
             let mut human = format!(
                 "Interrupted agent {}{}",
@@ -2066,7 +2215,21 @@ pub(super) fn execute_with_context(
                     "Name an agent or pass --interrupted",
                 ));
             };
-            let agent = session.agent(&agent)?;
+            let agent = match session.any_agent(&agent)? {
+                Named::Agent(agent) => agent,
+                Named::Chat(member) => {
+                    let chat = member.session.id;
+                    session.close_chat(chat)?;
+                    return Ok(CommandOutput {
+                        command: "agent.close",
+                        human: format!(
+                            "Closed chat {}",
+                            session.handles(&[chat.to_string()]).name(chat)
+                        ),
+                        data: json!({"chat": chat}),
+                    });
+                }
+            };
             let Reply::Closed(agent) = session.call(Operation::Close(agent))? else {
                 return Err(AppError::new("agent.close", "Unexpected close response"));
             };
@@ -2080,6 +2243,35 @@ pub(super) fn execute_with_context(
             })
         }
     }
+}
+
+/// The status of a conversation no agent record is of, which has no runs: its
+/// line in the listing of sessions, and what it waits on.
+fn chat_status(session: &mut Session, member: &Member) -> Result<CommandOutput, AppError> {
+    let chat = member.session.id;
+    let agent = AgentId::from_uuid(chat.as_uuid());
+    let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
+    let mut human = super::sessions::format_member_line(member);
+    if !requests.is_empty() {
+        human.push_str("\n\n");
+        human.push_str(&requests_lines(
+            agent,
+            &requests,
+            session.handles(&[chat.to_string()]),
+        ));
+    }
+    human.push_str(&format!(
+        "\nRead its conversation with `{} transcript {chat}`",
+        super::format::program()
+    ));
+    Ok(CommandOutput {
+        command: "agent.status",
+        data: json!({
+            "session": super::sessions::session_json(member, super::sessions::now_ms()),
+            "requests": requests,
+        }),
+        human,
+    })
 }
 
 /// What an interrupt did to the runs waiting behind the one it stopped, said
@@ -2106,11 +2298,22 @@ fn interrupted_queue(
     }
     if let Some(next) = interrupted.next {
         said.push_str(&format!(
-            "\nA message that was waiting runs next: run {}",
+            "\nWhat was waiting runs next: run {}",
             handles.name(next)
         ));
     }
     said
+}
+
+/// Adds to a follow-up's `output` the settings it changed, after the first
+/// line, which readers of the output parse.
+fn add_settings(
+    output: &mut CommandOutput,
+    name: &str,
+    applied: &cagents::agent_execution::AppliedSettings,
+) {
+    output.human = with_second_line(&output.human, &settings_line(name, applied));
+    output.data["settings"] = json!(applied);
 }
 
 /// What an agent's settings are now, and when they apply.
@@ -2738,7 +2941,8 @@ fn provider_line(member: &Member) -> Option<&'static str> {
 }
 
 /// Whether an account's standing is worth a line in a run's status: its
-/// allowance is past the warning mark, used up, or needs a new sign-in.
+/// allowance is past the warning mark, used up, or needs a new sign-in, or
+/// its provider still refuses it.
 /// Once one of the reading's windows has reset, its Warning or Limited
 /// counts only while a window that has not reset is still past the warning
 /// mark: the old status no longer says anything about the allowance. A
@@ -2752,6 +2956,9 @@ fn account_needs_attention(account: &cagents::agent_execution::directory::Sessio
                     && window.remaining_fraction < 1.0 - cagents::account::WARNING_FRACTION
             })
     };
+    if account.standing() == Some(UsageStatus::Limited) {
+        return true;
+    }
     match account.status {
         Some(UsageStatus::NeedsLogin) => true,
         Some(UsageStatus::Warning | UsageStatus::Limited) => still_spent(),
@@ -2800,7 +3007,7 @@ fn accepted_wait_error(
     );
     error.details = Some(Value::Object(details));
     error.message = format!(
-        "{}; work was accepted as agent {} run {} with idempotency key {key:?}; recover with cagents --device={device} agent wait {}; repeat the submission only with the same idempotency key",
+        "{}{WORK_ACCEPTED}{} run {} with idempotency key {key:?}; recover with cagents --device={device} agent wait {}; repeat the submission only with the same idempotency key",
         error.message, accepted.agent.id, accepted.run.id, accepted.run.id
     );
     error
@@ -3115,7 +3322,13 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
             if !field.choices.is_empty() {
                 let choices: Vec<_> = field.choices.iter().map(|c| c.id.as_str()).collect();
                 line.push_str(&format!(" (one of {}", choices.join(", ")));
+                if !field.choices_only {
+                    line.push_str(", or an answer of your own");
+                }
                 line.push_str(if field.multiple { "; repeatable)" } else { ")" });
+            }
+            if field.secret {
+                line.push_str(" (secret, and this command shows what you type)");
             }
             lines.push(line);
         }
@@ -3138,6 +3351,27 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
         "answers it",
     )]));
     printable_lines(&lines.join("\n"))
+}
+
+/// Says which prompt was answered, by its title where that is known.
+fn answered_line(title: Option<&str>, request: &str, action: &str) -> String {
+    match title.map(str::trim).filter(|title| !title.is_empty()) {
+        Some(title) => format!("Answered \"{}\" with {action}", printable(title)),
+        None => format!("Answered {request} with {action}"),
+    }
+}
+
+/// A refused answer to `agent`, saying how to read what it asks now when the
+/// prompt it was for is gone.
+fn unanswered(mut error: AppError, agent: &str) -> AppError {
+    if error.message.contains(cagents::chat::PROMPT_GONE) {
+        error.message.push_str("\n\n");
+        error.message.push_str(&super::format::hint(&[(
+            format!("{} agent requests {agent}", super::format::program()),
+            "lists what it asks now",
+        )]));
+    }
+    error
 }
 
 /// What a request asks, as a terminal may print it. A model or a file it

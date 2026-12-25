@@ -509,6 +509,7 @@ impl Cagents {
         if enclosing.is_none() {
             tasks.push(self.settle_fresh_chat_starts());
             tasks.push(self.settle_pane_resumes());
+            tasks.push(self.settle_agent_project_reopens());
         }
         (Task::batch(tasks), projection)
     }
@@ -593,10 +594,11 @@ impl Cagents {
         } else {
             let fresh = self.settle_fresh_chat_starts();
             let resumed = self.settle_pane_resumes();
-            if fresh.units() == 0 && resumed.units() == 0 {
+            let reopened = self.settle_agent_project_reopens();
+            if fresh.units() == 0 && resumed.units() == 0 && reopened.units() == 0 {
                 task
             } else {
-                Task::batch([task, fresh, resumed])
+                Task::batch([task, fresh, resumed, reopened])
             }
         };
         (task, projection.widen(settled_projection))
@@ -1495,10 +1497,7 @@ impl Cagents {
             ModelUpdate::DiskFull(full) => {
                 self.shared_views.disk_full = full;
                 if full {
-                    let disk = match crate::device::selected() {
-                        Some(device) => format!("The disk on {} is full.", device.name),
-                        None => "The disk is full.".to_owned(),
-                    };
+                    let disk = Self::full_disk();
                     self.status = Some(
                         TransientNotice::warning(
                             Raised::Asked,
@@ -1593,7 +1592,9 @@ impl Cagents {
             proof.filter(|_| self.durable.workspace_model_identity == Some(model.identity)),
         );
         self.shared_views.registry_unavailable = false;
-        self.browser_agents.reconnected();
+        if let Some(trust) = &mut self.settings_ui.device_trust {
+            trust.reconnected();
+        }
         let old_seed_refusals = self.join_workspace_model(model.identity);
         if old_seed_refusals.is_some()
             && let Some(report) = registry_report()
@@ -1609,6 +1610,16 @@ impl Cagents {
         }
         self.install_workspace_model_snapshot(model);
         let device_pick = self.check_device_project_pick_registry();
+        // A terminal this window already keeps for itself was closed before
+        // that: the registry holds it no more, so nobody closed it since. The
+        // person was told it keeps working here, and may be working in it.
+        let kept = |id: &CardId| {
+            self.durable.local_only_cards.contains(id)
+                && self
+                    .card_state(*id)
+                    .is_some_and(|card| matches!(card.kind, CardKind::Terminal(_)))
+        };
+        let closed: Vec<_> = closed.into_iter().filter(|id| !kept(id)).collect();
         self.shared_views.closed.extend(closed);
         let opened = self.rebind_published_project_reopens();
         let closed = self.apply_closed_project_tombstones();
