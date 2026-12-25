@@ -340,6 +340,19 @@ fn what_changed_is_read_whole_or_asked_for_again() {
     whose["chat_update"]["update"]["metadata"]["native_continuity"] = json!("Telepathic");
     assert!(read(&whose).is_none());
 
+    // A subagent whose status is new to this version stays, or every change
+    // would name one that isn't there.
+    let mut helped = change.clone();
+    let update = &mut helped["chat_update"]["update"];
+    update["metadata"]["subagents"] = json!([{
+        "id": "helper", "kind": "explore", "description": "Look around",
+        "status": "Meditating", "items": [],
+    }]);
+    update["children"] = json!([{"id": "helper", "order": [], "changes": []}]);
+    let helped = read(&helped).unwrap();
+    assert_eq!(helped.metadata.subagents[0].status, ToolStatus::Running);
+    assert_eq!(helped.changes, known.changes);
+
     let mut drawn = change.clone();
     drawn["chat_update"]["update"]["changes"][0]["Replace"]["content"] =
         json!({"Hologram": {"depth": 3}});
@@ -355,6 +368,14 @@ fn what_changed_is_read_whole_or_asked_for_again() {
             .is_none()
     );
     assert!(serde_json::from_str::<Presented>(r#"{"pong": {}}"#).is_err());
+}
+
+#[test]
+fn a_window_of_an_unknown_kind_is_told_from_a_known_one() {
+    let shown = |told: Value| serde_json::from_value::<Shown>(told).unwrap().0;
+    assert_eq!(shown(json!("Kept")), Some(Scope::Kept));
+    assert_eq!(shown(json!("Elsewhere")), None);
+    assert_eq!(shown(json!({"Borrowed": {"rows": 1}})), None);
 }
 
 #[test]
