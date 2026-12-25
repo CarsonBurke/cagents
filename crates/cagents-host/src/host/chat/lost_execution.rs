@@ -279,25 +279,40 @@ pub(super) fn lost_owners(
     host: &SharedHost,
     session: &Session,
 ) -> Result<Vec<crate::daemon::holder_registry::Record>, String> {
+    let mut owners: Vec<_> = owners_with_retirement(host, session)?
+        .into_iter()
+        .map(|(owner, _)| owner)
+        .collect();
+    owners.dedup();
+    Ok(owners)
+}
+
+/// [`lost_owners`], each with whether this source records its retirement. The
+/// discovery record of a helper that was killed stays behind and never does, so
+/// an owner can be here twice.
+fn owners_with_retirement(
+    host: &SharedHost,
+    session: &Session,
+) -> Result<Vec<(crate::daemon::holder_registry::Record, bool)>, String> {
     let boot = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .proof()
         .boot_id
         .clone();
-    let mut owners: Vec<crate::daemon::holder_registry::Record> =
-        registered_native_owner(session)?.into_iter().collect();
+    let mut owners: Vec<_> = registered_native_owner(session)?
+        .into_iter()
+        .map(|owner| (owner, false))
+        .collect();
     if let Ok(registry) = crate::host::agent_execution::registry(host) {
         owners.extend(
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .native_actor_owners_of(session.id)?
-                .into_iter()
-                .map(|(owner, _)| owner),
+                .native_actor_owners_of(session.id)?,
         );
     }
-    owners.retain(|owner| owner.boot == boot);
+    owners.retain(|(owner, _)| owner.boot == boot);
     owners.dedup();
     Ok(owners)
 }
@@ -348,6 +363,16 @@ pub(in crate::host) fn lost_processes(
         None
     };
     let owners = lost_owners(host, session)?;
+    processes_of(host, session, &owners, end)
+}
+
+/// [`lost_processes`] of `owners`, under the claim that ending any needs.
+fn processes_of(
+    host: &SharedHost,
+    session: &Session,
+    owners: &[crate::daemon::holder_registry::Record],
+    end: &[crate::terminal::ipc::ProcessStart],
+) -> Result<Vec<crate::terminal::ipc::LostProcess>, String> {
     if owners.iter().any(|owner| owner.holder.is_current()) {
         return Err(HELPER_STILL_RUNS.into());
     }
@@ -409,6 +434,156 @@ pub(in crate::host) fn lost_processes(
             proved: survivor.proved,
         })
         .collect())
+}
+
+/// What a conversation says that can't be opened again because the agent from
+/// before, or something it started, outlived its helper. `None` where nothing
+/// of it is known to run, whatever else keeps it closed.
+///
+/// These are the processes the start itself refuses for: those
+/// [`lost_processes`] finds, but not of an owner whose retirement is recorded.
+/// The start takes that one as ended, whatever its close left running.
+pub(in crate::host) fn left_running(host: &SharedHost, session: &Session) -> Option<String> {
+    let found = owners_with_retirement(host, session).and_then(|owners| {
+        let retired = |owner: &crate::daemon::holder_registry::Record| {
+            owners.iter().any(|(other, retired)| {
+                *retired && other.holder == owner.holder && other.root == owner.root
+            })
+        };
+        let mut owners: Vec<_> = owners
+            .iter()
+            .map(|(owner, _)| owner)
+            .filter(|owner| !retired(owner))
+            .cloned()
+            .collect();
+        owners.dedup();
+        Ok((processes_of(host, session, &owners, &[])?, owners))
+    });
+    match found {
+        Ok((found, owners)) => {
+            let agents: Vec<_> = owners
+                .iter()
+                .map(|owner| crate::terminal::ipc::ProcessStart {
+                    pid: owner.root.pid,
+                    start: owner.root.start,
+                })
+                .collect();
+            left_running_words(&found, &agents)
+        }
+        Err(error) => {
+            tracing::debug!(chat = %session.id, %error, "cannot tell what still runs of a conversation");
+            None
+        }
+    }
+}
+
+/// [`left_running`] in words, of the processes `found`, where `agents` are the
+/// agents' own. How to end one is left out: this can be minutes old when it is
+/// read, and its PID another process's by then.
+fn left_running_words(
+    found: &[crate::terminal::ipc::LostProcess],
+    agents: &[crate::terminal::ipc::ProcessStart],
+) -> Option<String> {
+    let (agent, others): (Vec<_>, Vec<_>) = found
+        .iter()
+        .partition(|process| process.proved && agents.contains(&process.process));
+    let names = |processes: &[&crate::terminal::ipc::LostProcess]| {
+        processes
+            .iter()
+            .map(|process| {
+                crate::close_proof::named_process(
+                    (!process.name.is_empty()).then_some(process.name.as_str()),
+                    process.process.pid.unsigned_abs(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let started = if others.iter().all(|process| process.proved) {
+        "started"
+    } else {
+        "may have started"
+    };
+    let what = match (agent.is_empty(), others.is_empty()) {
+        (true, true) => return None,
+        (true, false) => format!(
+            "Something this chat's earlier agent {started} is still running: {}.",
+            names(&others)
+        ),
+        (false, true) => format!(
+            "This chat's earlier agent is still running: {}.",
+            names(&agent)
+        ),
+        (false, false) => format!(
+            "This chat's earlier agent is still running: {}. So is something it {started}: {}.",
+            names(&agent),
+            names(&others)
+        ),
+    };
+    Some(format!("{what} {}", goes_on(found.len())))
+}
+
+/// What the end of the `running` processes changes. Where a helper that died
+/// can't be shown to have left nothing behind, as on macOS, the end of what is
+/// seen doesn't open the conversation by itself.
+fn goes_on(running: usize) -> &'static str {
+    match (cfg!(target_os = "macos"), running) {
+        (true, 1) => "The chat can't go on while that runs.",
+        (true, _) => "The chat can't go on while any of that runs.",
+        (false, 1) => "The chat goes on by itself within about two minutes after that ends.",
+        (false, _) => "The chat goes on by itself within about two minutes after all of that ends.",
+    }
+}
+
+#[cfg(test)]
+mod left_running_tests {
+    use super::{goes_on, left_running_words};
+    use crate::terminal::ipc::{LostProcess, ProcessStart};
+
+    fn process(pid: i32, name: &str, proved: bool) -> LostProcess {
+        LostProcess {
+            process: ProcessStart { pid, start: 7 },
+            name: name.into(),
+            command: String::new(),
+            proved,
+        }
+    }
+
+    #[test]
+    fn what_still_runs_is_named_as_the_agent_only_where_it_is() {
+        let agent = process(42, "claude", true);
+        let child = process(43, "node", true);
+        assert_eq!(left_running_words(&[], &[agent.process]), None);
+        assert_eq!(
+            left_running_words(std::slice::from_ref(&agent), &[agent.process]).unwrap(),
+            format!(
+                "This chat's earlier agent is still running: claude (PID 42). {}",
+                goes_on(1)
+            )
+        );
+        assert_eq!(
+            left_running_words(
+                &[agent.clone(), child.clone(), process(44, "sleep", true)],
+                &[agent.process]
+            )
+            .unwrap(),
+            format!(
+                "This chat's earlier agent is still running: claude (PID 42). So is something it started: node (PID 43), sleep (PID 44). {}",
+                goes_on(3)
+            )
+        );
+        // Its PID is another process's by now.
+        let reused = ProcessStart { pid: 43, start: 1 };
+        assert_eq!(
+            left_running_words(std::slice::from_ref(&child), &[reused]).unwrap(),
+            format!(
+                "Something this chat's earlier agent started is still running: node (PID 43). {}",
+                goes_on(1)
+            )
+        );
+        let unproved = left_running_words(&[process(44, "", false)], &[]).unwrap();
+        assert!(unproved.contains("may have started"), "{unproved}");
+    }
 }
 
 /// The processes a person ending what `found` lists would choose: every one

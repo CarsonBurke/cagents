@@ -5,7 +5,7 @@
 //! lost, and the agent is never told of its end. Nothing is asked of the agent
 //! by itself.
 use super::*;
-use chat::unfinished::{CRASHED, CUT_OFF, Fact};
+use chat::unfinished::{CRASHED, CUT_OFF, Fact, LEFT_RUNNING};
 
 /// How a chat stopped, as the daemon says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +15,8 @@ pub(super) struct CutOff {
     commands: Option<String>,
     /// When the computer started, if that was since.
     restarted_at: Option<u64>,
+    /// It goes on by itself, but not while this, in whole sentences, holds.
+    waits: Option<String>,
 }
 
 impl CutOff {
@@ -23,13 +25,28 @@ impl CutOff {
         let crashed = match fact.kind.as_str() {
             CUT_OFF => false,
             CRASHED => true,
+            LEFT_RUNNING => {
+                return Some(Self {
+                    crashed: false,
+                    commands: None,
+                    restarted_at: None,
+                    waits: Some(fact.detail.clone()?),
+                });
+            }
             _ => return None,
         };
         Some(Self {
             crashed,
             commands: fact.detail.clone(),
             restarted_at: fact.restarted_at_ms,
+            waits: None,
         })
+    }
+
+    /// Whether the chat goes on by itself once something has ended, which is
+    /// then all there is to say of how its last turn ended.
+    pub(super) fn waits(&self) -> bool {
+        self.waits.is_some()
     }
 
     /// That the computer restarted since, without a full stop.
@@ -76,6 +93,10 @@ impl Runtime {
     /// last turn ended or stands between it and a message.
     pub(super) fn cut_off(&self) -> Option<CutOff> {
         let cut_off = self.cut_off.borrow().clone()?;
+        if cut_off.waits() {
+            return (!self.is_draft() && self.selected_subagent.is_none() && !self.snapshot.busy)
+                .then_some(cut_off);
+        }
         (!self.is_draft()
             && self.selected_subagent.is_none()
             && self.settled()
@@ -103,6 +124,7 @@ impl Runtime {
         self.composer_is_untouched()
             .then(|| self.cut_off())
             .flatten()
+            .filter(|cut_off| !cut_off.waits())
             .map(|cut_off| cut_off.request())
     }
 
@@ -111,13 +133,27 @@ impl Runtime {
     pub(super) fn cut_off_request_beside_draft(&self) -> Option<String> {
         let request = (!self.composer_is_untouched())
             .then(|| self.cut_off())
-            .flatten()?
+            .flatten()
+            .filter(|cut_off| !cut_off.waits())?
             .request();
         (!self.unsent_text().contains(&request)).then_some(request)
     }
 
     pub(super) fn cut_off_card(&self) -> Option<Element<'static, Message>> {
         let cut_off = self.cut_off()?;
+        if let Some(why) = cut_off.waits {
+            return Some(self.failure_card(
+                crate::ui_controls::tinted_icon(
+                    Icon::Warning,
+                    design::LEADING_ICON_SIZE,
+                    design::warning_color,
+                ),
+                "Waiting for the earlier agent to end".to_owned(),
+                vec![failure::card_text(why)],
+                Vec::new(),
+                None,
+            ));
+        }
         let untouched = self.composer_is_untouched();
         let provider = self.session.launch.provider.label();
         let heading = if cut_off.crashed {

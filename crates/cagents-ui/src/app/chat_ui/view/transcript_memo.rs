@@ -894,7 +894,13 @@ impl Runtime {
                 self.runs_again(),
             )
         });
+        // Asking again, as the others offer, is not for one that goes on once
+        // its earlier agent has ended.
+        let waits = cut_off
+            .as_ref()
+            .is_some_and(|(cut_off, ..)| cut_off.waits());
         let unknown_outcome = (self.finished_outcome() == TurnOutcome::Unknown
+            && !waits
             && closing_caption_raw.is_some()
             && self.finished_stamp.is_some())
         .then(|| {
@@ -936,7 +942,7 @@ impl Runtime {
                 footer: 0.0,
                 build: RowBuild::UnknownOutcome,
             });
-        } else if unanswered.is_some() {
+        } else if unanswered.is_some() && !waits {
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: 0,
@@ -946,7 +952,7 @@ impl Runtime {
                 footer: 0.0,
                 build: RowBuild::Unanswered,
             });
-        } else if unexplained_failure.is_some() {
+        } else if unexplained_failure.is_some() && !waits {
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: 0,

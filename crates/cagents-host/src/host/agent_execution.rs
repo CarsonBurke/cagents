@@ -1330,7 +1330,7 @@ fn start_with_interrupt(
                 .chats
                 .contains_key(&source.id);
             if let Err(error) = resume(host, &registry, &agent, &source) {
-                if resumes && reopens_later(host, agent.id, id, &error) {
+                if resumes && reopens_later(host, Some(&source), agent.id, id, &error) {
                     return Ok((Start::Queued { behind: None }, None));
                 }
                 return give_up(Some(&source), error);
@@ -1373,6 +1373,7 @@ pub(super) fn start_queued(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .queued_agent_runs()?;
+    forget_ended_reopenings(host)?;
     let mut again = false;
     for accepted in queued {
         if defers(&accepted) {
@@ -1398,15 +1399,73 @@ pub(super) fn start_queued(
     Ok(again)
 }
 
-/// Whether the courier tries again to open the conversation of `agent` for
-/// `run`, which the daemon goes on with, after `error`.
-fn reopens_later(host: &SharedHost, agent: AgentId, run: RunId, error: &str) -> bool {
-    let later = host.execution().reopening_failed(agent, run, now());
+/// Whether the courier tries again to open the conversation of `agent`, last
+/// in `chat`, for `run`, which the daemon goes on with, after `error`. While
+/// the agent from before still runs there, the run says so.
+fn reopens_later(
+    host: &SharedHost,
+    chat: Option<&chat::Session>,
+    agent: AgentId,
+    run: RunId,
+    error: &str,
+) -> bool {
+    let left = chat.and_then(|chat| super::chat::left_running(host, chat));
+    let said = host.execution().left_running(agent, run);
+    let later = host
+        .execution()
+        .reopening_failed(agent, run, now(), left.clone());
+    if said != left {
+        left_running_changed(host);
+    }
     if later {
         tracing::warn!(%error, %run, "cannot reopen a conversation yet; trying again later");
         mailbox::wake(host);
     }
     later
+}
+
+/// Forgets what still runs from before for each run that has ended since, or
+/// whose agent closed: it waits for nothing more. One that is not in the queue
+/// may only be on its way back there.
+fn forget_ended_reopenings(host: &SharedHost) -> Result<(), String> {
+    let waiting = host.execution().all_left_running();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let ended: Vec<_> = {
+        let registry = registry(host)?;
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        waiting
+            .into_iter()
+            .filter(|(agent, run, _)| {
+                registry
+                    .agent_run(*run)
+                    .is_ok_and(|run| run.state.is_terminal())
+                    || registry.agent(*agent).is_ok_and(|agent| agent.closed)
+            })
+            .collect()
+    };
+    for (agent, ..) in &ended {
+        host.execution().reopening_ended(*agent);
+    }
+    if !ended.is_empty() {
+        left_running_changed(host);
+    }
+    Ok(())
+}
+
+/// Has the windows and the phones ask anew what still runs from before.
+fn left_running_changed(host: &SharedHost) {
+    host.watchers().notifications_changed();
+    host.watchers().mobile_sessions_changed();
+}
+
+/// Has `run` say what still runs from before in its agent's conversation,
+/// while it waits for that to end.
+fn note_left_running(host: &SharedHost, run: &mut Run) {
+    if run.state == State::Accepted && run.result.diagnostic.is_none() {
+        run.result.diagnostic = host.execution().left_running(run.agent, run.id);
+    }
 }
 
 /// Reopens the conversation of an agent whose process ended, as its pane's
@@ -2103,7 +2162,15 @@ fn waits_to_reopen(
             return Ok(false);
         }
     }
-    if error != SHUT_DOWN && !reopens_later(host, accepted.agent.id, run, error) {
+    if error != SHUT_DOWN
+        && !reopens_later(
+            host,
+            hosted_chat(&accepted.agent),
+            accepted.agent.id,
+            run,
+            error,
+        )
+    {
         return Ok(false);
     }
     let queued_already = || {
@@ -2494,7 +2561,13 @@ fn dispatch(
         };
         return Err((state, error));
     }
+    let said = host
+        .execution()
+        .left_running(accepted.agent.id, accepted.run.id);
     host.execution().reopening_ended(accepted.agent.id);
+    if said.is_some() {
+        left_running_changed(host);
+    }
     save_identity();
     let automatic_dispatch_permitted =
         automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)?;
@@ -4331,6 +4404,7 @@ pub(super) fn process(
             let registry = registry(host)?;
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             note_takeover(&registry, &mut run)?;
+            note_left_running(host, &mut run);
             note_cut(&registry, &mut run)?;
             Ok(Reply::Status { agent, run })
         }
@@ -4344,6 +4418,7 @@ pub(super) fn process(
                 return Err(unowned_status(agent.id));
             }
             note_takeover(&registry, &mut run)?;
+            note_left_running(host, &mut run);
             note_cut(&registry, &mut run)?;
             Ok(Reply::Status { agent, run })
         }

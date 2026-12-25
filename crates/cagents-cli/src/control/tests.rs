@@ -260,11 +260,42 @@ fn upgrade_is_never_handed_to_an_older_owner_cli() {
         "--interrupt"
     ]));
     assert!(routed(&["cagents", "daemon", "prepare-upgrade", "--yes"]));
-    assert!(routed(&["cagents", "daemon", "abandon-upgrade", "--yes"]));
+    // An older one would neither look for running agents nor know the option.
+    for options in [&[][..], &[cagents::upgrade::IGNORE_RUNNING_AGENTS]] {
+        let abandon = [
+            &["cagents", "daemon", "abandon-upgrade", "--yes"][..],
+            options,
+        ]
+        .concat();
+        assert!(!routed(&abandon));
+    }
     assert!(routed(&["cagents", "daemon", "start"]));
     // The installer asks the replacement it names, never a staged owner.
     assert!(!routed(&["cagents", "daemon", "store-schema"]));
     assert!(!routed(&["cagents", "daemon", "downgrade-store", "22"]));
+}
+
+/// A script from before the check passes `--yes` alone.
+#[test]
+fn only_the_named_option_answers_for_agents_still_running() {
+    use clap::Parser;
+    let ignores = |options: &[&str]| {
+        let argv = ["cagents", "daemon", "abandon-upgrade"]
+            .into_iter()
+            .chain(options.iter().copied());
+        match super::Cli::try_parse_from(argv).unwrap().command {
+            super::TopCommand::Daemon {
+                command:
+                    super::DaemonCommand::AbandonUpgrade {
+                        yes: true,
+                        ignore_running_agents,
+                    },
+            } => ignore_running_agents,
+            _ => panic!("another command"),
+        }
+    };
+    assert!(!ignores(&["--yes"]));
+    assert!(ignores(&["--yes", cagents::upgrade::IGNORE_RUNNING_AGENTS]));
 }
 
 #[test]

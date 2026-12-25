@@ -29,6 +29,14 @@ const REOPENING_WAITS: [u64; 4] = [15_000, 30_000, 60_000, 120_000];
 #[cfg(test)]
 const REOPENING_WAITS: [u64; 4] = [20; 4];
 
+/// How long, in milliseconds, such a run waits between attempts while the
+/// agent from before still runs, and for how long in all.
+#[cfg(not(test))]
+const LEFT_RUNNING_WAIT: u64 = 120_000;
+#[cfg(test)]
+const LEFT_RUNNING_WAIT: u64 = 20;
+const LEFT_RUNNING_LIMIT: u64 = 24 * 60 * 60 * 1000;
+
 /// How long, in milliseconds, after one run that was cut off the next goes on.
 /// A computer that has just started would otherwise open every conversation it
 /// was cut off in at once.
@@ -43,6 +51,14 @@ struct Reopening {
     failures: usize,
     /// When it is tried again, in milliseconds since the epoch.
     due: u64,
+    left_running: Option<LeftRunning>,
+}
+
+/// What from before still runs in a conversation, so that it can't be opened.
+struct LeftRunning {
+    since: u64,
+    /// What the person is told of it.
+    why: String,
 }
 
 /// How long a run that ended has had subagents at work. A computer's sleep
@@ -132,23 +148,50 @@ impl ExecutionCoordination {
     }
 
     /// Records that opening the conversation of `agent` for `run` failed.
-    /// Whether it is to be tried again.
-    pub(in crate::host) fn reopening_failed(&self, agent: AgentId, run: RunId, now: u64) -> bool {
+    /// Whether it is to be tried again. `left_running` says what from before
+    /// still runs in it, where that is why: waiting for that to end uses up
+    /// none of the attempts.
+    pub(in crate::host) fn reopening_failed(
+        &self,
+        agent: AgentId,
+        run: RunId,
+        now: u64,
+        left_running: Option<String>,
+    ) -> bool {
         let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let failures = inner
+        let earlier = inner
             .reopenings
             .remove(&agent)
-            .filter(|reopening| reopening.run == run)
-            .map_or(0, |reopening| reopening.failures);
-        let Some(wait) = REOPENING_WAITS.get(failures) else {
-            return false;
+            .filter(|reopening| reopening.run == run);
+        let failures = earlier.as_ref().map_or(0, |reopening| reopening.failures);
+        let (failures, wait, left_running) = match left_running {
+            Some(why) => {
+                let since = earlier
+                    .and_then(|reopening| reopening.left_running)
+                    .map_or(now, |left| left.since);
+                if now.saturating_sub(since) >= LEFT_RUNNING_LIMIT {
+                    return false;
+                }
+                (
+                    failures,
+                    LEFT_RUNNING_WAIT,
+                    Some(LeftRunning { since, why }),
+                )
+            }
+            None => {
+                let Some(wait) = REOPENING_WAITS.get(failures) else {
+                    return false;
+                };
+                (failures + 1, *wait, None)
+            }
         };
         inner.reopenings.insert(
             agent,
             Reopening {
                 run,
-                failures: failures + 1,
-                due: now.saturating_add(*wait),
+                failures,
+                due: now.saturating_add(wait),
+                left_running,
             },
         );
         true
@@ -180,6 +223,33 @@ impl ExecutionCoordination {
             .unwrap_or_else(PoisonError::into_inner)
             .reopenings
             .remove(&agent);
+    }
+
+    /// What still runs from before in the conversation that `run` of `agent`
+    /// waits to have opened again, as the person is told.
+    pub(in crate::host) fn left_running(&self, agent: AgentId, run: RunId) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reopenings
+            .get(&agent)
+            .filter(|reopening| reopening.run == run)
+            .and_then(|reopening| Some(reopening.left_running.as_ref()?.why.clone()))
+    }
+
+    /// Every run [`Self::left_running`] says something of. One can have ended
+    /// since.
+    pub(in crate::host) fn all_left_running(&self) -> Vec<(AgentId, RunId, String)> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reopenings
+            .iter()
+            .filter_map(|(agent, reopening)| {
+                let left = reopening.left_running.as_ref()?;
+                Some((*agent, reopening.run, left.why.clone()))
+            })
+            .collect()
     }
 
     /// When the first conversation that could not be opened is tried again, or
@@ -421,7 +491,7 @@ mod tests {
         assert!(!coordination.reopening_waits(agent, run, 0));
         let mut now = 0;
         for wait in super::REOPENING_WAITS {
-            assert!(coordination.reopening_failed(agent, run, now));
+            assert!(coordination.reopening_failed(agent, run, now, None));
             assert!(coordination.reopening_waits(agent, run, now));
             assert!(!coordination.reopening_waits(agent, RunId::new(), now));
             assert_eq!(coordination.next_reopening(now), Some(now + wait));
@@ -429,11 +499,43 @@ mod tests {
             assert!(!coordination.reopening_waits(agent, run, now));
             assert_eq!(coordination.next_reopening(now), None);
         }
-        assert!(!coordination.reopening_failed(agent, run, now));
-        assert!(coordination.reopening_failed(agent, run, now), "forgotten");
-        assert!(coordination.reopening_failed(agent, RunId::new(), now));
+        assert!(!coordination.reopening_failed(agent, run, now, None));
+        assert!(
+            coordination.reopening_failed(agent, run, now, None),
+            "forgotten"
+        );
+        assert!(coordination.reopening_failed(agent, RunId::new(), now, None));
         coordination.reopening_ended(agent);
         assert_eq!(coordination.next_reopening(0), None);
+    }
+
+    #[test]
+    fn a_reopening_waits_out_what_still_runs_and_says_so_only_then() {
+        let coordination = super::ExecutionCoordination::default();
+        let (agent, run) = (AgentId::new(), RunId::new());
+        let runs = || Some("claude (PID 42)".to_owned());
+        assert!(coordination.reopening_failed(agent, run, 0, None));
+        assert_eq!(coordination.left_running(agent, run), None);
+        for now in 1..=20 {
+            assert!(coordination.reopening_failed(agent, run, now, runs()));
+        }
+        assert_eq!(coordination.left_running(agent, run), runs());
+        assert_eq!(coordination.left_running(agent, RunId::new()), None);
+        assert_eq!(
+            coordination.all_left_running(),
+            [(agent, run, runs().unwrap())]
+        );
+        // Once it has ended, the attempts that are left are as before.
+        for _ in 1..super::REOPENING_WAITS.len() {
+            assert!(coordination.reopening_failed(agent, run, 21, None));
+            assert_eq!(coordination.left_running(agent, run), None);
+            assert!(coordination.all_left_running().is_empty());
+        }
+        assert!(!coordination.reopening_failed(agent, run, 21, None));
+
+        assert!(coordination.reopening_failed(agent, run, 0, runs()));
+        assert!(!coordination.reopening_failed(agent, run, super::LEFT_RUNNING_LIMIT, runs()));
+        assert_eq!(coordination.left_running(agent, run), None);
     }
 
     #[test]

@@ -16,6 +16,10 @@ pub const FAILED: &str = "failed";
 /// to it, for the reason in [`Fact::detail`]. It has stopped nothing, so
 /// nobody marks it as done: opening the pane again reconnects it.
 pub const CONSOLE_DISCONNECTED: &str = "console_disconnected";
+/// The agent was cut off and goes on by itself, but not while what
+/// [`Fact::detail`] says still runs from before. It ends by itself, so nobody
+/// marks it as done.
+pub const LEFT_RUNNING: &str = "left_running";
 /// The chat could not start, or not take a message, which is still to be
 /// sent. A window tells its own rows of it: only it holds the message.
 pub const START_REFUSED: &str = "start_refused";

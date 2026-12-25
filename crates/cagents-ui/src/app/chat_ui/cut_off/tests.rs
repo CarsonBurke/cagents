@@ -123,6 +123,29 @@ fn a_key_that_has_it_go_on_leaves_the_keyboard_in_the_message_box() {
     }
 }
 
+/// One that goes on once its earlier agent has ended says so and asks nothing.
+#[test]
+fn a_chat_that_waits_for_its_earlier_agent_names_it_and_offers_nothing() {
+    use crate::chat::unfinished::LEFT_RUNNING;
+    const WHY: &str = "This chat's earlier agent is still running: claude (PID 42).";
+    let (mut app, card, _, _handle) = answered();
+    told(&mut app, card, Some(LEFT_RUNNING), Some(WHY));
+    let shown = visible_text(&app, card).join("\n");
+    assert!(shown.contains(WHY), "{shown}");
+    assert!(!offers(&app, card));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.cut_off_request(), None);
+    assert_eq!(runtime.cut_off_request_beside_draft(), None);
+
+    told(&mut app, card, None, None);
+    let shown = visible_text(&app, card).join("\n");
+    assert!(!shown.contains("PID 42"), "{shown}");
+
+    // Without what still runs there is nothing to say.
+    told(&mut app, card, Some(LEFT_RUNNING), None);
+    assert!(chat_runtime(&app, card).cut_off().is_none());
+}
+
 /// After a restart of the computer nothing the agent ran there is left, so it
 /// needn't look for it, and the reader learns why the chat stopped.
 #[test]

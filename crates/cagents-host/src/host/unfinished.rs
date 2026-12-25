@@ -42,13 +42,13 @@ use std::{
 
 use crate::{
     agent::{ActivityState, Provider, standing::Failure},
-    agent_execution::Origin,
+    agent_execution::{HostedSession, Origin, State as RunState},
     chat::{
         Session,
         runtime::Rejection,
         unfinished::{
-            CONSOLE_DISCONNECTED, CRASHED, CUT_OFF, Chat, FAILED, Fact, Reply, Request, Seen,
-            still_running,
+            CONSOLE_DISCONNECTED, CRASHED, CUT_OFF, Chat, FAILED, Fact, LEFT_RUNNING, Reply,
+            Request, Seen, still_running,
         },
     },
     model::TerminalId,
@@ -975,8 +975,9 @@ impl Handle {
             && self.change_chat(id, |record| record.ended(id, asked, at_exit, now()))
     }
 
-    /// Every agent whose console is disconnected, then every other chat that
-    /// left something unfinished, hosted or not, newest first. A chat another
+    /// Every agent whose console is disconnected, then every one that waits for
+    /// what it left running to end, then every other chat that left something
+    /// unfinished, hosted or not, newest first. A chat another
     /// agent started is left out while that agent is at work: what becomes of
     /// it is still that agent's to say. So is one that was cut off and goes on
     /// by itself, which leaves nobody anything to do.
@@ -1013,6 +1014,7 @@ impl Handle {
         // That an agent can't be reached matters more than how its last turn
         // ended.
         let mut all = disconnected(host);
+        all.extend(left_running(host));
         chats.retain(|chat| all.iter().all(|held| held.session != chat.session));
         all.append(&mut chats);
         all
@@ -1100,6 +1102,45 @@ impl Handle {
                 .collect(),
         }
     }
+}
+
+/// The agents that were cut off and go on by themselves, but not while what
+/// they left running still does.
+pub(super) fn left_running(host: &SharedHost) -> Vec<Chat> {
+    let left = host.execution().all_left_running();
+    if left.is_empty() {
+        return Vec::new();
+    }
+    let Some(registry) = host.services().execution_registry() else {
+        return Vec::new();
+    };
+    let registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
+    left.into_iter()
+        .filter_map(|(agent, run, why)| {
+            let agent = registry.agent(agent).ok()?;
+            let waits = registry.agent_run(run).ok()?.state == RunState::Accepted;
+            let Some(HostedSession::Chat(session)) =
+                agent.session.as_ref().filter(|_| waits && !agent.closed)
+            else {
+                return None;
+            };
+            Some(Chat {
+                session: session.id,
+                provider: session.launch.provider,
+                conversation: session.launch.session_id.clone(),
+                title: None,
+                fact: Fact {
+                    kind: LEFT_RUNNING.into(),
+                    words: "waiting for its earlier agent to end".into(),
+                    unfinished: false,
+                    at_ms: None,
+                    restarted_at_ms: None,
+                    detail: Some(why),
+                    pull_request: None,
+                },
+            })
+        })
+        .collect()
 }
 
 /// The agents that still run but whose consoles could not reconnect. Nobody

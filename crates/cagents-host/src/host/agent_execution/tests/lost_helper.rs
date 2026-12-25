@@ -15,6 +15,15 @@ struct AtWork {
     _lease: crate::daemon::HostLease,
 }
 
+/// Takes the broker's reports to `host`.
+fn notified(host: &SharedHost) -> crate::host::notifications::Broker {
+    let broker =
+        crate::host::notifications::Broker::start(host, crate::notifications::Application::Cagents)
+            .unwrap();
+    host.services().set_notifications(Some(broker.handle()));
+    broker
+}
+
 impl AtWork {
     fn new() -> Self {
         let (host, request, path) = fixture();
@@ -23,13 +32,7 @@ impl AtWork {
         let paths = crate::daemon::RuntimePaths::discover().unwrap();
         let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
         // How a helper's turn ended reaches its run through the broker.
-        let notifications = crate::host::notifications::Broker::start(
-            &host,
-            crate::notifications::Application::Cagents,
-        )
-        .unwrap();
-        host.services()
-            .set_notifications(Some(notifications.handle()));
+        let notifications = notified(&host);
         let accepted = submit(&host, &Authority::default(), request.clone()).unwrap();
         let agent = accepted.agent.id;
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
@@ -93,6 +96,42 @@ impl AtWork {
             || !self.owner.holder.is_current() && !self.owner.root.is_current(),
             "the helper and its provider never exited",
         );
+    }
+
+    /// The daemon is gone after its helper, and the next one starts in the
+    /// same boot. Returns the state of the one that is gone.
+    fn next_daemon(&mut self) -> SharedHost {
+        self.courier = None;
+        let (next, _, path) = fixture();
+        crate::host::model::Registry::at(&path)
+            .unwrap()
+            .interrupt_unproven_agent_runs(now())
+            .unwrap();
+        self._notifications = notified(&next);
+        let gone = std::mem::replace(&mut self.host, next);
+        self.courier = Some(mailbox::Courier::start(&self.host).unwrap());
+        gone
+    }
+
+    /// What `cagents agent status` says of the run, and the chat of it.
+    fn told(&self) -> (Option<String>, Option<String>) {
+        let reply = process(
+            &self.host,
+            Authority::default(),
+            Operation::Status(self.agent),
+        );
+        let Ok(Reply::Status { run, .. }) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(run.id, self.run);
+        let chats = crate::host::unfinished::left_running(&self.host);
+        assert!(chats.len() <= 1, "{chats:?}");
+        let chat = chats.into_iter().next().map(|chat| {
+            assert_eq!(chat.session, resume::session_of(&self.host, self.agent).id);
+            assert_eq!(chat.fact.kind, crate::chat::unfinished::LEFT_RUNNING);
+            chat.fact.detail.unwrap()
+        });
+        (run.result.diagnostic, chat)
     }
 }
 
@@ -258,6 +297,149 @@ fn an_agent_waits_while_something_of_its_dead_helper_still_runs() {
         assert_eq!(settled(&work.host, run).state, State::Succeeded);
     }
     assert_eq!(provider_order(&work.root), [0, 2]);
+}
+
+/// The next daemon starts no second agent beside what the first one left. It
+/// says what that is for as long as it runs, and then goes on by itself.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_cut_off_says_what_still_runs_and_goes_on_once_that_ends() {
+    if isolated_retained() {
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    std::fs::write(root.join("leave-survivor"), "").unwrap();
+    let mut work = AtWork::new();
+    // The next daemon knows the conversation only by what was saved of it.
+    let mut session = resume::session_of(&work.host, work.agent);
+    session.launch.session_id = work.host.lock().unwrap().chats[&session.id]
+        .handle()
+        .confirmed_session_id();
+    {
+        let registry = registry(&work.host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        let bound = registry.agent(work.agent).unwrap().session;
+        registry
+            .bind_agent(
+                work.agent,
+                bound.as_ref(),
+                HostedSession::Chat(session.clone()),
+            )
+            .unwrap();
+    }
+    // While its helper runs, nothing has been left, whatever else is wrong.
+    assert!(super::super::reopens_later(
+        &work.host,
+        Some(&session),
+        work.agent,
+        work.run,
+        "it could not be started",
+    ));
+    assert_eq!(work.told(), (None, None));
+    work.host.execution().reopening_ended(work.agent);
+
+    work.lose_helper();
+    // What it waits for is noted while its run is on its way back to the queue.
+    // The courier may look just then, and leaves it.
+    assert_eq!(work.state(work.run), State::Running);
+    assert!(super::super::reopens_later(
+        &work.host,
+        Some(&session),
+        work.agent,
+        work.run,
+        "its helper died",
+    ));
+    let noted = |work: &AtWork| work.host.execution().left_running(work.agent, work.run);
+    let before = noted(&work);
+    assert!(before.is_some());
+    super::super::start_queued(&work.host, |_| false).unwrap();
+    assert_eq!(noted(&work), before);
+
+    let _gone = work.next_daemon();
+    let pid: i32 = std::fs::read_to_string(work.root.join("survivor-pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    eventually(|| work.told().0.is_some(), "it never said why it waits");
+    let (status, chat) = work.told();
+    let status = status.unwrap();
+    assert!(status.contains(&format!("(PID {pid})")), "{status}");
+    assert!(status.contains("earlier agent"), "{status}");
+    assert_eq!(chat.as_ref(), Some(&status));
+    // It outlasts every attempt that another refusal would get.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(work.state(work.run), State::Accepted);
+    assert_eq!(work.told(), (Some(status), chat));
+    assert_eq!(prompts(&work.root), 2, "nothing starts beside it");
+
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    std::fs::write(work.root.join("survivor-ended"), "").unwrap();
+    let ended = settled(&work.host, work.run);
+    assert_eq!(ended.state, State::Succeeded, "{ended:?}");
+    let (status, chat) = work.told();
+    assert!(!status.unwrap_or_default().contains("PID"));
+    assert_eq!(chat, None);
+    work.courier.as_ref().unwrap().wake_and_wait_for_scan();
+    assert_eq!(prompts(&work.root), 3, "it carries on once");
+
+    // Whatever is noted of a run that has ended is forgotten.
+    let why = Some("claude (PID 42)".to_owned());
+    let execution = work.host.execution();
+    assert!(execution.reopening_failed(work.agent, work.run, now(), why));
+    work.courier.as_ref().unwrap().wake_and_wait_for_scan();
+    assert_eq!(noted(&work), None);
+}
+
+/// A server the agent detached, which closing its chat spared, isn't why the
+/// chat can't be opened again: whatever is gets its few attempts and is said.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn what_a_closed_chat_spared_does_not_hide_why_it_cannot_be_opened() {
+    if isolated_retained() {
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    std::fs::write(root.join("leave-survivor"), "").unwrap();
+    let work = AtWork::new();
+    let session = resume::session_of(&work.host, work.agent);
+    work.lose_helper();
+    let left = || crate::host::chat::left_running(&work.host, &session);
+    assert!(left().is_some(), "nothing says its owner ended");
+
+    // As its close records it. Only that there is a receipt is read here.
+    let db = rusqlite::Connection::open(root.join("registry.sqlite3")).unwrap();
+    db.execute(
+        "INSERT INTO native_actor_retirements(actor,receipt)
+         SELECT actor,'fixture' FROM native_actor_ownerships",
+        [],
+    )
+    .unwrap();
+    assert_eq!(left(), None);
+    let still = crate::host::chat::lost_processes(&work.host, &session, &[]).unwrap();
+    assert!(!still.is_empty(), "the spared server ended");
+    let again = || {
+        super::super::reopens_later(
+            &work.host,
+            Some(&session),
+            work.agent,
+            work.run,
+            "its folder is missing",
+        )
+    };
+    for _ in 0..4 {
+        assert!(again());
+        assert_eq!(work.told(), (None, None));
+    }
+    assert!(!again(), "it gets no more attempts than any other refusal");
+    db.execute("DELETE FROM native_actor_retirements", [])
+        .unwrap();
 }
 
 /// Its provider can't start at first, as while it is being updated. The same

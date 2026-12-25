@@ -101,14 +101,16 @@ pub enum HostedTerminalStartError {
     /// could start a second program on a conversation. Trying again meets the
     /// same refusal.
     #[error(
-        "An update was interrupted while it was reopening your chats, so the background service can't start. Your chats are kept. To start without reopening them, close Cagents and open it again. In a terminal, first check that no agent from before is still running, then run `cagents daemon abandon-upgrade --yes`."
+        "An update was interrupted while it was reopening your chats, so the background service can't start. Your chats are kept. To set the update aside, close Cagents and open it again. Or run `{} daemon abandon-upgrade --yes` in a terminal, then open Cagents. Both first look for agents that were left running in your chats, and change nothing if they find one. You find your chats under Resume chat.",
+        crate::upgrade::this_command()
     )]
     UpdateInterrupted,
     /// The daemon refuses a checkpoint of another boot that another computer
     /// saved, or that it can't show to be this computer's and can't replay.
     /// Trying again meets the same refusal.
     #[error(
-        "The background service can't start. An update of Cagents hadn't finished when this computer restarted, or another computer that uses the same data is still updating. Cagents can't tell which. Your chats are kept."
+        "The background service can't start. An update of Cagents hadn't finished when this computer restarted, or another computer that uses the same data is still updating. Cagents can't tell which. Your chats are kept. To set the update aside, first make sure that no other computer that uses this data is running or updating Cagents. Then run `{} daemon abandon-upgrade --yes` in a terminal and open Cagents again. You find your chats under Resume chat.",
+        crate::upgrade::this_command()
     )]
     UpdateFromAnotherBoot,
     /// A daemon in another runtime directory serves this instance's data.
@@ -380,12 +382,12 @@ fn ensure_daemon_ready_at(
 fn update_in_the_way(
     store: &crate::upgrade::handoff::Store,
 ) -> Result<Option<HostedTerminalStartError>, String> {
-    if store.holds_interrupted_update()? {
+    if store.interrupted_update()?.is_some() {
         return Ok(Some(HostedTerminalStartError::UpdateInterrupted));
     }
     Ok(store
-        .holds_update_from_another_boot()?
-        .then_some(HostedTerminalStartError::UpdateFromAnotherBoot))
+        .update_from_another_boot()?
+        .map(|_| HostedTerminalStartError::UpdateFromAnotherBoot))
 }
 
 /// A daemon that refuses an interrupted update's checkpoint ends with its

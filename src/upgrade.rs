@@ -1,6 +1,5 @@
 //! Shared exact-session recovery authority and durable daemon upgrade handoff.
 pub mod floor;
-#[cfg(any(feature = "host", feature = "ui"))]
 mod left_running;
 pub mod recovery;
 #[cfg(all(target_os = "macos", any(feature = "host", feature = "ui")))]
@@ -9,9 +8,8 @@ mod surviving_darwin;
 use crate::lineage_birth::LineageBirth;
 use crate::model::HostSessionProof;
 use crate::model::{BootId, LaunchRecipe, TerminalSession};
-#[cfg(any(feature = "host", feature = "ui", test))]
+#[cfg(any(feature = "host", feature = "ui", test, target_os = "linux"))]
 use std::fs;
-#[cfg(any(feature = "host", feature = "ui"))]
 use std::io;
 use std::{os::unix::fs::MetadataExt, path::Path};
 
@@ -504,7 +502,6 @@ impl SurvivorEvidence<'_> {
 
 /// The provider whose program a process runs, judged by the image the kernel
 /// names. Leaves `arguments` at those the program itself was given.
-#[cfg(any(feature = "host", feature = "ui"))]
 fn provider_running<'a>(
     executable: &Path,
     arguments: &mut impl Iterator<Item = &'a [u8]>,
@@ -548,7 +545,6 @@ fn provider_running<'a>(
 }
 
 /// The published npm package gives Bun this script via its `omp` bin entry.
-#[cfg(any(feature = "host", feature = "ui"))]
 fn is_omp_package_cli(script: &[u8]) -> bool {
     use std::os::unix::ffi::OsStrExt;
 
@@ -557,7 +553,6 @@ fn is_omp_package_cli(script: &[u8]) -> bool {
 }
 
 /// Nix's wrapProgram execs the hidden binary while preserving the wrapper's argv[0].
-#[cfg(any(feature = "host", feature = "ui"))]
 fn is_nix_wrapped_image(executable: &Path, package_prefix: &str) -> bool {
     let Some(bin) = executable.parent() else {
         return false;
@@ -662,7 +657,6 @@ fn codex_resume_matches<'a>(arguments: impl Iterator<Item = &'a [u8]>, id: uuid:
 /// people away. Only the read that failed is repeated: repeating the whole scan
 /// let several processes that keep re-execing each fail a different attempt.
 /// A process that stays unreadable still fails: unknown is not absent.
-#[cfg(any(feature = "host", feature = "ui"))]
 fn settle<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T, E> {
     const ATTEMPTS: usize = 4;
     const WAIT: std::time::Duration = if cfg!(any(test, feature = "test-support")) {
@@ -680,7 +674,7 @@ fn settle<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T, E> {
 }
 
 /// This user's processes, as one read of the process list saw them.
-#[cfg(any(feature = "host", feature = "ui"))]
+#[cfg(any(feature = "host", feature = "ui", target_os = "linux"))]
 #[derive(Default)]
 struct ProcessTable {
     parents: std::collections::HashMap<u32, u32>,
@@ -690,13 +684,13 @@ struct ProcessTable {
 
 /// The fields of `/proc/<pid>/stat` after the parenthesized name, which can
 /// itself contain spaces and parentheses.
-#[cfg(any(feature = "host", feature = "ui"))]
+#[cfg(any(feature = "host", feature = "ui", target_os = "linux"))]
 fn stat_fields(stat: &str) -> Option<Vec<&str>> {
     Some(stat.rsplit_once(')')?.1.split_whitespace().collect())
 }
 
 /// Indices into [`stat_fields`]: the stat field number less three.
-#[cfg(any(feature = "host", feature = "ui"))]
+#[cfg(any(feature = "host", feature = "ui", target_os = "linux"))]
 mod stat_field {
     pub(super) const STATE: usize = 0;
     pub(super) const PARENT: usize = 1;
@@ -704,7 +698,7 @@ mod stat_field {
     pub(super) const START: usize = 19;
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
+#[cfg(any(feature = "host", feature = "ui", target_os = "linux"))]
 impl ProcessTable {
     fn read(proc_root: &Path) -> Result<Self, String> {
         let mut table = Self::default();
@@ -1225,7 +1219,7 @@ impl<'a> Scan<'a> {
     }
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
+#[cfg(any(feature = "host", feature = "ui", target_os = "linux"))]
 fn process_name(process: &Path) -> Option<String> {
     fs::read_to_string(process.join("comm"))
         .ok()
@@ -1433,7 +1427,6 @@ impl UserManagerSession {
     }
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 pub(crate) fn belongs_to_owner(
     pid: u32,
     owner: u32,
@@ -1455,7 +1448,6 @@ pub(crate) fn belongs_to_owner(
     false
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 pub(crate) fn process_error(error: io::Error) -> String {
     format!("cannot rule out surviving terminal processes; automatic recovery is unsafe: {error}")
 }
@@ -1534,6 +1526,13 @@ pub mod handoff {
         pub(crate) proof: HostSessionProof,
         pub(crate) phase: Phase,
         pub(crate) digest: String,
+    }
+
+    impl CheckpointStatus {
+        fn is_from_another_boot(&self) -> Result<bool, String> {
+            let boot = crate::daemon::read_boot_id().map_err(|error| error.to_string())?;
+            Ok(self.proof.boot_id != boot)
+        }
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2651,23 +2650,25 @@ pub mod handoff {
             }))
         }
 
-        /// Whether an update stopped partway and left a checkpoint no daemon
-        /// can safely replay. Only abandoning it lets the next one start.
-        pub(crate) fn holds_interrupted_update(&self) -> Result<bool, String> {
-            Ok(self
-                .checkpoint_status()?
-                .is_some_and(|checkpoint| checkpoint.phase != Phase::Ready))
+        /// The checkpoint, if an update of this boot stopped partway and left it.
+        /// No daemon can safely replay it. Only abandoning it lets the next one
+        /// start.
+        pub(crate) fn interrupted_update(&self) -> Result<Option<CheckpointStatus>, String> {
+            let Some(checkpoint) = self.checkpoint_status()? else {
+                return Ok(None);
+            };
+            let partway = checkpoint.phase != Phase::Ready && !checkpoint.is_from_another_boot()?;
+            Ok(partway.then_some(checkpoint))
         }
 
-        /// Whether another boot than the current one saved the checkpoint. A
-        /// daemon refuses to start over one that another computer saved, or
-        /// whose replay the reboot made impossible.
-        pub(crate) fn holds_update_from_another_boot(&self) -> Result<bool, String> {
+        /// The checkpoint, if another boot than the current one saved it. A
+        /// daemon refuses to start over one that another computer saved, that
+        /// was left partway, or whose replay the reboot made impossible.
+        pub(crate) fn update_from_another_boot(&self) -> Result<Option<CheckpointStatus>, String> {
             let Some(checkpoint) = self.checkpoint_status()? else {
-                return Ok(false);
+                return Ok(None);
             };
-            let boot = crate::daemon::read_boot_id().map_err(|error| error.to_string())?;
-            Ok(checkpoint.proof.boot_id != boot)
+            Ok(checkpoint.is_from_another_boot()?.then_some(checkpoint))
         }
 
         fn startup_inventory(&self) -> Result<StartupInventory, String> {
@@ -3095,30 +3096,28 @@ pub mod handoff {
                     return SetAside::default();
                 }
             };
-            let error = match decode_set_aside(&bytes) {
+            match decode_set_aside(&bytes) {
                 Ok(record) => return record,
-                Err(error) => error,
-            };
+                Err(error) => {
+                    if let Err(unmoved) = self.move_unusable_set_aside(&error) {
+                        tracing::warn!(%error, %unmoved, "cannot understand or move the record of updates set aside");
+                    }
+                }
+            }
+            SetAside::default()
+        }
+
+        /// Keeps a record that can't be used as evidence under another name.
+        fn move_unusable_set_aside(&self, error: &str) -> Result<(), String> {
             let kept = format!(
                 "daemon-upgrade.set-aside.{}.unreadable.json",
                 uuid::Uuid::new_v4()
             );
-            let moved = fs_safety::rename_new_within(
-                &self.root,
-                OsStr::new(SET_ASIDE_FILE),
-                OsStr::new(&kept),
-            )
-            .map_err(|error| error.to_string())
-            .and_then(|()| self.sync());
-            match moved {
-                Ok(()) => {
-                    tracing::warn!(%error, kept, "moved an unreadable record of updates set aside out of the way");
-                }
-                Err(unmoved) => {
-                    tracing::warn!(%error, %unmoved, "cannot understand or move the record of updates set aside");
-                }
-            }
-            SetAside::default()
+            fs_safety::rename_new_within(&self.root, OsStr::new(SET_ASIDE_FILE), OsStr::new(&kept))
+                .map_err(|error| error.to_string())?;
+            self.sync()?;
+            tracing::warn!(%error, kept, "moved an unreadable record of updates set aside out of the way");
+            Ok(())
         }
 
         fn read_set_aside(&self) -> Result<Option<Vec<u8>>, String> {
@@ -3145,11 +3144,16 @@ pub mod handoff {
         }
 
         /// Lists the checkpoint about to be abandoned, so that the next start
-        /// reports every conversation whose ID it can't save.
+        /// reports every conversation whose ID it can't save. One that can't be
+        /// read names no update to list, and must not stay in the way.
         pub(super) fn note_abandonment(&self) -> Result<(), String> {
-            match self.checkpoint_status()? {
-                Some(checkpoint) => self.add_set_aside(&checkpoint.proof, true),
-                None => Ok(()),
+            match self.checkpoint_status() {
+                Ok(Some(checkpoint)) => self.add_set_aside(&checkpoint.proof, true),
+                Ok(None) => Ok(()),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read the abandoned update; the next start can't name the conversations whose IDs it can't save");
+                    Ok(())
+                }
             }
         }
 
@@ -3180,9 +3184,15 @@ pub mod handoff {
         }
 
         fn write_set_aside(&self, mut record: SetAside) -> Result<(), String> {
-            // One that couldn't be read or moved is still evidence.
-            if let Some(bytes) = self.read_set_aside()? {
-                decode_set_aside(&bytes)?;
+            // One that can't be used is still evidence, and must not keep a
+            // person from going on.
+            let unusable = match self.read_set_aside() {
+                Ok(Some(bytes)) => decode_set_aside(&bytes).err(),
+                Ok(None) => None,
+                Err(error) => Some(error),
+            };
+            if let Some(error) = unusable {
+                self.move_unusable_set_aside(&error)?;
             }
             record.version = SET_ASIDE_VERSION;
             let bytes = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
@@ -3217,7 +3227,7 @@ pub mod handoff {
 
         /// Keep the exact failed job separate from any earlier abandonment.
         /// A retry can finish releasing its reservation after the archive moved.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", test))]
         pub(crate) fn archive_claimed_update(
             &self,
             job: &str,
@@ -3247,6 +3257,42 @@ pub mod handoff {
                 }
                 None => Err("The update's exact checkpoint could not be found".into()),
             }
+        }
+
+        /// Whether [`Self::archive_claimed_update`] set aside the checkpoint of
+        /// update `job`. The archive's name says so by itself, also when
+        /// releasing the update's reservation failed afterwards.
+        #[cfg(any(target_os = "macos", test))]
+        pub(crate) fn has_archived_claim(&self, job: &str) -> Result<bool, String> {
+            if !canonical_id(job) {
+                return Err("Invalid abandoned update job".into());
+            }
+            let name = format!("{ABANDONED_PREFIX}{job}.json");
+            match fs_safety::metadata_beneath(&self.root, Path::new(&name)) {
+                Ok(_) => Ok(true),
+                Err(error) if error.is_not_found() => Ok(false),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+
+        /// The Codex chats of `job`'s update that a start may connect to again.
+        /// There are none once someone chose to start without that update:
+        /// setting its checkpoint aside also releases the reservation that lets
+        /// a start get here, but that can fail or be cut short after the
+        /// archive.
+        #[cfg(any(target_os = "macos", test))]
+        pub(crate) fn reconnectable_codex(
+            &self,
+            job: &str,
+            originals: &[chat::Session],
+            claimant: &HostSessionProof,
+        ) -> Result<Vec<Chat>, String> {
+            if self.has_archived_claim(job)? {
+                return Ok(Vec::new());
+            }
+            Ok(self
+                .recovered_chats()?
+                .reconnectable_codex(originals, claimant))
         }
 
         /// The conversation IDs a checkpoint holds that its chats' saved
@@ -3598,9 +3644,8 @@ pub mod handoff {
             }
         }
 
-        #[cfg(all(target_os = "macos", feature = "host"))]
-        #[test]
-        fn selected_codex_reconnect_requires_the_exact_claimants_owned_thread() {
+        /// A Codex chat whose replacement kept the listener cagents owns.
+        fn owned_codex_fixture() -> RecoveredChat {
             let mut entry = recovered_fixture(crate::agent::Provider::Codex);
             let socket = PathBuf::from(format!(
                 "/private/var/tmp/cagents-codex-{}/control.sock",
@@ -3616,6 +3661,42 @@ pub mod handoff {
             entry.evidence.source.launch.recipe.arguments = args.clone();
             entry.replacement.launch.recipe.arguments = args.clone();
             entry.evidence.launch.recipe.arguments = args;
+            entry
+        }
+
+        /// Darwin's start connects to what this returns, also when releasing
+        /// the reservation failed after the archive.
+        #[test]
+        fn an_update_set_aside_reconnects_no_codex_chat() {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::open(directory.path()).unwrap();
+            let entry = owned_codex_fixture();
+            let original = entry.evidence.source.clone();
+            let source = original.proof.clone().unwrap();
+            let claimant = entry.replacement.proof.clone().unwrap();
+            store.record_recovered(&[entry]).unwrap();
+            let mut checkpoint =
+                Checkpoint::new(source.clone(), Vec::new(), Vec::new(), Vec::new());
+            checkpoint.phase = Phase::Ready;
+            store.save(&checkpoint).unwrap();
+
+            let [job, another] = [(); 2].map(|()| uuid::Uuid::new_v4().to_string());
+            let reconnected = |job: &str| {
+                store
+                    .reconnectable_codex(job, std::slice::from_ref(&original), &claimant)
+                    .unwrap()
+                    .len()
+            };
+            assert_eq!(reconnected(&job), 1);
+            store.archive_claimed_update(&job, &source).unwrap();
+            assert_eq!(reconnected(&job), 0);
+            assert_eq!(reconnected(&another), 1, "only that update was set aside");
+        }
+
+        #[cfg(all(target_os = "macos", feature = "host"))]
+        #[test]
+        fn selected_codex_reconnect_requires_the_exact_claimants_owned_thread() {
+            let mut entry = owned_codex_fixture();
             let original = entry.evidence.source.clone();
             let claimant = entry.replacement.proof.clone().unwrap();
             let lineage = RecoveredChats::fixture(entry.clone());
@@ -3950,30 +4031,142 @@ pub mod handoff {
     }
 }
 
+/// The option of `cagents daemon abandon-upgrade` that answers for agents still
+/// running. A refusal names it.
+pub const IGNORE_RUNNING_AGENTS: &str = "--ignore-running-agents";
+
+/// This installation's command as a person can type it in a terminal: `cagents`
+/// where that runs it, and its path elsewhere. Until an update has finished,
+/// `cagents` can still be the version it replaces, which would set the update
+/// aside without looking for running agents.
+pub fn this_command() -> String {
+    crate::companion::Product::Cli.beside_current().map_or_else(
+        |_| "cagents".into(),
+        |cli| command_for(&cli, std::env::var_os("PATH").as_deref()),
+    )
+}
+
+fn command_for(cli: &std::path::Path, search: Option<&std::ffi::OsStr>) -> String {
+    let found = search
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .find_map(|directory| directory.join("cagents").canonicalize().ok());
+    match cli.canonicalize() {
+        Ok(this) if found.as_ref() != Some(&this) => {
+            crate::process::shell_quote(&cli.display().to_string())
+        }
+        _ => "cagents".into(),
+    }
+}
+
+/// What [`abandon`] does about agent programs the interrupted update left
+/// behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunningAgents {
+    /// Name them and change nothing.
+    Refuse,
+    /// The person said to go on. An agent still at work in a chat then shares
+    /// it with the one that opens the chat next.
+    Ignore,
+}
+
 /// Explicitly abandon automatic replay while retaining every source descriptor.
 /// Requires a stopped daemon and never replaces a previous abandoned archive.
-pub fn abandon() -> Result<Abandoned, String> {
-    abandon_after(|| Ok(()))
+pub fn abandon(agents: RunningAgents) -> Result<Abandoned, String> {
+    abandon_after(|| match agents {
+        RunningAgents::Refuse => left_running::refuse(left_running::Asked::Command),
+        RunningAgents::Ignore => Ok(()),
+    })
 }
 
-/// [`abandon`] for a person who asked only to open cagents. Nobody has looked
-/// for programs the interrupted update left behind, so one that could still
-/// work in a chat refuses this and keeps the checkpoint. Does nothing once the
-/// checkpoint is out of the way, as when another window did this first.
+/// The exact checkpoint that keeps the daemon from starting, for a window that
+/// asks a person whether to go on without it. While they decide, another window
+/// can set it aside, and another computer that shares the data can move it on.
 #[cfg(any(feature = "host", feature = "ui"))]
-pub fn abandon_interrupted() -> Result<(), String> {
-    let interrupted = match handoff::Store::observe_existing()? {
-        Some(store) => store.holds_interrupted_update()?,
-        None => false,
-    };
-    if interrupted {
-        abandon_after(left_running::refuse)?;
-    }
-    Ok(())
+#[derive(Debug, PartialEq, Eq)]
+pub struct RefusedUpdate {
+    digest: String,
 }
 
-/// `admit` runs while the lease keeps every daemon from starting.
+#[cfg(any(feature = "host", feature = "ui"))]
+impl RefusedUpdate {
+    /// An update that stopped partway in this boot.
+    pub fn interrupted() -> Result<Option<Self>, String> {
+        Self::observe(handoff::Store::interrupted_update)
+    }
+
+    /// An update of another boot, whatever its phase.
+    pub fn from_another_boot() -> Result<Option<Self>, String> {
+        Self::observe(handoff::Store::update_from_another_boot)
+    }
+
+    fn observe(
+        refused: impl FnOnce(&handoff::Store) -> Result<Option<handoff::CheckpointStatus>, String>,
+    ) -> Result<Option<Self>, String> {
+        let Some(store) = handoff::Store::observe_existing()? else {
+            return Ok(None);
+        };
+        Ok(refused(&store)?.map(|checkpoint| Self {
+            digest: checkpoint.digest,
+        }))
+    }
+
+    /// [`abandon`] for a person who asked only to open cagents. An agent program
+    /// that could still work in a chat refuses this. Does nothing once the
+    /// checkpoint differs or is gone: the next start then says what it finds.
+    pub fn abandon(&self) -> Result<(), String> {
+        self.abandon_unless(|| left_running::refuse(left_running::Asked::Window))
+    }
+
+    fn abandon_unless(&self, refuse: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        if !self.is_in_the_way()? {
+            return Ok(());
+        }
+        let mut admitted = false;
+        let abandoned = abandon_after(|| {
+            refuse()?;
+            // Looking for programs took a while.
+            if !self.is_in_the_way()? {
+                return Err("The interrupted update changed, so nothing was set aside.".into());
+            }
+            admitted = true;
+            Ok(())
+        });
+        match abandoned {
+            // Such as when another window did this first and its daemon runs.
+            Err(_) if !admitted && matches!(self.is_in_the_way(), Ok(false)) => Ok(()),
+            abandoned => abandoned.map(drop),
+        }
+    }
+
+    fn is_in_the_way(&self) -> Result<bool, String> {
+        let Some(store) = handoff::Store::observe_existing()? else {
+            return Ok(false);
+        };
+        Ok(store
+            .checkpoint_status()?
+            .is_some_and(|checkpoint| checkpoint.digest == self.digest))
+    }
+}
+
+/// `admit` runs while no daemon can start on this data or serves it, and while
+/// no update on this computer can go on. Another computer that shares the data
+/// shows its update only while a daemon runs there, not between two of them.
 fn abandon_after(admit: impl FnOnce() -> Result<(), String>) -> Result<Abandoned, String> {
+    // Without its path no installation can be told, and nothing else needs it.
+    abandon_from(crate::process::current_executable().ok().as_deref(), admit)
+}
+
+/// `executable` is in the installation whose update jobs count.
+fn abandon_from(
+    executable: Option<&Path>,
+    admit: impl FnOnce() -> Result<(), String>,
+) -> Result<Abandoned, String> {
+    // An updater holds this also while its daemons change and nobody holds the
+    // locks below.
+    let _launch = crate::instance::try_shared_launch_fence().map_err(|error| {
+        format!("The update can't be set aside while cagents is starting or updating, so nothing was changed. Try again when that has finished. ({error})")
+    })?;
     #[cfg(target_os = "macos")]
     let _publication =
         crate::install_guard::reserve_darwin_publication().map_err(|error| error.to_string())?;
@@ -3983,15 +4176,27 @@ fn abandon_after(admit: impl FnOnce() -> Result<(), String>) -> Result<Abandoned
     let paths = crate::daemon::RuntimePaths::discover().map_err(|error| error.to_string())?;
     let _lease = crate::daemon::HostLease::acquire_for_maintenance(&paths)
         .map_err(|error| error.to_string())?;
+    // Declared after the lease, it is released first.
+    let _state = crate::instance::state_claim::hold_daemon_state(&paths.lock)
+        .map_err(|error| error.to_string())?;
+    // An update in another runtime directory can be between two daemons, when
+    // nobody holds the data. A macOS reservation above holds this same lease.
+    #[cfg(target_os = "macos")]
+    let job_runs = reserved.is_none() && executable.is_some_and(crate::update::job_runs);
+    #[cfg(not(target_os = "macos"))]
+    let job_runs = executable.is_some_and(crate::update::job_runs);
+    if job_runs {
+        return Err("The update can't be set aside while cagents is updating, so nothing was changed. Try again when that has finished.".into());
+    }
     admit()?;
     let store = handoff::Store::discover()?;
     // Read first: an unreadable checkpoint is still archived, as abandoning is
     // how an operator gets past one.
     let checkpoint_only = store.checkpoint_only_identities();
     // Also first, as a reboot's: the note without the archive does no harm.
-    if let Err(error) = store.note_abandonment() {
-        tracing::warn!(%error, "cannot note the abandoned update; the next start only logs the conversations whose IDs it can't save");
-    }
+    store.note_abandonment().map_err(|error| {
+        format!("The interrupted update could not be noted for the next start, so nothing was changed. ({error})")
+    })?;
     #[cfg(target_os = "macos")]
     let archive = match reserved {
         Some(reserved) => reserved.archive(&store)?,

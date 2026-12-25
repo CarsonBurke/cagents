@@ -1004,14 +1004,15 @@ pub enum StandIn<'a> {
 pub const OUT_OF_USAGE: &str = "out_of_usage";
 
 /// Whether the person can say that `fact` left nothing to do. One without
-/// usage goes on, and so does one that only lost its console; one that never
-/// started has its message left.
+/// usage goes on, and so does one that only lost its console or that waits for
+/// its earlier agent to end; one that never started has its message left.
 pub fn can_be_settled(fact: &crate::chat::unfinished::Fact) -> bool {
     !matches!(
         fact.kind.as_str(),
         OUT_OF_USAGE
             | crate::chat::unfinished::START_REFUSED
             | crate::chat::unfinished::CONSOLE_DISCONNECTED
+            | crate::chat::unfinished::LEFT_RUNNING
     )
 }
 
