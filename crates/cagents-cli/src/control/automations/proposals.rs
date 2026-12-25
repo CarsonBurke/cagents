@@ -90,7 +90,6 @@ pub(super) fn list(context: &ServiceRequestContext) -> Result<CommandOutput, App
     list_from(&mut Connection::open(context)?)
 }
 
-/// An agent may read a request of its own; the daemon refuses it any other.
 pub(super) fn show(id: Uuid, context: &ServiceRequestContext) -> Result<CommandOutput, AppError> {
     let by_agent = human_output() && context.hosted_agent();
     let width = super::super::budget::line_width();
@@ -315,7 +314,8 @@ fn one_line(text: &str, written_out: &Cell<bool>) -> String {
     shown.unwrap_or_else(|| text.to_owned())
 }
 
-/// Who reads a request, when, and how many columns they have.
+/// Who reads a request, when, and how many columns they have. An agent isn't
+/// asked to answer, as it may have only the right to read its own.
 struct View {
     by_agent: bool,
     now_ms: u64,
@@ -336,10 +336,13 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
         )
     };
     let state = match proposal.state {
-        ProposalState::Pending if view.by_agent => "Waiting for the user's answer".to_owned(),
+        ProposalState::Pending if view.by_agent => "Waiting for an answer".to_owned(),
         ProposalState::Pending => "Waiting for your answer".into(),
-        ProposalState::Approved { target, .. } => format!("Approved as automation {target}"),
-        ProposalState::Declined => "Declined".into(),
+        ProposalState::Approved { target, .. } => format!(
+            "Approved{} as automation {target}",
+            super::by_agent(proposal.decided_by)
+        ),
+        ProposalState::Declined => format!("Declined{}", super::by_agent(proposal.decided_by)),
     };
     let surface = match agent.surface {
         Surface::Chat => "a chat",

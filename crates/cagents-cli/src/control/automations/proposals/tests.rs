@@ -336,8 +336,37 @@ fn an_agent_reads_its_own_request_without_being_asked_to_answer() {
         "Auto",
         &view(true, 120),
     );
-    assert!(human.contains("Waiting for the user's answer"), "{human}");
+    assert!(human.contains("Waiting for an answer"), "{human}");
     assert!(!human.contains("--revision"), "{human}");
+}
+
+#[test]
+fn an_answer_an_agent_gave_names_it() {
+    let agent = Uuid::from_u128(9);
+    for (state, said) in [
+        (
+            ProposalState::Approved {
+                target: Uuid::from_u128(5),
+                revision: 1,
+            },
+            format!(
+                "Approved by agent {agent} as automation {}",
+                Uuid::from_u128(5)
+            ),
+        ),
+        (
+            ProposalState::Declined,
+            format!("Declined by agent {agent}"),
+        ),
+    ] {
+        let mut answered = proposal(state);
+        let shown =
+            |proposal: &Proposal| proposal_human(proposal, "Chat", "Auto", &view(false, 120));
+        assert!(!shown(&answered).contains("by agent"));
+        answered.decided_by = Some(Lineage(TerminalId::from(agent)));
+        let human = shown(&answered);
+        assert!(human.contains(&said), "{human}");
+    }
 }
 
 #[test]

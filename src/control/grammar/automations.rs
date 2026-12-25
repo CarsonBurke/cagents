@@ -23,19 +23,23 @@ pub enum AutomationCommand {
         wait_seconds: u64,
     },
     /// Read an approval request this chat proposed.
-    #[command(after_help = "Requests are immutable, and only the proposing chat can read one.")]
+    #[command(
+        after_help = "Requests are immutable. An agent with limited approvals can read only its own."
+    )]
     Proposal {
         #[arg(help = "The stable resource ID.")]
         id: Uuid,
         #[arg(long)]
-        #[arg(help = "Wait for the user decision before returning.")]
+        #[arg(help = "Wait for the decision before returning.")]
         wait: bool,
         #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=3600))]
         #[arg(help = "Maximum seconds to wait (1 through 3600).")]
         wait_seconds: u64,
     },
     /// List what agents ask to schedule, or show all that one request would run.
-    #[command(after_help = "Lists the unanswered requests of every open project.")]
+    #[command(
+        after_help = "Lists the unanswered requests of every open project. An agent on this computer with Full approvals can also list, approve and decline them."
+    )]
     Proposals {
         /// Show this request.
         id: Option<Uuid>,

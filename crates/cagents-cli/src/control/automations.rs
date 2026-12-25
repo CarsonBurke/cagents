@@ -55,12 +55,11 @@ pub(super) fn execute_with_context(
         _ => None,
     };
     let (name, request) = request(command)?;
-    if unchanged.is_some() || !request.allowed_from_hosted_conversation() {
-        person_only(
-            context,
-            "An inherited agent capability cannot alter unattended schedules; use automation propose for user approval",
-        )?;
-    }
+    // The daemon says which agents may. One it lets change automations is told
+    // how to go on; one that only reads them may not be able to.
+    let told = !context.hosted_agent()
+        || unchanged.is_some()
+        || !request.allowed_from_hosted_conversation();
     let mut client = context.connect()?;
     let mut reply = match client.automation_with_visibility(authority.clone(), request) {
         Ok(reply) => reply,
@@ -134,18 +133,23 @@ pub(super) fn execute_with_context(
         Response::Proposal(proposal) => {
             let human = match &proposal.state {
                 cagents::automations::ProposalState::Pending => format!(
-                    "{}\tAwaiting user approval in cagents. No schedule is enabled.",
+                    "{}\tAwaiting approval in cagents. No schedule is enabled.",
                     proposal.id
                 ),
                 cagents::automations::ProposalState::Approved {
                     target: automation,
                     revision: execution_revision,
                 } => format!(
-                    "{}\tApproved automation {automation}, execution revision {execution_revision}",
-                    proposal.id
+                    "{}\tApproved{} as automation {automation}, execution revision {execution_revision}",
+                    proposal.id,
+                    by_agent(proposal.decided_by)
                 ),
                 cagents::automations::ProposalState::Declined => {
-                    format!("{}\tUser declined. No schedule was created.", proposal.id)
+                    format!(
+                        "{}\tDeclined{}. No schedule was created.",
+                        proposal.id,
+                        by_agent(proposal.decided_by)
+                    )
                 }
             };
             (json!({"proposal":proposal}), human)
@@ -159,7 +163,7 @@ pub(super) fn execute_with_context(
             (json!({"automations": entries}), human)
         }
         Response::Automation(automation) => {
-            let human = automation_human(&automation, unchanged.is_some(), context.hosted_agent());
+            let human = automation_human(&automation, unchanged.is_some(), told);
             (json!({"automation": automation}), human)
         }
         Response::Firing(firing) => {
@@ -209,18 +213,14 @@ pub(super) fn execute_with_context(
     })
 }
 
-/// Refuses an agent what only the person may do, saying `refusal`.
-fn person_only(context: &ServiceRequestContext, refusal: &str) -> Result<(), AppError> {
-    if context.hosted_agent() {
-        return Err(AppError::new("automation_authority", refusal));
-    }
-    Ok(())
+/// " by agent …" where an agent decided, to follow what was decided.
+fn by_agent(agent: Option<cagents::agent_execution::Lineage>) -> String {
+    agent.map_or_else(String::new, |agent| format!(" by agent {agent}"))
 }
 
-/// `automation`, why it is paused and what turns it on again. One just saved
-/// `unchanged` has its folder. Only the person can confirm one, so an agent
-/// `hosted` here isn't told how.
-fn automation_human(automation: &Automation, unchanged: bool, hosted: bool) -> String {
+/// `automation`, why it is paused and, where the caller is `told`, what turns
+/// it on again. One just saved `unchanged` has its folder.
+fn automation_human(automation: &Automation, unchanged: bool, told: bool) -> String {
     let mut human = format!(
         "{}\t{}\trevision {}\n{}",
         automation.id,
@@ -237,7 +237,7 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool) -> S
         human.push('\n');
         human.push_str(why);
     }
-    if hosted {
+    if !told {
         return human;
     }
     if why.and_then(StartProblem::folder_doubt).is_some() {
@@ -357,7 +357,7 @@ fn audit_human(page: &cagents::automations::LifecyclePage, again: &str, now_ms: 
                     event.revision.to_string(),
                     super::format::relative_time(event.occurred_ms, now_ms),
                     event.cause.label().into(),
-                    event.actor.label().into(),
+                    event.who(),
                     if event.blocked {
                         "Blocked"
                     } else if event.enabled {
@@ -509,6 +509,9 @@ fn detail_human(
     now_ms: u64,
 ) -> String {
     let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
+    if let Some(agent) = firing.started_by {
+        lines.push(format!("Started by agent {agent}"));
+    }
     lines.extend(firing.describe_account(ToString::to_string));
     // One skipped for a run that asked something says so in its diagnostic.
     let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
@@ -1541,7 +1544,7 @@ mod tests {
             requested_by: None,
         };
         let confirm = "\nhint: `cagents automation edit 00000000-0000-0000-0000-000000000001 --revision 5` confirms the folder now at /repo";
-        let plain = automation_human(&automation, false, false);
+        let plain = automation_human(&automation, false, true);
         for doubt in [
             StartProblem::FolderUnconfirmed,
             StartProblem::FolderDifferent,
@@ -1551,20 +1554,20 @@ mod tests {
             let shown = json!({"automation": &automation});
             assert_eq!(shown["automation"]["paused_because"], why);
             assert_eq!(
-                automation_human(&automation, false, false),
+                automation_human(&automation, false, true),
                 format!("{plain}\n{why}{confirm}")
             );
             assert_eq!(
-                automation_human(&automation, false, true),
+                automation_human(&automation, false, false),
                 format!("{plain}\n{why}"),
-                "an agent can't confirm it"
+                "an agent that only reads it isn't told"
             );
         }
         automation.paused_because = Some(StartProblem::Folder.why_paused().into());
-        assert!(!automation_human(&automation, false, false).contains("hint:"));
+        assert!(!automation_human(&automation, false, true).contains("hint:"));
         automation.paused_because = None;
         assert_eq!(
-            automation_human(&automation, true, false),
+            automation_human(&automation, true, true),
             format!(
                 "{plain}\nhint: `cagents automation enable 00000000-0000-0000-0000-000000000001 --revision 5 --confirm` turns it on"
             )
