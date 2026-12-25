@@ -202,7 +202,7 @@ impl<'a> Build<'a> {
             if let Some(source) = here.get(&file.sha256).filter(|source| **source != path) {
                 match duplicate(source, &path, file.mode) {
                     Ok(()) => continue,
-                    Err(error) if error.kind() == io::ErrorKind::StorageFull => {
+                    Err(error) if is_full(&error) => {
                         return Err(Error::Space { missing: file.size });
                     }
                     Err(error) => {
@@ -294,10 +294,10 @@ impl<'a> Build<'a> {
                     // A power cut can leave holes in it, once.
                     received -= want.span.size;
                     if !spoiled.insert(want.span.sha256) {
-                        return Err(FetchError::Unexpected(
-                            "what the server sends is not what was published".into(),
-                        )
-                        .into());
+                        return Err(Error::Spoiled {
+                            tree: self.name.clone(),
+                            version: version.clone(),
+                        });
                     }
                     break;
                 }
@@ -364,7 +364,7 @@ impl<'a> Build<'a> {
                 };
                 if at >= from {
                     file.write_all(&buffer[..read]).map_err(|error| {
-                        if error.kind() == io::ErrorKind::StorageFull {
+                        if is_full(&error) {
                             Error::Space { missing: to - at }
                         } else {
                             failed(&part, &error)
@@ -402,10 +402,14 @@ impl<'a> Build<'a> {
         let made = unpack(part, want.older.as_deref(), &new, want.file.size);
         match made {
             Ok(digest) if digest == want.file.sha256 => {}
-            Err(error) if error.kind() == io::ErrorKind::StorageFull => {
+            Err(error) if is_full(&error) => {
                 return Err(Error::Space {
                     missing: want.file.size,
                 });
+            }
+            // What was fetched is not to blame for anything else.
+            Err(error) if error.kind() != io::ErrorKind::InvalidData => {
+                return Err(failed(&new, &error));
             }
             Ok(_) | Err(_) => {
                 tracing::warn!(
@@ -484,6 +488,14 @@ fn run_length(wants: &[Want]) -> usize {
                 .is_some_and(|gap| gap <= GAP)
         })
         .count()
+}
+
+/// Whether there is no more room, for everybody or for this user.
+fn is_full(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
 }
 
 fn is_whole(path: &Path, file: &Entry) -> bool {

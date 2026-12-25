@@ -43,6 +43,10 @@ pub enum Error {
     Fetch(#[from] FetchError),
     #[error(transparent)]
     Install(#[from] cagents_install::Error),
+    /// The bytes that arrive are not the ones that were published, however
+    /// often they are asked for.
+    #[error("what the server sends for cagents {version} is not what was published")]
+    Spoiled { tree: String, version: String },
     /// It is here, but it does not work here.
     #[error("{reason}")]
     Unfit {
@@ -58,6 +62,27 @@ impl Error {
     /// Whether it is only the network that is missing.
     pub fn offline(&self) -> bool {
         matches!(self, Self::Fetch(error) if error.may_pass())
+    }
+
+    /// One sentence for a person. What exactly went wrong is for us.
+    fn reason(&self) -> String {
+        match self {
+            Self::Fetch(error) if error.may_pass() => {
+                "the server with the new versions cannot be reached".into()
+            }
+            Self::Fetch(_) => "the server with the new versions gave no usable answer".into(),
+            Self::Install(_) | Self::Invalid(_) => "the new version could not be prepared".into(),
+            Self::Busy | Self::Space { .. } | Self::Spoiled { .. } | Self::Unfit { .. } => {
+                self.to_string()
+            }
+        }
+    }
+
+    fn detail(&self) -> String {
+        match self {
+            Self::Unfit { detail, .. } => detail.clone(),
+            error => error.to_string(),
+        }
     }
 }
 
@@ -104,6 +129,11 @@ pub enum Event {
     /// The network is missing. Worth another try soon.
     Offline {
         reason: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+        /// For how many seconds the server wants to be left alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pause: Option<u64>,
     },
     Failed {
         reason: String,
@@ -126,14 +156,18 @@ impl Event {
             Ok(None) => Self::Current,
             Err(Error::Busy | Error::Install(cagents_install::Error::Busy)) => Self::Busy,
             Err(error) if error.offline() => Self::Offline {
-                reason: error.to_string(),
+                reason: error.reason(),
+                detail: error.detail(),
+                pause: match error {
+                    Error::Fetch(FetchError::Refused { retry_after, .. }) => {
+                        retry_after.map(|pause| pause.as_secs())
+                    }
+                    _ => None,
+                },
             },
             Err(error) => Self::Failed {
-                reason: error.to_string(),
-                detail: match error {
-                    Error::Unfit { detail, .. } => detail,
-                    _ => String::new(),
-                },
+                reason: error.reason(),
+                detail: error.detail(),
             },
         }
     }
@@ -288,17 +322,30 @@ impl Stager<'_> {
         // everybody yet, or that their other computers run.
         let wanted = install.state().wanted.map(|wanted| wanted.version);
         let first = self.first.map(str::to_owned);
+        let mut unusable = None;
         for version in wanted.into_iter().chain(first) {
             if version == latest {
                 break;
             }
             match self.ready(&version, &current, &mut patience, report) {
                 Ok(None) | Err(Error::Fetch(FetchError::Missing(_))) => {}
+                // It must not keep everybody from the versions after it.
+                Err(error @ (Error::Fetch(_) | Error::Invalid(_) | Error::Install(_)))
+                    if !error.offline() =>
+                {
+                    tracing::warn!(%error, version, "a version somebody asked for is unusable");
+                    unusable.get_or_insert(error);
+                }
                 ready => return Ok((Some(latest), ready?)),
             }
         }
-        let ready = self.ready(&latest, &current, &mut patience, report)?;
-        Ok((Some(latest), ready))
+        match (
+            self.ready(&latest, &current, &mut patience, report)?,
+            unusable,
+        ) {
+            (None, Some(error)) => Err(error),
+            (ready, _) => Ok((Some(latest), ready)),
+        }
     }
 
     /// Returns `version` complete, or `None` if it is not one to go to from
