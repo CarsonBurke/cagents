@@ -1794,8 +1794,12 @@ fn legacy_model_work_without_a_result_releases_on_exact_idle() {
 
     for (acknowledge_before_start, stop_reason, stop, expected) in [
         (true, "stop", false, Kind::Succeeded),
-        (false, "stop", false, Kind::Succeeded),
-        (false, "error", false, Kind::Failed),
+        // A loop already running at the ACK can be an extension's, so how it
+        // ended isn't this prompt's outcome, unless a Stop reached both.
+        (false, "stop", false, Kind::Interrupted),
+        (false, "error", false, Kind::Interrupted),
+        (false, "aborted", false, Kind::Interrupted),
+        (false, "aborted", true, Kind::Cancelled),
         (true, "toolUse", true, Kind::Cancelled),
         (true, "toolUse", false, Kind::Interrupted),
         (true, "", false, Kind::Interrupted),
@@ -2617,7 +2621,10 @@ fn stopping_a_pending_slash_command_holds_managed_sends_for_its_receipt() {
         .receive(json!({"type":"response","command":"prompt","id":id,"success":true}))
         .unwrap();
     let interrupt = adapter.command(Command::Interrupt).unwrap();
-    let stopped = adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
+    let answered = adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
+    assert!(answered.execution_capture.is_none());
+    assert!(adapter.activity.is_busy(), "the command can still start");
+    let stopped = expire_stop(&mut adapter);
 
     assert!(stopped.events.contains(&Event::Execution {
         run,
@@ -2677,11 +2684,14 @@ fn a_stopped_slash_command_that_fails_after_a_switch_is_an_earlier_chats() {
             .unwrap();
         let interrupt = adapter.command(Command::Interrupt).unwrap();
         adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
-        assert_eq!(adapter.unresolved_legacy_slash.as_deref(), id.as_str());
         if switched {
             let state = adapter.request("get_state");
             adapter.receive(state_reply(&state, "new")).unwrap();
+            assert_eq!(adapter.outcome_deadline(), None);
+        } else {
+            expire_stop(&mut adapter);
         }
+        assert_eq!(adapter.unresolved_legacy_slash.as_deref(), id.as_str());
         let failed = adapter
             .receive(json!({"type":"response","command":"prompt","id":id,
                 "success":false,"error":"Cost cap reached."}))
@@ -2699,48 +2709,79 @@ fn a_stopped_slash_command_that_fails_after_a_switch_is_an_earlier_chats() {
     }
 }
 
+/// Lets the time a stopped prompt still has to start run out.
+fn expire_stop(adapter: &mut Omp) -> Step {
+    let deadline = adapter.outcome_deadline().expect("a stop is settling");
+    assert!(
+        adapter
+            .expire_outcome(deadline - Duration::from_millis(1))
+            .is_none()
+    );
+    let step = adapter.expire_outcome(deadline).unwrap();
+    assert_eq!(adapter.outcome_deadline(), None);
+    step
+}
+
+fn finished_as(step: &Step, run: RunId) -> Option<crate::notifications::Kind> {
+    step.events.iter().find_map(|event| match event {
+        Event::Execution {
+            run: ended,
+            event: crate::agent_execution::ProviderEvent::Finished { outcome },
+        } if *ended == run => Some(*outcome),
+        _ => None,
+    })
+}
+
+/// OMP 18.2.9 answers an abort without proving that the prompt is gone, and
+/// reports nothing of one it dropped. The chat says that it is stopping until
+/// nothing has started for a while.
 #[test]
 fn stop_releases_an_acknowledged_prompt_that_never_started() {
-    use crate::{agent_execution::ProviderEvent, notifications::Kind};
-    for started_during_abort in [false, true] {
+    use crate::notifications::Kind;
+    // Pressed early, OMP accepts the prompt before it answers the abort.
+    for acknowledged_first in [true, false] {
         let (mut adapter, run, prompt) = managed_test_prompt();
-        adapter
-            .receive(json!({"type":"response","command":"prompt",
-                "id":prompt.writes[0]["id"],"success":true}))
-            .unwrap();
+        let ack = json!({"type":"response","command":"prompt",
+            "id":prompt.writes[0]["id"],"success":true});
+        if acknowledged_first {
+            adapter.receive(ack.clone()).unwrap();
+        }
         let interrupt = adapter.command(Command::Interrupt).unwrap();
         let abort = &interrupt.writes[0];
-        assert!(adapter.activity.is_busy());
-        if started_during_abort {
-            adapter.receive(json!({"type":"agent_start"})).unwrap();
+        if !acknowledged_first {
+            adapter.receive(ack).unwrap();
         }
         let unrelated = adapter
             .receive(abort_reply(&json!({"id":"other"})))
             .unwrap();
         assert!(unrelated.events.is_empty());
+        assert_eq!(adapter.outcome_deadline(), None);
 
-        let stopped = adapter.receive(abort_reply(abort)).unwrap();
-        assert_eq!(adapter.activity.is_busy(), started_during_abort);
-        assert_eq!(
-            stopped.execution_without_usage,
-            (!started_during_abort).then_some(run)
-        );
-        assert_eq!(
-            stopped.events.contains(&Event::Execution {
-                run,
-                event: ProviderEvent::Finished {
-                    outcome: Kind::Cancelled
-                },
-            }),
-            !started_during_abort
-        );
-        assert_eq!(
-            stopped.events.contains(&Event::Status {
-                busy: false,
-                detail: "Ready".into(),
-            }),
-            !started_during_abort
-        );
+        let answered = adapter.receive(abort_reply(abort)).unwrap();
+        assert_eq!(finished_as(&answered, run), None);
+        assert!(answered.events.contains(&Event::Status {
+            busy: true,
+            detail: chat::TURN_STOPPING.into(),
+        }));
+        let deadline = adapter.outcome_deadline().unwrap();
+        assert!(deadline <= Instant::now() + STOPPED_PROMPT_GRACE);
+        // OMP is idle before a loop starts too, so that proves nothing.
+        let probe = adapter.request("get_state");
+        let idle = adapter.receive(state_reply(&probe, "original")).unwrap();
+        assert_eq!(finished_as(&idle, run), None);
+        assert!(adapter.activity.is_busy());
+        // Another press doesn't prolong the wait.
+        let again = adapter.command(Command::Interrupt).unwrap();
+        adapter.receive(abort_reply(&again.writes[0])).unwrap();
+        assert_eq!(adapter.outcome_deadline(), Some(deadline));
+
+        let released = expire_stop(&mut adapter);
+        assert_eq!(finished_as(&released, run), Some(Kind::Cancelled));
+        assert_eq!(released.execution_without_usage, Some(run));
+        assert!(released.events.contains(&Event::Status {
+            busy: false,
+            detail: "Ready".into(),
+        }));
         assert!(
             adapter
                 .receive(abort_reply(abort))
@@ -2752,13 +2793,134 @@ fn stop_releases_an_acknowledged_prompt_that_never_started() {
 }
 
 #[test]
+fn a_loop_that_starts_before_the_abort_is_answered_keeps_its_run() {
+    let (mut adapter, run, prompt) = managed_test_prompt();
+    adapter
+        .receive(json!({"type":"response","command":"prompt",
+            "id":prompt.writes[0]["id"],"success":true}))
+        .unwrap();
+    let interrupt = adapter.command(Command::Interrupt).unwrap();
+    let started = adapter.receive(json!({"type":"agent_start"})).unwrap();
+    assert!(started.writes.is_empty());
+    let answered = adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
+    assert!(answered.events.is_empty());
+    assert_eq!(finished_as(&answered, run), None);
+    assert!(adapter.activity.is_busy());
+    assert_eq!(adapter.outcome_deadline(), None);
+}
+
+/// OMP 18.2.9 can answer the abort while it prepares the prompt, and start
+/// the loop afterwards. That loop is the run's own, and is stopped too.
+#[test]
+fn a_loop_that_starts_after_the_answered_stop_is_stopped_too() {
+    use crate::notifications::Kind;
+    for reader in [true, false] {
+        let (mut adapter, run, prompt) = managed_test_prompt();
+        adapter
+            .receive(json!({"type":"response","command":"prompt",
+                "id":prompt.writes[0]["id"],"success":true}))
+            .unwrap();
+        let interrupt = if reader {
+            adapter.interrupt_by_reader().unwrap()
+        } else {
+            adapter.command(Command::Interrupt).unwrap()
+        };
+        adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
+
+        let started = adapter.receive(json!({"type":"agent_start"})).unwrap();
+        let [abort] = started.writes.as_slice() else {
+            panic!("expected one more abort, got {:?}", started.writes);
+        };
+        assert_eq!(abort["type"], "abort");
+        assert_ne!(abort["id"], interrupt.writes[0]["id"]);
+        assert!(started.events.contains(&Event::TurnStarted));
+        assert_eq!(finished_as(&started, run), None);
+        assert_eq!(adapter.outcome_deadline(), None);
+        assert!(adapter.activity.is_busy());
+
+        let answered = adapter.receive(abort_reply(abort)).unwrap();
+        assert_eq!(answered.events.contains(&Event::ReaderStopAccepted), reader);
+        adapter
+            .receive(json!({"type":"message_end","message":{
+                "role":"assistant","timestamp":1,"stopReason":"aborted","content":[]}}))
+            .unwrap();
+        let ended = adapter
+            .receive(json!({"type":"agent_end","isTerminal":true}))
+            .unwrap();
+        assert_eq!(finished_as(&ended, run), None);
+        let idle = adapter
+            .receive(state_reply(&write(&ended, "get_state"), "original"))
+            .unwrap();
+        assert_eq!(finished_as(&idle, run), Some(Kind::Cancelled));
+        assert!(!adapter.activity.is_busy());
+    }
+}
+
+/// The prompt's own report settles the Stop at once, without the wait.
+#[test]
+fn a_stopped_prompts_own_report_ends_it_at_once() {
+    use crate::notifications::Kind;
+    for (report, expected) in [
+        (json!({"status":"aborted"}), Kind::Cancelled),
+        (json!({"agentInvoked":false}), Kind::Cancelled),
+        (json!({"status":"completed"}), Kind::Succeeded),
+    ] {
+        let (mut adapter, run, prompt) = managed_test_prompt();
+        let id = &prompt.writes[0]["id"];
+        adapter
+            .receive(json!({"type":"response","command":"prompt","id":id,"success":true}))
+            .unwrap();
+        let interrupt = adapter.command(Command::Interrupt).unwrap();
+        adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
+        let mut frame = report;
+        frame["type"] = "prompt_result".into();
+        frame["id"] = id.clone();
+        let ended = adapter.receive(frame).unwrap();
+        assert_eq!(finished_as(&ended, run), Some(expected));
+        assert!(!adapter.activity.is_busy());
+        assert_eq!(adapter.outcome_deadline(), None);
+    }
+}
+
+/// OMP 18.2.9 has images described and slash commands run before the loop,
+/// neither of which an abort ends.
+#[test]
+fn a_stopped_prompt_that_omp_prepares_has_longer_to_start() {
+    let mut adapter = Omp {
+        ready: true,
+        started: true,
+        session_id: Some("session".into()),
+        ..Omp::default()
+    };
+    let sent = adapter
+        .command(Command::Prompt {
+            text: "/review files".into(),
+            attachments: vec![],
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    adapter
+        .receive(json!({"type":"response","command":"prompt",
+            "id":sent.writes[0]["id"],"success":true}))
+        .unwrap();
+    let interrupt = adapter.command(Command::Interrupt).unwrap();
+    adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
+    let wait = adapter.outcome_deadline().unwrap() - Instant::now();
+    assert!(wait > STOPPED_PROMPT_GRACE && wait <= STOPPED_PREPARATION_GRACE);
+    expire_stop(&mut adapter);
+    assert!(!adapter.activity.is_busy());
+}
+
+#[test]
 fn switching_conversations_preserves_a_finished_legacy_run() {
     use crate::{agent_execution::ProviderEvent, notifications::Kind};
 
-    for (frozen, modern, expected) in [
-        (false, false, Kind::Interrupted),
-        (true, true, Kind::Interrupted),
-        (true, false, Kind::Succeeded),
+    for (frozen, newer_loop, modern, expected) in [
+        (false, false, false, Kind::Interrupted),
+        (true, true, true, Kind::Interrupted),
+        (true, false, false, Kind::Succeeded),
+        // The newer loop can be the same prompt's, and hasn't ended.
+        (true, true, false, Kind::Interrupted),
     ] {
         let (mut adapter, run, message) = captured_legacy_run(true, "stop");
         let request = adapter.execution.as_ref().unwrap().request.clone();
@@ -2767,8 +2929,9 @@ fn switching_conversations_preserves_a_finished_legacy_run() {
             adapter
                 .receive(json!({"type":"agent_end","isTerminal":true,"messages":[message]}))
                 .unwrap();
-            // A new loop invalidates the old run's idle probe.
-            adapter.receive(json!({"type":"agent_start"})).unwrap();
+            if newer_loop {
+                adapter.receive(json!({"type":"agent_start"})).unwrap();
+            }
         } else {
             adapter.receive(result.clone()).unwrap();
         }
