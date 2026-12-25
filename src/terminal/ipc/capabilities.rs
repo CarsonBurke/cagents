@@ -12,8 +12,9 @@ const MAGIC: [u8; 4] = *b"CAC1";
 /// longer one, and with it every name in it.
 #[cfg(test)]
 const MAX_SENT_NAMES_BYTES: usize = 2048;
-/// The longest list read. It leaves room for later versions to send more once
-/// the readers above are no longer in use.
+/// How much of a list is read. It leaves room for later versions to send more
+/// once the readers above are no longer in use; names past it are ignored, as
+/// unknown ones are.
 const MAX_READ_NAMES_BYTES: usize = 16 * 1024;
 
 /// A capability name identifies an immutable revision of an optional operation.
@@ -398,13 +399,11 @@ fn read_capabilities(
     let Some(trailing) = trailing.strip_prefix(&MAGIC) else {
         return Ok(None);
     };
-    if trailing.len() > MAX_READ_NAMES_BYTES {
-        return Err(postcard::Error::DeserializeBadEncoding);
-    }
     let (names, remaining): (&str, _) = postcard::take_from_bytes(trailing)?;
     if !remaining.is_empty() {
         return Err(postcard::Error::DeserializeBadEncoding);
     }
+    let names = whole_names(names);
     let mut known = Capabilities::default();
     let mut device_id = None;
     for name in names.split('\n') {
@@ -425,6 +424,18 @@ fn read_capabilities(
         }
     }
     Ok(Some((known, device_id)))
+}
+
+/// The names that end within the first [`MAX_READ_NAMES_BYTES`].
+fn whole_names(names: &str) -> &str {
+    if names.len() <= MAX_READ_NAMES_BYTES {
+        return names;
+    }
+    let end = names.as_bytes()[..=MAX_READ_NAMES_BYTES]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .unwrap_or(0);
+    &names[..end]
 }
 
 #[cfg(test)]
@@ -523,6 +534,7 @@ mod tests {
         assert_eq!(hello.capabilities.unwrap(), None);
     }
 
+    /// Readers up to 0.2.19 get every name sent only while the list fits.
     #[test]
     fn every_capability_has_its_own_bit_and_all_fit_in_one_hello() {
         let mut bits = 0;
@@ -585,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_hello_refuses_a_truncated_or_oversized_recognized_trailer() {
+    fn capability_hello_refuses_a_truncated_trailer() {
         let mut frame = Vec::new();
         write_frame(&mut frame, &(283_u16, MAGIC)).unwrap();
         assert!(
@@ -595,16 +607,35 @@ mod tests {
                 .capabilities
                 .is_err()
         );
+    }
 
-        frame.clear();
-        let oversized = "x".repeat(MAX_READ_NAMES_BYTES);
-        write_frame(&mut frame, &(283_u16, MAGIC, oversized)).unwrap();
-        assert!(
-            read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+    #[test]
+    fn a_hello_past_what_is_read_keeps_the_whole_names_before_it() {
+        let known = "workspace.sequence.v1\n";
+        // The second name starts before the limit and ends after it.
+        let filler = "x".repeat(MAX_READ_NAMES_BYTES - known.len() - 5);
+        for names in [
+            format!("{known}{filler}\nworkspace.sequence.named.v1"),
+            format!("{known}{}", "x".repeat(MAX_READ_NAMES_BYTES)),
+        ] {
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &(283_u16, MAGIC, names)).unwrap();
+            let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
                 .unwrap()
-                .unwrap()
-                .capabilities
-                .is_err()
-        );
+                .unwrap();
+            assert_eq!(hello.envelope, 283);
+            assert_eq!(
+                hello.capabilities.unwrap(),
+                Some(Capabilities::default().with(Capability::WorkspaceSequence))
+            );
+        }
+
+        let mut frame = Vec::new();
+        let one = "x".repeat(MAX_READ_NAMES_BYTES + 1);
+        write_frame(&mut frame, &(283_u16, MAGIC, one)).unwrap();
+        let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.capabilities.unwrap(), Some(Capabilities::default()));
     }
 }
