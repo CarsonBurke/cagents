@@ -3184,6 +3184,7 @@ class TortureRun:
                 metrics = check_transcript_repeats(
                     info["transcript_path"].read_text(encoding="utf-8", errors="replace"), info["tag"]
                 )
+                metrics["printed"] = expected_final
                 self.transcript_metrics[name] = metrics
                 if metrics["repeats"]:
                     self.record_failure(
