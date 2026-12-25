@@ -1525,7 +1525,7 @@ impl Cagents {
                     };
                     let drafts = self.flush_settings_drafts();
                     self.persist();
-                    let save = self.capture_workspace_save();
+                    let save = self.capture_update_save();
                     let generation = self.window_exit.begin_update_prepare();
                     if !self.notices.has(NoticeKey::UpdateWaiting) {
                         self.status = Some(
@@ -1587,7 +1587,7 @@ impl Cagents {
                         return Task::none();
                     }
                     self.persist();
-                    let save = self.capture_workspace_save();
+                    let save = self.capture_update_save();
                     let generation = self
                         .window_exit
                         .begin_update_commit_flush()
@@ -3561,7 +3561,10 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                let put_aside = self.put_update_failure_aside(None);
+                let put_aside = Task::batch([
+                    self.put_update_failure_aside(None),
+                    self.put_update_news_aside(None),
+                ]);
                 self.status = None;
                 self.notices.clear();
                 // An update or save-health notice can keep the popup open
@@ -3572,7 +3575,10 @@ impl Cagents {
             Message::RetrySharedWorktreeClose(id) => self.retry_worktree_close(id),
             Message::DismissNotice(id) => {
                 let saved = self.acknowledge_notices(Some(id));
-                let put_aside = self.put_update_failure_aside(Some(id));
+                let put_aside = Task::batch([
+                    self.put_update_failure_aside(Some(id)),
+                    self.put_update_news_aside(Some(id)),
+                ]);
                 self.notices.dismiss(id);
                 let reconciled = self.reconcile_notice_popup();
                 Task::batch([saved, put_aside, reconciled, self.refocus_notices()])

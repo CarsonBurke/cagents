@@ -63,7 +63,7 @@ pub mod state_claim;
 #[doc(hidden)]
 pub mod ui_options;
 #[cfg(any(feature = "host", test))]
-pub(crate) use daemon_admission::AdmissionFence;
+pub use daemon_admission::AdmissionFence;
 pub use daemon_admission::DAEMON_FENCE_ENV;
 #[cfg(feature = "host")]
 pub use daemon_admission::DaemonAdmissionGuard;
@@ -74,9 +74,9 @@ pub use daemon_admission::inherit_daemon_fence;
 pub(crate) use daemon_admission::{LaunchFence, daemon_launch_is_updating};
 
 pub use crate::instance_identity::{
-    APPLICATION_NAME, DEVELOPMENT_INSTANCE_ENV, IS_DEVELOPMENT, NAME, RUNTIME_SUBDIRECTORY,
-    STORAGE_NAME, daemon_lock_in, development_instance, project_dirs, runtime_subdirectory,
-    settings_path, storage_name,
+    APPLICATION_NAME, COPIED_DATA, DEVELOPMENT_INSTANCE_ENV, IS_DEVELOPMENT, NAME,
+    RUNTIME_SUBDIRECTORY, STORAGE_NAME, daemon_lock_in, development_instance, keep_to,
+    project_dirs, runtime_subdirectory, settings_path, storage_name,
 };
 #[cfg(target_os = "macos")]
 pub(crate) use crate::user_runtime::darwin_runtime_base;
@@ -1263,6 +1263,12 @@ pub(crate) fn mark_window_opening_at(database: &Path) -> io::Result<()> {
 
 pub fn window_database_paths() -> io::Result<Vec<PathBuf>> {
     window_database_paths_at(window_database_path(PRIMARY_WINDOW)?, true)
+}
+
+/// The databases of the windows whose data directory is `data`.
+#[cfg(feature = "host")]
+pub fn window_database_paths_in(data: &Path) -> io::Result<Vec<PathBuf>> {
+    window_database_paths_at(data.join("sessions.sqlite3"), true)
 }
 
 /// The databases whose terminals and chats belong to this computer's daemon.

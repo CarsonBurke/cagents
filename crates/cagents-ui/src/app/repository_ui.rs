@@ -20,6 +20,7 @@ pub(super) struct EditorProjectionInputs {
     card: Option<CardState>,
     selected_path: Option<PathBuf>,
     worktree: PathBuf,
+    shows_diff: bool,
     blocks_navigation: bool,
     navigation: Option<(PathBuf, bool)>,
     focused: Option<CardId>,
@@ -53,6 +54,7 @@ impl EditorProjectionInputs {
             card: app.card_state(card).cloned(),
             selected_path: runtime.selected_path().map(Path::to_path_buf),
             worktree: runtime.descriptor.worktree.clone(),
+            shows_diff: runtime.shows_diff(),
             blocks_navigation: runtime.blocks_navigation(),
             navigation: app
                 .durable
@@ -90,6 +92,17 @@ impl Cagents {
     }
 
     pub(super) fn update_repository(&mut self, action: RepositoryAction) -> Handled {
+        // An update takes the window with its unsaved text kept, and would
+        // have to wait for a save. This one is due again after it, if the
+        // window is still there.
+        if self.window_exit.update_prepared
+            && matches!(action, RepositoryAction::AutoSaveDue { .. })
+        {
+            return ControlFlow::Break(cosmic::task::future(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Message::Repository(action)
+            }));
+        }
         self.retain_repository_operation(&action);
         if matches!(
             &action,

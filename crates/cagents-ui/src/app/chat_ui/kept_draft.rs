@@ -317,6 +317,59 @@ impl Cagents {
         self.chat_ui.restored_draft_queues.remove(&card);
     }
 
+    /// Returns any unsent draft, attachments, unconfirmed messages, waiting
+    /// queue, and `returned_chat_queues` pointer held on the unattached pane
+    /// `from` back to its saved origin `origin` in `durable.kept_chat_drafts`.
+    ///
+    /// Used when a live-agent attach falls back to an unsaved `Reopening`
+    /// preparation or read-only history reader, so `persistent_workspace()`
+    /// continues to save the draft on disk and `start_reopened` reclaims it
+    /// once preparation succeeds.
+    pub(in crate::app) fn return_unsent_to_origin(&mut self, from: CardId, origin: CardId) {
+        let existing = self.durable.kept_chat_drafts.get(&origin).cloned();
+        let mut draft = self.collect_unsent_work(from, None, existing.as_ref());
+        if !draft.sending
+            && draft.attachments.is_empty()
+            && let Some(delivery) = self.chat_ui.draft_deliveries.get(&from)
+            && delivery.matches_draft(&draft.text)
+            && self.card_state(origin).is_some_and(|state| {
+                matches!(&state.kind, CardKind::Chat(session) if delivery.matches_session(session))
+            })
+        {
+            draft.sending = true;
+            draft.sent_after = SentAfter::Same(delivery.anchor.clone());
+        }
+        if let Some(existing) = existing.as_ref() {
+            if draft.text.is_empty() {
+                draft.text.clone_from(&existing.text);
+            }
+            if draft.attachments.is_empty() {
+                draft.attachments.clone_from(&existing.attachments);
+            }
+            if draft.unconfirmed.is_empty() {
+                draft.unconfirmed.clone_from(&existing.unconfirmed);
+            }
+            if draft.returned_terminal.is_none() {
+                draft.returned_terminal = existing.returned_terminal;
+            }
+        }
+        let unsent = self
+            .attachments_left_unsent(from)
+            .or_else(|| self.chat_ui.kept_attachments.get(&origin).cloned());
+        draft.unsent_attachments = unsent.is_some();
+        self.forget_archived_work(from);
+        if self.durable.returned_chat_queues.contains_key(&origin)
+            && let Some(queues) = Arc::make_mut(&mut self.durable)
+                .returned_chat_queues
+                .get_mut(&origin)
+        {
+            for recipient in queues.values_mut().filter(|target| **target == Some(from)) {
+                *recipient = Some(origin);
+            }
+        }
+        let _ = self.record_kept_draft(origin, draft, unsent);
+    }
+
     /// Keeps `draft` under `card`, with the attachments `unsent` it says a
     /// device never received.
     fn record_kept_draft(
@@ -1510,7 +1563,7 @@ impl Runtime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::app) mod tests {
     use super::super::tests::{
         KNOWN_THREAD, answer_start, attach_start, chat_runtime, chat_sending_its_first_message,
         draft_chat_in, fixture_handle, live_chat_in, submit, write,
@@ -1617,7 +1670,7 @@ mod tests {
 
     /// Closes `card` as its close button does, which has nothing to ask, and
     /// checks the card is gone.
-    fn close(app: &mut Cagents, card: CardId) {
+    pub(in crate::app) fn close(app: &mut Cagents, card: CardId) {
         drop(app.update(Message::EndCard(card)));
         assert!(!app.chat_close_asked(card), "the close asks a question");
         finish_close(app, card);
@@ -1625,7 +1678,7 @@ mod tests {
 
     /// [`close`], for a chat that still works or sends: its close asks first,
     /// and this confirms it.
-    fn close_confirmed(app: &mut Cagents, card: CardId) {
+    pub(in crate::app) fn close_confirmed(app: &mut Cagents, card: CardId) {
         drop(app.update(Message::EndCard(card)));
         assert!(app.chat_close_asked(card), "the close asks no question");
         drop(app.update(Message::ConfirmChatClose));
@@ -1722,7 +1775,7 @@ mod tests {
     }
 
     /// The conversation `card` held, as history lists it once its card closed.
-    fn saved(app: &Cagents, card: CardId) -> SavedConversation {
+    pub(in crate::app) fn saved(app: &Cagents, card: CardId) -> SavedConversation {
         let CardKind::Chat(mut session) = app.card_state(card).unwrap().kind.clone() else {
             panic!("a chat");
         };
@@ -1835,17 +1888,12 @@ mod tests {
         assert_eq!(app.window_close_transient_blocker(), None);
     }
 
-    #[test]
-    fn an_exact_return_keeps_the_draft_across_terminal_projection_and_switch_back() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let directory = tempfile::tempdir().unwrap();
-        let card = live_chat_in(
-            &mut app,
-            Provider::Claude,
-            directory.path(),
-            Some("68f91b66-a707-41cc-8a69-d55bc9fc1d2e"),
-        );
-        write(&mut app, card, "Native draft");
+    /// Has the conversation in `card` go on in a terminal there. What it was
+    /// and the terminal.
+    pub(in crate::app) fn switch_to_terminal(
+        app: &mut Cagents,
+        card: CardId,
+    ) -> (chat::Session, TerminalSession) {
         let original = app.chat_return_session(card).unwrap();
         let mut terminal = return_terminal(&original).unwrap();
         let proof = original.proof.as_ref().unwrap();
@@ -1860,6 +1908,21 @@ mod tests {
             target,
             Ok(Box::new(terminal.clone())),
         )));
+        (original, terminal)
+    }
+
+    #[test]
+    fn an_exact_return_keeps_the_draft_across_terminal_projection_and_switch_back() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let card = live_chat_in(
+            &mut app,
+            Provider::Claude,
+            directory.path(),
+            Some("68f91b66-a707-41cc-8a69-d55bc9fc1d2e"),
+        );
+        write(&mut app, card, "Native draft");
+        let (original, terminal) = switch_to_terminal(&mut app, card);
         let origin = app.terminal_return_draft(terminal.id, None).unwrap();
         assert_eq!(
             app.persistent_workspace().kept_chat_drafts[&origin].text,

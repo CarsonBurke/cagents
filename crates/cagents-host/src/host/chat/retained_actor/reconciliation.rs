@@ -13,6 +13,9 @@ use super::*;
 /// descriptors are listed too, whether or not it owns a run, so a conversation
 /// whose helper is missing from them is one this daemon did not adopt.
 ///
+/// A chat whose helper didn't answer the start keeps what it was doing until
+/// the helper does, or has ended.
+///
 /// An agent held because its console could not reconnect keeps its runs too:
 /// its helper was authenticated and still owns them. It is not listed as an
 /// adopted one, since a prompt it never reported starting may be with it.
@@ -69,7 +72,18 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
         retained.actors.extend(aliases);
     }
     retained.runs.extend(held_runs(host, registry.as_ref()));
+    retained.returning = returning_chats(host);
     retained
+}
+
+/// The chats that the start left with a helper that lives, to be asked again.
+fn returning_chats(host: &SharedHost) -> std::collections::BTreeSet<TerminalId> {
+    use crate::daemon::holder_registry::Kind;
+    let returning = host.lifecycle().taking_up().still_returning(host);
+    let chats = returning
+        .into_iter()
+        .filter(|(kind, _)| *kind == Kind::Native);
+    chats.map(|(_, id)| id).collect()
 }
 
 /// The runs each agent held by itself owns, paired with every descriptor its
@@ -263,12 +277,19 @@ pub(in crate::host) fn reconcile_previous_boot_history(host: &SharedHost) -> Res
             if !ownership.is_pending() || ownership.owner().boot != proof.boot_id {
                 continue;
             }
-            if !registry
+            match registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .has_previous_boot_execution(ownership.source().id, &proof.boot_id)?
+                .has_previous_boot_execution(ownership.source().id, &proof.boot_id)
             {
-                continue;
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    // A later release may have written it. The service starts
+                    // all the same, and nothing of it is archived.
+                    tracing::warn!(actor=%ownership.actor(), %error, "A historical execution can't be read; original records preserved");
+                    continue;
+                }
             }
             let inspection = match Handle::inspect_remote_until(
                 ownership.owner(),
@@ -342,7 +363,11 @@ pub(in crate::host) fn reconcile_previous_boot_history(host: &SharedHost) -> Res
                     &proof.boot_id,
                     &issued,
                     &inspection.source,
-                )?;
+                )
+                .unwrap_or_else(|error| {
+                    tracing::warn!(actor=%ownership.actor(), %error, "Historical execution cleanup remains retryable");
+                    false
+                });
             if archived {
                 // Retire performs the existing final semantic ACK/real exit
                 // checks. Archival supplied no alias or execution authority.
@@ -524,6 +549,7 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
     let Ok(registry) = crate::host::agent_execution::registry(host) else {
         return Ok(());
     };
+    let returning = returning_chats(host);
     let mut after = None;
     loop {
         let page = registry
@@ -583,7 +609,9 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                 // when its Agent was closed or its captured home was replaced.
                 // Re-read phase after any normal recovery/promotion and never
                 // turn this census into permission to send provider input.
+                // One that didn't answer has yet to have that opportunity.
                 let pending = ownership.is_pending()
+                    && !returning.contains(&ownership.source().id)
                     && registry
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())

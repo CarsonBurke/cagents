@@ -810,7 +810,7 @@ fn a_run_cut_off_with_its_daemon_goes_on_as_the_same_run() {
         let (mut registry, _directory, spawn) = fixture();
         let (run, queued) = at_work(&mut registry, &spawn);
         if told {
-            assert_eq!(registry.cut_off_agent_runs(5).unwrap(), 1);
+            assert_eq!(registry.cut_off_agent_runs(5, |_| false).unwrap(), 1);
             // What its process still says as it ends is about the turn that
             // was cut off.
             report(
@@ -1270,6 +1270,18 @@ fn a_cut_off_session_goes_on_until_its_run_ends_or_a_person_takes_over() {
         registry.interrupt_unproven_agent_runs(6).unwrap();
         assert_eq!(going_on(&registry), BTreeSet::from([cut]), "{case}");
         assert_eq!(waits(&registry), [true], "{case}");
+        // One that a later version marked doesn't go on here, and can still be
+        // stopped.
+        registry
+            .db
+            .execute(
+                "INSERT INTO holds(subject, feature) VALUES (?1, 'a later one')",
+                [run.to_string()],
+            )
+            .unwrap();
+        assert!(going_on(&registry).is_empty(), "{case}");
+        assert_eq!(waits(&registry), [true], "{case}");
+        registry.db.execute("DELETE FROM holds", []).unwrap();
         if case == "taken over" {
             registry.claim_agent_interaction(agent, None).unwrap();
             assert!(going_on(&registry).is_empty());
@@ -1366,6 +1378,22 @@ fn a_cut_off_run_that_cannot_go_on_is_left_to_look_at() {
     assert!(registry.agent_has_unverified_run(ended.agent).unwrap());
 }
 
+/// A daemon that ends before it took up a session leaves it at work in its
+/// helper, so its run isn't cut off either.
+#[test]
+fn a_run_whose_session_stays_with_its_helper_is_not_cut_off() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    let session = chat(&registry, run).to_string();
+    let before = registry.agent_run(run).unwrap();
+    assert_eq!(
+        registry.cut_off_agent_runs(5, |id| id == session).unwrap(),
+        0
+    );
+    assert_eq!(registry.agent_run(run).unwrap(), before);
+    assert_eq!(registry.cut_off_agent_runs(6, |_| false).unwrap(), 1);
+}
+
 /// A person who wrote to the agent decides what it does next, and one that may
 /// never have had its prompt has nothing to go on with.
 #[test]
@@ -1383,7 +1411,11 @@ fn a_run_someone_else_decides_about_is_only_interrupted() {
         if case == "taken over" {
             registry.claim_agent_interaction(agent, None).unwrap();
         }
-        assert_eq!(registry.cut_off_agent_runs(5).unwrap(), 0, "{case}");
+        assert_eq!(
+            registry.cut_off_agent_runs(5, |_| false).unwrap(),
+            0,
+            "{case}"
+        );
         registry.interrupt_unproven_agent_runs(6).unwrap();
         let ended = registry.agent_run(run).unwrap();
         assert_eq!(ended.state, State::Interrupted, "{case}");

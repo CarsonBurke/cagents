@@ -1,6 +1,7 @@
 //! Named requests are decoded and authorized one operation at a time.
 
 use super::*;
+use crate::daemon::holder_registry::Kind;
 use crate::terminal_ipc::named::{
     AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
     AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentStanding,
@@ -20,10 +21,10 @@ use crate::terminal_ipc::named::{
     RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
     ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
     ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
-    StartAttachedReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
-    UpdateInterruptionImpact, UsageReport, UsageReportReply, WatchFiles, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply, WorktreeCreation,
+    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
+    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
+    UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
+    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -34,6 +35,7 @@ mod chats;
 mod device;
 mod project_trust;
 mod terminals;
+mod update;
 mod usage;
 mod work;
 mod workspace;
@@ -71,22 +73,6 @@ pub(super) fn serve(
         let _ = push_error(delivery, host, frame.request_id, error);
         return false;
     }
-    if frame.version != PROTOCOL_VERSION {
-        let _ = push_error(
-            delivery,
-            host,
-            frame.request_id,
-            ProtocolError::new(
-                ProtocolErrorCode::UnsupportedVersion,
-                format!(
-                    "protocol version {} is unsupported; expected {PROTOCOL_VERSION}",
-                    frame.version
-                ),
-                false,
-            ),
-        );
-        return false;
-    }
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
     if host.peers().relays(client_id) && !relays(&frame, capability) {
         return push_error(
@@ -100,6 +86,13 @@ pub(super) fn serve(
             ),
         )
         .is_ok();
+    }
+    if let Err(error) = host
+        .lifecycle()
+        .taking_up()
+        .wait_for(host, needs(&frame, capability))
+    {
+        return push_error(delivery, host, frame.request_id, error).is_ok();
     }
     let replay =
         (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
@@ -263,6 +256,8 @@ fn dispatch(
         Some(WorkHolders::CAPABILITY) => work::holders(host, client_id, frame, proof),
         Some(WorkSentBack::CAPABILITY) => work::sent_back(host, client_id, frame, proof),
         Some(MergePullRequest::CAPABILITY) => work::merge(host, client_id, frame, proof),
+        Some(StartUpdate::CAPABILITY) => update::start(host, client_id, stream, frame, proof),
+        Some(UpdateStatus::CAPABILITY) => update::status(host, client_id, stream, frame, proof),
         Some(WorkShow::CAPABILITY) => work::show(host, client_id, frame, proof),
         Some(TerminalHookActivity::CAPABILITY) => {
             agents::hook_activity(host, client_id, frame, proof)
@@ -291,6 +286,9 @@ fn dispatch(
         }
         Some(AttachCheckedTerminal::CAPABILITY) => {
             terminals::attach_checked(host, client_id, stream, frame, proof)
+        }
+        Some(crate::terminal::typing::Typing::CAPABILITY) => {
+            terminals::typing(host, client_id, stream, frame, proof)
         }
         Some(ReopenObservedProject::CAPABILITY) => {
             workspace::reopen_project(host, client_id, stream, frame, proof)
@@ -388,12 +386,14 @@ fn dispatch(
 }
 
 /// A peer on [`AutomationWithVisibility`] predates automations an event
-/// starts and reads every definition as a schedule. It is refused anything
-/// about one, before it changes it, rather than sent a definition it can't
-/// read; [`AutomationJson`] carries them to newer peers.
-fn refuse_event_automation_to_older_peer(
+/// starts and reads every definition as a schedule, and one on
+/// [`AutomationJson`] may predate one of the events. It is refused anything
+/// about an automation it doesn't know the start of, before it changes it,
+/// rather than sent a definition it can't read.
+fn refuse_unknown_automation(
     host: &SharedHost,
     operation: &crate::automations::Request,
+    known: impl FnOnce(&crate::automations::When) -> bool,
 ) -> Result<(), ProtocolError> {
     use crate::automations::Request;
     let (Request::Show { id } | Request::Edit { id, .. } | Request::SetEnabled { id, .. }) =
@@ -404,12 +404,12 @@ fn refuse_event_automation_to_older_peer(
     let registry = super::super::agent_execution::registry(host)
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error, true))?;
     // A missing automation is the request's own refusal to give.
-    let event = registry
+    let unknown = registry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .automation(*id)
-        .is_ok_and(|automation| automation.definition.when.is_event());
-    if event {
+        .is_ok_and(|automation| !known(&automation.definition.when));
+    if unknown {
         return Err(needs_newer_peer());
     }
     Ok(())
@@ -588,6 +588,18 @@ fn reopen_observed_project(
     )?;
     crate::daemon::wake();
     Ok(receipt)
+}
+
+/// What has to be there before `frame` can be answered, as for a baseline
+/// request.
+fn needs(frame: &NamedEnvelope, capability: Option<Capability>) -> Needs {
+    match capability {
+        Some(AttachCheckedTerminal::CAPABILITY) => payload::<AttachCheckedTerminal>(frame)
+            .map_or(Needs::Nothing, |attach| {
+                Needs::Session(Kind::Terminal, attach.terminal_id)
+            }),
+        _ => Needs::Everything,
+    }
 }
 
 fn payload<R: Operation>(frame: &NamedEnvelope) -> Result<R, ProtocolError> {

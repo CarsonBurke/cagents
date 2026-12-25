@@ -26,11 +26,22 @@
 //! [`SENTENCE`], neither with any control characters. Empty lines say nothing.
 
 mod answer;
+mod plan;
+mod talk;
 
-pub use answer::{Here, Running, Service, TARGET, answer_to, serve};
+pub use answer::{Here, Running, Service, TARGET, answer_to, plain, serve};
+pub use plan::{
+    Own, Step, aims, aims_for, computer, follows, forget, is_stale, is_told, own, pause, press,
+    stands,
+};
+pub use talk::{Standing, Talk, Turn};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Read};
+
+/// The longest line read.
+const LONGEST: u64 = 64 * 1024;
 
 /// The longest name of a computer, a press or a question that is taken in.
 pub const NAME: usize = 100;
@@ -61,6 +72,10 @@ pub struct Ask {
     /// With [`GO`]: the name of the computer it was pressed on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// With [`GO`]: how many seconds ago that was. Somebody who went back from
+    /// the version since then has the last word.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ago: Option<u64>,
 }
 
 impl Ask {
@@ -113,6 +128,41 @@ impl Answer {
     }
 }
 
+/// Passes on each answer in `input` until `pass` has had enough or there are
+/// no more.
+pub fn read_answers(input: impl Read, mut pass: impl FnMut(Answer) -> bool) {
+    read_lines(input, |line| {
+        line.is_some_and(|line| {
+            let answer = std::str::from_utf8(line).ok().and_then(Answer::read);
+            answer.is_none_or(&mut pass)
+        })
+    });
+}
+
+/// Passes on each line that says something, until `pass` has had enough or
+/// there are no more. The last one is none if it is too long or was cut short,
+/// as where the next one begins is then anyone's guess.
+fn read_lines(input: impl Read, mut pass: impl FnMut(Option<&[u8]>) -> bool) {
+    let mut input = BufReader::new(input);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut input).take(LONGEST).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) if !line.ends_with(b"\n") => {
+                pass(None);
+                return;
+            }
+            Ok(_) if line.trim_ascii().is_empty() => {}
+            Ok(_) => {
+                if !pass(Some(&line)) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 fn line<T: Serialize>(words: &T) -> String {
     let mut line = serde_json::to_string(words).expect("plain fields are JSON");
     line.push('\n');
@@ -135,7 +185,7 @@ pub struct Hello {
 pub struct Status {
     /// The version of the service. Absent where none runs, and
     /// [`Status::UNKNOWN`] for one that doesn't say: it is from before 0.2.20,
-    /// or just being replaced.
+    /// just being replaced, or too busy to answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub running: Option<String>,
     /// Whether that service answers ordinary requests.
@@ -160,6 +210,7 @@ pub struct Status {
     /// later version isn't here, so that it counts once that one is over.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub presses: Vec<String>,
+    /// Versions that did not work there, or that somebody went back from.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<Failure>,
     /// Versions it knows their publisher took back.
@@ -275,5 +326,9 @@ fn is_release(version: &str) -> bool {
     Version::parse(version).is_ok_and(|version| version.build.is_empty())
 }
 
+#[cfg(test)]
+mod plan_tests;
+#[cfg(test)]
+mod talk_tests;
 #[cfg(test)]
 mod tests;

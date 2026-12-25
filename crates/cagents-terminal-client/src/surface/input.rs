@@ -1,10 +1,11 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use cagents::terminal::{
-    KeyAction, KeyInput, PasteOrigin, TerminalKey, TerminalSendError, ipc::MAX_INPUT_BYTES,
+    KeyAction, KeyInput, PasteOrigin, TerminalSendError, ipc::MAX_INPUT_BYTES,
 };
 
 use super::TerminalSurface;
+use crate::key_identity::KeyIdentity;
 
 const MAX_QUEUED_INPUTS: usize = 128;
 
@@ -47,21 +48,6 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct KeyIdentity(TerminalKey, Option<char>);
-
-impl From<&KeyInput> for KeyIdentity {
-    fn from(input: &KeyInput) -> Self {
-        let key = match input.key {
-            TerminalKey::Character(value) => {
-                TerminalKey::Character(input.unshifted_codepoint.unwrap_or(value))
-            }
-            key => key,
-        };
-        Self(key, input.unshifted_codepoint)
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Queue {
     execution: Option<uuid::Uuid>,
@@ -72,6 +58,9 @@ pub(super) struct Queue {
     submitted_presses: Vec<KeyIdentity>,
     // Their eventual state after all currently queued keys have been sent.
     held_presses: Vec<KeyIdentity>,
+    // Something waited for a program that the terminal doesn't run any more,
+    // and nobody has told the person yet.
+    replaced: bool,
 }
 
 impl std::fmt::Debug for Queue {
@@ -93,6 +82,7 @@ impl Queue {
 
     fn for_execution(&mut self, execution: Option<uuid::Uuid>) {
         if self.execution != execution {
+            self.replaced |= !self.entries.is_empty();
             self.clear();
             self.execution = execution;
         }
@@ -321,6 +311,7 @@ impl PendingInput {
             .inputs
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        queue.for_execution(self.0.terminal.execution_instance());
         if queue.execution == self.0.execution
             && queue
                 .entries
@@ -381,17 +372,19 @@ impl TerminalSurface {
         interrupted
     }
 
+    /// Whether input waits here for a paste that isn't ready yet.
+    pub(super) fn input_held(&self) -> bool {
+        let queue = self.inputs.lock().unwrap_or_else(|p| p.into_inner());
+        !queue.entries.is_empty()
+    }
+
     /// Drops what waits behind a paste for a program that the terminal doesn't
-    /// run any more, and returns whether there was any.
-    pub(super) fn forget_replaced_input(&self) -> bool {
-        let execution = self.execution_instance();
+    /// run any more, and returns whether that ever dropped anything since this
+    /// was last asked.
+    pub(super) fn take_replaced_input(&self) -> bool {
         let mut queue = self.inputs.lock().unwrap_or_else(|p| p.into_inner());
-        let replaced =
-            queue.execution.is_some() && queue.execution != execution && !queue.entries.is_empty();
-        if replaced {
-            queue.for_execution(execution);
-        }
-        replaced
+        queue.for_execution(self.execution_instance());
+        std::mem::take(&mut queue.replaced)
     }
 
     pub(super) fn ordered_input(&self, input: Input) -> Result<(), TerminalSendError> {

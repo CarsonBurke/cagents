@@ -6071,6 +6071,151 @@ fn capability_hello_answers_only_clients_that_offered_capabilities() {
     }
 }
 
+/// A client in the range gets its answers in its own number, to a request made
+/// by name as to any other, and keeps to the number it began with.
+#[test]
+fn every_protocol_in_the_range_is_answered_in_its_own_number() {
+    use crate::terminal_ipc::{
+        OLDEST_PROTOCOL,
+        named::{Frame, NamedEnvelope, Operation, WorkspaceSequence, WorkspaceSequenceReply},
+        read_frame, write_frame,
+    };
+
+    let (proof, host) = panic_test_host("protocol-range");
+    let directory = crate::fixture_tempdir().unwrap();
+    host.lock().unwrap().install_model(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    );
+    for protocol in OLDEST_PROTOCOL..=PROTOCOL_VERSION {
+        let (mut client, daemon) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        let shared = Arc::clone(&host);
+        let server = thread::spawn(move || serve_fixture_user(daemon, 1, shared));
+        let ask = |request_id, request| ClientEnvelope {
+            version: protocol,
+            request_id,
+            proof: Some(proof.clone()),
+            request,
+        };
+        let connect = ask(
+            1,
+            ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        );
+        write_frame(&mut client, &Capabilities::supported().with_frame(connect)).unwrap();
+        let hello = read_hello::<ServerEnvelope>(&mut client, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.envelope.version, protocol);
+        let capability = WorkspaceSequence::CAPABILITY;
+        assert!(
+            hello
+                .capabilities
+                .unwrap()
+                .is_some_and(|names| names.contains(capability))
+        );
+
+        write_frame(&mut client, &ask(2, ClientRequest::List)).unwrap();
+        let listed: ServerEnvelope = read_frame(&mut client).unwrap().unwrap();
+        assert_eq!((listed.version, listed.request_id), (protocol, Some(2)));
+
+        let named = |version, request_id| {
+            NamedEnvelope::new(
+                version,
+                request_id,
+                proof.clone(),
+                capability,
+                WorkspaceSequence,
+            )
+            .unwrap()
+        };
+        write_frame(&mut client, &named(protocol, 3).wire()).unwrap();
+        let Frame::Named(reply) = FrameCodec::new(MAX_FRAME_BYTES)
+            .read_decoding(&mut client, Frame::<ServerEnvelope>::decode)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("a request made by name is answered by name")
+        };
+        assert_eq!((reply.version, reply.request_id), (protocol, 3));
+        reply.decode_payload::<WorkspaceSequenceReply>().unwrap();
+
+        write_frame(&mut client, &named(protocol + 1, 4).wire()).unwrap();
+        let refused: ServerEnvelope = read_frame(&mut client).unwrap().unwrap();
+        assert_eq!((refused.version, refused.request_id), (protocol, Some(4)));
+        assert!(matches!(
+            refused.message,
+            ServerMessage::Error(error) if error.code == ProtocolErrorCode::UnsupportedVersion
+        ));
+        drop(client);
+        server.join().unwrap();
+    }
+}
+
+/// A client newer than this daemon learns the daemon's protocol from the
+/// refusal, and is served once it greets again in that one.
+#[test]
+fn a_newer_client_is_served_after_it_greets_again_in_this_protocol() {
+    use crate::terminal_ipc::{read_frame, write_frame};
+
+    let (proof, host) = panic_test_host("greeted-again");
+    let directory = crate::fixture_tempdir().unwrap();
+    host.lock().unwrap().install_model(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    );
+    let (mut client, daemon) = UnixStream::pair().unwrap();
+    client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+    let server = thread::spawn(move || serve_fixture_user(daemon, 1, host));
+    let greet = |version| {
+        Capabilities::supported().with_frame(ClientEnvelope {
+            version,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        })
+    };
+    write_frame(&mut client, &greet(PROTOCOL_VERSION + 1)).unwrap();
+    let refused: ServerEnvelope = read_frame(&mut client).unwrap().unwrap();
+    assert_eq!(
+        (refused.version, refused.request_id),
+        (PROTOCOL_VERSION, Some(1))
+    );
+    assert!(matches!(
+        refused.message,
+        ServerMessage::Error(error) if error.code == ProtocolErrorCode::UnsupportedVersion
+    ));
+
+    write_frame(&mut client, &greet(PROTOCOL_VERSION)).unwrap();
+    let hello = read_hello::<ServerEnvelope>(&mut client, MAX_FRAME_BYTES)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        hello.envelope.message,
+        ServerMessage::Response {
+            response: ServerResponse::Connected { .. }
+        }
+    ));
+    let list = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 2,
+        proof: Some(proof.clone()),
+        request: ClientRequest::List,
+    };
+    write_frame(&mut client, &list).unwrap();
+    let listed: ServerEnvelope = read_frame(&mut client).unwrap().unwrap();
+    assert_eq!(
+        (listed.version, listed.request_id),
+        (PROTOCOL_VERSION, Some(2))
+    );
+    drop(client);
+    server.join().unwrap();
+}
+
 /// A view that resumes its terminal with its hello hears what it goes on with,
 /// and nothing the daemon wouldn't do for it.
 #[test]
@@ -6089,7 +6234,11 @@ fn a_resuming_hello_is_answered_what_a_view_goes_on_with() {
         (Some(identity), Some(identity)),
         (
             Some(Capabilities::supported()),
-            Some(identity.with(Capability::DaemonLeaving)),
+            Some(
+                identity
+                    .with(Capability::DaemonLeaving)
+                    .with(Capability::TerminalTyping),
+            ),
         ),
     ] {
         let (mut client, daemon) = UnixStream::pair().unwrap();

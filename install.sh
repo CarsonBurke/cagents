@@ -90,8 +90,8 @@ if [ "${CAGENTS_DAEMON_LEASE_FD:-}" = 3 ] \
     # Preserve command -v detection for optional and missing tools. Aliases
     # apply inside functions and command substitutions too.
     for installer_utility in awk cat chmod cp curl df find flock getconf gh \
-        gtk-update-icon-cache id ln mkdir mktemp mv od readlink rm rmdir sed \
-        sha256sum shasum sleep sort sync tar uname update-desktop-database; do
+        gtk-update-icon-cache head id ln mkdir mktemp mv od readlink rm rmdir sed \
+        sha256sum shasum sleep sort sync tar tr uname update-desktop-database; do
         if command -v "$installer_utility" >/dev/null 2>&1; then
             alias "$installer_utility=installer_tool $installer_utility"
         fi
@@ -106,8 +106,8 @@ usage() {
 Usage: install.sh [OPTIONS]
 
 Install the cagents Linux x86_64 release for the current user.
-When the running background service is incompatible, install the files and leave
-replacing it to the application unless --restart-daemon is given.
+An older cagents that is running is updated: its windows close and open again, and
+your chats and terminals go on.
 
 Options:
   --version VERSION  Install a release version (default: latest v* release)
@@ -395,7 +395,7 @@ remove_owned_link() {
     if [ -L "$link" ]; then
         target=$(readlink "$link") || fail "cannot inspect $link"
         case $target in
-            "$PREFIX/current"/*) rm -f "$link" ;;
+            "$PREFIX/current"/*|"$PREFIX/entries"/*) rm -f "$link" ;;
         esac
     fi
 }
@@ -558,9 +558,12 @@ remove_editor_launchers() {
     for editor_asset in applications/io.github.cagents.ceditor.desktop \
         icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg; do
         remove_owned_link "$DATA_HOME/$editor_asset"
-        if [ -L "$DATA_HOME/$editor_asset" ] \
-            && [ "$(readlink "$DATA_HOME/$editor_asset")" = "$editor_prefix/current/share/$editor_asset" ]; then
-            rm -f "$DATA_HOME/$editor_asset"
+        if [ -L "$DATA_HOME/$editor_asset" ]; then
+            case $(readlink "$DATA_HOME/$editor_asset") in
+                "$editor_prefix/current/share/$editor_asset"|"$editor_prefix/entries/${editor_asset##*/}")
+                    rm -f "$DATA_HOME/$editor_asset"
+                    ;;
+            esac
         fi
     done
 }
@@ -639,6 +642,39 @@ claim_updater_state() {
     fi
 }
 
+# Runs a function while nothing else changes which versions are selected: the
+# background service holds the same lock for the moment it does.
+with_links_locked() (
+    links_lock=$PREFIX/.stage.lock
+    if [ -L "$links_lock" ] || { [ -e "$links_lock" ] && [ ! -f "$links_lock" ]; }; then
+        fail "unsafe lock at $links_lock"
+    fi
+    umask 077
+    { command exec 8>>"$links_lock"; } 2>/dev/null || fail "cannot open $links_lock"
+    links_status=0
+    flock -w 5 8 2>/dev/null || links_status=$?
+    # An uninstall that ended meanwhile removed the file this one waited for.
+    [ "$links_status" -ne 0 ] || [ "$links_lock" -ef /proc/self/fd/8 ] || links_status=1
+    # util-linux flock exits 1 only when the wait times out. Go on without a
+    # lock where the file system has none, as the AppImage does.
+    [ "$links_status" -ne 1 ] \
+        || fail "something else is changing the installation at $PREFIX; try again"
+    "$@"
+)
+
+remove_versions() {
+    rm -f "$PREFIX/current" || return 1
+    # What the background service keeps beside the versions, and what a change
+    # that was cut off left of it. A folder by one of these names isn't its.
+    for file in "$PREFIX/previous" "$PREFIX/next" "$PREFIX/start" "$PREFIX/state.json" \
+        "$PREFIX/.current.new" "$PREFIX/.previous.new" "$PREFIX/.next.new" \
+        "$PREFIX/.start.new" "$PREFIX/.state.json.new" "$PREFIX"/.*.desktop.new; do
+        rm -f "$file" 2>/dev/null || :
+    done
+    rm -rf "$PREFIX/versions" "$PREFIX/incoming" "$PREFIX/entries" \
+        && rm -f "$PREFIX/.stage.lock"
+}
+
 # Succeeds for a marked installation root; reports and fails when there is none.
 check_installation_marker() {
     if [ ! -e "$PREFIX/.cagents-install-root" ]; then
@@ -677,8 +713,7 @@ uninstall_installation() {
     remove_boot_unit
     remove_editor_launchers
 
-    rm -f "$PREFIX/current"
-    rm -rf "$PREFIX/versions"
+    with_links_locked remove_versions || exit 1
     # Remove the held lock last: an updater that opens it meanwhile finds it
     # held rather than creating another.
     find "$update_state" -mindepth 1 -maxdepth 1 ! -name lock -exec rm -rf -- {} +
@@ -704,6 +739,66 @@ uninstall_installation() {
     fi
 }
 # END shared uninstall
+
+# The version in a folder of versions/. An installer names the folder after
+# it. The background service adds part of the hash of the version's own list
+# of files, which says which version it is. The macOS installer, the AppImage,
+# Cagents.app and the check of another computer carry this function too.
+tree_version() {
+    name=${1##*/} version=
+    if [ -f "$1/.cagents-files.json" ] && [ ! -L "$1/.cagents-files.json" ]; then
+        version=$(head -c 4096 "$1/.cagents-files.json" | LC_ALL=C tr ',{}' '\n\n\n' |
+            LC_ALL=C sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9A-Za-z.+~-]*\)"[[:space:]]*$/\1/p' |
+            sed 1q)
+    fi
+    case $version in
+        '' | *..*)
+            version=${name%-base}
+            case $version in
+                *-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+                    version=${version%-*}
+                    ;;
+                *) version=$name ;;
+            esac
+            ;;
+    esac
+    printf '%s\n' "$version"
+}
+
+# The folder below versions/ that has VERSION, or would have it.
+version_folder() {
+    if [ ! -e "$PREFIX/versions/$1" ] && [ ! -L "$PREFIX/versions/$1" ]; then
+        # Of several builds of it, the one that ran here before.
+        for folder in "$(readlink "$PREFIX/previous" 2>/dev/null || :)" "$PREFIX/versions/$1"-*; do
+            folder=${folder##*/}
+            [ -n "$folder" ] && [ -d "$PREFIX/versions/$folder" ] || continue
+            [ "$(tree_version "$PREFIX/versions/$folder")" = "$1" ] || continue
+            printf '%s\n' "$folder"
+            return 0
+        done
+    fi
+    printf '%s\n' "$1"
+}
+
+# Selects the version that LINK, prepared beside `current`, names. What waits
+# and what there is to go back to were tried out with the version it leaves.
+select_link() {
+    if [ "$(readlink "$1")" = "$(readlink "$PREFIX/current" 2>/dev/null || :)" ]; then
+        rm -f "$1"
+        return
+    fi
+    rm -f "$PREFIX/next" "$PREFIX/previous" && mv -Tf "$1" "$PREFIX/current"
+}
+
+# Selects the version from before again, with what belonged to it.
+select_link_again() {
+    mv -Tf "$1" "$PREFIX/current" || return 1
+    for link in previous next; do
+        case $link in previous) version=$PREVIOUS_LINK ;; next) version=$NEXT_LINK ;; esac
+        [ -z "$version" ] || [ ! -d "$PREFIX/$version" ] || [ -L "$PREFIX/$link" ] \
+            || ln -s "$version" "$PREFIX/$link" || :
+    done
+}
 
 read_daemon_status() {
     daemon_cli=$1
@@ -906,6 +1001,8 @@ PENDING_RECOVERY_INSPECTED=0
 PREPARED_MARKER_TEMP=
 CURRENT_TEMP=
 CURRENT_SWITCHED=0
+PREVIOUS_LINK=
+NEXT_LINK=
 TRANSACTION_COMMITTED=0
 HAD_CURRENT=0
 PREVIOUS_CURRENT_TARGET=
@@ -1243,7 +1340,8 @@ cleanup() {
             rm -f "$rollback_current" || ROLLBACK_OK=0
             if [ "$ROLLBACK_OK" -eq 1 ] \
                 && ln -s "$PREVIOUS_CURRENT_TARGET" "$rollback_current" \
-                && mv -Tf "$rollback_current" "$PREFIX/current"; then
+                && { with_links_locked select_link_again "$rollback_current" 2>/dev/null \
+                    || select_link_again "$rollback_current"; }; then
                 :
             else
                 ROLLBACK_OK=0
@@ -1361,6 +1459,40 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 umask 077
+
+# An update holds the launch fence while this script puts the new version
+# beside the running one, and cagents takes no message and starts no agent as
+# long as it is held. Checking and unpacking the archive changes nothing that is
+# in use, so the fence is free until the new version is put in place. The
+# descriptor is the update's own open file: this lets go and takes hold for the
+# update too. What an earlier one left of this version is only touched with the
+# fence held.
+LAUNCH_FENCE_FREE=0
+free_launch_fence() {
+    [ -n "$PREPARE_CANDIDATE" ] || { [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ -L "$PREFIX/current" ]; } || return 0
+    [ -n "${CAGENTS_UI_UPDATE_GUARD_FD:-}" ] && [ ! -e "$PREFIX/versions/$VERSION" ] \
+        && [ ! -L "$PREFIX/versions/$VERSION" ] || return 0
+    # Without a flock that can take it back in time, it stays held.
+    if flock -x -w 1 "$CAGENTS_UI_UPDATE_GUARD_FD" 2>/dev/null \
+        && flock -u "$CAGENTS_UI_UPDATE_GUARD_FD" 2>/dev/null; then
+        LAUNCH_FENCE_FREE=1
+    fi
+}
+hold_launch_fence() {
+    if [ "$LAUNCH_FENCE_FREE" -eq 1 ]; then
+        flock -x -w 60 "$CAGENTS_UI_UPDATE_GUARD_FD" \
+            || fail 'cagents is starting or being installed elsewhere; try again in a moment'
+        LAUNCH_FENCE_FREE=0
+    fi
+    set -- verify-install-guard
+    if [ "$STAGE_ONLY" -eq 1 ] || [ -n "$PREPARE_CANDIDATE" ]; then
+        set -- "$@" --stage-only
+    fi
+    installer_tool "$COORDINATOR" "$@" >/dev/null \
+        || fail 'inherited application update fence is invalid; installation was not changed'
+}
+free_launch_fence
+
 ARCHIVE_PATH=$DOWNLOAD_DIR/$ARCHIVE_NAME
 CHECKSUMS_PATH=$DOWNLOAD_DIR/SHA256SUMS
 
@@ -1706,9 +1838,23 @@ verify_prepared_manifest() (
     ' "$manifest_file" || exit 1
     validate_version_members "$TOP_LEVEL" 0 < "$manifest_expected_members" || exit 1
     unsafe_entry=$(find "$candidate_dir" -xdev -mindepth 0 \
-        \( ! -uid "$owner_uid" -o -perm /6022 -o \( -type f ! -links 1 \) -o -name '*
+        \( ! -uid "$owner_uid" -o -perm /6022 -o -name '*
 *' \) -print -quit 2>/dev/null) || exit 1
     [ -z "$unsafe_entry" ] || exit 1
+    # Through a second name a file could change after this. The background
+    # service gives equal files of its versions one, and changes none of them;
+    # a name anywhere else is not its own.
+    shared_files=$(find "$candidate_dir" -xdev -type f -links +1 -printf '%i\n' 2>/dev/null) || exit 1
+    if [ -n "$shared_files" ]; then
+        {
+            printf '%s\n' "$shared_files"
+            find "$PREFIX/versions" "$PREFIX/incoming" -xdev -type f -links +1 -printf '%i %n\n' 2>/dev/null
+        } | LC_ALL=C awk '
+            NF == 1 { shared[$1] = 1; next }
+            { names[$1]++; links[$1] = $2 }
+            END { for (file in shared) if (!names[file] || names[file] != links[file]) exit 1 }
+        ' || exit 1
+    fi
     find "$candidate_dir" -xdev -mindepth 0 -printf '%y %m %P\n' \
         | LC_ALL=C awk -v marker="$PREPARED_MARKER" -v manifest="$PREPARED_MANIFEST" '
             {
@@ -1818,6 +1964,18 @@ supports_store_conversion() {
 supports_selected_guard() {
     if [ "$STAGE_ONLY" -eq 1 ]; then supports_stage_guard "$1"; else supports_install_guard "$1"; fi
 }
+# The version that `current` selects, when it is VERSION in a folder that the
+# background service prepared.
+SERVICE_TREE=
+if [ -z "$PREPARE_CANDIDATE$PREPARED_CANDIDATE" ]; then
+    selected_tree=$(readlink "$PREFIX/current" 2>/dev/null) || selected_tree=
+    case $selected_tree in
+        "versions/$VERSION"|versions/*/*) ;;
+        versions/?*)
+            [ "$(tree_version "$PREFIX/$selected_tree")" != "$VERSION" ] || SERVICE_TREE=$PREFIX/$selected_tree
+            ;;
+    esac
+fi
 if [ -n "$PREPARE_CANDIDATE$PREPARED_CANDIDATE" ]; then
     if [ -n "$PREPARE_CANDIDATE" ]; then
         supports_stage_guard "$CANDIDATE_COORDINATOR"
@@ -1839,7 +1997,7 @@ elif [ "$STAGE_ONLY" -eq 1 ]; then
     supports_stage_guard "$CANDIDATE_COORDINATOR" \
         || fail 'this release does not support safe staging; installation was not changed'
     COORDINATOR=$CANDIDATE_COORDINATOR
-elif [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$PREFIX/versions/$VERSION" ]; then
+elif [ -n "$SERVICE_TREE" ] || [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$PREFIX/versions/$VERSION" ]; then
     # The selected version may be an unvalidated retained tree, including
     # current itself. Admission/probing executes only the authenticated archive.
     supports_install_guard "$CANDIDATE_COORDINATOR" \
@@ -1867,13 +2025,48 @@ settle_interrupted_update() {
     [ "$IGNORE_RUNNING_AGENTS" -eq 0 ] || set -- "$@" --ignore-running-agents
     INTERRUPTED_UPDATE=$(installer_tool "$CANDIDATE_COORDINATOR" "$@") || exit 1
 }
+# Numbers only. The checks of an ordinary installation know the other versions.
+newer_release() {
+    LC_ALL=C awk -v new="$1" -v old="$2" '
+        BEGIN {
+            release = "^[0-9]+[.][0-9]+[.][0-9]+$"
+            if (new !~ release || old !~ release) exit 1
+            split(new, n, "[.]")
+            split(old, o, "[.]")
+            for (i = 1; i <= 3; i++) if (n[i] + 0 != o[i] + 0) exit !(n[i] + 0 > o[i] + 0)
+            exit 1
+        }
+    '
+}
+# Whether an older cagents is running that this release can update by itself.
+updates_running_version() {
+    [ "$STAGE_ONLY" -eq 0 ] && [ "$RESTART_DAEMON" -eq 0 ] \
+        && [ -x "$PREFIX/current/bin/cagents" ] \
+        && installer_tool "$CANDIDATE_COORDINATOR" update --help >/dev/null 2>&1 \
+        && supports_stage_guard "$CANDIDATE_COORDINATOR" || return 1
+    installed_release=$(installer_tool "$PREFIX/current/bin/cagents" --version 2>/dev/null) || return 1
+    newer_release "$VERSION" "${installed_release#cagents }" || return 1
+    read_daemon_status "$PREFIX/current/bin/cagents"
+    [ "$DAEMON_STATUS" = running ]
+}
+# The version in use is the one to install, and nothing is left to finish.
+is_installed() {
+    [ "$(readlink "$PREFIX/current" 2>/dev/null || :)" = "versions/$VERSION" ] || return 1
+    for unfinished in "$PREPARED_MARKER" "$RETAINED_MARKER" "$LOCAL_CANDIDATE_MARKER" "$LOCAL_FIRST_INSTALL_MARKER"; do
+        [ ! -e "$PREFIX/current/$unfinished" ] && [ ! -L "$PREFIX/current/$unfinished" ] || return 1
+    done
+    [ "$(installer_tool "$PREFIX/current/bin/cagents" --version 2>/dev/null)" = "cagents $VERSION" ]
+}
+# The application's updater holds this lock from its first step to its last.
+is_updating() {
+    [ -f "$PREFIX/.update/lock" ] && [ ! -L "$PREFIX/.update/lock" ] || return 1
+    update_lock=0
+    flock -n "$PREFIX/.update/lock" true || update_lock=$?
+    [ "$update_lock" -eq 1 ]
+}
 if [ -n "${CAGENTS_UI_UPDATE_GUARD_FD:-}" ]; then
-    set -- verify-install-guard
-    if [ "$STAGE_ONLY" -eq 1 ] || [ -n "$PREPARE_CANDIDATE" ]; then
-        set -- "$@" --stage-only
-    fi
-    installer_tool "$COORDINATOR" "$@" >/dev/null \
-        || fail 'inherited application update fence is invalid; installation was not changed'
+    # Where it is free, unpacking comes first.
+    [ "$LAUNCH_FENCE_FREE" -eq 1 ] || hold_launch_fence
     # AppRun compared the installed version before raising its window. Check
     # the exact selection again under the install guard before staging files.
     if [ -n "$APPIMAGE_CURRENT" ]; then
@@ -1902,6 +2095,28 @@ else
         INSTALLER_ACTUAL=$(file_sha256 "$INSTALLER_SOURCE")
         [ "$INSTALLER_ACTUAL" = "$INSTALLER_HASH" ] || fail 'installer SHA-256 verification failed'
     fi
+    # The installed coordinator can be older than the release it installs, so
+    # this release looks for an interrupted update before that one starts.
+    # An application's updater holds the fence and never gets here.
+    INTERRUPTED_UPDATE=
+    if [ "$STAGE_ONLY" -eq 0 ]; then
+        settle_interrupted_update
+        ! is_installed || fail "cagents $VERSION is already installed at $PREFIX"
+    fi
+    # What runs is updated by the new version's own command, which closes the
+    # windows and replaces the background service at one go. Until then the
+    # installed version stays the one in use, and this only puts the new one
+    # beside it.
+    UPDATE_RUNNING=0
+    if updates_running_version; then
+        ! is_updating \
+            || fail 'cagents is already being updated. Let that update finish, or cancel it in cagents, then run this again.'
+        UPDATE_RUNNING=1
+        STAGE_ONLY=1
+        STAGE_FOR_UPGRADE=1
+        COORDINATOR=$CANDIDATE_COORDINATOR
+        printf 'Installing cagents %s\n' "$VERSION"
+    fi
     set -- --version "$VERSION" --prefix "$PREFIX"
     if [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
         set -- "$@" --stage-for-upgrade
@@ -1916,18 +2131,12 @@ else
         1) set -- "$@" --relaunch-agents ;;
         0) set -- "$@" --no-relaunch-agents ;;
     esac
-    # The installed coordinator can be older than the release it installs, so
-    # this release looks for an interrupted update before that one starts.
-    # An application's updater holds the fence and never gets here.
-    INTERRUPTED_UPDATE=
-    if [ "$STAGE_ONLY" -eq 0 ]; then
-        settle_interrupted_update
-    fi
     # Keep the downloaded assets until the coordinator finishes cancellation
     # and window relaunch. A signal interrupts wait, so retry it after forwarding.
     COORDINATOR_PID=
     COORDINATOR_INTERRUPTED=0
-    trap 'COORDINATOR_INTERRUPTED=1; if [ -n "$COORDINATOR_PID" ]; then kill -TERM "$COORDINATOR_PID" 2>/dev/null || :; fi' HUP INT TERM
+    INSTALL_CANCELLED=0
+    trap 'COORDINATOR_INTERRUPTED=1; INSTALL_CANCELLED=1; if [ -n "$COORDINATOR_PID" ]; then kill -TERM "$COORDINATOR_PID" 2>/dev/null || :; fi' HUP INT TERM
     if [ "$STAGE_ONLY" -eq 1 ]; then
         set -- --stage-only --prefix "$PREFIX" --installer "$INSTALLER_SOURCE" -- "$@"
     else
@@ -1941,6 +2150,8 @@ else
         unset CAGENTS_DAEMON_LEASE_FD
         installer_drop_recovery
         export CAGENTS_ARCHIVE=$ARCHIVE_PATH CAGENTS_CHECKSUMS=$CHECKSUMS_PATH
+        # How a stage is applied is no news to somebody whose update goes on.
+        [ "$UPDATE_RUNNING" -eq 0 ] || exec >/dev/null
         exec "$COORDINATOR" coordinate-install "$@"
     ) &
     COORDINATOR_PID=$!
@@ -1953,6 +2164,18 @@ else
         [ "$COORDINATOR_INTERRUPTED" -eq 1 ] || break
     done
     COORDINATOR_PID=
+    if [ "$COORDINATOR_STATUS" -eq 0 ] && [ "$UPDATE_RUNNING" -eq 1 ]; then
+        # Its result counts, also after a signal that came too late to cancel.
+        trap : HUP INT TERM
+        [ "$INSTALL_CANCELLED" -eq 0 ] || exit 1
+        # What it may have to ask is answered in the terminal, not in the pipe
+        # this script came through.
+        if [ ! -t 0 ] && (: </dev/tty) 2>/dev/null; then
+            installer_tool "$PREFIX/versions/$VERSION/bin/cagents" update "$VERSION" </dev/tty || COORDINATOR_STATUS=$?
+        else
+            installer_tool "$PREFIX/versions/$VERSION/bin/cagents" update "$VERSION" || COORDINATOR_STATUS=$?
+        fi
+    fi
     trap 'exit 1' HUP INT TERM
     if [ "$COORDINATOR_STATUS" -ne 0 ] && [ "$INTERRUPTED_UPDATE" = set-aside ]; then
         printf '%s: %s\n' "$PROGRAM" 'the update that was interrupted before stays set aside; your chats are kept' >&2
@@ -1974,6 +2197,45 @@ refresh_desktop_link() {
         # Refresh directory watchers after switching the version target.
         ln -snf "$2" "$1"
     fi
+}
+
+# Prints the versions below $1 that some process runs from, as |VERSION|VERSION|.
+# One find lists every process's executable, rather than a readlink each: a busy
+# desktop runs a thousand processes. Fails if a process of user $2 that may be
+# one of ours hides its executable, or if the scan misses this installer itself:
+# then any version may be in use.
+versions_in_use() {
+    find /proc -mindepth 2 -maxdepth 2 -path '/proc/[0-9]*/exe' -printf '%h\t%l\n' 2>/dev/null |
+        CAGENTS_RETENTION_VERSIONS_ROOT=$1 CAGENTS_RETENTION_SELF=/proc/$$ \
+            CAGENTS_RETENTION_UID=$2 awk -F '\t' '
+        BEGIN { root = ENVIRON["CAGENTS_RETENTION_VERSIONS_ROOT"] "/"; versions = "|" }
+        $1 == ENVIRON["CAGENTS_RETENTION_SELF"] { listed = 1 }
+        {
+            image = substr($0, length($1) + 2)
+            if (image != "") {
+                if (index(image, root) == 1) {
+                    rest = substr(image, length(root) + 1)
+                    slash = index(rest, "/")
+                    if (slash) versions = versions substr(rest, 1, slash - 1) "|"
+                }
+                next
+            }
+            # A non-dumpable process can hide exe from its own user. Its status
+            # still reports credentials, the kernel executable name and its
+            # memory. One without memory is past running anything: it is ending.
+            status = $1 "/status"
+            owned = running = candidate = 0
+            while ((getline line < status) > 0) {
+                split(line, field, /[ \t]+/)
+                if (field[1] == "Uid:") owned = (field[3] == ENVIRON["CAGENTS_RETENTION_UID"])
+                if (field[1] == "VmSize:") running = 1
+                if (field[1] == "Name:") candidate = (field[2] == "ceditor" || field[2] ~ /^cagents(d|-ui|-dictate|-browser|-uninsta)?$/)
+            }
+            close(status)
+            if (owned && running && candidate) hidden = 1
+        }
+        END { if (hidden || !listed) exit 1; print versions }
+    '
 }
 
 # Run only after a verified publication, while still holding the launch fence.
@@ -2026,40 +2288,7 @@ prune_installed_versions() (
     if [ -n "${CAGENTS_INSTALL_OWNER_CLI:-}" ]; then
         owner_root=$(readlink -f -- "${CAGENTS_INSTALL_OWNER_CLI%/bin/cagents}") || exit 0
     fi
-    # A version is in use while a process runs from its tree. One find lists
-    # every process's executable, rather than a readlink each: a busy desktop
-    # runs a thousand processes. A hidden process that may be one of ours, or
-    # a scan that misses this installer itself, keeps every version.
-    in_use=$(find /proc -mindepth 2 -maxdepth 2 -path '/proc/[0-9]*/exe' -printf '%h\t%l\n' 2>/dev/null |
-        CAGENTS_RETENTION_VERSIONS_ROOT=$versions_root CAGENTS_RETENTION_SELF=/proc/$$ \
-            CAGENTS_RETENTION_UID=$owner_uid awk -F '\t' '
-        BEGIN { root = ENVIRON["CAGENTS_RETENTION_VERSIONS_ROOT"] "/"; versions = "|" }
-        $1 == ENVIRON["CAGENTS_RETENTION_SELF"] { listed = 1 }
-        {
-            image = substr($0, length($1) + 2)
-            if (image != "") {
-                if (index(image, root) == 1) {
-                    rest = substr(image, length(root) + 1)
-                    slash = index(rest, "/")
-                    if (slash) versions = versions substr(rest, 1, slash - 1) "|"
-                }
-                next
-            }
-            # A non-dumpable process can hide exe from its own user. Its
-            # status still reports credentials and the kernel executable name.
-            status = $1 "/status"
-            owned = live = candidate = 0
-            while ((getline line < status) > 0) {
-                split(line, field, /[ \t]+/)
-                if (field[1] == "Uid:") owned = (field[3] == ENVIRON["CAGENTS_RETENTION_UID"])
-                if (field[1] == "State:") live = (field[2] !~ /^[ZXx]$/)
-                if (field[1] == "Name:") candidate = (field[2] == "ceditor" || field[2] ~ /^cagents(d|-ui|-dictate|-browser|-uninsta)?$/)
-            }
-            close(status)
-            if (owned && live && candidate) hidden = 1
-        }
-        END { if (hidden || !listed) exit 1; print versions }
-    ') || exit 0
+    in_use=$(versions_in_use "$versions_root" "$owner_uid") || exit 0
     for old_tree in "$versions_root"/[0-9]*; do
         name=${old_tree##*/}
         case $name in
@@ -2069,6 +2298,8 @@ prune_installed_versions() (
         [ "$old_tree" != "$previous_root" ] && [ "$old_tree" != "$owner_root" ] \
             && [ "$old_tree" != "$rollback_root" ] || continue
         [ -d "$old_tree" ] && [ ! -L "$old_tree" ] || continue
+        # The background service deletes those it made, once nothing needs them.
+        [ ! -e "$old_tree/.cagents-files.json" ] && [ ! -L "$old_tree/.cagents-files.json" ] || continue
         [ "$(find "$old_tree" -maxdepth 0 -uid "$owner_uid" ! -perm /022 -print)" = "$old_tree" ] || continue
 
         # Keep private retry candidates for two weeks. A reviewed worker with
@@ -2091,6 +2322,7 @@ prune_installed_versions() (
             -o -printf 'unknown\n' > "$DOWNLOAD_DIR/retention-members" || continue
         validate_version_members "$name" 1 < "$DOWNLOAD_DIR/retention-members" || continue
         [ "$(readlink "$PREFIX/current" 2>/dev/null)" = "$expected_current" ] || exit 0
+        ! [ "$PREFIX/previous" -ef "$old_tree" ] && ! [ "$PREFIX/next" -ef "$old_tree" ] || continue
         rm -rf --one-file-system -- "$old_tree" || \
             printf '%s: could not prune old version at %s\n' "$PROGRAM" "$old_tree" >&2
     done
@@ -2192,13 +2424,14 @@ if [ -n "$SELECT_VERSION" ]; then
     # ownership checks, to a complete version already installed in this prefix.
     [ ! -L "$PREFIX" ] || fail "refusing to install through symlink $PREFIX"
     [ -L "$PREFIX/current" ] || fail "no installed version to select from at $PREFIX"
-    if [ -x "$PREFIX/versions/$SELECT_VERSION/bin/ceditor" ]; then
+    selected_root=$PREFIX/versions/$(version_folder "$SELECT_VERSION")
+    if [ -x "$selected_root/bin/ceditor" ]; then
         prepare_editor_launchers
         publish_editor_launchers
     fi
     SELECTED_FROM=$(readlink "$PREFIX/current") || fail "cannot inspect $PREFIX/current"
     "$COORDINATOR" select-install --prefix "$PREFIX" \
-        --version-root "$PREFIX/versions/$SELECT_VERSION" \
+        --version-root "$selected_root" \
         --expect-current "$SELECTED_FROM" >/dev/null \
         || fail "version $SELECT_VERSION was not selected"
     TRANSACTION_COMMITTED=1
@@ -2348,11 +2581,12 @@ can_reclaim_stale_candidate() (
     for dir in "$PREFIX" "$versions_root" "$stale_dir"; do
         [ "$(find "$dir" -maxdepth 0 -type d -uid "$owner_uid" ! -perm /022 -print 2>/dev/null)" = "$dir" ] || exit 1
     done
-    # Never reclaim the active selection.
-    if [ -L "$PREFIX/current" ]; then
-        [ "$(readlink "$PREFIX/current" 2>/dev/null || :)" != "versions/$VERSION" ] || exit 1
-        ! [ "$PREFIX/current" -ef "$stale_dir" ] || exit 1
-    fi
+    # Never reclaim the active selection, nor what the background service
+    # would start before or after it.
+    for selection in current previous next; do
+        [ "$(readlink "$PREFIX/$selection" 2>/dev/null || :)" != "versions/$VERSION" ] || exit 1
+        ! [ "$PREFIX/$selection" -ef "$stale_dir" ] || exit 1
+    done
     # Must carry at least one stage or candidate marker (never an unmarked installed tree).
     has_marker=0
     for marker_name in "$LOCAL_CANDIDATE_MARKER" "$LOCAL_STAGE_ARCHIVE_MARKER" \
@@ -2379,34 +2613,7 @@ can_reclaim_stale_candidate() (
         index($5, prefix) == 1 { exit 1 }
     ' /proc/self/mountinfo || exit 1
     # Refuse if any running process executes from this version tree.
-    in_use=$(find /proc -mindepth 2 -maxdepth 2 -path '/proc/[0-9]*/exe' -printf '%h\t%l\n' 2>/dev/null |
-        CAGENTS_RETENTION_VERSIONS_ROOT=$versions_root CAGENTS_RETENTION_SELF=/proc/$$ \
-            CAGENTS_RETENTION_UID=$owner_uid awk -F '\t' '
-        BEGIN { root = ENVIRON["CAGENTS_RETENTION_VERSIONS_ROOT"] "/"; versions = "|" }
-        $1 == ENVIRON["CAGENTS_RETENTION_SELF"] { listed = 1 }
-        {
-            image = substr($0, length($1) + 2)
-            if (image != "") {
-                if (index(image, root) == 1) {
-                    rest = substr(image, length(root) + 1)
-                    slash = index(rest, "/")
-                    if (slash) versions = versions substr(rest, 1, slash - 1) "|"
-                }
-                next
-            }
-            status = $1 "/status"
-            owned = live = candidate = 0
-            while ((getline line < status) > 0) {
-                split(line, field, /[ \t]+/)
-                if (field[1] == "Uid:") owned = (field[3] == ENVIRON["CAGENTS_RETENTION_UID"])
-                if (field[1] == "State:") live = (field[2] !~ /^[ZXx]$/)
-                if (field[1] == "Name:") candidate = (field[2] == "ceditor" || field[2] ~ /^cagents(d|-ui|-dictate|-browser|-uninsta)?$/)
-            }
-            close(status)
-            if (owned && live && candidate) hidden = 1
-        }
-        END { if (hidden || !listed) exit 1; print versions }
-    ') || exit 1
+    in_use=$(versions_in_use "$versions_root" "$owner_uid") || exit 1
     case $in_use in *"|$VERSION|"*) exit 1 ;; esac
     # Only reclaim trees whose contents strictly match the known release footprint.
     find "$stale_dir" -xdev -mindepth 1 \
@@ -2439,7 +2646,10 @@ reclaim_stale_candidate() {
     PREPARED_FAST_VERIFIED=0
     return 0
 }
-if [ -n "$PREPARED_CANDIDATE" ] || [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$PREFIX/versions/$VERSION" ]; then
+# A version that appears while the launch fence is free is somebody else's. The
+# check before this one is put in place finds it.
+if [ "$LAUNCH_FENCE_FREE" -eq 0 ] \
+    && { [ -n "$PREPARED_CANDIDATE" ] || [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$PREFIX/versions/$VERSION" ]; }; then
     prepared_root=$PREFIX/versions/$VERSION
     [ -d "$prepared_root" ] && [ ! -L "$prepared_root" ] \
         || fail 'the explicitly prepared candidate is missing or unsafe'
@@ -2604,13 +2814,23 @@ if [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
 fi
 
 # Succeeds when COPY is a regular file with the same bytes as MEMBER in any of
-# the given version roots. Desktop tools can replace a link with a copy of its
-# target; such a copy carries no change of its own.
+# the given version roots, or as the background service wrote an entry. Desktop
+# tools can replace a link with a copy of its target; such a copy carries no
+# change of its own.
 is_managed_copy() {
     managed_copy=$1
     managed_member=$2
     shift 2
     [ -f "$managed_copy" ] && [ ! -L "$managed_copy" ] || return 1
+    # The first line of such an entry is the hash of the others
+    # (crates/cagents-install/src/entries.rs).
+    managed_mark=$(LC_ALL=C sed -n \
+        '1{s/^# Kept up to date by cagents until somebody changes it: \([0-9a-f]\{64\}\)$/\1/p;q;}' \
+        "$managed_copy")
+    if [ -n "$managed_mark" ]; then
+        [ "$(sed 1d "$managed_copy" | stdin_sha256)" = "$managed_mark" ]
+        return
+    fi
     managed_copy_hash=$(file_sha256 "$managed_copy")
     [ -n "$managed_copy_hash" ] || return 1
     for managed_root do
@@ -2628,8 +2848,12 @@ check_link_destination() {
     shift 2
     if [ -L "$link" ]; then
         target=$(readlink "$link") || fail "cannot inspect $link"
-        [ "$target" = "$PREFIX/current/$link_member" ] \
-            || fail "refusing to replace unowned symlink $link"
+        # The background service keeps the desktop's entries outside of the
+        # versions once it runs.
+        case $target in
+            "$PREFIX/current/$link_member"|"$PREFIX/entries/${link_member##*/}") ;;
+            *) fail "refusing to replace unowned symlink $link" ;;
+        esac
     elif [ -e "$link" ]; then
         is_managed_copy "$link" "$link_member" "$@" \
             || fail "refusing to replace existing file $link"
@@ -2684,6 +2908,17 @@ rewrite_editor_desktop() {
         || fail 'could not replace the ceditor desktop entry'
 }
 
+# Whether TREE has every file of the unpacked release RELEASE unchanged.
+same_release_files() (
+    cd "$1" 2>/dev/null || exit 1
+    find . -type f -exec sh -c '
+        for file do
+            [ -f "$0/$file" ] && [ ! -L "$0/$file" ] && cmp -s "$file" "$0/$file" || exit 1
+            [ ! -x "$file" ] || [ -x "$0/$file" ] || exit 1
+        done
+    ' "$2" {} +
+)
+
 local_source=
 INSTALL_STAGE=$PREFIX/.staging.$$
 if [ "$PREPARED_FAST_VERIFIED" -eq 1 ]; then
@@ -2692,6 +2927,16 @@ else
 (umask 077 && mkdir "$INSTALL_STAGE") || fail 'could not create installation staging directory'
 tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE_PATH" -C "$INSTALL_STAGE" \
     || fail 'archive extraction failed'
+fi
+if [ -n "$SERVICE_TREE" ] && [ "$NEW_VERSION_EXISTING" -eq 0 ] \
+    && same_release_files "$INSTALL_STAGE/$TOP_LEVEL" "$SERVICE_TREE"; then
+    # A damaged one, or one without the window, gets the complete release
+    # beside it instead.
+    rm -rf "$INSTALL_STAGE"
+    NEW_VERSION_DIR=$SERVICE_TREE
+    NEW_VERSION_EXISTING=1
+    EXISTING_INSTALLED=1
+elif [ "$PREPARED_FAST_VERIFIED" -eq 0 ]; then
 DESKTOP_EXEC=$(desktop_exec_command "$BIN_TARGET")
 DESKTOP_TRY_EXEC=$(desktop_string_escape "$BIN_TARGET")
 DESKTOP_ICON=$(desktop_string_escape "$PREFIX/current/share/icons/hicolor/scalable/apps/dev.cagents.Cagents.svg")
@@ -2877,6 +3122,15 @@ else
             || fail 'could not durably prepare the staged update'
         NEW_VERSION_RETAINED=1
     fi
+    if [ "$LAUNCH_FENCE_FREE" -eq 1 ]; then
+        # Most of what has to reach the disk gets there before the fence is held.
+        sync -f "$INSTALL_STAGE" || fail 'could not durably prepare the new version; nothing was changed'
+        hold_launch_fence
+        # Cleanup removes what NEW_VERSION_DIR names, so it can't name this yet.
+        if [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$PREFIX/versions/$VERSION" ]; then
+            fail "cagents $VERSION was installed in the meantime; open cagents to use it"
+        fi
+    fi
     NEW_VERSION_DIR=$PREFIX/versions/$VERSION
     mv -T "$INSTALL_STAGE/$TOP_LEVEL" "$NEW_VERSION_DIR"
     rmdir "$INSTALL_STAGE"
@@ -2990,7 +3244,7 @@ ensure_link() {
         check_link_destination "$link_path" "$link_member"
         if [ "$link_kind" = desktop ]; then
             # Refresh directory watchers after switching the version target.
-            ln -snf "$link_target" "$link_path" || fail "cannot refresh link $link_path"
+            ln -snf "$target" "$link_path" || fail "cannot refresh link $link_path"
         fi
         return
     fi
@@ -3170,8 +3424,13 @@ if [ "$HAD_CURRENT" -eq 0 ] || { [ "$STAGE_FOR_UPGRADE" -eq 0 ] && [ "$APPIMAGE_
     CURRENT_TEMP=$PREFIX/.current.$$
     rm -f "$CURRENT_TEMP"
     ln -s "versions/$VERSION" "$CURRENT_TEMP"
+    PREVIOUS_LINK=$(readlink "$PREFIX/previous" 2>/dev/null) || PREVIOUS_LINK=
+    NEXT_LINK=$(readlink "$PREFIX/next" 2>/dev/null) || NEXT_LINK=
     CURRENT_SWITCHED=1
-    mv -Tf "$CURRENT_TEMP" "$PREFIX/current"
+    if ! with_links_locked select_link "$CURRENT_TEMP"; then
+        [ "$(readlink "$PREFIX/current" 2>/dev/null)" = "versions/$VERSION" ] || CURRENT_SWITCHED=0
+        exit 1
+    fi
 fi
 
 # Publish launchers only after their executable and icon targets exist. Menus
@@ -3287,9 +3546,9 @@ if [ "$PRIVATE_LOCAL_STAGE" -eq 1 ]; then
 elif [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
     printf 'Installed cagents %s. The background service starts when you open cagents.\n' "$VERSION"
 elif [ "$STAGE_ONLY" -eq 1 ]; then
-    printf 'Staged cagents %s; existing windows and the previous service state were preserved. Run cagents daemon upgrade to apply it when ready.\n' "$VERSION"
+    printf 'Staged cagents %s; existing windows and the previous service state were preserved. Run cagents update %s to switch to it.\n' "$VERSION" "$VERSION"
 elif [ "$DAEMON_DEFERRED" -eq 1 ]; then
-    printf 'Installed cagents %s; your chats and terminals were preserved. Run cagents daemon upgrade to finish updating the background service.\n' "$VERSION"
+    printf 'Installed cagents %s; your chats and terminals were preserved. Run cagents update %s to finish updating.\n' "$VERSION" "$VERSION"
 elif [ "$DAEMON_STARTED" -eq 1 ] && [ "$HAD_CURRENT" -eq 0 ]; then
     printf 'Installed cagents %s. Its background service starts when you log in.\n' "$VERSION"
 elif [ "$DAEMON_STARTED" -eq 1 ]; then

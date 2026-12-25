@@ -9,7 +9,7 @@ use super::{
     *,
 };
 
-fn pressed(key: TerminalKey, modifiers: KeyModifiers) -> KeyInput {
+pub(super) fn pressed(key: TerminalKey, modifiers: KeyModifiers) -> KeyInput {
     KeyInput {
         action: KeyAction::Press,
         key,
@@ -19,7 +19,7 @@ fn pressed(key: TerminalKey, modifiers: KeyModifiers) -> KeyInput {
     }
 }
 
-fn mouse(action: MouseAction, button: Option<MouseButton>, x: f32) -> MouseInput {
+pub(super) fn mouse(action: MouseAction, button: Option<MouseButton>, x: f32) -> MouseInput {
     MouseInput {
         action,
         button,
@@ -199,7 +199,7 @@ fn a_connection_that_takes_nothing_more_is_read_to_its_last_word() {
     let (client, mut daemon) = UnixStream::pair().unwrap();
     let proof = proof("leaving");
     let terminal_id = TerminalId::new();
-    let mut connection = ConnectionIo::new(client, terminal_id).unwrap();
+    let mut connection = ConnectionIo::new(client, terminal_id, PROTOCOL_VERSION).unwrap();
     let mut next_request_id = 2;
     let mut pending = BTreeMap::new();
     let mut input =
@@ -224,7 +224,7 @@ fn a_connection_that_takes_nothing_more_is_read_to_its_last_word() {
         },
     };
     write_frame(&mut daemon, &answer).unwrap();
-    let leaving = Leaving::envelope(proof.clone()).unwrap();
+    let leaving = Leaving::envelope(PROTOCOL_VERSION, proof.clone()).unwrap();
     write_frame(&mut daemon, &leaving.wire()).unwrap();
     drop(daemon);
 
@@ -492,30 +492,77 @@ fn nothing_that_waits_reaches_another_program() {
 }
 
 /// The clipboard can still be read when the terminal turns out to run another
-/// program.
+/// program. Whoever finds that out first, the person hears of it.
 #[cfg(feature = "ui")]
 #[test]
 fn what_waits_behind_a_paste_for_another_program_is_told() {
+    for discarded_first in [false, true] {
+        let mut mock = MockHost::begin(false);
+        mock.attach();
+        mock.worker(uuid::Uuid::new_v4());
+        settle(&mut mock, 1);
+        let surface = crate::TerminalSurface::from(mock.handle.clone());
+        let paste = surface.reserve_input().unwrap();
+        surface.input("behind it").unwrap();
+        assert!(!surface.take_typing_lost());
+        mock.leave();
+        mock.turn = Some(DaemonTurn::FIRST.next());
+        mock.resume();
+        mock.attach();
+        assert!(!surface.take_typing_lost(), "it can still be the same");
+        mock.worker(uuid::Uuid::new_v4());
+        settle(&mut mock, 1);
+        if discarded_first {
+            paste.discard();
+        }
+        assert!(surface.take_typing_lost());
+        assert!(!surface.take_typing_lost());
+        paste.paste("text".into(), PasteOrigin::Clipboard).unwrap();
+        assert!(!surface.take_typing_lost());
+        nothing_else(&mut mock);
+        mock.stop();
+    }
+}
+
+/// The window's next program doesn't know what was typed into this one, so this
+/// one stays until all of it has arrived.
+#[cfg(feature = "ui")]
+#[test]
+fn typing_waits_until_a_daemon_answers_it() {
     let mut mock = MockHost::begin(false);
     mock.attach();
-    mock.worker(uuid::Uuid::new_v4());
-    settle(&mut mock, 1);
     let surface = crate::TerminalSurface::from(mock.handle.clone());
-    let paste = surface.reserve_input().unwrap();
-    surface.input("behind it").unwrap();
-    assert!(!surface.take_typing_lost());
+    assert!(!surface.typing_waiting());
+
+    surface.input("one").unwrap();
+    surface.input("two").unwrap();
+    assert!(surface.typing_waiting());
+    assert_eq!(taken(&mut mock, 1).len(), 1);
+    settle(&mut mock, 1);
+    mock.request();
+    assert!(surface.typing_waiting(), "the second isn't answered");
     mock.leave();
-    mock.turn = Some(DaemonTurn::FIRST.next());
+    assert!(surface.typing_waiting(), "nobody is there to take it");
     mock.resume();
     mock.attach();
-    assert!(!surface.take_typing_lost(), "it can still be the same");
-    mock.worker(uuid::Uuid::new_v4());
-    settle(&mut mock, 1);
-    assert!(surface.take_typing_lost());
-    assert!(!surface.take_typing_lost());
-    paste.paste("text".into(), PasteOrigin::Clipboard).unwrap();
-    nothing_else(&mut mock);
+    assert_eq!(taken(&mut mock, 1).len(), 1);
+    settle(&mut mock, 2);
+    assert!(!surface.typing_waiting());
+
+    let paste = surface.reserve_input().unwrap();
+    assert!(
+        surface.typing_waiting(),
+        "the clipboard is still being read"
+    );
+    paste.release().unwrap();
+    assert!(!surface.typing_waiting());
+
+    surface.input("three").unwrap();
+    mock.request();
+    let _paste = surface.reserve_input().unwrap();
+    assert!(surface.typing_waiting());
     mock.stop();
+    assert!(!surface.typing_waiting(), "nothing can come of it any more");
 }
 
 /// The daemon that takes over says what runs in the terminal. What was typed for
@@ -806,7 +853,7 @@ fn a_checked_attachment_waits_for_the_next_daemon() {
                 .unwrap(),
             Frame::Named(_)
         ));
-        let leaving = Leaving::envelope(pinned.clone()).unwrap();
+        let leaving = Leaving::envelope(PROTOCOL_VERSION, pinned.clone()).unwrap();
         write_frame(&mut stream, &leaving.wire()).unwrap();
         assert!(read_frame::<ClientEnvelope>(&mut stream).unwrap().is_none());
     }

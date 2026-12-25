@@ -1,10 +1,11 @@
-//! Six things every version of cagents can ask every other's service.
+//! Seven things every version of cagents can ask every other's service.
 //!
 //! The rest of the wire is laid out for one [`PROTOCOL_VERSION`] and read by
 //! those who know that number. An update, a linked computer that slept through
 //! one and a window whose service was replaced all meet a number they don't
 //! know, and must still learn who is there, see what is at work, and stop or
-//! update it. These never depend on the number.
+//! update it. A window also says there when a new version's window crashed.
+//! These never depend on the number.
 //!
 //! They travel on the service's ordinary socket in ordinary frames. A payload
 //! that begins with `{` is one of them: a JSON object asks, a JSON object
@@ -53,6 +54,7 @@ pub const WORK: &str = "work";
 pub const STOP: &str = "stop";
 pub const UPDATE: &str = "update";
 pub const PREPARE: &str = "prepare";
+pub const WINDOW_FAILED: &str = "window_failed";
 
 /// Whether a payload read from the service's socket is one of these, and not
 /// for the ordinary protocol.
@@ -66,7 +68,8 @@ pub fn is_any_version(payload: &[u8]) -> bool {
 #[serde(default)]
 pub struct Ask {
     pub ask: String,
-    /// With [`UPDATE`]: the version folder to go on with.
+    /// With [`UPDATE`]: the version folder to go on with. With
+    /// [`WINDOW_FAILED`]: the one whose window crashed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<PathBuf>,
     /// With [`STOP`]: also when something is at work, which it ends.
@@ -76,6 +79,10 @@ pub struct Ask {
     /// offered to everybody. Without it, the newest one offered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// With [`WINDOW_FAILED`]: how it crashed, as one clause for a person, such
+    /// as "its window crashed while opening".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 impl Ask {
@@ -104,6 +111,10 @@ pub struct Answer {
     pub update: Option<Accepted>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prepare: Option<Accepted>,
+    /// Accepted by that version while it is on trial, and the one before it
+    /// comes back. Any other has nothing to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_failed: Option<Accepted>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<Refused>,
     /// The word that was asked, which this service doesn't know.

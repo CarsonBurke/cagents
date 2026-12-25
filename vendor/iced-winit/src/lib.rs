@@ -748,6 +748,11 @@ where
                                 self.host_focus.routes(id);
                                 self.tell_host_focus();
                             }
+                            #[cfg(all(feature = "a11y", wayland_platform))]
+                            Control::KeyboardFocus(id, focused) => {
+                                self.host_focus.keyboard(id, focused);
+                                self.tell_host_focus();
+                            }
                             #[cfg(feature = "a11y")]
                             Control::Cleanup(id) => {
                                 // A popup that held the reader's focus gives
@@ -1006,6 +1011,10 @@ enum Control {
     /// A popup gets its window's keys from now on: see
     /// [`crate::a11y::HostFocus`].
     RoutesKeyboard(window::Id),
+    #[cfg(all(feature = "a11y", wayland_platform))]
+    /// The platform gave an SCTK surface the keyboard or took it: see
+    /// [`crate::a11y::HostFocus`].
+    KeyboardFocus(window::Id, bool),
     #[cfg(feature = "a11y")]
     UpdateAccessibility(window::Id, iced_accessibility::accesskit::TreeUpdate),
     PlatformSpecific(crate::platform_specific::Event),
@@ -1261,6 +1270,8 @@ async fn run_instance<P>(
                     if maximized && platform_specific::is_x11() {
                         window.raw.set_maximized(true);
                     }
+                } else {
+                    window.visibility.withhold();
                 }
                 x11_visibility.watch(id, window.raw.as_ref());
 
@@ -1413,7 +1424,8 @@ async fn run_instance<P>(
                 // it neither draws nor presents, and its animations and
                 // timed redraws lapse rather than wake the loop for frames
                 // no one sees. The window draws in full when it can be seen
-                // again, and its widgets renew their requests. See
+                // again, and its widgets renew their requests. One that the
+                // application hasn't shown yet doesn't draw at all. See
                 // `visibility::Visibility`.
                 if window.visibility.skips_frames() {
                     window.needs_draw = true;
@@ -1721,7 +1733,15 @@ async fn run_instance<P>(
                 match presented {
                     Ok(()) => {
                         present_span.finish();
-                        window.visibility.presented();
+                        let appears = window.visibility.presented();
+                        if appears {
+                            window.raw.set_visible(true);
+                        }
+                        // X11 drops what is drawn before a window is mapped,
+                        // so its picture comes with the next frame.
+                        if !(appears && platform_specific::is_x11()) {
+                            runtime::frame::presented(id);
+                        }
                         if let Some(clock) = &frame_clock {
                             clock.presented();
                         }
@@ -3067,7 +3087,14 @@ where
             }
             window::Action::SetMode(id, mode) => {
                 if let Some(window) = window_manager.get_mut(id) {
-                    window.raw.set_visible(conversion::visible(mode));
+                    if !conversion::visible(mode) {
+                        window.visibility.hide();
+                        window.raw.set_visible(false);
+                    } else if window.visibility.show() {
+                        window.request_draw();
+                    } else {
+                        window.raw.set_visible(true);
+                    }
                     window.raw.set_fullscreen(conversion::fullscreen(
                         window.raw.current_monitor(),
                         mode,
