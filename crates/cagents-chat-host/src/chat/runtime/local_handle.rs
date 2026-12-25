@@ -1683,6 +1683,17 @@ impl LocalHandle {
             .permission_mode
             .clone()
     }
+    /// See [`Handle::delegation_restrictions`](super::Handle::delegation_restrictions).
+    pub(super) fn delegation_restrictions(
+        &self,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
+        self.0
+            .provider_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .delegation_restrictions
+            .clone()
+    }
     pub(crate) fn waiting_content(&self) -> Option<crate::notifications::Content> {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         super::super::notification::waiting_content(state.title.as_deref(), state.open_requests())

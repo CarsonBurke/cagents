@@ -344,6 +344,74 @@ fn a_strict_antigravity_lead_delegates_only_children_that_ask() {
     assert!(close(&host, &person, strict.agent.id).unwrap().closed);
 }
 
+/// A conversation kept in a helper reports the same mode as one kept here,
+/// so what else restricts it has to come from its helper.
+#[test]
+fn an_antigravity_lead_in_a_helper_gives_its_children_no_more_than_its_helper_says() {
+    if isolated("host::agent_execution::tests::acp_mode::an_antigravity_lead_in_a_helper_gives_its_children_no_more_than_its_helper_says").is_some() {
+        return;
+    }
+    use crate::agent_execution::permission::{Restriction, Tier};
+
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    install_fixture_provider(root, "agy", "agy");
+    let auto = |id: &str| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.provider = Provider::Antigravity;
+        spec.permission_mode = Some("auto".into());
+        request.idempotency_key = id.to_owned();
+        request
+    };
+    let person = Authority::default();
+    let lead = submit(&host, &person, auto("lead")).unwrap();
+    assert_eq!(settled(&host, lead.run.id).state, State::Succeeded);
+    let lead_authority = agent_authority(&host, lead.agent.id);
+    let (record, _) = status(&host, &person, lead.agent.id).unwrap();
+    let Some(HostedSession::Chat(session)) = record.session else {
+        panic!("the fixture made no conversation");
+    };
+    let local = live_chat(&host, &session).unwrap();
+    let (retained, helper) = crate::chat::runtime::Handle::fixture_scripted(
+        &session,
+        Err("the fixture has no account".into()),
+    );
+    helper.script.lock().unwrap().snapshot = local.snapshot(None);
+    let keep_by = |handle: &crate::chat::runtime::Handle| {
+        let mut state = host.lock().unwrap();
+        let record = state.chats.get_mut(&session.id).unwrap();
+        record.set_handle_for_test(handle.clone());
+    };
+    keep_by(&retained);
+    let tier = || {
+        caller_ceiling(&host, &lead_authority)
+            .unwrap()
+            .unwrap()
+            .tier()
+    };
+    assert_eq!(tier(), Tier::AutoRun);
+
+    helper.script.lock().unwrap().delegation_restrictions = vec![Restriction::StrictReview];
+    assert_eq!(tier(), Tier::Ask);
+    let failure = submit(&host, &lead_authority, auto("strict-child")).unwrap_err();
+    assert!(String::from(failure).contains("runs in auto mode with strict review"));
+
+    // One that doesn't say may be restricted by anything.
+    helper.script.lock().unwrap().predates_restrictions = true;
+    assert_eq!(tier(), Tier::Ask);
+    let failure = submit(&host, &lead_authority, auto("untold-child")).unwrap_err();
+    assert!(
+        String::from(failure).contains("runs in auto mode with settings cagents couldn't read")
+    );
+
+    keep_by(&local);
+    assert!(close(&host, &person, lead.agent.id).unwrap().closed);
+}
+
 #[test]
 fn a_sandboxed_antigravity_lead_passes_sandbox_to_its_antigravity_child() {
     if isolated("host::agent_execution::tests::acp_mode::a_sandboxed_antigravity_lead_passes_sandbox_to_its_antigravity_child").is_some() {

@@ -187,6 +187,8 @@ fn a_helper_writes_and_keeps_the_settings_its_antigravity_process_was_started_wi
         settings_in(&first)["permissions"]["deny"],
         json!(["command(example)"])
     );
+    let restrictions = || owner.0.delegation_restrictions();
+    assert_eq!(restrictions(), [Restriction::StrictReview]);
 
     // It switches to a process that approves everything and back to one that
     // asks under the same rules, each with only its own settings.
@@ -195,17 +197,25 @@ fn a_helper_writes_and_keeps_the_settings_its_antigravity_process_was_started_wi
             .0
             .submit(None, Command::SetPermissionMode { mode: mode.into() })
             .unwrap();
-        eventually(&owner.0, |state| {
-            state.ready && state.idle && launches(&root).len() == processes
+        // Only the new process says that it is in the new mode.
+        eventually(&owner.0, |_| {
+            let snapshot = owner.0.snapshot(None).unwrap();
+            snapshot.permission_mode.as_deref() == Some(mode)
         });
-        launches(&root).pop().unwrap()
+        eventually(&owner.0, |state| state.ready && state.idle);
+        let launches = launches(&root);
+        assert_eq!(launches.len(), processes, "{launches:?}");
+        launches.last().unwrap().clone()
     };
     let bypassing = switch(chat::ANTIGRAVITY_BYPASS, 2);
     assert!(private_settings(&bypassing, &source.launch).is_none());
     assert!(!first.exists());
+    // The bypass keeps the account's rules, and only those.
+    assert_eq!(restrictions(), [Restriction::PermissionRules]);
     let asking = switch("default", 3);
     let second = private_settings(&asking, &source.launch).expect("the chat asks again");
     assert_eq!(settings_in(&second)["toolPermission"], "strict");
+    assert_eq!(restrictions(), [Restriction::StrictReview]);
 
     owner.0.close().unwrap();
     owner.0.finish_close().unwrap();

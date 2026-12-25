@@ -507,6 +507,9 @@ impl Server {
             stops_one_turn: true,
             takes_once: true,
             ended_turn,
+            // Read after the mode, which a restart changes only once the new
+            // process's policy is in place.
+            delegation_restrictions: Some(self.actor.delegation_restrictions()),
             work_hold: Some(work_hold),
             account_reports,
             side_answers,

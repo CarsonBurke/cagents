@@ -1453,20 +1453,13 @@ impl Handle {
             _ => None,
         }
     }
-    /// Launch-time restrictions on a local conversation's delegation, which
-    /// do not change with later account settings edits or provider mode
-    /// events, only when the provider restarts in a new permission mode.
+    /// Launch-time restrictions on a conversation's delegation, which do not
+    /// change with later account settings edits or provider mode events, only
+    /// when the provider restarts in a new permission mode.
     pub fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
         match &self.0 {
-            Owner::Local(local) => local
-                .0
-                .provider_policy
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .delegation_restrictions
-                .clone(),
-            // Retained remote actors currently run only Claude.
-            Owner::Remote(_) => Vec::new(),
+            Owner::Local(local) => local.delegation_restrictions(),
+            Owner::Remote(remote) => remote.delegation_restrictions(),
         }
     }
     /// What the leading pending request asks, in a line, read in place rather

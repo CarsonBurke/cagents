@@ -13,6 +13,7 @@ use super::journal::OutboxEntry;
 use super::transport::Resident;
 use crate::{
     agent::ActivityState,
+    agent_execution::permission::Restriction,
     chat::{Item, Request, SkillReach, Snapshot, Usage},
 };
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
@@ -129,6 +130,18 @@ pub(super) fn told<'de, D: Deserializer<'de>, T: Told>(deserializer: D) -> Resul
         .map_err(|error| error.to_string())
         .and_then(T::read_known)
         .map_err(|_| serde::de::Error::custom(unread))
+}
+
+/// For `#[serde(deserialize_with)]`: what restricts a conversation. One this
+/// version cannot read still restricts it, so it is never left out.
+pub(super) fn restrictions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<Restriction>>, D::Error> {
+    let known = |told| serde_json::from_value(told).unwrap_or(Restriction::UnreadableSettings);
+    Ok(Some(match Value::deserialize(deserializer)? {
+        Value::Array(told) => told.into_iter().map(known).collect(),
+        _ => vec![Restriction::UnreadableSettings],
+    }))
 }
 
 /// What `part` says when it says nothing, for one that every reply has and

@@ -12,7 +12,10 @@ use super::{
 };
 use crate::{
     agent::{ActivityState, background::Background},
-    agent_execution::mailbox::{Recognizer, RetainedRecognition, Seal},
+    agent_execution::{
+        mailbox::{Recognizer, RetainedRecognition, Seal},
+        permission::Restriction,
+    },
     chat::{
         self, Command, Snapshot,
         protocol::{ExecutionContext, ProcessSpec, TransportSpec},
@@ -434,6 +437,16 @@ pub struct Resident {
     /// it reports none, so no Stop is held back from its conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_turn: Option<chat::EndedTurn>,
+    /// What the running provider process was started to keep to beyond its
+    /// mode, which the agents this conversation starts keep to as well. A
+    /// helper that predates it reports none of it; see
+    /// [`RemoteActor::delegation_restrictions`].
+    #[serde(
+        default,
+        deserialize_with = "reading::restrictions",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delegation_restrictions: Option<Vec<Restriction>>,
     /// What holds the conversation, by name. A helper that predates it
     /// reports none; see [`Resident::work_hold`].
     #[serde(default)]
@@ -1093,6 +1106,7 @@ impl RemoteActor {
             stops_one_turn: true,
             takes_once: true,
             ended_turn: None,
+            delegation_restrictions: Some(Vec::new()),
             work_hold: None,
             account_reports: Vec::new(),
             side_answers: Vec::new(),
