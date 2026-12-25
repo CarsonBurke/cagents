@@ -147,16 +147,32 @@ impl std::fmt::Display for StateInUse {
             // Nothing here can tell whether a cagents still relies on the
             // record, so the warning comes before the way out.
             if let Some(record) = &self.unreadable_record {
+                let (relying, loss, stop) = match self.claimant {
+                    Claimant::Daemon | Claimant::Maintenance => (
+                        "cagents may be running",
+                        "two copies can overwrite each other's chats",
+                        "close every cagents window, stop the background service with `cagents \
+                         daemon stop` and let any update finish",
+                    ),
+                    // It guards one window's layout, which the background
+                    // service and the chats it runs don't touch.
+                    Claimant::Window => (
+                        "a cagents window may be open",
+                        "two copies of one window can overwrite each other's saved layout",
+                        "close every cagents window and let any update finish",
+                    ),
+                };
                 write!(
                     formatter,
-                    " The record is {}. Leave it there while cagents may be running: without it, two \
-                     copies can overwrite each other's chats. First close every cagents window, stop \
-                     the background service with `cagents daemon stop` and let any update finish, also \
-                     in other login sessions and on other computers that share this folder. Then move \
-                     that file to another folder and start cagents again. The file holds none of your \
-                     chats, drafts or settings.",
+                    " The record is {}. Leave it there while {relying}: without it, {loss}. First \
+                     {stop}, also in other login sessions and on other computers that share this \
+                     folder. Then move that file to another folder and start cagents again. The \
+                     file holds none of your chats, drafts or settings.",
                     record.display()
                 )?;
+                if self.claimant == Claimant::Window {
+                    write!(formatter, " Running chats can go on meanwhile.")?;
+                }
             }
             return Ok(());
         }
@@ -1182,6 +1198,11 @@ mod tests {
             assert!(message.contains(path.to_str().unwrap()), "{message}");
             let stop = message.find("First close every cagents window").unwrap();
             assert!(stop < message.find("Then move").unwrap(), "{message}");
+            // Stopping the service ends running chats, and a window's record
+            // guards only its layout.
+            let window = refusal.claimant == Claimant::Window;
+            assert_eq!(message.contains("daemon stop"), !window, "{message}");
+            assert_eq!(message.contains("saved layout. "), window, "{message}");
         }
 
         // Following it opens the saved work again.
