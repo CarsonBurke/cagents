@@ -140,7 +140,7 @@ fn upgrade(
     if automation.active_firing.is_some() || automation.blocked.is_some() {
         return Ok(());
     }
-    service::edit(host, id, automation.revision, definition).map(drop)
+    service::edit(host, id, automation.revision, definition, None).map(drop)
 }
 
 fn legacy_path() -> Option<PathBuf> {

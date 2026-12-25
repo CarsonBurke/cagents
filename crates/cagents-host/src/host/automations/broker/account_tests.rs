@@ -82,6 +82,7 @@ impl Fixture {
                 account_chosen: false,
                 precheck: None,
             },
+            None,
         )
         .unwrap();
         assert_eq!(automation.definition.agent.account, None);
@@ -110,7 +111,7 @@ impl Fixture {
         let mut definition = self.automation.definition.clone();
         definition.name = "Older".into();
         definition.agent.account = Some(account.id());
-        let id = service::create(&self.host, definition).unwrap().id;
+        let id = service::create(&self.host, definition, None).unwrap().id;
         let registry = self.handle.0.registry.lock().unwrap();
         registry
             .fixture_connection()
@@ -341,7 +342,7 @@ impl Fixture {
         definition.name = "Work's".into();
         definition.agent.account = Some(self.accounts.other.id());
         definition.when = when;
-        service::create(&self.host, definition).unwrap()
+        service::create(&self.host, definition, None).unwrap()
     }
 
     fn starts_again(&self) {
@@ -569,7 +570,7 @@ fn an_automation_that_names_an_account_waits_for_it() {
     let mut fixture = Fixture::new("Read the owned fixture");
     let mut definition = fixture.automation.definition.clone();
     definition.agent.account = Some(fixture.accounts.default.id());
-    fixture.automation = service::create(&fixture.host, definition).unwrap();
+    fixture.automation = service::create(&fixture.host, definition, None).unwrap();
     let default = &fixture.accounts.default;
     fixture.accounts.keep(default, UsageStatus::Limited, 1.0);
     let firing = fixture.fire();
@@ -638,6 +639,7 @@ fn an_older_automation_on_the_default_goes_on_leaving_it() {
         automation.id,
         automation.revision,
         definition,
+        None,
     )
     .unwrap();
     assert!(!automation.definition.account_chosen);
@@ -685,13 +687,20 @@ fn an_older_automation_stays_once_its_account_is_picked() {
     let older = fixture.older(default);
     let mut definition = older.definition.clone();
     definition.name = "Renamed".into();
-    let renamed =
-        service::edit(&fixture.host, older.id, older.revision, definition.clone()).unwrap();
+    let renamed = service::edit(
+        &fixture.host,
+        older.id,
+        older.revision,
+        definition.clone(),
+        None,
+    )
+    .unwrap();
     assert!(!renamed.definition.account_chosen);
     assert_eq!(renamed.execution_revision, older.execution_revision);
 
     definition.account_chosen = true;
-    let picked = service::edit(&fixture.host, older.id, renamed.revision, definition).unwrap();
+    let picked =
+        service::edit(&fixture.host, older.id, renamed.revision, definition, None).unwrap();
     assert!(picked.definition.account_chosen);
     fixture.accounts.keep(default, UsageStatus::Limited, 1.0);
     let firing = fixture.fire_of(&picked);
@@ -713,7 +722,7 @@ fn a_waiting_automation_changes_account_once_its_run_is_cancelled() {
     let mut fixture = Fixture::new("Read the owned fixture");
     let mut definition = fixture.automation.definition.clone();
     definition.agent.account = Some(fixture.accounts.default.id());
-    fixture.automation = service::create(&fixture.host, definition.clone()).unwrap();
+    fixture.automation = service::create(&fixture.host, definition.clone(), None).unwrap();
     let default = &fixture.accounts.default;
     fixture.accounts.keep(default, UsageStatus::NeedsLogin, 0.0);
     let firing = fixture.fire();
@@ -725,10 +734,10 @@ fn a_waiting_automation_changes_account_once_its_run_is_cancelled() {
             let registry = fixture.handle.0.registry.lock().unwrap();
             registry.automation(id).unwrap().revision
         };
-        service::edit(&fixture.host, id, revision, definition.clone())
+        service::edit(&fixture.host, id, revision, definition.clone(), None)
     };
     assert_eq!(change().unwrap_err(), crate::host::model::CANCEL_WAITING);
-    fixture.handle.cancel(id, firing.id).unwrap();
+    fixture.handle.cancel(id, firing.id, None).unwrap();
     eventually("the waiting run being cancelled", || {
         fixture.saved(&firing).state == FiringState::Cancelled
     });
@@ -836,7 +845,7 @@ fn a_signed_out_account_makes_one_notice() {
     let another = {
         let mut definition = fixture.automation.definition.clone();
         definition.name = "Another".into();
-        service::create(&fixture.host, definition).unwrap()
+        service::create(&fixture.host, definition, None).unwrap()
     };
     let first = fixture.fire();
     let told = fixture.untold().expect("the reader is told");
@@ -1002,7 +1011,7 @@ fn a_waiting_run_ends_when_it_is_cancelled() {
     fixture.waits(&firing, AWAITING_CAPACITY);
     fixture
         .handle
-        .cancel(fixture.automation.id, firing.id)
+        .cancel(fixture.automation.id, firing.id, None)
         .unwrap();
     assert_eq!(fixture.ended(&firing).state, State::Cancelled);
     fixture.courier.as_ref().unwrap().wake_and_wait_for_scan();
@@ -1385,7 +1394,10 @@ fn a_run_that_could_not_start_can_be_cancelled() {
     let automation = fixture.that_cannot_start(when);
     let firing = fixture.fire_of(&automation);
     fixture.waits(&firing, AWAITING_RETRY);
-    fixture.handle.cancel(automation.id, firing.id).unwrap();
+    fixture
+        .handle
+        .cancel(automation.id, firing.id, None)
+        .unwrap();
     assert_eq!(fixture.ended(&firing).state, State::Cancelled);
     fixture.starts_again();
     fixture.handle.tick(&fixture.host).unwrap();
@@ -1410,6 +1422,7 @@ fn a_merges_run_that_could_not_start_is_sent_after_a_restart() {
         automation.revision,
         true,
         true,
+        None,
     )
     .unwrap();
     let merge = crate::automations::merges::Merge {

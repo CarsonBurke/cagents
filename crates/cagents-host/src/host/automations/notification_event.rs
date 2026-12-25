@@ -104,6 +104,7 @@ mod tests {
             enabled: false,
             blocked,
             firing: None,
+            by_agent: None,
         }
     }
 

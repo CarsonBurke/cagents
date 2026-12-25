@@ -5,8 +5,13 @@ use std::{fs::File, sync::Arc};
 use uuid::Uuid;
 
 use crate::{
+    agent_execution::{Lineage, Origin},
     automations::{Automation, Definition, StartProblem},
-    host::{agent_execution, state::SharedHost},
+    host::{
+        agent_execution::{self, terminals},
+        model::AutomationChange,
+        state::SharedHost,
+    },
 };
 
 use super::{schedule::Compiled, target};
@@ -59,7 +64,8 @@ impl Error {
 }
 
 /// Synchronous management entry: the host IPC dispatcher holds shared control
-/// admission.
+/// admission. An agent on this computer with Full approvals now may do what
+/// the person may, recorded as its own doing.
 /// No registry or HostState guard crosses target validation or actor cleanup.
 pub(in crate::host) fn process_under_control(
     host: &SharedHost,
@@ -72,19 +78,71 @@ pub(in crate::host) fn process_under_control(
             Ok((_, Some(session))) if agent_execution::presenter::person_in(&authority, session)
         );
         if person_in_shell {
-            return process_user(host, request);
+            return process_all(host, request, None);
+        }
+        // A request to schedule work is always a conversation's own.
+        if !matches!(request, crate::automations::Request::Propose { .. })
+            && let Some(by) = full_agent(host, &authority)
+        {
+            return process_all(host, request, Some(by));
         }
         if !request.allowed_from_hosted_conversation() {
-            return Err(Error::PermissionDenied("An agent's child-execution capability does not grant automation management. Prepare a proposal for explicit user approval.".into()));
+            return Err(Error::PermissionDenied(refusal(&authority, &request)));
         }
         return process_hosted(host, &authority, request);
     }
-    process_user(host, request)
+    process_all(host, request, None)
 }
 
-fn process_user(
+/// The agent `authority` is, where it has Full approvals now. One that can't
+/// be told is held to what any agent may do, which checks its authority.
+fn full_agent(host: &SharedHost, authority: &crate::agent_execution::Authority) -> Option<Lineage> {
+    if !terminals::full_agent(host, authority).unwrap_or(false) {
+        return None;
+    }
+    match agent_execution::origin(host, authority) {
+        Ok(Origin::Child { parent }) => Some(parent),
+        _ => None,
+    }
+}
+
+/// Why the agent `authority`, whose approvals are limited or which runs on a
+/// linked computer, can't make `request`, and what it can do instead.
+fn refusal(
+    authority: &crate::agent_execution::Authority,
+    request: &crate::automations::Request,
+) -> String {
+    use crate::automations::Request;
+    let answers = matches!(
+        request,
+        Request::PendingProposals { .. } | Request::ResolveProposal { .. }
+    );
+    let does = match request {
+        _ if answers => "answer requests to schedule work",
+        Request::PromptAnswering
+        | Request::SetSessionPrompts { .. }
+        | Request::PromptDecisions { .. } => {
+            "see or change how automations answer permission prompts"
+        }
+        _ => "change or run automations",
+    };
+    let instead = if crate::host::device_trust::is_peer_capability(authority) {
+        "Ask the person."
+    } else if answers {
+        "To see the answer to one this chat made, use `cagents automation proposal ID`."
+    } else {
+        "To schedule work, ask with `cagents automation propose`; for anything else, ask the person."
+    };
+    format!(
+        "Only the person, or an agent on this computer with Full approvals, can {does}. {instead}"
+    )
+}
+
+/// Everything the person may do, done by the agent `by` where it isn't them.
+fn process_all(
     host: &SharedHost,
     request: crate::automations::Request,
+    by: Option<Lineage>,
 ) -> Result<crate::automations::Response, Error> {
     use crate::automations::{Request, Response};
     let registry = agent_execution::registry(host)?;
@@ -157,8 +215,7 @@ fn process_user(
             let approval = if let Some((_, identity)) = &verified {
                 handle()?;
                 agent_execution::selected_account(&proposal.definition.agent)?;
-                let next =
-                    next_after(&proposal.definition.when, now()?)?.ok_or(ANSWERING_IS_PERSONS)?;
+                let next = next_after(&proposal.definition.when, now()?)?.ok_or(ONLY_A_SCHEDULE)?;
                 Some((next, identity.clone()))
             } else {
                 None
@@ -166,7 +223,7 @@ fn process_user(
             let resolved = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .resolve_automation_proposal(&proposal, approval, now()?)?;
+                .resolve_automation_proposal(&proposal, approval, change_by(by)?)?;
             if let crate::agent_execution::Origin::Child { parent } = resolved.owner {
                 crate::host::notifications::settle_saved_request(host, parent, resolved.id);
             }
@@ -219,12 +276,14 @@ fn process_user(
                 .map(|detail| Response::Detail(Box::new(detail)))
                 .map_err(Into::into);
         }
-        Request::Create { definition } => Response::Automation(Box::new(create(host, definition)?)),
+        Request::Create { definition } => {
+            Response::Automation(Box::new(create(host, definition, by)?))
+        }
         Request::Edit {
             id,
             revision,
             definition,
-        } => Response::Automation(Box::new(edit(host, id, revision, definition)?)),
+        } => Response::Automation(Box::new(edit(host, id, revision, definition, by)?)),
         Request::SetEnabled {
             id,
             revision,
@@ -234,13 +293,13 @@ fn process_user(
             if value {
                 handle()?;
             }
-            let automation = enabled(host, id, revision, value, confirmed)?;
+            let automation = enabled(host, id, revision, value, confirmed, by)?;
             // A run of it that waits to go on may no longer do so.
             agent_execution::mailbox::wake(host);
             Response::Automation(Box::new(automation))
         }
         Request::Remove { id, revision } => {
-            remove(host, id, revision)?;
+            remove(host, id, revision, by)?;
             Response::Removed
         }
         Request::RunNow {
@@ -253,15 +312,19 @@ fn process_user(
             execution_revision,
             request,
             confirmed,
+            by,
         )?)),
         Request::Cancel { id, firing } => {
-            handle()?.cancel(id, firing)?;
+            handle()?.cancel(id, firing, by)?;
+            if let Some(by) = by {
+                terminals::attribute(by, "automation cancel", None);
+            }
             Response::CancellationRequested
         }
         request @ (Request::PromptAnswering
         | Request::SetSessionPrompts { .. }
         | Request::PromptDecisions { .. }) => {
-            return super::prompts::process(host, request).map_err(Into::into);
+            return super::prompts::process(host, request, by).map_err(Into::into);
         }
     };
     if resolves_attention && let Some(broker) = host.services().notifications() {
@@ -357,30 +420,56 @@ fn process_hosted(
         }
     };
     match request {
-        Request::Propose { request, definition } => {
+        Request::Propose {
+            request,
+            definition,
+        } => {
             if definition.when.is_event() || definition.builtin.is_some() {
-                return Err(Error::PermissionDenied(ANSWERING_IS_PERSONS.into()));
+                return Err(Error::PermissionDenied(ONLY_A_SCHEDULE.into()));
             }
             let requested = definition.clone();
             let project = crate::project_location::resolve(
-                &definition.agent.target.repository, Some(&model),
-            )?.key;
+                &definition.agent.target.repository,
+                Some(&model),
+            )?
+            .key;
             require_scope(&project)?;
             let (definition, identity) = prepare(host, definition, None)?;
             require_scope(&definition.agent.target.repository)?;
-            let channel_title = definition.agent.target.channel().map(|channel| {
-                let channel = model.channel(channel).ok_or("The selected channel is unavailable")?;
-                require_scope(&channel.repository)?;
-                Ok::<_, Error>(channel.title.clone())
-            }).transpose()?;
-            let proposal = registry.lock().unwrap_or_else(|p| p.into_inner())
-                .propose_automation(request, owner, requested, definition, identity.raw().clone(), channel_title, now()?)?;
+            let channel_title = definition
+                .agent
+                .target
+                .channel()
+                .map(|channel| {
+                    let channel = model
+                        .channel(channel)
+                        .ok_or("The selected channel is unavailable")?;
+                    require_scope(&channel.repository)?;
+                    Ok::<_, Error>(channel.title.clone())
+                })
+                .transpose()?;
+            let proposal = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .propose_automation(
+                    request,
+                    owner,
+                    requested,
+                    definition,
+                    identity.raw().clone(),
+                    channel_title,
+                    now()?,
+                )?;
             crate::host::notifications::saved_request_waits(host, source);
             proposals_changed(host, &proposal.definition.agent.target.repository);
             Ok(Response::Proposal(Box::new(proposal)))
         }
-        Request::List { after, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
-            .project_automations(&repository, after, limit).map(Response::Listed).map_err(Into::into),
+        Request::List { after, limit } => registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .project_automations(&repository, after, limit)
+            .map(Response::Listed)
+            .map_err(Into::into),
         Request::Show { id } => {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let mut automation = registry.automation(id)?;
@@ -388,24 +477,43 @@ fn process_hosted(
             registry.explain_pause(&mut automation);
             Ok(Response::Automation(Box::new(automation)))
         }
-        Request::History { id: Some(id), before, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
-            .project_automation_history(&repository, id, before, limit).map(Response::History).map_err(Into::into),
+        Request::History {
+            id: Some(id),
+            before,
+            limit,
+        } => registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .project_automation_history(&repository, id, before, limit)
+            .map(Response::History)
+            .map_err(Into::into),
         Request::Audit { id, before, limit } => {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            registry.project_automation_audit(&repository, id, before, limit).map(Response::Audit).map_err(Into::into)
+            registry
+                .project_automation_audit(&repository, id, before, limit)
+                .map(Response::Audit)
+                .map_err(Into::into)
         }
         Request::ShowFiring { id } => {
-            let detail = registry.lock().unwrap_or_else(|p| p.into_inner()).automation_run_detail(id)?;
+            let detail = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .automation_run_detail(id)?;
             require_scope(&detail.definition.agent.target.repository)?;
             Ok(Response::Detail(Box::new(detail)))
         }
         Request::ShowRun { run } => {
-            let detail = registry.lock().unwrap_or_else(|p| p.into_inner()).automation_detail_for_run(run)?;
+            let detail = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .automation_detail_for_run(run)?;
             require_scope(&detail.definition.agent.target.repository)?;
             Ok(Response::Detail(Box::new(detail)))
         }
-        Request::History { id: None, .. } => Err("Choose an automation ID for scoped run history".into()),
-        _ => Err(Error::PermissionDenied("An agent's child-execution capability does not grant automation management. Prepare a proposal for explicit user approval.".into())),
+        Request::History { id: None, .. } => {
+            Err("Choose an automation ID for scoped run history".into())
+        }
+        request => Err(Error::PermissionDenied(refusal(authority, &request))),
     }
 }
 
@@ -418,12 +526,13 @@ fn proposals_changed(host: &SharedHost, repository: &std::path::Path) {
 pub(in crate::host) fn create(
     host: &SharedHost,
     definition: Definition,
+    by: Option<Lineage>,
 ) -> Result<Automation, String> {
     let (definition, identity) = prepare(host, definition, None)?;
     agent_execution::registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .create_automation(definition, now()?, identity)
+        .create_automation(definition, change_by(by)?, identity)
 }
 
 pub(super) fn edit(
@@ -431,6 +540,7 @@ pub(super) fn edit(
     id: Uuid,
     revision: u64,
     definition: Definition,
+    by: Option<Lineage>,
 ) -> Result<Automation, String> {
     let registry = agent_execution::registry(host)?;
     let (previous, previous_target) = registry
@@ -452,10 +562,10 @@ pub(super) fn edit(
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .edit_automation(id, revision, definition, now()?, identity)
+        .edit_automation(id, revision, definition, change_by(by)?, identity)
 }
 
-pub(super) fn remove(host: &SharedHost, id: Uuid, revision: u64) -> Result<(), String> {
+fn remove(host: &SharedHost, id: Uuid, revision: u64, by: Option<Lineage>) -> Result<(), String> {
     let registry = agent_execution::registry(host)?;
     let automation = registry
         .lock()
@@ -465,7 +575,7 @@ pub(super) fn remove(host: &SharedHost, id: Uuid, revision: u64) -> Result<(), S
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .remove_automation(id, revision, now()?)
+        .remove_automation(id, revision, change_by(by)?)
 }
 
 /// Management RPCs hold shared control admission; the execution service additionally
@@ -609,6 +719,7 @@ pub(super) fn enabled(
     revision: u64,
     enabled: bool,
     confirmed: bool,
+    by: Option<Lineage>,
 ) -> Result<Automation, String> {
     let registry = agent_execution::registry(host)?;
     let (automation, identity) = registry
@@ -636,11 +747,12 @@ pub(super) fn enabled(
     } else {
         None
     };
+    let change = AutomationChange { at_ms: now, by };
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     if automation.definition.when.is_event() {
-        registry.set_event_automation_enabled(id, revision, enabled, confirmed, now)
+        registry.set_event_automation_enabled(id, revision, enabled, confirmed, change)
     } else {
-        registry.set_automation_enabled(id, revision, next, confirmed, now)
+        registry.set_automation_enabled(id, revision, next, confirmed, change)
     }
 }
 
@@ -768,9 +880,8 @@ pub(super) fn next_after(
 }
 
 /// Why an agent can't ask for an automation an event starts, such as one
-/// that answers permission prompts for the person, or for a built-in: the
-/// person sets them up.
-const ANSWERING_IS_PERSONS: &str = "Only you can set up an automation that answers permission prompts or runs when a pull request merges, or a built-in one";
+/// that answers permission prompts for the person, or for a built-in.
+const ONLY_A_SCHEDULE: &str = "A request can only be for work on a schedule. The person sets up a built-in automation, or one that answers permission prompts or runs when a pull request merges; an agent with Full approvals can too, with `cagents automation create`.";
 
 fn prepare(
     host: &SharedHost,
@@ -892,6 +1003,11 @@ fn validate_open_target(
         .map_err(|error| other(error.message))
 }
 
+/// A change made now, by the agent `by` where it isn't the person's.
+pub(super) fn change_by(by: Option<Lineage>) -> Result<AutomationChange, String> {
+    now().map(|at_ms| AutomationChange { at_ms, by })
+}
+
 pub(super) fn now() -> Result<u64, String> {
     crate::chat::now_ms().ok_or_else(|| "The system clock is outside the supported range".into())
 }
@@ -956,7 +1072,7 @@ mod tests {
             assert!(
                 error
                     .to_string()
-                    .contains("does not grant automation management")
+                    .contains("an agent on this computer with Full approvals")
             );
             assert!(!error.to_string().contains("private-child-capability"));
         }
@@ -1027,13 +1143,13 @@ mod tests {
         state.install_model(registry);
         let host = Arc::new(crate::host::state::HostLock::new(state));
         let look = |automation: &Automation| {
-            enabled(&host, automation.id, automation.revision, true, false).unwrap_err()
+            enabled(&host, automation.id, automation.revision, true, false, None).unwrap_err()
         };
         assert_eq!(look(&same), crate::automations::CONFIRM_ENABLING);
         assert_eq!(look(&old), StartProblem::FolderUnconfirmed.why_paused());
 
         // Saved as it is, it has the folder now there, and stays off.
-        let saved = edit(&host, old.id, old.revision, old.definition).unwrap();
+        let saved = edit(&host, old.id, old.revision, old.definition, None).unwrap();
         assert!(!saved.enabled);
         assert_eq!(look(&saved), crate::automations::CONFIRM_ENABLING);
 
@@ -1093,7 +1209,7 @@ mod tests {
         state.install_model(registry);
         let host = Arc::new(crate::host::state::HostLock::new(state));
         assert_eq!(
-            enabled(&host, automation.id, automation.revision, true, true).unwrap_err(),
+            enabled(&host, automation.id, automation.revision, true, true, None).unwrap_err(),
             "Antigravity has no permission mode \"never\"; choose default, acceptEdits, auto, \
              plan or bypassPermissions. Edit the automation's permission mode to run it again."
         );

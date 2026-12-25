@@ -544,6 +544,7 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            started_by: None,
         }
     }
 

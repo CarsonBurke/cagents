@@ -93,6 +93,41 @@ struct BaselineFiring {
     said: Option<String>,
     #[serde(skip)]
     stopped_by: Option<StartProblem>,
+    #[serde(skip)]
+    started_by: Option<agent_execution::Lineage>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "LifecycleEvent", rename = "LifecycleEvent")]
+struct BaselineLifecycleEvent {
+    sequence: u64,
+    automation: Uuid,
+    revision: u64,
+    occurred_ms: u64,
+    cause: LifecycleCause,
+    actor: LifecycleActor,
+    enabled: bool,
+    blocked: bool,
+    firing: Option<Uuid>,
+    #[serde(skip)]
+    by_agent: Option<agent_execution::Lineage>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Proposal", rename = "Proposal")]
+struct BaselineProposal {
+    id: Uuid,
+    revision: u64,
+    owner: agent_execution::Origin,
+    requested: Definition,
+    definition: Definition,
+    target_identity: DirectoryIdentity,
+    channel_title: Option<String>,
+    created_ms: u64,
+    #[serde(with = "proposal_state_wire")]
+    state: ProposalState,
+    #[serde(skip)]
+    decided_by: Option<agent_execution::Lineage>,
 }
 
 fn baseline_visibility() -> Visibility {
@@ -220,6 +255,46 @@ impl<'de> Deserialize<'de> for Firing {
             Firing::deserialize(deserializer)
         } else {
             BaselineFiring::deserialize(deserializer)
+        }
+    }
+}
+
+impl Serialize for LifecycleEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            LifecycleEvent::serialize(self, serializer)
+        } else {
+            BaselineLifecycleEvent::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LifecycleEvent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            LifecycleEvent::deserialize(deserializer)
+        } else {
+            BaselineLifecycleEvent::deserialize(deserializer)
+        }
+    }
+}
+
+impl Serialize for Proposal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            Proposal::serialize(self, serializer)
+        } else {
+            BaselineProposal::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Proposal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            Proposal::deserialize(deserializer)
+        } else {
+            BaselineProposal::deserialize(deserializer)
         }
     }
 }

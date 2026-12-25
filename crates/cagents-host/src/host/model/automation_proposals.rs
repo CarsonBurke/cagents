@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
-use super::{Registry, automations::create_requested_automation_in};
+use super::{Registry, automation_audit::Change, automations::create_requested_automation_in};
 use crate::{
     agent_execution::Origin,
     automations::{
@@ -204,6 +204,7 @@ impl Registry {
             channel_title,
             created_ms: now_ms,
             state: ProposalState::Pending,
+            decided_by: None,
         };
         tx.execute(
             "INSERT INTO automation_proposals(id,owner,repository,pending,record,summary)
@@ -227,8 +228,9 @@ impl Registry {
         &mut self,
         expected: &Proposal,
         approval: Option<(Occurrence, crate::host::automations::target::Identity)>,
-        now_ms: u64,
+        change: impl Into<Change>,
     ) -> Result<Proposal, String> {
+        let change = change.into();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -263,7 +265,7 @@ impl Registry {
             let automation = create_requested_automation_in(
                 &tx,
                 definition,
-                now_ms,
+                change,
                 identity,
                 Some(next),
                 requested_by,
@@ -275,6 +277,7 @@ impl Registry {
         } else {
             ProposalState::Declined
         };
+        current.decided_by = change.by;
         tx.execute(
             "UPDATE automation_proposals SET pending=0,record=?2 WHERE id=?1",
             params![current.id.to_string(), encode(&current)?],

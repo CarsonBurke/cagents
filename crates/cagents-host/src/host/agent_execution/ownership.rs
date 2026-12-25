@@ -760,14 +760,16 @@ pub(in crate::host) fn cancel_agent_run(host: &SharedHost, expected: &Run) -> Re
         .control_gate
         .clone();
     let _control = control.shared();
-    cancel_agent_run_under_control(host, expected)
+    cancel_agent_run_under_control(host, expected, None)
 }
 
 /// The RPC dispatcher already holds shared control admission. Do not acquire it
 /// again: a waiting shutdown makes a recursive shared acquisition deadlock.
+/// The run says that the agent `by` stopped it, where it wasn't the person.
 pub(in crate::host) fn cancel_agent_run_under_control(
     host: &SharedHost,
     expected: &Run,
+    by: Option<Lineage>,
 ) -> Result<(), String> {
     super::super::client::ensure_control_open(host).map_err(|error| error.message)?;
     let gate = agent_gate(host, expected.agent);
@@ -832,10 +834,17 @@ pub(in crate::host) fn cancel_agent_run_under_control(
             .map(|record| record.handle())
             .ok_or("The exact provider ownership is unavailable for cancellation")?
     };
-    crate::host::unfinished::stopping(host, Some(source.id), &handle, || {
+    if by.is_some() {
+        super::note_stopped_by(host, &[expected.id], by);
+    }
+    let stop = crate::host::unfinished::stopping(host, Some(source.id), &handle, || {
         handle.interrupt_run(expected.id)
-    })
-    .map_err(String::from)
+    });
+    // Only a refused stop surely stopped nothing.
+    if by.is_some() && matches!(stop, Err(crate::chat::runtime::Rejection::Refused(_))) {
+        super::note_stopped_by(host, &[expected.id], None);
+    }
+    stop.map_err(String::from)
 }
 
 #[cfg(test)]

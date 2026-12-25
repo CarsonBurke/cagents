@@ -351,7 +351,7 @@ fn the_reviewers_reuse_time_carries_over_when_added_or_brought_up_to_date() {
         )
         .unwrap();
         first.agent.account = automation.definition.agent.account.clone();
-        service::edit(&host, automation.id, automation.revision, first).unwrap();
+        service::edit(&host, automation.id, automation.revision, first, None).unwrap();
         assert_eq!(reviewer().definition.reuse_minutes, None);
         assert!(seed_from(&host, file));
         let upgraded = reviewer().definition;
@@ -443,7 +443,7 @@ fn an_edit_of_something_else_keeps_an_automation_at_a_git_directory() {
 
     // Brought up to date from an earlier release's default.
     let first = builtin::default_at(PERMISSION_REVIEWER, 1, target.clone()).unwrap();
-    service::edit(&host, added.id, reviewer(&host).revision, first).unwrap();
+    service::edit(&host, added.id, reviewer(&host).revision, first, None).unwrap();
     assert_eq!(reviewer(&host).definition.builtin.unwrap().version, 1);
     assert!(seed_from(&host, None));
     let upgraded = reviewer(&host);
@@ -456,7 +456,7 @@ fn an_edit_of_something_else_keeps_an_automation_at_a_git_directory() {
 
     let mut definition = upgraded.definition;
     definition.name = "Answers prompts".into();
-    let renamed = service::edit(&host, added.id, upgraded.revision, definition).unwrap();
+    let renamed = service::edit(&host, added.id, upgraded.revision, definition, None).unwrap();
     assert_eq!(renamed.definition.name, "Answers prompts");
     assert!(renamed.enabled);
     assert_eq!(renamed.definition.agent.target, target);
@@ -464,7 +464,7 @@ fn an_edit_of_something_else_keeps_an_automation_at_a_git_directory() {
     // Choosing the main checkout moves it, for the person to enable again.
     let mut definition = renamed.definition;
     definition.agent.target.directory = checkout.clone();
-    let moved = service::edit(&host, added.id, renamed.revision, definition).unwrap();
+    let moved = service::edit(&host, added.id, renamed.revision, definition, None).unwrap();
     assert_eq!(moved.definition.agent.target.directory, checkout);
     assert!(!moved.enabled);
 }
@@ -483,7 +483,7 @@ fn a_built_in_added_at_a_git_directory_is_not_enabled_without_its_checkout() {
     assert_eq!(added.definition.agent.target.directory, key);
     assert!(!added.enabled);
     assert_eq!(
-        service::enabled(&host, added.id, added.revision, true, true).unwrap_err(),
+        service::enabled(&host, added.id, added.revision, true, true, None).unwrap_err(),
         crate::project_location::NO_MAIN_CHECKOUT
     );
     assert!(!reviewer(&host).enabled);
@@ -503,7 +503,7 @@ fn an_automation_saved_at_a_git_directory_is_enabled_only_once_moved_to_the_chec
     git(&checkout, &["config", "core.worktree", "../work"]);
     let added = reviewer(&host);
     assert_eq!(added.definition.agent.target.directory, key);
-    let refusal = service::enabled(&host, added.id, added.revision, true, true).unwrap_err();
+    let refusal = service::enabled(&host, added.id, added.revision, true, true, None).unwrap_err();
     assert!(
         refusal.contains(&checkout.display().to_string()),
         "{refusal}"
@@ -512,10 +512,10 @@ fn an_automation_saved_at_a_git_directory_is_enabled_only_once_moved_to_the_chec
 
     let mut definition = added.definition;
     definition.agent.target.directory = checkout;
-    let moved = service::edit(&host, added.id, added.revision, definition).unwrap();
+    let moved = service::edit(&host, added.id, added.revision, definition, None).unwrap();
     // Only the person's consent is missing now.
     assert_eq!(
-        service::enabled(&host, moved.id, moved.revision, true, false).unwrap_err(),
+        service::enabled(&host, moved.id, moved.revision, true, false, None).unwrap_err(),
         crate::automations::CONFIRM_ENABLING
     );
 }

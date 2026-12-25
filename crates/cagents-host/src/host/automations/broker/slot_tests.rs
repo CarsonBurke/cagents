@@ -98,6 +98,7 @@ impl SlotFixture {
                 account_chosen: false,
                 precheck: None,
             },
+            None,
         )
         .unwrap()
     }
@@ -336,7 +337,7 @@ fn scheduler_ends_a_wait_for_a_slot_on_the_wake_after_a_pause_or_a_cancel() {
     // Cancelling ends the other at once, and the scheduler forgets its timer.
     fixture
         .handle
-        .cancel(cancelled_owner.id, cancelled.id)
+        .cancel(cancelled_owner.id, cancelled.id, None)
         .unwrap();
     assert_eq!(fixture.saved(&cancelled).state, FiringState::Cancelled);
     tick();
@@ -382,8 +383,14 @@ fn an_update_defers_manual_and_scheduled_automation_admission() {
     definition.when.schedule_mut().unwrap().pattern = SchedulePattern::Cron {
         expression: "* * * * *".into(),
     };
-    let scheduled =
-        service::edit(&fixture.host, scheduled.id, scheduled.revision, definition).unwrap();
+    let scheduled = service::edit(
+        &fixture.host,
+        scheduled.id,
+        scheduled.revision,
+        definition,
+        None,
+    )
+    .unwrap();
     let now = service::now().unwrap();
     let occurrence = Compiled::new(scheduled.definition.when.schedule().unwrap())
         .unwrap()
@@ -541,8 +548,14 @@ fn an_update_drain_holds_new_automation_turns_until_it_ends() {
     definition.when.schedule_mut().unwrap().pattern = SchedulePattern::Cron {
         expression: "* * * * *".into(),
     };
-    let scheduled =
-        service::edit(&fixture.host, scheduled.id, scheduled.revision, definition).unwrap();
+    let scheduled = service::edit(
+        &fixture.host,
+        scheduled.id,
+        scheduled.revision,
+        definition,
+        None,
+    )
+    .unwrap();
     let occurrence = Compiled::new(scheduled.definition.when.schedule().unwrap())
         .unwrap()
         .next_after(now - 60_000)
@@ -653,6 +666,7 @@ fn claim_time_dispatch_refusal_fails_the_firing_and_frees_the_slot() {
             automation.execution_revision,
             Uuid::new_v4(),
             true,
+            None,
         )
         .unwrap();
     assert_eq!(firing.state, FiringState::Failed);

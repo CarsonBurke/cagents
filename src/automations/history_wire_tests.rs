@@ -30,6 +30,7 @@ fn counted_wire_firing() -> Firing {
         account: None,
         said: None,
         stopped_by: None,
+        started_by: None,
     }
 }
 #[test]
@@ -82,6 +83,7 @@ fn the_account_a_run_went_to_is_saved_but_leaves_the_positional_layout_alone() {
             account: Some(used),
             said: Some("Labelled 4 issues.".into()),
             stopped_by: Some(StartProblem::Folder),
+            started_by: Some(agent_execution::Lineage(crate::model::TerminalId::new())),
             ..without.clone()
         };
         let described = firing.describe_account(|_| "Spare".into());

@@ -4,10 +4,25 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
 use super::Registry;
+use crate::agent_execution::Lineage;
 use crate::automations::{
     Automation, Firing, LifecycleCause, LifecycleEvent, LifecyclePage, MAX_HISTORY_PAGE,
     MAX_LIFECYCLE_EVENTS, StartProblem,
 };
+
+/// When a change is made, and the agent that makes it, where the person
+/// doesn't. A time alone is the person's change, or the system's.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Change {
+    pub at_ms: u64,
+    pub by: Option<Lineage>,
+}
+
+impl From<u64> for Change {
+    fn from(at_ms: u64) -> Self {
+        Self { at_ms, by: None }
+    }
+}
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
     // Deliberately do not manufacture events for existing definitions.
@@ -30,6 +45,17 @@ pub(super) fn record(
     cause: LifecycleCause,
     firing: Option<Uuid>,
 ) -> Result<(), String> {
+    record_by(tx, automation, cause, firing, None)
+}
+
+/// As [`record`], for a change that `by_agent` made where it is an agent's.
+pub(super) fn record_by(
+    tx: &Transaction<'_>,
+    automation: &Automation,
+    cause: LifecycleCause,
+    firing: Option<Uuid>,
+    by_agent: Option<Lineage>,
+) -> Result<(), String> {
     let event = LifecycleEvent {
         sequence: 0, // The committed row supplies its unique monotonic sequence.
         automation: automation.id,
@@ -40,6 +66,7 @@ pub(super) fn record(
         enabled: automation.enabled,
         blocked: automation.blocked.is_some(),
         firing,
+        by_agent,
     };
     tx.execute(
         "INSERT INTO automation_lifecycle(automation,repository,record) VALUES(?1,?2,?3)",

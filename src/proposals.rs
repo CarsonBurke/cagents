@@ -196,6 +196,7 @@ mod tests {
                 target,
                 revision: 7,
             },
+            decided_by: None,
         };
         let json = serde_json::to_string(&approved).unwrap();
         assert!(
@@ -232,6 +233,20 @@ mod tests {
                 .state,
             approved.state
         );
+
+        let by_agent = crate::automations::Proposal {
+            decided_by: Some(Lineage(TerminalId::new())),
+            ..approved.clone()
+        };
+        assert!(!json.contains("decided_by"), "unexpected field: {json}");
+        assert_eq!(
+            serde_json::from_value::<crate::automations::Proposal>(
+                serde_json::to_value(&by_agent).unwrap()
+            )
+            .unwrap(),
+            by_agent
+        );
+        assert_eq!(postcard::to_stdvec(&by_agent).unwrap(), bytes);
     }
 
     #[test]

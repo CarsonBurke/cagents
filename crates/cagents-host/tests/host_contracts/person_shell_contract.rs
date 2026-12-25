@@ -161,7 +161,7 @@ fn the_persons_shell_acts_for_them_but_an_agent_in_it_does_not() {
             "{case} bypassed automation refusal: {auto_reply}"
         );
         assert!(
-            auto_reply.contains("automation_authority"),
+            auto_reply.contains("permission_denied"),
             "{case}.auto: {auto_reply}"
         );
         let (cmd_status, cmd_reply) = result(&format!("{case}.cmd"));

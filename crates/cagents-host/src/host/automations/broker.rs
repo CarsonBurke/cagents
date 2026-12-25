@@ -21,11 +21,12 @@ use super::{
     service, sign_in_notices,
 };
 use crate::{
+    agent_execution::Lineage,
     automations::{Automation, Firing, FiringState, SessionMode, StartProblem, Trigger},
     host::{
         agent_execution::{self, continuation::Routed},
         chat::Availability,
-        model::{AccountRoute, AutomationsChanged, Claimed, Registry, SlotRetry},
+        model::{AccountRoute, AutomationChange, AutomationsChanged, Claimed, Registry, SlotRetry},
         state::{HostLock, SharedHost},
     },
 };
@@ -307,7 +308,7 @@ impl Handle {
     }
 
     /// Called by the management dispatcher while it holds shared control admission.
-    pub(super) fn cancel(&self, id: Uuid, firing: Uuid) -> Result<(), String> {
+    pub(super) fn cancel(&self, id: Uuid, firing: Uuid, by: Option<Lineage>) -> Result<(), String> {
         let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
         let detail = {
             let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -319,7 +320,7 @@ impl Handle {
             detail
         };
         let result = if let Some(run) = detail.run {
-            agent_execution::cancel_agent_run_under_control(&host, &run)
+            agent_execution::cancel_agent_run_under_control(&host, &run, by)
         } else {
             self.0
                 .registry
@@ -338,6 +339,7 @@ impl Handle {
         revision: u64,
         request: Uuid,
         confirmed: bool,
+        by: Option<Lineage>,
     ) -> Result<Firing, service::Error> {
         if !confirmed {
             return Err(
@@ -395,7 +397,7 @@ impl Handle {
             automation.next,
             confirmed,
             &routed.route,
-            service::now()?,
+            service::change_by(by)?,
         )?;
         routed.accepted(claim.accepted.as_ref());
         let firing = claim.firing.clone();
@@ -623,7 +625,7 @@ impl Handle {
         next: Option<crate::automations::Occurrence>,
         confirmed: bool,
         route: &AccountRoute,
-        now: u64,
+        change: impl Into<AutomationChange>,
     ) -> Result<(Claimed, Option<PendingLaunch<'_>>), String> {
         self.claim_off_schedule(|registry| {
             registry.claim_automation_routed(
@@ -635,7 +637,7 @@ impl Handle {
                 confirmed,
                 None,
                 route,
-                now,
+                change,
             )
         })
     }
@@ -2154,6 +2156,9 @@ impl AttentionTransfer {
 
 #[cfg(test)]
 mod account_tests;
+
+#[cfg(test)]
+mod agent_tests;
 
 #[cfg(test)]
 mod attention_tests;

@@ -577,6 +577,7 @@ fn history_firing(created_ms: u64, state: crate::automations::FiringState) -> Fi
         account: None,
         said: None,
         stopped_by: None,
+        started_by: None,
     }
 }
 
@@ -4438,6 +4439,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         enabled,
         blocked: false,
         firing: None,
+        by_agent: None,
     };
     let received = |state: &mut State, sequence, response: Result<Response, String>| {
         state.update(Action::Received {
@@ -4594,6 +4596,7 @@ fn the_system_pause_is_the_last_since_it_was_enabled() {
                 enabled: *enabled,
                 blocked: false,
                 firing: None,
+                by_agent: None,
             })
             .collect()
     };
@@ -4683,6 +4686,7 @@ fn automation_lifecycle_pages_are_read_only_bounded_and_deduplicated() {
         enabled: false,
         blocked: false,
         firing: None,
+        by_agent: None,
     };
     let Some(Effect::Request { sequence, request }) = state.update(Action::Lifecycle) else {
         panic!("audit request");
@@ -4809,6 +4813,7 @@ fn shown_lifecycle_receipts_stay_current_until_hidden() {
         enabled: false,
         blocked: false,
         firing: None,
+        by_agent: None,
     };
     // More than a page of runs, the oldest a group of skipped occurrences
     // the poll keeps reading below the newest page.
@@ -5109,6 +5114,7 @@ fn automation_lifecycle_old_context_and_wrong_automation_receipts_are_refused() 
             enabled: false,
             blocked: false,
             firing: None,
+            by_agent: None,
         }],
         next: None,
         earlier_events_unavailable: false,

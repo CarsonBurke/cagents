@@ -58,6 +58,7 @@ fn receipt() -> RunDetail {
             account: None,
             said: None,
             stopped_by: None,
+            started_by: None,
         },
         agent: None,
         run: Some(run),

@@ -35,8 +35,9 @@ pub const MISFIRE_GRACE_MS: u64 = 15 * 60 * 1000;
 /// The longest [`Definition::reuse_minutes`]: thirty days.
 pub const MAX_REUSE_MINUTES: u32 = 30 * 24 * 60;
 
-/// Active schedule management requires user authority. Hosted conversations
-/// may inspect their own project and prepare immutable requests for approval.
+/// Managing schedules takes the person's authority, or an agent's on this
+/// computer with Full approvals. Other hosted conversations may inspect their
+/// own project and prepare immutable requests for approval.
 /// Revisions fence stale editors and confirmations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
@@ -87,7 +88,7 @@ pub enum Request {
     ShowRun {
         run: RunId,
     },
-    /// Prepare an immutable request for user approval. This confers no
+    /// Prepare an immutable request for approval. This confers no
     /// authority to edit an existing schedule or execute unattended work.
     Propose {
         request: Uuid,
@@ -141,6 +142,7 @@ impl Request {
         }
     }
 
+    /// Whether an agent whose approvals are limited may make it.
     pub fn allowed_from_hosted_conversation(&self) -> bool {
         matches!(
             self,
@@ -421,6 +423,7 @@ impl LifecycleCause {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct LifecycleEvent {
     pub sequence: u64,
     pub automation: Uuid,
@@ -431,6 +434,21 @@ pub struct LifecycleEvent {
     pub enabled: bool,
     pub blocked: bool,
     pub firing: Option<Uuid>,
+    /// The agent that made the change, where the person didn't. Its
+    /// [`Self::actor`] stays the kind of change it is, which older versions
+    /// check. Carried as [`Automation::requested_by`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_agent: Option<agent_execution::Lineage>,
+}
+
+impl LifecycleEvent {
+    /// Who or what made the change.
+    pub fn who(&self) -> String {
+        self.by_agent.map_or_else(
+            || self.actor.label().to_owned(),
+            |agent| format!("Agent {agent}"),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,6 +465,7 @@ pub struct LifecyclePage {
 /// Its request ID is immutable: changed settings require another proposal,
 /// never reuse the approval of the previous configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Proposal {
     pub id: Uuid,
     pub revision: u64,
@@ -458,6 +477,10 @@ pub struct Proposal {
     pub created_ms: u64,
     #[serde(with = "proposal_state_wire")]
     pub state: ProposalState,
+    /// The agent that approved or declined it, where the person didn't.
+    /// Carried as [`Automation::requested_by`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<agent_execution::Lineage>,
 }
 
 pub use crate::proposals::ProposalState;
@@ -1118,8 +1141,8 @@ pub struct Automation {
     /// [`Self::requested_by`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_because: Option<String>,
-    /// The conversation whose proposal the person approved to create this
-    /// automation; `None` for one the person made, or saved before it was
+    /// The conversation that created this automation, or whose approved
+    /// proposal did; `None` for one the person made, or saved before it was
     /// recorded. Saved records carry it; the positional IPC layout does not,
     /// so older peers read the same bytes as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1466,6 +1489,10 @@ pub struct Firing {
     /// [`Self::account`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_by: Option<StartProblem>,
+    /// The agent that started it by hand, where the person didn't. Carried as
+    /// [`Self::account`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<agent_execution::Lineage>,
 }
 
 /// The account a run went to, and why it was that one.
@@ -1882,6 +1909,7 @@ mod tests {
                 enabled: false,
                 blocked: true,
                 firing: Some(Uuid::new_v4()),
+                by_agent: None,
             }],
             next: Some(41),
             earlier_events_unavailable: true,
@@ -1893,6 +1921,46 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<Response>(serde_json::to_value(&response).unwrap()).unwrap(),
             response
+        );
+    }
+
+    #[test]
+    fn the_agent_that_made_a_change_is_saved_but_leaves_the_positional_layout_alone() {
+        let agent = agent_execution::Lineage(crate::model::TerminalId::new());
+        let persons = LifecycleEvent {
+            sequence: 1,
+            automation: Uuid::from_u128(1),
+            revision: 2,
+            occurred_ms: 3,
+            cause: LifecycleCause::Edited,
+            actor: LifecycleActor::UserManagement,
+            enabled: false,
+            blocked: false,
+            firing: None,
+            by_agent: None,
+        };
+        let agents = LifecycleEvent {
+            by_agent: Some(agent),
+            ..persons.clone()
+        };
+        assert_eq!(persons.who(), persons.actor.label());
+        assert_eq!(agents.who(), format!("Agent {agent}"));
+        let positional = postcard::to_allocvec(&agents).unwrap();
+        assert_eq!(positional, postcard::to_allocvec(&persons).unwrap());
+        assert_eq!(
+            postcard::from_bytes::<LifecycleEvent>(&positional).unwrap(),
+            persons
+        );
+        assert_eq!(
+            serde_json::from_value::<LifecycleEvent>(serde_json::to_value(&agents).unwrap())
+                .unwrap(),
+            agents
+        );
+        let saved = serde_json::to_value(&persons).unwrap();
+        assert!(saved.get("by_agent").is_none());
+        assert_eq!(
+            serde_json::from_value::<LifecycleEvent>(saved).unwrap(),
+            persons
         );
     }
 

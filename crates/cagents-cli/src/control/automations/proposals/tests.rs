@@ -97,6 +97,7 @@ fn proposal(state: ProposalState) -> Proposal {
         channel_title: Some("Releases".into()),
         created_ms: 60_000,
         state,
+        decided_by: None,
     }
 }
 

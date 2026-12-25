@@ -6,7 +6,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use super::{
-    Registry, automation_audit, automation_merges, automation_notifications, steward_queue,
+    Registry,
+    automation_audit::{self, Change},
+    automation_merges, automation_notifications, steward_queue,
 };
 
 mod going_back;
@@ -1985,6 +1987,7 @@ impl Registry {
             account: None,
             said: None,
             stopped_by: None,
+            started_by: None,
         };
         insert_firing(&tx, &firing, &key, None)?;
         if automation.definition.precheck.is_some() {
@@ -2082,6 +2085,7 @@ impl Registry {
             account: None,
             said: None,
             stopped_by: None,
+            started_by: None,
         };
         insert_firing(
             &tx,
@@ -2198,14 +2202,14 @@ impl Registry {
     pub(crate) fn create_automation(
         &mut self,
         definition: Definition,
-        now_ms: u64,
+        change: impl Into<Change>,
         target_identity: impl Into<TargetIdentity>,
     ) -> Result<Automation, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let automation = create_automation_in(&tx, definition, now_ms, target_identity, None)?;
+        let automation = create_automation_in(&tx, definition, change, target_identity, None)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
     }
@@ -2413,10 +2417,11 @@ impl Registry {
         id: Uuid,
         expected_revision: u64,
         mut definition: Definition,
-        now_ms: u64,
+        change: impl Into<Change>,
         target_identity: impl Into<TargetIdentity>,
     ) -> Result<Automation, String> {
         let target_identity = target_identity.into();
+        let Change { at_ms: now_ms, by } = change.into();
         definition.validate()?;
         let tx = self
             .db
@@ -2514,7 +2519,7 @@ impl Registry {
         if another_trigger {
             automation_merges::disarm(&tx, automation.id)?;
         }
-        automation_audit::record(&tx, &automation, LifecycleCause::Edited, None)?;
+        automation_audit::record_by(&tx, &automation, LifecycleCause::Edited, None, by)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
     }
@@ -2527,10 +2532,10 @@ impl Registry {
         expected_revision: u64,
         next: Option<Occurrence>,
         confirmed: bool,
-        now_ms: u64,
+        change: impl Into<Change>,
     ) -> Result<Automation, String> {
         let enabled = next.is_some();
-        self.set_enabled(id, expected_revision, enabled, next, confirmed, now_ms)
+        self.set_enabled(id, expected_revision, enabled, next, confirmed, change)
     }
 
     /// Turns an automation started by an event, which has no next
@@ -2541,9 +2546,9 @@ impl Registry {
         expected_revision: u64,
         enabled: bool,
         confirmed: bool,
-        now_ms: u64,
+        change: impl Into<Change>,
     ) -> Result<Automation, String> {
-        self.set_enabled(id, expected_revision, enabled, None, confirmed, now_ms)
+        self.set_enabled(id, expected_revision, enabled, None, confirmed, change)
     }
 
     fn set_enabled(
@@ -2553,7 +2558,7 @@ impl Registry {
         enabled: bool,
         next: Option<Occurrence>,
         confirmed: bool,
-        now_ms: u64,
+        change: impl Into<Change>,
     ) -> Result<Automation, String> {
         if enabled && !confirmed {
             return Err(crate::automations::CONFIRM_ENABLING.into());
@@ -2562,7 +2567,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let automation = set_enabled_in(&tx, id, expected_revision, enabled, next, now_ms)?;
+        let automation = set_enabled_in(&tx, id, expected_revision, enabled, next, change)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
     }
@@ -2573,8 +2578,9 @@ impl Registry {
         &mut self,
         id: Uuid,
         expected_revision: u64,
-        now_ms: u64,
+        change: impl Into<Change>,
     ) -> Result<(), String> {
+        let Change { at_ms: now_ms, by } = change.into();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2597,7 +2603,7 @@ impl Registry {
         automation.updated_ms = now_ms;
         write_revision(&tx, &automation, &target_identity)?;
         write_automation(&tx, &automation)?;
-        automation_audit::record(&tx, &automation, LifecycleCause::Removed, None)?;
+        automation_audit::record_by(&tx, &automation, LifecycleCause::Removed, None, by)?;
         tx.execute(
             "UPDATE automations SET deleted_ms=?2 WHERE id=?1",
             params![id.to_string(), now_ms],
@@ -2761,20 +2767,21 @@ pub(super) fn run_said(db: &Connection, firing: &Firing) -> Result<Option<String
 pub(super) fn create_automation_in(
     tx: &Transaction<'_>,
     mut definition: Definition,
-    now_ms: u64,
+    change: impl Into<Change>,
     target_identity: impl Into<TargetIdentity>,
     next: Option<Occurrence>,
 ) -> Result<Automation, String> {
     definition.settle_account(None);
-    create_requested_automation_in(tx, definition, now_ms, target_identity, next, None)
+    let change = change.into();
+    create_requested_automation_in(tx, definition, change, target_identity, next, change.by)
 }
 
 /// [`create_automation_in`] for the automation a conversation of
-/// `requested_by` proposed, which the person approved.
+/// `requested_by` asked for.
 pub(super) fn create_requested_automation_in(
     tx: &Transaction<'_>,
     definition: Definition,
-    now_ms: u64,
+    change: impl Into<Change>,
     target_identity: impl Into<TargetIdentity>,
     next: Option<Occurrence>,
     requested_by: Option<crate::agent_execution::Lineage>,
@@ -2783,7 +2790,7 @@ pub(super) fn create_requested_automation_in(
         tx,
         Uuid::new_v4(),
         definition,
-        now_ms,
+        change,
         target_identity,
         next,
         requested_by,
@@ -2797,8 +2804,9 @@ pub(super) fn set_enabled_in(
     expected_revision: u64,
     enabled: bool,
     next: Option<Occurrence>,
-    now_ms: u64,
+    change: impl Into<Change>,
 ) -> Result<Automation, String> {
+    let Change { at_ms: now_ms, by } = change.into();
     let mut automation = read_automation(tx, id)?;
     require_revision(&automation, expected_revision)?;
     if enabled {
@@ -2838,7 +2846,7 @@ pub(super) fn set_enabled_in(
     if !automation.enabled {
         automation_merges::disarm(tx, automation.id)?;
     }
-    automation_audit::record(
+    automation_audit::record_by(
         tx,
         &automation,
         if automation.enabled {
@@ -2847,6 +2855,7 @@ pub(super) fn set_enabled_in(
             LifecycleCause::Disabled
         },
         None,
+        by,
     )?;
     history::prune(
         tx,
@@ -2863,12 +2872,13 @@ pub(super) fn create_automation_with_id(
     tx: &Transaction<'_>,
     id: Uuid,
     mut definition: Definition,
-    now_ms: u64,
+    change: impl Into<Change>,
     target_identity: impl Into<TargetIdentity>,
     next: Option<Occurrence>,
     requested_by: Option<crate::agent_execution::Lineage>,
 ) -> Result<Automation, String> {
     let target_identity = target_identity.into();
+    let Change { at_ms: now_ms, by } = change.into();
     definition.validate()?;
     crate::automations::builtin::check(&definition)?;
     definition
@@ -2920,7 +2930,7 @@ pub(super) fn create_automation_with_id(
         .map_err(|error| error.to_string())?;
     }
     write_revision(tx, &automation, &target_identity)?;
-    automation_audit::record(tx, &automation, LifecycleCause::Created, None)?;
+    automation_audit::record_by(tx, &automation, LifecycleCause::Created, None, by)?;
     Ok(automation)
 }
 
@@ -3258,6 +3268,7 @@ impl Registry {
     }
 
     /// Claims a firing whose agent, if it starts one, starts on `route`.
+    /// `change` names the agent that starts it by hand, if one does.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn claim_automation_routed(
         &mut self,
@@ -3269,9 +3280,10 @@ impl Registry {
         confirmed_manual: bool,
         input: Option<&str>,
         route: &AccountRoute,
-        now_ms: u64,
+        change: impl Into<Change>,
     ) -> Result<Claimed, String> {
         use crate::automations::{SkipReason, Trigger};
+        let Change { at_ms: now_ms, by } = change.into();
         let slots = self.concurrency();
         let tx = self
             .db
@@ -3437,6 +3449,7 @@ impl Registry {
             account: None,
             said: None,
             stopped_by: None,
+            started_by: by,
         };
         let definition = automation.definition.clone();
         let was_enabled = automation.enabled;

@@ -31,7 +31,7 @@ use uuid::Uuid;
 pub(super) use self::ledger::SETTLED_RETENTION_MS;
 use self::ledger::{Claim, Key, Ledger, Routed, Turn};
 use crate::{
-    agent_execution::{Agent, HostedSession, Origin, Run, State},
+    agent_execution::{Agent, HostedSession, Lineage, Origin, Run, State},
     automations::{
         Firing, FiringState, PromptScope, Request, Response,
         prompts::{self as shared, Coverage, Decision, Outcome, PromptRef, Status},
@@ -1042,9 +1042,14 @@ impl Handle {
     }
 }
 
-/// Answering permission prompts' requests. Only the person may make them:
-/// the automations answer on their behalf.
-pub(in crate::host) fn process(host: &SharedHost, request: Request) -> Result<Response, String> {
+/// Answering permission prompts' requests, made by the agent `by` where it
+/// isn't the person. The automations answer on the person's behalf, so only an
+/// agent that may do what they may makes one.
+pub(in crate::host) fn process(
+    host: &SharedHost,
+    request: Request,
+    by: Option<Lineage>,
+) -> Result<Response, String> {
     let registry = agent_execution::registry(host)?;
     match request {
         Request::PromptAnswering => {}
@@ -1057,6 +1062,9 @@ pub(in crate::host) fn process(host: &SharedHost, request: Request) -> Result<Re
                 .map_or(session, |lineage| lineage.0);
             registry.set_prompt_opt_out(lineage, !answered)?;
             drop(registry);
+            if let Some(by) = by {
+                agent_execution::terminals::attribute(by, "automation session", Some(session));
+            }
             automations_changed(host);
         }
         Request::PromptDecisions {
@@ -1203,7 +1211,7 @@ fn cancel(broker: Option<&super::Handle>, automation: Uuid, firing: Uuid) {
     let Some(broker) = broker else {
         return;
     };
-    if let Err(error) = broker.cancel(automation, firing) {
+    if let Err(error) = broker.cancel(automation, firing, None) {
         tracing::debug!(%error, %automation, "a run answering prompts was not stopped");
     }
 }

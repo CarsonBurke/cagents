@@ -1222,6 +1222,7 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
                 account_chosen: false,
                 precheck: None,
             },
+            None,
         )
         .unwrap();
         let mut claim = {
@@ -1312,7 +1313,7 @@ fn an_automation_answering_prompts_outlives_its_provider() {
             account_chosen: false,
             precheck: None,
         };
-        let automation = service::create(&host, definition.clone()).unwrap();
+        let automation = service::create(&host, definition.clone(), None).unwrap();
         let accepted = {
             let mut registry = registry.lock().unwrap();
             let enabled = registry
@@ -1448,6 +1449,7 @@ impl OneChat {
                 account_chosen: false,
                 precheck: None,
             },
+            None,
         )
         .unwrap();
         let due = Occurrence {
@@ -1752,6 +1754,7 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
                     account_chosen: false,
                     precheck: None,
                 },
+                None,
             )
             .unwrap();
             let due = crate::automations::Occurrence {

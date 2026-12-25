@@ -878,6 +878,7 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            started_by: None,
         };
         let id = "00000000-0000-0000-0000-000000000001";
         assert_eq!(
@@ -918,6 +919,7 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            started_by: None,
         };
         let id = "00000000-0000-0000-0000-000000000001\tFailed";
         let failed = ResultSummary {
@@ -1032,6 +1034,7 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            started_by: None,
         };
         let page = HistoryPage {
             firings: vec![firing],
@@ -1318,6 +1321,7 @@ mod tests {
                 enabled: false,
                 blocked: true,
                 firing: Some(Uuid::new_v4()),
+                by_agent: None,
             }],
             next: Some(42),
             earlier_events_unavailable: true,

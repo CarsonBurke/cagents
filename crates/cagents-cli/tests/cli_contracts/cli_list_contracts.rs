@@ -503,6 +503,7 @@ impl Listing {
                         account: None,
                         said: None,
                         stopped_by: None,
+                        started_by: None,
                     }]
                 } else {
                     vec![]

@@ -77,6 +77,7 @@ fn page(id: uuid::Uuid, sequence: u64) -> crate::automations::LifecyclePage {
             enabled: false,
             blocked: false,
             firing: None,
+            by_agent: None,
         }],
         next: None,
         earlier_events_unavailable: false,

@@ -2198,6 +2198,7 @@ mod tests {
             channel_title: None,
             created_ms: 1,
             state: ProposalState::Pending,
+            decided_by: None,
         }
     }
 

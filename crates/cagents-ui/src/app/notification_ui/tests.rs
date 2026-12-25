@@ -2658,6 +2658,7 @@ fn exact_notice_page(id: uuid::Uuid, sequence: u64) -> crate::automations::Lifec
             enabled: false,
             blocked: true,
             firing: None,
+            by_agent: None,
         }],
         next: None,
         earlier_events_unavailable: false,

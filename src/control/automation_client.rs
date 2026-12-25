@@ -454,6 +454,7 @@ mod tests {
             channel_title: None,
             created_ms: 1,
             state: ProposalState::Declined,
+            decided_by: None,
         };
         let (stream, mut daemon) = UnixStream::pair().unwrap();
         daemon

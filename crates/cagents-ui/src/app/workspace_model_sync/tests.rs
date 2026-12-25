@@ -2522,6 +2522,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             said: None,
             stopped_by: None,
             diagnostic: None,
+            started_by: None,
         },
         agent: Some(automated),
         run: None,
