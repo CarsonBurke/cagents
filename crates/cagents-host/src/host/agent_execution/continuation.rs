@@ -4637,6 +4637,20 @@ fn starts_in(recipe: &LaunchRecipe, provider: Provider) -> PermissionPreview {
     }
 }
 
+/// Whether the next process of `chat` would start in a mode known to allow more
+/// than `mode`. The caller doesn't hold the host.
+fn starts_in_more(host: &SharedHost, chat: TerminalId, mode: &str) -> bool {
+    let launch = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let record = state.chats.get(&chat);
+        record.map(|record| record.current_session().launch)
+    };
+    launch.is_some_and(|launch| {
+        let provider = launch.provider;
+        allows_less(provider, mode, &starts_in(&launch.recipe, provider))
+    })
+}
+
 fn place(host: &SharedHost, chat: TerminalId) -> Option<Place> {
     let place = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());

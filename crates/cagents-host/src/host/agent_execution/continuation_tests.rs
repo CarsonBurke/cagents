@@ -10336,6 +10336,30 @@ fn a_mode_nobody_chose_in_a_process_this_daemon_opened_is_not_kept() {
     assert_eq!(chat.mode_kept(&chat.named(chat.chat.id)), None);
 }
 
+/// Nothing is kept of the mode its agent went to by itself, and what the person
+/// chooses then allows more than that. The launch allows more still.
+#[test]
+fn a_mode_chosen_after_the_agent_changed_it_is_there_when_the_chat_is_opened_again() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_after_the_agent_changed_it_is_there_when_the_chat_is_opened_again").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    chat.takes_mode_unseen("plan");
+    assert_eq!(chat.mode_kept(&conversation), None);
+    chat.choose_mode(id, "acceptEdits");
+    eventually("the choice being kept", || {
+        chat.mode_kept(&conversation).as_deref() == Some("acceptEdits")
+    });
+
+    let session = chat.session(id);
+    chat.save_pane(session.clone());
+    chat.reboot_into("the-second-boot");
+    let opened = resume::reopen(&chat.host, &session, resume::Basis::Prompt).unwrap();
+    assert_eq!(chat.goes_on_in(opened.session.id), "acceptEdits");
+}
+
 impl Limited {
     /// Ends the daemon and opens the conversation again in the next one, which
     /// has kept no mode of it. Its last message was sent in `mode`, as Claude
