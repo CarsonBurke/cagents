@@ -160,6 +160,7 @@ impl Cagents {
             .durable
             .kept_chat_drafts
             .get(&entry.card)
+            .or_else(|| self.carried.aside_kept_draft(entry.card))
             .filter(|draft| !expired(draft) && !self.is_discarded(entry.card))
         else {
             return false;
@@ -198,7 +199,11 @@ impl Cagents {
         if !self.offers_unsent_work(entry) {
             return None;
         }
-        let draft = self.durable.kept_chat_drafts.get(&entry.card)?;
+        let draft = self
+            .durable
+            .kept_chat_drafts
+            .get(&entry.card)
+            .or_else(|| self.carried.aside_kept_draft(entry.card))?;
         Unsent::of(
             &[draft],
             self.kept_queue_returned(entry.card, draft),

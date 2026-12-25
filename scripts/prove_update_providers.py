@@ -42,6 +42,8 @@ cut Codex turn by its rollout, and `cagents transcript` reads the first three,
 where every finished step is found once.
 """
 
+from __future__ import annotations
+
 import sys
 
 sys.dont_write_bytecode = True
@@ -56,6 +58,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import threading
 import time
 import types
@@ -73,6 +76,20 @@ PROVIDERS = ("codex", "agy", "muse", "omp")
 
 ASKED = re.compile(r"\[torture-(prompt|mail):\s*([A-Za-z0-9._-]+)([^\]]*)\]")
 OPTION = re.compile(r"([a-z0-9_-]+)=([A-Za-z0-9._:-]+)")
+REPLY_BACK = re.compile(r"reply-back=([A-Za-z0-9._-]+)")
+REPLY_MSG_ID = re.compile(r"cagents reply ([0-9a-f-]+)")
+RETRYABLE_CLI_NEEDLES = (
+    "not running",
+    "connection",
+    "closed",
+    "refused",
+    "starting",
+    "stopping",
+    "timed out",
+    "timeout",
+    "unavailable",
+    "broken pipe",
+)
 # What every message cagents sends to have a cut turn go on says
 # (CONTINUE_AFTER_CUT and its neighbours in src/chat.rs).
 CARRY_ON = re.compile(r"\bcarry on (?:with the task )?from where you left off\b")
@@ -100,6 +117,11 @@ class Work:
     approve: str | None = None
     done: int = 0
     answered: str | None = None
+    send_mail_to: str | None = None
+    mail_token: str | None = None
+    reply_msg_id: str | None = None
+    reply_token: str | None = None
+    side_effect_done: bool = False
 
     def label(self, step):
         return f"step-{step}-{self.token or 'turn'}"
@@ -107,6 +129,26 @@ class Work:
     @property
     def asks(self):
         return self.approve == "bash" and self.answered is None
+
+    def side_effect_command(self, session):
+        """Return (event_name, cli_args, command_label) when a mail/reply CLI call is due."""
+        if self.side_effect_done:
+            return None
+        if self.kind == "prompt" and self.send_mail_to and self.mail_token:
+            body = f"Relay from {session[:8]} [torture-mail: {self.mail_token}]"
+            return (
+                "session_mail_sent",
+                ["send", self.send_mail_to, body],
+                f"cagents send {self.send_mail_to} ...",
+            )
+        if self.kind == "mail" and self.reply_msg_id and self.reply_token:
+            body = f"Reply from {session[:8]} [torture-reply: {self.reply_token}]"
+            return (
+                "mail_reply_sent",
+                ["reply", self.reply_msg_id, body],
+                f"cagents reply {self.reply_msg_id} ...",
+            )
+        return None
 
     @property
     def reply(self):
@@ -118,14 +160,132 @@ def asked_work(text):
     """What a prompt asks for, in its order. A token named twice counts twice:
     that is a message delivered twice."""
     work = []
-    for kind, token, rest in ASKED.findall(text):
-        if kind == "mail":
-            work.append(Work("mail", token))
+    for block in re.split(r"\n\s*\n", text):
+        matches = list(ASKED.finditer(block))
+        if not matches:
             continue
-        options = dict(OPTION.findall(rest))
-        work.append(Work("prompt", token, max(1, int(options.get("steps", 2))),
-                         float(options.get("sleep", 0.35)), options.get("approve")))
+        for index, match in enumerate(matches):
+            kind, token, rest = match.groups()
+            if kind == "mail":
+                prev_end = matches[index - 1].end() if index > 0 else 0
+                next_start = matches[index + 1].start() if index + 1 < len(matches) else len(block)
+                segment = block[prev_end:next_start]
+                reply_match = REPLY_BACK.search(segment)
+                msg_match = REPLY_MSG_ID.search(segment)
+                work.append(Work(
+                    "mail",
+                    token,
+                    reply_msg_id=msg_match.group(1) if msg_match else None,
+                    reply_token=reply_match.group(1) if reply_match else None,
+                ))
+                continue
+            options = dict(OPTION.findall(rest))
+            work.append(Work(
+                "prompt",
+                token,
+                max(1, int(options.get("steps", 2))),
+                float(options.get("sleep", 0.35)),
+                options.get("approve"),
+                send_mail_to=options.get("send-mail-to"),
+                mail_token=options.get("mail-token"),
+            ))
     return work
+
+
+def _run_cagents_pumped(args, pump, timeout_sec, *, cancelled=None):
+    """Run `cagents --json --no-start ...` while pumping an ACP loop so cancel/EOF never starve."""
+    proc = subprocess.Popen(
+        ["cagents", "--json", "--no-start", *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    out_chunks, err_chunks = [], []
+
+    def _drain(stream, bucket):
+        try:
+            bucket.append(stream.read())
+        finally:
+            stream.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+    end = time.monotonic() + timeout_sec
+    timed_out = False
+    try:
+        while proc.poll() is None:
+            if cancelled is not None and cancelled():
+                proc.kill()
+                proc.wait()
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
+                return -1, "".join(out_chunks), "cancelled"
+            if time.monotonic() >= end:
+                timed_out = True
+                proc.kill()
+                proc.wait()
+                break
+            pump(min(0.05, max(0.005, end - time.monotonic())))
+        t_out.join(timeout=5.0)
+        t_err.join(timeout=5.0)
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        raise
+    if timed_out:
+        return 124, "".join(out_chunks), f"timeout after {timeout_sec}s"
+    return proc.returncode, "".join(out_chunks), "".join(err_chunks)
+
+
+def _run_cagents_no_start_retry(args, *, pump=None, deadline_sec=60.0, cancelled=None):
+    """Run a cagents CLI call with --no-start, retrying across daemon restarts."""
+    deadline = time.monotonic() + deadline_sec
+    last_rc = 1
+    last_out = ""
+    last_err = ""
+    while True:
+        if cancelled is not None and cancelled():
+            return -1, last_out, "cancelled"
+        remaining = max(5.0, min(20.0, deadline - time.monotonic()))
+        if pump is None:
+            try:
+                res = subprocess.run(
+                    ["cagents", "--json", "--no-start", *args],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=remaining,
+                )
+                last_rc, last_out, last_err = res.returncode, res.stdout, res.stderr
+            except subprocess.TimeoutExpired as exc:
+                last_rc, last_out, last_err = 124, "", f"timeout after {exc.timeout}s"
+        else:
+            last_rc, last_out, last_err = _run_cagents_pumped(
+                args, pump, remaining, cancelled=cancelled
+            )
+        if last_rc == 0:
+            return last_rc, last_out, last_err
+        if cancelled is not None and cancelled():
+            return -1, last_out, "cancelled"
+        if time.monotonic() >= deadline:
+            return last_rc, last_out, last_err
+        combined = f"{last_out} {last_err}".lower()
+        if not any(needle in combined for needle in RETRYABLE_CLI_NEEDLES):
+            return last_rc, last_out, last_err
+        if pump is None:
+            time.sleep(0.3)
+        else:
+            sleep_until = time.monotonic() + 0.3
+            while time.monotonic() < sleep_until:
+                if cancelled is not None and cancelled():
+                    return -1, last_out, "cancelled"
+                pump(min(0.05, max(0.005, sleep_until - time.monotonic())))
 
 
 class Desk:
@@ -189,6 +349,41 @@ class Desk:
         with self.lock:
             work.done += 1
             self._save(session)
+
+    def side_effect_completed(self, session, work, rc, stderr_s):
+        """Persist side_effect_done and log the matching session_mail_sent / mail_reply_sent row."""
+        with self.lock:
+            work.side_effect_done = True
+            self._save(session)
+            err = (stderr_s or "").strip()[:200]
+            if work.kind == "prompt" and work.send_mail_to and work.mail_token:
+                append_ledger(
+                    self.root,
+                    event="session_mail_sent",
+                    token=work.mail_token,
+                    source_token=work.token,
+                    target=work.send_mail_to,
+                    provider=self.provider,
+                    session=session,
+                    turn=self.turns.get(session),
+                    pid=os.getpid(),
+                    returncode=rc,
+                    stderr=err,
+                )
+            elif work.kind == "mail" and work.reply_msg_id and work.reply_token:
+                append_ledger(
+                    self.root,
+                    event="mail_reply_sent",
+                    token=work.reply_token,
+                    source_token=work.token,
+                    reply_to=work.reply_msg_id,
+                    provider=self.provider,
+                    session=session,
+                    turn=self.turns.get(session),
+                    pid=os.getpid(),
+                    returncode=rc,
+                    stderr=err,
+                )
 
     def asking(self, session, work, request):
         self.record("approval_asked", session, work, request_id=request, approval_kind=work.approve)
@@ -468,6 +663,22 @@ def codex_scenario(base, review, desk, cwd, rollout):
 
         def perform(self, work):
             scenario = self.scenario
+            if (effect := work.side_effect_command(scenario.thread)) is not None:
+                _, cli_args, label = effect
+                item = self.command("cagents-mail", label)
+                with self.request_lock:
+                    self.item("item/started", item)
+                # Execute outside request_lock so daemon reconnection across SIGKILL is never blocked.
+                rc, stdout_s, stderr_s = _run_cagents_no_start_retry(cli_args)
+                desk.side_effect_completed(scenario.thread, work, rc, stderr_s)
+                output = (stdout_s.strip() or stderr_s.strip() or "ok")[:300]
+                settled = (
+                    {"status": "completed", "exitCode": 0, "aggregatedOutput": output + "\n"}
+                    if rc == 0
+                    else {"status": "failed", "exitCode": rc, "aggregatedOutput": output + "\n"}
+                )
+                with self.request_lock:
+                    self.item("item/completed", {**item, **settled})
             while work.done < work.steps:
                 label = work.label(work.done + 1)
                 item = self.command(label, f"echo {label}")
@@ -648,6 +859,30 @@ def acp_agent(module, desk):
                     "content": [{"type": "content", "content": {"type": "text", "text": text}}]}
 
         def perform(self, session, work):
+            if (effect := work.side_effect_command(session.id)) is not None:
+                _, cli_args, label = effect
+                call = self.command(session, label)
+                session.update({"sessionUpdate": "tool_call", **call, "status": "in_progress"})
+                settle = {"sessionUpdate": "tool_call_update", "toolCallId": call["toolCallId"]}
+                rc, stdout_s, stderr_s = _run_cagents_no_start_retry(
+                    cli_args,
+                    pump=self.pump,
+                    cancelled=lambda: session.id in self.cancelled,
+                )
+                if rc == -1 and session.id in self.cancelled:
+                    session.update({**settle, "status": "failed"})
+                    return "cancelled"
+                desk.side_effect_completed(session.id, work, rc, stderr_s)
+                output = (stdout_s.strip() or stderr_s.strip() or "ok")[:300]
+                if rc == 0:
+                    session.update({**settle, **self.output(output + "\n")})
+                    log_command(session, call, output + "\n")
+                else:
+                    session.update({
+                        **settle,
+                        "status": "failed",
+                        "rawOutput": {"output": output, "exit_code": rc},
+                    })
             while work.done < work.steps:
                 label = work.label(work.done + 1)
                 call = self.command(session, f"echo {label}")
@@ -949,7 +1184,7 @@ LAUNCHERS = {
     "muse": ("acp", "fixture-acp.sh", "muse-upstream"),
     "omp": ("omp", "fixture-omp.sh", "omp"),
 }
-STUB = '''#!/usr/bin/python3
+STUB = '''#!{interpreter}
 """Runs the counting peer; see prove_update_providers.py in ROOT/scripts."""
 import sys
 from pathlib import Path
@@ -966,7 +1201,8 @@ from prove_update_providers import {run}
 # turn, as Codex does.
 STATE = {
     "codex": {"codex-fixture.json": '{"retained": true}\n', "home/.codex/fixture-user-items": "",
-              "home/.codex/fixture-rollouts": "", "home/.codex/fixture-thread-history": ""},
+              "home/.codex/fixture-rollouts": "", "home/.codex/fixture-thread-history": "",
+              "home/.codex/fixture-goals": ""},
     "agy": {"home/.gemini/antigravity-cli/antigravity-oauth-token": "{}\n"},
     "muse": {"config/muse/auth.json": "{}\n",
              "bin/muse": '#!/bin/sh\nexec muse-upstream "$@"\n'},
@@ -1011,7 +1247,7 @@ def install(root, tests, scripts, providers):
         entry, run, peers = KINDS[kind]
         for name in peers:
             put(f"libexec/{kind}/peer/{name}", (fixtures / name).read_bytes())
-        put(entry, STUB.format(run=run.__name__))
+        put(entry, STUB.format(interpreter=os.path.realpath(sys.executable), run=run.__name__))
         for relative in DIRECTORIES[provider]:
             directory(relative)
         for relative, content in STATE[provider].items():

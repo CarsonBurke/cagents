@@ -165,6 +165,10 @@ pub enum RepositoryRequest {
     PushPreview {
         request: PushRequest,
         commit: Oid,
+        /// Also asks the remote which branch is its default. A device that
+        /// doesn't know this leaves it unsaid.
+        #[serde(default)]
+        default_branch: bool,
     },
     /// What the repository's stash holds, newest first. Appended.
     Stashes {
@@ -196,6 +200,17 @@ pub enum RepositoryRequest {
     /// the conflict back as it was. A request of its own, so that a device
     /// from before it refuses it. Appended.
     ResolveConflict(ResolveConflictRequest),
+    /// [`RepositoryService::in_history`]. Appended.
+    InHistory {
+        worktree: PathBuf,
+        commit: Oid,
+    },
+    /// Adds an untracked file or folder to the `.gitignore` at the top of its
+    /// checkout. Appended.
+    AddToGitignore {
+        worktree: PathBuf,
+        path: RepoPath,
+    },
 }
 
 /// Work put aside in the stash, which all worktrees of a repository share.
@@ -260,6 +275,8 @@ pub enum RepositoryReply {
     /// The checkouts that could be read, without the changed files' names
     /// and without looking for untracked files.
     Statuses(Vec<(PathBuf, StatusSnapshot)>),
+    /// `None` for a commit the repository doesn't have.
+    InHistory(Option<bool>),
 }
 
 /// One discard whose files can be put back.
@@ -310,11 +327,6 @@ pub struct GitHubRead {
     pub availability: crate::github::GitHubAvailability,
     /// Each checkout asked about whose branch pushes to a GitHub repository.
     pub head_repositories: Vec<(PathBuf, crate::github_identity::GitHubRepoKey)>,
-    /// Configured remote names in Git config order, when reported by the
-    /// device. `None` when talking to an older daemon or when reading remotes
-    /// failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remotes: Option<Vec<String>>,
 }
 
 impl RepositoryRequest {
@@ -343,7 +355,9 @@ impl RepositoryRequest {
             | Self::Stash { worktree, .. }
             | Self::RestoreStash { worktree, .. }
             | Self::DropStash { worktree, .. }
-            | Self::Statuses { worktree, .. } => worktree,
+            | Self::Statuses { worktree, .. }
+            | Self::InHistory { worktree, .. }
+            | Self::AddToGitignore { worktree, .. } => worktree,
             Self::ReadFile(request) => &request.worktree,
             Self::WriteFile(request) => &request.worktree,
             Self::History(request) => &request.worktree,
@@ -388,6 +402,7 @@ impl RepositoryRequest {
                 | Self::PushPreview { .. }
                 | Self::Stashes { .. }
                 | Self::Statuses { .. }
+                | Self::InHistory { .. }
         )
     }
 
@@ -417,6 +432,7 @@ impl RepositoryRequest {
             | Self::Stash { worktree, .. }
             | Self::RestoreStash { worktree, .. }
             | Self::DropStash { worktree, .. }
+            | Self::AddToGitignore { worktree, .. }
             // Its Git and gh run in the checkout the lock is taken for.
             | Self::Review { worktree, .. } => worktree,
             Self::Discard(_)
@@ -437,7 +453,8 @@ impl RepositoryRequest {
             | Self::PushRemote { .. }
             | Self::PushPreview { .. }
             | Self::Stashes { .. }
-            | Self::Statuses { .. } => return,
+            | Self::Statuses { .. }
+            | Self::InHistory { .. } => return,
         };
         *worktree = selected.to_path_buf();
     }
@@ -567,6 +584,13 @@ impl RepositoryReply {
         }
     }
 
+    pub fn into_in_history(self) -> Result<Option<bool>, String> {
+        match self {
+            Self::InHistory(reached) => Ok(reached),
+            _ => Err(unexpected("whether `HEAD` has a commit")),
+        }
+    }
+
     pub fn into_push_remote(self) -> Result<Option<String>, String> {
         match self {
             Self::PushRemote(remote) => Ok(remote),
@@ -693,6 +717,40 @@ mod tests {
         );
     }
 
+    /// Neither side of a push preview needs the other to know of default
+    /// branches.
+    #[test]
+    fn a_push_preview_from_before_default_branches_is_read() {
+        let reply =
+            r#"{"PushPreview":{"address":null,"branch":"Tracked","unpushed_submodules":[]}}"#;
+        let preview = serde_json::from_str::<RepositoryReply>(reply)
+            .unwrap()
+            .into_push_preview()
+            .unwrap();
+        assert_eq!(preview.default_branch, None);
+
+        let branch = ValidatedBranchName::parse("main").unwrap();
+        let asked = |default_branch| RepositoryRequest::PushPreview {
+            request: PushRequest {
+                worktree: "/srv/demo".into(),
+                branch: branch.clone(),
+                target: PushTarget::SetUpstream {
+                    remote: "origin".into(),
+                    remote_branch: branch.clone(),
+                },
+            },
+            commit: Oid::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
+            default_branch,
+        };
+        let mut json = serde_json::to_value(asked(true)).unwrap();
+        let fields = json["PushPreview"].as_object_mut().unwrap();
+        assert!(fields.remove("default_branch").is_some());
+        assert_eq!(
+            serde_json::from_value::<RepositoryRequest>(json).unwrap(),
+            asked(false)
+        );
+    }
+
     /// Every reply a device sends is read back as it was written.
     #[test]
     fn requests_and_replies_round_trip_as_json() {
@@ -759,6 +817,7 @@ mod tests {
                 address: Some("git@example.invalid:acme/shop".into()),
                 elsewhere: true,
                 branch: RemoteBranch::At(oid.clone()),
+                default_branch: Some("trunk".into()),
                 unpushed_submodules: vec!["lib".into()],
             }),
             RepositoryReply::Diff(DiffContent::Unmerged {
@@ -787,6 +846,7 @@ mod tests {
                     ..StatusSnapshot::default()
                 },
             )]),
+            RepositoryReply::InHistory(Some(true)),
         ]);
         for reply in replies {
             let json = serde_json::to_string(&reply).unwrap();
@@ -861,11 +921,19 @@ mod tests {
             },
             RepositoryRequest::DropStash {
                 worktree: "/srv/demo".into(),
-                stash,
+                stash: stash.clone(),
+            },
+            RepositoryRequest::InHistory {
+                worktree: "/srv/demo".into(),
+                commit: stash,
             },
             RepositoryRequest::Statuses {
                 worktree: "/srv/demo".into(),
                 checkouts: vec!["/srv/demo".into(), "/srv/demo-fix".into()],
+            },
+            RepositoryRequest::AddToGitignore {
+                worktree: "/srv/demo".into(),
+                path: RepoPath::from_bytes(b"out/\xff.log").unwrap(),
             },
         ]);
         for request in requests {

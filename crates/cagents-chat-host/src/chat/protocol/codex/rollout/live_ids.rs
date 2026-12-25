@@ -423,7 +423,7 @@ mod tests {
             rollout.as_bytes(),
             0,
             paginated,
-            &HashSet::new(),
+            &super::super::Stops::default(),
             Some(&mut ids),
         );
         ids.apply(rows, &mut HashSet::new())

@@ -10,6 +10,8 @@
 pub(crate) const AGENT_RUN_AFTER_COMMIT_BEFORE_START: &str = "agent_run_after_commit_before_start";
 pub(crate) const AGENT_DISPATCH_AFTER_SPAWN_BEFORE_BIND: &str =
     "agent_dispatch_after_spawn_before_bind";
+pub(crate) const AGENT_DISPATCH_AFTER_ARM_BEFORE_INPUT: &str =
+    "agent_dispatch_after_arm_before_input";
 pub(crate) const CHAT_DELIVER_AFTER_RESERVE_BEFORE_ENQUEUE: &str =
     "chat_deliver_after_reserve_before_enqueue";
 pub(crate) const CHAT_DELIVER_AFTER_SETTLE_BEFORE_REPLY: &str =
@@ -98,9 +100,10 @@ mod imp {
     const RECEIPT_FILE_ENV: &str = "CAGENTS_TORTURE_RECEIPT_FILE";
     const FIXTURE_ROOT_MARKER: &str = ".cagents-fixture-root";
 
-    const KNOWN_INSTANTS: [&str; 14] = [
+    const KNOWN_INSTANTS: [&str; 15] = [
         super::AGENT_RUN_AFTER_COMMIT_BEFORE_START,
         super::AGENT_DISPATCH_AFTER_SPAWN_BEFORE_BIND,
+        super::AGENT_DISPATCH_AFTER_ARM_BEFORE_INPUT,
         super::CHAT_DELIVER_AFTER_RESERVE_BEFORE_ENQUEUE,
         super::CHAT_DELIVER_AFTER_SETTLE_BEFORE_REPLY,
         super::APPROVAL_AFTER_PROVIDER_BEFORE_SYNC,
@@ -895,11 +898,12 @@ mod imp {
         }
 
         #[test]
-        fn known_instants_has_fourteen_unique_entries() {
-            assert_eq!(KNOWN_INSTANTS.len(), 14);
+        fn known_instants_has_fifteen_unique_entries() {
+            assert_eq!(KNOWN_INSTANTS.len(), 15);
             let unique: BTreeSet<&str> = KNOWN_INSTANTS.into_iter().collect();
-            assert_eq!(unique.len(), 14);
+            assert_eq!(unique.len(), 15);
             assert!(unique.contains(crate::terminal::ADOPT_TERMINAL_BEFORE_COMMIT));
+            assert!(unique.contains(super::super::AGENT_DISPATCH_AFTER_ARM_BEFORE_INPUT));
         }
     }
 }

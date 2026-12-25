@@ -54,6 +54,13 @@ impl Connection {
             .automation_with_visibility(self.authority.clone(), request)
     }
 
+    pub(in crate::app) fn automations_by_command(
+        &mut self,
+    ) -> Result<std::collections::BTreeMap<uuid::Uuid, Vec<String>>, crate::control::ControlError>
+    {
+        self.client.automations_by_command(self.authority.clone())
+    }
+
     pub(in crate::app) fn open_automation_pane(
         &mut self,
         agent: crate::model::AgentId,
@@ -147,7 +154,7 @@ impl Context {
         let activity = Activity::automation(&request);
         let scoped = self.is_scoped();
         self.connect(activity)?
-            .request(request)
+            .request_with_visibility(request)
             .map_err(|error| super::super::request_failure::message(error, activity, scoped))
     }
 

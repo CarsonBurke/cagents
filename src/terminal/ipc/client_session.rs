@@ -65,12 +65,7 @@ fn owner_ended() -> io::Error {
     )
 }
 
-fn connect_with_deadline(
-    path: &Path,
-    deadline: Instant,
-    cancelled: impl Fn() -> bool,
-    owner_is_known: bool,
-) -> io::Result<UnixStream> {
+fn try_connect_nonblocking(path: &Path) -> io::Result<UnixStream> {
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     address.sun_family = libc::AF_UNIX as _;
     let bytes = path.as_os_str().as_encoded_bytes();
@@ -83,6 +78,37 @@ fn connect_with_deadline(
     for (target, byte) in address.sun_path.iter_mut().zip(bytes) {
         *target = *byte as _;
     }
+    let stream = UnixStream::from(crate::descriptor::unix_socket(libc::SOCK_STREAM, true)?);
+    let fd = stream.as_raw_fd();
+    // SAFETY: address is initialized with its valid length and the
+    // descriptor belongs exclusively to this connection attempt.
+    let result = unsafe {
+        libc::connect(
+            fd,
+            (&address as *const libc::sockaddr_un).cast(),
+            (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as _,
+        )
+    };
+    if result == 0 {
+        stream.set_nonblocking(false)?;
+        return Ok(stream);
+    }
+    Err(io::Error::last_os_error())
+}
+
+fn connect_with_deadline(
+    path: &Path,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+    owner_is_known: bool,
+) -> io::Result<UnixStream> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid daemon Unix socket path",
+        ));
+    }
     let refusing_since = Instant::now();
     let mut delay = Duration::from_millis(1);
     loop {
@@ -93,34 +119,23 @@ fn connect_with_deadline(
             ));
         }
         remaining(deadline, "daemon socket connection deadline elapsed")?;
-        let stream = UnixStream::from(crate::descriptor::unix_socket(libc::SOCK_STREAM, true)?);
-        let fd = stream.as_raw_fd();
-        // SAFETY: address is initialized with its valid length and the
-        // descriptor belongs exclusively to this connection attempt.
-        let result = unsafe {
-            libc::connect(
-                fd,
-                (&address as *const libc::sockaddr_un).cast(),
-                (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as _,
-            )
-        };
-        if result == 0 {
-            stream.set_nonblocking(false)?;
-            return Ok(stream);
+        match crate::descriptor::with_socket_address(path, try_connect_nonblocking) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                let refused_by_owner =
+                    owner_is_known && error.kind() == io::ErrorKind::ConnectionRefused;
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) && !refused_by_owner
+                    && !crate::descriptor::retry_refusal(&error, refusing_since)
+                {
+                    return Err(error);
+                }
+            }
         }
-        let error = io::Error::last_os_error();
-        let refused_by_owner = owner_is_known && error.kind() == io::ErrorKind::ConnectionRefused;
-        if !matches!(
-            error.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-        ) && !refused_by_owner
-            && !crate::descriptor::retry_refusal(&error, refusing_since)
-        {
-            return Err(error);
-        }
-        // EAGAIN has not queued a connection. Close this attempt before
-        // retrying, preserving bounded descriptor use and the selected endpoint.
-        drop(stream);
+        // EAGAIN has not queued a connection. Retry after a short backoff,
+        // preserving bounded descriptor use and the selected endpoint.
         thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
         delay = (delay * 2).min(Duration::from_millis(20));
     }

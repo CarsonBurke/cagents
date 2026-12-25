@@ -797,7 +797,7 @@ impl Codex {
             return;
         }
         step.events.push(Event::Error {
-            message: format!("The permission mode wasn't changed. {why}"),
+            message: crate::chat::failure::permission::mode_not_changed(why),
             fatal: false,
         });
     }

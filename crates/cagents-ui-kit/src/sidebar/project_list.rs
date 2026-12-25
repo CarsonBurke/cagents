@@ -216,7 +216,6 @@ impl SidebarProjectsProps {
             primary: false,
             known_pull_request: false,
             unborn: false,
-            default_remote: None,
             steward: self.steward_queue,
         }
     }
@@ -5408,7 +5407,6 @@ pub(super) fn worktree_view(
                 primary,
                 known_pull_request: worktree.pull_request().is_some(),
                 unborn: worktree.unborn,
-                default_remote: project.default_remote.as_deref(),
                 ..menus
             },
             selection_count,

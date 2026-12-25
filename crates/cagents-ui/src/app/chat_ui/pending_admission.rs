@@ -452,6 +452,7 @@ impl Runtime {
             .map(Attachment::label)
             .chain(self.attachment_inserts.left_unsent_labels())
             .collect::<Vec<_>>();
+        let unsent = !text.trim().is_empty() || !attached.is_empty();
         let mut children = Vec::new();
         // What was just tried here, answered where the composer will be read
         // once the pane is open, and so ahead of what the pane says of itself.
@@ -459,7 +460,7 @@ impl Runtime {
         // Why the pane waits leads: an update restore the daemon is still
         // running or holds, when that is the reason, above the draft it kept.
         if let PendingPane::Waiting { held, retry } = pending {
-            let (title, explanation) = self.update_wait.admission(held);
+            let (title, explanation) = self.update_wait.admission(held, unsent);
             if let Some(title) = title {
                 children.push(design::title(title).into());
             }
@@ -545,7 +546,7 @@ impl Runtime {
         }
         // An empty saved draft would only look like something to copy, where
         // the pane may have nothing unsent.
-        if (!fenced && unconfirmed.is_empty()) || !text.is_empty() || !attached.is_empty() {
+        if unsent {
             children.extend(kept_words(
                 "Saved draft",
                 "Copy saved draft",
@@ -605,6 +606,7 @@ impl Cagents {
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: Some((scope, proof.clone())),
+                behind: None,
             })),
         );
         let sender = self.chat_ui.sender.clone();
@@ -1235,6 +1237,7 @@ impl Cagents {
         self.chat_awaiting_admission(card)
             && !self.is_retained_chat_copy(card)
             && !self.shared_views.quarantined.contains(&card)
+            && !self.shared_views.closed.contains(&card)
             && self.card_state(card).is_some_and(|state| {
                 let CardKind::Chat(held) = &state.kind else {
                     return false;
@@ -1244,6 +1247,7 @@ impl Cagents {
                         .workspace_model
                         .views
                         .iter()
+                        .filter(|view| !view.retired.contains(&card))
                         .flat_map(|view| &view.panes)
                         .any(|pane| {
                             pane.id == card

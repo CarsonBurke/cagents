@@ -656,14 +656,18 @@ impl Runtime {
     }
 
     /// Adds or takes off quoted lines, as `change` does, as one undoable
-    /// step. Answers whether it did.
+    /// step. Answers whether it did, or they already were as it would have them.
     pub(super) fn change_quotes(
         &mut self,
         change: impl FnOnce(&mut quotes::Composer) -> bool,
     ) -> bool {
+        let held = self.composer.quotes().len();
         let before = self.composer.quotes().into();
         if !change(&mut self.composer) {
             return false;
+        }
+        if self.composer.quotes().len() == held {
+            return true;
         }
         self.composer_undo.record_effect(
             draft_images::Beside::Quotes {
@@ -1294,6 +1298,26 @@ impl Runtime {
             .find_map(|error| Self::access_failure_kind(provider, error))
     }
 
+    /// Whether this conversation's provider can recover `kind` on its own
+    /// (live sign-in recovery or usage / account-switch resume), so the queue
+    /// can promise automatic resumption rather than waiting for the reader.
+    pub(in crate::app::chat_ui) fn access_wait_recovers_automatically(
+        &self,
+        kind: chat::failure::FailureKind,
+    ) -> bool {
+        match kind {
+            chat::failure::FailureKind::Authentication => matches!(
+                self.session.launch.provider,
+                Provider::Claude | Provider::Codex | Provider::Antigravity
+            ),
+            chat::failure::FailureKind::NoAllowance => matches!(
+                self.session.launch.provider,
+                Provider::Claude | Provider::Codex
+            ),
+            _ => false,
+        }
+    }
+
     /// Holds `text` for the turn after the running one, as a message written
     /// in the composer and queued would be.
     #[cfg(test)]
@@ -1898,9 +1922,12 @@ impl Runtime {
                 self.commands.sending_draft(true),
                 Some((_, SentAfter::Different))
             )
-        } else if self.may_have_arrived() {
-            matches!(&self.draft_echo, Some((_, DraftEcho::Latest)))
+        } else if self.draft_may_have_arrived() {
+            self.history.set_aside().is_empty()
+                && matches!(&self.draft_echo, Some((_, DraftEcho::Latest)))
                 && self.begins_with_maybe_sent()
+        } else if self.set_aside_may_have_arrived() {
+            false
         } else {
             return None;
         };
@@ -1919,7 +1946,7 @@ impl Runtime {
         let (revision, DraftEcho::Repeat(delivery)) = self.draft_echo.as_ref()? else {
             return None;
         };
-        ((*revision == self.revision || self.may_have_arrived())
+        ((*revision == self.revision || self.draft_may_have_arrived())
             && attachments.is_empty()
             && !self.attachment_inserts.has_jobs()
             && delivery.matches_session(&self.session)
@@ -1937,7 +1964,7 @@ impl Runtime {
         let Some((revision, mut echo)) = self.draft_echo.take() else {
             return;
         };
-        let in_doubt = !matches!(echo, DraftEcho::First) && self.may_have_arrived();
+        let in_doubt = !matches!(echo, DraftEcho::First) && self.draft_may_have_arrived();
         if revision != self.revision && !in_doubt {
             // The original composer has changed.
             return;
@@ -2079,12 +2106,12 @@ impl Runtime {
                     .iter()
                     .map(|(text, attachments)| (text.as_str(), attachments.as_slice())),
             )
-            .chain(
-                self.history
-                    .set_aside()
-                    .iter()
-                    .map(|draft| (draft.text.as_str(), draft.attachments.as_slice())),
-            );
+            .chain(self.history.set_aside().iter().map(|draft| {
+                (
+                    draft.prompt.text.as_str(),
+                    draft.prompt.attachments.as_slice(),
+                )
+            }));
         let draft = self.unsent_text();
         let mut text = String::new();
         let mut attachments: Vec<Attachment> = Vec::new();
@@ -2177,6 +2204,7 @@ impl Runtime {
             // the old target, and would not find this runtime.
             self.restored_wait = None;
             self.commands.retarget();
+            self.find_navigation.retarget();
             self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
@@ -2355,6 +2383,7 @@ impl Runtime {
             branch_picker: false,
             sending_now: None,
             schedule_stops: Vec::new(),
+            task_stops: view::TaskStops::default(),
             stopped_turn: None,
             schedule_shown: None,
             changes: changes::State::default(),
@@ -2484,6 +2513,7 @@ impl Runtime {
             close_refusal: None,
             resume_failed: false,
             idle_resume: None,
+            stop_on_return: false,
             terminal_handoff_stopped: false,
             start_blocked: None,
             update_wait: UpdateWait::default(),
@@ -3130,6 +3160,16 @@ impl Runtime {
             && !self.closed_elsewhere
             && !self.disconnected
             && (!self.provider_stopped() || self.can_send_after_idle_resume())
+            && self.queued.is_none()
+    }
+
+    /// Whether the turn can be stopped now: whenever the composer is live,
+    /// and while the pane reconnects quietly after a brief disconnect.
+    pub(in crate::app::chat_ui) fn stop_available(&self, transitioning: bool) -> bool {
+        !transitioning
+            && !self.closed_elsewhere
+            && (!self.disconnected || self.reconnects_quietly())
+            && !self.provider_stopped()
             && self.queued.is_none()
     }
 

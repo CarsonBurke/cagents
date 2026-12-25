@@ -260,6 +260,7 @@ impl Actor {
         self.output_read = false;
         self.write_started = None;
         self.started = Instant::now();
+        let policy = ProviderPolicy::of(self.adapter.as_ref(), spec);
         let child = spawn_provider(spec, &self.stop, wake, self.adapter.needs_private_temp())?
             .ok_or("Provider process unavailable")?;
         let process = crate::daemon::holder_registry::Process::read(child.child.id() as i32)
@@ -271,8 +272,17 @@ impl Actor {
         *self
             .provider_policy
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = ProviderPolicy::of(self.adapter.as_ref());
+            .unwrap_or_else(|p| p.into_inner()) = policy;
         Ok(initial)
+    }
+
+    /// Whether the turn a close interrupted has ended, so that what runs is one
+    /// the provider began by itself since. Interrupting that too would only
+    /// have it begin the next, and it ends with the provider's process. A
+    /// server shared with others keeps running, so there it is still waited for.
+    pub(super) fn only_a_later_turn_runs(&self) -> bool {
+        (self.child.is_some() || self.native_holder.is_some())
+            && self.adapter.interrupted_turn_ended()
     }
 
     pub(super) fn run(&mut self, initial: Step) -> Result<(), String> {
@@ -325,13 +335,18 @@ impl Actor {
                 if closing.is_none() {
                     closing = Some(Instant::now());
                 }
+                if let Some(step) = self.adapter.leave_stopped_prompt() {
+                    self.provider_step(step)?;
+                }
                 // A provider that holds only a courier message, for a turn
                 // it has yet to start, is closed as it is: no turn to stop.
                 let courier_only = self.adapter.busy_only_for_courier();
                 let busy = self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
                 // One read can bring the end of the interrupted turn together
-                // with the start of another, which needs its own interrupt.
-                let unstopped = !interrupt_sent || self.adapter.unstopped_turn_runs();
+                // with the start of another, which needs its own interrupt
+                // unless it ends with the process.
+                let unstopped = !interrupt_sent
+                    || self.adapter.unstopped_turn_runs() && !self.only_a_later_turn_runs();
                 if busy && !courier_only && unstopped && self.pending.is_empty() {
                     match self.adapter.interrupt_for_close() {
                         Ok(step) => {
@@ -350,7 +365,9 @@ impl Actor {
                 // Keep draining while a settled turn's outcome is pending,
                 // so a matching reply still has a chance to confirm Stop.
                 let settled = self.pending.is_empty()
-                    && (courier_only || !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy);
+                    && (courier_only
+                        || !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy
+                        || interrupt_sent && self.only_a_later_turn_runs());
                 if settled && !self.adapter.outcome_pending() {
                     return Ok(());
                 }
@@ -484,6 +501,7 @@ impl Actor {
             // outcome, even if it takes another pass to reach it.
             if !frames_ready {
                 let now = Instant::now();
+                self.expire_task_stops(now);
                 while let Some(step) = self.adapter.expire_outcome(now) {
                     self.provider_step(step)?;
                 }
@@ -505,9 +523,25 @@ impl Actor {
                     .as_mut()
                     .and_then(login_probe::Probe::completed)
             {
-                #[cfg(test)]
-                let recovered = matches!(event, Event::LoginRecovered { .. });
+                let recovered = matches!(
+                    &event,
+                    Event::LoginRecovered { failure }
+                        if self.login_recovery.as_ref() == Some(failure)
+                            && self
+                                .state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .error
+                                .as_ref()
+                                == Some(failure)
+                );
                 self.apply(event);
+                if recovered && stdin_closed.is_none() {
+                    self.adapter.login_recovered();
+                    if self.adapter.queued_turn_pending() {
+                        self.stage_queued_turn()?;
+                    }
+                }
                 #[cfg(test)]
                 (self.notify)(Update::LoginVerificationFinished { recovered });
             }
@@ -687,6 +721,7 @@ impl Actor {
             let deadline = [
                 self.adapter.outcome_deadline(),
                 self.adapter.observation_deadline(),
+                self.task_stop_deadline(),
             ]
             .into_iter()
             .flatten()
@@ -930,6 +965,19 @@ impl Actor {
             write.on_flush.clear();
         }
     }
+
+    pub(super) fn expire_task_stops(&mut self, now: Instant) {
+        for (_, _, reply) in self
+            .task_stops
+            .extract_if(.., |(_, until, _)| *until <= now)
+        {
+            let _ = reply.send(Err(unacknowledged_command()));
+        }
+    }
+
+    pub(super) fn task_stop_deadline(&self) -> Option<Instant> {
+        self.task_stops.iter().map(|(_, until, _)| *until).min()
+    }
     /// The provider read input or wrote more than text, so it may be about
     /// to start a command: move it to a leaf of its own soon.
     pub(super) fn poke_scope(&self) {
@@ -1113,6 +1161,7 @@ impl Actor {
         }
         state.requests.clear();
         state.request_readings.clear();
+        state.request_asked_at.clear();
         state.generation = state.generation.saturating_add(1);
         self.dirty = true;
         self.resident_dirty = true;
@@ -1511,6 +1560,25 @@ impl Actor {
                     }
                     continue;
                 }
+                ActorCommand::StopTask(item) => {
+                    // Whoever asked hears how it went. Nothing of it touches
+                    // the turn, and a refusal leaves the conversation as is.
+                    match self.adapter.stop_task(&item) {
+                        Ok(step) => {
+                            if let Some(PromptAcknowledgement::Pending(request)) =
+                                &step.prompt_acknowledgement
+                            {
+                                let until = Instant::now() + COMMAND_ACKNOWLEDGEMENT;
+                                self.task_stops.push((request.clone(), until, reply));
+                            }
+                            self.step(step)?;
+                        }
+                        Err(error) => {
+                            let _ = refuse(error);
+                        }
+                    }
+                    continue;
+                }
                 interrupt @ (ActorCommand::Interrupt { .. }
                 | ActorCommand::InterruptTurn { .. }) => {
                     let including_subagents = match interrupt {
@@ -1571,6 +1639,12 @@ impl Actor {
                     let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     let _ = readiness.send(self.update_readiness(&state));
                     let _ = reply.send(Ok(()));
+                    continue;
+                }
+                ActorCommand::GoalStayedBehind(goal) => {
+                    let step = self.adapter.goal_stayed_behind(goal);
+                    let _ = reply.send(Ok(()));
+                    self.step(step)?;
                     continue;
                 }
                 ActorCommand::ModeWait(wait) => {
@@ -1883,6 +1957,10 @@ impl Actor {
                         tracing::debug!(%message, "the provider refused a courier steer");
                     } else if scheduled_run {
                         tracing::debug!(%message, "the provider refused a scheduled run");
+                    } else if message == crate::chat::failure::delivery::TURN_BEGAN {
+                        // Whoever sent it is told, and may hold it for the next
+                        // turn; the one under way has not failed.
+                        tracing::debug!("a message met a turn that had just begun");
                     } else if !side_question && login_recovery.is_none() {
                         self.apply(Event::Error {
                             message: message.clone(),
@@ -1921,6 +1999,8 @@ impl Actor {
             Ok(IdleCloseOutcome::Unready)
         } else if readiness != UpdateReadiness::Idle {
             decline(idle_close_refusal(readiness, &state))
+        } else if self.adapter.next_turn_due() {
+            Ok(IdleCloseOutcome::Unready)
         } else if retirement
             && (!self.adapter.can_reopen_after_idle_retirement()
                 || self
@@ -2966,22 +3046,30 @@ impl Actor {
             .prompt_acknowledgement
             .map_or_else(Vec::new, PromptAcknowledgement::settled)
         {
+            let result = result.map_err(|reason| {
+                // The adapter may be unable to tell what became of it.
+                if crate::chat::failure::DeliveryOutcome::parse(&reason)
+                    .is_some_and(|outcome| outcome.unknown)
+                {
+                    Rejection::Unacknowledged(reason)
+                } else {
+                    Rejection::Refused(reason)
+                }
+            });
             if let Some(index) = self
                 .prompt_replies
                 .iter()
                 .position(|(pending, _)| *pending == request)
                 && let Some((_, reply)) = self.prompt_replies.remove(index)
             {
-                let _ = reply.send(result.map_err(|reason| {
-                    // The adapter may be unable to tell what became of it.
-                    if crate::chat::failure::DeliveryOutcome::parse(&reason)
-                        .is_some_and(|outcome| outcome.unknown)
-                    {
-                        Rejection::Unacknowledged(reason)
-                    } else {
-                        Rejection::Refused(reason)
-                    }
-                }));
+                let _ = reply.send(result);
+            } else if let Some(index) = self
+                .task_stops
+                .iter()
+                .position(|(pending, ..)| *pending == request)
+            {
+                let (_, _, reply) = self.task_stops.swap_remove(index);
+                let _ = reply.send(result);
             }
         }
         if self.first_model_reply.is_some()
@@ -3162,6 +3250,7 @@ impl Actor {
             .map(|store| store.lock().unwrap_or_else(|p| p.into_inner()));
         let shared_state = self.state.clone();
         let mut state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
+        let count_stands = self.retained <= STATE_LIMIT && lengthens_child_item(&state, &event);
         let name_changed = self.project_resident_event(&mut state, event, preview_observed);
         if let Some(store) = &mut diagnostic_store {
             if reset {
@@ -3179,7 +3268,11 @@ impl Actor {
             state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
             store.diagnostics.publish(&mut state);
         }
-        let error_changed = self.account_projection(&mut state);
+        let error_changed = if count_stands {
+            self.publish_projection(&mut state)
+        } else {
+            self.account_projection(&mut state)
+        };
         drop(state);
         drop(diagnostic_store);
         self.notify_projection(name_changed, error_changed);
@@ -3217,7 +3310,8 @@ impl Actor {
                 };
                 // Made from the whole request, before what is too large for
                 // it goes, so any difference makes another id.
-                let (shown, replaced) = self.request_ids.bind(request);
+                let (shown, replaced, asked_at_ms) =
+                    self.request_ids.bind(request, crate::chat::now_ms());
                 request.id = shown;
                 if let Some(replaced) = replaced
                     && let Some(old) = state.requests.iter_mut().find(|old| old.id == replaced)
@@ -3229,6 +3323,11 @@ impl Actor {
                 // size.
                 self.change_files.carry(request, &state.requests);
                 state.request_readings.insert(request.id.clone(), reading);
+                if let Some(asked_at_ms) = asked_at_ms {
+                    state
+                        .request_asked_at
+                        .insert(request.id.clone(), asked_at_ms);
+                }
             }
             Event::RequestResolved { id } => match self.request_ids.resolve(id) {
                 Some(shown) => *id = shown,
@@ -3285,6 +3384,12 @@ impl Actor {
                 .request_readings
                 .retain(|id, _| requests.iter().any(|request| &request.id == id));
         }
+        if !state.request_asked_at.is_empty() {
+            let requests = &state.requests;
+            state
+                .request_asked_at
+                .retain(|id, _| requests.iter().any(|request| &request.id == id));
+        }
         name_changed
     }
 
@@ -3299,6 +3404,12 @@ impl Actor {
             );
             self.retained = trimmed;
         }
+        self.publish_projection(state)
+    }
+
+    /// The rest of [`Self::account_projection`], for a change that leaves what
+    /// it counts as it was.
+    fn publish_projection(&mut self, state: &mut Snapshot) -> bool {
         let error_changed = self.published_error != state.error;
         if error_changed {
             self.published_error.clone_from(&state.error);
@@ -3544,6 +3655,24 @@ impl Actor {
 /// little more, and leaves room for what follows.
 const TRIMMED_STATE: usize = STATE_LIMIT - 64 * 1024;
 
+/// Whether `event` only adds text to an item a listed subagent already has,
+/// as nearly every event of a working subagent does. [`presentation_bytes`]
+/// leaves items out, so beyond the digits of a length its count can't grow,
+/// and counting means writing out everything else the chat keeps. One that
+/// lists a subagent or an item is counted.
+fn lengthens_child_item(state: &Snapshot, event: &Event) -> bool {
+    let (Event::SubagentTextDelta { id, item_id, .. }
+    | Event::SubagentOutputDelta { id, item_id, .. }) = event
+    else {
+        return false;
+    };
+    state
+        .subagents
+        .iter()
+        .find(|agent| agent.id == *id)
+        .is_some_and(|agent| agent.items.iter().any(|item| item.id == *item_id))
+}
+
 /// How much a chat keeps in memory besides its transcript, which is on disk.
 fn presentation_bytes(state: &mut Snapshot) -> usize {
     let items = std::mem::take(&mut state.items);
@@ -3597,7 +3726,67 @@ fn trim_presentation(state: &mut Snapshot, excess: usize) -> bool {
 #[cfg(test)]
 mod trim_tests {
     use super::*;
-    use crate::chat::{PermissionDenial, QueuedMessage};
+    use crate::chat::{
+        Item, ItemContent, PermissionDenial, Phase, QueuedMessage, Role, ToolStatus,
+    };
+
+    #[test]
+    fn a_subagents_text_is_not_counted_again_only_where_the_count_stays() {
+        let item = |id: &str, content| Event::SubagentItem {
+            id: "child".into(),
+            item: Item {
+                id: id.into(),
+                role: Role::Assistant,
+                content,
+                started_at: None,
+                at: None,
+            },
+        };
+        let text = |child: &str, id: &str, bytes: usize| Event::SubagentTextDelta {
+            id: child.into(),
+            item_id: id.into(),
+            role: Role::Assistant,
+            thinking: false,
+            delta: "x".repeat(bytes),
+        };
+        let mut state = Snapshot::default();
+        let mut apply = |event: Event| {
+            let before = presentation_bytes(&mut state);
+            let skipped = lengthens_child_item(&state, &event);
+            apply_event(&mut state, &mut BTreeMap::new(), event);
+            let after = presentation_bytes(&mut state);
+            (skipped, after.saturating_sub(before))
+        };
+        // What it lists is counted.
+        let (skipped, grown) = apply(text("child", "streamed", 10));
+        assert!(!skipped && grown > 0, "a subagent: {grown}");
+        let (skipped, grown) = apply(text("child", "next", 10));
+        assert!(!skipped && grown > 0, "an item: {grown}");
+        let whole = ItemContent::Text {
+            text: "x".into(),
+            thinking: false,
+            phase: Phase::Final,
+        };
+        assert!(!apply(item("whole", whole)).0);
+        let tool = ItemContent::Tool {
+            name: "Bash".into(),
+            input: String::new(),
+            output: String::new(),
+            status: ToolStatus::Running,
+        };
+        assert!(!apply(item("tool", tool)).0);
+
+        assert_eq!(apply(text("child", "streamed", 10_000)), (true, 0));
+        let output = Event::SubagentOutputDelta {
+            id: "child".into(),
+            item_id: "tool".into(),
+            offset: 0,
+            delta: "x".repeat(10_000),
+        };
+        assert_eq!(apply(output), (true, 0));
+        // An item it has whole also says how long it is: 1, then 10001.
+        assert_eq!(apply(text("child", "whole", 10_000)), (true, 4));
+    }
 
     #[test]
     fn a_chat_with_many_refused_calls_and_queued_messages_stays_within_its_limit() {

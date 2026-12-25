@@ -248,6 +248,10 @@ pub struct Standing {
     /// expected any more.
     #[serde(default)]
     pub without_checks: bool,
+    /// The checks that didn't pass, with their results and links, where this
+    /// was read. Another program is told only their names, in `against`.
+    #[serde(skip)]
+    pub failed: Vec<PullRequestCheck>,
 }
 
 /// The fragments [`Standing::read`] needs: `MergesWith` on the repository, and
@@ -299,7 +303,7 @@ impl Standing {
             .collect();
         let checks = unpassed(pull_request);
         let checks_unread = checks.is_none();
-        let checks = checks.unwrap_or_default();
+        let (checks, failed) = checks.unwrap_or_default();
         let lists_none = pull_request
             .pointer("/commits/nodes/0/commit/statusCheckRollup")
             .is_some_and(serde_json::Value::is_null);
@@ -346,32 +350,37 @@ impl Standing {
             against,
             held,
             without_checks: lists_none && !may_start && status != "UNSTABLE",
+            failed,
         })
     }
 }
 
 /// The checks of a pull request's head that haven't passed, each by its last
-/// run for each event. One GitHub's own verdict passes over, such as an earlier
+/// run for each event, as they stand against merging, and the failed runs as
+/// GitHub has them. One GitHub's own verdict passes over, such as an earlier
 /// run of a check since repeated, doesn't count. `None` when the answer lacks
 /// the checks or their verdict, which is not the same as having none.
-fn unpassed(pull_request: &serde_json::Value) -> Option<Vec<Against>> {
+fn unpassed(pull_request: &serde_json::Value) -> Option<(Vec<Against>, Vec<PullRequestCheck>)> {
     if pull_request
         .pointer("/commits/nodes/0/commit/statusCheckRollup")?
         .is_null()
     {
-        return Some(Vec::new());
+        return Some(Default::default());
     }
     let mut row = pull_request.clone();
     authored::list_checks(&mut row);
     if row["statusCheckState"].as_str()? == "SUCCESS" {
-        return Some(Vec::new());
+        return Some(Default::default());
     }
     let listed = row["statusCheckRollup"].as_array().map_or(0, Vec::len);
     let unlisted = row["statusCheckCount"]
         .as_u64()
         .unwrap_or_default()
         .saturating_sub(u64::try_from(listed).unwrap_or(u64::MAX));
-    let link = Url::parse("https://github.com").expect("an address");
+    let link = row["url"]
+        .as_str()
+        .and_then(|url| Url::parse(url).ok())
+        .unwrap_or_else(|| Url::parse("https://github.com").expect("an address"));
     let checks = decode_value::<Vec<PullRequestCheckRollup>>(&row["statusCheckRollup"])
         .unwrap_or_default()
         .iter()
@@ -381,9 +390,14 @@ fn unpassed(pull_request: &serde_json::Value) -> Option<Vec<Against>> {
     let last =
         PullRequestCheck::newest_runs(without_replaced(checks), |check| check.started_at.clone());
     let mut against: Vec<Against> = Vec::new();
+    let mut failed = Vec::new();
     for check in last {
         let unpassed = match check.work_state() {
-            Some(CheckState::Failed | CheckState::Cancelled) => Against::FailedCheck(check.name),
+            Some(CheckState::Failed | CheckState::Cancelled) => {
+                let name = check.name.clone();
+                failed.push(check);
+                Against::FailedCheck(name)
+            }
             Some(CheckState::Pending) => Against::RunningCheck(check.name),
             _ => continue,
         };
@@ -398,7 +412,7 @@ fn unpassed(pull_request: &serde_json::Value) -> Option<Vec<Against>> {
     } else if against.is_empty() && !passed_when_run_again(pull_request) {
         against.push(Against::Checks);
     }
-    Some(against)
+    Some((against, failed))
 }
 
 /// Whether GitHub calls the checks failed only over cancelled ones that later

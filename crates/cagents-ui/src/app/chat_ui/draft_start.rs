@@ -1650,6 +1650,7 @@ impl Cagents {
             runtime.snapshot.selected_model.clone(),
             runtime.snapshot.reasoning.clone(),
         );
+        runtime.finish_history_walk_after_send(&attachments);
         runtime.queued = Some(Queued {
             automatic_account: pending.automatic_account,
             prompt: prompt::LocalPrompt::new(pending.text, attachments),
@@ -1671,7 +1672,6 @@ impl Cagents {
             rechecking: false,
             admission: None,
         });
-        runtime.replace_edited_draft(text_editor::Content::new());
         runtime.error = None;
         runtime.view_refused = None;
         runtime.close_start_pickers();
@@ -1933,7 +1933,7 @@ impl Cagents {
         // A message to resume stopped work, held while its conversation
         // reopened, may find it reopened stopped: saved history read without
         // a provider, say. It then takes the pane's way back first. While
-        // nothing can bring one back yet (its history still loading, say),
+        // nothing can bring one back yet (its folder still missing, say),
         // it waits for the change that can, as the message does.
         if !self.chat_start_pending(target.card)
             && self.chat_ui.resuming_on_attach.contains_key(&target.card)

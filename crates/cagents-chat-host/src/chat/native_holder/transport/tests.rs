@@ -252,6 +252,11 @@ fn legacy_adopt_json_keeps_exact_source_and_proof_without_claiming_a_new_role() 
 
 use super::*;
 
+/// Starts a server for a conversation that its project holds to nothing.
+fn spawn(spec: ProcessSpec, source: Session) -> Result<Holder, String> {
+    super::spawn(spec, source, ProjectLimits::Nothing)
+}
+
 #[cfg(target_os = "linux")] // Beneath a private subreaper, which only Linux has.
 #[test]
 fn idle_control_and_orphan_listener_reap_tools_without_reaping_or_killing_provider() {
@@ -1167,7 +1172,13 @@ fn original_directory_pin_survives_native_adoption_and_path_replacement() {
         Some("Native holder has inconsistent ownership evidence"),
         "a source without the issued listener must still fail before provider creation"
     );
-    let mut holder = spawn(spec, source.clone()).unwrap();
+    // What the project holds the conversation to goes with its server as well.
+    let limits = ProjectLimits::of(Some(&crate::project_trust::CodexTrust {
+        limits: BTreeMap::from([("sandbox", "read-only")]),
+        ..Default::default()
+    }));
+    assert!(matches!(limits, ProjectLimits::Kept(_)));
+    let mut holder = super::spawn(spec, source.clone(), limits.clone()).unwrap();
     let record = holder.identity.record.clone();
     let deadline = Instant::now() + TIMEOUT;
     while std::fs::read_to_string(cwd.join("observed"))
@@ -1178,7 +1189,12 @@ fn original_directory_pin_survives_native_adoption_and_path_replacement() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(5));
     }
-    std::fs::rename(&cwd, root.path().join("moved")).unwrap();
+    let moved = root.path().join("moved");
+    #[cfg(target_os = "macos")]
+    std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o311)).unwrap();
+    std::fs::rename(&cwd, &moved).unwrap();
+    #[cfg(target_os = "macos")]
+    std::fs::set_permissions(&moved, std::fs::Permissions::from_mode(0o111)).unwrap();
     std::fs::create_dir(&cwd).unwrap();
     std::fs::write(cwd.join("marker"), "replacement").unwrap();
     // Missing additive capability fields decode as unsupported for old peers.
@@ -1221,7 +1237,8 @@ fn original_directory_pin_survives_native_adoption_and_path_replacement() {
         }
     }
     let _cleanup = Cleanup(detached);
-    let (mut adopted, _) = adopt(&record, &source, &proof).unwrap();
+    let (mut adopted, recovery) = adopt(&record, &source, &proof).unwrap();
+    assert_eq!(recovery.project_limits, limits);
     let (identity, pin) = adopted.pinned_launch_directory().unwrap();
     assert_eq!(identity, expected);
     #[cfg(target_os = "linux")]

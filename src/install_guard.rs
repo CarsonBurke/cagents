@@ -152,6 +152,7 @@ pub fn sanitize_child_environment(command: &mut Command) {
         crate::update::recovery::CENSUS_ENV,
         crate::update::recovery::OUTCOME_ENV,
         OWNER_CLI_ENV,
+        crate::install::REPLACED_CURRENT_ENV,
         "CAGENTS_ARCHIVE",
         "CAGENTS_CHECKSUMS",
         "CAGENTS_REPOSITORY",
@@ -1207,6 +1208,18 @@ pub(crate) fn has_staged_owner_marker(version_root: &Path) -> bool {
     !matches!(read_staged_owner(version_root), Ok(None))
 }
 
+/// Removes the deferred-owner routing marker once `version_root` itself is
+/// selected and serving. Leaving it behind makes [`staged_owner_bin`] reject
+/// CLI calls during a later update's trial minute while `current` still names
+/// this tree, and keeps [`waits_for_older_windows`] true.
+pub fn retire_staged_owner(version_root: &Path) -> io::Result<()> {
+    match std::fs::remove_file(version_root.join(STAGED_OWNER)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether the version in `version_root` was staged while windows of another
 /// one were open that it can't share a daemon with. Those start their own
 /// until they close. A marker that can't be read counts as one that says so.
@@ -1920,6 +1933,29 @@ IFS= read -r released <&3
             crate::update::locate(&bin.join("cagents")),
             Err(crate::update::UpdateError::UnsupportedInstallation)
         ));
+    }
+
+    #[test]
+    fn retiring_a_staged_owner_clears_waiting_for_older_windows() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let version = root.path().join("versions/0.2.20");
+        std::fs::create_dir_all(&version).unwrap();
+        let marker = version.join(STAGED_OWNER);
+        std::fs::write(
+            &marker,
+            r#"{"version":1,"owner_version":"0.2.19","daemon_compatible":false,"candidate_protocol":332}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(waits_for_older_windows(&version));
+        retire_staged_owner(&version).unwrap();
+        assert!(!marker.exists());
+        assert!(!waits_for_older_windows(&version));
+        // Idempotent once the marker is gone.
+        retire_staged_owner(&version).unwrap();
     }
 
     #[cfg(target_os = "linux")]

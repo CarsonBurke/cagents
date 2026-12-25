@@ -236,6 +236,9 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
+        Message::SettingsFontPicker(action) => {
+            !matches!(action, cagents_ui_settings::FontPickerAction::Close)
+        }
         // A dialog that opens during a drag still lets it end.
         Message::ContextInspector(action) => {
             *action != crate::inspector::InspectorAction::ResizeFinished
@@ -437,6 +440,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::TrustProject { .. }
                 | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
                 | Message::SettingsDraftChanged { .. }
+                | Message::SettingsFontPicker(_)
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings
                 | Message::CancelResetSettings
@@ -538,6 +542,10 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::OpenPullRequest { .. }
                     | SidebarAction::BrowsePullRequests { .. }
                     | SidebarAction::NewWorktree { .. }
+                    | SidebarAction::CommitCommand {
+                        command: sidebar::CommitCommand::NewWorktree,
+                        ..
+                    }
                     | SidebarAction::NewChannel { .. }
                     | SidebarAction::OpenChannel { .. }
                     | SidebarAction::OpenCard { .. }
@@ -565,6 +573,26 @@ pub(super) fn command_answers_save_refusal(message: &Message) -> bool {
             | Message::PaneWidgetFocused(_)
             | Message::FocusAdjacent(_)
             | Message::Viewport { .. }
+    )
+}
+
+/// Whether a message is the person going to another pane. A save holds that
+/// off too briefly to notice, but a change to many files may not.
+///
+/// The editor writing them reports presses in itself too, as `focused`.
+pub(super) fn moves_focus(message: &Message, focused: Option<CardId>) -> bool {
+    matches!(
+        message,
+        Message::FocusCard(_)
+            | Message::ShowBeside { .. }
+            | Message::PaneWidgetFocused(_)
+            | Message::FocusAdjacent(_)
+    ) || matches!(
+        message,
+        Message::Viewport {
+            event: WorkspaceViewportEvent::PointerFocused { card, .. },
+            ..
+        } if Some(*card) != focused
     )
 }
 

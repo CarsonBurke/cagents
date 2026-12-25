@@ -691,7 +691,8 @@ impl Spawned {
             environment: Default::default(),
             unset_environment: Default::default(),
         };
-        let holder = chat::native_holder::spawn(spec, source.clone()).unwrap();
+        let nothing = chat::native_holder::ProjectLimits::Nothing;
+        let holder = chat::native_holder::spawn(spec, source.clone(), nothing).unwrap();
         Self {
             holder: Some(holder),
             context,
@@ -1248,6 +1249,7 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
                     session_mode: SessionMode::Fresh,
                     reuse_minutes: None,
                     account_chosen: false,
+                    command: None,
                     precheck: None,
                 },
                 1,
@@ -1821,35 +1823,65 @@ fn assert_codex_started(fixture: &Fixture, root: &std::path::Path) {
 struct CodexProcess(std::process::Child);
 
 #[cfg(target_os = "macos")]
-fn sign_fixture_program(program: &std::path::Path) {
-    // An Apple system signature hides the fixture's identifying environment.
-    let signed = std::process::Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(program)
-        .output()
-        .unwrap();
-    assert!(
-        signed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&signed.stderr)
-    );
+const CODEX_WRITER_MARKER: &str = "CAGENTS_TEST_CODEX_WRITER_FIXTURE";
+
+#[cfg(target_os = "macos")]
+extern "C" fn hold_codex_writer() {
+    if std::env::var_os(CODEX_WRITER_MARKER).is_none() {
+        return;
+    }
+    use std::io::{Read, Write};
+    if std::io::stdout().write_all(b"ready").is_err() || std::io::stdout().flush().is_err() {
+        std::process::exit(1);
+    }
+    let mut buffer = [0_u8; 64];
+    loop {
+        match std::io::stdin().read(&mut buffer) {
+            Ok(0) => std::process::exit(0),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => std::process::exit(0),
+        }
+    }
 }
+
+#[cfg(target_os = "macos")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static OFFLINE_CODEX_WRITER: extern "C" fn() = hold_codex_writer;
 
 impl CodexProcess {
     fn new(root: &std::path::Path, arguments: &[&str]) -> Self {
         use std::io::Read;
         let program = root.join("writer/codex");
         std::fs::create_dir_all(program.parent().unwrap()).unwrap();
-        std::fs::copy("/bin/bash", &program).unwrap();
+        #[cfg(target_os = "linux")]
+        let mut child = {
+            std::fs::copy("/bin/bash", &program).unwrap();
+            std::process::Command::new(&program)
+                .args(["-c", "printf ready; IFS= read -r release", "codex"])
+                .args(arguments)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
         #[cfg(target_os = "macos")]
-        sign_fixture_program(&program);
-        let mut child = std::process::Command::new(&program)
-            .args(["-c", "printf ready; IFS= read -r release", "codex"])
-            .args(arguments)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = {
+            std::hint::black_box(hold_codex_writer as extern "C" fn());
+            // Copying and ad-hoc-signing Apple's arm64e `/bin/bash` is killed
+            // by AMFI on Apple Silicon. Reuse the arm64 test binary instead.
+            if !program.exists() {
+                std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+            }
+            std::process::Command::new(&program)
+                .args(arguments)
+                .env(CODEX_WRITER_MARKER, "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
         let mut ready = [0; 5];
         child
             .stdout

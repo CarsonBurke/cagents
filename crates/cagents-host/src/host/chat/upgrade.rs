@@ -508,7 +508,7 @@ pub(in crate::host) fn restore_upgrade_with_queue_budget(
     queue_budget: &UpgradeRestoreQueueBudget,
 ) -> Result<(), String> {
     if saved.source.native_continuity.retains_provider() {
-        native_recovery::restore(host, 0, &saved.source)?;
+        native_recovery::restore_without_snapshot(host, &saved.source)?;
         return Ok(());
     }
     if saved.launch.needs_read_only_history() {

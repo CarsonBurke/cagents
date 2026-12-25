@@ -1,6 +1,7 @@
 use super::coordination::Coordinated;
 use super::make_default::DefaultFooter;
 use super::*;
+use crate::chat::quotation::Quoted;
 use iced_accessibility::accesskit::Live;
 
 mod composer_surface;
@@ -15,6 +16,7 @@ mod request_plan;
 mod request_view;
 mod runtime_view;
 mod schedule;
+mod task_stops;
 mod transcript_memo;
 mod turn_view;
 use composer_view::{SessionControls, send_changes_control};
@@ -28,6 +30,7 @@ pub(super) use schedule::{ScheduleStop, stop_prompt};
 pub(in crate::app) use schedule::{
     changes_at as schedule_changes_at, row_headline as schedule_row_headline,
 };
+pub(super) use task_stops::TaskStops;
 pub(super) use transcript_memo::{DirtyTranscript, TranscriptMemo};
 
 #[derive(Clone, Copy)]
@@ -428,6 +431,15 @@ fn file_chip_face<'a>(name: &str, trailing: f32) -> widget::Container<'a, Messag
     .align_y(iced::alignment::Vertical::Center)
 }
 
+/// What pressing a quote's chip does.
+fn quote_tip(open: bool) -> &'static str {
+    if open {
+        "Hide it"
+    } else {
+        "Show what is quoted"
+    }
+}
+
 /// Quoted lines, folded: a glyph, the file, which lines and of what, and
 /// whether they are shown. `trailing` is the room kept at its end, as for the
 /// composer's ×.
@@ -442,6 +454,11 @@ fn quote_chip_face<'a>(
         Some((start, _)) if start > 0 => format!("…{}", &path[start..]),
         _ => path.to_owned(),
     };
+    let icon = match quote.subject() {
+        Quoted::Lines => Icon::Diff,
+        Quoted::Discussion => Icon::Comment,
+        Quoted::Checks => Icon::Error,
+    };
     let chevron = if open {
         Icon::ChevronDown
     } else {
@@ -449,7 +466,7 @@ fn quote_chip_face<'a>(
     };
     widget::container(
         widget::row::with_children(vec![
-            crate::ui_controls::passive_icon(Icon::Diff, design::ROW_ICON_SIZE),
+            crate::ui_controls::passive_icon(icon, design::ROW_ICON_SIZE),
             design::caption(path)
                 .font(design::transcript_name_font())
                 .class(cosmic::theme::Text::Default)
@@ -472,9 +489,10 @@ fn quote_chip_face<'a>(
 /// The most lines of an opened quote seen at once; the rest scroll.
 const QUOTE_LINES_SHOWN: f32 = 10.0;
 
-/// The lines of an opened quote, as its comparison colours them. `id` names
-/// their scroll position. Those of a sent message are the transcript's block
-/// `sent`, where Find looks in them too; a draft's stand on their own.
+/// An opened quote: its first line, which the chip shortens, then its lines as
+/// its comparison colours them. `id` names their scroll position. Those of a
+/// sent message are the transcript's block `sent`, where Find looks in them
+/// too; a draft's stand on their own.
 fn quoted_lines(
     id: iced::advanced::widget::Id,
     target: Target,
@@ -502,7 +520,11 @@ fn quoted_lines(
         ),
         None => selectable_prose::text(highlight.all(quote.code()), size, font, target, None),
     };
-    let mut lines = vec![code];
+    // The chip shortens it, and the message says it in full.
+    let heading = design::caption(quote.heading().to_owned())
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .into();
+    let mut lines = vec![heading, code];
     if let Some(note) = quote.note() {
         lines.push(
             design::caption(note.to_owned())
@@ -561,11 +583,7 @@ fn sent_quotes(
                     .padding(0)
                     .on_press(action(toggle(index))),
             ),
-            if open {
-                "Hide these lines"
-            } else {
-                "Show these lines"
-            },
+            quote_tip(open),
         )
     });
     let chips = widget::row::with_children(chips.collect::<Vec<_>>())

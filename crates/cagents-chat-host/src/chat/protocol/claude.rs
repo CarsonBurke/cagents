@@ -4,7 +4,7 @@
 //! https://unpkg.com/@anthropic-ai/claude-agent-sdk@0.3.236/sdk.d.ts
 use super::change_description;
 use super::saved_plan::SavedPlan;
-use super::{Adapter, EmbeddedFrame, ProcessSpec, QueuedInput, Step};
+use super::{Adapter, EmbeddedFrame, ProcessSpec, PromptAcknowledgement, QueuedInput, Step};
 use crate::account::{self, LiveReport};
 use crate::agent::Provider;
 use crate::agent::background::{Task, Tasks};
@@ -146,6 +146,29 @@ pub fn create_unread(
         .map(|settings| PreparedIdentity::resuming(launch, settings))
         .transpose()?;
     create_inner(launch, prepared, false, Reading::None)
+}
+
+/// Whether [nothing is saved](crate::agent::claude_transcript_is_gone) any more
+/// of the conversation that `launch` resumes.
+pub fn history_is_gone(launch: &Launch) -> bool {
+    launch.session_id.as_deref().is_some_and(|id| {
+        History::locate(launch, id)
+            .is_ok_and(|(config, _)| crate::agent::claude_transcript_is_gone(&config, id))
+    })
+}
+
+/// The launch of a conversation whose [history is gone](history_is_gone),
+/// which begins anew under the ID it had, so that whatever names it still
+/// does. Claude Code takes an ID again once it has nothing saved under it.
+pub fn create_anew(
+    launch: &Launch,
+    settings: Option<ResumeSettings>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
+    let prepared = PreparedIdentity {
+        resumed: false,
+        ..PreparedIdentity::resuming(launch, settings.unwrap_or_default())?
+    };
+    create_inner(launch, Some(prepared), false, Reading::None)
 }
 
 pub(super) fn create_history_for_start(
@@ -293,7 +316,7 @@ impl PreparedIdentity {
     }
     fn validate(&self, launch: &Launch) -> Result<(), String> {
         validate_id(&self.session_id)?;
-        if self.resumed != launch.session_id.is_some()
+        if (self.resumed && launch.session_id.is_none())
             || launch
                 .session_id
                 .as_deref()
@@ -469,6 +492,10 @@ fn create_inner(
     spec.stdout_noise = Some(embedded_protocol_frame);
     spec.arguments = arguments(launch).map_err(super::SetupError::Invalid)?;
     let history_only = forced_history || launch.needs_read_only_history();
+    let resumed = prepared
+        .as_ref()
+        .map_or(launch.session_id.is_some(), |identity| identity.resumed);
+    let begins_anew = !resumed && launch.session_id.is_some();
     // A conversation whose saved history cannot be shown still resumes: the
     // provider keeps its own copy. Only a reader with no provider needs it.
     // An unresolvable launch fails here; only reading the transcript it
@@ -476,6 +503,7 @@ fn create_inner(
     let transcript = launch
         .session_id
         .as_deref()
+        .filter(|_| resumed)
         .map(|id| History::locate(launch, id).map(|place| (place, id)))
         .transpose()?;
     let saved_root = saved::root();
@@ -484,7 +512,7 @@ fn create_inner(
             .session_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-        resumed: launch.session_id.is_some(),
+        resumed,
         settings: ResumeSettings::default(),
         limits: serde_json::Map::new(),
     });
@@ -497,7 +525,7 @@ fn create_inner(
         .as_ref()
         .and(transcripts.clone())
         .map(|(config, cwd)| saved::Source::claude(config, cwd));
-    let (history, history_error) = match transcript
+    let (history, history_missing) = match transcript
         .map(|((config, cwd), id)| {
             let saved_root = saved_root.as_deref();
             let ending = match reading {
@@ -516,10 +544,24 @@ fn create_inner(
         })
         .transpose()
     {
-        Ok(history) => (history.flatten(), None),
+        Ok(history) => (
+            history.flatten(),
+            begins_anew.then(|| {
+                history_notice(
+                    "Earlier messages in this conversation were lost",
+                    "Claude Code had nothing saved of this conversation when the computer started again, so it begins anew here.".into(),
+                )
+            }),
+        ),
         Err(HistoryUnavailable::Unreadable(error)) if !history_only => {
             tracing::warn!(%error, "Resuming a Claude conversation without its saved history");
-            (None, Some(error.to_string()))
+            let notice = history_notice(
+                "Earlier messages in this conversation could not be shown",
+                format!(
+                    "cagents could not read this conversation's saved transcript, so its earlier messages are not shown here. Claude Code reads the transcript itself when it resumes, so it may still have the earlier context.\n\nDetails: {error}"
+                ),
+            );
+            (None, Some(notice))
         }
         Err(HistoryUnavailable::Missing(diagnostic)) => {
             return Err(super::SetupError::Unavailable(
@@ -543,7 +585,9 @@ fn create_inner(
     {
         spec.arguments.extend(restart::bypass_arguments());
     }
-    if launch.session_id.is_none() {
+    if !resumed {
+        let resumes = restart::session_argument(true, &session_id);
+        spec.arguments.retain(|argument| *argument != resumes);
         spec.arguments
             .push(restart::session_argument(false, &session_id));
     }
@@ -559,8 +603,10 @@ fn create_inner(
             restore_settings: identity.settings.controls(),
             prepared_identity: Some(identity),
             session_id: Some(session_id),
-            resumed: launch.session_id.is_some(),
-            restore_durable_schedule: !owned_schedule
+            resumed,
+            begins_anew,
+            restore_durable_schedule: resumed
+                && !owned_schedule
                 && identity_resumes_schedule(launch, history_only),
             own_schedule_allowed: !history_only && schedule_allowed(launch),
             owned_schedule,
@@ -574,7 +620,7 @@ fn create_inner(
             login: login::Login::new(&launch.recipe),
             cwd: launch.recipe.working_directory.clone(),
             history,
-            history_error,
+            history_missing,
             saved_root,
             saved_source,
             titles: super::claude_titles::ClaudeTitles::new(launch),
@@ -714,7 +760,7 @@ pub(crate) fn apply_subagent_cache(
 }
 
 pub(crate) fn apply_spawn_attribution(spec: &mut ProcessSpec, store: &Path) {
-    let recipe = spawn_attribution_recipe(spec);
+    let recipe = spawned_launch(spec);
     apply_spawn_attribution_with(
         &mut spec.arguments,
         &recipe,
@@ -723,18 +769,23 @@ pub(crate) fn apply_spawn_attribution(spec: &mut ProcessSpec, store: &Path) {
     );
 }
 
-fn spawn_attribution_recipe(spec: &ProcessSpec) -> crate::model::LaunchRecipe {
+/// The launch `spec` starts, for finding the settings its process goes by.
+fn spawned_launch(spec: &ProcessSpec) -> crate::model::LaunchRecipe {
     // The provider's spawn clears the inherited environment. A missing
     // key belongs to this exact execution, never the helper's own account.
     let mut unset_environment = spec.unset_environment.clone();
-    for name in ["HOME", "CLAUDE_CONFIG_DIR"] {
+    for name in [
+        "HOME",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+    ] {
         if !spec.environment.contains_key(name) {
             unset_environment.insert(name.to_owned());
         }
     }
     crate::model::LaunchRecipe {
         program: spec.program.clone(),
-        arguments: Vec::new(),
+        arguments: spec.arguments.clone(),
         working_directory: spec.working_directory.clone(),
         environment: spec.environment.clone(),
         unset_environment,
@@ -1205,12 +1256,23 @@ struct RememberedOutcome {
     summary: Body<String>,
 }
 
+/// Whether the summary of a command that ended as `status` tells how it did.
+/// That of a stopped one can be its description alone.
+fn tells_ending(status: ToolStatus, summary: &str) -> bool {
+    status != ToolStatus::Stopped || background_command_outcome(summary.trim()).is_some()
+}
+
 impl TaskOutcome {
     fn new(status: ToolStatus, summary: &str) -> Self {
+        let summary = summary.trim();
         Self {
             status,
             exit_code: summary_exit_code(summary),
-            summary: summary.trim().to_owned(),
+            summary: if tells_ending(status, summary) {
+                summary.to_owned()
+            } else {
+                String::new()
+            },
         }
     }
 
@@ -1545,6 +1607,9 @@ struct Claude {
     /// Whether this process was launched to resume `session_id`, as opposed
     /// to being handed a new one that names nothing until its first prompt.
     resumed: bool,
+    /// Whether this process was handed the ID of a conversation that is
+    /// [gone](history_is_gone), which goes on under that name.
+    begins_anew: bool,
     cwd: PathBuf,
     /// What this process's calls did to the folder its Bash runs in.
     shell_place: shell_place::ShellPlace,
@@ -1944,9 +2009,9 @@ struct Claude {
     context_usage_stale: bool,
     history: Option<History>,
     history_rest: history_rest::HistoryRest,
-    /// Why a resumed conversation's saved history could not be read. The
-    /// provider still resumes it; the transcript says what is missing.
-    history_error: Option<String>,
+    /// What the transcript says of a conversation whose saved history could
+    /// not be read, which the provider still resumes, or was lost.
+    history_missing: Option<Item>,
     /// A saved directory is gone; only its exact persisted history is readable.
     history_only: bool,
     forced_history: bool,
@@ -3893,6 +3958,12 @@ impl Claude {
                     self.foreground_tasks.retain(|known| known != task);
                 }
                 let resumed = ended.is_none() && waiting;
+                // A foreground command's summary repeats the command.
+                let of_command = matches!(item.content, ItemContent::Command { .. });
+                let summary = patch["summary"].as_str().filter(|summary| {
+                    !foreground
+                        && (!of_command || ended.is_none_or(|status| tells_ending(status, summary)))
+                });
                 let fields = match &mut item.content {
                     ItemContent::Tool {
                         input,
@@ -3934,10 +4005,7 @@ impl Claude {
                     _ => None,
                 };
                 if let Some((output, status)) = fields {
-                    // A foreground command's summary repeats the command.
-                    if let Some(summary) = patch["summary"].as_str()
-                        && !foreground
-                    {
+                    if let Some(summary) = summary {
                         *output = summary.into();
                     }
                     // `SendMessage` restarts a finished agent under the same task.
@@ -4014,10 +4082,7 @@ impl Claude {
                     }
                     if !represented && self.visible_task_rows.contains(&item.id) {
                         let exit_code = patch["summary"].as_str().and_then(summary_exit_code);
-                        let output = patch["summary"]
-                            .as_str()
-                            .filter(|_| !foreground)
-                            .map(str::to_owned);
+                        let output = summary.map(str::to_owned);
                         step.events.push(key.settlement(status, exit_code, output));
                     }
                 } else {

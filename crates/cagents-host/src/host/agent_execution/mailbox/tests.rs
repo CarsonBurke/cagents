@@ -79,6 +79,117 @@ fn an_agent_name_matching_another_lineages_id_prefix_is_refused() {
     );
 }
 
+#[test]
+fn duplicate_agent_names_refuse_owned_and_unowned_ambiguity() {
+    use crate::agent_execution::{HostedSession, Submit};
+
+    let name = "host::agent_execution::mailbox::tests::duplicate_agent_names_refuse_owned_and_unowned_ambiguity";
+    if super::super::tests::isolated(name).is_some() {
+        return;
+    }
+    let (host, mut request, path) = super::super::tests::fixture();
+    let store = registry(&host).unwrap();
+    let mut store = store.lock().unwrap();
+    let bind = |store: &mut crate::host::model::Registry,
+                origin: &Origin,
+                request: &Submit,
+                id: TerminalId| {
+        let accepted = store.submit_agent(origin, request, 1).unwrap();
+        let recipe = crate::model::LaunchRecipe::shell(path.with_file_name("project")).unwrap();
+        store
+            .bind_agent(
+                accepted.agent.id,
+                None,
+                HostedSession::Chat(chat::Session {
+                    id,
+                    proof: None,
+                    terminal: None,
+                    native_continuity: Default::default(),
+                    owned_codex_listener: None,
+                    launch: chat::Launch {
+                        provider: crate::agent::Provider::Claude,
+                        recipe,
+                        session_id: None,
+                        draft_model: None,
+                    },
+                }),
+            )
+            .unwrap()
+    };
+
+    let parent_a = Origin::Child {
+        parent: Lineage("aaaa0000-0000-4000-8000-000000000001".parse().unwrap()),
+    };
+    let parent_b = Origin::Child {
+        parent: Lineage("bbbb0000-0000-4000-8000-000000000002".parse().unwrap()),
+    };
+    let first_session: TerminalId = "11111111-0000-4000-8000-000000000001".parse().unwrap();
+    let second_session: TerminalId = "22222222-0000-4000-8000-000000000002".parse().unwrap();
+    let third_session: TerminalId = "33333333-0000-4000-8000-000000000003".parse().unwrap();
+
+    request.name = Some("reviewer".into());
+    request.idempotency_key = "first".into();
+    let first = bind(&mut store, &parent_a, &request, first_session);
+    request.idempotency_key = "second".into();
+    let second = bind(&mut store, &parent_b, &request, second_session);
+
+    // Unowned caller sees ambiguity listing both IDs in sorted order; a caller
+    // owning exactly one of the duplicates resolves to its own agent.
+    let unowned = resolve(&store, &[], &Lineage, &Origin::User, "reviewer").unwrap_err();
+    let mut expected = [first.id, second.id];
+    expected.sort();
+    let listed = expected
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(
+        unowned,
+        format!("Agent name \"reviewer\" is ambiguous. Use an agent ID from {listed}")
+    );
+    assert_eq!(
+        resolve(&store, &[], &Lineage, &parent_a, " REVIEWER ").unwrap(),
+        Some(Lineage(first_session))
+    );
+    assert_eq!(
+        resolve(&store, &[], &Lineage, &parent_b, "reviewer").unwrap(),
+        Some(Lineage(second_session))
+    );
+
+    // If a store ever holds two open agents with the same name and owner,
+    // `send` must refuse as ambiguous rather than picking one arbitrarily.
+    request.name = Some("reviewer-second".into());
+    request.idempotency_key = "third".into();
+    let third = bind(&mut store, &parent_a, &request, third_session);
+    {
+        let db = rusqlite::Connection::open(store.path()).unwrap();
+        db.execute_batch("DROP INDEX agents_by_name;").unwrap();
+        db.execute(
+            "UPDATE agents SET record = json_set(record, '$.name', 'reviewer') WHERE id = ?1",
+            [third.id.to_string()],
+        )
+        .unwrap();
+    }
+
+    let owned_dup = resolve(&store, &[], &Lineage, &parent_a, "reviewer").unwrap_err();
+    let mut all = [first.id, second.id, third.id];
+    all.sort();
+    let all_listed = all
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(
+        owned_dup,
+        format!("Agent name \"reviewer\" is ambiguous. Use an agent ID from {all_listed}")
+    );
+    // The other owner still owns exactly one `reviewer` and resolves cleanly.
+    assert_eq!(
+        resolve(&store, &[], &Lineage, &parent_b, "reviewer").unwrap(),
+        Some(Lineage(second_session))
+    );
+}
+
 fn prompt_item(text: String) -> chat::Item {
     chat::Item {
         id: "courier-prompt".into(),
@@ -1911,7 +2022,7 @@ fn an_accepted_delivery_survives_a_busy_confirmation_write() {
         .registry
         .lock()
         .unwrap()
-        .recover_conversation_claims(uuid::Uuid::new_v4())
+        .recover_conversation_claims(uuid::Uuid::new_v4(), &BTreeMap::new(), &BTreeSet::new())
         .unwrap();
     assert_eq!(fixture.states(), fixture.all(State::Delivered));
 }
@@ -2015,7 +2126,7 @@ fn an_accepted_handover_does_not_wait_for_the_registry_lock() {
         .registry
         .lock()
         .unwrap()
-        .recover_conversation_claims(uuid::Uuid::new_v4())
+        .recover_conversation_claims(uuid::Uuid::new_v4(), &BTreeMap::new(), &BTreeSet::new())
         .unwrap();
     assert_eq!(fixture.states(), fixture.all(State::Delivered));
 }
@@ -2067,14 +2178,20 @@ fn assert_settled_at_the_end(end: impl FnOnce(&mut Delivering)) {
         .registry
         .lock()
         .unwrap()
-        .recover_conversation_claims(uuid::Uuid::new_v4())
+        .recover_conversation_claims(uuid::Uuid::new_v4(), &BTreeMap::new(), &BTreeSet::new())
         .unwrap();
     assert_eq!(fixture.states(), fixture.all(State::Delivered));
 }
 
 #[test]
 fn a_restarted_courier_replays_failed_releases_and_preserves_settled_mail() {
-    let mut fixture = Delivering::new(&["Confirmed", "Refused", "Read", "Legacy"]);
+    let mut fixture = Delivering::new(&[
+        "Confirmed",
+        "PreDispatch",
+        "DispatchedLocal",
+        "Read",
+        "Legacy",
+    ]);
     let hand_over = |messages: &[Message]| {
         fixture
             .courier
@@ -2091,10 +2208,27 @@ fn a_restarted_courier_replays_failed_releases_and_preserves_settled_mail() {
             .0
     };
     assert!(matches!(hand_over(&fixture.messages[..1]), HandOver::Given));
-    let fault = fixture.block_claim_release(fixture.messages[1].id);
+    // A 32-byte PreDispatch claim (crashed before mark_claim_dispatched / prompt)
+    // must be replayed on restart.
+    let pre_dispatch = fixture
+        .registry
+        .lock()
+        .unwrap()
+        .deliver_messages(
+            &[fixture.messages[1].id],
+            fixture.session,
+            super::super::now(),
+            fixture.courier.0.claim_epoch,
+        )
+        .unwrap();
+    assert_eq!(pre_dispatch.ids, [fixture.messages[1].id]);
+    // A 33-byte DispatchedLocal claim (local actor without surviving Once
+    // journal, whose release failed before restart) stays delivered rather
+    // than risking a double-send.
+    let fault = fixture.block_claim_release(fixture.messages[2].id);
     fixture.actor.set_persons_queue(true);
     assert!(matches!(
-        hand_over(&fixture.messages[1..3]),
+        hand_over(&fixture.messages[2..4]),
         HandOver::Waits
     ));
     assert_eq!(fixture.actor.prompt_count(), 1);
@@ -2106,14 +2240,14 @@ fn a_restarted_courier_replays_failed_releases_and_preserves_settled_mail() {
                 Some(Lineage(fixture.session)),
                 Some(fixture.session),
                 &Receipt {
-                    ids: vec![fixture.messages[2].id],
+                    ids: vec![fixture.messages[3].id],
                 },
                 now,
             )
             .unwrap();
         assert!(
             registry
-                .deliver_message(fixture.messages[3].id, fixture.session, now)
+                .deliver_message(fixture.messages[4].id, fixture.session, now)
                 .unwrap()
         );
         registry.path().to_owned()
@@ -2121,7 +2255,7 @@ fn a_restarted_courier_replays_failed_releases_and_preserves_settled_mail() {
     fault
         .execute(
             "UPDATE messages SET delivery_claim = randomblob(16) WHERE id = ?1",
-            [fixture.messages[3].id.to_string()],
+            [fixture.messages[4].id.to_string()],
         )
         .unwrap();
     fault
@@ -2159,10 +2293,598 @@ fn a_restarted_courier_replays_failed_releases_and_preserves_settled_mail() {
         [
             (State::Delivered, Some(fixture.session)),
             (State::Delivered, Some(fixture.session)),
+            (State::Delivered, Some(fixture.session)),
             (State::Read, Some(fixture.session)),
             (State::Delivered, Some(fixture.session)),
         ]
     );
+    fixture.actor.close();
+}
+
+#[test]
+fn recover_claims_settles_taken_messages_via_retained_helper_without_replaying() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("model.sqlite3");
+    let host = crate::host::service::test_host();
+    let session = TerminalId::new();
+    let source = chat::Session {
+        id: session,
+        proof: Some(host.lock().unwrap().proof().clone()),
+        terminal: None,
+        native_continuity: chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+        owned_codex_listener: None,
+        launch: chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe: crate::model::LaunchRecipe::shell(directory.path().into()).unwrap(),
+            session_id: None,
+            draft_model: None,
+        },
+    };
+    let (mut handle, helper) =
+        chat::runtime::Handle::fixture_scripted(&source, Err("fixture has no account".into()));
+    handle.fixture_opens_frames();
+    {
+        let mut state = host.lock().unwrap();
+        let exec_instance = handle.actor_identity().unwrap().instance;
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle,
+            exec_instance,
+            &source,
+            BTreeMap::from([(1, true)]),
+            BTreeMap::new(),
+        );
+        state.chats.insert(
+            session,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+    }
+
+    let created = super::super::now() - 1_000;
+    let make = |body: &str, offset: u64| Message {
+        id: MessageId::new(),
+        from: Party::user(),
+        to: Party {
+            lineage: Some(Lineage(session)),
+            session: None,
+            title: None,
+            device: None,
+        },
+        reply_to: None,
+        body: body.into(),
+        wait_until_ms: None,
+        state: State::Pending,
+        created_ms: created + offset,
+    };
+    let taken = make("Already taken", 0);
+    let untaken = make("Killed before begin_recorded", 1);
+    let in_flight = make("Still deciding in helper", 2);
+    let claim_now = super::super::now();
+    let old_epoch = uuid::Uuid::new_v4();
+    {
+        let mut store = crate::host::model::Registry::at(&path).unwrap();
+        for entry in [&taken, &untaken, &in_flight] {
+            store.post_message(entry).unwrap();
+        }
+        // Not recorded in `delivered_frames`, so `untaken` is proved unsent
+        // while `taken` was already taken by the helper.
+        let claimed = store
+            .deliver_messages(&[taken.id, untaken.id], session, claim_now, old_epoch)
+            .unwrap();
+        assert_eq!(claimed.ids, [taken.id, untaken.id]);
+    }
+
+    // Reopen the store to verify recovery uses persisted seal and frames.
+    let reopened = crate::host::model::Registry::at(&path).unwrap();
+    let seal = Arc::new(Seal::new(reopened.mailbox_key().unwrap()));
+    let frames = Arc::new(reopened.open_delivered_frames().unwrap());
+    let registry = Arc::new(Mutex::new(reopened));
+    let courier = Handle(Arc::new(Inner {
+        claim_epoch: uuid::Uuid::new_v4(),
+        update_runtime: None,
+        host: Arc::downgrade(&host),
+        registry: registry.clone(),
+        seal,
+        frames: Some(frames),
+        state: Mutex::default(),
+        wait: wait::Wait::new(),
+        devices: Default::default(),
+        limits: Mutex::default(),
+        replanned: Mutex::default(),
+        yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
+        continuations: Default::default(),
+        scanned_generation: Mutex::new(None),
+        scanned: Condvar::new(),
+        answering: Default::default(),
+    }));
+
+    // Prohibit resetting taken or in-flight messages back to pending even
+    // transiently.
+    let guard_db = rusqlite::Connection::open(&path).unwrap();
+    guard_db
+        .execute_batch(&format!(
+            "CREATE TRIGGER forbid_settled_pending BEFORE UPDATE OF state ON messages
+             WHEN OLD.id IN ('{}', '{}') AND NEW.state = 'pending'
+             BEGIN SELECT RAISE(ABORT, 'settled message must not reset to pending'); END;",
+            taken.id, in_flight.id,
+        ))
+        .unwrap();
+
+    let pending = helper.hold_next_json("taken");
+    std::thread::scope(|scope| {
+        let recovered = scope.spawn(|| courier.recover_claims(&host));
+        pending
+            .recv_timeout(crate::test_timing::EVENTUALLY)
+            .expect("claim recovery must ask the live retained helper")
+            .send(serde_json::json!([name(&taken.id)]))
+            .unwrap();
+        assert_eq!(recovered.join().unwrap(), None);
+    });
+
+    assert_eq!(helper.script.lock().unwrap().calls_of("taken"), 1);
+    assert_eq!(helper.script.lock().unwrap().calls_of("input"), 0);
+    let stored_claim = |id: MessageId| {
+        guard_db
+            .query_row(
+                "SELECT delivery_claim FROM messages WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get::<_, Option<Vec<u8>>>(0),
+            )
+            .unwrap()
+    };
+    {
+        let store = registry.lock().unwrap();
+        let kept = store.message(taken.id).unwrap().unwrap();
+        assert_eq!(kept.state, State::Delivered);
+        assert_eq!(kept.to.session, Some(session));
+        assert_eq!(stored_claim(taken.id), None);
+
+        let returned = store.message(untaken.id).unwrap().unwrap();
+        assert_eq!(returned.state, State::Pending);
+        assert_eq!(returned.to.session, None);
+        assert_eq!(stored_claim(untaken.id), None);
+    }
+
+    // An admitted prompt still being decided in the helper (`named.taken ==
+    // false`) is omitted by `already_taken`, yet its frame is already in
+    // `delivered_frames`. Recovery must keep it delivered rather than reset
+    // it to pending where inbox, hook, or another session could duplicate it.
+    registry
+        .lock()
+        .unwrap()
+        .deliver_messages(&[in_flight.id], session, claim_now + 1, old_epoch)
+        .unwrap();
+    let evidence =
+        FramedPrompt::batch([&in_flight], claim_now + 1).evidence(&courier.0.seal, session);
+    let frames = courier.0.frames.as_ref().unwrap();
+    assert!(frames.record(session, &evidence).unwrap());
+    let pending = helper.hold_next_json("taken");
+    std::thread::scope(|scope| {
+        let recovered = scope.spawn(|| courier.recover_claims(&host));
+        pending
+            .recv_timeout(crate::test_timing::EVENTUALLY)
+            .expect("claim recovery must ask the live retained helper")
+            .send(serde_json::json!([]))
+            .unwrap();
+        assert_eq!(recovered.join().unwrap(), None);
+    });
+    assert_eq!(helper.script.lock().unwrap().calls_of("taken"), 2);
+    assert_eq!(helper.script.lock().unwrap().calls_of("input"), 0);
+    let kept = registry
+        .lock()
+        .unwrap()
+        .message(in_flight.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.state, State::Delivered);
+    assert_eq!(kept.to.session, Some(session));
+    assert_eq!(stored_claim(in_flight.id), None);
+}
+
+#[test]
+fn recover_claims_retries_transient_taken_error_and_falls_back_when_helper_is_lost() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("model.sqlite3");
+    let host = crate::host::service::test_host();
+    let session = TerminalId::new();
+    let source = chat::Session {
+        id: session,
+        proof: Some(host.lock().unwrap().proof().clone()),
+        terminal: None,
+        native_continuity: chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+        owned_codex_listener: None,
+        launch: chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe: crate::model::LaunchRecipe::shell(directory.path().into()).unwrap(),
+            session_id: None,
+            draft_model: None,
+        },
+    };
+    let (mut handle, helper) =
+        chat::runtime::Handle::fixture_scripted(&source, Err("fixture has no account".into()));
+    handle.fixture_opens_frames();
+    {
+        let mut state = host.lock().unwrap();
+        let exec_instance = handle.actor_identity().unwrap().instance;
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle,
+            exec_instance,
+            &source,
+            BTreeMap::from([(1, true)]),
+            BTreeMap::new(),
+        );
+        state.chats.insert(
+            session,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+    }
+
+    let created = super::super::now() - 1_000;
+    let make = |body: &str, offset: u64| Message {
+        id: MessageId::new(),
+        from: Party::user(),
+        to: Party {
+            lineage: Some(Lineage(session)),
+            session: None,
+            title: None,
+            device: None,
+        },
+        reply_to: None,
+        body: body.into(),
+        wait_until_ms: None,
+        state: State::Pending,
+        created_ms: created + offset,
+    };
+    let unsent = make("Unsent before transient RPC error", 0);
+    let lost_unsent = make("Unsent before helper died", 1);
+    let lost_recorded = make("Recorded before helper died", 2);
+    let claim_now = super::super::now();
+    let old_epoch = uuid::Uuid::new_v4();
+
+    let mut store = crate::host::model::Registry::at(&path).unwrap();
+    for entry in [&unsent, &lost_unsent, &lost_recorded] {
+        store.post_message(entry).unwrap();
+    }
+    store
+        .deliver_messages(&[unsent.id], session, claim_now, old_epoch)
+        .unwrap();
+    let seal = Arc::new(Seal::new(store.mailbox_key().unwrap()));
+    let frames = Arc::new(store.open_delivered_frames().unwrap());
+    let registry = Arc::new(Mutex::new(store));
+    let courier = Handle(Arc::new(Inner {
+        claim_epoch: uuid::Uuid::new_v4(),
+        update_runtime: None,
+        host: Arc::downgrade(&host),
+        registry: registry.clone(),
+        seal: seal.clone(),
+        frames: Some(frames.clone()),
+        state: Mutex::default(),
+        wait: wait::Wait::new(),
+        devices: Default::default(),
+        limits: Mutex::default(),
+        replanned: Mutex::default(),
+        yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
+        continuations: Default::default(),
+        scanned_generation: Mutex::new(None),
+        scanned: Condvar::new(),
+        answering: Default::default(),
+    }));
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let stored_claim = |id: MessageId| {
+        db.query_row(
+            "SELECT delivery_claim FROM messages WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .unwrap()
+    };
+
+    // Transient RPC failure on a live capable helper keeps the claim intact
+    // and schedules a retry instead of dropping unsent mail.
+    assert!(courier.recover_claims(&host).is_some());
+    assert_eq!(helper.script.lock().unwrap().calls_of("taken"), 1);
+    let unsent_stored = registry
+        .lock()
+        .unwrap()
+        .message(unsent.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unsent_stored.state, State::Delivered);
+    assert!(stored_claim(unsent.id).is_some());
+
+    // Once the helper answers `taken`, the unrecorded claim returns to pending.
+    let pending = helper.hold_next_json("taken");
+    std::thread::scope(|scope| {
+        let recovered = scope.spawn(|| courier.recover_claims(&host));
+        pending
+            .recv_timeout(crate::test_timing::EVENTUALLY)
+            .expect("retry must ask the live retained helper again")
+            .send(serde_json::json!([]))
+            .unwrap();
+        assert_eq!(recovered.join().unwrap(), None);
+    });
+    assert_eq!(helper.script.lock().unwrap().calls_of("taken"), 2);
+    let returned = registry
+        .lock()
+        .unwrap()
+        .message(unsent.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(returned.state, State::Pending);
+    assert_eq!(returned.to.session, None);
+    assert_eq!(stored_claim(unsent.id), None);
+
+    // Once the helper is lost, recovery skips `taken` and resolves directly
+    // from `delivered_frames`.
+    {
+        let mut store = registry.lock().unwrap();
+        store
+            .deliver_messages(&[lost_unsent.id], session, claim_now + 1, old_epoch)
+            .unwrap();
+        store
+            .deliver_messages(&[lost_recorded.id], session, claim_now + 2, old_epoch)
+            .unwrap();
+    }
+    let evidence = FramedPrompt::batch([&lost_recorded], claim_now + 2).evidence(&seal, session);
+    assert!(frames.record(session, &evidence).unwrap());
+    let lost = host.chat_presentation().handle(session).unwrap();
+    lost.fixture_lose_helper();
+
+    assert_eq!(courier.recover_claims(&host), None);
+    assert_eq!(helper.script.lock().unwrap().calls_of("taken"), 2);
+    {
+        let store = registry.lock().unwrap();
+        let pending_msg = store.message(lost_unsent.id).unwrap().unwrap();
+        assert_eq!(pending_msg.state, State::Pending);
+        assert_eq!(pending_msg.to.session, None);
+        assert_eq!(stored_claim(lost_unsent.id), None);
+
+        let delivered_msg = store.message(lost_recorded.id).unwrap().unwrap();
+        assert_eq!(delivered_msg.state, State::Delivered);
+        assert_eq!(delivered_msg.to.session, Some(session));
+        assert_eq!(stored_claim(lost_recorded.id), None);
+    }
+}
+
+#[test]
+fn recover_claims_replays_claim_killed_before_recording_delivered_frames() {
+    let mut fixture = Delivering::new(&["Killed before begin_recorded"]);
+    let path = {
+        let mut store = fixture.registry.lock().unwrap();
+        let claim_now = super::super::now();
+        let old_epoch = uuid::Uuid::new_v4();
+        let claim = store
+            .deliver_messages(
+                &[fixture.messages[0].id],
+                fixture.session,
+                claim_now,
+                old_epoch,
+            )
+            .unwrap();
+        assert_eq!(claim.ids, [fixture.messages[0].id]);
+        store.path().to_owned()
+    };
+    // No `delivered_frames` record was written (killed before `begin_recorded`).
+    // Reopen with persisted seal and frame store.
+    let reopened = crate::host::model::Registry::at(&path).unwrap();
+    let seal = Arc::new(Seal::new(reopened.mailbox_key().unwrap()));
+    let frames = Arc::new(reopened.open_delivered_frames().unwrap());
+    fixture.registry = Arc::new(Mutex::new(reopened));
+    {
+        let state = fixture.host.lock().unwrap();
+        state
+            .services
+            .set_execution_registry(Some(fixture.registry.clone()));
+        state.services.set_mailbox_seal(Some(seal));
+        state.services.set_delivered_frames(Some(frames));
+    }
+
+    let restarted = Courier::start(&fixture.host).unwrap();
+    restarted.wait_for_scan(0);
+    assert_eq!(
+        fixture.actor.prompt_texts(),
+        [FramedPrompt::batch(&fixture.messages, 0).text]
+    );
+    assert_eq!(fixture.states(), fixture.all(State::Delivered));
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let claim: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT delivery_claim FROM messages WHERE id = ?1",
+            [fixture.messages[0].id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(claim, None);
+    drop(restarted);
+    fixture.actor.close();
+}
+
+#[test]
+fn recover_claims_keeps_claim_recorded_in_delivered_frames_without_replaying() {
+    for reopen_under_new_session in [false, true] {
+        let mut fixture = Delivering::new(&["First sent", "Second sent"]);
+        let original_session = fixture.session;
+        let ids = [fixture.messages[0].id, fixture.messages[1].id];
+        let claim_now = super::super::now();
+        let old_epoch = uuid::Uuid::new_v4();
+        let path = {
+            let mut store = fixture.registry.lock().unwrap();
+            let seal = Seal::new(store.mailbox_key().unwrap());
+            let frames = store.open_delivered_frames().unwrap();
+            let claim = store
+                .deliver_messages(&ids, original_session, claim_now, old_epoch)
+                .unwrap();
+            assert_eq!(claim.ids, ids);
+            let evidence =
+                FramedPrompt::batch(&fixture.messages, claim_now).evidence(&seal, original_session);
+            assert!(frames.record(original_session, &evidence).unwrap());
+            store.path().to_owned()
+        };
+
+        // Reopen with persisted seal and frame store (simulating crash after
+        // `begin_recorded` and before `settle_conversation_claim`).
+        let mut reopened = crate::host::model::Registry::at(&path).unwrap();
+        let seal = Arc::new(Seal::new(reopened.mailbox_key().unwrap()));
+        let frames = Arc::new(reopened.open_delivered_frames().unwrap());
+        let active_session = if reopen_under_new_session {
+            let successor = TerminalId::new();
+            drop(
+                reopened
+                    .succeed(successor, original_session, None, |_| false)
+                    .unwrap(),
+            );
+            let mut state = fixture.host.lock().unwrap();
+            let mut record = state.chats.remove(&original_session).unwrap();
+            record.with_session_mut(|session| session.id = successor);
+            state.chats.insert(successor, record);
+            successor
+        } else {
+            original_session
+        };
+        let fresh = Message {
+            id: MessageId::new(),
+            from: Party::user(),
+            to: Party {
+                lineage: Some(Lineage(original_session)),
+                session: None,
+                title: None,
+                device: None,
+            },
+            reply_to: None,
+            body: "Fresh after restart".into(),
+            wait_until_ms: None,
+            state: State::Pending,
+            created_ms: claim_now + 1,
+        };
+        reopened.post_message(&fresh).unwrap();
+        fixture.registry = Arc::new(Mutex::new(reopened));
+        {
+            let state = fixture.host.lock().unwrap();
+            state
+                .services
+                .set_execution_registry(Some(fixture.registry.clone()));
+            state.services.set_mailbox_seal(Some(seal));
+            state.services.set_delivered_frames(Some(frames));
+        }
+
+        let restarted = Courier::start(&fixture.host).unwrap();
+        restarted.wait_for_scan(0);
+        // Only the fresh message is delivered; the recorded orphaned batch is
+        // settled as delivered without replaying twice.
+        assert_eq!(
+            fixture.actor.prompt_texts(),
+            [FramedPrompt::batch([&fresh], 0).text],
+            "reopen_under_new_session={reopen_under_new_session}"
+        );
+        assert_eq!(
+            fixture.states(),
+            [
+                (State::Delivered, Some(original_session)),
+                (State::Delivered, Some(original_session)),
+            ],
+            "reopen_under_new_session={reopen_under_new_session}"
+        );
+        let fresh_stored = fixture
+            .registry
+            .lock()
+            .unwrap()
+            .message(fresh.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh_stored.state, State::Delivered);
+        assert_eq!(fresh_stored.to.session, Some(active_session));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        for id in ids {
+            let claim: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT delivery_claim FROM messages WHERE id = ?1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(claim, None);
+        }
+        drop(restarted);
+        fixture.actor.close();
+    }
+}
+
+#[test]
+fn recover_claims_keeps_recorded_batch_when_a_sibling_was_already_read() {
+    let mut fixture = Delivering::new(&["Still claimed", "Read before crash"]);
+    let ids = [fixture.messages[0].id, fixture.messages[1].id];
+    let claim_now = super::super::now();
+    let old_epoch = uuid::Uuid::new_v4();
+    let path = {
+        let mut store = fixture.registry.lock().unwrap();
+        let seal = Seal::new(store.mailbox_key().unwrap());
+        let frames = store.open_delivered_frames().unwrap();
+        let claim = store
+            .deliver_messages(&ids, fixture.session, claim_now, old_epoch)
+            .unwrap();
+        assert_eq!(claim.ids, ids);
+        let evidence =
+            FramedPrompt::batch(&fixture.messages, claim_now).evidence(&seal, fixture.session);
+        assert!(frames.record(fixture.session, &evidence).unwrap());
+        store
+            .acknowledge_messages(
+                Some(Lineage(fixture.session)),
+                Some(fixture.session),
+                &Receipt { ids: vec![ids[1]] },
+                claim_now + 5,
+            )
+            .unwrap();
+        store.path().to_owned()
+    };
+
+    let reopened = crate::host::model::Registry::at(&path).unwrap();
+    let seal = Arc::new(Seal::new(reopened.mailbox_key().unwrap()));
+    let frames = Arc::new(reopened.open_delivered_frames().unwrap());
+    fixture.registry = Arc::new(Mutex::new(reopened));
+    {
+        let state = fixture.host.lock().unwrap();
+        state
+            .services
+            .set_execution_registry(Some(fixture.registry.clone()));
+        state.services.set_mailbox_seal(Some(seal));
+        state.services.set_delivered_frames(Some(frames));
+    }
+
+    let restarted = Courier::start(&fixture.host).unwrap();
+    restarted.wait_for_scan(0);
+    assert_eq!(fixture.actor.prompt_count(), 0);
+    assert_eq!(
+        fixture.states(),
+        [
+            (State::Delivered, Some(fixture.session)),
+            (State::Read, Some(fixture.session)),
+        ]
+    );
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let claim: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT delivery_claim FROM messages WHERE id = ?1",
+            [ids[0].to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(claim, None);
+    drop(restarted);
     fixture.actor.close();
 }
 
@@ -3405,4 +4127,436 @@ fn a_relayed_reply_without_a_peer_label_names_another_computer() {
     authenticate_and_reply("   ", false);
     authenticate_and_reply("; []", false);
     authenticate_and_reply("laptop", true);
+}
+
+#[test]
+fn surviving_retained_claims_settle_taken_directly_reset_untaken_and_defer_on_query_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.sqlite3");
+    let registry: SharedRegistry =
+        Arc::new(Mutex::new(crate::host::model::Registry::at(&path).unwrap()));
+    let old_epoch = uuid::Uuid::new_v4();
+    let new_epoch = uuid::Uuid::new_v4();
+
+    let live_session = TerminalId::new();
+    let live_instance = uuid::Uuid::new_v4();
+    let flaky_session = TerminalId::new();
+    let flaky_instance = uuid::Uuid::new_v4();
+
+    let mk = |to: TerminalId, created_ms: u64, body: &str| Message {
+        id: MessageId::new(),
+        from: Party::user(),
+        to: Party {
+            lineage: Some(Lineage(to)),
+            session: None,
+            title: None,
+            device: None,
+        },
+        reply_to: None,
+        body: body.into(),
+        wait_until_ms: None,
+        state: State::Pending,
+        created_ms,
+    };
+    let taken_msg = mk(live_session, 1, "already executed by helper");
+    let in_flight_msg = mk(live_session, 2, "still deciding inside helper");
+    let untaken_msg = mk(live_session, 3, "never reached helper");
+    let flaky_msg = mk(flaky_session, 4, "helper transiently unreachable");
+
+    {
+        let mut reg = registry.lock().unwrap();
+        reg.post_message(&taken_msg).unwrap();
+        reg.post_message(&in_flight_msg).unwrap();
+        reg.post_exact_user_message(&untaken_msg, live_session)
+            .unwrap();
+        reg.post_message(&flaky_msg).unwrap();
+        let mut live_claim = reg
+            .deliver_messages(
+                &[taken_msg.id, in_flight_msg.id, untaken_msg.id],
+                live_session,
+                10,
+                old_epoch,
+            )
+            .unwrap();
+        reg.mark_claim_dispatched(&mut live_claim, DispatchTarget::Retained(live_instance))
+            .unwrap();
+        let mut flaky_claim = reg
+            .deliver_messages(&[flaky_msg.id], flaky_session, 11, old_epoch)
+            .unwrap();
+        reg.mark_claim_dispatched(&mut flaky_claim, DispatchTarget::Retained(flaky_instance))
+            .unwrap();
+    }
+
+    // Guard against double-send: forbid `taken_msg` and `in_flight_msg` from
+    // ever transitioning to `pending`.
+    let guard_db = rusqlite::Connection::open(&path).unwrap();
+    let stored_claim = |id: MessageId| -> Option<Vec<u8>> {
+        guard_db
+            .query_row(
+                "SELECT delivery_claim FROM messages WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let in_flight_claim_bytes = stored_claim(in_flight_msg.id).unwrap();
+    assert_eq!(in_flight_claim_bytes.len(), 49);
+    let flaky_claim_bytes = stored_claim(flaky_msg.id).unwrap();
+    assert_eq!(flaky_claim_bytes.len(), 49);
+    guard_db
+        .execute_batch(&format!(
+            "CREATE TRIGGER forbid_taken_pending BEFORE UPDATE OF state ON messages
+             WHEN OLD.id IN ('{}', '{}') AND NEW.state = 'pending'
+             BEGIN SELECT RAISE(ABORT, 'taken or in-flight surviving retained message bounced to pending'); END;",
+            taken_msg.id, in_flight_msg.id
+        ))
+        .unwrap();
+
+    let live_actors = BTreeMap::from([
+        (live_session, live_instance),
+        (flaky_session, flaky_instance),
+    ]);
+    let first_pass = registry
+        .lock()
+        .unwrap()
+        .recover_conversation_claims(new_epoch, &live_actors, &BTreeSet::new())
+        .unwrap();
+    assert!(!first_pass.deferred);
+    assert_eq!(first_pass.live_retained.len(), 4);
+
+    // Phase 2 runs outside `registry.lock()`: verify lock is free during callback.
+    let mut queried = Vec::new();
+    let (deferred, returned_pending) = resolve_live_retained_claims(
+        &registry,
+        first_pass.live_retained,
+        |session, inst, names| {
+            assert!(
+                registry.try_lock().is_ok(),
+                "taken_and_pending must be queried outside registry.lock()"
+            );
+            queried.push((session, inst, names.to_vec()));
+            if session == live_session {
+                Ok((vec![name(&taken_msg.id)], vec![name(&in_flight_msg.id)]))
+            } else {
+                Err("transient helper socket timeout".into())
+            }
+        },
+    )
+    .unwrap();
+    assert!(
+        deferred,
+        "in-flight names and transient query errors must defer"
+    );
+    assert!(returned_pending, "untaken row returned to pending");
+    assert_eq!(queried.len(), 2, "batched once per (session, instance)");
+
+    {
+        let reg = registry.lock().unwrap();
+        assert_eq!(
+            reg.message(taken_msg.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        assert_eq!(stored_claim(taken_msg.id), None);
+        assert_eq!(
+            reg.message(in_flight_msg.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        assert_eq!(stored_claim(in_flight_msg.id), Some(in_flight_claim_bytes));
+        assert_eq!(
+            reg.message(untaken_msg.id).unwrap().unwrap().state,
+            State::Pending
+        );
+        assert_eq!(stored_claim(untaken_msg.id), None);
+        assert!(
+            reg.exact_feedback_waits(Lineage(live_session), live_session)
+                .unwrap()
+        );
+        assert_eq!(
+            reg.message(flaky_msg.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        assert_eq!(stored_claim(flaky_msg.id), Some(flaky_claim_bytes));
+    }
+
+    // Retry once `in_flight_msg` settles as taken and the flaky helper responds
+    // that it did NOT take `flaky_msg`.
+    let second_pass = registry
+        .lock()
+        .unwrap()
+        .recover_conversation_claims(new_epoch, &live_actors, &BTreeSet::new())
+        .unwrap();
+    assert!(!second_pass.deferred);
+    assert_eq!(second_pass.live_retained.len(), 2);
+    let (deferred, returned_pending) =
+        resolve_live_retained_claims(&registry, second_pass.live_retained, |session, _, _| {
+            if session == live_session {
+                Ok((vec![name(&in_flight_msg.id)], Vec::new()))
+            } else {
+                Ok((Vec::new(), Vec::new()))
+            }
+        })
+        .unwrap();
+    assert!(!deferred);
+    assert!(returned_pending);
+    {
+        let reg = registry.lock().unwrap();
+        assert_eq!(
+            reg.message(in_flight_msg.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        assert_eq!(stored_claim(in_flight_msg.id), None);
+        assert_eq!(
+            reg.message(flaky_msg.id).unwrap().unwrap().state,
+            State::Pending
+        );
+        assert_eq!(stored_claim(flaky_msg.id), None);
+    }
+}
+
+#[test]
+fn recover_claims_settles_deferred_sending_retained_runs() {
+    let name = "host::agent_execution::mailbox::tests::recover_claims_settles_deferred_sending_retained_runs";
+    if super::super::tests::isolated(name).is_some() {
+        return;
+    }
+    use crate::{
+        agent::Provider,
+        agent_execution::{
+            Destination, HostedSession, Spec, State as RunState, Submit, Surface, Target, Update,
+        },
+        host::model::RetainedSendAttempt,
+        model::{HostIncarnation, HostSessionProof, ProjectKind},
+        workspace_model::ModelEdit,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("model.sqlite3");
+    let host = crate::host::service::test_host();
+    let current_proof = host.proof().clone();
+    let prior_proof = HostSessionProof {
+        host_incarnation: HostIncarnation::new("prior-incarnation"),
+        ..current_proof.clone()
+    };
+
+    let session = TerminalId::new();
+    let source = chat::Session {
+        id: session,
+        proof: Some(current_proof.clone()),
+        terminal: None,
+        native_continuity: chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+        owned_codex_listener: None,
+        launch: chat::Launch {
+            provider: Provider::Claude,
+            recipe: crate::model::LaunchRecipe::shell(directory.path().into()).unwrap(),
+            session_id: Some(uuid::Uuid::new_v4().to_string()),
+            draft_model: None,
+        },
+    };
+    let (handle, helper) =
+        chat::runtime::Handle::fixture_scripted(&source, Err("fixture has no account".into()));
+    let actor_instance = handle.surviving_once_actor().unwrap();
+    {
+        let mut state = host.lock().unwrap();
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle,
+            actor_instance,
+            &source,
+            Default::default(),
+            Default::default(),
+        );
+        state.chats.insert(
+            session,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+    }
+
+    let mut store = crate::host::model::Registry::at(&path).unwrap();
+    store
+        .apply(&ModelEdit::OpenProject {
+            repository: directory.path().into(),
+            name: "Deferred sending_retained fixture".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    let initial = store
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: None,
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: directory.path().into(),
+                        directory: directory.path().into(),
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Initial".into(),
+                idempotency_key: "deferred-init".into(),
+            },
+            1,
+        )
+        .unwrap();
+    store
+        .bind_agent(initial.agent.id, None, HostedSession::Chat(source.clone()))
+        .unwrap();
+    let started = store
+        .update_agent_run(
+            initial.run.id,
+            initial.run.revision,
+            Update::Started {
+                provider_key: "init-turn".into(),
+            },
+            2,
+        )
+        .unwrap();
+    store
+        .update_agent_run(
+            started.id,
+            started.revision,
+            Update::Finished {
+                state: RunState::Succeeded,
+                result: Default::default(),
+            },
+            3,
+        )
+        .unwrap();
+
+    let deferred = store
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: None,
+                destination: Destination::Existing(initial.agent.id),
+                prompt: "Deferred".into(),
+                idempotency_key: "deferred-pending-send".into(),
+            },
+            10,
+        )
+        .unwrap();
+    let mut claim = store
+        .claim_agent_dispatch_staged(&deferred, &prior_proof, 11)
+        .unwrap()
+        .unwrap();
+    let once_name =
+        crate::host::chat::retained_actor::run_claim_name(deferred.run.id, claim.claim_id);
+    assert_eq!(
+        store
+            .arm_retained_send(
+                deferred.run.id,
+                &mut claim,
+                actor_instance,
+                once_name.clone()
+            )
+            .unwrap(),
+        crate::host::model::ClaimCas::Applied
+    );
+
+    let seal = Arc::new(Seal::new(store.mailbox_key().unwrap()));
+    let frames = Arc::new(store.open_delivered_frames().unwrap());
+    let registry = Arc::new(Mutex::new(store));
+    let courier = Handle(Arc::new(Inner {
+        claim_epoch: uuid::Uuid::new_v4(),
+        update_runtime: None,
+        host: Arc::downgrade(&host),
+        registry: registry.clone(),
+        seal,
+        frames: Some(frames),
+        state: Mutex::default(),
+        wait: wait::Wait::new(),
+        devices: Default::default(),
+        limits: Mutex::default(),
+        replanned: Mutex::default(),
+        yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
+        continuations: Default::default(),
+        scanned_generation: Mutex::new(None),
+        scanned: Condvar::new(),
+        answering: Default::default(),
+    }));
+
+    // 1. While pending on the helper, courier defers and keeps SendingRetained intact.
+    helper.script.lock().unwrap().pending_names = vec![once_name.clone()];
+    assert!(courier.recover_claims(&host).is_some());
+    assert!(
+        !registry
+            .lock()
+            .unwrap()
+            .agent_run_is_queued(deferred.run.id)
+            .unwrap()
+    );
+    assert_eq!(
+        registry
+            .lock()
+            .unwrap()
+            .pending_retained_sends(&current_proof)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Once helper settles the input as refused/untaken (neither taken nor pending,
+    //    nor in retained_runs), courier retracts to UNSENT preserving $.retained_send_attempt.
+    helper.script.lock().unwrap().pending_names.clear();
+    assert_eq!(courier.recover_claims(&host), None);
+    {
+        let reg = registry.lock().unwrap();
+        assert!(reg.agent_run_is_queued(deferred.run.id).unwrap());
+        assert_eq!(
+            reg.retained_send_attempt(deferred.run.id).unwrap(),
+            Some(RetainedSendAttempt {
+                actor_instance,
+                once_name,
+            })
+        );
+    }
+
+    // 3. A deferred run whose helper disappeared fails closed to State::Interrupted.
+    let refreshed = {
+        let reg = registry.lock().unwrap();
+        Accepted {
+            agent: reg.agent(initial.agent.id).unwrap(),
+            run: reg.agent_run(deferred.run.id).unwrap(),
+            created: true,
+        }
+    };
+    let mut dead_claim = registry
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&refreshed, &prior_proof, 20)
+        .unwrap()
+        .unwrap();
+    let dead_once =
+        crate::host::chat::retained_actor::run_claim_name(deferred.run.id, dead_claim.claim_id);
+    assert_eq!(
+        registry
+            .lock()
+            .unwrap()
+            .arm_retained_send(deferred.run.id, &mut dead_claim, actor_instance, dead_once)
+            .unwrap(),
+        crate::host::model::ClaimCas::Applied
+    );
+    host.lock().unwrap().chats.remove(&session);
+    assert_eq!(courier.recover_claims(&host), None);
+    assert_eq!(
+        registry
+            .lock()
+            .unwrap()
+            .agent_run(deferred.run.id)
+            .unwrap()
+            .state,
+        RunState::Interrupted
+    );
 }

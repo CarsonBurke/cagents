@@ -33,6 +33,7 @@
 use super::{Adapter, HeldPrompt, MetadataWake, ProcessSpec, QueuedInput, Step};
 use crate::agent::background::Tasks;
 use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary};
+use crate::chat::failure::{permission, setting};
 use crate::chat::json_size::encoded_len;
 use crate::chat::{
     self, Capabilities, Choice, Command, Event, Item, ItemContent, Launch, PlanState, PlanStep,
@@ -96,6 +97,8 @@ fn title_text(value: &Value) -> Option<&str> {
 
 /// What one agent needs beyond the protocol itself.
 pub struct Profile {
+    /// Which cagents provider speaks this ACP profile.
+    pub provider: crate::agent::Provider,
     /// The agent's name in what cagents tells the reader.
     pub label: &'static str,
     /// Turns the conversation's launch, the terminal command it was started
@@ -276,9 +279,7 @@ pub(crate) fn create_prepared(
         Provider::Antigravity => {
             let policy = policy
                 .filter(|policy| startup.bypass || policy.preserves_tool_rules())
-                .ok_or(
-                    "Antigravity's chosen permission rules are missing. The conversation was not started.",
-                )?;
+                .ok_or(permission::RULES_MISSING)?;
             let records = antigravity_records::Records::for_launch(&launch.recipe);
             create_antigravity(launch, startup, records, Some(&policy))
         }
@@ -485,7 +486,7 @@ impl Setting {
         match self {
             Self::Model { model, .. } => ("model", model),
             Self::Reasoning(level) => ("reasoning level", level),
-            Self::Mode(mode) => ("mode", mode),
+            Self::Mode(mode) => (setting::MODE, mode),
         }
     }
 }
@@ -529,9 +530,10 @@ struct Turn {
     /// A later steer may be refused. Hold the newest result from a prompt
     /// that did run until we know what happened to the later requests.
     latest_result: Option<PromptResult>,
-    /// The newest request that could not run without sign-in or allowance,
-    /// or that was a steer the agent refused, back in the queue.
-    queue_blocked_at: Option<u64>,
+    /// The newest request that could not run without sign-in, usage quota or
+    /// allowance, or that was a steer the agent refused, back in the queue,
+    /// together with why the queue is held.
+    queue_blocked_at: Option<(u64, QueueHold)>,
     key: String,
     phase: TurnPhase,
     /// The reader wrote another message since they stopped the turn, so the
@@ -557,6 +559,28 @@ enum TurnPhase {
     WaitingOnBackground,
     /// `session/cancel` has been sent; the reply decides how the turn ended.
     Cancelling,
+}
+
+/// Why the queue is held between turns rather than starting by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueHold {
+    /// Held because a turn failed for want of sign-in; verified sign-in
+    /// recovery on a provider that rereads its sign-in can release it.
+    SignIn,
+    /// Held by a reader Stop, a usage limit or lack of allowance, or a
+    /// returned unread steer. Only the reader's own action releases it.
+    Other,
+}
+
+impl QueueHold {
+    /// Combines two hold reasons; a non-sign-in hold (such as a person's Stop)
+    /// always outranks a sign-in hold.
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::SignIn, Self::SignIn) => Self::SignIn,
+            _ => Self::Other,
+        }
+    }
 }
 
 struct PromptResult {
@@ -776,6 +800,9 @@ struct Acp {
     /// Whether the agent approves every tool request itself, which it shows
     /// no sign of: its mode stays the one it started in.
     bypass: bool,
+    /// Whether a subagent's edits may be approved where the conversation's own
+    /// are: nobody turned its project off, and no change of its mode failed.
+    subagents_may_edit: bool,
     /// The conversation's launch, kept to start Antigravity again with or
     /// without its bypass switch, which lasts as long as the process.
     antigravity_launch: Option<Launch>,
@@ -839,7 +866,7 @@ struct Acp {
     queued_turn_reserved: bool,
     /// The last turn left the queue for the reader to start, which a new
     /// process for another permission mode does not change.
-    queue_held: bool,
+    queue_hold: Option<QueueHold>,
     /// A reply can arrive before its request is fully written. Keep transport
     /// custody separate from settlement, ordered by ACP request ID.
     staged_queue: BTreeMap<u64, StagedQueue>,
@@ -888,6 +915,7 @@ impl Acp {
             antigravity_startup_policy: None,
             antigravity_authorized_mode: None,
             bypass: false,
+            subagents_may_edit: false,
             antigravity_launch: None,
             startup: None,
             permission_arguments: Vec::new(),
@@ -915,7 +943,7 @@ impl Acp {
             generating: false,
             courier_steer: None,
             queued_turn_reserved: false,
-            queue_held: false,
+            queue_hold: None,
             staged_queue: BTreeMap::new(),
             next_queued: 0,
             queue_tag: uuid::Uuid::new_v4().simple().to_string()[..8].to_owned(),
@@ -1037,6 +1065,27 @@ impl Acp {
         } else {
             rpc::error_message(error)
         }
+    }
+
+    fn provider_error_item(&self, request: u64, message: String) -> Item {
+        let mut item = Item {
+            started_at: None,
+            id: format!(
+                "acp-error:{}:{}:{request}",
+                self.session_id(),
+                self.process_tag
+            ),
+            role: Role::System,
+            content: ItemContent::Text {
+                text: message,
+                thinking: false,
+                phase: chat::Phase::Commentary,
+            },
+            at: None,
+        };
+        let marked = chat::failure::mark_provider_error(self.profile.provider, &mut item);
+        debug_assert!(marked);
+        item
     }
 
     fn fail(&mut self, message: String, step: &mut Step) {
@@ -1249,6 +1298,7 @@ impl Acp {
                 .map(|settings| settings.document.clone()),
         });
         fresh.resumed_in_place = true;
+        fresh.subagents_may_edit = self.subagents_may_edit;
         fresh.chosen_mode = Some(target.to_owned());
         fresh.title = self.title.clone();
         fresh.usage = self.usage.clone();
@@ -1259,7 +1309,7 @@ impl Acp {
         fresh.commands = self.commands.clone();
         fresh.next_queued = self.next_queued;
         fresh.queue_tag = self.queue_tag.clone();
-        fresh.queue_held = self.queue_held;
+        fresh.queue_hold = self.queue_hold;
         let mut initial = fresh.initialize()?;
         // Nothing fallible follows: what moves cannot be lost to a failure.
         fresh.segment_ids = std::mem::take(&mut self.segment_ids);
@@ -1293,6 +1343,24 @@ impl Acp {
         })
     }
 
+    /// Whether the conversation approves file edits by itself: it was started
+    /// with the bypass switch, is still in the mode that goes with it, and
+    /// nothing else restricts it. Antigravity 1.6.4 holds neither that mode nor
+    /// what it covers for the subagents it starts, which then ask for each
+    /// edit. Whatever else one asks for goes to the reader: Antigravity asks
+    /// despite the switch for what an organisation forbids.
+    fn approves_edits_unasked(&self) -> bool {
+        self.bypass
+            && self.subagents_may_edit
+            && !self.mode_pending()
+            && self.config.current_mode() == Some(crate::agent::antigravity::BYPASS_SESSION_MODE)
+            && self.bypass_restrictions.is_empty()
+            // The account's settings bind the process as they are now.
+            && self.antigravity_launch.as_ref().is_some_and(|launch| {
+                antigravity::bypass_restrictions(launch, &launch.recipe.arguments).is_empty()
+            })
+    }
+
     /// What the reader is told the agent's mode `own` means: that nothing
     /// asks, where the agent was started to approve everything.
     fn shown_mode(&self, own: &str) -> String {
@@ -1313,13 +1381,30 @@ impl Acp {
         })
     }
 
+    /// Before the agent is asked for `requested`, has the conversation reopen
+    /// asking until that is confirmed, so that a crash or a failed write after
+    /// the setter cannot revive a broader mode. One that opens in the mode it is
+    /// saved in keeps that, however its process ends.
     fn guard_antigravity_mode_change(&mut self, requested: &str) -> std::io::Result<()> {
+        if self.stage != Stage::Ready
+            && let Some((records, session)) =
+                self.antigravity_records.as_ref().zip(self.session.as_ref())
+            && records.permission_mode(session).as_deref()
+                == Some(self.profile.mode_meaning(requested))
+        {
+            return Ok(());
+        }
+        self.save_asking_mode(requested)
+    }
+
+    /// Has the conversation reopen in a mode that asks, as the agent doesn't
+    /// have `requested`.
+    fn save_asking_mode(&mut self, requested: &str) -> std::io::Result<()> {
         let Some((records, session)) = self.antigravity_records.as_ref().zip(self.session.as_ref())
         else {
             return Ok(());
         };
-        // A crash or failed write after the setter cannot revive a broader
-        // mode. Keep Plan if the request or either known prior choice needs it.
+        // Keep Plan if the request or either known prior choice needs it.
         let fallback = if requested == "plan"
             || self.config.current_mode() == Some("plan")
             || self.last_saved_antigravity_mode.as_deref() == Some("plan")
@@ -1346,9 +1431,7 @@ impl Acp {
         };
         let saved = records
             .save_permission_mode(session, mode, true)
-            .map_err(|error| {
-                format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not made.")
-            })?;
+            .map_err(permission::mode_unprotected)?;
         self.last_saved_antigravity_mode = saved.then(|| mode.to_owned());
         self.last_saved_chosen = saved;
         Ok(())
@@ -1411,15 +1494,12 @@ impl Acp {
             } else if records.invalidate_permission_mode(session).is_ok() && fallback == "default" {
                 self.last_saved_antigravity_mode = None;
             } else {
-                self.fail_settings(
-                    format!("Antigravity stopped because its saved permission mode could not be updated safely: {error}. Repair access to cagents' local data before reopening the conversation."),
-                    step,
-                );
+                self.fail_settings(permission::mode_unsafe(error), step);
                 return;
             }
         }
         step.events.push(Event::Error {
-            message: format!("Antigravity could not save its current permission mode: {error}. The conversation will reopen in a safer mode."),
+            message: permission::mode_not_saved(error),
             fatal: false,
         });
     }
@@ -1499,10 +1579,7 @@ impl Acp {
                 Setting::Mode(mode) => (self.config.mode_setter(), self.config.offers_mode(mode)),
             };
             let Some(setter) = setter.filter(|_| offered) else {
-                let message = format!(
-                    "{} does not offer the {what} {value:?} in this conversation.",
-                    self.profile.label
-                );
+                let message = setting::not_offered(self.profile.label, what, value);
                 if let Setting::Reasoning(level) = &setting {
                     // The initial catalog can omit a requested level. It
                     // becomes required if the provider offers it before send.
@@ -1523,11 +1600,7 @@ impl Acp {
                 && (self.stage == Stage::Ready || self.resume.is_some())
                 && let Err(error) = self.guard_antigravity_mode_change(requested)
             {
-                self.setting_failed(
-                    &setting,
-                    format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not sent."),
-                    step,
-                );
+                self.setting_failed(&setting, permission::mode_unprotected(error), step);
                 continue;
             }
             let session = self.session_id().to_owned();
@@ -1602,12 +1675,12 @@ impl Acp {
     }
 
     fn setting_failed(&mut self, setting: &Setting, mut message: String, step: &mut Step) {
+        let by_account = message.starts_with(chat::ACP_SIGN_IN_PREFIX)
+            || message.starts_with(chat::ACP_NO_ALLOWANCE_PREFIX);
         let required = match setting {
             // The switch still approves what it can on its own.
             Setting::Mode(_) if self.bypass => {
-                if !message.starts_with(chat::ACP_SIGN_IN_PREFIX)
-                    && !message.starts_with(chat::ACP_NO_ALLOWANCE_PREFIX)
-                {
+                if !by_account {
                     let end = message.trim_end().trim_end_matches('.').len();
                     message.truncate(end);
                     message.push_str(". It may still ask before it edits files.");
@@ -1618,6 +1691,15 @@ impl Acp {
             _ => self.choosing_first_model(),
         };
         if required {
+            // A saved mode the agent no longer takes would fail every process
+            // the conversation is opened in.
+            if let Setting::Mode(mode) = setting
+                && self.resume.is_some()
+                && !by_account
+                && let Err(error) = self.save_asking_mode(mode)
+            {
+                tracing::warn!(%error, "Cannot save that a conversation asks when it reopens");
+            }
             self.fail_settings(message, step);
         } else {
             step.events.push(Event::Error {
@@ -1663,7 +1745,7 @@ impl Acp {
     }
 
     fn unconfirmed_setting(&self, what: &str, value: &str) -> String {
-        format!("{} did not confirm {what} {value:?}.", self.profile.label)
+        setting::not_confirmed(self.profile.label, what, value)
     }
 
     fn setting_applied(
@@ -1765,7 +1847,7 @@ impl Acp {
         if !confirmed {
             let (what, value) = setting.choice();
             let what = if matches!(setting, Setting::Mode(_)) {
-                "permission mode"
+                setting::PERMISSION_MODE
             } else {
                 what
             };
@@ -1792,7 +1874,7 @@ impl Acp {
         step.events.push(Event::Ready(true));
         // What was queued behind the turn the restart waited on goes now,
         // unless that turn left it to the reader.
-        if self.resumed_in_place && !self.queued.is_empty() && !self.queue_held {
+        if self.resumed_in_place && !self.queued.is_empty() && self.queue_hold.is_none() {
             self.activity.set_reserved(true);
             self.queued_turn_reserved = true;
         }
@@ -1877,7 +1959,7 @@ impl Acp {
         let reserved = self.activity.reserve_turn();
         debug_assert!(reserved);
         self.activity.set_reserved(false);
-        self.queue_held = false;
+        self.queue_hold = None;
         self.turn = Some(Turn {
             requests: vec![id],
             first_request: id,
@@ -2283,15 +2365,28 @@ impl Acp {
             Self::confirm_turn_start(&mut self.activity, &mut step.events);
         }
         let cancelling = turn.phase == TurnPhase::Cancelling;
-        let blocks_queue = outcome
-            .is_err_and(|error| (self.profile.sign_in_required)(error) || no_allowance(error));
         let failed_steer = request != turn.first_request && outcome.is_err();
         // Work seen while a steer was the only prompt open makes its result
         // the turn's. It can be the end of the reply before it, so only what
         // the agent then says of the steer tells whether it was read.
         let refused_steer = failed_steer && turn.observed_steer != Some(request);
         let has_stop_reason = outcome.is_ok_and(|result| result["stopReason"].is_string());
-        let (outcome, notice) = self.turn_outcome(outcome, cancelling);
+        let (outcome_kind, notice) = self.turn_outcome(outcome, cancelling);
+        let failure_kind = notice
+            .as_deref()
+            .and_then(|message| chat::failure::Failure::parse(self.profile.provider, message))
+            .map(|failure| failure.kind);
+        let sign_in_block = outcome.is_err_and(self.profile.sign_in_required)
+            || failure_kind == Some(chat::failure::FailureKind::Authentication);
+        let blocks_queue = sign_in_block
+            || outcome.is_err_and(no_allowance)
+            || matches!(
+                failure_kind,
+                Some(
+                    chat::failure::FailureKind::AccountLimit
+                        | chat::failure::FailureKind::NoAllowance
+                )
+            );
         // The courier hears of a refusal of its own message, unless it says
         // what the reader must do.
         let courier = refused_steer
@@ -2304,6 +2399,12 @@ impl Acp {
                 .reduce(|all, courier| all && courier)
                 == Some(true);
         if let Some(message) = notice.filter(|_| !courier) {
+            if !refused_steer {
+                self.segment = None;
+                step.events.push(Event::Item(
+                    self.provider_error_item(request, message.clone()),
+                ));
+            }
             step.events.push(Event::Error {
                 message,
                 fatal: false,
@@ -2324,8 +2425,16 @@ impl Acp {
         // A steer refused while the turn is being stopped says nothing of what
         // the agent would take next.
         if blocks_queue || (returned && !cancelling) {
+            let reason = if sign_in_block {
+                QueueHold::SignIn
+            } else {
+                QueueHold::Other
+            };
             let went = turn.queue_goes_after_stop();
-            turn.queue_blocked_at = Some(turn.queue_blocked_at.unwrap_or(request).max(request));
+            turn.queue_blocked_at = Some(match turn.queue_blocked_at {
+                Some((blocked, existing)) => (blocked.max(request), existing.combine(reason)),
+                None => (request, reason),
+            });
             if went {
                 step.events.push(self.capabilities());
             }
@@ -2333,8 +2442,8 @@ impl Acp {
         let turn = self.turn.as_mut().expect("active prompt");
         // Antigravity may answer only one of several prompts after
         // session/cancel. The first exact cancellation confirms the Stop.
-        if cancelling && outcome == Kind::Cancelled {
-            return self.end_turn(request, outcome, step);
+        if cancelling && outcome_kind == Kind::Cancelled {
+            return self.end_turn(request, outcome_kind, step);
         }
         if !refused_steer
             && turn
@@ -2344,7 +2453,7 @@ impl Acp {
         {
             turn.latest_result = Some(PromptResult {
                 request,
-                outcome,
+                outcome: outcome_kind,
                 has_stop_reason,
             });
         }
@@ -2505,18 +2614,31 @@ impl Acp {
         // A refusal to work or a stop, however the turn then ended, leaves the
         // queue for the reader's next message or an explicit queue action. A
         // message they wrote since the Stop is that next message.
-        let held = if cancelling {
-            !goes_after_stop
+        let hold = if cancelling {
+            (!goes_after_stop).then_some(QueueHold::Other)
         } else {
+            let blocked = turn
+                .queue_blocked_at
+                .filter(|&(blocked, _)| request <= blocked || kind != Kind::Succeeded)
+                .map(|(_, reason)| reason);
             // Held through a command, which lets go of nothing.
-            self.queue_held
-                || returned
-                || kind == Kind::Cancelled
-                || turn
-                    .queue_blocked_at
-                    .is_some_and(|blocked| request <= blocked || kind != Kind::Succeeded)
+            let mut hold = self.queue_hold;
+            let combine = |current: Option<QueueHold>, next: QueueHold| {
+                Some(current.map_or(next, |existing| existing.combine(next)))
+            };
+            if kind == Kind::Cancelled {
+                hold = combine(hold, QueueHold::Other);
+            }
+            if let Some(reason) = blocked {
+                hold = combine(hold, reason);
+            }
+            if returned && blocked != Some(QueueHold::SignIn) {
+                hold = combine(hold, QueueHold::Other);
+            }
+            hold
         };
-        self.queue_held = held;
+        self.queue_hold = hold;
+        let held = hold.is_some();
         // A mode change waiting on this turn goes first: the new process
         // takes the queue and starts it once it is ready.
         let follows = !held && !self.queued.is_empty() && self.restart_to.is_none();
@@ -2662,6 +2784,7 @@ fn restart_mode_label(meaning: &str) -> &str {
 /// `--model`, `--reasoning` and `--mode`.
 #[cfg(test)]
 pub(crate) static TEST_PROFILE: Profile = Profile {
+    provider: crate::agent::Provider::Antigravity,
     label: "Fake ACP agent",
     launch: test_launch,
     max_image_bytes: 1024 * 1024,

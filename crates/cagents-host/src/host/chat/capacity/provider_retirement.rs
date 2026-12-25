@@ -228,6 +228,9 @@ impl Sweep {
     }
 }
 
+/// How often a wait for an idle close checks whether this daemon is parting.
+const PARTING_CHECK: Duration = Duration::from_millis(20);
+
 /// Lets a send that raced an idle close wait for its disposition without
 /// holding the host lock or entering the provider's command queue.
 #[derive(Default)]
@@ -242,17 +245,33 @@ impl Completion {
         self.changed.notify_all();
     }
 
-    pub(in crate::host) fn wait(&self, until: Instant) -> bool {
-        let finished = self.finished.lock().unwrap_or_else(|p| p.into_inner());
-        let (finished, _) = self
-            .changed
-            .wait_timeout_while(
-                finished,
-                until.saturating_duration_since(Instant::now()),
-                |finished| !*finished,
-            )
-            .unwrap_or_else(|p| p.into_inner());
-        *finished
+    /// Wakes waiters so they recheck their stop condition without marking the
+    /// close finished.
+    pub(in crate::host) fn wake(&self) {
+        drop(self.finished.lock().unwrap_or_else(|p| p.into_inner()));
+        self.changed.notify_all();
+    }
+
+    pub(in crate::host) fn wait(&self, until: Instant, mut stop: impl FnMut() -> bool) -> bool {
+        let mut finished = self.finished.lock().unwrap_or_else(|p| p.into_inner());
+        while !*finished {
+            if stop() {
+                return false;
+            }
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            // A condition variable wakes for completion, not gate changes.
+            // Sample `stop` while waiting so parting ends the wait promptly
+            // even when nothing wakes this condvar directly.
+            finished = self
+                .changed
+                .wait_timeout(finished, remaining.min(PARTING_CHECK))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        true
     }
 }
 
@@ -376,6 +395,9 @@ impl Retirement {
         }
         match retired {
             Ok(true) => {
+                if self.candidate.handle.provider_confirmed_stopped() {
+                    agent_execution::note_interrupted_provider_ended(host, self.fence.source());
+                }
                 if self.candidate.outdated_actor {
                     match retained_actor::finish_outdated_exited_attachment(
                         host,
@@ -624,6 +646,79 @@ mod tests {
     }
 
     #[test]
+    fn completion_wait_ends_promptly_when_stopped_or_finished() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Finishes normally before deadline.
+        let completion = Arc::new(Completion::default());
+        let waiter = Arc::clone(&completion);
+        let handle =
+            thread::spawn(move || waiter.wait(Instant::now() + Duration::from_secs(6), || false));
+        thread::sleep(Duration::from_millis(10));
+        completion.finish();
+        assert!(handle.join().unwrap());
+
+        // Already stopped returns immediately without waiting for `until`.
+        let completion = Completion::default();
+        let started = Instant::now();
+        assert!(!completion.wait(started + Duration::from_secs(6), || true));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Wakes promptly when `stop` becomes true and `wake` is called.
+        let completion = Arc::new(Completion::default());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let waiter = Arc::clone(&completion);
+        let stop_flag = Arc::clone(&stopped);
+        let handle = thread::spawn(move || {
+            waiter.wait(Instant::now() + Duration::from_secs(6), || {
+                stop_flag.load(Ordering::Acquire)
+            })
+        });
+        thread::sleep(Duration::from_millis(10));
+        let woken = Instant::now();
+        stopped.store(true, Ordering::Release);
+        completion.wake();
+        assert!(!handle.join().unwrap());
+        assert!(woken.elapsed() < Duration::from_secs(1));
+
+        // Wakes promptly via `PARTING_CHECK` even if nothing calls `wake`.
+        let completion = Arc::new(Completion::default());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let waiter = Arc::clone(&completion);
+        let stop_flag = Arc::clone(&stopped);
+        let handle = thread::spawn(move || {
+            waiter.wait(Instant::now() + Duration::from_secs(6), || {
+                stop_flag.load(Ordering::Acquire)
+            })
+        });
+        thread::sleep(Duration::from_millis(10));
+        let woken = Instant::now();
+        stopped.store(true, Ordering::Release);
+        assert!(!handle.join().unwrap());
+        assert!(woken.elapsed() < Duration::from_secs(1));
+
+        // A `wake` while `stop` stays false does not cut the wait short.
+        let completion = Arc::new(Completion::default());
+        let finished = Arc::new(AtomicBool::new(false));
+        let waiter = Arc::clone(&completion);
+        let finished_check = Arc::clone(&finished);
+        let handle = thread::spawn(move || {
+            let result = waiter.wait(Instant::now() + Duration::from_secs(6), || false);
+            (result, finished_check.load(Ordering::Acquire))
+        });
+        thread::sleep(Duration::from_millis(10));
+        completion.wake();
+        thread::sleep(Duration::from_millis(40));
+        finished.store(true, Ordering::Release);
+        completion.finish();
+        assert_eq!(handle.join().unwrap(), (true, true));
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn an_ordinary_saved_pane_parks_and_queued_work_can_reopen_it() {
         use crate::{
             model::{CardId, CardKind},
@@ -876,10 +971,17 @@ mod tests {
         OpensLooser,
     }
 
+    /// The thread of this process's one test, which no other test's Codex has:
+    /// a daemon looks through every process for one that still writes to the
+    /// thread it opens again.
     #[cfg(target_os = "linux")]
-    const CODEX_THREAD: &str = "72200000-1111-4111-8111-111111111111";
+    fn codex_thread() -> &'static str {
+        static THREAD: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+        &THREAD
+    }
 
-    /// An idle Codex agent on the fixture server, in [`CODEX_THREAD`], that
+    /// An idle Codex agent on the fixture server, in [`codex_thread`], that
     /// has finished its first run.
     #[cfg(target_os = "linux")]
     fn codex_agent(
@@ -902,7 +1004,7 @@ mod tests {
 
         let home = root.join("home/.codex");
         agent_execution::tests::install_codex(root);
-        let thread = CODEX_THREAD;
+        let thread = codex_thread();
         std::fs::write(
             home.join("fixture-turn.json"),
             serde_json::json!({"threadId":thread,"name":"Idle Codex","items":[],"answer":"Done."})
@@ -1039,9 +1141,9 @@ mod tests {
         assert!(!successor.same_actor(&handle));
         assert_eq!(
             successor.confirmed_session_id().as_deref(),
-            Some(CODEX_THREAD)
+            Some(codex_thread())
         );
-        assert_eq!(resumed(), format!("{CODEX_THREAD}\n"));
+        assert_eq!(resumed(), format!("{}\n", codex_thread()));
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
@@ -1192,7 +1294,7 @@ mod tests {
             let registry = agent_execution::registry(&host).unwrap();
             let mut registry = registry.lock().unwrap();
             registry
-                .save_owed_modes(&[(CODEX_THREAD.to_owned(), "yolo".to_owned())].into())
+                .save_owed_modes(&[(codex_thread().to_owned(), "yolo".to_owned())].into())
                 .unwrap();
             host.services().owed_modes().load(&registry).unwrap();
         }
@@ -1321,12 +1423,12 @@ mod tests {
         next.load(&agent_execution::registry(&host).unwrap().lock().unwrap())
             .unwrap();
         assert_eq!(
-            next.get(CODEX_THREAD).as_deref(),
+            next.get(codex_thread()).as_deref(),
             Some("readOnly"),
             "the next process is given the one Codex took last"
         );
         assert!(
-            !next.chose(CODEX_THREAD, |mode| mode == "yolo"),
+            !next.chose(codex_thread(), |mode| mode == "yolo"),
             "the narrower choice ended the one before"
         );
         drop(choosing);
@@ -1361,7 +1463,7 @@ mod tests {
         // It has more than this. A chat goes on without one that allows more.
         agent_execution::continuation::opens(&host, &session, Some("readOnly"));
         assert_eq!(
-            host.services().owed_modes().get(CODEX_THREAD).as_deref(),
+            host.services().owed_modes().get(codex_thread()).as_deref(),
             Some("readOnly")
         );
         host.lock()
@@ -1660,7 +1762,7 @@ mod tests {
             .unwrap();
         }
         let (agent, source, handle) = codex_agent(&host, request, root);
-        let thread = CODEX_THREAD;
+        let thread = codex_thread();
 
         agent_execution::tests::eventually(
             || {
@@ -1935,6 +2037,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_resumed_provider_can_retire_without_receiving_a_turn() {
         if isolated_retained() {
             return;
@@ -2081,6 +2187,10 @@ mod tests {
     /// Text and items are not announced to the daemon, which then holds an
     /// older generation than the provider's helper.
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn output_after_the_turn_does_not_put_off_a_retirement() {
         if isolated_retained() {
             return;
@@ -2110,6 +2220,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_settled_turn_with_a_pending_permission_keeps_its_provider() {
         if isolated_retained() {
             return;
@@ -2150,6 +2264,10 @@ mod tests {
 
     /// Its provider couldn't start again before a newer version is back.
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn an_agent_that_needs_a_newer_version_keeps_its_idle_provider() {
         if isolated_retained() {
             return;
@@ -2304,6 +2422,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_visible_chat_parks_and_refuses_fresh_input_before_delivery() {
         if isolated_retained() {
             return;
@@ -2391,6 +2513,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_phone_keeps_following_a_parked_chat_and_resumes_it_by_name() {
         use crate::{
             control::{ControlClient, ControlError},
@@ -2491,6 +2617,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_prompt_racing_an_idle_close_reopens_the_same_conversation_once() {
         if isolated_retained() {
             return;
@@ -2569,6 +2699,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_parked_author_gets_exact_feedback_posted_during_and_after_retirement() {
         use crate::{
             agent::ActivityState,
@@ -2692,6 +2826,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_compaction_reopens_a_parked_provider() {
         use crate::agent_execution::{CompactionState, Operation, Reply};
 
@@ -2774,6 +2912,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_start_that_panicked_keeps_no_provider_from_making_room() {
         if isolated_retained() {
             return;
@@ -2800,6 +2942,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_start_that_panicked_keeps_no_provider_from_parking_or_reopening() {
         if isolated_retained() {
             return;
@@ -2831,6 +2977,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_parked_provider_restores_confirmed_settings_before_the_next_prompt() {
         if isolated_retained() {
             return;
@@ -2920,6 +3070,10 @@ mod tests {
     /// An Antigravity chat runs under its own copy of the account's tool
     /// rules, so it goes on under that copy whatever the account allows by then.
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_parked_antigravity_chat_keeps_its_settings_when_its_account_allows_more() {
         use agent_execution::tests::acp_mode;
 
@@ -3080,6 +3234,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn outdated_actor_stays_until_long_idle_then_rotates_and_resumes_on_current_helper() {
         if isolated_retained() {
             return;
@@ -3191,6 +3349,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn outdated_actor_stops_while_subscribed_and_reaps_helper_once_detached() {
         if isolated_retained() {
             return;
@@ -3247,6 +3409,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn outdated_actor_preserves_pending_permission_and_active_work() {
         if isolated_retained() {
             return;
@@ -3287,6 +3453,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn legacy_outdated_actor_uses_try_stop_if_idle_and_reaps_helper() {
         if isolated_retained() {
             return;
@@ -3339,6 +3509,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn outdated_actor_rejects_unconfirmed_session_and_returning_terminal() {
         if isolated_retained() {
             return;

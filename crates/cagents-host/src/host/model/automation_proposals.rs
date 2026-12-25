@@ -97,7 +97,10 @@ impl Registry {
                         (
                             created,
                             asks.id,
-                            format!("Run “{}” on a schedule", asks.name),
+                            format!(
+                                "Run “{}” on a schedule",
+                                crate::hidden_text::shown_line(&asks.name)
+                            ),
                         )
                     })
                     .map_err(|error| error.to_string())
@@ -540,6 +543,7 @@ mod tests {
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         };
         let proposal = registry

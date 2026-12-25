@@ -960,7 +960,7 @@ fn native_handoff_represents_selected_account_absence_despite_daemon_credentials
     #[cfg(target_os = "macos")]
     let temporary = tempfile::tempdir().unwrap();
     #[cfg(target_os = "macos")]
-    let sleep = locally_signed_fixture(temporary.path(), "sleep", "/bin/sleep");
+    let sleep = locally_signed_fixture(temporary.path(), "sleep");
     let mut child = std::process::Command::new(sleep)
         .arg("10")
         .env_clear()
@@ -2281,16 +2281,41 @@ fn live_binding_preserves_permissions_without_replaying_consumed_prompts() {
 }
 
 #[cfg(all(feature = "host", target_os = "macos"))]
-fn locally_signed_fixture(directory: &Path, name: &str, original: &str) -> std::path::PathBuf {
-    // Darwin can withhold the environment of restricted system binaries.
+const AGENT_RECOVERY_FIXTURE_MARKER: &str = ".agent-recovery-fixture";
+
+#[cfg(all(feature = "host", target_os = "macos"))]
+extern "C" fn hold_agent_recovery_fixture() {
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    let Some(directory) = executable.parent() else {
+        return;
+    };
+    if !directory.join(AGENT_RECOVERY_FIXTURE_MARKER).is_file() {
+        return;
+    }
+    let seconds = std::env::args()
+        .nth(1)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(60);
+    std::thread::sleep(std::time::Duration::from_secs(seconds));
+    std::process::exit(0);
+}
+
+#[cfg(all(feature = "host", target_os = "macos"))]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static AGENT_RECOVERY_FIXTURE: extern "C" fn() = hold_agent_recovery_fixture;
+
+#[cfg(all(feature = "host", target_os = "macos"))]
+fn locally_signed_fixture(directory: &Path, name: &str) -> std::path::PathBuf {
+    std::hint::black_box(hold_agent_recovery_fixture as extern "C" fn());
+    // Darwin can withhold the environment of restricted Apple platform
+    // binaries, and ad-hoc re-signing an arm64e copy is killed by AMFI on
+    // Apple Silicon. Copy the arm64 test binary instead.
     let executable = directory.join(name);
-    fs::copy(original, &executable).unwrap();
-    let output = std::process::Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(&executable)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+    fs::write(directory.join(AGENT_RECOVERY_FIXTURE_MARKER), b"").unwrap();
     executable
 }
 
@@ -2323,7 +2348,7 @@ fn foreground_launcher_recovers_the_native_childs_exact_identity() {
     std::os::unix::fs::symlink("/bin/cat", &native).unwrap();
     #[cfg(target_os = "macos")]
     {
-        locally_signed_fixture(directory.path(), "codex", "/bin/cat");
+        locally_signed_fixture(directory.path(), "codex");
     }
     let home = directory.path().join("codex-home");
     let sessions = home.join("sessions");

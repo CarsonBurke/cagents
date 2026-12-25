@@ -1057,7 +1057,7 @@ pub fn start_codex_off(
 }
 
 /// `mode`, a chat's, by the names of its settings in `thread/start`.
-fn codex_modes(mode: &str) -> Option<BTreeMap<&'static str, &'static str>> {
+pub(super) fn codex_modes(mode: &str) -> Option<BTreeMap<&'static str, &'static str>> {
     let (approval, sandbox) = codex_launch(spec_mode(Provider::Codex, mode));
     [(&codex::APPROVAL, approval), (&codex::SANDBOX, sandbox?)]
         .into_iter()
@@ -1100,6 +1100,10 @@ fn codex_off(
     // that can't be told.
     let (mut held, mut untold) = (false, false);
     let picked = picked.and_then(codex_modes).unwrap_or_default();
+    if !picked.is_empty() {
+        let (unpicked, _) = codex_off(recipe, place, asked, settings_unread, None, system);
+        trust.unpicked = Some(Box::new(unpicked));
+    }
     let mut launched = codex::launched(&recipe.arguments);
     launched.extend(picked.clone());
     let asked = if picked.is_empty() {

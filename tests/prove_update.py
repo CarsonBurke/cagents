@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import signal
 import socket
@@ -182,19 +183,135 @@ class Ending(unittest.TestCase):
 
     def test_a_window_that_stayed_on_the_old_version_is_known_by_its_program(self):
         run = object.__new__(proof.InstalledProof)
-        here = Path(proof.os.readlink("/proc/self/exe")).resolve()
-        me = proof.os.getpid()
         run.root, run.version = Path("/var/tmp/tr12345678"), "new"
-        running = [{"pid": me, "argv": ["/versions/old/bin/cagents-ui", "--window", "primary"]},
-                   {"pid": me, "argv": ["/versions/old/bin/cagents-ui", "--watch-window", "7"]},
-                   {"pid": 1, "argv": ["/versions/new/bin/cagentsd"]}, {"pid": 2, "argv": []}]
         with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
-            for name in ("old", "new"):
-                Path(folder, name).mkdir()
-                Path(folder, name, "cagents-ui").symlink_to(here if name == "old" else "/bin/sh")
             run.versions = {name: Path(folder, name) for name in ("old", "new")}
+            old, new = (str(path.resolve() / "cagents-ui") for path in run.versions.values())
+            running = [{"exe": old, "argv": [old, "--window", "primary"]}, {"exe": new, "argv": [new, "--watch-window", "7"]},
+                       {"exe": "/bin/sh", "argv": ["sh"]}, {"exe": "", "argv": [old]}, {"exe": "", "argv": []}]
             with patch.object(proof.torture, "discover_root_processes", return_value=running):
-                self.assertEqual(run.window_versions(), ["old"])
+                self.assertEqual((run.window_versions(), run.window_versions(watchers=True)), (["old"], ["new"]))
+
+    def after_a_switch(self, follows=1.0, watcher_ends=11.0, titles=lambda at: ["a chat"],
+                       says=lambda at: ["Completed prompt t1 in 2 steps."], no_picture=False, chat_after=1.0):
+        """What is found wrong with a window that follows and changes at these seconds after the switch."""
+        run, failures, at = object.__new__(proof.InstalledProof), [], [0.0]
+
+        def rehearse(*arguments):
+            if arguments[0] == "shot" and no_picture:
+                raise RuntimeError("no picture")
+            if arguments == ("drive", "--json", "observe"):
+                return json.dumps({"runs": [{"ref": f"t{number}", "text": text, "x": 9}
+                                            for number, text in enumerate(says(at[0]))]})
+            return ""
+
+        def window_versions(watchers=False):
+            return ["old"] * (at[0] < watcher_ends) if watchers else ["new" if at[0] >= follows else "old"]
+        run.shown, run.version, run.legs, run.has_desktop = "a chat", "new", [{"leg": 1}], True
+        run.windows = SimpleNamespace(stopped=threading.Event(), join=lambda timeout: None, error=None,
+                                      is_alive=lambda: False, now=lambda: titles(at[0]),
+                                      seen=[(0.0, ["a chat"]), (0.5, []), (1.0, ["a chat"])],
+                                      longest_without_ms=lambda title=None: 90)
+        run.chat_back = SimpleNamespace(is_alive=lambda: chat_after is None or at[0] < chat_after,
+                                        join=lambda timeout: proof.time.sleep(min(timeout, (chat_after or 99.0) - at[0])),
+                                        stopped=threading.Event(), after_ms=chat_after and chat_after * 1000.0)
+        run.rehearse, run.window_versions = rehearse, window_versions
+        run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, kill_index))
+        with patch.object(proof.Proof, "verify_post_restart"), patch.object(proof.Proof, "settle_and_verify_end"), \
+                patch.object(proof.time, "sleep", lambda seconds: at.__setitem__(0, at[0] + seconds)), \
+                patch.object(proof.time, "monotonic", lambda: at[0]):
+            run.verify_post_restart(1, 10, 20)
+            run.settle_and_verify_end()
+        self.leg, self.waited = run.legs[-1], at[0]
+        return failures
+
+    def test_a_window_has_a_moment_to_follow_and_its_watcher_to_end(self):
+        self.assertEqual(self.after_a_switch(follows=20.0, watcher_ends=30.0), [])
+        self.assertEqual(self.after_a_switch(follows=60.0), [("window_stayed", 1)])
+        self.assertEqual(self.after_a_switch(watcher_ends=60.0), [("watcher_stayed", None)])
+
+    def test_a_window_is_judged_after_it_followed(self):
+        for then in ([], ["another chat"], ["a chat", "a chat"]):
+            self.assertEqual(self.after_a_switch(follows=7.0, titles=lambda at: ["a chat"] if at < 8.0 else then),
+                             [("window_differs", 1)])
+        self.assertEqual(self.after_a_switch(follows=3.5, titles=lambda at: ["a chat"] * (not 2.5 < at < 3.5)), [])
+
+    def test_the_chat_in_a_window_is_connected_again_in_the_end(self):
+        gave_up, tries = ["Could not reconnect this chat. Retry to"], ["Reconnecting", "Completed prompt t1"]
+        self.assertEqual(self.after_a_switch(follows=7.0, says=lambda at: gave_up if at > 9.0 else []),
+                         [("chat_not_reconnected", 1), ("chat_not_reconnected", None)])
+        for wrong in (tries, ["Message"], []):
+            self.assertEqual(self.after_a_switch(says=lambda at: wrong), [("chat_not_reconnected", None)])
+        self.assertEqual(self.after_a_switch(says=lambda at: tries if at < 12.0 else ["Ran echo step-1-t1"]), [])
+
+    def test_a_window_nobody_can_read_ends_no_run(self):
+        def unread(at):
+            raise RuntimeError("no picture")
+        self.assertEqual(self.after_a_switch(says=unread), [("window_unread", 1), ("window_unread", None)])
+        self.assertEqual(self.after_a_switch(no_picture=True), [("window_unread", 1), ("window_unread", None)])
+
+    def test_a_chat_that_comes_later_is_waited_for_and_gets_a_picture(self):
+        self.after_a_switch(watcher_ends=0.0)
+        at_once = self.waited
+        for after, took in ((40.0, 40000.0), (None, None)):
+            self.assertEqual(self.after_a_switch(watcher_ends=0.0, chat_after=after, no_picture=True),
+                             [("window_unread", 1), ("window_unread", 1), ("window_unread", None)])
+            self.assertEqual(self.leg["chat_in_window_ms"], took)
+        self.assertAlmostEqual(self.waited - at_once, 60.0, delta=0.5)
+
+    def test_a_chat_is_looked_for_from_the_windows_return_on(self):
+        windows, looks = SimpleNamespace(seen=[(0.0, ["a"])]), []
+
+        def shows_it():
+            looks.append(True)
+            if len(looks) == 1:
+                raise RuntimeError("not yet")
+            return len(looks) == 3
+        back = proof.ChatBack(windows, shows_it)
+        back.stopped = SimpleNamespace(wait=lambda seconds: next(waits))
+        waits = iter([False, False, True])
+        back.run()
+        self.assertEqual((looks, back.after_ms), ([], None))
+        windows.seen += [(1.0, []), (2.0, ["a"])]
+        waits = iter([False] * 9)
+        with patch.object(proof.time, "monotonic", lambda: 4.5):
+            back.run()
+        self.assertEqual((len(looks), back.after_ms), (3, 2500))
+
+    def test_a_switch_that_begins_without_a_window_is_a_failure_and_not_watched(self):
+        run, failures = object.__new__(proof.InstalledProof), []
+        run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, kill_index))
+        run.has_desktop, run.root, run.shown, run.rehearse = True, Path("/"), None, lambda *_: ""
+        for titles, watched in (([], False), (["a chat"], True)):
+            started = []
+            window = SimpleNamespace(now=lambda: titles, start=lambda: started.append(True))
+            with patch.object(proof, "Windows", return_value=window), \
+                    patch.object(proof, "ChatBack", lambda *_: SimpleNamespace(start=lambda: started.append(True))):
+                run.watch_windows({"leg": 2})
+            self.assertEqual((run.shown, len(started)), ("a chat" if watched else None, 2 * watched))
+        self.assertEqual(failures, [("window_missing", 2)])
+
+    def test_a_chat_is_opened_although_the_list_changes_before_the_click(self):
+        def opened(*chats):
+            """What is clicked when each click opens the next of `chats`."""
+            run, clicks, shows, at = object.__new__(proof.InstalledProof), [], [], [0.0]
+            window = object.__new__(proof.Windows)
+            window.now = lambda: shows[-1:]
+
+            def rehearse(*arguments):
+                if arguments[1] == "click":
+                    clicks.append(arguments[-1])
+                    shows.append(chats[len(clicks) - 1])
+                return json.dumps({"runs": [{"ref": f"t{len(clicks)}", "text": "Initial check for chat-1..."}]})
+            run.rehearse, run.windows = rehearse, window
+            with patch.object(proof.time, "sleep", lambda seconds: at.__setitem__(0, at[0] + seconds)), \
+                    patch.object(proof.time, "monotonic", lambda: at[0]):
+                run.open_chat()
+            return clicks
+        self.assertEqual(opened("chat-1 · Initial"), ["t0"])
+        self.assertEqual(opened("chat-2 · Initial", "chat-2 · Initial", "chat-1 · Initial"), ["t0", "t1", "t2"])
+        with self.assertRaises(RuntimeError):
+            opened("chat-2 · Initial", "chat-2 · Initial", "chat-2 · Initial")
 
 
 class Environment(unittest.TestCase):
@@ -204,6 +321,13 @@ class Environment(unittest.TestCase):
             run.options = SimpleNamespace(way=way)
             with patch.object(proof.torture.TortureRun, "env", return_value={"CAGENTS_DAEMON_SUPERVISOR": "off"}):
                 self.assertEqual(run.env(), expected)
+
+    def test_proof_disables_torture_extra_providers_under_full_profile(self):
+        self.assertFalse(proof.Proof.include_extra_providers)
+        run = object.__new__(proof.Proof)
+        run.options = proof.build_parser().parse_args(["--version", "a=/tmp", "--route", "a,a"])
+        self.assertEqual(run.options.profile, "full")
+        self.assertEqual((run.codex_chat_count(), run.acp_chat_count()), (0, 0))
 
 
 class Past(unittest.TestCase):
@@ -364,6 +488,31 @@ class Others(unittest.TestCase):
         others.seed()
         self.assertEqual(list(others.chats), ["agy-1"])
         self.assertEqual(run.failures, [("chat_did_not_start", "agy-2: no")])
+
+
+class Talked(unittest.TestCase):
+    def run_with(self, talked, silent=()):
+        asked, failures = [], []
+        run = SimpleNamespace(
+            options=SimpleNamespace(talked=talked), chats={"chat-1": {}},
+            others=SimpleNamespace(
+                chats={"agy-1": "agy", "omp-1": "omp"},
+                tell_all=lambda names, *_: {"agy-1": ("a", None), "omp-1": ("o", "no")},
+                wait_for=lambda tokens, event, seconds: asked.append((tokens, event)) or set(silent),
+                fail=lambda kind, detail, kill_index: failures.append((kind, detail, kill_index))),
+            send_all=lambda kind, work, kill_index: {name: "c" for name in work},
+            record_failure=lambda kind, area, detail, kill_index: failures.append((kind, detail, kill_index)))
+        proof.Proof.talk(run)
+        return asked, failures
+
+    def test_every_chat_answers_each_prompt_before_the_next(self):
+        self.assertEqual(self.run_with(0), ([], []))
+        self.assertEqual(self.run_with(2), ([(["a", "c"], "prompt_done")] * 2, [("prompt_refused", "omp-1: no", 0)] * 2))
+
+    def test_a_chat_that_never_answers_ends_it(self):
+        asked, failures = self.run_with(3, silent=["c"])
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(failures[-1], ("prompt_stuck", "no answer within 60 s before the first switch: c", 0))
 
 
 class Modes(unittest.TestCase):
@@ -582,6 +731,32 @@ class Installers(unittest.TestCase):
             self.assertLess(time.monotonic() - began, 5.0)
             self.assertFalse(installer.is_alive())
 
+    def test_held_turns_outlast_the_installer_by_half_of_their_time_at_least(self):
+        for installer, shortest, longest in ((None, 6.0, 12.0), (15.0, 21.0, 27.0), (60.0, 66.0, 72.0)):
+            with self.subTest(installer=installer):
+                run, sent = object.__new__(proof.Proof), {}
+                run.options, run.installer_hold = SimpleNamespace(hold=12 + int(installer or 0)), int(installer or 0)
+                run.chats, run.pending_approvals, run.idle = dict.fromkeys(map(str, range(50))), {}, set()
+                run.others = SimpleNamespace(chats={}, hold=lambda *_: None)
+                run.rng, run._read_ledger = random.Random(1), lambda: []
+                run.send_all = lambda kind, prompts, kill_index: sent.update(prompts) or {}
+                run.hold_turns(1)
+                lengths = [int(steps) * float(sleep) for steps, sleep in
+                           (re.fullmatch(r"steps=(\d+) sleep=([\d.]+)", prompt).groups() for prompt in sent.values())]
+                self.assertEqual(len(lengths), 50)
+                self.assertGreaterEqual(min(lengths), shortest - 0.2)
+                self.assertLessEqual(max(lengths), longest + 0.2)
+
+    def test_a_release_that_is_replaced_from_outside_says_that_no_installer_was_in_its_way(self):
+        run, failures = object.__new__(proof.InstalledProof), []
+        run.route, run.version, run.legs, run.next_ready_ms = ["0.2.19", "0.2.20"], "0.2.19", [], {}
+        run.asks, run.watch_windows, run.through_its_updater = lambda: [], lambda leg: None, lambda *_: "changed"
+        run.options = SimpleNamespace(strikes=None, unasked=False, installer=15.0, flushes=False, steps=False)
+        run.record_failure = lambda kind, area, detail, kill_index: failures.append((kind, detail))
+        self.assertEqual(run.replace_service(1, 10, 11), "changed")
+        self.assertEqual([kind for kind, _ in failures], ["option_without_effect"])
+        self.assertIn("--installer", failures[0][1])
+
     def test_a_switch_waits_for_an_installer_that_was_there_first_and_not_much_longer(self):
         run = proof.Proof.__new__(proof.Proof)
         for flushes, usable, found in ((False, 14.4, ["installer_ignored"]), (False, 15.2, []),
@@ -735,11 +910,43 @@ class Installed(unittest.TestCase):
         windows.seen.append((9.1, []))
         self.assertEqual(windows.longest_without_ms(), 6000)
 
+    def test_a_window_is_back_since_the_end_of_its_last_absence(self):
+        self.assertIsNone(proof.back_since([(0.0, ["a"]), (1.0, ["a"])]))
+        self.assertEqual(proof.back_since([(0.0, ["a"]), (1.0, []), (2.0, ["a"]), (3.0, []), (4.0, []), (5.0, ["b"]),
+                                           (6.0, ["b"])]), 5.0)
+
+    def test_what_is_wrong_with_a_chat_is_read_from_the_picture(self):
+        seen = {"t3": "chat-1", "t12": "Could not reconnect this chat. Retry to", "t13": "Retry"}
+        self.assertEqual(proof.chat_trouble(seen, over=False), "says 'Could not reconnect this chat. Retry to'")
+        self.assertEqual(proof.chat_trouble({"t1": "Disconnected"}, over=False), "says 'Disconnected'")
+        self.assertIsNone(proof.chat_trouble({"t1": "Reconnecting"}, over=False))
+        self.assertIsNone(proof.chat_trouble({"t1": "Reopen chat"}, over=False))
+        self.assertEqual(proof.chat_trouble({"t1": "step-1", "t2": "Reopen chat"}, over=True), "says 'Reopen chat'")
+
+    def test_the_chat_to_open_is_one_in_the_list(self):
+        seen = {"t1": "quiet-heron", "t2": "4 Work of omp-5 [torture-pro", "t3": "* Initial check for chat-12..."}
+        self.assertEqual(proof.chat_to_open(seen), ("t3", "chat-12"))
+        del seen["t3"]
+        self.assertEqual(proof.chat_to_open(seen), ("t2", "omp-5"))
+        del seen["t2"]
+        with self.assertRaises(RuntimeError):
+            proof.chat_to_open(seen)
+
     def test_a_window_is_back_once_it_shows_what_it_showed(self):
         windows = self.windows()
         windows.seen = [(0.0, ["a"]), (1.0, []), (2.0, ["cagents"]), (4.0, ["a"]), (4.1, ["a"])]
         self.assertEqual((windows.longest_without_ms(), windows.longest_without_ms("a")), (2000, 4000))
         self.assertEqual(windows.longest_without_ms("never there"), 4100)
+
+    def test_a_version_may_shorten_a_title_its_own_way(self):
+        long = "chat-6 · Initial check for chat-6 [torture-prompt: init steps=2… — cagents"
+        self.assertTrue(proof.same_title(long, "chat-6 · Initial check for chat-6… — cagents"))
+        self.assertTrue(proof.same_title("a", "a"))
+        for other in ("chat-6 — cagents", "chat-5 · Initial check for chat-5… — cagents", "… — cagents", "cagents"):
+            self.assertFalse(proof.same_title(long, other))
+        windows = self.windows()
+        windows.seen = [(0.0, [long]), (1.0, []), (2.0, ["chat-6 · Initial check for chat-6… — cagents"])]
+        self.assertEqual(windows.longest_without_ms(long), 2000)
 
     def test_the_titles_are_the_compositors(self):
         windows = self.windows()
@@ -781,6 +988,67 @@ class Trial(unittest.TestCase):
                 run.verify_version()
             self.assertEqual(slept, waited)
         self.assertEqual(found, ["another_version_serves"] * 3)
+
+
+class DarwinProof(unittest.TestCase):
+    def test_darwin_target_installer_prefix_and_allow_runs(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            root = Path(folder)
+            (root / ".cagents-fixture-root").touch()
+            source, feed = root / "old", root / "feed"
+            source.mkdir()
+            (feed / "latest/download").mkdir(parents=True)
+            (feed / "latest/download/release-metadata-2.json").write_text('{"version": "0.2.20"}')
+            (source / "cagents-0.2.19-aarch64-apple-darwin.tar.gz").touch()
+            with patch.object(proof.torture.sys, "platform", "darwin"):
+                self.assertEqual(proof.platform_target(), "aarch64-apple-darwin")
+                self.assertEqual(proof.platform_installer(), "install-macos.sh")
+                self.assertEqual(
+                    proof.platform_install_prefix(root),
+                    root / "home/Library/Application Support/cagents-install",
+                )
+                self.assertEqual(proof.installed_versions(source, feed), ("0.2.19", "0.2.20"))
+                run = object.__new__(proof.Proof)
+                run.home = root / "home"
+                run.runtime_subdir = root / "rt/cagents"
+                run.options = SimpleNamespace(chats=4)
+                run.others = SimpleNamespace(chats={})
+                run.allow_runs()
+                limits = run.home / "Library/Application Support/dev.cagents.cagents/agent-concurrency.toml"
+                self.assertTrue(limits.is_file())
+                self.assertIn("total = 24", limits.read_text(encoding="utf-8"))
+        with patch.object(proof.flushes.sys, "platform", "darwin"):
+            reason = proof.flushes.cant_trace()
+            self.assertIsNotNone(reason)
+            self.assertIn("Linux-only", reason)
+
+    def test_point_feed_atomically_switches_feeds_and_parser_validates_flags(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            root = Path(folder)
+            for name, ver in (("f1", "0.2.20"), ("f2", "0.2.21")):
+                (root / name / "latest/download").mkdir(parents=True)
+                (root / name / f"download/v{ver}").mkdir(parents=True)
+                (root / name / "latest/download/release-metadata-2.json").write_text(
+                    json.dumps({"version": ver})
+                )
+            active = root / "active-feed"
+            proof.point_feed(active, root / "f1")
+            self.assertEqual(proof.feed_version(active), "0.2.20")
+            proof.point_feed(active, root / "f2")
+            self.assertEqual(proof.feed_version(active), "0.2.21")
+        import contextlib, io
+        with patch.object(proof.torture, "check_caller_authority"), \
+                patch.object(proof.torture.sys, "platform", "darwin"):
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf), self.assertRaises(SystemExit) as cm:
+                proof.main(["--install", "/tmp/a", "--feed", "/tmp/b", "--windows"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("unsupported on macOS", buf.getvalue())
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf), self.assertRaises(SystemExit) as cm:
+                proof.main(["--version", "a=/tmp", "--route", "a,a", "--then-feed", "/tmp/c"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("--then-feed", buf.getvalue())
 
 
 if __name__ == "__main__":

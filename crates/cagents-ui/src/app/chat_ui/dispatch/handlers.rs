@@ -1,7 +1,7 @@
 use super::*;
 
 impl Cagents {
-    pub(super) fn handle_chat_switch(&mut self, card: CardId) -> Task<Message> {
+    pub(in crate::app::chat_ui) fn handle_chat_switch(&mut self, card: CardId) -> Task<Message> {
         self.switch_chat(card, false)
     }
 
@@ -10,7 +10,10 @@ impl Cagents {
     pub(in crate::app) fn switch_chat(&mut self, card: CardId, confirmed: bool) -> Task<Message> {
         if let Some(reason) = self.chat_switch_blocker(card) {
             self.status = Some(
-                if self.chat_start_pending(card) || self.pending_terminal_spawn(card) {
+                if self.chat_start_pending(card)
+                    || self.codex_ending_for_chat(card)
+                    || self.pending_terminal_spawn(card)
+                {
                     TransientNotice::warning(Raised::Asked, reason.into_owned())
                 } else {
                     TransientNotice::error(Raised::Asked, reason.into_owned())
@@ -108,10 +111,13 @@ impl Cagents {
                     // A terminal still starting may yet run its agent,
                     // and then switches to chat as that agent.
                     if self.pending_terminal_spawn(card) {
-                        self.status = Some(TransientNotice::warning(
-                            Raised::Asked,
-                            "This terminal is still starting. Switch once it has started or stopped.",
-                        ));
+                        self.report_wait(
+                            Wait::TerminalStart(card),
+                            TransientNotice::warning(
+                                Raised::Asked,
+                                "This terminal is still starting. Switch once it has started or stopped.",
+                            ),
+                        );
                         return Task::none();
                     }
                     let terminal = terminal.id;
@@ -138,6 +144,19 @@ impl Cagents {
                         },
                     ));
                     return self.insert_chat_card(fresh, Some(card), draft_from);
+                }
+                let run_by_hand = (source.is_some()
+                    && session.launch.provider == Provider::Codex
+                    && !codex_cli_view(terminal, &session))
+                .then_some(terminal.id);
+                if !confirmed && let Some(asked) = self.ask_before_chat_switch(card) {
+                    return asked;
+                }
+                if let Some(terminal) = run_by_hand {
+                    // The turn asked about may be over by now, and the person
+                    // agreed to end no other.
+                    let end_turn = confirmed && self.terminal_switch_would_end(card).is_some();
+                    return self.end_codex_for_chat(card, terminal, end_turn);
                 }
                 // The daemon reattaches its exact managed thread automatically.
                 // Unmanaged terminals are never matched by directory or recency.
@@ -490,6 +509,7 @@ impl Cagents {
                         Task::none()
                     },
                     self.list_chat_models(target.card),
+                    self.ask_stops_left_running(target),
                     self.resume_current_find(target, true),
                     // A command waiting for the turn a message
                     // starts goes once the conversation shows it.
@@ -618,7 +638,7 @@ impl Cagents {
         if self.waits_for_chat_return(target.card)
             && self
                 .chat_runtime(target)
-                .is_some_and(Runtime::send_under_way)
+                .is_some_and(Runtime::send_waits_for_provider)
         {
             return Task::none();
         }
@@ -672,7 +692,7 @@ impl Cagents {
             runtime.release_start_block();
         }
         if runtime.command_leaves_quotes(mode) {
-            runtime.note_attempt("Take the quoted lines off to use this command.");
+            runtime.note_attempt("Take the quotes off to use this command.");
             return Task::none();
         }
         // What a device didn't receive belongs to the draft until it is

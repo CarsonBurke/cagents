@@ -251,16 +251,17 @@ pub(in crate::host) fn fixture() -> (tempfile::TempDir, SharedHost, PathBuf, Pat
         .prefix("cagents-candidates-")
         .tempdir_in("/var/tmp")
         .unwrap();
-    let repo = temp.path().join("main");
+    let root = temp.path().canonicalize().unwrap();
+    let repo = root.join("main");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "--initial-branch=main"]);
     git(&repo, &["commit", "--allow-empty", "-m", "Base"]);
-    let worktree = temp.path().join("work");
+    let worktree = root.join("work");
     git(
         &repo,
         &["worktree", "add", "-b", "work", worktree.to_str().unwrap()],
     );
-    let db = temp.path().join("candidates.sqlite3");
+    let db = root.join("candidates.sqlite3");
     let host = crate::host::service::test_host();
     let mut state = host.lock().unwrap();
     state
@@ -329,6 +330,57 @@ fn create(host: &SharedHost, id: CandidateId, worktree: &Path) -> Candidate {
             base_branch: Some("main".into()),
         },
     )
+}
+
+/// Files a candidate titled `title` from `worktree`, giving `host` a store in
+/// `directory` if it has none.
+pub(in crate::host) fn file(
+    host: &SharedHost,
+    directory: &Path,
+    worktree: &Path,
+    title: &str,
+) -> CandidateId {
+    if host.services().candidates().is_none() {
+        let store = Handle::at(&directory.join("candidates.sqlite3")).unwrap();
+        host.services().set_candidates(Some(store));
+    }
+    let id = Uuid::new_v4();
+    let request = Request::Create {
+        id,
+        title: title.into(),
+        description: String::new(),
+        directory: Some(worktree.to_owned()),
+        base_branch: Some("main".into()),
+    };
+    let candidates = host.services().candidates().unwrap();
+    candidates
+        .process(host, Authority::default(), request)
+        .unwrap();
+    id
+}
+
+#[test]
+fn no_candidate_is_filed_from_a_worktree_being_removed() {
+    use crate::host::worktree_removal::Reservation;
+    let (temp, host, _repo, worktree) = fixture();
+    let creation = |id| Request::Create {
+        id,
+        title: "Late".into(),
+        description: String::new(),
+        directory: Some(worktree.clone()),
+        base_branch: Some("main".into()),
+    };
+    let handle = host.services().candidates().unwrap();
+    let reservation = Reservation::install(&host, &worktree).unwrap();
+    let error = handle
+        .process(&host, Authority::default(), creation(Uuid::new_v4()))
+        .unwrap_err();
+    assert!(error.message.contains("being removed"), "{error:?}");
+    assert!(handle.store().active().unwrap().is_empty());
+
+    drop(reservation);
+    file(&host, temp.path(), &worktree, "Later");
+    assert_eq!(handle.store().active().unwrap().len(), 1);
 }
 
 fn board_item() -> ItemRef {
@@ -1396,7 +1448,7 @@ fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
     host.services().set_candidates(Some(
         Handle::at(&temp.path().join("candidates.sqlite3")).unwrap(),
     ));
-    repair_pending_feedback(&host);
+    assert!(!repair_pending_feedback(&host).unwrap());
     let repaired = timeline(&host, id, None, 50);
     let deliveries: HashMap<_, _> = repaired
         .events
@@ -1465,7 +1517,7 @@ fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
         accepted.run.id
     );
     assert_eq!(actor.prompt_count(), 0);
-    repair_pending_feedback(&host);
+    assert!(!repair_pending_feedback(&host).unwrap());
     assert_eq!(timeline(&host, id, None, 50), repaired);
     actor.close();
 }
@@ -1526,6 +1578,137 @@ fn a_newer_store_is_left_intact_for_reupgrade() {
             .unwrap(),
         19
     );
+}
+
+/// The store knows the repository by its Git directory, clients by the folder
+/// it was opened as.
+#[test]
+fn a_candidate_belongs_to_the_folder_its_repository_was_set_up_in() {
+    let (temp, host, repo, worktree) = fixture();
+    let folder = repo.canonicalize().unwrap();
+    let mut registry =
+        crate::host::model::Registry::at(&temp.path().join("workspace.sqlite3")).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: folder.clone(),
+            name: "Notes".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    host.lock().unwrap().install_model(registry);
+    let id = Uuid::new_v4();
+    assert_eq!(create(&host, id, &worktree).project, folder.join(".git"));
+
+    // No window has seen the repository yet; the candidate needs its project.
+    let channel = show(&host, Request::EnsureChannel { id }).channel.unwrap();
+    let registry = agent_execution::registry(&host).unwrap();
+    let registry = registry.lock().unwrap();
+    let projects = registry.projects().unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].repository, folder);
+    assert_eq!(projects[0].name, "Notes");
+    assert_eq!(projects[0].kind, ProjectKind::Git);
+    let held = registry.channel(channel).unwrap().unwrap();
+    assert_eq!(held.repository, folder);
+    assert_eq!(held.checkout, Some(worktree.canonicalize().unwrap()));
+    drop(registry);
+    assert_eq!(show(&host, Request::Show { id }).project, folder);
+}
+
+#[test]
+fn newer_release_candidate_variants_are_skipped_and_unknown_fields_are_kept() {
+    let temp = tempfile::Builder::new()
+        .prefix("cagents-candidate-compat-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let file = temp.path().join("candidates.sqlite3");
+    let handle = Handle::at(&file).unwrap();
+    let id = Uuid::new_v4();
+    let candidate = Candidate {
+        id,
+        title: "Known".into(),
+        description: String::new(),
+        project: PathBuf::from("/repo"),
+        worktree: PathBuf::from("/repo"),
+        branch: "feature".into(),
+        base_branch: "main".into(),
+        author: None,
+        created_ms: 1,
+        updated_ms: 1,
+        state: State::Open,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    handle.store().create(candidate, "known-key").unwrap();
+
+    // Simulate a newer release writing an unknown field on the known candidate,
+    // a future-state candidate row, and a future-kind timeline event.
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute(
+        "UPDATE candidates SET record = json_set(record, '$.future_field', 'from-0.2.21') WHERE id = ?1",
+        [id.to_string()],
+    )
+    .unwrap();
+    let future_id = Uuid::new_v4();
+    let future_record = serde_json::json!({
+        "id": future_id,
+        "title": "Future",
+        "description": "",
+        "project": "/repo",
+        "worktree": "/repo",
+        "branch": "future",
+        "base_branch": "main",
+        "created_ms": 2,
+        "updated_ms": 2,
+        "state": { "FutureState": { "reason": "vnext" } }
+    })
+    .to_string();
+    db.execute(
+        "INSERT INTO candidates(id, project, record, create_key) VALUES (?1, '/repo', ?2, 'future-key')",
+        rusqlite::params![future_id.to_string(), future_record],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO events(candidate, at_ms, kind) VALUES (?1, 3, '{\"FutureEvent\":{\"v\":1}}')",
+        [id.to_string()],
+    )
+    .unwrap();
+
+    // Listings and timeline skip unknown variants rather than failing.
+    let listed = handle.store().list(None, None, 10).unwrap();
+    assert_eq!(listed.candidates.len(), 1);
+    assert_eq!(listed.candidates[0].id, id);
+    let active = handle.store().active().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, id);
+    let page = handle.store().timeline(id, None, 10).unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert!(matches!(page.events[0].kind, EventKind::Created));
+
+    // Editing and reserving a channel preserve unknown fields from the newer release.
+    handle
+        .store()
+        .edit(id, |candidate| {
+            candidate.title = "Edited on 0.2.20".into();
+            Ok(vec![EventKind::Edited])
+        })
+        .unwrap();
+    handle
+        .store()
+        .reserve_channel(id, ChannelId::new())
+        .unwrap();
+    let raw: String = db
+        .query_row(
+            "SELECT record FROM candidates WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(json["title"], "Edited on 0.2.20");
+    assert_eq!(json["future_field"], "from-0.2.21");
 }
 
 #[test]
@@ -2187,4 +2370,310 @@ fn a_candidate_an_older_daemon_queued_opens_again_with_its_history() {
     assert!(!left);
     // Opening it again finds nothing to say.
     assert_eq!(reopen().events, events);
+}
+
+#[test]
+fn repair_pending_feedback_reports_pending_remaining_when_handoff_is_busy() {
+    use crate::agent_execution::mailbox::State as MailboxState;
+
+    let (temp, host, _repo, worktree) = fixture();
+    install_execution_registry(&host, &temp.path().join("model.sqlite3"));
+    let id = Uuid::new_v4();
+    let candidate = create(&host, id, &worktree);
+    let (author, mut actor) = install_feedback_author(&host, &candidate);
+    let feedback_id = Uuid::new_v4();
+    let feedback = Feedback::Comment("Please preserve ordering.".into());
+    let handle = host.services().candidates().unwrap();
+    handle
+        .store()
+        .begin_feedback(
+            id,
+            feedback_id,
+            EventKind::Feedback {
+                id: feedback_id,
+                feedback: feedback.clone(),
+                destination: FeedbackDestination::Author,
+                delivery: FeedbackDelivery::Pending,
+            },
+            None,
+        )
+        .unwrap();
+    let text = feedback_text(&candidate, None, &feedback).unwrap();
+    agent_execution::candidates::deliver_author(&host, &author, None, feedback_id, &text).unwrap();
+
+    // A concurrent EnsureChannel or Feedback holds this candidate's handoff guard.
+    let handoff = handle.reserve_handoff(id).unwrap();
+    assert!(repair_pending_feedback(&host).unwrap());
+    let still_pending = timeline(&host, id, None, 50).events;
+    assert!(matches!(
+        &still_pending.last().unwrap().kind,
+        EventKind::Feedback {
+            id: found,
+            delivery: FeedbackDelivery::Pending,
+            ..
+        } if *found == feedback_id
+    ));
+
+    drop(handoff);
+    assert!(!repair_pending_feedback(&host).unwrap());
+    let settled = timeline(&host, id, None, 50).events;
+    assert!(matches!(
+        &settled.last().unwrap().kind,
+        EventKind::Feedback {
+            id: found,
+            delivery: FeedbackDelivery::AuthorMailbox {
+                message,
+                state: Some(MailboxState::Pending),
+            },
+            ..
+        } if *found == feedback_id && *message == MessageId::from_uuid(feedback_id)
+    ));
+    actor.close();
+}
+
+#[test]
+fn lengthened_title_past_message_limit_neither_wedges_repair_nor_overwrites_sent_retry() {
+    use crate::agent_execution::mailbox::State as MailboxState;
+
+    let (temp, host, _repo, worktree) = fixture();
+    install_execution_registry(&host, &temp.path().join("model.sqlite3"));
+    let id = Uuid::new_v4();
+    let _created = create(&host, id, &worktree);
+    let short_candidate = show(
+        &host,
+        Request::Update {
+            id,
+            title: Some("A".into()),
+            description: None,
+        },
+    );
+    let (author, mut actor) = install_feedback_author(&host, &short_candidate);
+    let commit = git(&worktree, &["rev-parse", "HEAD"]);
+    let hidden_file: PathBuf = "\u{e0041}".repeat(950).into();
+    let make_review = |pad: usize| {
+        let mut comments = vec![
+            InlineComment {
+                file: hidden_file.clone(),
+                line: 1,
+                commit: commit.clone(),
+                text: "Check".into(),
+            };
+            5
+        ];
+        comments.push(InlineComment {
+            file: "src/lib.rs".into(),
+            line: 1,
+            commit: commit.clone(),
+            text: "x".repeat(pad),
+        });
+        Feedback::Review(comments)
+    };
+    let base_len = feedback_text(&short_candidate, None, &make_review(1))
+        .unwrap()
+        .text
+        .len();
+    let feedback = make_review(1 + (MAX_MESSAGE_BYTES - base_len - 10));
+    let short_text = feedback_text(&short_candidate, None, &feedback).unwrap();
+    assert!(short_text.text.len() <= MAX_MESSAGE_BYTES);
+
+    let handle = host.services().candidates().unwrap();
+    let begin_pending = |feedback_id: Uuid| {
+        handle
+            .store()
+            .begin_feedback(
+                id,
+                feedback_id,
+                EventKind::Feedback {
+                    id: feedback_id,
+                    feedback: feedback.clone(),
+                    destination: FeedbackDestination::Author,
+                    delivery: FeedbackDelivery::Pending,
+                },
+                None,
+            )
+            .unwrap();
+    };
+    let posted_id = Uuid::new_v4();
+    let unposted_id = Uuid::new_v4();
+    begin_pending(posted_id);
+    begin_pending(unposted_id);
+    agent_execution::candidates::deliver_author(&host, &author, None, posted_id, &short_text)
+        .unwrap();
+
+    // Lengthen the title so formatted feedback now exceeds MAX_MESSAGE_BYTES.
+    let long_candidate = show(
+        &host,
+        Request::Update {
+            id,
+            title: Some("T".repeat(250)),
+            description: None,
+        },
+    );
+    assert!(feedback_text(&long_candidate, None, &feedback).is_err());
+
+    // Startup repair must still settle both Pending events without wedging.
+    assert!(!repair_pending_feedback(&host).unwrap());
+    let deliveries: HashMap<_, _> = timeline(&host, id, None, 50)
+        .events
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Feedback { id, delivery, .. } => Some((id, delivery)),
+            _ => None,
+        })
+        .collect();
+    let expected_sent = FeedbackDelivery::AuthorMailbox {
+        message: MessageId::from_uuid(posted_id),
+        state: Some(MailboxState::Pending),
+    };
+    assert_eq!(deliveries[&posted_id], expected_sent);
+    assert!(matches!(
+        deliveries[&unposted_id],
+        FeedbackDelivery::Failed(_)
+    ));
+
+    // A live retry of the already-sent feedback must keep Sent instead of
+    // validating the longer text first and overwriting Sent with Failed.
+    let Response::Feedback(receipt) = send(
+        &host,
+        Request::Feedback {
+            id,
+            feedback_id: posted_id,
+            feedback: feedback.clone(),
+            destination: FeedbackDestination::Author,
+        },
+    ) else {
+        panic!("expected feedback receipt");
+    };
+    assert_eq!(receipt.delivery, expected_sent);
+
+    // Fresh submissions that exceed MAX_MESSAGE_BYTES are still rejected.
+    let fresh_error = client::process_request(
+        &host,
+        USER,
+        ClientRequest::Candidates {
+            authority: Authority::default(),
+            request: Request::Feedback {
+                id,
+                feedback_id: Uuid::new_v4(),
+                feedback,
+                destination: FeedbackDestination::Author,
+            },
+        },
+    )
+    .unwrap_err();
+    assert_eq!(fresh_error.code, ProtocolErrorCode::InvalidRequest);
+    actor.close();
+}
+
+#[test]
+fn repair_heals_pre_restart_halt_for_pending_author_feedback_without_lifting_post_restart_halt() {
+    use crate::agent_execution::mailbox::{Message, Party, State as MailboxState};
+    use std::collections::BTreeSet;
+
+    let (temp, host, _repo, worktree) = fixture();
+    install_execution_registry(&host, &temp.path().join("model.sqlite3"));
+    let id = Uuid::new_v4();
+    let candidate = create(&host, id, &worktree);
+    let (author, mut actor) = install_feedback_author(&host, &candidate);
+    let chats_db = temp.path().join("chats.sqlite3");
+
+    // Pre-restart: the person halted the authoring chat.
+    {
+        let (unfinished, writer) = crate::host::unfinished::Handle::at(&chats_db).unwrap();
+        host.services().set_unfinished(Some(unfinished));
+        crate::host::unfinished::interrupted(
+            &host,
+            author.session,
+            crate::host::unfinished::Who::Person,
+        );
+        host.services().set_unfinished(None);
+        drop(writer);
+    }
+
+    let handle = host.services().candidates().unwrap();
+    let registry = agent_execution::registry(&host).unwrap();
+    let feedback = Feedback::Comment("Please resume and check edge cases.".into());
+    let text = feedback_text(&candidate, None, &feedback).unwrap();
+    let post_without_lifting_halt = |feedback_id: Uuid| {
+        handle
+            .store()
+            .begin_feedback(
+                id,
+                feedback_id,
+                EventKind::Feedback {
+                    id: feedback_id,
+                    feedback: feedback.clone(),
+                    destination: FeedbackDestination::Author,
+                    delivery: FeedbackDelivery::Pending,
+                },
+                None,
+            )
+            .unwrap();
+        let message = Message {
+            id: MessageId::from_uuid(feedback_id),
+            from: Party::user(),
+            to: Party {
+                lineage: Some(author.lineage),
+                session: Some(author.session),
+                title: None,
+                device: None,
+            },
+            reply_to: None,
+            body: text.text.clone(),
+            wait_until_ms: None,
+            state: MailboxState::Pending,
+            created_ms: agent_execution::now(),
+        };
+        registry.lock().unwrap().post_message(&message).unwrap();
+    };
+    let first_id = Uuid::new_v4();
+    post_without_lifting_halt(first_id);
+
+    // Post-restart: reload the persisted halt and run repair.
+    let (unfinished, writer) = crate::host::unfinished::Handle::at(&chats_db).unwrap();
+    host.services().set_unfinished(Some(unfinished.clone()));
+    let sessions = BTreeSet::from([author.session]);
+    assert!(unfinished.is_halted(&sessions));
+    assert!(!repair_pending_feedback(&host).unwrap());
+    assert!(
+        !unfinished.is_halted(&sessions),
+        "pre-restart halt should be cleared once pending posted feedback is repaired"
+    );
+
+    // A halt requested after restart must NOT be cleared by repair.
+    crate::host::unfinished::interrupted(
+        &host,
+        author.session,
+        crate::host::unfinished::Who::Person,
+    );
+    assert!(unfinished.is_halted(&sessions));
+    let second_id = Uuid::new_v4();
+    post_without_lifting_halt(second_id);
+    assert!(!repair_pending_feedback(&host).unwrap());
+    assert!(
+        unfinished.is_halted(&sessions),
+        "post-restart halt must remain standing"
+    );
+
+    let deliveries: HashMap<_, _> = timeline(&host, id, None, 50)
+        .events
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Feedback { id, delivery, .. } => Some((id, delivery)),
+            _ => None,
+        })
+        .collect();
+    for feedback_id in [first_id, second_id] {
+        assert_eq!(
+            deliveries[&feedback_id],
+            FeedbackDelivery::AuthorMailbox {
+                message: MessageId::from_uuid(feedback_id),
+                state: Some(MailboxState::Pending),
+            }
+        );
+    }
+
+    host.services().set_unfinished(None);
+    drop(writer);
+    actor.close();
 }

@@ -1795,8 +1795,20 @@ fn a_described_shell_command_is_named_by_its_command() {
         Some("Count failures by module")
     );
     assert_eq!(script_description(&run("", "python3 - <<'EOF'\nEOF")), None);
-    // A label that is the command, or no label, adds nothing.
+    // A label that is or merely restates the command, or no label, adds nothing.
     assert_eq!(command_description(&run("cargo test", "cargo test")), None);
+    assert_eq!(
+        command_description(&run("Run cargo test", "cargo test")),
+        None
+    );
+    assert_eq!(
+        command_description(&run("Ran `cargo test`.", "cargo test")),
+        None
+    );
+    assert_eq!(
+        command_description(&run("Execute cargo test", "cargo test")),
+        None
+    );
     assert_eq!(command_description(&run("", "cargo test")), None);
     // Without a command the description is the row.
     let bare = run("Run tests", "");

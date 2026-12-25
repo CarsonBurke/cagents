@@ -237,12 +237,13 @@ impl AdoptionFailures {
     }
 }
 
+#[cfg(test)]
 pub(super) fn restore(
     host: &SharedHost,
     client: ClientId,
     source: &Session,
 ) -> Result<ServerResponse, String> {
-    restore_with_admission(host, client, source, None)
+    restore_with_admission_for_start(host, client, source, None).map_err(|error| error.message)
 }
 
 pub(super) fn restore_for_start(
@@ -253,13 +254,29 @@ pub(super) fn restore_for_start(
     restore_with_admission_for_start(host, client, source, None)
 }
 
-pub(super) fn restore_with_admission(
+/// Internal adoption entrypoint for callers that discard the presentation
+/// snapshot (e.g. upgrade restore). Returns `Ok(())` without issuing a
+/// `"snapshot"` RPC.
+pub(super) fn restore_without_snapshot(host: &SharedHost, source: &Session) -> Result<(), String> {
+    restore_without_snapshot_for_start(host, source).map_err(|error| error.message)
+}
+
+/// Internal adoption entrypoint for callers that discard the presentation
+/// snapshot while keeping structured `ProtocolError` classification.
+pub(super) fn restore_without_snapshot_for_start(
     host: &SharedHost,
-    client: ClientId,
     source: &Session,
-    admission: Option<capacity::Reservation>,
-) -> Result<ServerResponse, String> {
-    restore_with_admission_for_start(host, client, source, admission).map_err(|error| error.message)
+) -> Result<(), ProtocolError> {
+    restore_with_policy_for_start(
+        host,
+        0,
+        source,
+        None,
+        false,
+        super::retained_actor::SnapshotDelivery::Discard,
+        Preloaded::default(),
+    )
+    .map(|_| ())
 }
 
 /// A Ready checkpoint proves the exact prior daemon issued this retained
@@ -277,7 +294,14 @@ pub(in crate::host) fn restore_ready_checkpoint(
     {
         return Err("The Ready checkpoint does not identify this exact retained source".into());
     }
-    restore_with_policy(host, 0, source, None, true)
+    restore_with_policy(
+        host,
+        0,
+        source,
+        None,
+        true,
+        super::retained_actor::SnapshotDelivery::Discard,
+    )
 }
 
 pub(super) fn restore_with_admission_for_start(
@@ -286,7 +310,15 @@ pub(super) fn restore_with_admission_for_start(
     source: &Session,
     admission: Option<capacity::Reservation>,
 ) -> Result<ServerResponse, ProtocolError> {
-    restore_with_policy_for_start(host, client, source, admission, false)
+    restore_with_policy_for_start(
+        host,
+        client,
+        source,
+        admission,
+        false,
+        super::retained_actor::SnapshotDelivery::Attached,
+        Preloaded::default(),
+    )
 }
 
 /// Tries the console of the held agent `id` once more, for whoever opens its
@@ -312,7 +344,15 @@ pub(in crate::host) fn reconnect_held_agent(
         };
         source
     };
-    let Err(failure) = restore_with_policy_for_start(host, 0, &source, None, true) else {
+    let Err(failure) = restore_with_policy_for_start(
+        host,
+        0,
+        &source,
+        None,
+        true,
+        super::retained_actor::SnapshotDelivery::Discard,
+        Preloaded::default(),
+    ) else {
         return Ok(());
     };
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -338,15 +378,31 @@ pub(in crate::host) fn reconnect_held_agent(
     }))
 }
 
+#[derive(Default)]
+struct Preloaded<'a> {
+    floor: Option<&'a crate::upgrade::floor::Ledger>,
+    record: Option<&'a registry::Record>,
+    inspection: Option<Box<chat::runtime::ActorInspection>>,
+}
+
 fn restore_with_policy(
     host: &SharedHost,
     client: ClientId,
     source: &Session,
     admission: Option<capacity::Reservation>,
     previously_adopted: bool,
+    delivery: super::retained_actor::SnapshotDelivery,
 ) -> Result<ServerResponse, String> {
-    restore_with_policy_for_start(host, client, source, admission, previously_adopted)
-        .map_err(|error| error.message)
+    restore_with_policy_for_start(
+        host,
+        client,
+        source,
+        admission,
+        previously_adopted,
+        delivery,
+        Preloaded::default(),
+    )
+    .map_err(|error| error.message)
 }
 
 fn restore_with_policy_for_start(
@@ -355,14 +411,20 @@ fn restore_with_policy_for_start(
     source: &Session,
     mut admission: Option<capacity::Reservation>,
     previously_adopted: bool,
+    delivery: super::retained_actor::SnapshotDelivery,
+    preloaded: Preloaded<'_>,
 ) -> Result<ServerResponse, ProtocolError> {
     // Reading the floor can fail transiently. A source the floor fences
-    // cannot clear that fence by repeating the same request.
-    if crate::upgrade::floor::load()
-        .map_err(retryable_unavailable)?
-        .blocks_id(source.id)
-        && !previously_adopted
-    {
+    // cannot clear that fence by repeating the same request. When no floor is
+    // preloaded, always load it before consulting `previously_adopted` so a
+    // corrupt or unreadable floor is reported in the same order.
+    let blocked = match preloaded.floor {
+        Some(ledger) => ledger.blocks_id(source.id),
+        None => crate::upgrade::floor::load()
+            .map_err(retryable_unavailable)?
+            .blocks_id(source.id),
+    };
+    if blocked && !previously_adopted {
         return Err(unavailable(
             "This conversation was stopped for the update; its earlier provider is not attached",
         ));
@@ -439,7 +501,16 @@ fn restore_with_policy_for_start(
         super::super::agent_execution::flush_observations(host, source.id, instance)
             .map_err(retryable_unavailable)?;
     }
-    let result = restore_reserved(host, client, source, &proof, predecessor).map_err(setup_error);
+    let result = restore_reserved(
+        host,
+        client,
+        source,
+        &proof,
+        predecessor,
+        delivery,
+        preloaded,
+    )
+    .map_err(setup_error);
     drop(admission);
     result
 }
@@ -450,35 +521,56 @@ fn restore_reserved(
     source: &Session,
     proof: &HostSessionProof,
     predecessor: Option<uuid::Uuid>,
+    delivery: super::retained_actor::SnapshotDelivery,
+    preloaded: Preloaded<'_>,
 ) -> Result<ServerResponse, SetupError> {
-    let directory = registry::directory(Kind::Native).map_err(SetupError::Unavailable)?;
-    let record = registry::recovery_candidate(
-        &registry::socket(&directory, source.id),
-        Kind::Native,
-    ).map_err(SetupError::Unavailable)?
-    .ok_or_else(|| {
-        if let Some(reason) = super::super::state::stopped_upgrade_reason(host, source) {
-            SetupError::Refused(ProtocolError::new(
-                ProtocolErrorCode::UpdateRestartStopped,
-                chat::update_restart_stopped(&reason),
-                true,
-            ))
-        } else if source.proof.as_ref() != Some(proof) && lost_daemon_chat(host, source, proof) {
-            // Older attach-only windows retry this refusal. Updated ones
-            // can offer an explicit reopen of this verified saved chat.
-            SetupError::Refused(ProtocolError::new(
-                ProtocolErrorCode::TerminalNotFound,
-                "This conversation stopped when the background service disconnected. Nothing was resent.",
-                true,
-            ))
-        } else {
-            SetupError::Unavailable(
-                "The durable native holder is unavailable; this conversation was not restarted or resent".into(),
+    let (record, preinspected) = match preloaded
+        .record
+        .filter(|record| record.terminal == source.id)
+    {
+        Some(record) => (record.clone(), preloaded.inspection),
+        None => {
+            let directory = registry::directory(Kind::Native).map_err(SetupError::Unavailable)?;
+            let record = registry::recovery_candidate(
+                &registry::socket(&directory, source.id),
+                Kind::Native,
             )
+            .map_err(SetupError::Unavailable)?
+            .ok_or_else(|| {
+                if let Some(reason) = super::super::state::stopped_upgrade_reason(host, source) {
+                    SetupError::Refused(ProtocolError::new(
+                        ProtocolErrorCode::UpdateRestartStopped,
+                        chat::update_restart_stopped(&reason),
+                        true,
+                    ))
+                } else if source.proof.as_ref() != Some(proof)
+                    && lost_daemon_chat(host, source, proof).is_some()
+                {
+                    // Older attach-only windows retry this refusal. Updated ones
+                    // can offer an explicit reopen of this verified saved chat.
+                    SetupError::Refused(ProtocolError::new(
+                        ProtocolErrorCode::TerminalNotFound,
+                        "This conversation stopped when the background service disconnected. Nothing was resent.",
+                        true,
+                    ))
+                } else {
+                    SetupError::Unavailable(
+                        "The durable native holder is unavailable; this conversation was not restarted or resent".into(),
+                    )
+                }
+            })?;
+            (record, None)
         }
-    })?;
+    };
     if Handle::is_remote_record(&record) {
-        return super::retained_actor::restore_for_start(host, client, source, proof, record);
+        return match preinspected {
+            Some(inspection) => super::retained_actor::restore_with_inspection_for_start(
+                host, client, source, proof, record, inspection, delivery,
+            ),
+            None => super::retained_actor::restore_for_start(
+                host, client, source, proof, record, delivery,
+            ),
+        };
     }
     if chat::runtime::supports_retained_json_lines(source.launch.provider) {
         return Err("The retained actor owner uses an unsupported private protocol; its owner and evidence were preserved".into());
@@ -529,6 +621,7 @@ fn restore_reserved(
         &recovery,
         execution_registry.as_ref(),
         predecessor,
+        delivery,
     );
     let failure_sources = result.as_ref().err().map(|_| {
         // A failure should remain visible to panes that hold any exact issued
@@ -561,18 +654,18 @@ fn restore_reserved(
     result
 }
 
-/// The exact bound chat belongs to an earlier daemon and has no other kind of
-/// owner that can be reattached. An explicit start may name the same chat with
-/// the current daemon's proof, as ordinary saved-conversation restore does.
+/// The chat as its agent holds it from an earlier daemon, where `source` is that
+/// chat and has no other kind of owner that can be reattached. An explicit start
+/// may name it with the current daemon's proof, as ordinary saved-conversation
+/// restore does. Where the agent's record has no name for the conversation, its
+/// pane may have it.
 pub(super) fn lost_daemon_chat(
     host: &SharedHost,
     source: &Session,
     proof: &HostSessionProof,
-) -> bool {
-    if !matches!(
-        source.launch.provider,
-        Provider::Antigravity | Provider::Muse | Provider::Omp
-    ) || source.native_continuity.retains_provider()
+) -> Option<Session> {
+    if !super::ran_in_daemon(source.launch.provider)
+        || source.native_continuity.retains_provider()
         || source.terminal.is_some()
         || source.owned_codex_listener.is_some()
         || source
@@ -581,33 +674,50 @@ pub(super) fn lost_daemon_chat(
             .as_deref()
             .is_none_or(str::is_empty)
     {
-        return false;
+        return None;
     }
-    let Ok(registry) = super::super::agent_execution::registry(host) else {
-        return false;
-    };
+    let registry = super::super::agent_execution::registry(host).ok()?;
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    let Ok(Some(agent)) = registry.agent_for_session(source.id) else {
-        return false;
+    let agent = registry.agent_for_session(source.id).ok()??;
+    let Some(crate::agent_execution::HostedSession::Chat(held)) = agent.session else {
+        return None;
     };
-    let Some(crate::agent_execution::HostedSession::Chat(mut bound)) = agent.session else {
-        return false;
-    };
-    if !bound
+    if !held
         .proof
         .as_ref()
         .is_some_and(|saved| saved.is_complete() && saved != proof)
     {
-        return false;
+        return None;
     }
+    let mut expected = held.clone();
     if source.proof.as_ref() == Some(proof) {
-        bound.proof = source.proof.clone();
+        expected.proof = source.proof.clone();
     }
-    agent.console.is_none()
-        && bound == *source
+    if expected.launch.session_id.is_none() {
+        let pane = registry.chat_pane_descriptor(source.id).ok()??;
+        expected.launch.session_id = pane.launch.session_id;
+    }
+    (agent.console.is_none()
+        && expected == *source
         && registry
             .pending_agent_launch(agent.id)
-            .is_ok_and(|pending| pending.is_none())
+            .is_ok_and(|pending| pending.is_none()))
+    .then_some(held)
+}
+
+/// What still names the chat that a lost daemon ran, where [`lost_daemon_chat`]
+/// is `held` for `source`: its agent does, and its pane, which may have the
+/// conversation's name where the agent doesn't.
+pub(super) fn lost_daemon_sources(held: &Session, source: &Session) -> Vec<Session> {
+    let saved = Session {
+        proof: held.proof.clone(),
+        ..source.clone()
+    };
+    if saved == *held {
+        vec![saved]
+    } else {
+        vec![held.clone(), saved]
+    }
 }
 
 fn restore_authenticated(
@@ -619,6 +729,7 @@ fn restore_authenticated(
     recovery: &chat::native_holder::Recovery,
     execution_registry: Option<&super::super::agent_execution::SharedRegistry>,
     predecessor: Option<uuid::Uuid>,
+    delivery: super::retained_actor::SnapshotDelivery,
 ) -> Result<ServerResponse, SetupError> {
     let mut retained: Vec<_> = recovery
         .previous_sources
@@ -632,7 +743,13 @@ fn restore_authenticated(
     let directory = read_retained_workspace(execution_registry, |registry| {
         registry.retained_agent_directory(&retained)
     })?;
-    let (mut spec, mut adapter) = chat::protocol::codex::create_restored_for_start(recovery)?;
+    let project = trust::taken_up(host, &recovery.source, &recovery.project_limits, || {
+        read_retained_workspace(execution_registry, |registry| {
+            Ok(trust::registered(registry, &recovery.source))
+        })
+    })?;
+    let (mut spec, mut adapter) =
+        chat::protocol::codex::create_restored_for_start(recovery, project)?;
     spec.environment = recovery.execution_environment.0.clone();
     spec.execution =
         directory.map(|identity| Arc::new(chat::protocol::ExecutionContext::restored(identity)));
@@ -648,6 +765,11 @@ fn restore_authenticated(
     let execution_console = recovery.execution_console.clone();
     let paired_holder = recovery.paired_holder.clone();
     let expected_thread = recovery.confirmed_thread.clone();
+    let boot = &record.boot;
+    let server_process = recovery
+        .server_process
+        .clone()
+        .unwrap_or_else(|| record.root.clone());
     let mut sources = recovery.previous_sources.clone();
     sources.push(recovery.source.clone());
     let weak = Arc::downgrade(host);
@@ -775,10 +897,6 @@ fn restore_authenticated(
             return Err(SetupError::Unavailable(error));
         }
     };
-    let launched_sandbox = crate::agent_execution::permission::Ceiling::conversation_launch_sandbox(
-        session.launch.provider,
-        &session.launch.recipe,
-    );
     if let Some(previous) = host.chat_presentation().handle(id) {
         handle.continue_from(previous.seen_generation());
     }
@@ -795,10 +913,6 @@ fn restore_authenticated(
             "Native adoption was interrupted before its paired ownership could be installed".into(),
         ));
     }
-    let observation = Observation {
-        after_generation: handle.observe_next_update(),
-        ..Observation::default()
-    };
     let previous_sources = retained_upgrade_sources(sources, &session);
     let subscribers = if client == 0 {
         BTreeMap::new()
@@ -808,13 +922,16 @@ fn restore_authenticated(
     let observations = if client == 0 {
         BTreeMap::new()
     } else {
+        let observation = Observation {
+            after_generation: handle.observe_next_update(),
+            ..Observation::default()
+        };
         BTreeMap::from([(client, observation)])
     };
-    let stream = super::presentation::ChatStream::shared_with_sandbox(
+    let stream = super::presentation::ChatStream::shared(
         handle.clone(),
         execution_instance,
         &session,
-        launched_sandbox,
         subscribers,
         observations,
     );
@@ -826,14 +943,21 @@ fn restore_authenticated(
         completion_observed: false,
     };
     drop(state);
-    let response =
-        session_snapshot(&record.session(), &record.handle()).map_err(SetupError::Unavailable)?;
+    let response = super::retained_actor::deliver_adoption_snapshot(
+        delivery,
+        &record.session(),
+        &record.handle(),
+    )?;
     #[cfg(test)]
     BEFORE_PUBLICATION.with(|slot| {
         if let Some(action) = slot.borrow_mut().take() {
             action(host);
         }
     });
+    // Resolve automation ownership outside HostState and before publishing
+    // `stream` into `chats`, so reconciliation never widens the live-callback
+    // window with a SQLite read and still fails closed during workspace reopen.
+    let automation_owned = automation_owns_attention(host, id);
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     let pair_current = pair_projection_is_current(
         &state,
@@ -868,7 +992,7 @@ fn restore_authenticated(
     if retired.is_some() {
         state.chat_presentation.announce_changed(id);
     }
-    state.chat_added(id);
+    state.chat_reattached(id);
     if let Some(context) = execution_context {
         context.installed();
     }
@@ -883,6 +1007,17 @@ fn restore_authenticated(
     state.inventory_changed();
     drop(state);
     drop(retired);
+    reconcile_adopted_attention(
+        host,
+        id,
+        execution_instance,
+        automation_owned,
+        &AdoptedAttentionIdentity {
+            boot,
+            server: &server_process,
+            thread: expected_thread.as_deref(),
+        },
+    );
     // The agent's record, and possibly its pane, now name the successor, which
     // is installed; watching windows learn it from the edge. A refusal above
     // leaves the change for the next announcement.
@@ -890,6 +1025,83 @@ fn restore_authenticated(
         super::super::agent_execution::announce(host, registry);
     }
     Ok(response)
+}
+
+/// Durable identity for a retained Codex server process, used to derive
+/// stable evidence keys for status-only waiting states across daemon restarts
+/// without depending on per-adoption `execution_instance` UUIDs.
+struct AdoptedAttentionIdentity<'a> {
+    boot: &'a crate::model::BootId,
+    server: &'a registry::Process,
+    thread: Option<&'a str>,
+}
+
+impl AdoptedAttentionIdentity<'_> {
+    fn status_key(&self, session: &Session, activity: crate::agent::ActivityState) -> String {
+        let thread = self
+            .thread
+            .or(session.launch.session_id.as_deref())
+            .unwrap_or("");
+        format!(
+            "adopted-waiting:status:{}:{}:{}:{thread}:{activity:?}",
+            self.boot, self.server.pid, self.server.start
+        )
+    }
+}
+
+/// Reconciles attention notifications for a freshly adopted Codex attachment.
+///
+/// `Handle::start_adopted` runs `thread/resume` before `state.chats.insert`,
+/// so `changed_owned` callbacks emitted during adoption find no stream yet and
+/// are dropped. Conversely, an adopted server that already settled to `Idle`
+/// never transitions away from the actor's initial `ActivityState::Idle`, so
+/// `Update::Activity` never fires to clear a pre-crash `Waiting` badge.
+fn reconcile_adopted_attention(
+    host: &SharedHost,
+    id: TerminalId,
+    instance: uuid::Uuid,
+    automation_owned: bool,
+    identity: &AdoptedAttentionIdentity<'_>,
+) {
+    let Some(stream_arc) = host.chat_presentation().stream(id) else {
+        return;
+    };
+    let notifications = host.services().notifications();
+    let mut stream = stream_arc.lock();
+    if stream.execution_instance != instance || stream.attention_observed {
+        return;
+    }
+    let (activity, leading_request_id, content, generation) = stream.handle.attention_state();
+    if activity.waits_on_user() {
+        if !automation_owned && let Some(notifications) = notifications {
+            let key = match leading_request_id {
+                Some(request_id) => format!("adopted-waiting:{request_id}"),
+                None => identity.status_key(&stream.session, activity),
+            };
+            let mut event = crate::notifications::Event::session(
+                id,
+                stream.session.launch.provider,
+                stream.session.launch.recipe.working_directory.clone(),
+                crate::notifications::Evidence {
+                    key,
+                    kind: crate::notifications::Kind::Waiting,
+                },
+            );
+            event.content = content;
+            notifications.record(event);
+            stream.reconciled_waiting_generation = Some(generation);
+            host.services().sandbox_approvals().provider_waiting(id);
+            host.watchers().mobile_sessions_changed();
+        }
+        drop(stream);
+        super::super::automations::prompts::wake(host);
+    } else if (activity.at_rest() || activity == crate::agent::ActivityState::Working)
+        && let Some(notifications) = notifications
+    {
+        host.services()
+            .sandbox_approvals()
+            .settle_provider_waiting(&stream.session, &notifications);
+    }
 }
 
 pub(super) fn retained_upgrade_sources(
@@ -1128,7 +1340,7 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
             taking_up.settled(host, Kind::Native, record.terminal, Left::Returning);
             return true;
         }
-        let otherwise = match reattach_orphan(host, record, &proof, preserved, |orphan| {
+        let otherwise = match reattach_orphan(host, record, &proof, &stopped, preserved, |orphan| {
             begun.first(orphan)
         }) {
             // One that is still being reattached can fail and give its room back.
@@ -1145,7 +1357,7 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
             taking_up.interrupt();
             Left::Returning
         } else {
-            match reattach_orphan(host, record, &proof, preserved, |_| true) {
+            match reattach_orphan(host, record, &proof, &stopped, preserved, |_| true) {
                 Err(error) => unattached(record, &error),
                 Ok(_) => Left::Refused,
             }
@@ -1161,6 +1373,8 @@ struct Orphan {
     /// The conversation as its provider names it. The source of a chat that was
     /// started under the daemon that left doesn't name it yet.
     confirmed: Option<String>,
+    /// Authenticated inspection of a retained helper from this discovery pass.
+    inspection: Option<Box<chat::runtime::ActorInspection>>,
 }
 
 impl Orphan {
@@ -1221,7 +1435,7 @@ pub(in crate::host) fn reattach_left<A>(
             return Ok(false);
         };
         // The start had already found that no update stopped it.
-        reattach(host, record, &orphan.source, true).map(|()| true)
+        reattach(host, record, orphan, true, None, false).map(|()| true)
     });
     match reattached {
         Ok(true) => None,
@@ -1237,6 +1451,7 @@ fn reattach_orphan(
     host: &SharedHost,
     record: &registry::Record,
     proof: &HostSessionProof,
+    floor: &crate::upgrade::floor::Ledger,
     preserved: &std::collections::BTreeSet<TerminalId>,
     begin: impl FnOnce(&Orphan) -> bool,
 ) -> Result<bool, ProtocolError> {
@@ -1244,8 +1459,8 @@ fn reattach_orphan(
     if !begin(&orphan) {
         return Ok(false);
     }
-    let source = &orphan.source;
-    reattach(host, record, source, preserved.contains(&source.id)).map(|()| true)
+    let previously_adopted = preserved.contains(&orphan.source.id);
+    reattach(host, record, orphan, previously_adopted, Some(floor), true).map(|()| true)
 }
 
 /// Which conversation the helper says it has.
@@ -1259,8 +1474,9 @@ fn inspect_orphan(
         taking_up.ask(ACTOR_INSPECTION, |answer_by| {
             Handle::inspect_remote_until(record, proof.clone(), answer_by).map(|inspection| {
                 Orphan {
-                    source: inspection.source,
-                    confirmed: inspection.state.session_id,
+                    source: inspection.source.clone(),
+                    confirmed: inspection.state.session_id.clone(),
+                    inspection: Some(Box::new(inspection)),
                 }
             })
         })
@@ -1270,6 +1486,7 @@ fn inspect_orphan(
                 |(recovery, _)| Orphan {
                     source: recovery.source,
                     confirmed: recovery.confirmed_thread,
+                    inspection: None,
                 },
             )
         })
@@ -1280,11 +1497,19 @@ fn inspect_orphan(
 fn reattach(
     host: &SharedHost,
     record: &registry::Record,
-    source: &Session,
+    orphan: Orphan,
     previously_adopted: bool,
+    floor: Option<&crate::upgrade::floor::Ledger>,
+    reuse_inspection: bool,
 ) -> Result<(), ProtocolError> {
     if Handle::is_remote_record(record)
-        && super::retained_actor::finish_interrupted_exit(host, record).map_err(|error| {
+        && match orphan.inspection.as_deref() {
+            Some(inspection) => super::retained_actor::finish_interrupted_exit_with_inspection(
+                host, record, inspection,
+            ),
+            None => super::retained_actor::finish_interrupted_exit(host, record),
+        }
+        .map_err(|error| {
             retryable_unavailable(format!(
                 "An interrupted exit could not be finished: {error}"
             ))
@@ -1292,7 +1517,25 @@ fn reattach(
     {
         return Ok(());
     }
-    restore_with_policy_for_start(host, 0, source, None, previously_adopted).map(|_| ())
+    let preloaded = Preloaded {
+        floor,
+        record: Some(record),
+        inspection: if reuse_inspection {
+            orphan.inspection
+        } else {
+            None
+        },
+    };
+    restore_with_policy_for_start(
+        host,
+        0,
+        &orphan.source,
+        None,
+        previously_adopted,
+        super::retained_actor::SnapshotDelivery::Discard,
+        preloaded,
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -1313,6 +1556,7 @@ mod tests {
             Orphan {
                 source,
                 confirmed: confirmed.map(Into::into),
+                inspection: None,
             }
         };
         let begun = Begun::default();
@@ -1458,6 +1702,576 @@ mod tests {
         assert!(
             ordinary.validate().is_err(),
             "ordinary relaunches still require distinct daemon proofs"
+        );
+    }
+
+    #[test]
+    fn adopted_attention_reconciliation_publishes_pending_request_and_clears_idle_waiting() {
+        use crate::{
+            agent::ActivityState,
+            agent_execution::{
+                Destination, HostedSession, Origin, Spec, Submit, Surface, Target as ExecTarget,
+            },
+            model::{BootId, HostIncarnation, HostSessionId},
+            notifications::{Content, Evidence, Kind, RequestType, Target},
+            workspace_model::ModelEdit,
+        };
+        let root = crate::fixture_tempdir().unwrap();
+        let boot = BootId::new("same-boot");
+        let server = registry::Process {
+            pid: 4242,
+            start: 987_654,
+        };
+        let identity = AdoptedAttentionIdentity {
+            boot: &boot,
+            server: &server,
+            thread: Some("thread-adopted"),
+        };
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("adopted-attention"),
+            host_incarnation: HostIncarnation::new("current"),
+            boot_id: boot.clone(),
+        };
+        let mut state = HostState::new(proof);
+        state.install_model(
+            crate::host::model::Registry::at(&root.path().join("registry.sqlite3")).unwrap(),
+        );
+        let host = Arc::new(HostLock::new(state));
+        let (notifications, mut bridge) = crate::host::notifications::JournalTestBridge::new(
+            &root.path().join("attention.sqlite3"),
+        )
+        .unwrap();
+        host.services()
+            .set_notifications(Some(notifications.clone()));
+
+        let insert_chat = |host: &SharedHost, source: &Session, handle: Handle| -> uuid::Uuid {
+            let instance = uuid::Uuid::new_v4();
+            let stream = crate::host::chat::presentation::ChatStream::shared(
+                handle,
+                instance,
+                source,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
+            host.lock().unwrap().chats.insert(
+                source.id,
+                Record {
+                    console_recipe: None,
+                    paired_terminal: None,
+                    source_process: None,
+                    stream,
+                    completion_observed: false,
+                },
+            );
+            instance
+        };
+
+        // 1. An adopted chat carrying a live approval request publishes a
+        // Waiting notice with a deterministic request key and deduplicates.
+        let waiting_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let request = crate::chat::Request {
+            kind: crate::chat::RequestKind::Approval,
+            id: "codex-req-1".into(),
+            title: "Approve command".into(),
+            description: "echo check".into(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+            subject: None,
+        };
+        let waiting_instance = insert_chat(
+            &host,
+            &waiting_source,
+            Handle::fixture_asking_remote(vec![request.clone()]),
+        );
+        reconcile_adopted_attention(
+            &host,
+            waiting_source.id,
+            waiting_instance,
+            automation_owns_attention(&host, waiting_source.id),
+            &identity,
+        );
+        assert!(!bridge.waiting_clear_pending(waiting_source.id));
+        let recorded = bridge.flush_direct_events().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].event.target, Target::Session(waiting_source.id));
+        assert_eq!(recorded[0].event.evidence.kind, Kind::Waiting);
+        assert_eq!(
+            recorded[0].event.evidence.key,
+            format!("adopted-waiting:{}", request.id)
+        );
+        let content = recorded[0].event.content.as_ref().unwrap();
+        assert_eq!(content.request, Some(RequestType::Approval));
+        assert!(content.preview.contains("echo check"));
+
+        // Reconciling the same pending request again does not duplicate or
+        // resurrect an already-acknowledged notice.
+        bridge.acknowledge(recorded[0].id).unwrap();
+        reconcile_adopted_attention(
+            &host,
+            waiting_source.id,
+            waiting_instance,
+            automation_owns_attention(&host, waiting_source.id),
+            &identity,
+        );
+        assert!(bridge.flush_direct_events().unwrap().is_empty());
+
+        // 2. Status-only waiting (no Request object) uses a durable server
+        // identity key so a second adoption with a new execution_instance does
+        // not resurrect an already-acknowledged notice.
+        let status_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let first_status_instance =
+            insert_chat(&host, &status_source, Handle::fixture_waiting_remote());
+        reconcile_adopted_attention(
+            &host,
+            status_source.id,
+            first_status_instance,
+            false,
+            &identity,
+        );
+        let recorded = bridge.flush_direct_events().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].event.evidence.key,
+            "adopted-waiting:status:same-boot:4242:987654:thread-adopted:Waiting"
+        );
+        bridge.acknowledge(recorded[0].id).unwrap();
+
+        let second_status_instance =
+            insert_chat(&host, &status_source, Handle::fixture_waiting_remote());
+        assert_ne!(second_status_instance, first_status_instance);
+        reconcile_adopted_attention(
+            &host,
+            status_source.id,
+            second_status_instance,
+            false,
+            &identity,
+        );
+        assert!(bridge.flush_direct_events().unwrap().is_empty());
+        assert!(
+            bridge
+                .list()
+                .unwrap()
+                .iter()
+                .find(|notice| notice.event.target == Target::Session(status_source.id))
+                .unwrap()
+                .acknowledged
+        );
+
+        // 3. A live callback that already handled attention or settling
+        // activity marks `attention_observed` so post-adoption reconciliation
+        // does not duplicate or overwrite it, while a non-settling Waiting/
+        // Approval activity callback alone does not suppress reconciliation.
+        let live_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let live_instance = insert_chat(
+            &host,
+            &live_source,
+            Handle::fixture_asking_remote(vec![request.clone()]),
+        );
+        changed_owned(
+            &Arc::downgrade(&host),
+            live_source.id,
+            live_instance,
+            Update::AttentionContext {
+                evidence: Evidence {
+                    key: "live-turn:waiting:5".into(),
+                    kind: Kind::Waiting,
+                },
+                content: Some(Content {
+                    conversation: "Live chat".into(),
+                    preview: "Live prompt".into(),
+                    request: Some(RequestType::Approval),
+                }),
+            },
+        );
+        assert!(
+            host.chat_presentation()
+                .stream(live_source.id)
+                .unwrap()
+                .lock()
+                .attention_observed
+        );
+        reconcile_adopted_attention(&host, live_source.id, live_instance, false, &identity);
+        let recorded = bridge.flush_direct_events().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].event.evidence.key, "live-turn:waiting:5");
+        assert_eq!(
+            recorded[0].event.content.as_ref().unwrap().preview,
+            "Live prompt"
+        );
+
+        let split_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let split_instance = insert_chat(
+            &host,
+            &split_source,
+            Handle::fixture_asking_remote(vec![request.clone()]),
+        );
+        changed_owned(
+            &Arc::downgrade(&host),
+            split_source.id,
+            split_instance,
+            Update::Activity {
+                state: ActivityState::Approval,
+                generation: 2,
+                background: None,
+            },
+        );
+        assert!(
+            !host
+                .chat_presentation()
+                .stream(split_source.id)
+                .unwrap()
+                .lock()
+                .attention_observed
+        );
+        reconcile_adopted_attention(&host, split_source.id, split_instance, false, &identity);
+        let recorded = bridge.flush_direct_events().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].event.evidence.key,
+            format!("adopted-waiting:{}", request.id)
+        );
+        changed_owned(
+            &Arc::downgrade(&host),
+            split_source.id,
+            split_instance,
+            Update::Activity {
+                state: ActivityState::Working,
+                generation: 3,
+                background: None,
+            },
+        );
+        assert!(
+            host.chat_presentation()
+                .stream(split_source.id)
+                .unwrap()
+                .lock()
+                .attention_observed
+        );
+        bridge.flush_waiting_clears().unwrap();
+
+        // 4. An automation-owned session publishes no session-scoped Waiting notice.
+        let automation_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        {
+            let registry = crate::host::agent_execution::registry(&host).unwrap();
+            let mut registry = registry.lock().unwrap();
+            registry
+                .apply(&ModelEdit::OpenProject {
+                    repository: root.path().to_path_buf(),
+                    name: "Fixture".into(),
+                    kind: crate::model::ProjectKind::Folder,
+                })
+                .unwrap();
+            let accepted = registry
+                .submit_agent(
+                    &Origin::Automation {
+                        id: uuid::Uuid::new_v4(),
+                    },
+                    &Submit {
+                        name: None,
+                        destination: Destination::New(Spec {
+                            provider: Provider::Codex,
+                            account: None,
+                            target: ExecTarget {
+                                repository: root.path().to_path_buf(),
+                                directory: root.path().to_path_buf(),
+                                placement: None,
+                            },
+                            surface: Surface::Chat,
+                            model: None,
+                            permission_mode: None,
+                            reasoning_effort: None,
+                        }),
+                        prompt: "Run scheduled check".into(),
+                        idempotency_key: "automation-adopted-waiting".into(),
+                    },
+                    1,
+                )
+                .unwrap();
+            registry
+                .bind_agent(
+                    accepted.agent.id,
+                    None,
+                    HostedSession::Chat(automation_source.clone()),
+                )
+                .unwrap();
+        }
+        let automation_instance = insert_chat(
+            &host,
+            &automation_source,
+            Handle::fixture_asking_remote(vec![request]),
+        );
+        assert!(automation_owns_attention(&host, automation_source.id));
+        reconcile_adopted_attention(
+            &host,
+            automation_source.id,
+            automation_instance,
+            automation_owns_attention(&host, automation_source.id),
+            &identity,
+        );
+        assert!(bridge.flush_direct_events().unwrap().is_empty());
+
+        // 5. An adopted Idle chat clears a pre-crash provider Waiting notice
+        // while preserving an unrelated Succeeded notice and any undecided
+        // `saved-request:` Waiting notice.
+        let idle_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let finished_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let saved_request_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        notifications.record(crate::notifications::Event::session(
+            idle_source.id,
+            Provider::Codex,
+            root.path().to_path_buf(),
+            Evidence {
+                key: "pre-crash-turn:waiting:2".into(),
+                kind: Kind::Waiting,
+            },
+        ));
+        notifications.record(crate::notifications::Event::session(
+            finished_source.id,
+            Provider::Codex,
+            root.path().to_path_buf(),
+            Evidence {
+                key: "pre-crash-turn:done".into(),
+                kind: Kind::Succeeded,
+            },
+        ));
+        notifications.record(crate::notifications::Event::session(
+            saved_request_source.id,
+            Provider::Codex,
+            root.path().to_path_buf(),
+            Evidence {
+                key: format!("saved-request:{}", uuid::Uuid::new_v4()),
+                kind: Kind::Waiting,
+            },
+        ));
+        assert_eq!(bridge.flush_direct_events().unwrap().len(), 3);
+
+        let (idle_handle, _) = Handle::fixture_remote_attachment_pair();
+        let idle_instance = insert_chat(&host, &idle_source, idle_handle.clone());
+        reconcile_adopted_attention(&host, idle_source.id, idle_instance, false, &identity);
+        assert!(bridge.waiting_clear_pending(idle_source.id));
+        let finished_instance = insert_chat(&host, &finished_source, idle_handle.clone());
+        reconcile_adopted_attention(
+            &host,
+            finished_source.id,
+            finished_instance,
+            false,
+            &identity,
+        );
+        let saved_request_instance = insert_chat(&host, &saved_request_source, idle_handle);
+        reconcile_adopted_attention(
+            &host,
+            saved_request_source.id,
+            saved_request_instance,
+            false,
+            &identity,
+        );
+        bridge.flush_waiting_clears().unwrap();
+
+        let notices = bridge.list().unwrap();
+        assert!(
+            notices
+                .iter()
+                .find(|notice| notice.event.target == Target::Session(idle_source.id))
+                .unwrap()
+                .acknowledged
+        );
+        assert!(
+            !notices
+                .iter()
+                .find(|notice| notice.event.target == Target::Session(finished_source.id))
+                .unwrap()
+                .acknowledged
+        );
+        assert!(
+            !notices
+                .iter()
+                .find(|notice| notice.event.target == Target::Session(saved_request_source.id))
+                .unwrap()
+                .acknowledged
+        );
+
+        // 6. An exited/disconnected handle (Unknown activity) does not clear
+        // a Waiting notice.
+        let unknown_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        notifications.record(crate::notifications::Event::session(
+            unknown_source.id,
+            Provider::Codex,
+            root.path().to_path_buf(),
+            Evidence {
+                key: "pre-crash-turn:waiting:9".into(),
+                kind: Kind::Waiting,
+            },
+        ));
+        assert_eq!(bridge.flush_direct_events().unwrap().len(), 1);
+        let unknown_instance = insert_chat(&host, &unknown_source, Handle::fixture_ended_remote());
+        reconcile_adopted_attention(&host, unknown_source.id, unknown_instance, false, &identity);
+        assert!(!bridge.waiting_clear_pending(unknown_source.id));
+
+        // 7. Reverse-interleaving race: if `reconcile_adopted_attention`
+        // acquires `stream_arc.lock()` and records `Waiting` at generation G
+        // before an in-flight `Update::AttentionContext` for generation <= G
+        // finishes its ownership lookup, that duplicate callback is skipped,
+        // while a later prompt at generation G + 1 still publishes normally.
+        let race_source = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.path().to_path_buf(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let race_request = crate::chat::Request {
+            kind: crate::chat::RequestKind::Approval,
+            id: "codex-req-race".into(),
+            title: "Approve command".into(),
+            description: "echo race".into(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+            subject: None,
+        };
+        let race_handle = Handle::fixture_asking_remote(vec![race_request.clone()]);
+        let (_, _, _, reconciled_gen) = race_handle.attention_state();
+        let race_instance = insert_chat(&host, &race_source, race_handle);
+        reconcile_adopted_attention(&host, race_source.id, race_instance, false, &identity);
+        assert_eq!(
+            host.chat_presentation()
+                .stream(race_source.id)
+                .unwrap()
+                .lock()
+                .reconciled_waiting_generation,
+            Some(reconciled_gen)
+        );
+
+        // In-flight live callback for the same generation `reconciled_gen`
+        // must be skipped (neither overwriting the queued adopted notice nor
+        // emitting a second notice after flush).
+        let in_flight = || Update::AttentionContext {
+            evidence: Evidence {
+                key: format!("in-flight-turn:waiting:{reconciled_gen}"),
+                kind: Kind::Waiting,
+            },
+            content: Some(Content {
+                conversation: "Race chat".into(),
+                preview: "Stale duplicate".into(),
+                request: Some(RequestType::Approval),
+            }),
+        };
+        changed_owned(
+            &Arc::downgrade(&host),
+            race_source.id,
+            race_instance,
+            in_flight(),
+        );
+        assert!(
+            host.chat_presentation()
+                .stream(race_source.id)
+                .unwrap()
+                .lock()
+                .attention_observed
+        );
+        let recorded = bridge.flush_direct_events().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].event.evidence.key,
+            format!("adopted-waiting:{}", race_request.id)
+        );
+        assert!(
+            recorded[0]
+                .event
+                .content
+                .as_ref()
+                .unwrap()
+                .preview
+                .contains("echo race")
+        );
+        changed_owned(
+            &Arc::downgrade(&host),
+            race_source.id,
+            race_instance,
+            in_flight(),
+        );
+        assert!(bridge.flush_direct_events().unwrap().is_empty());
+
+        // A genuinely newer prompt at `reconciled_gen + 1` still publishes.
+        let next_gen = reconciled_gen + 1;
+        changed_owned(
+            &Arc::downgrade(&host),
+            race_source.id,
+            race_instance,
+            Update::AttentionContext {
+                evidence: Evidence {
+                    key: format!("next-turn:waiting:{next_gen}"),
+                    kind: Kind::Waiting,
+                },
+                content: Some(Content {
+                    conversation: "Race chat".into(),
+                    preview: "Next prompt".into(),
+                    request: Some(RequestType::Approval),
+                }),
+            },
+        );
+        let later = bridge.flush_direct_events().unwrap();
+        assert_eq!(later.len(), 1);
+        assert_eq!(
+            later[0].event.evidence.key,
+            format!("next-turn:waiting:{next_gen}")
+        );
+        assert_eq!(
+            later[0].event.content.as_ref().unwrap().preview,
+            "Next prompt"
         );
     }
 }

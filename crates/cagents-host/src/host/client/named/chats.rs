@@ -75,23 +75,45 @@ pub(super) fn limit_waits(
     client_id: ClientId,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
+    entered: Instant,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     let request = payload::<LimitWaits>(frame)?;
-    let gate = control_gate(host);
-    let _shared = gate.shared();
-    // Read as the window's notifications are, and decided as the person
-    // acknowledging one.
-    admit_shared_request(
-        host,
-        client_id,
-        &match request.change {
-            None => ClientRequest::ReadNotifications,
-            Some(_) => ClientRequest::AcknowledgeNotification {
-                id: uuid::Uuid::nil(),
-            },
-        },
-    )?;
-    let waits = crate::host::agent_execution::continuation::plan(host, &request)?;
+    let mut waited = false;
+    let waits = loop {
+        {
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // Read as the window's notifications are, and decided as the person
+            // acknowledging one.
+            admit_shared_request(
+                host,
+                client_id,
+                &match request.change {
+                    None => ClientRequest::ReadNotifications,
+                    Some(_) => ClientRequest::AcknowledgeNotification {
+                        id: uuid::Uuid::nil(),
+                    },
+                },
+            )?;
+            match crate::host::agent_execution::continuation::plan(host, &request) {
+                Ok(waits) => break waits,
+                // Stopping a single chat is admitted before services start so a
+                // cut-off run can stop at once; a usage-limit wait still needs
+                // the courier, so release control and wait for startup to open.
+                Err(error)
+                    if !waited
+                        && error.code == ProtocolErrorCode::TerminalUnavailable
+                        && error.message == crate::terminal_ipc::DAEMON_TAKING_OVER => {}
+                Err(error) => return Err(error),
+            }
+        }
+        waited = true;
+        host.lifecycle().taking_up().wait_for_until(
+            host,
+            Needs::Everything,
+            entered + crate::host::taking_up::FOR_ALL,
+        )?;
+    };
     reply::<LimitWaits>(frame, proof, waits, Vec::new())
 }
 
@@ -289,6 +311,76 @@ pub(super) fn stop(
     admit_shared_request(host, client_id, &request)?;
     let late = crate::host::chat::stop_seen(host, client_id, chat, seen)?;
     reply::<ChatStop>(frame, proof, ChatStopReply { late }, Vec::new())
+}
+
+/// Stops one task an agent left running, or says whether that can be done.
+/// The provider's answer is waited for on a thread of its own, as a message's
+/// is: Stop, an approval and the transcript share this connection.
+pub(super) fn stop_task(
+    host: &SharedHost,
+    client_id: ClientId,
+    delivery: &Arc<DeliveryQueue>,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(), ProtocolError> {
+    use crate::chat::{TaskStop, runtime::Rejection};
+    let ChatTaskStop { chat, item } = payload::<ChatTaskStop>(frame)?;
+    let handle = {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::ChatCommand {
+                chat_id: chat,
+                command: crate::chat::Command::StopSubagent {
+                    id: item.clone().unwrap_or_default(),
+                },
+            },
+        )?;
+        crate::host::chat::stops_tasks(host, client_id, chat)?
+    };
+    let answer = {
+        let (delivery, proof) = (Arc::clone(delivery), proof.clone());
+        let (version, request_id) = (frame.version, frame.request_id);
+        move |answer| match NamedEnvelope::new(
+            version,
+            request_id,
+            proof.clone(),
+            ChatTaskStop::CAPABILITY,
+            answer,
+        ) {
+            // A connection that closed meanwhile hears nothing.
+            Ok(reply) => {
+                let _ = delivery.push(crate::host::delivery::Outbound::named(reply));
+            }
+            Err(error) => tracing::warn!(%error, "cannot say how stopping a command went"),
+        }
+    };
+    let (handle, item) = match (handle, item) {
+        (handle, None) => {
+            answer(ChatTaskStopReply::Able(handle.is_some()));
+            return Ok(());
+        }
+        (None, Some(_)) => {
+            answer(ChatTaskStopReply::Stop(TaskStop::Refused(
+                "This agent can't stop one command".into(),
+            )));
+            return Ok(());
+        }
+        (Some(handle), Some(item)) => (handle, item),
+    };
+    std::thread::Builder::new()
+        .name(format!("cagentsd-stop-{client_id}"))
+        .spawn(move || {
+            answer(ChatTaskStopReply::Stop(match handle.stop_task(item) {
+                Ok(()) => TaskStop::Taken,
+                Err(Rejection::Refused(reason)) => TaskStop::Refused(reason),
+                Err(Rejection::Unacknowledged(_)) => TaskStop::Unanswered,
+            }));
+        })
+        .map(|_| ())
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), true))
 }
 
 /// How long a conversation may take to finish pausing, or to be resumed by
@@ -509,4 +601,111 @@ pub(super) fn pending_requests(
         ChatPendingRequestsReply { requests },
         Vec::new(),
     )
+}
+
+pub(super) fn request_times(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::agent_execution::{Operation, directory::Scope};
+    let ChatRequestTimes { authority } = payload::<ChatRequestTimes>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as the listing of the same sessions is.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority,
+            operation: Operation::SessionsWithPlacement(Scope::All),
+        },
+    )?;
+    let times = collect_request_times(host);
+    reply::<ChatRequestTimes>(frame, proof, ChatRequestTimesReply(times), Vec::new())
+}
+
+fn collect_request_times(host: &SharedHost) -> Vec<ChatRequestTime> {
+    let mut times = Vec::new();
+    for (chat_id, _provider, _directory, handle, _retiring) in
+        host.chat_presentation().hosted_entries()
+    {
+        for (request_id, asked_at_ms) in handle.request_asked_at_map() {
+            times.push(ChatRequestTime {
+                chat_id,
+                request_id,
+                asked_at_ms,
+            });
+        }
+    }
+    for (chat_id, request_id, asked_at_ms) in host.services().sandbox_approvals().pending_asked_at()
+    {
+        times.push(ChatRequestTime {
+            chat_id,
+            request_id,
+            asked_at_ms,
+        });
+    }
+    times.sort_by(|a, b| {
+        a.chat_id
+            .cmp(&b.chat_id)
+            .then_with(|| a.request_id.cmp(&b.request_id))
+    });
+    times
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_execution::Lineage;
+    use crate::chat::{Request, RequestKind, runtime::Handle};
+    use crate::host::sandbox_approvals::{SandboxApprovals, SandboxRequest};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn collect_request_times_includes_live_chat_and_sandbox_approvals() {
+        let host = crate::host::service::test_host();
+        let chat_id = TerminalId::new();
+        let sandbox_chat = TerminalId::new();
+        let request = Request {
+            kind: RequestKind::Approval,
+            id: "r0123456789abcdef0123456789abcdef".into(),
+            title: "Command approval".into(),
+            description: "cargo test".into(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+            subject: None,
+        };
+        let handle = Handle::fixture_asking_remote_at(
+            vec![request.clone()],
+            BTreeMap::from([(request.id.clone(), 1_700_000_000_000)]),
+        );
+        crate::host::agent_execution::fixture_chat(&host, chat_id, handle);
+
+        let prepared = SandboxApprovals::prepare_prompt(
+            &SandboxRequest::BrowserOpen {
+                url: "https://example.com".into(),
+            },
+            "inside Claude's sandbox",
+        )
+        .unwrap();
+        let (sandbox_req_id, _, _) = host.services().sandbox_approvals().begin(
+            sandbox_chat,
+            Lineage(sandbox_chat),
+            prepared,
+        );
+
+        let times = collect_request_times(&host);
+        assert!(times.contains(&ChatRequestTime {
+            chat_id,
+            request_id: request.id,
+            asked_at_ms: 1_700_000_000_000,
+        }));
+        let sandbox_entry = times
+            .iter()
+            .find(|entry| entry.chat_id == sandbox_chat && entry.request_id == sandbox_req_id)
+            .expect("sandbox approval timestamp should be collected");
+        assert!(sandbox_entry.asked_at_ms > 0);
+    }
 }

@@ -770,6 +770,7 @@ impl Cagents {
                     retry_confirmation: None,
                     candidate: None,
                     edited: false,
+                    reading: None,
                 })
             }
             SidebarAction::NewChannel { project_id } => {
@@ -842,6 +843,34 @@ impl Cagents {
                 self.load_stashes_for_section_toggle()
             }
             SidebarAction::OpenCommit { key, oid } => self.open_history_commit(key, oid),
+            SidebarAction::CommitCommand { key, oid, command } => match command {
+                sidebar::CommitCommand::CopyId => {
+                    chat_ui::invalidate_copy_intent();
+                    iced::clipboard::write(oid.to_string()).map(cosmic::Action::App)
+                }
+                sidebar::CommitCommand::CopyMessage => {
+                    source_control_binding::copy_commit_message(&key, oid)
+                },
+                sidebar::CommitCommand::NewWorktree => {
+                    let Some(repository) = self
+                        .sidebar_model
+                        .project(key.project_id)
+                        .filter(|project| project.kind == ProjectKind::Git)
+                        .map(|project| project.repository.clone())
+                    else {
+                        return ControlFlow::Break(Task::none());
+                    };
+                    self.open_worktree_dialog(
+                        key.project_id,
+                        repository,
+                        WorktreeDraft {
+                            base: oid.to_string(),
+                            ..WorktreeDraft::default()
+                        },
+                        None,
+                    )
+                }
+            },
             SidebarAction::CloseCommit { key } => {
                 if self.source_control_is_active(&key) {
                     self.history_ui.cancel_commit(&key);
@@ -1234,16 +1263,12 @@ impl Cagents {
                     .and_then(|source| source.error.as_ref())
                     .and_then(|problem| problem.output.clone());
                 match output {
-                    Some(output) => {
-                        chat_ui::invalidate_copy_intent();
-                        iced::clipboard::write(output).map(cosmic::Action::App)
-                    }
+                    Some(output) => chat_ui::copy_saying(output, "Copied Git output"),
                     None => Task::none(),
                 }
             }
             SidebarAction::CopyCommand { command, .. } => {
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(command).map(cosmic::Action::App)
+                chat_ui::copy_saying(command, "Copied command")
             }
             // The publish form opens in the changes list; a chat's summary
             // shows the list, and the form takes focus, so it is in view.
@@ -1319,20 +1344,37 @@ impl Cagents {
                         Message::FileRevealed(file_manager::reveal(&path).await)
                     })
                 }
-                sidebar::FileCommand::CopyPath => {
-                    chat_ui::invalidate_copy_intent();
-                    iced::clipboard::write(
-                        key.canonical_path.join(path.as_path()).display().to_string(),
-                    ).map(cosmic::Action::App)
-                },
+                sidebar::FileCommand::CopyPath => chat_ui::copy_saying(
+                    key.canonical_path.join(path.as_path()).display().to_string(),
+                    "Copied path",
+                ),
                 sidebar::FileCommand::CopyRelativePath => {
-                    chat_ui::invalidate_copy_intent();
-                    iced::clipboard::write(path.display().into_owned())
-                        .map(cosmic::Action::App)
+                    chat_ui::copy_saying(path.display().into_owned(), "Copied relative path")
                 }
                 sidebar::FileCommand::Rename
                 | sidebar::FileCommand::CopyFile
                 | sidebar::FileCommand::Delete => Task::none(),
+                sidebar::FileCommand::AddToGitignore => {
+                    let Some(operation) =
+                        self.begin_mutation(&key, MutationKind::AddToGitignore, None)
+                    else {
+                        return ControlFlow::Break(Task::none());
+                    };
+                    let action = MutationOperation::AddToGitignore;
+                    let request = RepositoryRequest::AddToGitignore {
+                        worktree: key.canonical_path.clone(),
+                        path,
+                    };
+                    self.mutation_task(key, operation, action, request, move |reply| {
+                        (
+                            mutation_report(
+                                action,
+                                reply.and_then(RepositoryReply::into_mutation),
+                            ),
+                            false,
+                        )
+                    })
+                }
             },
             SidebarAction::NewEntry { .. } => Task::none(),
             // Hiding removes the control that did it.
@@ -1489,6 +1531,7 @@ mod tests {
                 generation,
                 cancel: None,
                 dirty: false,
+                read_for: None,
             },
         );
         generation

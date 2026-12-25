@@ -1,9 +1,9 @@
 use super::github_avatar::{self as avatar, OwnerKey};
-use super::worktree_deletion::{self, Answer, Checks, Consent, Done, Failure, Subject};
+use super::worktree_deletion::{self, Answer, Cause, Checks, Consent, Done, Failure, Subject};
 use super::*;
 use crate::persistence::add_saved_owners;
 use crate::project_sessions::{
-    ProjectSessionOwnership, ProjectSessionScope, shared_project_session_scope,
+    ProjectSessionOwnership, ProjectSessionScope, project_worktrees, shared_project_session_scope,
 };
 use crate::{
     model::{ChannelId, WorktreeId},
@@ -198,6 +198,8 @@ struct Deletion {
     started_at: Instant,
     /// What the person confirmed, which a retry runs on again.
     consent: Consent,
+    /// What led to it, which a retry keeps too.
+    cause: Cause,
     /// Why the last attempt failed; `None` while one is running.
     failure: Option<Failure>,
 }
@@ -241,7 +243,9 @@ impl State {
                 let can_load = resolved.authenticated
                     && matches!(
                         availability,
-                        GitHubAvailability::Failed { .. } | GitHubAvailability::RateLimited { .. }
+                        GitHubAvailability::Failed { .. }
+                            | GitHubAvailability::DeviceDisconnected { .. }
+                            | GitHubAvailability::RateLimited { .. }
                     );
                 OwnerKey::from_repository(&resolved.key)
                     .filter(|owner| can_load || previous == Some(owner))
@@ -325,6 +329,11 @@ impl State {
             || (!channel.shared && self.closing.contains_key(&channel.project_id))
     }
 
+    /// Whether the project at `repository` is closing or being removed.
+    pub(super) fn is_closing(&self, repository: &Path) -> bool {
+        self.removing.contains_key(repository) || self.closing.values().any(|key| key == repository)
+    }
+
     pub(super) fn is_reopening(&self, repository: &Path) -> bool {
         self.reopening
             .values()
@@ -360,6 +369,7 @@ impl State {
                 target: target.clone(),
                 started_at: Instant::now(),
                 consent: Consent::Device(None),
+                cause: Cause::Chosen,
                 failure: None,
             },
         );
@@ -381,7 +391,7 @@ impl State {
     pub(super) fn answer_deletion_check(&mut self, worktree: WorktreeId, answer: Answer) {
         self.let_deletion_question_be_read();
         let check = self.deletion_checks.ask(worktree);
-        self.deletion_checks.answered(worktree, check, answer);
+        self.deletion_checks.answered(worktree, check, answer, None);
     }
 
     /// Records that deleting `worktree` of `project` failed and may be
@@ -405,6 +415,7 @@ impl State {
                 },
                 started_at: Instant::now(),
                 consent: Consent::Device(None),
+                cause: Cause::Chosen,
                 failure: Some(Failure::retry("failed")),
             },
         );
@@ -486,6 +497,15 @@ pub enum ProjectRemovalError {
     Failed(String),
 }
 
+/// An agent working in a project being removed while shown in another
+/// project's channel (where it stays running).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct KeptElsewhereAgent {
+    pub(super) agent: String,
+    pub(super) project: String,
+    pub(super) channel: String,
+}
+
 /// How many rows a question's list shows without scrolling, with what each
 /// loses and keeps.
 const LISTED_WHOLE: usize = 2;
@@ -503,6 +523,7 @@ struct Costs {
 #[derive(Debug, Clone)]
 struct Dialog {
     target: Target,
+    cause: Cause,
     /// A pre-flight refusal: deletion cannot proceed, so the confirm button
     /// stays disabled until the user resolves it outside the dialog.
     blocker: Option<String>,
@@ -611,6 +632,8 @@ pub enum Action {
         check: u64,
         worktree: WorktreeId,
         answer: Answer,
+        /// What the person should know of the open candidates filed from it.
+        candidates: Option<String>,
     },
     /// Asks again after the open confirmation's question failed.
     CheckDeletionAgain,
@@ -936,18 +959,28 @@ impl Cagents {
         })
     }
 
+    /// Why `worktree` stays when its candidate is dismissed, as its last
+    /// review says it.
+    pub(super) fn worktree_kept(&self, worktree: WorktreeId) -> Option<&str> {
+        match self.project_ui.deletion_checks.answer(worktree)? {
+            Answer::Kept(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
     /// Asks the daemon afresh what deleting each worktree would lose. Each
     /// check ends when its handle is dropped, so the question it is for holds
     /// them.
     pub(super) fn check_worktree_deletions(
         &mut self,
         worktrees: impl IntoIterator<Item = (ProjectId, WorktreeId)>,
+        cause: &Cause,
     ) -> (Task<Message>, Vec<iced::task::Handle>) {
         let (tasks, checks): (Vec<_>, Vec<_>) = worktrees
             .into_iter()
             .filter_map(|(project, worktree)| {
                 let target = self.project_target(project, Some(worktree))?;
-                self.check_worktree_deletion(&target)
+                self.check_worktree_deletion(&target, cause)
             })
             .unzip();
         (Task::batch(tasks), checks)
@@ -957,17 +990,20 @@ impl Cagents {
     fn check_worktree_deletion(
         &mut self,
         target: &Target,
+        cause: &Cause,
     ) -> Option<(Task<Message>, iced::task::Handle)> {
         let worktree = target.worktree?;
         let subject = self.deletion_subject(target)?;
         let check = self.project_ui.deletion_checks.ask(worktree);
         let creations = self.session.as_ref().map(SessionRuntime::operation_store);
+        let cause = cause.clone();
         let task: Task<Message> = cosmic::task::future(async move {
-            let answer = worktree_deletion::reviewed(subject, creations).await;
+            let (answer, candidates) = worktree_deletion::reviewed(subject, creations, cause).await;
             Message::ProjectUi(Action::DeletionChecked {
                 check,
                 worktree,
                 answer,
+                candidates,
             })
         });
         let (task, handle) = task.abortable();
@@ -989,6 +1025,7 @@ impl Cagents {
         project: ProjectId,
         worktree: WorktreeId,
         consent: Consent,
+        cause: Cause,
     ) -> Task<Message> {
         if let Some(reason) = self.selected_worktree_deletion_blocker(project, worktree) {
             self.status = Some(TransientNotice::warning(Raised::Asked, reason));
@@ -997,7 +1034,27 @@ impl Cagents {
         let Some(target) = self.project_target(project, Some(worktree)) else {
             return Task::none();
         };
-        self.start_worktree_deletion(target, consent)
+        self.start_worktree_deletion(target, consent, cause)
+    }
+
+    /// Asks to delete the worktree a candidate was just dismissed from, as
+    /// its row's own command does. Another open candidate keeps it.
+    pub(super) fn ask_dismissed_worktree_deletion(
+        &mut self,
+        project: ProjectId,
+        worktree: WorktreeId,
+    ) -> Task<Message> {
+        if self.modal_is_open() || self.refuse_project_elsewhere(project) {
+            return Task::none();
+        }
+        let Some(target) = self.project_target(project, Some(worktree)) else {
+            return Task::none();
+        };
+        if self.project_ui.is_deleting(worktree) || self.project_ui.deleting_directory(&target.path)
+        {
+            return Task::none();
+        }
+        self.ask_worktree_deletion(target, Cause::Dismissal(Vec::new()))
     }
 
     /// Apply a daemon-owned project close in every window. Channels use their
@@ -1154,12 +1211,21 @@ impl Cagents {
             let scope = self.project_session_scope(project);
             let project_sessions = self.project_session_ownership(project);
             let unpublished = self.unpublished_project_cards(project);
-            let pending = self.durable.cards.iter().any(|card| {
-                card.existence.is_open()
-                    && !unpublished.contains(&card.id)
-                    && self.project_owns_card(project, card, &scope)
-                    && (self.pending_terminal_spawn(card.id) || self.chat_start_in_flight(card.id))
-            });
+            let owned = self
+                .durable
+                .cards
+                .iter()
+                .filter(|card| {
+                    card.existence.is_open()
+                        && !unpublished.contains(&card.id)
+                        && self.project_owns_card(project, card, &scope)
+                })
+                .map(|card| card.id)
+                .collect::<Vec<_>>();
+            self.chat_ui.give_up_waiting(owned.iter().copied());
+            let pending = owned
+                .iter()
+                .any(|&card| self.pending_terminal_spawn(card) || self.chat_start_in_flight(card));
             if pending {
                 if self.project_ui.close_started[&project].elapsed() > Duration::from_secs(45) {
                     self.project_ui.close_failed.insert(project);
@@ -1822,8 +1888,10 @@ impl Cagents {
                 }
                 match command {
                     ProjectCommand::CopyPath => {
-                        chat_ui::invalidate_copy_intent();
-                        return iced::clipboard::write(target.path.display().to_string());
+                        return chat_ui::copy_saying(
+                            target.path.display().to_string(),
+                            "Copied path",
+                        );
                     }
                     ProjectCommand::CopyBranch
                     | ProjectCommand::NewWorktreeFromBranch
@@ -1856,8 +1924,8 @@ impl Cagents {
                             return Task::none();
                         };
                         if matches!(command, ProjectCommand::CopyBranch) {
-                            chat_ui::invalidate_copy_intent();
-                            return iced::clipboard::write(branch);
+                            let copied = format!("Copied branch {branch}");
+                            return chat_ui::copy_saying(branch, copied);
                         }
                         return self.open_worktree_dialog(
                             project_id,
@@ -1921,7 +1989,7 @@ impl Cagents {
                         );
                     }
                     ProjectCommand::Delete => {
-                        return self.ask_worktree_deletion(target);
+                        return self.ask_worktree_deletion(target, Cause::Chosen);
                     }
                     ProjectCommand::Remove => {
                         return self.remove_project(project_id, self.asks(REMOVAL));
@@ -2185,21 +2253,22 @@ impl Cagents {
                 check,
                 worktree,
                 answer,
+                candidates,
             } => {
                 if self
                     .project_ui
                     .deletion_checks
-                    .answered(worktree, check, answer)
+                    .answered(worktree, check, answer, candidates)
                 {
                     return self.settle_deletion_press(worktree, check);
                 }
             }
             Action::CheckDeletionAgain => {
-                if let Some(target) = self
+                if let Some((target, cause)) = self
                     .project_ui
                     .dialog
                     .as_ref()
-                    .map(|dialog| dialog.target.clone())
+                    .map(|dialog| (dialog.target.clone(), dialog.cause.clone()))
                 {
                     let blocker = self.worktree_deletion_blocker(&target);
                     let blocked = blocker.is_some();
@@ -2212,7 +2281,8 @@ impl Cagents {
                     // The button pressed goes away until the answer is in.
                     let focus =
                         iced::widget::operation::focus(delete_cancel_id()).map(cosmic::Action::App);
-                    let Some((check, handle)) = self.check_worktree_deletion(&target) else {
+                    let Some((check, handle)) = self.check_worktree_deletion(&target, &cause)
+                    else {
                         return focus;
                     };
                     if let Some(dialog) = &mut self.project_ui.dialog {
@@ -2233,7 +2303,7 @@ impl Cagents {
                 if dialog.just_opened() {
                     return Task::none();
                 }
-                let target = dialog.target.clone();
+                let (target, cause) = (dialog.target.clone(), dialog.cause.clone());
                 // Git here would remove this computer's checkout at that path.
                 if self.refuse_project_elsewhere(target.project) {
                     self.project_ui.dialog = None;
@@ -2266,7 +2336,7 @@ impl Cagents {
                 // Confirmed is registered: the row reports the deletion from
                 // here, so the dialog has nothing left to say.
                 self.project_ui.dialog = None;
-                let (deletion, next) = self.delete_worktree_from_its_row(target, consent);
+                let (deletion, next) = self.delete_worktree_from_its_row(target, consent, cause);
                 return Task::batch([
                     deletion,
                     self.focus_after_dialog().chain(next),
@@ -2282,7 +2352,7 @@ impl Cagents {
                     return Task::none();
                 };
                 let reconfirm = failure.reconfirm;
-                let consent = deletion.consent.clone();
+                let (consent, cause) = (deletion.consent.clone(), deletion.cause.clone());
                 let project = deletion.target.project;
                 if self.refuse_project_elsewhere(project) {
                     return Task::none();
@@ -2294,7 +2364,7 @@ impl Cagents {
                     return Task::none();
                 };
                 if reconfirm {
-                    return self.ask_worktree_deletion(target);
+                    return self.ask_worktree_deletion(target, cause);
                 }
                 if let Some(blocker) = self.worktree_deletion_blocker(&target) {
                     let failure = Failure::retry(blocker);
@@ -2305,7 +2375,7 @@ impl Cagents {
                     self.sync_worktree_operation_rows();
                     return Task::none();
                 }
-                return self.start_worktree_deletion(target, consent);
+                return self.start_worktree_deletion(target, consent, cause);
             }
             Action::Deleted {
                 target,
@@ -2385,7 +2455,7 @@ impl Cagents {
                             let closed = self.lsp_ui.manager.remove_captured_worktree(capture.lsp);
                             self.clear_removed_lsp_documents(&closed);
                             // What it was to commit went with it.
-                            self.sidebar_state.forget_unsent_commit(&target.path);
+                            self.sidebar_state.forget_worktree(&target.path);
                             self.device_ui.forget_saved_commits(&target.path);
                         }
                         if let Some(id) = target.worktree {
@@ -2446,6 +2516,7 @@ impl Cagents {
                         // tombstone is the catalog's last word on it.
                         if let Some(id) = target.worktree {
                             self.refresh_ui.git.forget_worktree(target.project, id);
+                            self.branch_ui.forget_worktree(id);
                         }
                         if let (Some(id), Some(session)) = (target.worktree, &self.session) {
                             session.save_worktrees([WorktreeState {
@@ -2567,14 +2638,17 @@ impl Cagents {
         }
     }
 
-    fn ask_worktree_deletion(&mut self, target: Target) -> Task<Message> {
+    fn ask_worktree_deletion(&mut self, target: Target, cause: Cause) -> Task<Message> {
         let blocker = self.worktree_deletion_blocker(&target);
-        let failure = target
+        let failed = target
             .worktree
             .and_then(|id| self.project_ui.deletions.get(&id))
-            .and_then(|deletion| deletion.failure.as_ref());
-        let changed = failure.is_some_and(|failure| failure.reconfirm);
-        let failure = failure.map(|failure| failure.reason.clone());
+            .and_then(|deletion| Some((&deletion.cause, deletion.failure.as_ref()?)));
+        let changed = failed.is_some_and(|(_, failure)| failure.reconfirm);
+        // What kept it from a dismissal doesn't keep it from the person.
+        let failure = failed
+            .filter(|(earlier, _)| **earlier == cause)
+            .map(|(_, failure)| failure.reason.clone());
         // Confirming again keeps what they said about the branch, if the
         // dialog asked.
         let delete_branch = target
@@ -2589,13 +2663,14 @@ impl Cagents {
                 Consent::Device(_) => None,
             });
         let (check, handle) = if blocker.is_none() {
-            self.check_worktree_deletion(&target)
+            self.check_worktree_deletion(&target, &cause)
         } else {
             None
         }
         .unzip();
         self.project_ui.dialog = Some(Dialog {
             target,
+            cause,
             blocker,
             failure,
             changed,
@@ -2617,12 +2692,13 @@ impl Cagents {
         &mut self,
         target: Target,
         consent: Consent,
+        cause: Cause,
     ) -> (Task<Message>, Task<Message>) {
         let Some(worktree) = target.worktree else {
             return (Task::none(), Task::none());
         };
         self.leave_worktree_row(target.project, worktree, |app| {
-            app.start_worktree_deletion(target, consent)
+            app.start_worktree_deletion(target, consent, cause)
         })
     }
 
@@ -2663,7 +2739,12 @@ impl Cagents {
     /// The workspace leaves the worktree now rather than once it is gone, so
     /// nothing the user does in the meantime lands in a directory whose
     /// sessions are being closed.
-    fn start_worktree_deletion(&mut self, target: Target, consent: Consent) -> Task<Message> {
+    fn start_worktree_deletion(
+        &mut self,
+        target: Target,
+        consent: Consent,
+        cause: Cause,
+    ) -> Task<Message> {
         let Some(id) = target.worktree else {
             return Task::none();
         };
@@ -2684,6 +2765,7 @@ impl Cagents {
                 target: target.clone(),
                 started_at: Instant::now(),
                 consent,
+                cause,
                 failure: None,
             },
         );
@@ -2777,20 +2859,27 @@ impl Cagents {
             }
             return Task::none();
         }
-        if self.durable.cards.iter().any(|card| {
-            card.existence.is_open()
-                && card_belongs_to(card, &target.path)
-                && (self.pending_terminal_spawn(card.id) || self.chat_start_in_flight(card.id))
-        }) {
+        let inside = self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open() && card_belongs_to(card, &target.path))
+            .map(|card| card.id)
+            .collect::<Vec<_>>();
+        self.chat_ui.give_up_waiting(inside.iter().copied());
+        if inside
+            .iter()
+            .any(|&card| self.pending_terminal_spawn(card) || self.chat_start_in_flight(card))
+        {
             return cosmic::task::future(async move {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 Message::ProjectUi(Action::AwaitSessions(target, Box::new(capture)))
             });
         }
-        let Some(consent) = target
+        let Some((consent, cause)) = target
             .worktree
             .and_then(|id| self.project_ui.deletions.get(&id))
-            .map(|deletion| deletion.consent.clone())
+            .map(|deletion| (deletion.consent.clone(), deletion.cause.clone()))
         else {
             return Task::none();
         };
@@ -2826,7 +2915,7 @@ impl Cagents {
                 }
             };
             let result = match subject {
-                Some(subject) => worktree_deletion::deleted(subject, consent, release).await,
+                Some(subject) => worktree_deletion::deleted(subject, consent, cause, release).await,
                 None => Err(Failure::retry("The project is no longer open.")),
             };
             Message::ProjectUi(Action::Deleted {
@@ -3364,13 +3453,19 @@ impl Cagents {
             .filter_map(|answer| answer.review())
             .collect::<Vec<_>>();
         let paths = worktrees.iter().map(|(_, path)| *path).collect::<Vec<_>>();
-        let (reviewed, place) = match reviews.as_slice() {
+        let mut shared = worktrees
+            .iter()
+            .filter_map(|(id, _)| self.project_ui.deletion_checks.candidates(*id))
+            .collect::<Vec<_>>();
+        // One is named; several are counted.
+        let named = (worktrees.len() == 1).then(|| shared.pop()).flatten();
+        let (mut reviewed, place) = match reviews.as_slice() {
             [review] if worktrees.len() == 1 => (
                 worktree_deletion::consequences(review, telling),
                 "this worktree",
             ),
             reviews => (
-                worktree_deletion::group_consequences(reviews.iter().copied()),
+                worktree_deletion::group_consequences(reviews.iter().copied(), shared.len()),
                 if worktrees.len() == 1 {
                     "this worktree"
                 } else {
@@ -3378,6 +3473,7 @@ impl Cagents {
                 },
             ),
         };
+        reviewed.lost.extend(named.map(str::to_owned));
         let mut lost = Vec::new();
         if answers
             .iter()
@@ -3555,15 +3651,18 @@ impl Cagents {
     /// What deleting `worktree` saves and loses, for its place in a group's
     /// list. One that can't go with the group still says why it can't.
     fn group_member_consequences(&self, worktree: WorktreeId) -> worktree_deletion::Consequences {
-        self.project_ui
-            .deletion_checks
+        let checks = &self.project_ui.deletion_checks;
+        let mut said = checks
             .answer(worktree)
             .and_then(Answer::review)
             .filter(|review| review.refusal().is_none())
             .map(|review| {
                 worktree_deletion::consequences(review, worktree_deletion::Telling::Listed)
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        said.lost
+            .extend(checks.candidates(worktree).map(str::to_owned));
+        said
     }
 
     /// A worktree in a group's list: `name`, then why it can't go with the
@@ -3595,6 +3694,276 @@ impl Cagents {
         widget::column::with_children(rows).into()
     }
 
+    /// Agents working in any of `closing_repositories` that are shown in
+    /// another (non-closing, non-internal) project's channel and therefore
+    /// stay running when those projects close.
+    pub(super) fn agents_kept_in_other_projects(
+        &self,
+        closing_repositories: &[&Path],
+    ) -> Vec<KeptElsewhereAgent> {
+        if closing_repositories.is_empty() {
+            return Vec::new();
+        }
+        let closing: HashSet<&Path> = closing_repositories.iter().copied().collect();
+        let internal = self.internal_channels();
+        let mut seen_cards: HashSet<CardId> = HashSet::new();
+        let mut seen_sessions: HashSet<crate::model::TerminalId> = HashSet::new();
+        let mut kept = Vec::new();
+
+        let channel_place =
+            |channel_id: crate::model::ChannelId| -> Option<(PathBuf, String, String)> {
+                if internal.contains(&channel_id) {
+                    return None;
+                }
+                if let Some(model_ch) = self.workspace_model.channel(channel_id) {
+                    let project = self
+                        .workspace_model
+                        .project(&model_ch.repository)
+                        .map(|p| p.name.clone())
+                        .or_else(|| {
+                            self.sidebar_model
+                                .projects
+                                .iter()
+                                .find(|p| p.repository == model_ch.repository)
+                                .map(|p| p.name.clone())
+                        })
+                        .unwrap_or_else(|| {
+                            crate::workspace_model::repository_display_name(
+                                &model_ch.repository,
+                                None,
+                            )
+                        });
+                    let title = if model_ch.title.trim().is_empty() {
+                        "Untitled".to_owned()
+                    } else {
+                        model_ch.title.clone()
+                    };
+                    return Some((model_ch.repository.clone(), project, title));
+                }
+                let local_ch = self
+                    .durable
+                    .channels
+                    .iter()
+                    .find(|ch| ch.id == channel_id)?;
+                let project = self.sidebar_model.project(local_ch.project_id)?;
+                let title = if local_ch.title.trim().is_empty() {
+                    "Untitled".to_owned()
+                } else {
+                    local_ch.title.clone()
+                };
+                Some((project.repository.clone(), project.name.clone(), title))
+            };
+
+        // 1. Open hosted agents working in a closing repository and placed in
+        // another project's channel.
+        for agent in &self.workspace_model.agents {
+            if agent.closed || !closing.contains(agent.spec.target.repository.as_path()) {
+                continue;
+            }
+            let Some(channel_id) = agent.channel() else {
+                continue;
+            };
+            let Some((other_repo, other_project, channel_title)) = channel_place(channel_id) else {
+                continue;
+            };
+            if closing.contains(other_repo.as_path()) {
+                continue;
+            }
+            let agent_card = CardId::from_uuid(agent.id.as_uuid());
+            let view = self.workspace_model.views.iter().find(|view| {
+                view.scope == crate::workspace_model::views::Scope::Channel(channel_id)
+            });
+            let in_view = view.and_then(|view| {
+                view.panes.iter().find(|pane| {
+                    pane.id == agent_card
+                        || match (&pane.kind, &agent.session, &agent.console) {
+                            (CardKind::Chat(s), Some(owner), _) => owner.id() == s.id,
+                            (
+                                CardKind::Terminal(s),
+                                Some(crate::agent_execution::HostedSession::Terminal(owner)),
+                                _,
+                            ) => owner.id == s.id,
+                            (CardKind::Terminal(s), _, Some(console)) => console.id == s.id,
+                            _ => false,
+                        }
+                })
+            });
+            if in_view.is_none() && view.is_some_and(|view| view.retired.contains(&agent_card)) {
+                continue;
+            }
+            let local_card = self.durable.cards.iter().find(|card| {
+                card.existence.is_open()
+                    && (card.id == agent_card
+                        || match (&card.kind, &agent.session, &agent.console) {
+                            (CardKind::Chat(s), Some(owner), _) => owner.id() == s.id,
+                            (
+                                CardKind::Terminal(s),
+                                Some(crate::agent_execution::HostedSession::Terminal(owner)),
+                                _,
+                            ) => owner.id == s.id,
+                            (CardKind::Terminal(s), _, Some(console)) => console.id == s.id,
+                            _ => false,
+                        })
+            });
+            let name = local_card
+                .map(|card| self.card_display_title(card).trim().to_owned())
+                .filter(|title| !title.is_empty())
+                .or_else(|| {
+                    in_view
+                        .map(|pane| pane.shown_title().trim())
+                        .filter(|title| !title.is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    agent
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|title| !title.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| agent.spec.provider.label().to_owned());
+
+            seen_cards.insert(agent_card);
+            if let Some(card) = local_card {
+                seen_cards.insert(card.id);
+            }
+            if let Some(pane) = in_view {
+                seen_cards.insert(pane.id);
+            }
+            if let Some(owner) = &agent.session {
+                seen_sessions.insert(owner.id());
+            }
+            if let Some(console) = &agent.console {
+                seen_sessions.insert(console.id);
+            }
+            kept.push(KeptElsewhereAgent {
+                agent: name,
+                project: other_project,
+                channel: channel_title,
+            });
+        }
+
+        // 2. Open moved chat panes working in a closing project but filed in
+        // another project's channel (covers chats not tracked in
+        // `workspace_model.agents`).
+        let closing_project_ids: HashSet<ProjectId> = self
+            .sidebar_model
+            .projects
+            .iter()
+            .filter(|project| closing.contains(project.repository.as_path()))
+            .map(|project| project.id)
+            .collect();
+        let card_channels: HashMap<CardId, ChannelId> = self
+            .durable
+            .channels
+            .iter()
+            .flat_map(|channel| channel.cards.iter().map(move |card| (*card, channel.id)))
+            .collect();
+        for card in &self.durable.cards {
+            if !card.existence.is_open() || seen_cards.contains(&card.id) {
+                continue;
+            }
+            let CardKind::Chat(session) = &card.kind else {
+                continue;
+            };
+            if seen_sessions.contains(&session.id) {
+                continue;
+            }
+            let Some(channel_id) = card_channels.get(&card.id).copied() else {
+                continue;
+            };
+            let Some((other_repo, other_project, channel_title)) = channel_place(channel_id) else {
+                continue;
+            };
+            if closing.contains(other_repo.as_path()) {
+                continue;
+            }
+            let dir = session.launch.recipe.working_directory.as_path();
+            let in_closing = self
+                .worktree_paths
+                .row_above(dir)
+                .is_some_and(|(at, project, _)| {
+                    closing_project_ids.contains(&project)
+                        && !self.worktree_paths.rows(at).iter().any(|(listed, _)| {
+                            self.sidebar_model
+                                .project(*listed)
+                                .is_some_and(|p| p.repository == other_repo)
+                        })
+                })
+                || closing_repositories.iter().any(|repo| {
+                    let root = crate::workspace_model::primary_checkout(repo);
+                    dir.starts_with(root)
+                        && !dir.starts_with(crate::workspace_model::primary_checkout(&other_repo))
+                });
+            if !in_closing {
+                continue;
+            }
+            seen_cards.insert(card.id);
+            seen_sessions.insert(session.id);
+            let title = self.card_display_title(card).trim();
+            let name = if title.is_empty() {
+                session.launch.provider.label().to_owned()
+            } else {
+                title.to_owned()
+            };
+            kept.push(KeptElsewhereAgent {
+                agent: name,
+                project: other_project,
+                channel: channel_title,
+            });
+        }
+
+        kept
+    }
+
+    /// Dialog rows explaining which agents working in the project(s) being
+    /// closed are shown in another project's channel and will keep running
+    /// there.
+    pub(super) fn kept_elsewhere_rows<'a>(
+        &self,
+        kept: &[KeptElsewhereAgent],
+        subject: Option<&str>,
+    ) -> Vec<Element<'a, Message>> {
+        if kept.is_empty() {
+            return Vec::new();
+        }
+        let heading = match (kept.len(), subject) {
+            (1, Some(name)) => format!(
+                "1 agent works in {name} from another project's channel and will keep running \
+                 there:"
+            ),
+            (count, Some(name)) => format!(
+                "{count} agents work in {name} from other projects' channels and will keep \
+                 running there:"
+            ),
+            (1, None) => "1 agent works in these projects from another project's channel and will \
+                          keep running there:"
+                .to_owned(),
+            (count, None) => format!(
+                "{count} agents work in these projects from other projects' channels and will \
+                 keep running there:"
+            ),
+        };
+        let items = widget::column::with_children(
+            kept.iter()
+                .map(|item| {
+                    super::notice_detail(format!(
+                        "• {} — {} · {}",
+                        item.agent, item.project, item.channel
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        )
+        .spacing(space::XS);
+        let list: Element<'a, Message> = if kept.len() > LISTED_WHOLE {
+            super::dialog_ui::scrolled_region(items, 160.0)
+        } else {
+            items.into()
+        };
+        vec![super::notice_body(heading), list]
+    }
+
     pub(super) fn project_dialog_view(&self) -> Option<Element<'_, Message>> {
         let workspace_hold = self.workspace_write_hold_reason();
         if let Some(removal) = &self.project_ui.remove_dialog {
@@ -3620,8 +3989,11 @@ impl Cagents {
                         ),
                 )),
                 super::notice_body(removal_note(1, count)),
-                super::notice_detail(self.project_removal_kept(removal)),
             ];
+            let kept_elsewhere =
+                self.agents_kept_in_other_projects(&[removal.repository.as_path()]);
+            rows.extend(self.kept_elsewhere_rows(&kept_elsewhere, Some(&removal.name)));
+            rows.push(super::notice_detail(self.project_removal_kept(removal)));
             if let Some(reason) = workspace_hold {
                 rows.push(super::notice_detail(reason));
             }
@@ -3849,8 +4221,7 @@ fn close_sessions_in_scope(
     let mut project_sessions = project_sessions.clone();
     let scope = if let Some((project, registry)) = project {
         let projects = projects_for_session_close(&mut client, project, registry)?;
-        let scope =
-            shared_project_session_scope(worktrees, project, &projects, list_worktree_paths)?;
+        let scope = shared_project_session_scope(worktrees, project, &projects, project_worktrees)?;
         add_saved_owners(
             &mut project_sessions,
             project,
@@ -4067,13 +4438,6 @@ fn delete_branch_control<'a>(branch: &str, ticked: bool) -> Element<'a, Message>
         .into()
 }
 
-fn list_worktree_paths(repository: &Path) -> Result<Vec<PathBuf>, String> {
-    RepositoryService::system("git")
-        .list_worktrees(repository, &CancellationToken::default())
-        .map(|records| records.into_iter().map(|record| record.path).collect())
-        .map_err(|error| error.to_string())
-}
-
 fn project_session_roots(
     repository: &Path,
     kind: ProjectKind,
@@ -4083,7 +4447,7 @@ fn project_session_roots(
         return roots;
     }
     // A missing checkout must still be removable using its saved roots.
-    if let Ok(worktrees) = list_worktree_paths(repository) {
+    if let Ok(worktrees) = project_worktrees(repository) {
         for path in worktrees {
             if !roots.contains(&path) {
                 roots.push(path);

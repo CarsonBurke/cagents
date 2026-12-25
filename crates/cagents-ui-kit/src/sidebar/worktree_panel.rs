@@ -281,7 +281,7 @@ impl PanelView {
             WorktreePanel::Files => Self::Files,
             WorktreePanel::PullRequests => Self::PullRequests,
             WorktreePanel::Changes => Self::Git(match navigation {
-                PanelNavigation::GitViews => state.changes_tab,
+                PanelNavigation::GitViews => state.worktree_view.changes_tab,
                 PanelNavigation::None | PanelNavigation::Panels => ChangesTab::Changes,
             }),
         }
@@ -549,10 +549,10 @@ fn source_control_header_parts_scoped<'a>(
         });
     match view {
         PanelView::Files => {
-            let (icon, label) = files_filter_toggle_look(state.files_filter_open);
+            let (icon, label) = files_filter_toggle_look(state.worktree_view.files_filter_open);
             controls.push(
                 scale(crate::ui_controls::icon_button(icon, label))
-                    .selected(state.files_filter_open)
+                    .selected(state.worktree_view.files_filter_open)
                     .on_press_maybe(gated(
                         SidebarAction::ToggleFilesFilter { key: key.clone() },
                         modal_open,
@@ -570,22 +570,32 @@ fn source_control_header_parts_scoped<'a>(
         // diffs, not for browsing. An empty list has nothing to arrange.
         PanelView::Git(tab) if lists_changed_files(source, tab) => {
             if tab == ChangesTab::Changes && state.stashes(key).is_some() {
-                // It would take files along that nobody was shown.
-                let unlisted = source.untracked_overflow;
-                controls.push(
-                    scale(crate::ui_controls::icon_button(
-                        Icon::Inbox,
-                        if unlisted {
+                let refusal = source.stash_refusal().or_else(|| {
+                    // It would take files along that nobody was shown.
+                    if source.untracked_overflow {
+                        Some(
                             "Too many untracked files to stash. Add their folder to .gitignore."
-                        } else {
-                            "Stash changes"
-                        },
-                    ))
-                    .on_press_maybe(gated(
-                        SidebarAction::Stash { key: key.clone() },
-                        modal_open || unlisted || !source.can_stash(),
-                    ))
-                    .id(scope.entity("panel.stash", key.worktree_id))
+                                .into(),
+                        )
+                    } else if source.totals.untracked_omitted {
+                        Some("Open Untracked to see which new files a stash would take.".into())
+                    } else {
+                        None
+                    }
+                });
+                let stash = scale(crate::ui_controls::icon_button(
+                    Icon::Inbox,
+                    "Stash changes",
+                ))
+                .id(scope.entity("panel.stash", key.worktree_id));
+                controls.push(
+                    match refusal {
+                        Some(reason) => stash.disabled_reason(reason),
+                        None => stash.on_press_maybe(gated(
+                            SidebarAction::Stash { key: key.clone() },
+                            modal_open,
+                        )),
+                    }
                     .into(),
                 );
             }
@@ -1030,33 +1040,34 @@ fn panel_parts<'a>(
         || (state.asks_how_to_pull(key) && source.can_ask_how_to_pull())
         || state.discard_undo(key).is_some()
         || (source.busy() && source.mutation_wait != MutationWait::Brief)
-        || matches!(source.data_state, SidebarDataState::Error(_));
+        || source.failure().is_some();
+    if let Some(message) = source.failure() {
+        let what = if source.folder { "folder" } else { "worktree" };
+        let stale = matches!(source.data_state, SidebarDataState::Ready);
+        notices = notices
+            .push(
+                design::caption(if stale {
+                    format!("Couldn’t refresh this {what}, so it may have changed. {message}")
+                } else {
+                    format!("Couldn’t read this {what}. {message}")
+                })
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word),
+            )
+            .push(
+                crate::ui_controls::button::secondary("Try again")
+                    .id(scope.id(&chrome.retry_id, "panel.retry", key.worktree_id))
+                    .on_press_maybe(gated(
+                        SidebarAction::RefreshWorktree { key: key.clone() },
+                        modal_open,
+                    )),
+            );
+    }
     let content = match (&source.data_state, view) {
         // A read usually finishes within a frame or two, and a caption that
         // says "loading" for that long is a flash of text where the files
         // are about to be. The panel stays blank under its header; the
         // header's own busy spinner is what says a read is running.
-        (SidebarDataState::Loading, _) => PanelContent::None,
-        (SidebarDataState::Error(message), _) => {
-            notices = notices
-                .push(
-                    design::caption(if source.folder {
-                        format!("Couldn’t read this folder. {message}")
-                    } else {
-                        format!("Couldn’t read this worktree. {message}")
-                    })
-                    .wrapping(cosmic::iced::widget::text::Wrapping::Word),
-                )
-                .push(
-                    crate::ui_controls::button::secondary("Try again")
-                        .id(scope.id(&chrome.retry_id, "panel.retry", key.worktree_id))
-                        .on_press_maybe(gated(
-                            SidebarAction::RefreshWorktree { key: key.clone() },
-                            modal_open,
-                        )),
-                );
-            PanelContent::None
-        }
+        (SidebarDataState::Loading | SidebarDataState::Error(_), _) => PanelContent::None,
         // Rows that won't be shown aren't built.
         (SidebarDataState::Ready, PanelView::PullRequests) => PanelContent::None,
         (SidebarDataState::Ready, _) if !rows => PanelContent::None,
@@ -1829,11 +1840,11 @@ fn files_section_parts<'a>(
             {
                 let (visible, hidden) = file_row_page(
                     &source.files,
-                    &state.expanded_directories,
+                    &state.worktree_view.expanded_directories,
                     &folded,
                     true,
                     false,
-                    state.files_page,
+                    state.worktree_view.files_page,
                 );
                 let hidden = hidden.saturating_sub(visible.len());
                 (visible, hidden, None)
@@ -1856,11 +1867,11 @@ fn files_section_parts<'a>(
             _ => {
                 let (visible, hidden) = file_row_page(
                     &source.files,
-                    &state.expanded_directories,
+                    &state.worktree_view.expanded_directories,
                     &folded,
                     flat,
                     false,
-                    state.files_page,
+                    state.worktree_view.files_page,
                 );
                 let notice = if source.folder && source.reloading && flat {
                     // These rows belong to the previous read. The header already
@@ -1890,6 +1901,7 @@ fn files_section_parts<'a>(
         0
     } else {
         state
+            .worktree_view
             .files_page
             .min(hidden.saturating_sub(1) / MAX_VISIBLE_FILE_ROWS)
     };
@@ -1907,7 +1919,7 @@ fn files_section_parts<'a>(
                 path: row.path.clone(),
             }
         };
-        let expanded = state.expanded_directories.contains(&row.path);
+        let expanded = state.worktree_view.expanded_directories.contains(&row.path);
         let file_icon = if row.directory {
             crate::file_icon::folder(expanded)
         } else {
@@ -1915,7 +1927,7 @@ fn files_section_parts<'a>(
         }
         .opacity(if row.ignored { 0.5 } else { 1.0 });
         let selected = matches!(
-            state.panel_selection.as_ref(),
+            state.worktree_view.panel_selection.as_ref(),
             Some(PanelSelection { path, basis: None }) if !row.directory && *path == row.path
         );
         let row_button = panel_row(
@@ -1993,7 +2005,7 @@ fn files_section_parts<'a>(
         })),
     ]);
     FilesParts {
-        filter: state.files_filter_open.then_some(filter),
+        filter: state.worktree_view.files_filter_open.then_some(filter),
         notice: notice.map(|notice| {
             design::caption(notice)
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
@@ -2232,7 +2244,7 @@ fn file_pager<'a>(
         return None;
     }
     let last = total.saturating_sub(1) / MAX_VISIBLE_FILE_ROWS;
-    let page = state.files_page.min(last);
+    let page = state.worktree_view.files_page.min(last);
     let action = |page| {
         gated(
             SidebarAction::FilesPage {
@@ -2448,6 +2460,7 @@ fn change_pager<'a>(
     }
     let last = total.saturating_sub(1) / MAX_VISIBLE_CHANGE_ROWS;
     let page = state
+        .worktree_view
         .change_pages
         .get(&scope)
         .copied()
@@ -2654,17 +2667,15 @@ fn changes_section<'a>(
             operation_banner(source, operation, modal_open, scope)
         })));
     if source.groups().iter().all(ChangeGroup::is_empty) {
-        column = column.push(design::caption(
-            if source.untracked_overflow || !state.section_expanded(PanelSection::Untracked) {
-                "No tracked changes."
-            } else if source.operation.is_some() {
-                // Under a banner that asks for a commit, "clean" would read
-                // as nothing left to do.
-                "No changes in the working tree."
-            } else {
-                "Nothing to commit."
-            },
-        ));
+        column = column.push(design::caption(if source.totals.untracked_omitted {
+            "No tracked changes."
+        } else if source.operation.is_some() {
+            // Under a banner that asks for a commit, "clean" would read
+            // as nothing left to do.
+            "No changes in the working tree."
+        } else {
+            "Nothing to commit."
+        }));
         // With nothing to commit the commit box is gone, but the last commit
         // can still be reworded: amending brings the box back for it. Not
         // once it is pushed, where amending would split the branch from its
@@ -2806,6 +2817,10 @@ fn stashes_view<'a>(
                 _ => when,
             };
             let suffix = format!("{}.{}", source.key.worktree_id, stash.oid.as_str());
+            let restore =
+                crate::ui_controls::icon_button(Icon::Undo, format!("Restore {}", stash.message))
+                    .dense()
+                    .id(scope.entity("panel.stash.restore", &suffix));
             widget::row::with_children(vec![
                 widget::column::with_children(vec![
                     crate::ui_controls::fade_text(&*stash.message)
@@ -2819,18 +2834,17 @@ fn stashes_view<'a>(
                 .into(),
                 command(
                     STASH_RESTORE,
-                    panel_icon_action(
-                        Icon::Undo,
-                        format!("Restore {}", stash.message),
-                        gated(
+                    match source.stash_refusal() {
+                        Some(reason) => restore.disabled_reason(reason),
+                        None => restore.on_press_maybe(gated(
                             SidebarAction::RestoreStash {
                                 key: source.key.clone(),
                                 stash: stash.oid.clone(),
                             },
-                            modal_open || !source.can_stash(),
-                        ),
-                        scope.entity("panel.stash.restore", &suffix),
-                    ),
+                            modal_open,
+                        )),
+                    }
+                    .into(),
                 ),
                 command(
                     STASH_DELETE,
@@ -2914,12 +2928,17 @@ fn branch_changes_section<'a>(
     column = column.push(design::caption(&*branch.base_label));
     let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Branch;
-    let collapsed = state.collapsed_change_directories.get(&scope);
+    let collapsed = state.worktree_view.collapsed_change_directories.get(&scope);
     let (tree, total) = change_row_page(
         &branch.tree,
         collapsed,
         flat,
-        state.change_pages.get(&scope).copied().unwrap_or(0),
+        state
+            .worktree_view
+            .change_pages
+            .get(&scope)
+            .copied()
+            .unwrap_or(0),
     );
     let mut rows = Vec::with_capacity(tree.len());
     for file in tree {
@@ -3003,7 +3022,7 @@ fn branch_changes_section<'a>(
                 head: branch.head.clone(),
                 merge_base: branch.merge_base.clone(),
             }),
-            matches!(&state.panel_selection,
+            matches!(&state.worktree_view.panel_selection,
                 Some(PanelSelection {
                     path, basis: Some(DiffBasis::MergeBaseToHead { base_ref, head, merge_base })
                 }) if path == &row.entry.path && base_ref == &branch.base_ref
@@ -3044,12 +3063,17 @@ fn change_group_view<'a>(
 ) -> Element<'a, SidebarAction> {
     let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Area(group.area);
-    let collapsed = state.collapsed_change_directories.get(&scope);
+    let collapsed = state.worktree_view.collapsed_change_directories.get(&scope);
     let (tree, total) = change_row_page(
         &group.tree,
         collapsed,
         flat,
-        state.change_pages.get(&scope).copied().unwrap_or(0),
+        state
+            .worktree_view
+            .change_pages
+            .get(&scope)
+            .copied()
+            .unwrap_or(0),
     );
     // The disclosure header above this view already carries the group's name,
     // its count, and its commands; the body is only the rows.
@@ -3379,6 +3403,20 @@ pub(super) fn change_menu(
         };
         entries.push(Some((label, command.icon, command.action, Some(shown))));
     }
+    // No line of a `.gitignore` can name a file with a line break in its name.
+    if !several && row.entry.kind == ChangeKind::Untracked && !path.as_bytes().contains(&b'\n') {
+        let ignore = SidebarAction::FileCommand {
+            key: key.clone(),
+            path: path.clone(),
+            command: FileCommand::AddToGitignore,
+        };
+        entries.push(Some((
+            "Add to .gitignore".to_owned(),
+            Icon::Hide,
+            gated(ignore, source.busy()),
+            None,
+        )));
+    }
     if area != ChangeArea::Conflict {
         let gesture = |label: &str, gesture, shown| {
             let select = SidebarAction::SelectChanges {
@@ -3420,7 +3458,10 @@ pub(super) fn change_menu(
             FileCommand::CopyPath | FileCommand::CopyRelativePath => true,
             // A deleted file is nowhere to show.
             FileCommand::RevealInFileManager => row.entry.kind != ChangeKind::Deleted,
-            FileCommand::Rename | FileCommand::CopyFile | FileCommand::Delete => false,
+            FileCommand::Rename
+            | FileCommand::CopyFile
+            | FileCommand::Delete
+            | FileCommand::AddToGitignore => false,
         });
         entries.extend(paths.map(|(label, icon, command)| {
             let action = SidebarAction::FileCommand {
@@ -4343,7 +4384,7 @@ fn pull_choice<'a>(
             .id(pull_how_focus_id(scope, key, how));
         if uncommitted && how == PullHow::Rebase {
             return button
-                .disabled_reason("Commit your changes to rebase")
+                .disabled_reason("Commit or stash your changes to rebase")
                 .into();
         }
         crate::interaction::tooltip(
@@ -4391,7 +4432,9 @@ fn pull_choice<'a>(
         widget::column::with_capacity(3)
             .spacing(space::XS)
             .push_maybe(standing.map(caption))
-            .push_maybe(uncommitted.then(|| caption("Commit your changes to rebase.".to_owned())))
+            .push_maybe(
+                uncommitted.then(|| caption("Commit or stash your changes to rebase.".to_owned())),
+            )
             .push(choices)
             .into(),
     )
@@ -4764,7 +4807,14 @@ fn changes_footer<'a>(
             "Nothing is staged; commit every changed file"
         }
     } else if !source.has_commit_content() && !amending {
-        "Stage changes to commit"
+        if source.operation.is_none()
+            && source.totals.untracked_omitted
+            && !source.untracked_overflow
+        {
+            "Stage changes, or open Untracked to commit every file"
+        } else {
+            "Stage changes to commit"
+        }
     } else if !amending
         && source
             .operation
@@ -5049,7 +5099,7 @@ fn commit_changes_section<'a>(
                         oid: commit.oid.clone(),
                         path: entry.path.clone(),
                     }),
-                    matches!(&state.panel_selection, Some(PanelSelection { path, basis: Some(DiffBasis::CommitToParent { oid, .. }) }) if oid == &commit.oid && path == &entry.path),
+                    matches!(&state.worktree_view.panel_selection, Some(PanelSelection { path, basis: Some(DiffBasis::CommitToParent { oid, .. }) }) if oid == &commit.oid && path == &entry.path),
                     modal_open,
                     Some(Cow::Owned(label)),
                 );
@@ -5122,7 +5172,7 @@ fn history_section_scoped<'a>(
     let mut rows = widget::column::with_capacity(source.history.len());
     for row in &source.history {
         let chrome = &row.chrome;
-        rows = rows.push(crate::interaction::keyboard_list_row(
+        let commit = crate::interaction::keyboard_list_row(
             button::custom(
                 widget::row::with_children(vec![
                     widget::container(Icon::Commit.handle().icon().size(ROW_ICON_SIZE))
@@ -5150,7 +5200,12 @@ fn history_section_scoped<'a>(
                 modal_open,
             ))
             .width(Length::Fill),
-        ));
+        );
+        rows = rows.push(if modal_open {
+            commit
+        } else {
+            change_context_controls(commit, move || commit_menu(key, &row.oid))
+        });
     }
     column = column.push(rows);
     column = column.push(slot((!source.history_complete && !source.unborn).then(
@@ -5181,6 +5236,34 @@ fn history_section_scoped<'a>(
         },
     )));
     column.into()
+}
+
+/// The entries of a commit's menu in `History`.
+pub(super) fn commit_menu(key: &ActiveWorktreeKey, oid: &Oid) -> Vec<ChangeEntry> {
+    let entry = |label: &str, icon, command| {
+        let action = SidebarAction::CommitCommand {
+            key: key.clone(),
+            oid: oid.clone(),
+            command,
+        };
+        Some((label.to_owned(), icon, Some(action), None))
+    };
+    let open = SidebarAction::OpenCommit {
+        key: key.clone(),
+        oid: oid.clone(),
+    };
+    vec![
+        Some(("Open".to_owned(), Icon::Commit, Some(open), None)),
+        None,
+        entry("Copy commit ID", Icon::Copy, CommitCommand::CopyId),
+        entry("Copy message", Icon::Copy, CommitCommand::CopyMessage),
+        None,
+        entry(
+            "New worktree from here…",
+            Icon::WorktreeAdd,
+            CommitCommand::NewWorktree,
+        ),
+    ]
 }
 
 /// What the `History` section says instead of, or above, its commit rows.
@@ -5696,7 +5779,7 @@ fn all_visible_file_rows<'a>(
             skip_below = None;
         }
         visible.push(row);
-        if row.directory && !state.expanded_directories.contains(&row.path) {
+        if row.directory && !state.worktree_view.expanded_directories.contains(&row.path) {
             skip_below = Some(row.depth);
         }
     }

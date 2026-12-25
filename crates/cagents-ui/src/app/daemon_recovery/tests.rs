@@ -3075,6 +3075,7 @@ fn publish_closed_receipt(runtime: &Path, source: &TerminalSession) {
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     crate::terminal::holder::cleanup::publish_in(&holders, &record, &recovery).unwrap();
 }
@@ -3088,17 +3089,31 @@ fn verified_closed_receipt_prevents_automatic_relaunch_while_allowing_explicit_r
     let _lease = lease(directory.path(), &replacement_proof);
     publish_closed_receipt(directory.path(), &original);
 
-    // Automatic recovery must not resurrect a terminal whose same-boot holder
-    // already published a verified `.closed` receipt.
+    // Automatic single-terminal recovery settles as already-closed / relaunch
+    // available (unified with batched restore) rather than failing or spawning.
     let server = discovery(&socket, replacement_proof.clone(), Vec::new(), 2);
-    let refusal = reconcile_at(original.clone(), false, &socket, directory.path())
-        .err()
-        .expect("verified closed receipt must suppress automatic relaunch");
+    let reconciled = reconcile_at(original.clone(), false, &socket, directory.path())
+        .expect("verified closed receipt must offer relaunch instead of failing");
     server.join().unwrap();
-    assert_eq!(refusal, crate::terminal::recovery::TERMINAL_ALREADY_CLOSED);
+    assert!(reconciled.already_closed);
+    assert!(!reconciled.attach_completed);
+    assert_eq!(reconciled.session.id, original.id);
+    assert_eq!(reconciled.expected_host, Some(replacement_proof.clone()));
+    assert!(matches!(
+        reconciled.session.continuity,
+        TerminalContinuity::RelaunchAvailable {
+            last_exit: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        super::super::terminal_launch::recovered_start_mode(&reconciled),
+        Ok(super::super::TerminalStartMode::AlreadyClosed)
+    );
+    drop(reconciled);
 
-    // Read-only batched inspection still classifies the closed terminal as
-    // absent/relaunch-available rather than unavailable.
+    // Read-only batched inspection produces the exact same already-closed
+    // relaunch-available classification.
     fs::remove_file(&socket).unwrap();
     let server = discovery(&socket, replacement_proof.clone(), Vec::new(), 2);
     let batched_inventory = RecoveryInventory::default();
@@ -3116,7 +3131,9 @@ fn verified_closed_receipt_prevents_automatic_relaunch_while_allowing_explicit_r
     .expect("read-only inspection should settle as absent rather than unavailable");
     drop(batched_inventory);
     server.join().unwrap();
+    assert!(inspected.already_closed);
     assert!(!inspected.attach_completed);
+    assert_eq!(inspected.session.id, original.id);
     assert_eq!(inspected.expected_host, Some(replacement_proof.clone()));
     assert!(matches!(
         inspected.session.continuity,
@@ -3125,6 +3142,10 @@ fn verified_closed_receipt_prevents_automatic_relaunch_while_allowing_explicit_r
             ..
         }
     ));
+    assert_eq!(
+        super::super::terminal_launch::recovered_start_mode(&inspected),
+        Ok(super::super::TerminalStartMode::AlreadyClosed)
+    );
     drop(inspected);
 
     // Explicit Retry still launches cleanly even when a `.closed` receipt exists.
@@ -3132,6 +3153,7 @@ fn verified_closed_receipt_prevents_automatic_relaunch_while_allowing_explicit_r
     let server = discovery(&socket, replacement_proof.clone(), Vec::new(), 2);
     let retried = reconcile_at(original.clone(), true, &socket, directory.path()).unwrap();
     server.join().unwrap();
+    assert!(!retried.already_closed);
     assert_ne!(retried.session.id, original.id);
     assert_eq!(retried.expected_host, Some(replacement_proof.clone()));
     drop(retried);
@@ -3146,7 +3168,205 @@ fn verified_closed_receipt_prevents_automatic_relaunch_while_allowing_explicit_r
     let recovered = reconcile_at(prior_boot.clone(), false, &reboot_socket, reboot_dir.path())
         .expect("prior-boot receipt must not suppress recovery");
     server.join().unwrap();
+    assert!(!recovered.already_closed);
     assert_ne!(recovered.session.id, prior_boot.id);
+}
+
+#[test]
+fn already_closed_terminal_preserves_saved_transcript_and_offers_relaunch() {
+    use cosmic::Application as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let mut original = session(directory.path(), &proof("old"));
+    let transcript_path = directory.path().join(format!("{}.log", original.id));
+    let saved_text = "saved terminal output before close\nsecond line\n";
+    fs::write(&transcript_path, saved_text).unwrap();
+    original.transcript_path = Some(transcript_path.clone());
+
+    let replacement_proof = proof("replacement");
+    let _lease = lease(directory.path(), &replacement_proof);
+    publish_closed_receipt(directory.path(), &original);
+
+    // Single-terminal reconcile preserves the original identity and transcript path.
+    let server = discovery(&socket, replacement_proof.clone(), Vec::new(), 2);
+    let single = reconcile_at(original.clone(), false, &socket, directory.path()).unwrap();
+    server.join().unwrap();
+    assert!(single.already_closed);
+    assert!(!single.attach_completed);
+    assert_eq!(single.session.id, original.id);
+    assert_eq!(
+        single.session.transcript_path,
+        Some(transcript_path.clone())
+    );
+    assert_eq!(fs::read_to_string(&transcript_path).unwrap(), saved_text);
+    drop(single);
+
+    // Batched restore preserves the exact same identity and transcript path.
+    fs::remove_file(&socket).unwrap();
+    let server = discovery(&socket, replacement_proof, Vec::new(), 2);
+    let batched_inventory = RecoveryInventory::default();
+    let batched = reconcile_batched_on(
+        original.clone(),
+        &socket,
+        false,
+        false,
+        &batched_inventory,
+        std::slice::from_ref(&original),
+        || ready_at(&socket),
+        directory.path(),
+        |_, _| Ok(None),
+    )
+    .unwrap();
+    drop(batched_inventory);
+    server.join().unwrap();
+    assert!(batched.already_closed);
+    assert!(!batched.attach_completed);
+    assert_eq!(batched.session.id, original.id);
+    assert_eq!(
+        batched.session.transcript_path,
+        Some(transcript_path.clone())
+    );
+    assert_eq!(fs::read_to_string(&transcript_path).unwrap(), saved_text);
+    drop(batched);
+
+    // In the UI, settling an already-closed terminal offers the dormant
+    // relaunch presentation (never a blank failed pane) and keeps the original
+    // terminal identity, saved transcript path, and transcript controls intact.
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.durable.cards[0].id;
+    app.card_state_mut(card).unwrap().kind = crate::model::CardKind::Terminal(original.clone());
+    app.cards.insert(card, super::super::CardRuntime::Loading);
+    app.lifecycle.register(
+        card,
+        super::super::Exposure::Visible,
+        super::super::Residency::Hydrating { epoch: 1 },
+        std::time::Instant::now(),
+    );
+    app.begin_terminal_start(card);
+
+    drop(app.update(super::super::Message::TerminalAlreadyClosed {
+        card,
+        terminal: original.id,
+        directory: super::super::saved_terminal::Directory::Available,
+    }));
+
+    assert!(!matches!(
+        app.cards.get(&card),
+        Some(super::super::CardRuntime::Failed(_))
+    ));
+    assert!(app.saved_terminal_view(card).is_some());
+    let entry = app
+        .saved_terminals
+        .entries
+        .get_mut(&card)
+        .expect("already-closed terminal should present saved-terminal relaunch controls");
+    entry.allow_user_for_test();
+    assert!(app.saved_terminal_ready(card));
+    assert!(app.saved_terminal_diagnostics_allowed(card));
+    assert!(matches!(
+        &app.card_state(card).unwrap().kind,
+        crate::model::CardKind::Terminal(saved)
+            if saved.id == original.id && saved.transcript_path.as_ref() == Some(&transcript_path)
+    ));
+    assert_eq!(fs::read_to_string(&transcript_path).unwrap(), saved_text);
+}
+
+#[test]
+fn intentionally_closed_terminal_never_resurrects_automatically() {
+    use cosmic::Application as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let original = session(directory.path(), &proof("old"));
+    let replacement_proof = proof("replacement");
+    let _lease = lease(directory.path(), &replacement_proof);
+    publish_closed_receipt(directory.path(), &original);
+
+    // Neither single-terminal reconcile nor batched restore authorizes a spawn
+    // for a terminal whose same-boot holder already published a `.closed` receipt.
+    let server = discovery(&socket, replacement_proof, Vec::new(), 2);
+    let recovered = reconcile_at(original.clone(), false, &socket, directory.path()).unwrap();
+    server.join().unwrap();
+    assert!(recovered.already_closed);
+    let mode = super::super::terminal_launch::recovered_start_mode(&recovered).unwrap();
+    assert_eq!(mode, super::super::TerminalStartMode::AlreadyClosed);
+
+    // Even if `open_terminal` were ever invoked directly with `AlreadyClosed`,
+    // it refuses to spawn a replacement process.
+    let (wake_tx, _) = async_channel::unbounded();
+    let err = super::super::terminal_launch::open_terminal(
+        crate::device::DeviceEndpoint::LOCAL,
+        None,
+        crate::model::CardId::new(),
+        recovered,
+        mode,
+        crate::terminal::TerminalConfig::default(),
+        wake_tx,
+        false,
+        None,
+    )
+    .expect_err("open_terminal must refuse to spawn an already-closed terminal");
+    assert!(err.contains("already closed"), "{err}");
+
+    // Once a stale open pane settles as already-closed, subsequent automatic
+    // starts (`Background` or `Open`) do nothing — no process is spawned until
+    // the person explicitly asks to relaunch.
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.durable.cards[0].id;
+    app.card_state_mut(card).unwrap().kind = crate::model::CardKind::Terminal(original.clone());
+    app.cards.insert(card, super::super::CardRuntime::Loading);
+    app.lifecycle.register(
+        card,
+        super::super::Exposure::Visible,
+        super::super::Residency::Hydrating { epoch: 1 },
+        std::time::Instant::now(),
+    );
+    app.begin_terminal_start(card);
+    drop(app.update(super::super::Message::TerminalAlreadyClosed {
+        card,
+        terminal: original.id,
+        directory: super::super::saved_terminal::Directory::Available,
+    }));
+    assert!(!app.terminal_start_in_flight(card));
+    for intent in [
+        super::super::TerminalStartIntent::Background,
+        super::super::TerminalStartIntent::Open,
+    ] {
+        let task = app.start_terminal(card, original.clone(), true, intent);
+        assert_eq!(
+            task.units(),
+            0,
+            "automatic start ({intent:?}) must not resurrect an already-closed terminal"
+        );
+        assert!(!app.terminal_start_in_flight(card));
+    }
+
+    // A pane the person deliberately closed stays closed even if a late
+    // already-closed notification arrives for its terminal.
+    app.card_state_mut(card).unwrap().existence = crate::model::Existence::Closed {
+        tombstone: crate::model::Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: None,
+        },
+    };
+    app.saved_terminals.entries.remove(&card);
+    app.lifecycle.register(
+        card,
+        super::super::Exposure::Visible,
+        super::super::Residency::Hydrating { epoch: 2 },
+        std::time::Instant::now(),
+    );
+    app.begin_terminal_start(card);
+    drop(app.update(super::super::Message::TerminalAlreadyClosed {
+        card,
+        terminal: original.id,
+        directory: super::super::saved_terminal::Directory::Available,
+    }));
+    assert!(!app.durable.cards[0].existence.is_open());
+    assert!(app.saved_terminal_view(card).is_none());
+    assert!(!app.terminal_start_in_flight(card));
 }
 
 #[test]

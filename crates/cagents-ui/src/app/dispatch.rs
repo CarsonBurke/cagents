@@ -251,7 +251,10 @@ impl Cagents {
         }
         if self.focused_repository_is_saving() && workspace_navigation_blocked_during_save(&message)
         {
-            if command_answers_save_refusal(&message) {
+            if command_answers_save_refusal(&message)
+                || (self.focused_repository_writes_files()
+                    && moves_focus(&message, self.workspace.focused()))
+            {
                 self.report_command_awaits_save();
             }
             return ControlFlow::Break(Task::none());
@@ -362,8 +365,11 @@ impl Cagents {
         let task = (|| {
         let task = match message {
             Message::TerminalFailure(action) => {
-                if matches!(action, terminal_failure::Action::NewTerminal(_))
-                    && self.refuse_workspace_write()
+                if matches!(
+                    action,
+                    terminal_failure::Action::NewTerminal(_)
+                        | terminal_failure::Action::ReopenProject(_)
+                ) && self.refuse_workspace_write()
                 {
                     return Task::none();
                 }
@@ -524,6 +530,11 @@ impl Cagents {
                 terminal,
                 result,
             } => self.terminal_started(card, intent, terminal, result),
+            Message::TerminalAlreadyClosed {
+                card,
+                terminal,
+                directory,
+            } => self.terminal_already_closed(card, terminal, directory),
             Message::RetainedTerminalAttached {
                 card,
                 terminal,
@@ -676,6 +687,14 @@ impl Cagents {
                         error,
                     ),
                 });
+                Task::none()
+            }
+            Message::CommitMessageNotCopied(error) => {
+                self.status = Some(TransientNotice::failure(
+                    Raised::Asked,
+                    "Couldn't copy the commit message.",
+                    error,
+                ));
                 Task::none()
             }
             Message::OpenRepository => {
@@ -857,7 +876,11 @@ impl Cagents {
                 // change what the projection reads of it.
                 let pane = matches!(
                     action,
-                    Action::CompleteAt { .. } | Action::Complete | Action::Next(_) | Action::Dismiss
+                    Action::CompleteAt { .. }
+                        | Action::Complete
+                        | Action::Next(_)
+                        | Action::Dismiss
+                        | Action::Refactor(_)
                 )
                 .then(|| repository_ui::EditorProjectionInputs::capture(self, card))
                 .flatten();
@@ -2713,10 +2736,12 @@ impl Cagents {
                 self.compare_worktree_base()
             }
             Message::UseWorktreeBase(base) => {
-                if let Some(dialog) = &mut self.dialogs.worktree {
-                    dialog.use_base(base);
-                }
-                self.compare_worktree_base()
+                let focus = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, |dialog| dialog.use_base(base));
+                Task::batch([focus, self.compare_worktree_base()])
             }
             Message::PickWorktreeBranch(field, name) => {
                 let picked = self
@@ -2902,19 +2927,28 @@ impl Cagents {
             }
             Message::PullRequestReadAgain => self.read_pull_request_project(),
             Message::SubmitPullRequest => self.submit_pull_request(crate::device::is_remote()),
+            Message::PullRequestBranchRead { read_id, result } => {
+                self.pull_request_branch_read(read_id, result);
+                Task::none()
+            }
             Message::PullRequestCreated {
                 mut dialog,
                 submission,
                 generation,
+                published,
                 result,
             } => {
                 self.resolve_notice(NoticeKey::PullRequestCreation(submission));
+                if published {
+                    dialog.found_branch();
+                }
                 let saved = self.pull_request_answered(&dialog, &result);
                 let answered = match result {
                 Ok(PullRequestCreationOutcome::Created { url, pull_request, .. }) => {
-                    self.status = Some(TransientNotice::success(Raised::Asked, format!(
-                        "Created pull request {url}"
-                    )));
+                    self.status = Some(TransientNotice::success(
+                        Raised::Asked,
+                        format!("Created pull request {url}"),
+                    ));
                     let promoted = match dialog.candidate {
                         Some(candidate) => self.promote_candidate(candidate, url.to_string(), None),
                         None => Task::none(),
@@ -2930,14 +2964,33 @@ impl Cagents {
                     let shown = match existing {
                         Some(existing) if dialog.is_said_by(&existing) => {
                             let url = existing.url.clone();
-                            self.status = Some(TransientNotice::success(Raised::Asked, format!(
-                                "This pull request exists already: {url}"
-                            )));
+                            self.status = Some(TransientNotice::success(
+                                Raised::Asked,
+                                format!("This pull request exists already: {url}"),
+                            ));
                             self.show_pull_request(dialog.project_id, url, Some(&existing))
                         }
                         _ => {
-                            self.status =
-                                Some(super::pull_request_cards::not_created_notice(&failure));
+                            let missing = crate::github::CreationRefusal::of(&failure)
+                                == Some(crate::github::CreationRefusal::HeadMissing);
+                            let notice = if published {
+                                super::pull_request_cards::published_not_created_notice(
+                                    &dialog.branch,
+                                    &failure,
+                                )
+                            } else if missing && dialog.lost_branch() {
+                                TransientNotice::failure(
+                                    Raised::Asked,
+                                    format!(
+                                        "GitHub doesn't have {}. Check what this sends, then press again.",
+                                        dialog.branch
+                                    ),
+                                    failure,
+                                )
+                            } else {
+                                super::pull_request_cards::not_created_notice(&failure)
+                            };
+                            self.status = Some(notice);
                             self.restore_pull_request_dialog(dialog, generation)
                         }
                     };
@@ -2947,7 +3000,15 @@ impl Cagents {
                     self.status = Some(
                         TransientNotice::warning(
                             Raised::Asked,
-                            super::pull_request_cards::PULL_REQUEST_OUTCOME_UNKNOWN,
+                            if published {
+                                format!(
+                                    "{} is on GitHub now. {}",
+                                    dialog.branch,
+                                    super::pull_request_cards::PULL_REQUEST_OUTCOME_UNKNOWN
+                                )
+                            } else {
+                                super::pull_request_cards::PULL_REQUEST_OUTCOME_UNKNOWN.to_owned()
+                            },
                         )
                         .with_cause(failure),
                     );
@@ -2955,7 +3016,11 @@ impl Cagents {
                     self.restore_pull_request_dialog(dialog, generation)
                 }
                 Err(not_sent) => {
-                    self.status = Some(not_sent.notice());
+                    let mut notice = not_sent.notice();
+                    if published {
+                        notice = super::pull_request_cards::though_published(&dialog.branch, notice);
+                    }
+                    self.status = Some(notice);
                     self.restore_pull_request_dialog(dialog, generation)
                 }
                 };
@@ -3105,6 +3170,7 @@ impl Cagents {
             Message::SelectSettingsCategory(category) => {
                 self.forget_project_trust_answers();
                 self.palette.clear_pressed_key_filter();
+                self.settings_ui.font_picker.close();
                 self.settings_ui.search.clear();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.category = category;
@@ -3113,12 +3179,14 @@ impl Cagents {
             }
             Message::SettingsSearchChanged(query) => {
                 self.palette.clear_pressed_key_filter();
+                self.settings_ui.font_picker.close();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.search = query;
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SelectConflictLayout(layout) => {
                 self.palette.clear_pressed_key_filter();
+                self.settings_ui.font_picker.close();
                 self.settings_ui.category = SettingsCategory::Keyboard;
                 self.settings_ui.shortcut_conflict_layout = layout;
                 self.settings_ui.search = "conflicts".into();
@@ -3128,7 +3196,19 @@ impl Cagents {
             Message::TrustProject { project, trusted } => self.trust_project(project, trusted),
             Message::DeviceProjectTrust(action) => self.update_device_project_trust(action),
             Message::SettingsDraftChanged { field, value } => {
+                self.settings_ui.font_picker.on_draft_changed(field, &value);
                 self.queue_setting_input(field, value)
+            }
+            Message::SettingsFontPicker(action) => {
+                let effect = self
+                    .settings_ui
+                    .font_picker
+                    .update(action, &self.settings_ui.draft);
+                let mut tasks = vec![effect.task()];
+                if let Some((field, value)) = effect.commit {
+                    tasks.push(self.apply_setting_input(field, value));
+                }
+                Task::batch(tasks)
             }
             Message::SettingsAutosave { field, generation } => {
                 self.autosave_setting(field, generation)
@@ -3318,6 +3398,10 @@ impl Cagents {
                 }
                 self.start_git_reads()
             }
+            Message::GitUi(git_ui::Action::FolderGitChanged) => {
+                projection = Projection::Unchanged;
+                self.update_git(git_ui::Action::FolderGitChanged)
+            }
             Message::GitUi(action) => self.update_git(action),
             Message::NotificationUi(notification_ui::Action::Activated(target)) => {
                 self.open_clicked_notice(target)
@@ -3387,6 +3471,9 @@ impl Cagents {
                         self.drain_lsp_intents(card),
                         self.note_editor_place(card),
                     ]);
+                }
+                if let Some(lsp_ui::LspEffect::WorkspaceEdit(card, edit, purpose)) = effect {
+                    return self.apply_lsp_workspace_edit(card, edit, purpose);
                 }
                 if let Some(lsp_ui::LspEffect::Definition(card, locations)) = effect {
                     if locations.len() == 1
@@ -3501,17 +3588,18 @@ impl Cagents {
             }
             Message::DeviceModelArrived(arrived) => self.device_model_arrived(arrived),
             Message::DaemonHealth(health) => {
+                let previous = self.daemon_health_ui.health.clone();
                 // A daemon that went away or speaks another protocol may have
                 // been replaced by an install, which is when a stale window
                 // starts losing its terminals: look now, not at the next tick.
-                let inspection = if self.daemon_health_ui.health == health {
+                let inspection = if previous == health {
                     Task::none()
                 } else {
                     self.update_update_ui(update_ui::Action::InspectInstallation)
                 };
-                let answered_again =
-                    self.daemon_health_ui.health.unavailable() && !health.unavailable();
+                let answered_again = previous.unavailable() && !health.unavailable();
                 self.daemon_health_ui.health = health;
+                let succession = self.check_succession_on_daemon_health(&previous);
                 if self.daemon_health_ui.health.unavailable() {
                     self.live_panes.mark_disconnected();
                 }
@@ -3564,6 +3652,7 @@ impl Cagents {
                 let release = self.check_device_release();
                 Task::batch([
                     inspection,
+                    succession,
                     confirmation,
                     reattach,
                     rejoin,
@@ -3631,21 +3720,19 @@ impl Cagents {
                 let changed = match result {
                     Ok(None) => {
                         if let Some(source) = self.sidebar_model.source_control.as_mut() {
-                            source.set_reloading(false);
+                            source.read_unchanged(None);
                         }
-                        false
+                        Some(false)
                     }
                     Ok(Some(source)) => {
                         self.sidebar_model.source_control = Some(*source);
-                        true
+                        Some(true)
                     }
                     Err(error) => {
-                        let source = SourceControlModel::failed_folder(key, error);
-                        let changed = self.sidebar_model.source_control.as_ref() != Some(&source);
-                        if changed {
-                            self.sidebar_model.source_control = Some(source);
+                        if let Some(source) = self.sidebar_model.source_control.as_mut() {
+                            source.read_failed(error);
                         }
-                        changed
+                        None
                     }
                 };
                 self.device_folder_read(changed)

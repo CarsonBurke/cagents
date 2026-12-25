@@ -1242,6 +1242,7 @@ impl Runtime {
             None
         } else {
             self.followups_wait_for_access(&self.snapshot)
+                .filter(|&kind| self.access_wait_recovers_automatically(kind))
         };
         match self.snapshot.send_now {
             _ if self.holds_until_connected() => {
@@ -2342,7 +2343,11 @@ impl Runtime {
             None => self.row_expanded(item),
         };
         if detail && raw {
-            let drawn = step::drawn_call(&item.content, cached);
+            let drawn = step::drawn_call(
+                &item.content,
+                cached,
+                &self.session.launch.recipe.working_directory,
+            );
             if drawn.input
                 && let Some(input) = &cached.tool_input
             {
@@ -2615,6 +2620,7 @@ impl Runtime {
         let target = self.target;
         // Nothing is sent past a first message still waiting to go.
         let available = self.composer_available(transitioning);
+        let stop_available = self.stop_available(transitioning);
         // A new chat can't be made while the shared workspace is held.
         let can_copy_draft = available && provider_available && !waiting_for_workspace;
         let snapshot = &self.snapshot;
@@ -3703,13 +3709,16 @@ impl Runtime {
                 selected.is_some(),
                 modes.first().copied(),
                 self.turn_running(),
-                snapshot.stopping(),
+                snapshot.stopping() || self.stop_on_return,
             )
         };
-        let placeholder = match self.composer.quotes().len() {
-            0 => placeholder,
+        let placeholder = match self.composer.quotes() {
+            [] => placeholder,
             _ if transitioning || unsendable.is_some() || changes_plan => placeholder,
-            _ => "Ask about these lines",
+            quotes if quotes.iter().all(|quote| quote.subject() == Quoted::Lines) => {
+                "Ask about these lines"
+            }
+            _ => "Ask about this, or say what to do",
         };
         // Key bindings must remain available while the editor changes its own
         // contents. The action handler checks the current draft before sending;
@@ -4098,7 +4107,7 @@ impl Runtime {
                         )));
                     }
                     if snapshot.busy
-                        && available
+                        && stop_available
                         && !picking
                         && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
                     {
@@ -4206,7 +4215,7 @@ impl Runtime {
                         shown,
                         alternate,
                         enter_sends,
-                        snapshot.stopping(),
+                        snapshot.stopping() || self.stop_on_return,
                         send_refusal.clone(),
                     );
                     let control = crate::ui_controls::icon_button(name, tooltip)
@@ -4226,7 +4235,7 @@ impl Runtime {
                         control.into()
                     }
                 }
-                Trailing::Stop => self.stop_control(available),
+                Trailing::Stop => self.stop_control(stop_available),
                 Trailing::Dictate => self.dictation_control(shortcuts, !read_only)?,
             })
         })

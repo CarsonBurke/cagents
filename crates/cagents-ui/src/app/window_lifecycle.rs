@@ -601,6 +601,7 @@ impl Cagents {
     pub(super) fn resolve_card_notices(&mut self) {
         self.prune_terminal_save_notices();
         self.resolve_worktree_close_notices();
+        self.resolve_waits();
         if !self.slots_full() {
             self.notices.resolve(NoticeKey::SlotLimit);
         }
@@ -693,6 +694,62 @@ impl Cagents {
             }
         }) {
             self.resolve_close_kept_if(card, condition);
+        }
+    }
+
+    fn wait_holds(&self, wait: &Wait) -> bool {
+        match wait {
+            Wait::Save(card) => self.cards.get(card).is_some_and(|runtime| {
+                runtime.is_saving()
+                    || matches!(runtime, CardRuntime::Repository(runtime) if runtime.refactor_running())
+            }),
+            Wait::Line(card) => matches!(
+                self.cards.get(card),
+                Some(CardRuntime::Repository(runtime)) if runtime.jump_waits()
+            ),
+            Wait::TerminalStart(card) => self.pending_terminal_spawn(*card),
+            Wait::PaneChange(card) => self.pane_move_lifecycle_pending(*card),
+            Wait::ProjectOpening(repository) => self.project_ui.is_reopening(repository),
+            Wait::ProjectClosing(repository) => self.project_ui.is_closing(repository),
+            Wait::DeviceOperation => self.device_operation_pending(),
+            Wait::Resume => self.resume_ui.loading,
+            Wait::FileChange => self.operation_recovery_pending(),
+        }
+    }
+
+    /// Says that something asked for has to wait for `wait`, until that is
+    /// over. One that is over already leaves the notice as any other.
+    pub(super) fn report_wait(&mut self, wait: Wait, notice: TransientNotice) {
+        self.status = Some(if self.wait_holds(&wait) {
+            notice.with_key(NoticeKey::Wait(wait))
+        } else {
+            notice
+        });
+    }
+
+    /// Withdraws refusals whose wait is over, after every update: each wait
+    /// ends in several places, and a failure ends it as well as a success.
+    fn resolve_waits(&mut self) {
+        let over = self
+            .notices
+            .entries
+            .iter()
+            .map(|entry| &entry.notice)
+            .chain(&self.status)
+            .filter_map(|notice| match &notice.key {
+                Some(NoticeKey::Wait(wait)) if !self.wait_holds(wait) => Some(wait.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for wait in over {
+            self.resolve_notice(NoticeKey::Wait(wait));
+        }
+        // Said in a dialog as well, where it stays when the notice is closed.
+        if !self.wait_holds(&Wait::DeviceOperation) {
+            self.device_ui.withdraw_wait();
+        }
+        if !self.wait_holds(&Wait::Resume) {
+            self.resume_ui.withdraw_wait();
         }
     }
 
@@ -1055,8 +1112,7 @@ impl Cagents {
                 self.save_settings_task(false)
             }
             InspectorAction::CopyLspDiagnostic(diagnostic) => {
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(diagnostic.copy_text()).map(cosmic::Action::App)
+                chat_ui::copy_saying(diagnostic.copy_text(), "Copied diagnostic")
             }
             action @ (InspectorAction::RestartLanguageServer(_)
             | InspectorAction::ToggleLanguageServerDetails(_)
@@ -1072,13 +1128,32 @@ impl Cagents {
         })
     }
 
+    /// Whether the focused pane is writing the files of a rename or a fix.
+    pub(super) fn focused_repository_writes_files(&self) -> bool {
+        self.workspace.focused().is_some_and(|card| {
+            matches!(self.cards.get(&card),
+                Some(CardRuntime::Repository(runtime)) if runtime.refactor_running())
+        })
+    }
+
     /// Says that a command was turned away because the focused file is being
-    /// written, which takes long enough to notice only on a slow disk.
+    /// written, which takes long enough to notice only on a slow disk, or
+    /// where a rename or a fix changes many files.
     pub(super) fn report_command_awaits_save(&mut self) {
-        self.status = Some(TransientNotice::warning(
-            Raised::Asked,
-            "Wait for the file to finish saving, then try again.",
-        ));
+        let Some(card) = self.workspace.focused() else {
+            return;
+        };
+        self.report_wait(
+            Wait::Save(card),
+            TransientNotice::warning(
+                Raised::Asked,
+                if self.focused_repository_writes_files() {
+                    "Wait for the files to be changed, then try again."
+                } else {
+                    "Wait for the file to finish saving, then try again."
+                },
+            ),
+        );
     }
 
     /// Whether a completion that moves the window, such as a repository open,
@@ -1118,10 +1193,13 @@ impl Cagents {
 
     pub(super) fn exit_after_language_servers(&mut self) -> Task<Message> {
         if crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery) {
-            self.status = Some(TransientNotice::error(
-                Raised::Asked,
-                "A file change didn't finish. Wait for it, or choose Retry file recovery, before closing this window.",
-            ));
+            self.report_wait(
+                Wait::FileChange,
+                TransientNotice::error(
+                    Raised::Asked,
+                    "A file change didn't finish. Wait for it, or choose Retry file recovery, before closing this window.",
+                ),
+            );
             return Task::none();
         }
         self.commit_application_exit(None)
@@ -1966,9 +2044,11 @@ impl Cagents {
             // A read that failed says nothing against the repository known
             // before it. The request names that one, and gh answers for
             // whether it can be created there.
-            Some(GitHubAvailability::Failed { .. } | GitHubAvailability::RateLimited { .. }) => {
-                self.repository_load.read_repository(project)
-            }
+            Some(
+                GitHubAvailability::Failed { .. }
+                | GitHubAvailability::DeviceDisconnected { .. }
+                | GitHubAvailability::RateLimited { .. },
+            ) => self.repository_load.read_repository(project),
             Some(availability) => availability.repository_key(),
             None => None,
         };
@@ -2040,12 +2120,14 @@ impl Cagents {
         let covered = self.pull_request_restore_covered();
         let close_chrome = self.update_chrome(chrome_ui::Action::Close);
         self.dialogs.pull_request = Some(*dialog);
+        // The branch may have moved, here or on GitHub, since it was read.
+        let read = self.read_pull_request_branch();
         if covered {
-            return close_chrome;
+            return Task::batch([close_chrome, read]);
         }
-        close_chrome.chain(
-            iced::widget::operation::focus(pull_request_dialog_focus_id()).map(cosmic::Action::App),
-        )
+        let focus =
+            iced::widget::operation::focus(pull_request_dialog_focus_id()).map(cosmic::Action::App);
+        Task::batch([close_chrome.chain(focus), read])
     }
 }
 
