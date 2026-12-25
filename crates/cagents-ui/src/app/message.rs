@@ -106,6 +106,11 @@ pub enum Message {
         lost: Vec<source_control_binding::LostDiscard>,
         result: Result<Vec<crate::repository::SavedDiscard>, String>,
     },
+    /// What discards from before this window kept.
+    KeptDiscardsRead {
+        key: ActiveWorktreeKey,
+        result: Result<crate::repository::KeptDiscards, String>,
+    },
     /// Undoing the discard `recovery` names finished.
     SourceControlDiscardUndone {
         key: ActiveWorktreeKey,

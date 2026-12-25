@@ -1,5 +1,5 @@
 use super::*;
-use crate::repository::{DiscardRequest, Discarded, MutationOutcome, SavedDiscard};
+use crate::repository::{DiscardRequest, Discarded, KeptDiscards, MutationOutcome, SavedDiscard};
 use std::cell::RefCell;
 
 /// The connection that lost the answer is often still down just afterwards.
@@ -72,6 +72,61 @@ fn a_lost_discard_is_looked_for_until_the_worktree_answers() {
     assert_eq!(app.sidebar_state.discard_undo(&key), Some(&kept));
     assert_eq!(source(&app), None, "it did discard them");
     assert!(!waits(&app));
+}
+
+/// Only the store beside the worktree remembers a discard once the window
+/// that made it has closed.
+#[test]
+fn a_new_window_looks_for_the_discards_a_worktree_kept() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.sidebar_model = sidebar::test_support::panel_model();
+    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    app.active_workspace = Some(key.canonical_path.clone());
+    let asked = |app: &Cagents| app.kept_discards_asked.contains(&key);
+    let read = |app: &mut Cagents, result| {
+        drop(app.update(Message::SourceControlLoaded {
+            key: key.clone(),
+            request: app.refresh_ui.source_generation,
+            result,
+        }));
+    };
+    let changed = || {
+        Ok(source_control_ui::source_control_read(
+            key.clone(),
+            None,
+            sidebar::test_support::snapshot(),
+            None,
+            FileTree::Deferred,
+        ))
+    };
+    let answered = |app: &mut Cagents, result| {
+        drop(app.update(Message::KeptDiscardsRead {
+            key: key.clone(),
+            result,
+        }));
+    };
+    read(&mut app, Err("the device is unreachable".into()));
+    assert!(!asked(&app));
+    read(&mut app, changed());
+    assert!(asked(&app));
+
+    answered(&mut app, Err("the connection closed".into()));
+    assert!(!asked(&app), "the next read asks again");
+    read(&mut app, changed());
+    let refusal = format!("{}: unknown variant", crate::repository::UNREADABLE_REQUEST);
+    answered(&mut app, Err(refusal));
+    assert!(asked(&app), "an older device is asked once");
+
+    let kept = saved("1", &["a.rs"]);
+    answered(
+        &mut app,
+        Ok(KeptDiscards {
+            undoable: vec![kept.clone()],
+            stranded: Vec::new(),
+        }),
+    );
+    assert_eq!(app.sidebar_state.discard_undo(&key), Some(&kept));
 }
 
 fn path(name: &str) -> RepoPath {
