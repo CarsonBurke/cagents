@@ -641,7 +641,7 @@ mod tests {
         let session = chat_runtime(app, card).session.clone();
         app.cards.insert(card, CardRuntime::Loading);
         app.carried = carried(app, database);
-        app.restore_looks();
+        app.restore_carried();
         settle(app);
         session
     }
@@ -812,7 +812,7 @@ mod tests {
         assert!(app.carried.flush());
         std::mem::forget(std::mem::take(&mut app.carried));
         app.carried = carried(&app, &database);
-        app.restore_looks();
+        app.restore_carried();
         opened(&mut app, card, session, page);
         assert_eq!(place(&app, card, None), left);
     }

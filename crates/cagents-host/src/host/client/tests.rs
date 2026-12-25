@@ -6234,7 +6234,11 @@ fn a_resuming_hello_is_answered_what_a_view_goes_on_with() {
         (Some(identity), Some(identity)),
         (
             Some(Capabilities::supported()),
-            Some(identity.with(Capability::DaemonLeaving)),
+            Some(
+                identity
+                    .with(Capability::DaemonLeaving)
+                    .with(Capability::TerminalTyping),
+            ),
         ),
     ] {
         let (mut client, daemon) = UnixStream::pair().unwrap();

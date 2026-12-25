@@ -1086,7 +1086,10 @@ mod offer_context_tests {
                 let mut request = Vec::new();
                 while !request.windows(4).any(|end| end == b"\r\n\r\n") {
                     let mut chunk = [0_u8; 1024];
-                    let count = stream.read(&mut chunk).unwrap();
+                    let count = match stream.read(&mut chunk) {
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        read => read.unwrap(),
+                    };
                     assert!(count > 0 && request.len() < 16 * 1024);
                     request.extend_from_slice(&chunk[..count]);
                 }

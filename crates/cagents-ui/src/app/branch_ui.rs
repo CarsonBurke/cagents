@@ -634,7 +634,7 @@ impl Cagents {
         };
         let origin = path.as_path().to_owned();
         if area == ChangeArea::Conflict
-            && let Some(card) = self.repository_editing(&key.canonical_path, path.as_path())
+            && let Some(card) = self.repository_editing(&key.canonical_path, path.as_path(), opener)
             && let Some(action) = match self.cards.get(&card) {
                 Some(CardRuntime::Repository(runtime)) if runtime.has_conflicted_document() => {
                     Some(if runtime.can_edit_conflicts() {
@@ -651,7 +651,7 @@ impl Cagents {
         {
             self.pending_panel_open = None;
             self.input_focus.reviewed = None;
-            let focus = self.reveal_repository_pane(card);
+            let focus = self.reveal_repository_pane(card, opener);
             self.note_comparison_opener(card, path.as_path(), &basis, opener);
             if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
                 runtime.review_origins.insert(origin, area);
@@ -1646,8 +1646,8 @@ impl Cagents {
         self.pending_panel_open = None;
         self.input_focus.reviewed = None;
         crate::ui_trace::opening("comparison shown");
-        if let Some(card) = self.repository_editing(&key.canonical_path, path.as_path()) {
-            let focus = self.focus_pane(card);
+        if let Some(card) = self.repository_editing(&key.canonical_path, path.as_path(), opener) {
+            let focus = self.focus_pane_for(card, opener);
             let refusal = match self.cards.get(&card) {
                 Some(CardRuntime::Repository(runtime)) if in_place => {
                     runtime.diff_basis_refusal(&basis)
@@ -1677,7 +1677,7 @@ impl Cagents {
         }
         let (card, prepare) =
             match self.repository_panel_destination(&key.canonical_path, path.as_path(), opener) {
-                Some(card) => (card, self.reveal_repository_pane(card)),
+                Some(card) => (card, self.reveal_repository_pane(card, opener)),
                 None => self.add_repository_card(
                     key.project_id,
                     key.canonical_path.clone(),

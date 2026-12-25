@@ -71,7 +71,8 @@ fn unanswered(error: ControlError) -> AppError {
         AppError::new(
             "work_restore_unanswered",
             format!(
-                "{error}. The worktree may still come back. Look in its folder before you try again; the snapshot stays"
+                "{}. The worktree may still come back. Look in its folder before you try again; the snapshot stays",
+                error.told()
             ),
         )
     } else {

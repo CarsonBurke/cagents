@@ -73,6 +73,16 @@ fn one_that_lets_another_take_over_is_asked_again() {
         ["hello", "hello", "status", "status"]
     );
 
+    // One with as many clients as it can serve says so in its own protocol.
+    let busy = || Some(json!(["busy"]));
+    let hello = json!({"hello": {"version": "0.2.21"}});
+    let status = json!({"status": {"trouble": "It is busy"}});
+    let (_folder, daemon, serves) = service(vec![busy(), Some(hello), busy(), Some(status)]);
+    let running = daemon.running().unwrap();
+    assert_eq!(running.version, "0.2.21");
+    assert_eq!(running.trouble.as_deref(), Some("It is busy"));
+    serves.join().unwrap();
+
     // As one from before all this does, however often it is asked.
     let (_folder, daemon, serves) = service(vec![None, None]);
     let running = daemon.running().unwrap();
