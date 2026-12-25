@@ -3293,6 +3293,41 @@ def install(staged, path, expected):
             os.unlink(temporary)
 
 
+# In a linked worktree's Git directory: the executables brought back into its
+# target, by path there, each with its file_state. scripts/prune-build-dirs
+# --offloaded removes these, and nothing else, a week after the last came.
+OFFLOADED = "cagents-offloaded.json"
+
+
+def list_offloaded(git_directory, target, names):
+    """Adds the executables `names`, just brought back into `target`, to the
+    worktree's list, whose own time then says when it last took any, also when
+    all of them were here already."""
+    path = os.path.join(git_directory, OFFLOADED)
+    temporary = f"{path}.{os.getpid()}.{os.urandom(4).hex()}"
+    # Another command of this checkout may be adding its own.
+    adding = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(adding, fcntl.LOCK_EX)
+        try:
+            with open(path) as file:
+                listed = json.load(file)
+        except (OSError, ValueError):
+            listed = {}
+        listed = listed if isinstance(listed, dict) else {}
+        for name in names:
+            state = file_state(os.path.join(target, name))
+            if state is not None:
+                listed[name] = state
+        with open(temporary, "x") as file:
+            json.dump(listed, file)
+        os.replace(temporary, path)
+    finally:
+        os.close(adding)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+
+
 RSYNC_SERVER = "import fcntl, os, sys\n" + LEASE_PROOF + """
 require_generation(sys.argv[1], sys.argv[2], sys.argv[3] or None)
 if sys.argv[4] == "upload" and sources_sealed(sys.argv[1], sys.argv[2], sys.argv[3]):
@@ -3354,6 +3389,9 @@ class Offload:
         self.git_directory = None
         # The Git directory it shares with the repository's other checkouts.
         self.common_directory = None
+        # Held, shared, on a linked worktree's Git directory from the start of
+        # its build until this process ends: see lock_worktree.
+        self.worktree_lock = None
         # The checkout's sources' groups the lease is given; see source_tree.
         self.tree = None
 
@@ -4024,7 +4062,49 @@ class Offload:
                 break
         return not payload
 
+    def lock_worktree(self):
+        """Keeps scripts/prune-build-dirs --offloaded out of a linked worktree
+        until this process ends. A main checkout has no list to prune by."""
+        if (self.git_directory is None or
+                os.path.dirname(self.git_directory) != os.path.join(self.common_directory, "worktrees")):
+            return
+        try:
+            descriptor = os.open(self.git_directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            return
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+        except OSError:
+            os.close(descriptor)
+            return
+        self.worktree_lock = descriptor
+
+    def prune_offloaded(self):
+        """Every few hours, starts removing the executables that builds
+        brought back into this repository's worktrees over a week ago and
+        no process uses. It outlives this command, whose result it can't change."""
+        pruner = Path(__file__).resolve().with_name("prune-build-dirs")
+        hours = self.environment.get("CAGENTS_BUILD_PRUNE_INTERVAL_HOURS", "")
+        hours = int(hours) if hours.isascii() and hours.isdecimal() else 6
+        if not hours or self.common_directory is None or not pruner.is_file():
+            return
+        state = Path(self.common_directory, "cagents-offloaded")
+        started = state / "started"
+        with contextlib.suppress(OSError):
+            state.mkdir(exist_ok=True)
+            with contextlib.suppress(FileNotFoundError):
+                if time.time() - started.stat().st_mtime < hours * 3600:
+                    return
+            started.touch()
+            idle = ["ionice", "-c3"] if shutil.which("ionice") else []
+            # It is no child of the program `cargo run` turns this process into.
+            subprocess.run(["setsid", "--fork", "nice", "-n19", *idle, sys.executable, "-I", str(pruner), "--apply",
+                            "--offloaded", self.common_directory, "--lock", str(state / "lock"),
+                            "--managed-log", str(state / "removed.tsv")],
+                           cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def build(self, slot, top, workspace, cwd, metadata):
+        self.lock_worktree()
         plan = self.plan
         source = f"{slot}/src"
         configured = CargoDirectories.from_metadata(metadata)
@@ -4174,6 +4254,8 @@ class Offload:
             return 128 + self.cancelled
         if back:
             return back
+        if plan.executables:
+            self.prune_offloaded()
         if plan.flag("--open"):
             return self.open_documentation(messages, mappings)
         if plan.subcommand == "run":
@@ -4334,6 +4416,10 @@ class Offload:
             for root, made in artifacts(messages, [remote_target, remote_build]).items():
                 os.makedirs(here[root], exist_ok=True)
                 back = back or self.fetch(slot, f"{root}/", here[root] + "/", shell, files=made)
+                if not (back or self.cancelled) and self.worktree_lock is not None and here[root] == os.path.join(top, "target"):
+                    # Unlisted, they only stay for good.
+                    with contextlib.suppress(OSError):
+                        list_offloaded(self.git_directory, here[root], made)
         for option in ("--artifact-dir", "--out-dir"):
             if option in directories:
                 remote, local = directories[option]

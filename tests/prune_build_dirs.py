@@ -1394,6 +1394,123 @@ sys.exit(pruner.main())
         with self.assertRaises(FileExistsError):
             pruner.rename_noreplace(staging / "logs", task / "session")
 
+    def lane(self, name="lane", files=("debug/cagents", "debug/deps/probe-0123")):
+        """A linked worktree whose target holds executables as
+        scripts/cargo-offload brings them back and lists them."""
+        repository = self.roots / "repo"
+        if not repository.exists():
+            self.repository()
+        path = repository / ".worktrees" / name
+        subprocess.run(self.git + ["worktree", "add", "-q", "--detach", str(path)], check=True)
+        admin = repository / ".git/worktrees" / name
+        for file in files:
+            (path / "target" / file).parent.mkdir(parents=True, exist_ok=True)
+            (path / "target" / file).write_bytes(b"x" * 8192)
+        load_script("cargo_offload", ROOT / "scripts/cargo-offload").list_offloaded(
+            admin, path / "target", files)
+        return path / "target", admin
+
+    def offloaded(self, **options):
+        return self.prune("--offloaded", str(self.roots / "repo/.git"), **options)
+
+    def assert_offloaded_stay(self, target, admin, reason, **options):
+        output = self.offloaded(**options)
+        self.assertIn(reason, output)
+        self.assertTrue((target / "debug/cagents").is_file())
+        self.assertTrue((target / "debug/deps/probe-0123").is_file())
+        self.assertTrue((admin / "cagents-offloaded.json").exists())
+
+    def test_executables_another_host_built_go_once_idle_and_nothing_else_does(self):
+        target, admin = self.lane()
+        (target / ".check-format-cache").write_text("{}")
+        (target / "debug/notes").write_text("unlisted\n")
+        # The main checkout's, which nothing lists.
+        main = self.roots / "repo/target/debug/cagents"
+        main.parent.mkdir(parents=True)
+        main.write_bytes(b"x")
+        self.assertIn(f"would remove from {target}", self.offloaded(apply=False))
+        self.assertTrue((target / "debug/cagents").exists())
+        self.assertIn(f"removed from {target}", self.offloaded())
+        self.assertEqual(sorted(str(path.relative_to(target)) for path in target.rglob("*")),
+                         [".check-format-cache", "debug", "debug/notes"])
+        self.assertTrue(main.exists())
+        self.assertFalse((admin / "cagents-offloaded.json").exists())
+        self.assertIn(str(target), self.log.read_text())
+
+    def test_an_offloaded_executable_replaced_since_stays(self):
+        target, _ = self.lane()
+        (target / "debug/cagents").write_bytes(b"y" * 8192)
+        self.offloaded()
+        self.assertEqual((target / "debug/cagents").read_bytes(), b"y" * 8192)
+        self.assertFalse((target / "debug/deps").exists())
+
+    def test_offloaded_executables_stay_while_recent_used_or_being_built(self):
+        target, admin = self.lane()
+        self.idle = 3600
+        self.assert_offloaded_stay(target, admin, "a build brought executables back lately")
+        # Time passed for the list alone would not do: each file is dated too.
+        pruner = load_script("prune_build_dirs", PRUNER)
+        self.idle = 0
+        cutoff = (admin / "cagents-offloaded.json").stat().st_ctime
+        os.chmod(target / "debug/cagents", 0o755)
+        with self.assertRaisesRegex(pruner.Kept, "written or changed lately"):
+            pruner.prune_offloaded(admin, cutoff, True)
+        build = os.open(admin, os.O_RDONLY)
+        try:
+            fcntl.flock(build, fcntl.LOCK_SH)
+            self.assert_offloaded_stay(target, admin, "a build of it is running")
+        finally:
+            os.close(build)
+        with open(target / "debug/cagents"):
+            self.assert_offloaded_stay(target, admin, f"process {os.getpid()} uses it")
+
+    def test_offloaded_executables_stay_where_cargo_builds_too(self):
+        target, admin = self.lane()
+        (target / ".rustc_info.json").write_text("{}")
+        self.assert_offloaded_stay(target, admin, "Cargo builds in it here too")
+
+    def test_no_symlink_leads_the_offloaded_removal_out_of_a_target(self):
+        target, admin = self.lane()
+        elsewhere = self.root / "elsewhere"
+        target.rename(elsewhere)
+        target.symlink_to(elsewhere)
+        self.assert_offloaded_stay(target, admin, "a symlink")
+        # Nor does one further down, whose files are the very ones listed.
+        target.unlink()
+        elsewhere.rename(target)
+        (target / "debug/deps").rename(elsewhere)
+        (target / "debug/deps").symlink_to(elsewhere)
+        self.offloaded()
+        self.assertTrue((elsewhere / "probe-0123").is_file())
+        self.assertFalse((target / "debug/cagents").exists())
+
+    def test_an_offloaded_list_cannot_name_a_file_outside_the_target(self):
+        target, admin = self.lane()
+        outside = target.parent / "work"
+        outside.write_text("work\n")
+        status = outside.stat()
+        path = admin / "cagents-offloaded.json"
+        state = [status.st_size, status.st_mtime_ns, status.st_ctime_ns, status.st_ino]
+        for name in ("../work", str(outside)):
+            path.write_text(json.dumps({name: state}))
+            self.offloaded(status=1)
+            self.assertTrue(outside.exists())
+            self.assertTrue((target / "debug/cagents").exists())
+
+    def test_offloaded_executables_go_back_when_used_as_they_are_removed(self):
+        target, admin = self.lane()
+        pruner = load_script("prune_build_dirs", PRUNER)
+        users = iter((None, 42))
+        pruner.in_use = lambda _: next(users)
+        with self.assertRaisesRegex(pruner.Kept, "process 42 came to use it"):
+            pruner.prune_offloaded(admin, time.time(), True)
+        self.assertEqual(sorted(path.name for path in target.rglob("*") if path.is_file()),
+                         ["cagents", "probe-0123"])
+        # What a killed run left aside goes with the next.
+        (target / "debug/cagents").rename(target / "debug/.cagents.cagents-pruned-1")
+        self.offloaded()
+        self.assertFalse((target / "debug").exists())
+
     def test_it_reports_what_takes_the_space(self):
         repository = self.repository()
         self.checkout(repository, "task", "tool")

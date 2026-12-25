@@ -2362,6 +2362,66 @@ fn bounded_allocation() {
         leases = (self.host_home / ".cache/cagents-offload/crate/leases.log").read_text().splitlines()
         self.assertEqual([json.loads(lease)["train"] for lease in leases], [True, False])
 
+    def test_a_linked_worktree_lists_the_executables_brought_back_for_the_pruner(self):
+        # A pruner beside the gate, which says how it was started.
+        started = self.root / "started"
+        os.mkfifo(started)
+        reader = os.open(started, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        (self.gate.parent / "prune-build-dirs").write_text(
+            f"import json, sys\nopen({str(started)!r}, 'w').write(json.dumps(sys.argv[1:]))\n")
+        (self.crate / ".gitignore").write_text("target\n.worktrees\n")
+        common = self.crate.resolve() / ".git"
+        admin = common / "worktrees/lane"
+        # No pruner can take the worktree's lock while the host builds.
+        (self.crate / "build.rs").write_text(textwrap.dedent(f"""
+            fn main() {{
+                println!("cargo:rerun-if-changed=src");
+                let lane = std::path::Path::new({json.dumps(str(admin))});
+                let free = !lane.exists()
+                    || std::process::Command::new("flock").arg("-n").arg(lane).arg("true").status().unwrap().success();
+                println!("cargo:rustc-env=LANE_FREE={{free}}");
+            }}
+        """))
+        (self.crate / "src/main.rs").write_text('fn main() { println!("{}", env!("LANE_FREE")); }\n')
+        for command in (["add", "--all"],
+                        ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "crate"]):
+            self.scope.run(["git", *command], cwd=self.crate, check=True)
+
+        def build(checkout):
+            result = self.scope.run([str(self.gate), "build", "--bin", "probe"], cwd=checkout,
+                                    env=self.remote_env(), capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        build(self.crate)
+        self.assertTrue((self.crate / "target/debug/probe").is_file())
+        self.assertEqual(list(common.rglob("cagents-offloaded.json")), [])
+        self.assertTrue(select.select([reader], [], [], 60)[0])
+        arguments = json.loads(os.read(reader, 65536))
+        self.assertEqual(arguments[:3], ["--apply", "--offloaded", str(common)])
+
+        self.scope.run(["git", "worktree", "add", "-q", "--detach", ".worktrees/lane"], cwd=self.crate, check=True)
+        lane = self.crate / ".worktrees/lane"
+        # As a format check leaves in a target nothing was built in.
+        (lane / "target").mkdir()
+        (lane / "target/.check-format-cache").write_text("{}")
+        schedule = common / "cagents-offloaded/started"
+        first = schedule.stat().st_mtime_ns
+        build(lane)
+        executable = lane / "target/debug/probe"
+        self.assertEqual(self.scope.run([executable], capture_output=True, text=True).stdout, "false\n")
+        status = executable.stat()
+        listed = {"debug/probe": [status.st_size, status.st_mtime_ns, status.st_ctime_ns, status.st_ino]}
+        path = admin / "cagents-offloaded.json"
+        self.assertEqual(json.loads(path.read_text()), listed)
+        # A build that brings back what is here already is a use of it too.
+        os.utime(path, (1, 1))
+        build(lane)
+        self.assertGreater(path.stat().st_mtime, 1)
+        self.assertEqual(json.loads(path.read_text()), listed)
+        # Within the interval, neither started the pruner again.
+        self.assertEqual(schedule.stat().st_mtime_ns, first)
+
     def test_the_admission_budget_bounds_the_wait_for_a_build_host_slot(self):
         slots = self.host_home / ".cache/cagents-offload/crate"
         held = []
