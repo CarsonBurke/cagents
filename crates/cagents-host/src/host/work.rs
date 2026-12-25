@@ -552,6 +552,17 @@ impl Tracked {
                             && worktree.branch.as_deref() == Some(identity.as_str())
                     });
                 }
+                // One of several pull requests from branches of one name,
+                // whose names can't have a colon.
+                if let Some((name, number)) = branch.split_once(':')
+                    && !name.is_empty()
+                {
+                    return self.snapshot.as_ref().is_none_or(|snapshot| {
+                        snapshot.pull_requests.iter().any(|listed| {
+                            listed.number.to_string() == number && listed.state.0 == "OPEN"
+                        })
+                    });
+                }
                 let pull_requests = self
                     .snapshot
                     .iter()

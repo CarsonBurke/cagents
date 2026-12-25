@@ -1216,6 +1216,8 @@ fn pins_outlive_their_card_only_until_git_and_the_forge_disagree() {
     assert!(tracked.live_pin("branch:draft"));
     assert!(!tracked.live_pin("branch:merged"));
     assert!(tracked.live_pin("branch:switched-away"));
+    assert!(tracked.live_pin("branch:open:1"));
+    assert!(!tracked.live_pin("branch:open:2"));
     assert!(!tracked.live_pin("branch:gone"));
     assert!(tracked.live_pin("worktree:/repo"));
     assert!(!tracked.live_pin("worktree:/repo/.worktrees/gone"));
