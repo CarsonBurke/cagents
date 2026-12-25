@@ -381,7 +381,7 @@ mod tests {
         let sleep = |group: Option<i32>, tool: bool| {
             let mut command = Command::new("/bin/sleep");
             command
-                .arg("1000")
+                .arg("60")
                 .env(crate::agent_execution::AUTHORITY_ENV, &authority);
             if tool {
                 command.env("ANTIGRAVITY_CONVERSATION_ID", "one");
@@ -407,7 +407,7 @@ mod tests {
         // As a shell that a tool runs in, which marks nothing.
         let mut shell = Command::new("/bin/sh");
         shell
-            .args(["-c", "timeout 1000 sleep 1000 & echo $!; wait"])
+            .args(["-c", "timeout 60 sleep 60 & echo $!; wait"])
             .env(crate::agent_execution::AUTHORITY_ENV, &authority)
             .stdout(std::process::Stdio::piped());
         // SAFETY: setsid is async-signal-safe.
@@ -425,10 +425,15 @@ mod tests {
         )
         .unwrap();
         let timeout: i32 = timeout.trim().parse().unwrap();
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while read_stat(&Path::new("/proc").join(timeout.to_string()))
             .unwrap()
             .is_none_or(|stat| stat.group != timeout)
         {
+            assert!(
+                std::time::Instant::now() < limit,
+                "timeout leads no group of its own"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(runs());
