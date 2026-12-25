@@ -643,6 +643,38 @@ fn streaming_signal_error_reaps_exited_leader_and_refuses_live_wait() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn an_updates_worker_is_not_below_whoever_starts_it() {
+    let directory = tempfile::tempdir().unwrap();
+    // The shell runs the file named like the worker's command.
+    fs::write(directory.path().join("update-worker"), "echo $1 $PPID\n").unwrap();
+    let said = directory.path().join("log");
+    let lock = crate::instance::owned_lock(
+        &directory.path().join("lock"),
+        libc::LOCK_EX | libc::LOCK_NB,
+    )
+    .unwrap();
+    let mut worker = Command::new("/bin/sh");
+    worker.current_dir(directory.path());
+    // SAFETY: see `leave_process_tree`.
+    unsafe { worker.pre_exec(leave_process_tree) };
+    let mut between =
+        spawn_update_worker(worker, "job", File::create(&said).unwrap(), &lock).unwrap();
+    assert!(between.wait().unwrap().success());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let parent = loop {
+        let said = fs::read_to_string(&said).unwrap();
+        if let Some(line) = said.strip_suffix('\n') {
+            break line.strip_prefix("job ").unwrap().parse::<u32>().unwrap();
+        }
+        assert!(Instant::now() < deadline, "the worker said nothing");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_ne!(parent, std::process::id());
+    assert_ne!(parent, between.id());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn bounded_failed_stream_cleans_owned_descendants_after_exit() {
     const MARKER: &str = "CAGENTS_UPDATE_DESCENDANT_CHILD";
     const TEST: &str = "update::tests::bounded_failed_stream_cleans_owned_descendants_after_exit";
@@ -2041,7 +2073,7 @@ fn completion_message_preserves_the_handoff_outcome() {
             &job,
             false,
         ),
-        "Update installed; saved windows reopened"
+        format!("Updated to cagents {}", job.version)
     );
 }
 
@@ -2557,7 +2589,7 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
     ) {
         assert!(settled.is_ok(), "{settled:?}");
         assert!(matches!(settled, Ok(Handoff::NoDaemon)), "{settled:?}");
-        assert!(job.message.contains("will start at graphical login"));
+        assert_eq!(job.message, NO_DAEMON_INSTALLED);
         assert!(!root.path().join("start-attempts").exists());
         let receipt: recovery::Receipt = serde_json::from_slice(
             &fs::read(recovery::outcome_path(root.path(), &job.id)).unwrap(),
@@ -2586,9 +2618,9 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
         assert_eq!(
             persisted.message,
             if reopened_window {
-                "Update installed; saved windows reopened"
+                format!("Updated to cagents {}", job.version)
             } else {
-                NO_DAEMON_INSTALLED
+                NO_DAEMON_INSTALLED.into()
             }
         );
         if reopened_window {
@@ -2607,7 +2639,7 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
     if let Some((path, bytes)) = prepared {
         if failure == "absent-source-with-prepared-checkpoint" {
             assert!(settled.is_err());
-            assert!(!job.message.contains("will start at graphical login"));
+            assert_ne!(job.message, NO_DAEMON_INSTALLED);
             assert!(!root.path().join("start-attempts").exists());
             assert_eq!(fs::read(path).unwrap(), bytes);
             return;

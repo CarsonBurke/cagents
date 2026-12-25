@@ -4349,7 +4349,7 @@ fn terminal_update_prompts_once_through_idle_wait_and_typed_stop() {
             };
             worker_job.confirmation = None;
             worker_job.message = match &result {
-                Ok(()) => "Update installed; saved windows reopened".into(),
+                Ok(()) => updated(&worker_job),
                 Err(error) => error.to_string(),
             };
             write_job(&path, &worker_job).unwrap();
