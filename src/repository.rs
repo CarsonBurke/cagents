@@ -2582,6 +2582,18 @@ pub struct CreateWorktreeRequest {
     pub replaces_missing: bool,
 }
 
+impl CreateWorktreeRequest {
+    /// Whether it checks out a branch that exists, here or on a remote, rather
+    /// than making one. A new branch neither tracks nor starts from itself.
+    pub fn checks_out_existing(&self) -> bool {
+        self.track || matches!(&self.base, BaseRevision::LocalBranch(base) if *base == self.branch)
+    }
+}
+
+/// How the refusal of a base for an existing branch goes on after its name. A
+/// form knows the refusal by it.
+pub const BASE_OF_EXISTING_BRANCH: &str = " already exists, and Base branch is only for a new branch; clear Base branch or enter a new name";
+
 /// Whether Git registers `worktree` at `destination` while its folder is gone.
 fn missing_registration(worktree: &WorktreeRecord, destination: &Path) -> bool {
     worktree.path == destination

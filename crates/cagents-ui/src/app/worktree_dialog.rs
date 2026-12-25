@@ -84,6 +84,8 @@ pub struct WorktreeInputError {
     pub message: String,
     /// The worktree that has the branch already, where it can be opened.
     pub existing: Option<PathBuf>,
+    /// It refuses a base because the branch exists.
+    branch_exists: bool,
 }
 
 impl WorktreeInputError {
@@ -92,6 +94,7 @@ impl WorktreeInputError {
             field: Some(field),
             message: message.into(),
             existing: None,
+            branch_exists: false,
         }
     }
 
@@ -100,6 +103,7 @@ impl WorktreeInputError {
             field: None,
             message: sentence(message.as_ref()),
             existing: None,
+            branch_exists: false,
         }
     }
 
@@ -109,6 +113,7 @@ impl WorktreeInputError {
             field: None,
             message: punctuated(detail),
             existing: None,
+            branch_exists: false,
         }
     }
 
@@ -127,10 +132,13 @@ impl WorktreeInputError {
                 existing: (!missing).then(|| path.clone()),
                 ..Self::at(WorktreeField::Branch, punctuated(&error.to_string()))
             },
-            ValidationError::InvalidBase(detail) => Self::at(
-                WorktreeField::Base,
-                invalid_value(detail, &draft.base, "base revision"),
-            ),
+            ValidationError::InvalidBase(detail) => Self {
+                branch_exists: detail.ends_with(crate::repository::BASE_OF_EXISTING_BRANCH),
+                ..Self::at(
+                    WorktreeField::Base,
+                    invalid_value(detail, &draft.base, "base revision"),
+                )
+            },
             ValidationError::TrackingRequiresBranch => {
                 Self::at(WorktreeField::Base, "Tracking needs a branch as the base.")
             }
@@ -246,6 +254,9 @@ pub struct WorktreeDialog {
     create_when_answered: bool,
     /// The branches there were when the dialog opened, once they are read.
     refs: Option<Box<WorktreeRefs>>,
+    /// A name that a request found a branch for. Those read here may lack it,
+    /// as only its remote knows it.
+    existing: Option<String>,
     /// The field typed in last.
     edited: Option<WorktreeField>,
     /// The branches it could mean.
@@ -291,6 +302,7 @@ impl WorktreeDialog {
             refs_settled: false,
             create_when_answered: false,
             refs: None,
+            existing: None,
             edited: None,
             suggested: None,
             compared: HashMap::new(),
@@ -428,16 +440,27 @@ impl WorktreeDialog {
             .filter(|branch| branch != typed)
     }
 
-    /// Whether there is a base that the request has no use for, as its branch
-    /// exists already. A pull request's checkout sets its own.
-    fn base_unused(&self) -> bool {
+    /// Whether a request found the branch that is asked for.
+    fn told_existing(&self) -> bool {
+        self.existing.as_deref() == Some(self.draft.requested_branch().trim())
+    }
+
+    /// Whether the branch exists, as far as is known here. A pull request's
+    /// checkout settles that itself.
+    fn names_existing(&self) -> bool {
         self.checkout_notice.is_none()
-            && !self.draft.base.trim().is_empty()
-            && self
-                .refs
-                .as_ref()
-                .and_then(|refs| refs.outcome(self.draft.requested_branch(), ""))
-                .is_some_and(|outcome| !matches!(outcome.start, WorktreeStart::NewBranch { .. }))
+            && (self.told_existing()
+                || self
+                    .refs
+                    .as_ref()
+                    .and_then(|refs| refs.outcome(self.draft.requested_branch(), ""))
+                    .is_some_and(|outcome| outcome.checks_out_existing()))
+    }
+
+    /// Whether there is a base that the request has no use for, as its branch
+    /// exists already.
+    fn base_unused(&self) -> bool {
+        !self.draft.base.trim().is_empty() && self.names_existing()
     }
 
     /// The base to ask for. One without a use stays in the draft for a new
@@ -458,9 +481,45 @@ impl WorktreeDialog {
         {
             return None;
         }
-        self.refs
-            .as_ref()?
-            .outcome(self.draft.requested_branch(), self.requested_base())
+        let branch = self.draft.requested_branch();
+        let read = self
+            .refs
+            .as_ref()
+            .and_then(|refs| refs.outcome(branch, self.requested_base()));
+        if !self.told_existing()
+            || read
+                .as_ref()
+                .is_some_and(WorktreeOutcome::checks_out_existing)
+        {
+            return read;
+        }
+        let branch = crate::repository::worktree_branch_input(branch).ok()?;
+        Some(WorktreeOutcome {
+            start: WorktreeStart::Existing { branch },
+            local_copy: None,
+        })
+    }
+
+    /// Says that `branch`, which was to be checked out, isn't there, so that
+    /// no other commit is taken for it unasked. The branches are read again,
+    /// and the next request makes a new one from the base in the form.
+    fn refuse_missing(&mut self, branch: &str) -> Task<Message> {
+        let base = self.draft.base.trim();
+        let from = if base.is_empty() {
+            String::new()
+        } else {
+            format!(" from {}", base.strip_prefix("refs/heads/").unwrap_or(base))
+        };
+        let error = WorktreeInputError::at(
+            WorktreeField::Branch,
+            format!("{branch} wasn't found any more. Create again to make it a new branch{from}."),
+        );
+        self.existing = None;
+        self.refs = None;
+        self.refs_settled = false;
+        let refs =
+            load_worktree_refs_task(self.id, self.repository.clone(), self.refs_probe.clone());
+        Task::batch([self.show_error(error), refs])
     }
 
     fn can_submit(&self) -> bool {
@@ -971,6 +1030,9 @@ impl Cagents {
         };
         dialog.resolving = None;
         match result {
+            Ok(request) if dialog.names_existing() && !request.checks_out_existing() => {
+                dialog.refuse_missing(request.branch.as_str())
+            }
             Ok(mut request) => {
                 let draft = dialog.draft.clone();
                 let replaces = dialog.replaces;
@@ -982,6 +1044,12 @@ impl Cagents {
                 }
                 let start = self.start_worktree_operation(project_id, request, Some(draft));
                 Task::batch([self.focus_after_dialog(), start])
+            }
+            // The line about the branch says what the refusal would, and the
+            // next Create goes on without the base.
+            Err(error) if error.branch_exists && dialog.checkout_notice.is_none() => {
+                dialog.existing = Some(dialog.draft.requested_branch().trim().to_owned());
+                WorktreeField::Branch.focus()
             }
             Err(error) => dialog.show_error(error),
         }
@@ -1007,7 +1075,7 @@ impl Cagents {
         if self.dialogs.worktree.is_some() {
             return Task::none();
         }
-        let Some((project_id, repository, draft, failure)) =
+        let Some((project_id, repository, draft, failure, existed)) =
             self.worktree_operations.get(&id).and_then(|operation| {
                 operation.reopenable_draft().map(|draft| {
                     (
@@ -1015,6 +1083,7 @@ impl Cagents {
                         operation.repository().map(Path::to_path_buf),
                         draft.clone(),
                         operation.failure().map(WorktreeInputError::recorded),
+                        operation.checks_out_existing(),
                     )
                 })
             })
@@ -1034,6 +1103,7 @@ impl Cagents {
         let focus = self.open_worktree_dialog(project_id, repository, draft, error);
         if let Some(dialog) = &mut self.dialogs.worktree {
             dialog.replaces = Some(id);
+            dialog.existing = existed.then(|| dialog.draft.requested_branch().trim().to_owned());
         }
         if submit {
             Task::batch([focus, self.submit_worktree_dialog()])
@@ -2115,6 +2185,7 @@ mod tests {
             field: None,
             message: long_message(),
             existing: None,
+            branch_exists: false,
         });
         assert_actions_stay_in_reach(
             || super::super::dialog_ui::overlay(app.worktree_dialog_view().unwrap().0, None, 1.0),
@@ -2140,6 +2211,7 @@ mod tests {
             field: None,
             message: long_message(),
             existing: None,
+            branch_exists: false,
         });
         let (_, viewport, content, error) = action_geometry(
             super::super::dialog_ui::overlay(app.worktree_dialog_view().unwrap().0, None, 1.0),
@@ -2565,6 +2637,143 @@ mod tests {
         }));
     }
 
+    /// What Git answers a request in `clone` with.
+    fn resolved(
+        clone: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<CreateWorktreeRequest, crate::repository::RepositoryError> {
+        RepositoryService::system("git").resolve_worktree_request(
+            &WorktreeInput {
+                repository: clone.to_owned(),
+                input: branch.into(),
+                base: base.into(),
+                managed_directory: ".worktrees".into(),
+                destination: String::new(),
+                operation_id: OperationId::new(),
+            },
+            &CancellationToken::new(),
+        )
+    }
+
+    /// A branch deleted since the branches were read isn't made anew from the
+    /// default one: the person is told, and the next request has the base.
+    #[test]
+    fn a_branch_that_went_away_is_not_made_from_another_commit() {
+        use crate::repository::test_fixture::git::git;
+        let (_directory, clone, refs) = clone_with_branches();
+        for (branch, existing) in [
+            ("mine", true),
+            ("theirs", true),
+            ("origin/theirs", true),
+            ("feature/one", false),
+        ] {
+            let request = resolved(&clone, branch, "").unwrap();
+            assert_eq!(request.checks_out_existing(), existing, "{branch}");
+        }
+        let Fixture {
+            mut app,
+            project,
+            _state,
+        } = fixture();
+        dialog_with_base(&mut app, project, &clone, "origin/theirs");
+        branches_read(&mut app, &refs);
+        drop(app.update(Message::WorktreeBranchChanged("mine".into())));
+        drop(app.update(Message::SubmitWorktree));
+        let operation_id = resolution(&app);
+        git(&clone, &["branch", "-q", "-D", "mine"]);
+        let request = resolved(&clone, "mine", dialog(&app).requested_base()).unwrap();
+        drop(app.update(Message::WorktreeInputResolved {
+            project_id: project,
+            operation_id,
+            result: Ok(Box::new(request)),
+        }));
+        assert!(app.worktree_operations.is_empty());
+        let error = dialog(&app).error.clone().unwrap();
+        assert_eq!(error.field, Some(WorktreeField::Branch));
+        assert_eq!(
+            error.message,
+            "mine wasn't found any more. Create again to make it a new branch from origin/theirs."
+        );
+
+        // The next Create waits for the branches there are now.
+        drop(app.update(Message::SubmitWorktree));
+        assert!(dialog(&app).create_when_answered);
+        let refs = RepositoryService::system("git")
+            .worktree_refs(&clone, &CancellationToken::new())
+            .unwrap();
+        branches_read(&mut app, &refs);
+        assert!(dialog(&app).resolving.is_some());
+        assert_eq!(dialog(&app).requested_base(), "origin/theirs");
+    }
+
+    /// A branch only its remote knows is found by the request, and the dialog
+    /// goes by that afterwards.
+    #[test]
+    fn a_branch_the_request_found_is_said_to_exist() {
+        use crate::repository::test_fixture::git::git;
+        let (directory, clone, refs) = clone_with_branches();
+        git(&directory.path().join("origin"), &["branch", "fresh"]);
+        let Fixture {
+            mut app,
+            project,
+            _state,
+        } = fixture();
+        dialog_with_base(&mut app, project, &clone, "main");
+        branches_read(&mut app, &refs);
+        drop(app.update(Message::WorktreeBranchChanged("fresh".into())));
+        assert!(!dialog(&app).base_unused());
+        drop(app.update(Message::SubmitWorktree));
+        let operation_id = resolution(&app);
+        let refusal = resolved(&clone, "fresh", dialog(&app).requested_base()).unwrap_err();
+        let refusal = WorktreeInputError::from_resolution(&refusal.into(), &dialog(&app).draft);
+        drop(app.update(Message::WorktreeInputResolved {
+            project_id: project,
+            operation_id,
+            result: Err(refusal),
+        }));
+        let existing = Some(WorktreeStart::Existing {
+            branch: "fresh".into(),
+        });
+        let start = |app: &Cagents| dialog(app).outcome().map(|outcome| outcome.start);
+        assert_eq!(dialog(&app).error, None);
+        assert!(dialog(&app).base_unused());
+        assert_eq!(start(&app), existing);
+        drop(app.update(Message::UseWorktreeBase(String::new())));
+        assert_eq!(start(&app), existing);
+        drop(app.update(Message::WorktreeBranchChanged("feature/one".into())));
+        assert_ne!(start(&app), existing);
+    }
+
+    /// A creation that failed had said that its base isn't used, so trying it
+    /// again needs no second press.
+    #[test]
+    fn a_retry_with_an_unused_base_goes_ahead() {
+        let Fixture {
+            mut app, project, ..
+        } = fixture();
+        let _ = app.update(Message::CancelDialog);
+        let id = OperationId::new();
+        let request = request(id);
+        let _ = app.start_worktree_operation(
+            project,
+            CreateWorktreeRequest {
+                base: crate::repository::BaseRevision::LocalBranch(request.branch.clone()),
+                ..request
+            },
+            Some(WorktreeDraft {
+                base: "main".into(),
+                ..WorktreeDraft::branch("feature/one")
+            }),
+        );
+        not_created(&mut app, id, "network");
+
+        let _ = app.update(Message::Sidebar(SidebarAction::RetryWorktreeOperation(id)));
+        assert!(dialog(&app).resolving.is_some());
+        assert_eq!(dialog(&app).requested_base(), "");
+        assert_eq!(dialog(&app).draft.base, "main");
+    }
+
     #[test]
     fn an_existing_branch_is_checked_out_whatever_the_base_says() {
         let (_directory, clone, refs) = clone_with_branches();
@@ -2575,19 +2784,7 @@ mod tests {
         } = fixture();
         dialog_with_base(&mut app, project, &clone, "refs/heads/main");
         branches_read(&mut app, &refs);
-        let resolve = |base: &str, branch: &str| {
-            RepositoryService::system("git").resolve_worktree_request(
-                &WorktreeInput {
-                    repository: clone.clone(),
-                    input: branch.into(),
-                    base: base.into(),
-                    managed_directory: ".worktrees".into(),
-                    destination: String::new(),
-                    operation_id: OperationId::new(),
-                },
-                &CancellationToken::new(),
-            )
-        };
+        let resolve = |base: &str, branch: &str| resolved(&clone, branch, base);
         for (branch, start) in [
             (
                 "mine",

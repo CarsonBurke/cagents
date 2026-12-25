@@ -3431,7 +3431,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let existing = local.is_some() || selected_remote.is_some();
         if existing && !input.base.trim().is_empty() {
             return Err(ValidationError::InvalidBase(format!(
-                "{} already exists, and Base branch is only for a new branch; clear Base branch or enter a new name",
+                "{}{BASE_OF_EXISTING_BRANCH}",
                 branch.as_str()
             ))
             .into());
