@@ -16,7 +16,7 @@ pub(super) struct State {
     /// The hand-overs of the keyboard to the pane last given it, which end if
     /// another pane is given it; see [`Cagents::hand_over_to_pane`].
     hand_overs: HandOvers,
-    /// Whether a surface, such as an account popover or the image dialog,
+    /// Whether a surface, such as an account popover or a dialog,
     /// has just answered an Escape on its own, so the key reaching the
     /// window after is spent rather than answered a second time.
     pub(super) escape_answered: bool,
@@ -46,6 +46,9 @@ pub(super) struct State {
     /// The pane in front when the palette or a rename opened over the window;
     /// see [`Cagents::leave_window_overlay`].
     overlay_pane: Option<CardId>,
+    /// The pane whose tab had the keyboard then only because it waited there;
+    /// see [`Landing`].
+    overlay_landing: Option<CardId>,
     /// Where the keyboard goes back to once the dialogs have closed, if the
     /// control that had it went as they opened: the opener of the menu an
     /// item of which asked for the dialog, or what the palette opened over.
@@ -58,6 +61,9 @@ pub(super) struct State {
     pub(super) arriving: Option<(CardId, Unasked)>,
     /// See [`Landing`].
     landing: Option<Landing>,
+    /// The pane whose tab the last key found the keyboard waiting on, if that
+    /// key went elsewhere and ended the wait.
+    left_landing: Option<CardId>,
     /// How many landings there have been, which tells one from the next.
     landings: u64,
     /// The pane in front that this window has moved away or is closing, until
@@ -755,6 +761,7 @@ impl Cagents {
         event: &keyboard::Event,
         captured: bool,
     ) -> Option<(Task<Message>, Projection)> {
+        self.input_focus.left_landing = None;
         let front = self.workspace.focused();
         if !self.typing_waits(front) || self.panes_covered() {
             return None;
@@ -769,6 +776,7 @@ impl Cagents {
             }
             (_, LandingKey::Leaves) => {
                 self.input_focus.landing = None;
+                self.input_focus.left_landing = front;
                 None
             }
             (_, LandingKey::Aside) => None,
@@ -1194,6 +1202,7 @@ impl Cagents {
     /// noting where [`Self::leave_window_overlay`] returns it to.
     pub(super) fn enter_window_overlay(&mut self, field: widget::Id) -> Task<Message> {
         self.input_focus.overlay_pane = self.workspace.focused();
+        self.input_focus.overlay_landing = self.input_focus.left_landing.take();
         crate::ui_controls::focus_from(field)
     }
 
@@ -1207,13 +1216,20 @@ impl Cagents {
 
     /// Gives the keyboard back once the palette or a rename has closed: to the
     /// control it was on, or else to the focused pane, or to the toolbar with
-    /// no pane open. A command that went to another pane takes it there, and a
-    /// click that closed the palette leaves it with the pane, where a reader
-    /// on the pointer types.
+    /// no pane open. A tab it only waited on gives it to the pane. A command
+    /// that went to another pane takes it there, and a click that closed the
+    /// palette leaves it with the pane, where a reader on the pointer types.
     pub(super) fn leave_window_overlay(&mut self) -> Task<Message> {
         let pane = self.workspace.focused();
-        let left = crate::ui_controls::take_left().filter(|_| {
-            pane == self.input_focus.overlay_pane && !crate::interaction::pointer_pressed_last()
+        let waited = self
+            .input_focus
+            .overlay_landing
+            .take()
+            .map(|card| self.card_header_widget_id(card));
+        let left = crate::ui_controls::take_left().filter(|control| {
+            pane == self.input_focus.overlay_pane
+                && !crate::interaction::pointer_pressed_last()
+                && waited.as_ref() != Some(control)
         });
         if self.modal_is_open() {
             // The dialog the palette's command opened has the keyboard now.
@@ -1539,24 +1555,11 @@ impl Cagents {
         if let Some(task) = self.window_overlay_type_ahead(&event) {
             return (task, Projection::Full);
         }
-        if let Some(task) = self.automation_approval_key(&event, captured) {
-            return (task, Projection::Full);
-        }
-        #[cfg(target_os = "linux")]
-        if is_escape_press(&event) && self.browser_import_on_top() {
-            return (
-                self.update_browser_import(self.browser_import.escape_action()),
-                Projection::Full,
-            );
-        }
-        if let Some(task) = self.session_recovery_key_event(&event, captured) {
-            return (task, Projection::Full);
-        }
-        if let Some(task) = self.daemon_health_key_event(&event, captured) {
-            return (task, Projection::Full);
-        }
         if let keyboard::Event::ModifiersChanged(modifiers) = &event {
             self.keyboard_modifiers = *modifiers;
+        }
+        if let Some(answer) = self.dialog_key_event(&event, captured) {
+            return answer;
         }
         if let Some(answer) = self.landing_key_event(&event, captured) {
             return answer;
@@ -1584,13 +1587,6 @@ impl Cagents {
             && self.dictation_key_released(*physical_key)
         {
             return (Task::none(), Projection::Full);
-        }
-        // The viewer dialog, a modal, takes every key. Its own Escape and an
-        // open context menu's are answered in `Gallery::dialog_view`.
-        if self.chat_ui.image_dialog.is_some() {
-            return self
-                .image_key(chat_ui::images::ViewerHost::Dialog, &event)
-                .unwrap_or((Task::none(), Projection::Unchanged));
         }
         if !captured
             && !self.workspace_inputs_blocked()
@@ -1650,8 +1646,14 @@ impl Cagents {
                 Projection::Full,
             );
         }
-        // Modal key capture must not swallow the modifier release
-        // that commits an already active navigation cycle.
+        // A dialog had its say in `dialog_key_event`, and its own controls
+        // have seen the key: nothing it covers acts on one, be that the
+        // palette, a rename or the pane. The releases above go on, as what
+        // they end began before the dialog opened.
+        if self.modal_is_open() {
+            self.close_account_popups();
+            return (Task::none(), Projection::Unchanged);
+        }
         if let Some(answer) =
             self.palette_key_event_captured(&event, captured && !palette_field_entered)
         {
@@ -1694,25 +1696,6 @@ impl Cagents {
             return (self.dispatch(dismiss), Projection::Full);
         }
         if let Some(task) = self.account_key_event(&event) {
-            return (task, Projection::Full);
-        }
-        // A widget that consumed Escape has already answered it - a
-        // focused terminal clearing its selection, for one. Running the
-        // chain anyway would close the inspector behind it in the same
-        // keystroke. Global shortcuts below are deliberately exempt:
-        // `WorkspaceSurface` captures those chords itself, before any
-        // child sees them, and relies on this message to act on them.
-        // Modal dismissal follows `ModalLayer::ALL` mount precedence via
-        // `dismiss_top_modal_on_escape` so what is painted on top is always
-        // what answers Escape.
-        if is_escape_press(&event)
-            && let Some(answer) = self.dismiss_top_modal_on_escape(captured)
-        {
-            return answer;
-        }
-        if self.form_dialog_on_top()
-            && let Some(task) = self.resume_key_event(&event)
-        {
             return (task, Projection::Full);
         }
         // The pickers answer Escape on their own surfaces, back where they
@@ -1825,17 +1808,16 @@ impl Cagents {
             if let Some(dismiss) = self.pane_escape() {
                 return (self.dispatch(dismiss), Projection::Full);
             }
-            if let Some(task) = self.return_to_review_row() {
+            // Only from the pane itself: on a control of the toolbar or the
+            // sidebar the key isn't about what the pane shows.
+            if !self.input_focus.input_trace.escaped_outside_panes()
+                && let Some(task) = self
+                    .return_to_review_row()
+                    .or_else(|| self.return_to_file_row())
+                    .or_else(|| self.return_to_file_search())
+            {
                 return (task, Projection::Full);
             }
-            if let Some(task) = self.return_to_file_search() {
-                return (task, Projection::Full);
-            }
-        }
-        if let Some(backwards) = is_tab_press(&event)
-            && self.dialogs.dirty_repository_close.is_some()
-        {
-            return (self.cycle_dirty_close_focus(backwards), Projection::Full);
         }
         // A chord typed at a dialog is not the workspace's to act on:
         // the close chord must not close the card behind the dialog.
@@ -1979,14 +1961,7 @@ impl Cagents {
                     keyboard::Event::KeyPressed { physical_key, .. } => Some(physical_key),
                     _ => None,
                 };
-                let task = if self.dialogs.pull_request.is_some() {
-                    self.pull_request_dictation_toggle(held)
-                } else if self.workspace_inputs_blocked() {
-                    Task::none()
-                } else {
-                    self.dictate_focused(held)
-                };
-                (task, Projection::Full)
+                (self.dictate_focused(held), Projection::Full)
             }
             Some(
                 command @ (workspace_widget::GlobalShortcut::CommandPalette
@@ -2013,6 +1988,9 @@ impl Cagents {
                 }) =>
             {
                 (Task::none(), Projection::Unchanged)
+            }
+            Some(workspace_widget::GlobalShortcut::ToggleInspector) => {
+                (self.toggle_inspector_by_key(keyboard), Projection::Full)
             }
             Some(command) => {
                 let modifiers = match event {
@@ -2179,6 +2157,10 @@ impl Cagents {
             {
                 repository_widget::find_focus_id(card)
             }
+            Some(CardRuntime::PullRequests(pane)) if pane.review.selected().is_some() => pane
+                .runtime
+                .diff_focus_target(card)
+                .unwrap_or_else(|| self.card_header_widget_id(card)),
             // A page that waits on a dialog takes no typing, and its dialog
             // the keys that answer it. A PDF shown in its place scrolls.
             #[cfg(target_os = "linux")]

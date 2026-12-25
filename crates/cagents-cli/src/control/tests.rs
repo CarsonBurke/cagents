@@ -260,13 +260,51 @@ fn upgrade_is_never_handed_to_an_older_owner_cli() {
         "--interrupt"
     ]));
     assert!(routed(&["cagents", "daemon", "prepare-upgrade", "--yes"]));
-    assert!(routed(&["cagents", "daemon", "abandon-upgrade", "--yes"]));
+    // An older one would neither look for running agents nor know the option.
+    for options in [&[][..], &[cagents::upgrade::IGNORE_RUNNING_AGENTS]] {
+        let abandon = [
+            &["cagents", "daemon", "abandon-upgrade", "--yes"][..],
+            options,
+        ]
+        .concat();
+        assert!(!routed(&abandon));
+    }
+    assert!(!routed(&[
+        "cagents",
+        "daemon",
+        "settle-interrupted-update",
+        "--prefix",
+        "/installation",
+    ]));
     assert!(routed(&["cagents", "daemon", "start"]));
     // The installer asks the replacement it names, never a staged owner.
     assert!(!routed(&["cagents", "daemon", "store-schema"]));
     // A device's staged build is asked before it is the selected one.
     assert!(!routed(&["cagents", "daemon", "latest-update"]));
     assert!(!routed(&["cagents", "daemon", "downgrade-store", "22"]));
+}
+
+/// A script from before the check passes `--yes` alone.
+#[test]
+fn only_the_named_option_answers_for_agents_still_running() {
+    use clap::Parser;
+    let ignores = |options: &[&str]| {
+        let argv = ["cagents", "daemon", "abandon-upgrade"]
+            .into_iter()
+            .chain(options.iter().copied());
+        match super::Cli::try_parse_from(argv).unwrap().command {
+            super::TopCommand::Daemon {
+                command:
+                    super::DaemonCommand::AbandonUpgrade {
+                        yes: true,
+                        ignore_running_agents,
+                    },
+            } => ignore_running_agents,
+            _ => panic!("another command"),
+        }
+    };
+    assert!(!ignores(&["--yes"]));
+    assert!(ignores(&["--yes", cagents::upgrade::IGNORE_RUNNING_AGENTS]));
 }
 
 #[test]
@@ -1097,6 +1135,186 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
     assert!(cagents::artifact::store::record(&directory, page.id).is_err());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cagents_terminal_starts_no_window_but_a_window_there_still_opens_others() {
+    use cagents::terminal_ipc::capabilities::{Capabilities, Capability};
+    use std::{
+        io::{BufRead as _, BufReader},
+        os::unix::{fs::PermissionsExt as _, net::UnixListener},
+    };
+    const CHILD: &str = "CAGENTS_TEST_WINDOW_FROM_TERMINAL";
+    let name = thread::current().name().unwrap().to_owned();
+    let Some(caller) = std::env::var_os(CHILD) else {
+        for caller in ["typed", "app", "menu"] {
+            let directory = tempfile::Builder::new().prefix("wt-").tempdir().unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .env_clear()
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .current_dir(directory.path())
+                .env(CHILD, caller)
+                .env("PATH", "/usr/bin:/bin")
+                .env(
+                    cagents::agent_execution::AUTHORITY_ENV,
+                    "inert-fixture-role",
+                )
+                .stdin(Stdio::null());
+            for (variable, leaf) in [
+                ("HOME", "home"),
+                ("XDG_RUNTIME_DIR", "runtime"),
+                ("XDG_CONFIG_HOME", "config"),
+                ("XDG_DATA_HOME", "data"),
+                ("XDG_CACHE_HOME", "cache"),
+            ] {
+                let path = directory.path().join(leaf);
+                std::fs::create_dir(&path).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+                command.env(variable, path);
+            }
+            if caller == "app" {
+                command.env(instance::UI_LAUNCH_FROM_APP_ENV, "1");
+            }
+            let told = directory.path().join("home/told");
+            if caller == "menu" {
+                command.env("DISPLAY", "fixture").env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", directory.path().display()),
+                );
+            }
+            let output = command.output().unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert!(stdout.contains("1 passed; 0 failed; 0 ignored;"));
+            let errors = stderr
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect::<Vec<_>>();
+            if caller == "menu" {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !told.exists() {
+                    assert!(Instant::now() < deadline, "nothing was shown: {stderr}");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let told = std::fs::read_to_string(told).unwrap();
+                assert!(told.contains("restart it outside cagents"), "{told}");
+                continue;
+            }
+            if caller == "app" {
+                // Nothing refused it: this build has no window program to start.
+                assert_eq!(errors.len(), 1, "{stderr}");
+                assert_eq!(errors[0]["error"]["kind"], "launch", "{}", errors[0]);
+                continue;
+            }
+            assert_eq!(errors.len(), 4, "{stderr}");
+            for error in &errors {
+                assert_eq!(error["error"]["kind"], "permission_denied", "{error}");
+                let message = error["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.contains("a system terminal outside cagents."),
+                    "{message}"
+                );
+            }
+        }
+        return;
+    };
+    let run = |arguments: &[&str]| {
+        run_from_with_staged_lookup(
+            ["cagents", "--json"].iter().chain(arguments).copied(),
+            |_, _| Ok(None),
+        )
+    };
+    if caller == "app" {
+        assert_eq!(run(&["ui", "--new-window"]), ExitCode::FAILURE);
+        return;
+    }
+    if caller == "menu" {
+        // Written here, where no parallel test can hold it open while it runs.
+        std::fs::write(
+            "zenity",
+            "#!/bin/sh\nfor text; do :; done\nprintf %s \"$text\" >\"$HOME/part\"\nmv \"$HOME/part\" \"$HOME/told\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions("zenity", std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            run_from_with_staged_lookup(["cagents", "ui"], |_, _| Ok(None)),
+            ExitCode::FAILURE
+        );
+        return;
+    }
+
+    // A daemon that knows this process as the person's own shell.
+    let paths = cagents::daemon::RuntimePaths::discover().unwrap();
+    std::fs::create_dir(&paths.directory).unwrap();
+    std::fs::set_permissions(&paths.directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let lease = std::fs::File::create(&paths.lock).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let daemon = UnixListener::bind(&paths.socket).unwrap();
+    thread::spawn(move || {
+        while let Ok((mut stream, _)) = daemon.accept() {
+            let hello: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+            let peer = proof("fixture-host", "fixture-boot", "fixture-incarnation");
+            let welcome = connected_envelope(hello.request_id, peer.clone(), peer);
+            write_frame(
+                &mut stream,
+                &Capabilities::only(Capability::PersonStanding).with_frame(welcome),
+            )
+            .unwrap();
+        }
+    });
+    assert!(caller_is_person_in_shell());
+
+    for arguments in [
+        &["ui"][..],
+        &["ui", "--new-window"],
+        &["ui", "--window", "work"],
+        &["restart-windows", "--instance", "missing-instance"],
+    ] {
+        assert_eq!(run(arguments), ExitCode::FAILURE, "{arguments:?}");
+    }
+
+    let window = UnixListener::bind(paths.directory.with_file_name(
+        if cagents::instance::IS_DEVELOPMENT {
+            "cagents-development-ui.activate"
+        } else {
+            "cagents-ui.activate"
+        },
+    ))
+    .unwrap();
+    let raised = thread::spawn(move || {
+        let (mut stream, _) = window.accept().unwrap();
+        let mut request = String::new();
+        BufReader::new(&stream).read_line(&mut request).unwrap();
+        stream.write_all(b"ok\n").unwrap();
+        request
+    });
+    assert_eq!(run(&["ui"]), ExitCode::SUCCESS);
+    assert_eq!(raised.join().unwrap(), "activate\n");
+
+    // A window that switches device says so, and gets as far as starting the
+    // window program, which this build doesn't have.
+    let refusal = |from_window| {
+        launch_ui(false, Some("work"), None, from_window)
+            .err()
+            .map(|error| error.kind)
+    };
+    assert_eq!(refusal(true), Some("launch"));
+    let devices = cagents::device::configuration_path().unwrap();
+    std::fs::create_dir_all(devices.parent().unwrap()).unwrap();
+    std::fs::write(
+        devices,
+        br#"{"devices":[{"name":"fixture-remote","host":"window-fixture.invalid","executable":"cagents"}]}"#,
+    )
+    .unwrap();
+    cagents::device::select(Some("fixture-remote")).unwrap();
+    assert_eq!(refusal(true), Some("launch"));
+    assert_eq!(refusal(false), Some("permission_denied"));
+}
+
 #[test]
 fn readable_channel_list_has_headers_and_a_plain_empty_state() {
     assert_eq!(channel_list_human(&[], 120), "No channels");
@@ -1659,6 +1877,24 @@ fn channel_spawn_opens_the_project_then_creates_the_channel_it_minted() {
     );
 }
 
+/// Answers the reads a close makes of what runs in the channels it takes.
+fn answer_nothing_running(stream: &mut UnixStream, envelope_proof: &HostSessionProof) {
+    for _ in 0..3 {
+        let request: ClientEnvelope = read_frame(stream).unwrap().unwrap();
+        let response = closing::tests::nothing_running(&request.request);
+        write_frame(
+            stream,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(request.request_id),
+                proof: envelope_proof.clone(),
+                message: ServerMessage::Response { response },
+            },
+        )
+        .unwrap();
+    }
+}
+
 fn model_envelope(
     request_id: u64,
     envelope_proof: HostSessionProof,
@@ -2055,9 +2291,10 @@ fn project_close_refuses_to_take_channels_with_it_unconfirmed() {
         assert_eq!(read.request, ClientRequest::ReadWorkspaceModel);
         write_frame(
             &mut server_stream,
-            &model_envelope(read.request_id, peer_proof, served),
+            &model_envelope(read.request_id, peer_proof.clone(), served),
         )
         .unwrap();
+        answer_nothing_running(&mut server_stream, &peer_proof);
         // Nothing else may arrive: the client drops the connection without
         // ever sending an edit.
         read_frame::<ClientEnvelope>(&mut server_stream).unwrap()
@@ -2113,6 +2350,7 @@ fn a_confirmed_project_close_reports_the_channels_it_took() {
             &model_envelope(read.request_id, peer_proof.clone(), served),
         )
         .unwrap();
+        answer_nothing_running(&mut server_stream, &peer_proof);
         let edit: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
         assert_eq!(
             edit.request,
@@ -2236,6 +2474,7 @@ fn a_channel_created_during_project_close_is_never_taken_unreported() {
                 &model_envelope(read.request_id, peer_proof.clone(), raced),
             )
             .unwrap();
+            answer_nothing_running(&mut server_stream, &peer_proof);
             if confirmed {
                 let edit: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
                 assert_eq!(
@@ -2730,6 +2969,19 @@ fn launch_recipe_fields_identify_a_serialized_recipe() {
     assert_eq!(fields, expected.iter().collect::<Vec<_>>());
 }
 
+/// The JSON of the definition the help of `cagents COMMAND` shows.
+pub(super) fn definition_in_help(command: &[&str]) -> String {
+    use clap::Parser;
+    let arguments = ["cagents"].iter().chain(command).chain(&["--help"]);
+    let Err(help) = Cli::try_parse_from(arguments) else {
+        panic!("--help prints the help");
+    };
+    let help = help.to_string();
+    let (_, from) = help.split_once("\n{\n").expect("a definition");
+    let (fields, _) = from.split_once("\n}\n").expect("its end");
+    format!("{{\n{fields}\n}}")
+}
+
 #[test]
 fn a_definition_takes_the_names_listings_print() {
     use cagents::automations::{Definition, builtin};
@@ -2748,7 +3000,7 @@ fn a_definition_takes_the_names_listings_print() {
     written["agent"]["provider"] = json!("codex");
     written["agent"]["surface"] = json!("chat");
     let read = |written: &Value| {
-        super::parse_definition::<Definition>(&serde_json::to_vec(written).unwrap())
+        super::parse_definition::<Definition>(&serde_json::to_vec(written).unwrap(), |_| {})
     };
     assert_eq!(read(&written).unwrap(), saved);
     for name in ["agy", "antigravity", "Antigravity"] {
@@ -2830,7 +3082,7 @@ fn a_channel_verb_resolves_every_channel_it_names() {
     assert!(channel_command_names_one(&close));
     assert!(matches!(
         close.resolved_with_model(Some(&model)).unwrap(),
-        ResolvedChannel::Close { channel_id } if channel_id == one
+        ResolvedChannel::Close { channel_id, .. } if channel_id == one
     ));
     assert!(!channel_command_names_one(&parse(&[
         "close",
@@ -2853,4 +3105,79 @@ fn a_channel_verb_resolves_every_channel_it_names() {
             to: cagents::workspace_model::PaneDestination::Channel(channel),
         } if channel == two
     ));
+}
+
+#[test]
+fn terminal_write_types_its_text_and_presses_enter_where_asked() {
+    use clap::Parser as _;
+    let typed = |argv: &[&str]| {
+        let id = cagents::model::TerminalId::new().to_string();
+        let argv = ["cagents", "terminal", "write", &id]
+            .into_iter()
+            .chain(argv.iter().copied());
+        let super::TopCommand::Terminal {
+            command:
+                super::TerminalCommand::Write {
+                    text, file, enter, ..
+                },
+        } = super::Cli::try_parse_from(argv).unwrap().command
+        else {
+            panic!("terminal write");
+        };
+        String::from_utf8(super::terminal_input(text, file, enter).unwrap()).unwrap()
+    };
+    assert_eq!(typed(&["npm test"]), "npm test");
+    assert_eq!(typed(&["npm test", "--enter"]), "npm test\r");
+    assert_eq!(typed(&["--enter", "-y"]), "-y\r");
+    assert_eq!(typed(&["--enter"]), "\r");
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "one\ntwo\n").unwrap();
+    let path = file.path().to_str().unwrap();
+    assert_eq!(typed(&["--file", path]), "one\ntwo\n");
+    assert_eq!(typed(&["--file", path, "--enter"]), "one\ntwo\r");
+    std::fs::write(file.path(), "one\r\n").unwrap();
+    assert_eq!(typed(&["--file", path, "--enter"]), "one\r");
+
+    let id = cagents::model::TerminalId::new().to_string();
+    assert!(super::Cli::try_parse_from(["cagents", "terminal", "write", &id]).is_err());
+}
+
+#[test]
+fn opening_cagents_waits_for_a_closed_window_as_long_as_the_person_knows_why() {
+    use std::cell::Cell;
+    let long_ago = || PredecessorWait {
+        since: Instant::now() - UI_PREDECESSOR_EXIT_TIMEOUT,
+        told: None,
+    };
+    let polls = |count: u32| {
+        let left = Cell::new(count);
+        move || left.replace(left.get().saturating_sub(1)) > 0
+    };
+
+    // Someone who sees why waits past the usual exit, and is told once.
+    let told = Cell::new(0);
+    let mut wait = long_ago();
+    let exit = wait.wait(
+        || Ok(false),
+        polls(2),
+        || {
+            told.set(told.get() + 1);
+            true
+        },
+    );
+    assert_eq!(exit.unwrap(), PredecessorExit::Released);
+    assert_eq!(told.get(), 1);
+    // A start then refused with nothing left to wait for is not repeated.
+    let exit = wait.wait(|| Ok(false), polls(0), || panic!("told of no wait"));
+    assert_eq!(exit.unwrap(), PredecessorExit::TimedOut);
+
+    // A program, which sees nothing, gets its answer after the usual exit.
+    let exit = long_ago().wait(|| Ok(false), || true, || false);
+    assert_eq!(exit.unwrap(), PredecessorExit::TimedOut);
+
+    // A quick exit needs no word, and a window opened meanwhile is raised.
+    let exit = PredecessorWait::new().wait(|| Ok(false), polls(0), || panic!("told at once"));
+    assert_eq!(exit.unwrap(), PredecessorExit::Released);
+    let exit = PredecessorWait::new().wait(|| Ok(true), || true, || panic!("told at once"));
+    assert_eq!(exit.unwrap(), PredecessorExit::Raised);
 }

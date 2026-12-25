@@ -502,6 +502,27 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
         Some("Finish saving or resolve your editor changes.")
     );
     assert_eq!(app.notices.recent().count(), 0);
+    // A screen reader hears the heading once, and what holds the switch as
+    // that changes.
+    let (heading, held) = app.device_switch_said();
+    assert!(
+        heading
+            .as_deref()
+            .is_some_and(|heading| heading.ends_with(" is open in another window"))
+    );
+    assert_eq!(
+        held.as_deref(),
+        Some("Finish saving or resolve your editor changes.")
+    );
+    app.device_ui.busy = true;
+    assert_eq!(
+        app.device_switch_said(),
+        (
+            heading,
+            Some("Wait for the device operation to finish.".to_owned())
+        )
+    );
+    app.device_ui.busy = false;
 
     // Selecting the same device again consults the retained switch, and says
     // why it can't finish.
@@ -550,6 +571,271 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
     assert!(app.core.main_window_id().is_none());
 }
 
+/// What a switch, or opening a device's window, was refused for now.
+fn switch_refusal(app: &Cagents) -> Option<&str> {
+    app.notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(NoticeKey::DeviceSwitch))
+        .map(|entry| entry.notice.message.as_str())
+}
+
+/// Each refusal is shown in Notices, and goes once what it names is over.
+#[test]
+fn a_refused_switch_says_why_until_that_is_over() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.device_ui.devices = vec!["fixture-device".into(), "other-device".into()];
+    let look = |app: &mut Cagents| drop(app.update(Message::Device(Action::Menu(false))));
+
+    app.device_ui.busy = true;
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert_eq!(
+        switch_refusal(&app),
+        Some("Wait for the current device operation to finish, then try again.")
+    );
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+    look(&mut app);
+    assert!(switch_refusal(&app).is_some(), "it is still under way");
+    app.device_ui.busy = false;
+    look(&mut app);
+    assert_eq!(switch_refusal(&app), None);
+
+    let (_, opened) = OpenedSwitch::target(
+        "fixture-device",
+        WindowOrigin {
+            name: "primary".into(),
+            takes_place: true,
+        },
+    );
+    app.device_ui.ready_switch = Some(opened);
+    drop(app.update(Message::Device(Action::Device(1))));
+    assert_eq!(
+        switch_refusal(&app),
+        Some("Finish switching or keep both windows before choosing another device.")
+    );
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+    drop(app.update(Message::Device(Action::KeepBothWindows)));
+    assert_eq!(switch_refusal(&app), None);
+
+    drop(app.update(Message::Device(Action::DeviceOpened {
+        device: "fixture-device".into(),
+        result: Err(OpenFailure::Other("Couldn't reach fixture-device.".into())),
+        replace: true,
+        source_token: None,
+    })));
+    look(&mut app);
+    assert_eq!(switch_refusal(&app), Some("Couldn't reach fixture-device."));
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(app.device_ui.busy(), "it tries again");
+    assert_eq!(switch_refusal(&app), None);
+}
+
+/// The window a switch opened hears that the first one is still open until the
+/// person decides, whichever comes first: their choice or its answer.
+#[test]
+fn keeping_both_windows_ends_the_report_that_one_waits() {
+    use std::io::Read as _;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let (_, opened) = OpenedSwitch::target(
+        "fixture-device",
+        WindowOrigin {
+            name: "primary".into(),
+            takes_place: true,
+        },
+    );
+    let slot = opened.slot.clone();
+    let waits = "Finish saving or resolve your editor changes.";
+    let report = |app: &mut Cagents| {
+        let (kept, mut heard) = std::os::unix::net::UnixStream::pair().unwrap();
+        heard.set_nonblocking(true).unwrap();
+        drop(app.update(Message::Device(Action::HeldWindowReported {
+            slot: slot.clone(),
+            report: Some(std::sync::Arc::new(crate::instance::HeldWindowReport::new(
+                kept,
+            ))),
+        })));
+        move || matches!(heard.read(&mut [0; 1]), Ok(0))
+    };
+    assert_eq!(app.held_window(waits), None, "nothing was opened");
+    app.device_ui.ready_switch = Some(opened);
+    let (told, held) = app.held_window(waits).expect("it says so");
+    assert_eq!(told, slot);
+    assert_ne!(
+        told, held.slot,
+        "it names this window, not the one it tells"
+    );
+    assert_eq!(
+        held,
+        crate::instance::HeldWindow {
+            slot: crate::instance::window_slot().to_owned(),
+            device: None,
+            reason: waits.into(),
+        }
+    );
+    let mut ended = report(&mut app);
+    assert!(!ended(), "it still waits");
+    assert_eq!(app.held_window(waits), None, "it is said once");
+    drop(app.update(Message::Device(Action::KeepBothWindows)));
+    assert!(ended());
+
+    let mut ended = report(&mut app);
+    assert!(ended(), "it was settled before the answer came");
+}
+
+/// The window switched to says which one is still open, why, and how to get to
+/// it, until that one closes or is kept.
+#[test]
+fn a_window_left_open_by_a_switch_is_named_until_it_lets_go() {
+    use crate::instance::{HeldWindow, HeldWindowNotice};
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let held = |device: Option<&str>| {
+        let (connection, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        HeldWindowNotice::new(
+            HeldWindow {
+                slot: "first".into(),
+                device: device.map(Into::into),
+                reason: "Finish saving or resolve your editor changes.".into(),
+            },
+            connection,
+        )
+    };
+    let said = |app: &Cagents| {
+        let entry = app
+            .notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::WindowStillOpen("first".into())))?;
+        let [show] = &app.entry_actions(entry)[..] else {
+            panic!("it offers one way there");
+        };
+        assert_eq!(show.label, "Show it");
+        assert!(matches!(
+            &show.message,
+            Message::Device(Action::ShowWindow(slot)) if slot == "first"
+        ));
+        Some(entry.notice.message.clone())
+    };
+    let earlier = held(None);
+    drop(app.update(Message::Device(Action::WindowHeld(earlier.clone()))));
+    assert_eq!(
+        said(&app).as_deref(),
+        Some(
+            "Your window on this computer is still open: Finish saving or resolve your editor changes."
+        )
+    );
+    let last = held(Some("fixture-device"));
+    drop(app.update(Message::Device(Action::WindowHeld(last.clone()))));
+    drop(app.update(Message::Device(Action::WindowReleased(earlier))));
+    assert_eq!(
+        said(&app).as_deref(),
+        Some(
+            "Your window on fixture-device is still open: Finish saving or resolve your editor changes."
+        ),
+        "what the window said since still holds"
+    );
+    drop(app.update(Message::Device(Action::WindowReleased(last.clone()))));
+    assert_eq!(said(&app), None);
+
+    // Showing one that has closed meanwhile finds that out.
+    drop(app.update(Message::Device(Action::WindowHeld(last))));
+    let shown = |result| {
+        Message::Device(Action::WindowShown {
+            slot: "first".into(),
+            result,
+        })
+    };
+    drop(app.update(shown(Ok(true))));
+    assert!(said(&app).is_some());
+    drop(app.update(shown(Ok(false))));
+    assert_eq!(said(&app), None);
+}
+
+/// Changes that a switch would lose hold it as other unfinished work does, so
+/// the window that opened hears of them, whether they are found when the device
+/// connects or when the person finishes the switch.
+#[tokio::test]
+async fn a_switch_held_by_lost_changes_is_reported_to_the_opened_window() {
+    use iced::futures::StreamExt as _;
+
+    for finishing in [false, true] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (publisher, _requests) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = publisher;
+        app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        assert!(
+            app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+                id: crate::model::ChannelId::new(),
+                title: "Lexer".into(),
+            })
+        );
+
+        let (opened, slot) = OpenedSwitch::fixture("fixture-device");
+        let action = if finishing {
+            app.device_ui.ready_switch = Some(opened);
+            Action::SwitchDestinationChecked {
+                slot: slot.clone(),
+                result: Ok(true),
+                source_token: None,
+            }
+        } else {
+            Action::DeviceOpened {
+                device: "fixture-device".into(),
+                result: Ok(Some(opened)),
+                replace: true,
+                source_token: None,
+            }
+        };
+        let task = app.update(Message::Device(action));
+        assert!(app.window_exit.exit.is_none());
+        assert!(app.device_ui.ready_switch.is_some());
+
+        // No window has this slot, so none takes the report.
+        let mut effects = iced::runtime::task::into_stream(task).expect("it is reported");
+        let told = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while let Some(effect) = effects.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(Message::Device(
+                    Action::HeldWindowReported { slot, .. },
+                ))) = effect
+                {
+                    return Some(slot);
+                }
+            }
+            None
+        })
+        .await
+        .expect("the report ends");
+        assert_eq!(told, Some(slot), "finishing: {finishing}");
+    }
+}
+
+/// A refusal to finish a switch that loses changes goes once none is lost.
+#[test]
+fn a_refusal_over_lost_changes_goes_with_them() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publisher;
+    app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+    app.core.set_main_window_id(Some(window::Id::unique()));
+    assert!(
+        app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+            id: crate::model::ChannelId::new(),
+            title: "Lexer".into(),
+        })
+    );
+    let (opened, _) = OpenedSwitch::fixture("fixture-device");
+    app.device_ui.ready_switch = Some(opened);
+
+    drop(app.update(Message::Device(Action::FinishSwitch)));
+    app.settle_device_switch();
+    assert_eq!(
+        app.device_ui.switch_refusal,
+        Some(SwitchRefusal::LosesChanges)
+    );
+    while requests.try_recv_request().is_ok() {}
+    app.settle_device_switch();
+    assert!(app.device_ui.switch_refusal.is_none());
+}
+
 #[test]
 fn finishing_with_a_closed_destination_preserves_the_source() {
     let mut app = super::super::tests::context_inspector_test_app(false);
@@ -583,6 +869,98 @@ fn finishing_with_a_closed_destination_preserves_the_source() {
             .message
             .contains("window on fixture-device closed")
     }));
+}
+
+/// The banner names what a switch loses before it connects. A window opened
+/// beside this one leaves it open, and asks nothing.
+#[test]
+fn a_switch_asks_about_lost_changes_before_it_connects() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publisher;
+    app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+    app.core.set_main_window_id(Some(window::Id::unique()));
+    app.device_ui.devices = vec!["fixture-device".into()];
+    let rename = |app: &mut Cagents, title: &str| {
+        assert!(
+            app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+                id: crate::model::ChannelId::new(),
+                title: title.into(),
+            })
+        );
+    };
+    let fail = |app: &mut Cagents, replace| {
+        drop(app.update(Message::Device(Action::DeviceOpened {
+            device: "fixture-device".into(),
+            result: Err(OpenFailure::Other("unreachable".into())),
+            replace,
+            source_token: None,
+        })));
+        assert!(!app.device_ui.busy());
+    };
+    rename(&mut app, "Lexer");
+
+    drop(app.update(Message::Device(Action::OpenDeviceWindow(0))));
+    assert!(app.device_ui.busy());
+    assert!(app.device_ui.asked_switch.is_none());
+    fail(&mut app, false);
+
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(!app.device_ui.busy(), "nothing connects yet");
+    assert_eq!(
+        app.device_ui.asked_switch.as_deref(),
+        Some("fixture-device")
+    );
+    let (heading, asked) = app.device_switch_said();
+    assert_eq!(heading.as_deref(), Some("Switch to fixture-device?"));
+    assert_eq!(asked, app.changes_lost_by_switch(), "it is said as shown");
+    drop(app.update(Message::Device(Action::StayOnDevice)));
+    assert!(app.device_ui.asked_switch.is_none());
+    assert_eq!(app.device_switch_said(), (None, None));
+    drop(app.update(Message::Device(Action::SwitchAnyway)));
+    assert!(!app.device_ui.busy());
+    assert!(
+        app.changes_lost_by_switch().is_some(),
+        "an answer without a question gives nothing up"
+    );
+
+    drop(app.update(Message::Device(Action::Device(0))));
+    drop(app.update(Message::Device(Action::SwitchAnyway)));
+    assert!(app.device_ui.asked_switch.is_none());
+    assert_eq!(app.device_ui.switching.as_deref(), Some("fixture-device"));
+    // A change made since asks for itself.
+    rename(&mut app, "Later");
+    let lost = app.changes_lost_by_switch().unwrap();
+    assert!(
+        lost.contains("“Later”") && !lost.contains("“Lexer”"),
+        "{lost}"
+    );
+    fail(&mut app, true);
+
+    // The answer was for the switch that failed: the next one asks about both.
+    // Sent meanwhile, they leave only the switch to go on with.
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(!app.device_ui.busy());
+    let lost = app.changes_lost_by_switch().unwrap();
+    assert!(
+        lost.contains("“Later”") && lost.contains("“Lexer”"),
+        "{lost}"
+    );
+    while requests.try_recv_request().is_ok() {}
+    assert!(app.changes_lost_by_switch().is_none());
+    drop(app.update(Message::Device(Action::FinishSwitch)));
+    assert_eq!(app.device_ui.switching.as_deref(), Some("fixture-device"));
+    fail(&mut app, true);
+
+    // The device can go from the list while the banner asks.
+    rename(&mut app, "Last");
+    drop(app.update(Message::Device(Action::Device(0))));
+    app.device_ui.devices.clear();
+    drop(app.update(Message::Device(Action::SwitchAnyway)));
+    assert!(!app.device_ui.busy());
+    assert!(app.device_ui.asked_switch.is_none());
+    // The answer went with that switch: the next one asks again.
+    assert!(app.changes_lost_by_switch().is_some());
 }
 
 #[test]
@@ -792,11 +1170,9 @@ fn saved_device_reload_failure_keeps_selection_and_allows_retry() {
     );
 }
 
-/// What the window last reported. An update files its report among the
-/// notices as it ends.
+/// What the window last reported.
 fn last_notice(app: &Cagents) -> Option<&str> {
-    let entry = app.notices.recent().next()?;
-    Some(entry.notice.message.as_str())
+    super::super::tests::last_notice(app).map(|notice| notice.message.as_str())
 }
 
 /// A device window's Files lists the device's checkout with its Git
@@ -2668,7 +3044,7 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         SidebarAction::DismissWorktreeOperation(crate::model::OperationId::new()),
         SidebarAction::CancelDiscard,
         SidebarAction::CancelGitConfirmation,
-        SidebarAction::CancelPublish,
+        SidebarAction::CancelPublish { key: key.clone() },
     ] {
         assert_eq!(sidebar_route(&action), None, "{action:?}");
     }
@@ -3170,21 +3546,257 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     assert!(!app.recreating_device_worktree(&linked));
     load(&mut app, reload + 2, vec![row(&main, "main")]);
 
-    // A device that doesn't answer leaves Recreate to be tried again,
-    // with no dialog.
+    // A device that doesn't answer may have made it all the same: its
+    // project is read again to tell, with no dialog and no Recreate until
+    // then, since one more would find the folder in its way.
+    let said = |app: &Cagents| {
+        app.notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::DeviceRecreate(linked.clone())))
+            .map(|entry| entry.notice.message.clone())
+    };
+    let unanswered = |app: &mut Cagents| {
+        drop(app.update(Message::Device(Action::Recreated {
+            path: linked.clone(),
+            result: Err(Unanswered::Unreached(
+                "recreate-test isn't reachable right now.".into(),
+            )),
+        })));
+    };
+    let read = |app: &mut Cagents, result: Result<Vec<_>, ReadFailure>| {
+        let generation = app.repository_load.generations[&project_id];
+        drop(app.update(Message::DeviceProjectLoaded {
+            project_id,
+            generation,
+            result: result.map(|worktrees| crate::device_service::Navigation {
+                repository: main.join(".git"),
+                worktrees,
+            }),
+        }));
+    };
     recreate(&mut app);
-    reply(
-        &mut app,
-        Err(Unanswered::Unreached(
-            "recreate-test isn't reachable right now.".into(),
-        )),
-    );
+    // Its reads above were numbered by hand, so any number now is a new one's.
+    app.repository_load.generations.remove(&project_id);
+    unanswered(&mut app);
     assert!(!app.device_ui.open);
     assert!(!app.device_ui.busy);
+    let open = "recreate-test didn't say whether it recreated reporting. This updates once it \
+                answers.";
+    assert_eq!(said(&app).as_deref(), Some(open));
+    assert!(app.repository_load.generations.contains_key(&project_id));
+    assert_eq!(controls(&app), waiting);
+    // It wasn't made, so Recreate is offered again.
+    read(&mut app, Ok(vec![row(&main, "main")]));
     assert_eq!(
-        app.status.as_ref().map(|notice| notice.message.as_str()),
+        said(&app).as_deref(),
         Some("recreate-test didn't recreate reporting. Try again.")
     );
+    assert_eq!(controls(&app), offered);
+    // It was made, which the first read with the device back tells.
+    recreate(&mut app);
+    assert_eq!(said(&app), None);
+    unanswered(&mut app);
+    read(&mut app, Err(disconnected("reset")));
+    assert_eq!(said(&app).as_deref(), Some(open));
+    read(
+        &mut app,
+        Ok(vec![row(&main, "main"), row(&linked, "feat/reporting")]),
+    );
+    assert_eq!(
+        said(&app).as_deref(),
+        Some("Recreated the reporting worktree on feat/reporting.")
+    );
+    assert_eq!(app.missing_checkout(channel), None);
+    let generation = app.repository_load.generations[&project_id];
+    load(&mut app, generation + 1, vec![row(&main, "main")]);
+    assert_eq!(controls(&app), offered);
+
+    // Git lists it while it still checks its files out: the question stays
+    // open, and the project is listed again soon.
+    let due = |app: &mut Cagents| {
+        let due = app.device_ui.unanswered_recreations[&linked].due.unwrap();
+        let before = app.repository_load.generations[&project_id];
+        let wake = |app: &mut Cagents, due| {
+            drop(app.update(Message::Device(Action::RecreationDue {
+                path: linked.clone(),
+                due,
+            })));
+        };
+        wake(app, uuid::Uuid::new_v4());
+        assert_eq!(app.repository_load.generations[&project_id], before);
+        wake(app, due);
+        assert_ne!(app.repository_load.generations[&project_id], before);
+        // It was asked for once.
+        let asked = app.repository_load.generations[&project_id];
+        wake(app, due);
+        assert_eq!(app.repository_load.generations[&project_id], asked);
+    };
+    let locked = |reason: &str| {
+        vec![
+            row(&main, "main"),
+            crate::device_service::NavigationWorktree {
+                locked: true,
+                lock_reason: Some(reason.into()),
+                ..row(&linked, "feat/reporting")
+            },
+        ]
+    };
+    let half_made = || locked("initializing");
+    // Git has had all the time it gets since the worktree was first found
+    // unfinished.
+    let wait_out = |app: &mut Cagents| {
+        let asked = app
+            .device_ui
+            .unanswered_recreations
+            .get_mut(&linked)
+            .unwrap();
+        asked.unfinished_since = Some(
+            asked
+                .unfinished_since
+                .unwrap()
+                .checked_sub(UNFINISHED_RECREATION_LIMIT)
+                .unwrap(),
+        );
+    };
+    let whole = || vec![row(&main, "main"), row(&linked, "feat/reporting")];
+    let made_again = "Recreated the reporting worktree on feat/reporting.";
+    let still = "recreate-test is still recreating reporting. This updates once it's done.";
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(half_made()));
+    assert_eq!(said(&app).as_deref(), Some(still));
+    due(&mut app);
+    read(&mut app, Ok(whole()));
+    assert_eq!(said(&app).as_deref(), Some(made_again));
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+
+    // It was said not to be made just before Git began. A listing that has it
+    // takes that back.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    let denied = "recreate-test didn't recreate reporting. Try again.";
+    assert_eq!(said(&app).as_deref(), Some(denied));
+    due(&mut app);
+    read(&mut app, Ok(whole()));
+    assert_eq!(said(&app), None);
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+
+    // Git was stopped partway: after a while that is said, and the project is
+    // no longer listed for it. How often it was listed meanwhile, for
+    // whatever reason, changes neither that nor what is to come.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(half_made()));
+    let next = app.device_ui.unanswered_recreations[&linked].due;
+    assert!(next.is_some());
+    for _ in 0..20 {
+        read(&mut app, Ok(half_made()));
+    }
+    assert_eq!(said(&app).as_deref(), Some(still));
+    assert_eq!(app.device_ui.unanswered_recreations[&linked].due, next);
+    due(&mut app);
+    wait_out(&mut app);
+    read(&mut app, Ok(half_made()));
+    let stopped = said(&app).unwrap();
+    assert!(stopped.starts_with("recreate-test hasn't finished recreating reporting"));
+    assert!(stopped.contains(&format!(
+        "`git worktree remove -f -f {}` in a terminal in the project's main checkout on \
+         recreate-test. This deletes that folder and everything in it, including anything added \
+         since.",
+        linked.display()
+    )));
+    assert_eq!(app.device_ui.unanswered_recreations[&linked].due, None);
+    // Said once, though the project is still listed now and then.
+    app.resolve_notice(NoticeKey::DeviceRecreate(linked.clone()));
+    read(&mut app, Ok(half_made()));
+    assert_eq!(said(&app), None);
+    // Removed as it says to, it can be recreated again.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    assert_eq!(said(&app), None);
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+    assert_eq!(controls(&app), offered);
+
+    // It was finished after all: nobody is told to delete it any more.
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(half_made()));
+    wait_out(&mut app);
+    read(&mut app, Ok(half_made()));
+    assert!(said(&app).unwrap().contains("git worktree remove"));
+    read(&mut app, Ok(whole()));
+    assert_eq!(said(&app), None);
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+
+    // Git on the device says why it locks a worktree in its own language. It
+    // is waited for alike, but a lock that stays may be someone's, so no
+    // command deletes it.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(locked("initialisiere")));
+    assert_eq!(said(&app).as_deref(), Some(still));
+    due(&mut app);
+    wait_out(&mut app);
+    read(&mut app, Ok(locked("initialisiere")));
+    assert_eq!(
+        said(&app).as_deref(),
+        Some(
+            "The reporting worktree on recreate-test is still locked, so it may be incomplete. \
+             Check its files before you use it."
+        )
+    );
+    read(&mut app, Ok(whole()));
+    assert_eq!(said(&app), None);
+
+    // Recreating another worktree leaves this one's question open, and each
+    // listing answers both.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(half_made()));
+    let other = main.join(".worktrees/billing");
+    let said_of_other = |app: &Cagents| {
+        app.notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::DeviceRecreate(other.clone())))
+            .map(|entry| entry.notice.message.clone())
+    };
+    let mut second = missing;
+    second.path.clone_from(&other);
+    second.branch = Some("feat/billing".into());
+    drop(app.recreate_device_worktree(second));
+    drop(app.update(Message::Device(Action::Recreated {
+        path: other.clone(),
+        result: Err(Unanswered::Unreached(
+            "recreate-test isn't reachable right now.".into(),
+        )),
+    })));
+    assert_eq!(app.device_ui.unanswered_recreations.len(), 2);
+    assert_eq!(said(&app).as_deref(), Some(still));
+    let mut both = whole();
+    both.push(crate::device_service::NavigationWorktree {
+        locked: true,
+        lock_reason: Some("initializing".into()),
+        ..row(&other, "feat/billing")
+    });
+    read(&mut app, Ok(both));
+    assert_eq!(said(&app).as_deref(), Some(made_again));
+    assert_eq!(
+        said_of_other(&app).as_deref(),
+        Some("recreate-test is still recreating billing. This updates once it's done.")
+    );
+    let mut both = whole();
+    both.push(row(&other, "feat/billing"));
+    read(&mut app, Ok(both));
+    assert_eq!(
+        said_of_other(&app).as_deref(),
+        Some("Recreated the billing worktree on feat/billing.")
+    );
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+    read(&mut app, Ok(vec![row(&main, "main")]));
     assert_eq!(controls(&app), offered);
 
     // Any other refusal, such as the branch being checked out elsewhere,
@@ -3470,6 +4082,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     // The project menu's New channel asks for `NewChannel`, which the
     // test delivers itself, since it doesn't run the returned task.
     let channels = app.durable.channels.len();
+    app.notices.clear();
     drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
         project_id,
         worktree_id: None,
@@ -3479,7 +4092,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         !app.device_ui.open,
         "New channel must not open the device tools"
     );
-    assert!(app.status.is_none());
+    assert_eq!(last_notice(&app), None);
     drop(app.update(Message::Sidebar(SidebarAction::NewChannel { project_id })));
     assert!(
         !app.device_ui.open,
@@ -3765,9 +4378,10 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     })));
     assert!(app.project_ui.modal_open());
     app.status = None;
+    app.notices.clear();
     app.project_ui.let_deletion_question_be_read();
     drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete)));
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     assert!(
         format!("{:?}", app.project_ui).contains("cagents can't save right now"),
         "{:?}",
@@ -3778,13 +4392,14 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     // Remove project asks first, as locally, and says the files stay
     // on the device; nothing opens the device tools.
     app.status = None;
+    app.notices.clear();
     drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
         project_id,
         worktree_id: None,
         command: sidebar::ProjectCommand::Remove,
     })));
     assert!(!app.device_ui.open);
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     assert!(app.project_ui.modal_open());
     assert_eq!(
         project_ui::files_stay(),
@@ -3794,7 +4409,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     // Its buttons answer it here rather than being refused as local work.
     drop(app.update(Message::ProjectUi(project_ui::Action::Dismiss)));
     assert!(!app.project_ui.modal_open());
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     // So does Delete on a selected project row.
     drop(app.update(Message::Sidebar(SidebarAction::DeleteRow(
         sidebar::SelectionRow::Project(project_id),
@@ -3813,7 +4428,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     })));
     drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmRemove)));
     assert!(!app.project_ui.modal_open());
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     assert!(app.project_ui.removing.contains_key(&main.join(".git")));
 
     // Removing it compares the device's paths as the device reported
@@ -4348,7 +4963,7 @@ fn unsaved_file_blocks_navigation_and_close_until_explicit_save_or_discard() {
     }
     let mut app = loaded_file();
     // Escape follows the application's shared modal cancellation path.
-    drop(app.cancel_form_dialog());
+    drop(app.dismiss_top_modal());
     assert!(app.device_ui.open);
     assert_eq!(app.device_ui.content.text(), "unsaved draft");
     drop(app.update_device(Action::DiscardChanges));
@@ -6290,8 +6905,17 @@ fn dismissing_the_device_menu_returns_to_its_control() {
         "already closed"
     );
     drop(app.update_device(Action::Menu(true)));
+    drop(app.update_chrome(chrome_ui::Action::Close));
+    assert!(!app.device_menu_open(), "a press outside");
+    drop(app.update_device(Action::Menu(true)));
     let task = app.update_device(Action::Menu(false));
-    assert_eq!(task_focuses(task, &control), (false, true), "outside");
+    assert_eq!(task_focuses(task, &control), (true, false), "its control");
+    let task = app.update_device(Action::Menu(false));
+    assert_eq!(
+        task_focuses(task, &control),
+        (false, true),
+        "already closed"
+    );
 }
 
 #[test]
@@ -6842,6 +7466,7 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
     // Lost before the window notices the outage: as far as it knows, the
     // device answers, so the failure is the project's.
     app.status = None;
+    app.notices.clear();
     lose(&mut app, website, 3);
     assert_eq!(
         stand_in(&app, website).as_deref(),
@@ -6852,12 +7477,12 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
     // notice saying the same is withdrawn.
     drop(app.update(away()));
     assert_eq!(stand_in(&app, website).as_deref(), Some("waiting: studio"));
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     // A read lost during the outage waits from the start, and raises no
     // notice beside the banner; the probe losing it again changes nothing.
     lose(&mut app, notes, 3);
     assert_eq!(stand_in(&app, notes).as_deref(), Some("waiting: studio"));
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     lose(&mut app, notes, 4);
     assert_eq!(stand_in(&app, notes).as_deref(), Some("waiting: studio"));
     // One project had been failing on its own before the outage.
@@ -7236,4 +7861,45 @@ fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
         app.status.as_ref().unwrap().message,
         format!("Port {there} on links-test opens as port {here} on this computer.")
     );
+}
+
+/// A name that can't be used is said once typing pauses, and not at each key
+/// that makes it so or repairs it.
+#[test]
+fn a_device_name_that_cannot_be_used_is_said_once_typing_pauses() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.device_ui.open = true;
+    app.device_ui.configure = true;
+    let mut listener = super::super::tests::Listener::new();
+    let mut typed = |name: &str, millis| {
+        app.device_ui.config_name = name.to_owned();
+        listener.hears(app.device_dialog(), Duration::from_millis(millis))
+    };
+    let nothing: [&str; 0] = [];
+    assert_eq!(typed("", 1_000), nothing);
+    for name in ["build!", "build", "build!", "build!!"] {
+        assert_eq!(typed(name, 100), nothing, "{name}");
+    }
+    assert_eq!(
+        typed("build!!", 1_000),
+        ["Use up to 16 letters, digits, - or _."]
+    );
+    assert_eq!(typed("build", 100), nothing);
+}
+
+/// Staying on this device takes the question away with its buttons, and the
+/// keyboard goes back to the pane.
+#[test]
+fn staying_on_a_device_returns_the_keyboard_to_the_pane() {
+    use super::super::tests::Keyboard;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.update(Message::AccountUi(account_ui::Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let pane = app.workspace.focused().expect("the pane is open");
+    let pane = app.card_keyboard_focus(pane);
+    app.device_ui.asked_switch = Some("fixture-device".into());
+    let mut keyboard = Keyboard::new(&mut app);
+    // Its button goes with the banner, and leaves the keyboard nowhere.
+    keyboard.update(Message::Device(Action::StayOnDevice));
+    assert_eq!(keyboard.focused(), Some(pane));
 }

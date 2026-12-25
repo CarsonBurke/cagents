@@ -15,7 +15,7 @@ use crate::repository::{
     CancellationToken, DiffBasis, DiffContent, DiffRequest, RepoPath, RepositoryService,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiffMode {
     Inline,
     Split,
@@ -2331,6 +2331,15 @@ impl DiffModel {
                 .position(|candidate| *candidate == hunk.hunk)
         })
         .flatten()
+    }
+
+    /// Whether both sides are the same, so that there is no change at all, not
+    /// even one that isn't shown.
+    pub fn sides_match(&self) -> bool {
+        self.hunks.is_empty()
+            && self.before == self.after
+            && self.absent[0] == self.absent[1]
+            && self.executable[0] == self.executable[1]
     }
 
     /// Whether the comparison creates or deletes the file, so that its one

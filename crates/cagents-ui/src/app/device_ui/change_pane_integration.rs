@@ -216,12 +216,32 @@ fn a_device_change_opens_in_a_pane_and_an_unread_device_is_read_again() {
         "over the rows it had"
     );
 
+    // The runtime delivers the opening this asked for; here the test does.
+    let (file, basis) = source
+        .working_diff_target(
+            &crate::repository::RepoPath::parse("a.txt").unwrap(),
+            ChangeArea::Unstaged,
+        )
+        .unwrap();
+    drop(
+        app.update(Message::Repository(RepositoryAction::OpenWorkingDiff {
+            card: pane,
+            file,
+            basis,
+        })),
+    );
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&pane) else {
+        panic!("the pane that shows the change");
+    };
+    assert!(runtime.shows_diff());
+
     // Coming into view, a diff has its worktree read with the panel closed.
     for card in app.workspace.order().collect::<Vec<_>>() {
         drop(app.set_pane_inspector_open(card, false));
     }
     app.settle_pane_inspectors();
     drop(app.workspace.hide_card(pane));
+    app.cancel_source_read();
     drop(app.catch_up_shown_changes());
     drop(app.schedule_device_source_read());
     assert_eq!(app.refresh_ui.source_reload.due(), None);

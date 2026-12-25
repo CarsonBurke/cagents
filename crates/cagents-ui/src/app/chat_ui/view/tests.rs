@@ -6,6 +6,7 @@ use crate::app::chat_ui::test_support::{
 };
 use crate::app::chat_ui::tests::chat_runtime;
 use crate::app::dialog_ui::tests::key_press;
+use crate::chat::waiting_work::{For, Sender};
 
 mod completion_choices;
 
@@ -869,7 +870,7 @@ fn saved_history_composer_offers_attachment_in_its_actions_without_enabling_send
         // menu starts keyboard focus on it.
         runtime.composer_actions = true;
         assert_eq!(
-            runtime.composer_action_rows(transitioning),
+            runtime.composer_action_rows(transitioning, false),
             [(ComposerRow::Attach, !transitioning)]
         );
         let mut element = runtime.view(
@@ -1217,6 +1218,110 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
             ["allow", "deny", "Deny with a note"]
         };
         assert_eq!(buttons, expected);
+    }
+}
+
+/// Unchosen answers without a mark read as plain text, and nothing told one
+/// answer from several.
+#[test]
+fn every_answer_carries_a_mark_and_stays_one_control() {
+    use iced::advanced::{
+        Layout, mouse,
+        widget::{Operation, operation::Focusable},
+    };
+    use iced_accessibility::accesskit::Role;
+
+    /// How many controls Tab stops at.
+    #[derive(Default)]
+    struct Stops(usize);
+    impl Operation for Stops {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            _: Option<&widget::Id>,
+            _: iced::Rectangle,
+            state: &mut dyn Focusable,
+        ) {
+            self.0 += usize::from(state.is_focus_stop());
+        }
+    }
+
+    /// The squares the size of a mark in `layout`.
+    fn marks(layout: Layout<'_>) -> usize {
+        let size = f32::from(design::ROW_ICON_SIZE);
+        if layout.bounds().size() == iced::Size::new(size, size) {
+            return 1;
+        }
+        layout.children().map(marks).sum()
+    }
+
+    let answer = |id: &str| chat::Choice {
+        id: id.into(),
+        label: format!("The {id} one"),
+        description: "What it means.".into(),
+    };
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    let context = AnswerContext::fixture(TerminalId::new());
+    let renderer = crate::app::tests::headless_renderer();
+    for multiple in [false, true] {
+        let request = chat::Request {
+            kind: chat::RequestKind::Question,
+            id: "ask".into(),
+            title: "Questions".into(),
+            description: String::new(),
+            fields: vec![chat::Field {
+                id: "color".into(),
+                label: "Color".into(),
+                description: String::new(),
+                choices: ["green", "red", "blue"].map(answer).to_vec(),
+                multiple,
+                secret: false,
+                initial: String::new(),
+                choices_only: true,
+            }],
+            actions: vec![],
+            subject: None,
+        };
+        for chosen in [None, Some("red")] {
+            let answers: Answers = chosen
+                .map(|id| {
+                    let answer = FieldValue {
+                        chosen: vec![id.to_owned()],
+                        typed: String::new(),
+                    };
+                    (("ask".to_owned(), "color".to_owned()), answer)
+                })
+                .into_iter()
+                .collect();
+            let mut element = field_view(target, &context, &request, 0, &answers, true, true);
+            let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 600.0));
+            let case = format!("several: {multiple}, chosen: {chosen:?}");
+            assert_eq!(marks(Layout::new(&node)), 3, "{case}");
+
+            let stops = operated(&mut element, &mut tree, &node, &renderer, Stops::default());
+            assert_eq!(stops.0, 3, "{case}");
+
+            let heard = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let controls: Vec<_> = a11y_nodes(&heard)
+                .map(|node| node.node().role())
+                .filter(|role| matches!(role, Role::Button | Role::CheckBox | Role::RadioButton))
+                .collect();
+            let row = if multiple {
+                Role::Button
+            } else {
+                Role::RadioButton
+            };
+            assert_eq!(controls, [row; 3], "{case}");
+        }
     }
 }
 
@@ -1781,6 +1886,76 @@ fn a_reader_left_at_an_answer_says_once_that_they_read_on() {
         };
         assert_eq!(notch(), [expected]);
         assert!(notch().is_empty());
+    }
+}
+
+/// Behind a subagent's transcript the conversation is as much out of sight as
+/// behind another chat, until the reader is back at it. A window held where
+/// they read is as they left it.
+#[test]
+fn one_back_from_a_subagent_catches_up_with_what_they_missed() {
+    use crate::app::chat_ui::tests::subagent;
+
+    let show = |reader: &mut NativeReader, id: Option<&str>| {
+        let runtime = reader.runtime_mut();
+        runtime.select_subagent(id.map(str::to_owned));
+        // One comes that says nothing new.
+        runtime.refresh();
+    };
+    let shown_again = |reader: &mut NativeReader| {
+        reader.runtime_mut().set_visible(false).unwrap();
+        reader.runtime_mut().set_visible(true).unwrap();
+        reader.handle.deliver_unchanged_for_test();
+        reader.runtime_mut().refresh();
+    };
+    let steps: [(&str, bool, &dyn Fn(&mut NativeReader)); 7] = [
+        ("at a subagent", true, &|_| {}),
+        ("at one from a held window", false, &|_| {}),
+        (
+            "at one from a held window, shown again",
+            false,
+            &shown_again,
+        ),
+        ("at another", true, &|reader| show(reader, Some("other"))),
+        ("at one in a chat shown again", true, &shown_again),
+        ("back before it", false, &|reader| show(reader, None)),
+        ("back as the subagent is gone", false, &|reader| {
+            reader.publish(|snapshot| snapshot.subagents.clear());
+        }),
+    ];
+    for (place, missed, step) in steps {
+        let long = "One line of a long answer.\n\n".repeat(80);
+        let mut reader = NativeReader::new(&[
+            said("prompt", chat::Role::User, "Why?"),
+            said("answer", chat::Role::Assistant, long),
+        ]);
+        reader.publish(|snapshot| {
+            snapshot.subagents = ["scout", "other"]
+                .map(|id| {
+                    let asked = Arc::new(said("asked", chat::Role::User, "Look into it"));
+                    subagent(id, chat::ToolStatus::Running, vec![asked])
+                })
+                .into();
+        });
+        reader.drain();
+        drop(reader.fresh_frame());
+        reader.lay_out();
+        let rest = reader.runtime().scroll_memory.resting();
+        assert_eq!(rest.expect("rests at its first line").message, "answer");
+
+        reader.runtime_mut().window_held = place.contains("held window");
+        show(&mut reader, Some("scout"));
+        step(&mut reader);
+        reader.publish(|snapshot| {
+            let reply = said("reply", chat::Role::User, "And then?");
+            snapshot.items.push(Arc::new(reply));
+        });
+        show(&mut reader, None);
+        assert_eq!(
+            reader.runtime().scroll_memory.catching_up(),
+            missed,
+            "{place}"
+        );
     }
 }
 
@@ -2787,13 +2962,14 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
     let mut failed = native_child_fixture();
     failed.status = chat::ToolStatus::Failed;
     failed.description = "Check restart safety".into();
-    failed.detail = "The soak test crashed".into();
+    failed.detail = format!("The soak test crashed\n{}", "trace ".repeat(400));
     Arc::make_mut(&mut runtime.snapshot).subagents.push(failed);
     let mut renderer = crate::app::tests::headless_renderer();
     let mut ui = UserInterface::build(
         activity_row(
             TurnStateGlyph::Icon(Icon::Error),
             String::new(),
+            None,
             runtime.agent_failure_control(),
         ),
         iced::Size::new(800.0, 36.0),
@@ -2805,6 +2981,16 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
         .find(|node| node.node().label() == Some("Open failed subagent: Check restart safety"))
         .and_then(|node| node.node().bounds())
         .expect("an actionable named failure");
+    let described = |nodes: &iced_accessibility::A11yTree, name: &str| {
+        a11y_nodes(nodes)
+            .find(|node| node.node().label() == Some(name))
+            .and_then(|node| node.node().description().map(str::to_owned))
+            .expect("a described failure")
+    };
+    // It describes itself by the start of the error, not all of it.
+    let said = described(&nodes, "Open failed subagent: Check restart safety");
+    assert!(said.starts_with("The soak test crashed"), "{said}");
+    assert!(said.chars().count() <= FAILURE_SPOKEN_CHARS + 1, "{said}");
     let pointer = iced::Point::new(
         (bounds.x0 + bounds.x1) as f32 / 2.0,
         (bounds.y0 + bounds.y1) as f32 / 2.0,
@@ -2846,6 +3032,7 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
         activity_row(
             TurnStateGlyph::Icon(Icon::Error),
             String::new(),
+            None,
             runtime.agent_failure_control(),
         ),
         iced::Size::new(800.0, 36.0),
@@ -2857,6 +3044,12 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
         .find(|node| node.node().label() == Some("Show 2 failed subagents in the inspector"))
         .and_then(|node| node.node().bounds())
         .expect("a control naming both failures");
+    let said = described(&nodes, "Show 2 failed subagents in the inspector");
+    assert!(
+        said.starts_with("First: Check restart safety: The soak test crashed"),
+        "{said}"
+    );
+    assert_eq!(said.matches("The soak test").count(), 1, "{said}");
     let pointer = iced::Point::new(
         (bounds.x0 + bounds.x1) as f32 / 2.0,
         (bounds.y0 + bounds.y1) as f32 / 2.0,
@@ -2895,12 +3088,187 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
     assert!(app.pane_inspectors.is_open(target.card));
 }
 
+/// The time beside "Responding" counts from the message that asked for the
+/// turn, and is left out where the agent began the turn by itself.
+#[test]
+fn a_turn_that_only_writes_counts_from_the_message_that_began_it() {
+    use crate::app::chat_ui::tests::publish_runtime;
+
+    let said = |id: &str, role: chat::Role, at: u64| {
+        Arc::new(chat::Item {
+            id: id.into(),
+            role,
+            content: ItemContent::Text {
+                text: id.into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            started_at: Some(at),
+            at: Some(at),
+        })
+    };
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    let counts = |runtime: &Runtime| {
+        let (glyph, label) = runtime.closing_activity(false, None).expect("it works");
+        let (shown, _) = runtime
+            .closing_line(glyph, label, false, None)
+            .expect("no row says so");
+        runtime.closing_elapsed(shown).is_some()
+    };
+
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+        snapshot.items.push(said("ask", chat::Role::User, 10_000));
+    });
+    assert_eq!(runtime.turn_began, Some(10_000), "nothing is written yet");
+    assert!(counts(&runtime));
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot
+            .items
+            .push(said("answer", chat::Role::Assistant, 20_000));
+    });
+    assert_eq!(runtime.turn_began, Some(10_000), "the same turn goes on");
+    assert!(counts(&runtime));
+
+    publish_runtime(&mut runtime, &handle, |snapshot| snapshot.busy = false);
+    assert_eq!(runtime.turn_began, None);
+
+    // Woken by itself, with an old message and its answer above.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 2;
+    });
+    assert_eq!(runtime.turn_began, None);
+    assert!(!counts(&runtime));
+
+    // The next message and the first words of its answer come at once.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.turn_generation = 3;
+        snapshot.items.push(said("next", chat::Role::User, 50_000));
+        snapshot
+            .items
+            .push(said("reply", chat::Role::Assistant, 52_000));
+    });
+    assert_eq!(runtime.turn_began, Some(50_000));
+}
+
+/// A message stopped before it had an answer began neither the turn after it
+/// nor one the agent begins by itself, and what ran in the background says it
+/// finished without having asked for anything.
+#[test]
+fn a_turn_counts_neither_from_a_stopped_message_nor_from_a_notice() {
+    use crate::app::chat_ui::tests::publish_runtime;
+
+    let user = |id: &str, content: ItemContent, at: u64| {
+        Arc::new(chat::Item {
+            id: id.into(),
+            role: chat::Role::User,
+            content,
+            started_at: Some(at),
+            at: Some(at),
+        })
+    };
+    let asks = |id: &str, at: u64| {
+        let content = ItemContent::Text {
+            text: id.into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        };
+        user(id, content, at)
+    };
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+        snapshot.items.push(asks("stopped", 10_000));
+    });
+    assert_eq!(runtime.turn_began, Some(10_000));
+    publish_runtime(&mut runtime, &handle, |snapshot| snapshot.busy = false);
+
+    // The turn begins before its message is here.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 2;
+    });
+    assert_eq!(runtime.turn_began, None);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.push(asks("again", 610_000));
+    });
+    assert_eq!(runtime.turn_began, Some(610_000));
+
+    // Taken from the queue once that was answered, in the same turn.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        let mut answer = Arc::unwrap_or_clone(asks("answer", 620_000));
+        answer.role = chat::Role::Assistant;
+        snapshot.items.push(Arc::new(answer));
+    });
+    assert_eq!(runtime.turn_began, Some(610_000));
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.push(asks("queued", 900_000));
+    });
+    assert_eq!(runtime.turn_began, Some(900_000));
+
+    // A whole turn missed, and then one the agent begins by itself.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.turn_generation = 3;
+        snapshot.items.push(asks("missed", 910_000));
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 4;
+    });
+    assert_eq!(runtime.turn_began, None);
+    // An older page brings a message from before all that is shown.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.retain(|item| !item.reader_message());
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.insert(0, asks("older", 5_000));
+    });
+    assert_eq!(runtime.turn_began, None);
+
+    // Opened at rest with its one message, long answered or not.
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.items.push(asks("old", 10_000));
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+    });
+    assert_eq!(runtime.turn_began, None);
+
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        let notice = ItemContent::Delivery {
+            kind: chat::DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary: "Background command finished".into(),
+            body: String::new(),
+        };
+        snapshot.items.push(user("notice", notice, 600_000));
+    });
+    assert_eq!(runtime.turn_began, None);
+}
+
 #[test]
 fn long_activity_remains_one_line_in_a_narrow_pane() {
     let renderer = crate::app::tests::headless_renderer();
     let mut row = activity_row(
         TurnStateGlyph::Spinner,
         "7 subagents working\n1 waiting on background work · ".repeat(20),
+        None,
         None,
     );
     let (_, node) = laid_out(&mut row, &renderer, iced::Size::new(240.0, 200.0));
@@ -3387,11 +3755,13 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         height(activity_row(
             TurnStateGlyph::Spinner,
             "Thinking".into(),
+            None,
             None
         )),
         height(activity_row(
             TurnStateGlyph::WorkingDot,
             "1 subagent working".into(),
+            None,
             None
         ))
     );
@@ -3399,11 +3769,13 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         height(activity_row(
             TurnStateGlyph::Spinner,
             "Thinking".into(),
+            None,
             None
         )),
         height(turn_state_row(
             TurnStateGlyph::Icon(Icon::Check),
             "Finished 10 min ago".into(),
+            None,
             None,
             None
         ))
@@ -7391,6 +7763,8 @@ pub(super) struct Laid {
     pub(super) placed_text: Vec<(iced::Rectangle, String)>,
     /// What assistive technology is told inside the footer.
     footer_names: Vec<String>,
+    /// How each of `footer_names` that has a description is described.
+    footer_descriptions: HashMap<String, String>,
     /// Where each of `footer_names` is drawn.
     footer_name_bounds: Vec<iced::Rectangle>,
     /// The far edge of whatever the footer draws, text or named glyph.
@@ -7415,6 +7789,20 @@ pub(super) fn lay_out(
 
 fn lay_out_with_status_bar(
     runtime: &Runtime,
+    width: f32,
+    place: Place,
+    status_bar: crate::settings::ComposerStatusBar,
+    accounts: Option<ChatAccounts>,
+    roles: &[&str],
+) -> Laid {
+    lay_out_in_transition(runtime, false, width, place, status_bar, accounts, roles)
+}
+
+/// [`lay_out_with_status_bar`], while the session connects or switches where
+/// `transitioning`.
+fn lay_out_in_transition(
+    runtime: &Runtime,
+    transitioning: bool,
     width: f32,
     place: Place,
     status_bar: crate::settings::ComposerStatusBar,
@@ -7459,7 +7847,7 @@ fn lay_out_with_status_bar(
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     let mut element = runtime.view_with_resets(
         None,
-        false,
+        transitioning,
         true,
         crate::settings::default_context_usage_display(),
         status_bar,
@@ -7525,6 +7913,13 @@ fn lay_out_with_status_bar(
         })
         .filter(|(bounds, _)| footer.contains(bounds.center()))
         .collect();
+    let footer_descriptions = a11y_nodes(&accessible)
+        .filter_map(|node| {
+            let node = node.node();
+            Some((node.label()?.to_owned(), node.description()?.to_owned()))
+        })
+        .filter(|(label, _)| named.iter().any(|(_, name)| name == label))
+        .collect();
     let all_text = probe.text.iter().map(|(_, text)| text.clone()).collect();
     let placed_text = probe.text.clone();
     let text: Vec<(iced::Rectangle, String)> = probe
@@ -7544,12 +7939,13 @@ fn lay_out_with_status_bar(
             .fold(f32::MIN, f32::max),
         footer_text: text.into_iter().map(|(_, text)| text).collect(),
         footer_name_bounds: named.iter().map(|(bounds, _)| *bounds).collect(),
+        footer_descriptions,
         footer_names: named.into_iter().map(|(_, name)| name).collect(),
     }
 }
 
 /// A settled conversation with every footer control a provider offers.
-pub(super) fn furnished_runtime() -> (Runtime, Arc<ClientHandle>) {
+pub(in crate::app::chat_ui) fn furnished_runtime() -> (Runtime, Arc<ClientHandle>) {
     let (mut runtime, handle) = frame_cost::live_runtime(&frame_cost::transcript(1));
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.capabilities.model_selection = true;
@@ -7880,7 +8276,7 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
         // A ring alone says nothing about whose allowance it is, so the
         // account is named down to a split pane.
         assert_eq!(text.contains("Synthetic account"), roomy, "{text}");
-        assert_eq!(text.contains("Claude Sonnet 4.5"), roomy, "{text}");
+        assert!(text.contains("Claude Sonnet 4.5"), "{text}");
         assert_eq!(text.contains("42% used"), roomy, "{text}");
         // Dollar spend is hidden by default until the user enables Cost in the
         // composer status bar settings.
@@ -7902,9 +8298,8 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
         ] {
             assert!(names.contains(choice), "{choice:?} at {width}: {names}");
         }
-        assert_eq!(
+        assert!(
             names.contains("Account: Synthetic account with a long name"),
-            fit != FooterFit::Wide,
             "{names}"
         );
         let ring = laid
@@ -8086,6 +8481,183 @@ fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_toggles_eve
     assert_eq!(custom_menu.len(), ComposerStatusBarItem::ALL.len() + 2);
 }
 
+/// Under a split pane's width the model is still named, in the room the
+/// account's ring, the permission mode and the context ring leave it, and its
+/// name is the first thing cut.
+#[test]
+fn the_tightest_footer_names_the_model_where_it_has_room() {
+    let roles = [
+        "chat-account-picker",
+        "chat-model-picker",
+        "chat-permission-picker",
+    ];
+    let lay = |width: f32| {
+        let (mut runtime, _handle) = furnished_runtime();
+        runtime.connection = Connection::Draft;
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.models[0].id = "default".into();
+        snapshot.models[0].label = "Default (Opus 5.5)".into();
+        snapshot.selected_model = Some("default".into());
+        snapshot.active_model = None;
+        snapshot.reasoning = None;
+        lay_out(&runtime, width, Some(fixture_accounts()), &roles)
+    };
+    // How much of the model's name is drawn. A default is named by what it
+    // resolves to, which is what a cut would take.
+    let named = |laid: &Laid| {
+        laid.placed_text
+            .iter()
+            .find(|(bounds, text)| text == "Opus 5.5" && laid.footer.contains(bounds.center()))
+            .map(|(bounds, _)| bounds.width)
+            .expect("the footer names the model")
+    };
+    let whole = named(&lay(439.0));
+    assert!(whole > FOOTER_NAME_LEAST, "{whole}");
+    for width in [439.0_f32, 400.0, 380.0, 340.0, 320.0, 300.0, 280.0] {
+        assert_eq!(FooterFit::for_width(width), FooterFit::Tight);
+        let laid = lay(width);
+        let name = named(&laid);
+        if width >= 380.0 {
+            assert!((name - whole).abs() <= 0.5, "{name} of {whole} at {width}");
+        }
+        assert!(
+            name == 0.0 || name >= FOOTER_NAME_LEAST - 0.5,
+            "a sliver of the name at {width}: {name}"
+        );
+        let [account, model, permissions] = roles.map(|role| laid.controls[role]);
+        assert!(
+            account.x + account.width <= model.x + 0.5
+                && model.x + model.width <= permissions.x + 0.5,
+            "nothing overlaps at {width}: {account:?} {model:?} {permissions:?}"
+        );
+        assert!(
+            model.width >= TIGHT_MODEL_LEAST - 0.5 && permissions.width >= 64.0,
+            "both stay in reach at {width}: {model:?} {permissions:?}"
+        );
+        // Said whole, however it is drawn.
+        assert!(
+            laid.footer_names
+                .iter()
+                .any(|name| name == "Choose a model, now Default (Opus 5.5)"),
+            "{:?}",
+            laid.footer_names
+        );
+    }
+}
+
+/// A pane that works in another project says so in the tightest footer too,
+/// where that name gives way before the account's ring and chevron do.
+#[test]
+fn a_projects_name_never_takes_the_accounts_room() {
+    let roles = [
+        "chat-account-picker",
+        "chat-model-picker",
+        "chat-permission-picker",
+    ];
+    let lay = |width: f32, works_in: Option<&str>| {
+        let (mut runtime, _handle) = furnished_runtime();
+        runtime.connection = Connection::Draft;
+        lay_out_with_status_bar(
+            &runtime,
+            width,
+            Place {
+                works_in: works_in.map(Into::into),
+                ..Place::default()
+            },
+            crate::settings::ComposerStatusBar::default(),
+            Some(fixture_accounts()),
+            &roles,
+        )
+    };
+    for width in [439.0_f32, 380.0, 320.0, 280.0] {
+        let alone = lay(width, None).controls["chat-account-picker"];
+        for project in ["api · main", "a-project-with-a-long-name · dev"] {
+            let laid = lay(width, Some(&format!("Works in {project}")));
+            let [account, model, permissions] = roles.map(|role| laid.controls[role]);
+            assert!(
+                (account.width - alone.width).abs() <= 0.5,
+                "the account keeps its width beside {project} at {width}: {account:?}"
+            );
+            assert!(
+                account.x + account.width <= model.x + 0.5
+                    && model.x + model.width <= permissions.x + 0.5
+                    && permissions.x + permissions.width <= laid.footer.x + laid.footer.width,
+                "nothing overlaps at {width}: {account:?} {model:?} {permissions:?}"
+            );
+            let place = laid
+                .placed_text
+                .iter()
+                .find(|(bounds, text)| text == project && laid.footer.contains(bounds.center()))
+                .map(|(bounds, _)| *bounds)
+                .expect("the footer names the project");
+            // A short place can be read down to here.
+            if project == "api · main" && width >= 380.0 {
+                assert!(place.width >= 40.0, "{place:?} at {width}");
+            }
+            assert!(
+                laid.footer_names.contains(&format!("Works in {project}")),
+                "{:?}",
+                laid.footer_names
+            );
+            assert!(place.x + place.width <= account.x + 0.5, "{place:?}");
+        }
+    }
+}
+
+/// While a session connects or changes account, the footer's names stay as
+/// they were, on the one line they were on.
+#[test]
+fn a_transition_leaves_the_tightest_footer_as_it_was() {
+    for width in [439.0_f32, 320.0, 280.0] {
+        let lay = |transitioning: bool| {
+            let (mut runtime, _handle) = furnished_runtime();
+            let snapshot = Arc::make_mut(&mut runtime.snapshot);
+            snapshot.models[0].id = "default".into();
+            snapshot.models[0].label = "Default (Opus 5.5)".into();
+            snapshot.selected_model = Some("default".into());
+            snapshot.active_model = None;
+            snapshot.reasoning = None;
+            lay_out_in_transition(
+                &runtime,
+                transitioning,
+                width,
+                Place::default(),
+                crate::settings::ComposerStatusBar::default(),
+                Some(fixture_accounts()),
+                &[],
+            )
+        };
+        let (idle, moving) = (lay(false), lay(true));
+        assert_eq!(
+            moving.footer.height, idle.footer.height,
+            "the footer keeps its height at {width}"
+        );
+        for name in ["Opus 5.5", "Auto-accept edits"] {
+            assert!(
+                moving.footer_text.iter().any(|text| text == name),
+                "{name} at {width}: {:?}",
+                moving.footer_text
+            );
+        }
+    }
+}
+
+#[test]
+fn a_default_is_named_by_its_model_where_room_is_short() {
+    for (label, short) in [
+        ("Default (Opus 5.5)", "Opus 5.5"),
+        ("Default (Opus 5.5) · High", "Opus 5.5 · High"),
+        (
+            "Default (Opus (1M context)) · Fast",
+            "Opus (1M context) · Fast",
+        ),
+        ("Default model", "Default model"),
+        ("Opus 5.5 · High", "Opus 5.5 · High"),
+    ] {
+        assert_eq!(without_default(label.into()), short);
+    }
+}
+
 /// In a split pane the account's name is what gives way as the pane
 /// narrows: the model, the permission mode and a blocked permission's
 /// control keep their width, and the name, cut short and then left out as
@@ -8153,7 +8725,7 @@ fn a_split_pane_cuts_the_account_name_before_the_controls_beside_it() {
             );
             // Never a sliver: drawn in its least room, or left out.
             assert!(
-                name == 0.0 || name >= ACCOUNT_NAME_LEAST - 0.5,
+                name == 0.0 || name >= FOOTER_NAME_LEAST - 0.5,
                 "a sliver of the name at {width} (blocked {blocked}): {name}"
             );
             // A blocked-permission action takes room of its own, so the
@@ -8210,10 +8782,10 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
             };
             let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
             let names = laid.footer_names.join(" | ");
-            let expected = match (fit == FooterFit::Wide, choosable) {
-                (_, true) => format!("Choose an account, now {name}, {}", gauge.label),
-                (true, false) => gauge.label.clone(),
-                (false, false) => format!("Account: {name}, {}", gauge.label),
+            let expected = if choosable {
+                format!("Choose an account, now {name}, {}", gauge.label)
+            } else {
+                format!("Account: {name}, {}", gauge.label)
             };
             let (bounds, _) = laid
                 .footer_name_bounds
@@ -8223,6 +8795,14 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 .unwrap_or_else(|| {
                     panic!("{expected:?} is said at {width}, choosable {choosable}: {names}")
                 });
+            if !choosable {
+                // The fixed account is one node, which its tooltip describes.
+                let described = laid.footer_descriptions.get(&expected);
+                assert!(
+                    described.is_some_and(|said| said.contains("The only account signed in")),
+                    "why it is fixed is said at {width}: {described:?}"
+                );
+            }
             let footer = laid.footer;
             assert!(
                 bounds.x >= footer.x && bounds.x + bounds.width <= footer.x + footer.width,
@@ -9528,7 +10108,7 @@ fn actual_web_search_find_indexes_visible_result_snippet() {
         target,
         "WEB_SEARCH_FIND_NEEDLE".into(),
     ));
-    drop(app.handle_chat_ui(Action::FindNext(target, true)));
+    drop(find_navigation::step_for_test(&mut app, target, true));
     let task = app.resume_current_find(target, false);
     let reply = find_navigation::finish_indexing_for_test(&mut app, task);
     drop(app.handle_chat_ui(reply));
@@ -11017,14 +11597,14 @@ fn waiting_queue_is_bounded_and_independent_of_transcript_scroll() {
         true,
         crate::settings::SyntaxTheme::default(),
     );
-    assert!(runtime.queue_view(false, 900.0).is_none());
+    assert!(runtime.queue_view(false, true, 900.0).is_none());
     runtime.followups.push(super::super::Followup::new(
         0,
         "Local follow-up".into(),
         Vec::new(),
         None,
     ));
-    assert!(runtime.queue_view(false, 900.0).is_some());
+    assert!(runtime.queue_view(false, true, 900.0).is_some());
     runtime.selected_subagent = Some("child".into());
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.capabilities.queue_remove = true;
@@ -11034,7 +11614,7 @@ fn waiting_queue_is_bounded_and_independent_of_transcript_scroll() {
         .collect();
     let renderer = crate::app::tests::headless_renderer();
     for width in [320.0, 400.0, 960.0] {
-        let mut element = runtime.queue_view(false, width).unwrap();
+        let mut element = runtime.queue_view(false, true, width).unwrap();
         let mut tree = iced::advanced::widget::Tree::new(&element);
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -12839,7 +13419,7 @@ fn the_queue_heading_counts_and_folds_its_messages() {
         chat::QueuedMessage::new("b".into(), "Then the docs".into()),
     ];
     let size = iced::Size::new(600.0, 400.0);
-    let open = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    let open = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
     for expected in [
         "2 queued",
         "Check the build",
@@ -12856,7 +13436,7 @@ fn the_queue_heading_counts_and_folds_its_messages() {
         "no keyboard hint in {open:?}"
     );
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = runtime.queue_view(false, 900.0).unwrap();
+    let mut element = runtime.queue_view(false, true, 900.0).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, size);
     let accessible = element.as_widget().a11y_nodes(
         iced::advanced::Layout::new(&node),
@@ -12874,14 +13454,14 @@ fn the_queue_heading_counts_and_folds_its_messages() {
     drop(element);
 
     runtime.queue_collapsed = true;
-    let folded = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    let folded = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
     assert!(folded.iter().any(|text| text == "2 queued"));
     assert!(
         folded.iter().any(|text| text == "Check the build"),
         "folded, the queue shows what goes first: {folded:?}"
     );
     assert!(!folded.iter().any(|text| text.contains("Then the docs")));
-    let mut element = runtime.queue_view(false, 900.0).unwrap();
+    let mut element = runtime.queue_view(false, true, 900.0).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, size);
     assert!(node.size().height < open_height);
     let accessible = element.as_widget().a11y_nodes(
@@ -12921,6 +13501,8 @@ fn key(named: keyboard::key::Named, modifiers: keyboard::Modifiers) -> text_edit
         modifiers,
         text: None,
         status: text_editor::Status::Focused { is_hovered: false },
+        repeat: false,
+        composing: false,
     }
 }
 
@@ -15427,6 +16009,53 @@ fn switching_review_and_fork_popover_keeps_the_composer_visible_at_600px() {
     }
 }
 
+/// The keyboard stays in the `+` menu's search while the arrows mark a row,
+/// so the search names that row to a screen reader.
+#[test]
+fn the_composer_menu_search_names_the_marked_row_to_assistive_technologies() {
+    use iced_accessibility::{
+        A11yId, IdEq,
+        accesskit::{NodeId, Role},
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.commands = ["/review", "/status"]
+        .map(|name| chat::SlashCommand {
+            name: name.into(),
+            description: String::new(),
+        })
+        .into();
+    runtime.composer_actions = true;
+    runtime.composer_search_focused = true;
+    let row = runtime
+        .step_composer_menu(false, false, false)
+        .expect("a second row to mark");
+    let marked = {
+        let entries = runtime.composer_menu(false, false);
+        runtime.composer_menu_controls(&entries)[row].clone()
+    };
+    let marked = NodeId::from(A11yId::from(marked));
+    let mut menu = runtime.composer_menu_view(false, false);
+    let (tree, node) = laid_out(&mut menu, &renderer, iced::Size::new(500.0, 600.0));
+    let accessible = menu.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let search = a11y_nodes(&accessible)
+        .find(|node| node.node().role() == Role::EditableComboBox)
+        .expect("the search reads as a combo box");
+    assert_eq!(search.node().active_descendant(), Some(marked));
+    let id = A11yId::from(marked);
+    let option = a11y_nodes(&accessible)
+        .find(|node| IdEq::eq(node.id(), &id))
+        .expect("the marked row is in the tree");
+    assert_eq!(option.node().role(), Role::ListBoxOption);
+    assert_eq!(option.node().is_selected(), Some(true));
+}
+
 /// The composer is one row, `+ | draft | send | stop`, at every width.
 /// Send is offered only for a draft, and a busy conversation always
 /// offers Stop after it.
@@ -15632,6 +16261,12 @@ fn stop_and_send_now_each_say_what_the_other_does() {
         .unwrap_or_else(|| panic!("Send now: {nodes:?}"));
     assert!(
         send_now.1.contains("keep running") && send_now.1.contains("Stop ends the turn"),
+        "{send_now:?}"
+    );
+    assert!(
+        send_now
+            .1
+            .ends_with("With nothing typed, Enter does the same."),
         "{send_now:?}"
     );
 }
@@ -16590,7 +17225,7 @@ fn a_send_now_under_way_says_how_it_stands() {
     let renderer = crate::app::tests::headless_renderer();
     let size = iced::Size::new(900.0, 400.0);
     let labels = |runtime: &Runtime| -> Vec<String> {
-        let mut element = runtime.queue_view(false, 900.0).unwrap();
+        let mut element = runtime.queue_view(false, true, 900.0).unwrap();
         let (tree, node) = laid_out(&mut element, &renderer, size);
         let accessible =
             element
@@ -16660,7 +17295,7 @@ fn a_send_now_under_way_says_how_it_stands() {
 /// shows and offers.
 pub(in crate::app::chat_ui) fn queue_shown(runtime: &Runtime, width: f32) -> (f32, Vec<String>) {
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = runtime.queue_view(false, width).unwrap();
+    let mut element = runtime.queue_view(false, true, width).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 400.0));
     let accessible = element.as_widget().a11y_nodes(
         iced::advanced::Layout::new(&node),
@@ -16823,6 +17458,197 @@ fn a_queued_message_names_its_files_beside_its_controls() {
     says(&runtime, "Next turn. Sent when this turn ends");
 }
 
+fn waiting_on(
+    entries: impl IntoIterator<Item = (Option<Sender>, &'static str)>,
+) -> waiting_work::Waiting {
+    waiting_work::Waiting::of(
+        entries
+            .into_iter()
+            .map(|(from, text)| waiting_work::tests::entry(from, text))
+            .collect(),
+    )
+}
+
+fn lead() -> Option<Sender> {
+    Some(Sender::Chat {
+        title: Some("Lead".into()),
+    })
+}
+
+/// What another agent queued is a line of the queue which says whose it is
+/// and what it waits for. The person can drop it, not change it.
+#[test]
+fn what_others_sent_names_its_sender_and_can_only_be_removed() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    assert!(runtime.queue_is_empty());
+    runtime.waiting_work = waiting_on([(lead(), "Check the build")]);
+    assert!(!runtime.queue_is_empty());
+    let size = iced::Size::new(900.0, 400.0);
+    let says = |runtime: &Runtime, expected: &str| {
+        let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
+        assert!(
+            shown.iter().any(|text| text == "Lead: Check the build"),
+            "{shown:?}"
+        );
+        let (_, names) = queue_shown(runtime, 900.0);
+        assert!(
+            names.iter().any(|name| name.starts_with(expected)),
+            "{expected} in {names:?}"
+        );
+        for (control, there) in [
+            ("Remove from the queue", true),
+            ("Take back to edit", false),
+            ("Send now", false),
+        ] {
+            assert_eq!(names.iter().any(|name| name == control), there, "{names:?}");
+        }
+    };
+    says(&runtime, "Sending…");
+    Arc::make_mut(&mut runtime.snapshot).busy = true;
+    says(&runtime, "Next turn");
+    runtime.update_holds = true;
+    says(&runtime, "After the update");
+    runtime.update_holds = false;
+    Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
+    says(&runtime, "Goes after the stop");
+    for (waits, expected) in [
+        (For::Usage, "Waiting for usage"),
+        (For::Access, "Waiting. The agent can't take work now"),
+        (For::Slot, "Waiting for an agent slot"),
+    ] {
+        runtime.waiting_work = waiting_work::Waiting::of(vec![crate::chat::waiting_work::Entry {
+            waits,
+            ..waiting_work::tests::entry(lead(), "Check the build")
+        }]);
+        says(&runtime, expected);
+    }
+}
+
+/// A message lets the reader's own waiting messages go first, for as long as
+/// they wait, and says so. A prompt goes by itself.
+#[test]
+fn what_others_sent_says_when_it_goes_after_the_readers() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.capabilities.queue_holds = true;
+    let mut message = chat::QueuedMessage::new("a".into(), "Mine".into());
+    message.delivery = chat::QueueDelivery::NextTurn;
+    snapshot.queued_messages = vec![message];
+    let after = |after_person| {
+        waiting_work::Waiting::of(vec![crate::chat::waiting_work::Entry {
+            after_person,
+            ..waiting_work::tests::entry(lead(), "Check the build")
+        }])
+    };
+    let says = |runtime: &Runtime, expected: &str| {
+        let (_, names) = queue_shown(runtime, 900.0);
+        names.iter().any(|name| name.starts_with(expected))
+    };
+    runtime.waiting_work = after(true);
+    assert!(says(&runtime, "Waiting for you"));
+    assert!(says(&runtime, "After your messages"));
+    assert!(!says(&runtime, "Sending…"));
+    runtime.waiting_work = after(false);
+    assert!(says(&runtime, "Sending…"));
+    assert!(!says(&runtime, "After your messages"));
+    // Still true while a turn runs, or is stopped from elsewhere.
+    runtime.waiting_work = after(true);
+    Arc::make_mut(&mut runtime.snapshot).busy = true;
+    assert!(says(&runtime, "After your messages"));
+    Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
+    assert!(says(&runtime, "After your messages"));
+    // With none of the reader's left, it goes.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = false;
+    snapshot.detail.clear();
+    snapshot.queued_messages.clear();
+    assert!(says(&runtime, "Sending…"));
+}
+
+/// Taking everything back brings the person's own messages alone.
+#[test]
+fn what_others_sent_never_returns_to_the_composer() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    runtime.waiting_work = waiting_on([(lead(), "Check the build")]);
+    assert!(!runtime.can_take_back_all());
+    assert_eq!(runtime.send_now_count(), 0);
+}
+
+/// The heading counts every message, but what it says of when they go, and the
+/// numbers under it, are of the person's own. The others each say when.
+#[test]
+fn a_heading_over_mixed_senders_speaks_only_of_ones_own() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    snapshot.capabilities.send_queued_now = true;
+    snapshot.queued_messages = vec![chat::QueuedMessage::new("a".into(), "Mine".into())];
+    runtime.waiting_work = waiting_on([(lead(), "First"), (Some(Sender::Cagents), "Second")]);
+    let size = iced::Size::new(900.0, 400.0);
+    let shown =
+        |runtime: &Runtime| texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
+    let lines = shown(&runtime);
+    for expected in [
+        "3 queued",
+        "Mine",
+        "Lead: First",
+        "cagents: Second",
+        "Send 1 now",
+    ] {
+        assert!(
+            lines.iter().any(|text| text == expected),
+            "{expected} in {lines:?}"
+        );
+    }
+    assert!(!lines.iter().any(|text| text == "1"), "{lines:?}");
+    Arc::make_mut(&mut runtime.snapshot)
+        .queued_messages
+        .push(chat::QueuedMessage::new("b".into(), "Mine too".into()));
+    let lines = shown(&runtime);
+    for (place, there) in [("1", true), ("2", true), ("3", false)] {
+        assert_eq!(
+            lines.iter().any(|text| text == place),
+            there,
+            "{place} in {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn stop_says_that_what_others_sent_stays() {
+    const STAYS: &str = "What others sent stays queued.";
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    let stop = |runtime: &Runtime| {
+        described(runtime)
+            .into_iter()
+            .find(|(label, _)| label.starts_with("Stop the turn"))
+            .expect("Stop")
+            .1
+    };
+    runtime.waiting_work = waiting_on([(lead(), "Check the build")]);
+    let says = stop(&runtime);
+    assert!(says.ends_with(STAYS), "{says}");
+    assert!(!says.contains("return to the composer"), "{says}");
+    Arc::make_mut(&mut runtime.snapshot).queued_messages =
+        vec![chat::QueuedMessage::new("a".into(), "Mine".into())];
+    let says = stop(&runtime);
+    assert!(
+        says.contains("Your queued messages return to the composer.") && says.ends_with(STAYS),
+        "{says}"
+    );
+    // A stop withdraws what cagents itself wrote.
+    runtime.waiting_work = waiting_on([(Some(Sender::Cagents), "Merged")]);
+    let says = stop(&runtime);
+    assert!(!says.contains(STAYS), "{says}");
+}
+
 /// Rows are numbered only while every message goes the same way, so a number
 /// is always a place in the order they go.
 #[test]
@@ -16840,7 +17666,7 @@ fn queued_messages_are_numbered_only_in_the_order_they_go() {
         .into();
     let size = iced::Size::new(900.0, 400.0);
     let numbered = |runtime: &Runtime| {
-        let shown = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+        let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
         ["1", "2"].map(|place| shown.iter().any(|text| text == place))
     };
     assert_eq!(numbered(&runtime), [true, true]);
@@ -16898,7 +17724,7 @@ fn a_queued_messages_menu_closes_when_the_message_goes() {
             let mut messages: Vec<Message> = Vec::new();
             let mut frame = |runtime: &Runtime, events: &[iced::Event], at: iced::Point| {
                 let mut ui = UserInterface::build(
-                    runtime.queue_view(false, 900.0).unwrap(),
+                    runtime.queue_view(false, true, 900.0).unwrap(),
                     iced::Size::new(900.0, 600.0),
                     std::mem::take(&mut cache),
                     &mut renderer,
@@ -16990,7 +17816,7 @@ fn a_sent_message_leaves_the_waiting_ones_their_order_and_timing() {
     // Folded, it shows the first that waits, not the one already gone.
     runtime.queue_collapsed = true;
     let size = iced::Size::new(900.0, 400.0);
-    let shown = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
     assert!(shown.iter().any(|text| text == "Message 1"), "{shown:?}");
 }
 
@@ -17048,7 +17874,7 @@ fn a_folded_queue_names_a_message_of_files_alone() {
         ));
     }
     let size = iced::Size::new(900.0, 400.0);
-    let shown = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
     assert!(shown.iter().any(|text| text == "notes.txt"), "{shown:?}");
 }
 
@@ -17158,7 +17984,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     assert_eq!(runtime.send_now_count(), 2);
     assert!(runtime.can_send_now());
     assert_eq!(runtime.queue_title(2), "Queued · 2 · waiting for you");
-    assert!(runtime.queue_view(false, 900.0).is_some());
+    assert!(runtime.queue_view(false, true, 900.0).is_some());
     // Without a turn running Send now needs no say-so to steer.
     Arc::make_mut(&mut runtime.snapshot)
         .capabilities
@@ -17179,7 +18005,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     assert_eq!(runtime.submit_modes()[0], PromptMode::Steer);
     Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
     assert!(!runtime.can_send_now());
-    assert!(runtime.send_now_control(false, 2, 900.0).is_none());
+    assert!(runtime.send_now_control(false, true, 2, 900.0).is_none());
     assert_eq!(
         runtime.send_now_waits().as_deref(),
         Some(
@@ -17202,7 +18028,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     // The control fits beside the heading at narrow and wide widths.
     let renderer = crate::app::tests::headless_renderer();
     for width in [320.0, 960.0] {
-        let mut element = runtime.queue_view(false, width).unwrap();
+        let mut element = runtime.queue_view(false, true, width).unwrap();
         let mut tree = iced::advanced::widget::Tree::new(&element);
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -17693,6 +18519,7 @@ fn repeated_completions_are_distinct_options() {
     let row = completion::Candidate {
         kind: completion::Kind::Command,
         name: "review",
+        also: &[],
         insertion: Cow::Borrowed("/review"),
         description: "",
     };

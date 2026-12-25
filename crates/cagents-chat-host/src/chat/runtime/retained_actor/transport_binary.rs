@@ -54,6 +54,15 @@ impl ReceiptPresentation {
     }
 }
 
+/// The conversation's state in what a read of its transcript returned.
+fn presented(response: &mut ServerResponse) -> Option<&mut Snapshot> {
+    match response {
+        ServerResponse::ChatSnapshot { snapshot, .. } => snapshot.as_mut(),
+        ServerResponse::ChatUpdate { update, .. } => Some(&mut update.metadata),
+        _ => None,
+    }
+}
+
 impl RemoteActor {
     /// The conversation as the reader should show it. A read changes nothing
     /// in the helper, so a connection the live helper breaks off is tried
@@ -78,19 +87,13 @@ impl RemoteActor {
             .map(|mut response| {
                 // Older helpers report idle retirement in resident metadata
                 // but omit it from their JSON presentation.
-                if let PreparedResponse::Decoded(response) = &mut response {
-                    let metadata = match response {
-                        ServerResponse::ChatSnapshot { snapshot, .. } => snapshot.as_mut(),
-                        ServerResponse::ChatUpdate { update, .. } => Some(&mut update.metadata),
-                        _ => None,
-                    };
-                    if let Some(metadata) = metadata
-                        && metadata.exited
-                        && !metadata.provider_parked
-                    {
-                        let state = self.state();
-                        metadata.provider_parked = state.completed && state.provider_parked;
-                    }
+                if let PreparedResponse::Decoded(response) = &mut response
+                    && let Some(metadata) = presented(response)
+                    && metadata.exited
+                    && !metadata.provider_parked
+                {
+                    let state = self.state();
+                    metadata.provider_parked = state.completed && state.provider_parked;
                 }
                 if self.shows_internal_prompts_as_users() {
                     crate::agent_execution::mailbox::present_internal_prompts(response)
@@ -210,6 +213,63 @@ impl RemoteActor {
             )
         })
     }
+    /// What the person wrote in the helper's transcript after `since`. `None`
+    /// from a helper that predates the question as it is asked now.
+    pub(in crate::chat::runtime) fn asked(
+        &self,
+        since: u64,
+    ) -> Result<Option<crate::chat::asked::Asked>, ReadFailure> {
+        self.read_by("asked", Instant::now() + READ_WAIT, |deadline| {
+            Ok(
+                match self.answer_until::<crate::chat::asked::Asked>(
+                    crate::chat::asked::METHOD,
+                    json!([since]),
+                    deadline,
+                )? {
+                    Ok(asked) => Ok(Some(asked)),
+                    Err(refusal) if refusal == UNKNOWN_METHOD => Ok(None),
+                    Err(refusal) => Err(refusal),
+                },
+            )
+        })
+    }
+    /// The conversation with its newest messages; see
+    /// [`Handle::newest`](crate::chat::runtime::Handle::newest).
+    pub(in crate::chat::runtime) fn newest(&self) -> Result<Snapshot, ReadFailure> {
+        let ended = self
+            .0
+            .final_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some();
+        let read = if ended {
+            None
+        } else {
+            self.read_by("newest", Instant::now() + READ_WAIT, |deadline| {
+                Ok(
+                    match self.answer_until::<Value>("newest", json!([]), deadline)? {
+                        Ok(answer) => Ok(Some(read_newest(answer)?)),
+                        Err(refusal) if refusal == UNKNOWN_METHOD => Ok(None),
+                        Err(refusal) => Err(refusal),
+                    },
+                )
+            })?
+        };
+        if let Some(mut snapshot) = read {
+            self.state()
+                .bind_snapshot(self.0.identity.instance, &mut snapshot);
+            self.received(&mut snapshot);
+            return Ok(snapshot);
+        }
+        // What a helper that has ended, or predates this read, can give is
+        // the window its readers share, which may end before the newest
+        // messages.
+        self.snapshot(None)
+            .filter(|snapshot| !snapshot.has_later)
+            .ok_or_else(|| {
+                ReadFailure::from("The conversation's newest messages cannot be read".to_owned())
+            })
+    }
     /// Make a read-only request until it is answered or `deadline` passes.
     /// `attempt` keeps the helper's refusal, which is returned at once, apart
     /// from a failed exchange. An exchange the live helper did not finish is
@@ -290,18 +350,20 @@ impl RemoteActor {
             binary
         };
         if !binary {
-            return Ok(self
-                .answer_until::<Option<ServerResponse>>(
-                    "presentation",
-                    json!([id, after]),
-                    deadline,
-                )?
-                .map(|response| {
-                    PreparedResponse::Decoded(response.unwrap_or(ServerResponse::ChatSnapshot {
+            return match self.answer_until::<Option<ServerResponse>>(
+                "presentation",
+                json!([id, after]),
+                deadline,
+            )? {
+                Ok(response) => {
+                    let response = response.unwrap_or(ServerResponse::ChatSnapshot {
                         chat_id: id,
                         snapshot: None,
-                    }))
-                }));
+                    });
+                    self.bind_presented(response.into()).map(Ok)
+                }
+                Err(refusal) => Ok(Err(refusal)),
+            };
         }
         let bytes = (|| {
             #[cfg(debug_assertions)]
@@ -336,7 +398,21 @@ impl RemoteActor {
         let offset = bytes.len() - rest.len();
         let mut bytes = bytes;
         bytes.drain(..offset);
-        Ok(Ok(PreparedResponse::EncodedChat { chat_id: id, bytes }))
+        self.bind_presented(PreparedResponse::EncodedChat { chat_id: id, bytes })
+            .map(Ok)
+    }
+    /// Shows the requests in what a helper presented under ids cagents makes,
+    /// when the helper doesn't. Only such a helper's transcript is decoded.
+    fn bind_presented(&self, response: PreparedResponse) -> Result<PreparedResponse, String> {
+        let state = self.state();
+        if state.binds_requests {
+            return Ok(response);
+        }
+        let mut response = response.decode()?;
+        if let Some(metadata) = presented(&mut response) {
+            state.bind_snapshot(self.0.identity.instance, metadata);
+        }
+        Ok(response.into())
     }
     /// Ask the reader to read the conversation again after `delay`, unless
     /// it is already due to sooner.

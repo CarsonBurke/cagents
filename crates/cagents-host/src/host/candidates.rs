@@ -10,7 +10,6 @@ mod store;
 use crate::digest::sha256_hex;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fmt::Write,
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -23,18 +22,25 @@ use std::{
 use uuid::Uuid;
 
 use crate::{
-    agent_execution::{Authority, Lineage, Origin},
+    agent_execution::{Authority, Lineage, Origin, mailbox::MAX_MESSAGE_BYTES},
     candidates::{
         Candidate, CandidateId, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
-        FeedbackReceipt, ListFilter, ListRow, ListRowsPage, MAX_LIMIT, MAX_TEXT_BYTES, Request,
-        Response, Revision, SessionStatus, State,
+        FeedbackReceipt, InlineComment, ListFilter, ListRow, ListRowsPage, MAX_LIMIT,
+        MAX_TEXT_BYTES, Request, Response, Revision, SessionStatus, State,
     },
     model::{ChannelId, ChannelTitleSource, MessageId, ProjectKind, TerminalId},
+    prompt_data::Prompt,
     terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerMessage},
     workspace_model::ModelEdit,
 };
 
-use super::{agent_execution, client, model::Registry, state::SharedHost, workspace};
+use super::{
+    agent_execution::{self, candidates::FeedbackText},
+    client,
+    model::Registry,
+    state::SharedHost,
+    workspace,
+};
 
 #[derive(Clone)]
 pub(super) struct Handle(Arc<Inner>);
@@ -279,9 +285,7 @@ impl Handle {
                     return Ok(());
                 };
                 let candidate = self.store().candidate(id)?;
-                // The event was validated before it was stored. Its title may
-                // have changed since then, and does not identify the feedback.
-                let text = feedback_text_with_title(id, "", feedback)?;
+                let text = feedback_text(&candidate, feedback)?;
                 let delivery = match destination {
                     FeedbackDestination::Author => {
                         if let Some(author) = &candidate.author {
@@ -394,7 +398,7 @@ impl Handle {
                     .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
                 for event in &mut page.events {
                     if let Some(registry) = &registry {
-                        project_feedback(registry, event);
+                        project_feedback(registry, id, event);
                     }
                     if let EventKind::SessionLinked {
                         agent: Some(agent),
@@ -895,36 +899,40 @@ impl Handle {
                 delivery: FeedbackDelivery::Pending,
             },
         )?;
-        if let EventKind::Feedback {
+        let mut receipt = if let EventKind::Feedback {
             delivery:
                 delivery @ (FeedbackDelivery::Started { .. } | FeedbackDelivery::FailedToStart { .. }),
             ..
         } = &event.kind
         {
-            return Ok(FeedbackReceipt {
+            FeedbackReceipt {
                 delivery: delivery.clone(),
                 event,
-            });
-        }
-        let result = match destination {
-            FeedbackDestination::Author => candidate
-                .author
-                .as_ref()
-                .ok_or_else(|| "The candidate has no authoring session".to_owned())
-                .and_then(|author| {
-                    agent_execution::candidates::deliver_author(host, author, feedback_id, text)
-                }),
-            FeedbackDestination::NewSession { provider, account } => {
-                self.deliver_new(host, &candidate, feedback_id, text, provider, account)
             }
+        } else {
+            let result = match destination {
+                FeedbackDestination::Author => candidate
+                    .author
+                    .as_ref()
+                    .ok_or_else(|| "The candidate has no authoring session".to_owned())
+                    .and_then(|author| {
+                        agent_execution::candidates::deliver_author(
+                            host,
+                            author,
+                            feedback_id,
+                            &text,
+                        )
+                    }),
+                FeedbackDestination::NewSession { provider, account } => {
+                    self.deliver_new(host, &candidate, feedback_id, &text, provider, account)
+                }
+            };
+            let delivery = result.unwrap_or_else(FeedbackDelivery::Failed);
+            self.store().finish_feedback(id, event, delivery)?
         };
-        let delivery = result.unwrap_or_else(FeedbackDelivery::Failed);
-        let mut receipt = self.store().finish_feedback(id, event, delivery)?;
-        if matches!(receipt.delivery, FeedbackDelivery::Sent { .. })
-            && let Ok(registry) = agent_execution::registry(host)
-        {
+        if let Ok(registry) = agent_execution::registry(host) {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            project_feedback(&registry, &mut receipt.event);
+            project_feedback(&registry, id, &mut receipt.event);
             if let EventKind::Feedback { delivery, .. } = &receipt.event.kind {
                 receipt.delivery = delivery.clone();
             }
@@ -937,7 +945,7 @@ impl Handle {
         host: &SharedHost,
         candidate: &Candidate,
         feedback_id: Uuid,
-        text: String,
+        text: &FeedbackText,
         provider: Option<crate::agent::Provider>,
         account: Option<crate::account::AccountId>,
     ) -> Result<FeedbackDelivery, String> {
@@ -945,7 +953,7 @@ impl Handle {
             host,
             candidate,
             feedback_id,
-            &text,
+            text,
             provider,
             account.as_ref(),
         )? {
@@ -1290,28 +1298,31 @@ fn validate_pr(pr: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The message feedback is delivered as. Its first line names the
-/// candidate by title as well as ID, as a new session's provider may title
-/// the conversation from it.
-fn feedback_text(candidate: &Candidate, feedback: &Feedback) -> Result<String, String> {
-    feedback_text_with_title(candidate.id, &candidate.title, feedback)
-}
-
-fn feedback_text_with_title(
-    id: CandidateId,
-    title: &str,
+/// The message feedback is delivered as: what the person wrote, and then what
+/// it is about as data, since agents chose the title and the files' names. Its
+/// first line starts so that a new session's conversation isn't named after it.
+pub(super) fn feedback_text(
+    candidate: &Candidate,
     feedback: &Feedback,
-) -> Result<String, String> {
-    let mut text = format!("Feedback on candidate \"{title}\" ({id})\n\n");
+) -> Result<FeedbackText, String> {
+    let id = candidate.id;
+    let mut words = format!("Context: the person's feedback on candidate {id}.");
+    let mut body = String::new();
+    let mut places = Vec::new();
     match feedback {
         Feedback::Comment(comment) => {
             validate_text(comment, true)?;
-            text.push_str(comment);
+            body.push_str(comment);
+            words.push_str("\n\n");
+            words.push_str(comment);
         }
         Feedback::Review(comments) => {
             if comments.is_empty() || comments.len() > 100 {
                 return Err("A review must contain 1–100 inline comments".into());
             }
+            words.push_str(
+                " The JSON after the comments says which line of which file each is about.",
+            );
             for (index, comment) in comments.iter().enumerate() {
                 let file = repository_file(&comment.file)
                     .filter(|_| {
@@ -1320,47 +1331,76 @@ fn feedback_text_with_title(
                     })
                     .ok_or("Use a repository-relative file, positive line and full Git commit ID for each anchor")?;
                 validate_text(&comment.text, true)?;
+                let InlineComment {
+                    line, commit, text, ..
+                } = comment;
                 if index > 0 {
-                    text.push_str("\n\n");
+                    body.push_str("\n\n");
                 }
-                write!(
-                    text,
-                    "{}:{} ({})\n{}",
-                    file, comment.line, comment.commit, comment.text
-                )
-                .expect("writing to a string cannot fail");
-                if text.len() > MAX_TEXT_BYTES {
-                    return Err(format!(
-                        "Feedback and its references must fit in {MAX_TEXT_BYTES} bytes"
-                    ));
+                body.push_str(&format!("{file}:{line} ({commit})\n{text}"));
+                if body.len() > MAX_TEXT_BYTES {
+                    break;
                 }
+                let number = index + 1;
+                words.push_str(&format!("\n\nComment {number}:\n{text}"));
+                places.push(serde_json::json!({
+                    "comment": number,
+                    "file": file,
+                    "line": line,
+                    "commit": commit,
+                }));
             }
         }
     }
-    if text.len() > MAX_TEXT_BYTES {
+    if body.len() > MAX_TEXT_BYTES {
         return Err(format!(
             "Feedback and its references must fit in {MAX_TEXT_BYTES} bytes"
         ));
     }
-    Ok(text)
+    let mut data = Vec::new();
+    if !places.is_empty() {
+        data.push(("comments", places.into()));
+    }
+    // Last, for `FeedbackText::is` to find.
+    data.push((FeedbackText::TITLE, candidate.title.as_str().into()));
+    let mut prompt = Prompt::new(words);
+    prompt.data(data);
+    let text = prompt.finish();
+    // Names are longer as data when they hold hidden characters.
+    if text.len() > MAX_MESSAGE_BYTES {
+        return Err("The files' names are too long. Comment on fewer lines at once".into());
+    }
+    Ok(FeedbackText { text, body })
 }
 
-fn project_feedback(registry: &Registry, event: &mut Event) {
-    let EventKind::Feedback { delivery, .. } = &mut event.kind else {
+/// Says what has become by now of feedback that was handed over: how far the
+/// author's mailbox has it, or whether its new agent started.
+fn project_feedback(registry: &Registry, candidate: CandidateId, event: &mut Event) {
+    let EventKind::Feedback {
+        id: feedback,
+        delivery,
+        ..
+    } = &mut event.kind
+    else {
         return;
     };
-    let FeedbackDelivery::Sent { message } = *delivery else {
-        return;
-    };
-    match registry.message(message) {
-        Ok(posted) => {
-            *delivery = FeedbackDelivery::AuthorMailbox {
+    let current = match *delivery {
+        FeedbackDelivery::Sent { message } => registry.message(message).map(|posted| {
+            Some(FeedbackDelivery::AuthorMailbox {
                 message,
                 state: posted.map(|posted| posted.state),
-            };
+            })
+        }),
+        FeedbackDelivery::Started { .. } => {
+            agent_execution::candidates::new_feedback(registry, candidate, *feedback)
         }
+        _ => return,
+    };
+    match current {
+        Ok(Some(current)) => *delivery = current,
+        Ok(None) => {}
         Err(error) => {
-            tracing::debug!(%message, %error, "could not read candidate feedback delivery");
+            tracing::debug!(%feedback, %error, "could not read candidate feedback delivery");
         }
     }
 }

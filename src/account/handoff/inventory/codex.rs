@@ -1,9 +1,7 @@
-use crate::agent::codex::{rollout_ids, thread_index};
+use crate::agent::codex::{RolloutHead, rollout_ids, thread_index};
 use rusqlite::{Connection, OptionalExtension};
-use serde::Deserialize;
 use std::{
     fs, io,
-    io::{BufRead as _, BufReader},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -14,7 +12,7 @@ const COMPRESSED: &str = ".zst";
 const METADATA_LIMIT: u64 = 1024 * 1024;
 
 // Codex appends an underscore and the immutable rollout ID on revert.
-pub(super) fn identity(path: &Path) -> Option<(Uuid, bool)> {
+pub(in crate::account::handoff) fn identity(path: &Path) -> Option<(Uuid, bool)> {
     let plain = plain_sibling(path);
     if plain.extension()? != "jsonl" {
         return None;
@@ -23,7 +21,7 @@ pub(super) fn identity(path: &Path) -> Option<(Uuid, bool)> {
     Some((Uuid::parse_str(thread).ok()?, rollout.is_some()))
 }
 
-pub(super) fn plain_sibling(path: &Path) -> PathBuf {
+pub(in crate::account::handoff) fn plain_sibling(path: &Path) -> PathBuf {
     match path
         .file_name()
         .and_then(|name| name.to_str())
@@ -34,29 +32,33 @@ pub(super) fn plain_sibling(path: &Path) -> PathBuf {
     }
 }
 
-#[derive(Deserialize)]
-struct SessionMeta {
-    id: Uuid,
-    #[serde(rename = "history_mode")]
-    _history_mode: Option<HistoryMode>,
-    history_base: Option<serde::de::IgnoredAny>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum HistoryMode {
-    Legacy,
-    Paginated,
-}
-
 pub(super) fn check_metadata(path: &Path, id: Uuid) -> Result<(), String> {
+    if metadata(path, id)?.history_base.is_some() {
+        return Err("The rollout depends on history in another rollout.".into());
+    }
+    Ok(())
+}
+
+/// What the rollout at `path` says of itself, which is thread `id`'s.
+pub(in crate::account::handoff) fn metadata(path: &Path, id: Uuid) -> Result<RolloutHead, String> {
     let file = open_transcript(path).map_err(|error| error.to_string())?;
     require_regular(&file).map_err(|error| error.to_string())?;
-    if path.extension().is_some_and(|ext| ext == "zst") {
-        read_metadata(decoder(file).map_err(|error| error.to_string())?, id)
+    let head = if path.extension().is_some_and(|ext| ext == "zst") {
+        RolloutHead::try_read(decoder(file).map_err(|error| error.to_string())?)
     } else {
-        read_metadata(file, id)
+        RolloutHead::try_read(file)
+    }?;
+    if !matches!(
+        head.history_mode.as_deref(),
+        None | Some("legacy" | "paginated")
+    ) {
+        return Err("The rollout keeps its history in an unsupported way.".into());
     }
+    let thread = head.id.as_deref();
+    if thread.and_then(|thread| Uuid::parse_str(thread).ok()) != Some(id) {
+        return Err("The rollout belongs to a different thread.".into());
+    }
+    Ok(head)
 }
 
 fn decoder<R: io::Read>(file: R) -> io::Result<impl io::Read> {
@@ -68,38 +70,6 @@ fn decoder<R: io::Read>(file: R) -> io::Result<impl io::Read> {
 /// Reads a compressed rollout from its start.
 pub(super) fn decoded(file: &fs::File) -> io::Result<Box<dyn io::Read + '_>> {
     Ok(Box::new(decoder(file)?))
-}
-
-fn read_metadata(reader: impl io::Read, id: Uuid) -> Result<(), String> {
-    #[derive(Deserialize)]
-    #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
-    enum Record {
-        SessionMeta(SessionMeta),
-    }
-
-    let mut reader = BufReader::new(reader.take(METADATA_LIMIT));
-    let mut line = String::new();
-    loop {
-        let length = reader
-            .read_line(&mut line)
-            .map_err(|error| error.to_string())?;
-        if length == 0 || !line.ends_with('\n') {
-            return Err("The rollout is missing bounded session metadata.".into());
-        }
-        if !line.trim().is_empty() {
-            break;
-        }
-        line.clear();
-    }
-    let Record::SessionMeta(meta) = serde_json::from_str(&line)
-        .map_err(|_| "The rollout starts with unsupported session metadata.")?;
-    if meta.id != id {
-        return Err("The rollout belongs to a different thread.".into());
-    }
-    if meta.history_base.is_some() {
-        return Err("The rollout depends on history in another rollout.".into());
-    }
-    Ok(())
 }
 
 pub(super) fn index(home: &Path) -> Result<Option<Connection>, String> {

@@ -20,6 +20,9 @@ const MAX_PROJECT_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// State reconciliation that has no completion event gets a bounded retry,
 /// but never keeps a permanent application clock alive.
 const RECONCILIATION_RETRY: Duration = Duration::from_secs(10);
+/// How soon it is retried once what held it back is gone. A draft cleared to
+/// be written again gets this long before its pane is replaced.
+const RECONCILIATION_SOON: Duration = Duration::from_secs(1);
 /// How long after a watched change to the Changes panel's checkout the panel
 /// reads it again, and the least time between one such read ending and the
 /// next beginning. An agent's edits come in bursts, and every change of one
@@ -450,6 +453,13 @@ impl State {
         self.reconciliation_due.get_or_insert_with(Instant::now);
     }
 
+    /// Brings the reconciliation wake forward, now that what held it back is
+    /// gone.
+    pub(super) fn hasten_reconciliation(&mut self) {
+        let soon = Instant::now() + RECONCILIATION_SOON;
+        self.reconciliation_due = Some(self.reconciliation_due.map_or(soon, |due| due.min(soon)));
+    }
+
     fn reconcile_deadline(&mut self, needed: bool) {
         if needed {
             self.reconciliation_due
@@ -481,6 +491,19 @@ impl State {
     /// refused, makes the project wait longer before the next.
     pub(super) fn finished(&mut self, project: ProjectId, succeeded: bool) {
         self.schedule.finished(project, succeeded);
+    }
+
+    /// A read of GitHub finished with what `availability` says. Without a
+    /// connection it cost GitHub nothing, so the next keeps its time: the rows
+    /// are then current again soon after the network is back.
+    pub(super) fn finished_github(
+        &mut self,
+        project: ProjectId,
+        availability: &GitHubAvailability,
+    ) {
+        if !availability.is_out_of_reach() {
+            self.finished(project, availability.refresh_succeeded());
+        }
     }
 
     /// Records that a read answered with `project`'s pull requests at `at`
@@ -848,7 +871,7 @@ impl Cagents {
     /// The one next refresh wake.  This is deliberately a deadline instead of
     /// an interval: a quiet workspace has no subscription at all, while a
     /// GitHub backoff or failed watch wakes exactly when it can do work again.
-    fn refresh_deadline(&self, now: Instant) -> Option<Instant> {
+    pub(super) fn refresh_deadline(&self, now: Instant) -> Option<Instant> {
         let mut deadline = None;
         let mut include = |candidate: Option<Instant>| {
             if let Some(candidate) = candidate {
@@ -859,6 +882,7 @@ impl Cagents {
 
         include(self.refresh_ui.reconciliation_due);
         include(self.refresh_ui.pull_requests_due);
+        include(self.first_send_reason_due());
 
         if crate::device::is_remote() {
             include(self.project_refresh_deadline(now, true));
@@ -1202,10 +1226,13 @@ impl Cagents {
             self.work_ui.watch_detached();
         }
         crate::ui_controls::animate_activity(now_watching);
+        // Not part of catching up, which regained focus also does and hiding
+        // doesn't.
+        let load = self.sync_device_load_watch();
         if now_watching && !was_watching {
-            self.catch_up_watching()
+            Task::batch([load, self.catch_up_watching()])
         } else {
-            Task::none()
+            load
         }
     }
 
@@ -1756,6 +1783,26 @@ mod tests {
         app.refresh_ui.arm_reconciliation();
 
         assert_ne!(app.refresh_subscription().units(), 0);
+    }
+
+    #[test]
+    fn a_blocked_scope_set_free_is_reconciled_sooner_than_its_retry() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        app.shared_views
+            .blocked
+            .insert(crate::workspace_model::views::Scope::Channel(
+                crate::model::ChannelId::new(),
+            ));
+        app.sync_refresh_reconciliation_deadline();
+        let retry = app.refresh_ui.reconciliation_due.unwrap();
+
+        app.refresh_ui.hasten_reconciliation();
+        app.sync_refresh_reconciliation_deadline();
+        let soon = app.refresh_ui.reconciliation_due.unwrap();
+        assert!(soon < retry);
+        // Asking again doesn't put it off.
+        app.refresh_ui.hasten_reconciliation();
+        assert_eq!(app.refresh_ui.reconciliation_due, Some(soon));
     }
 
     #[test]
@@ -2705,6 +2752,26 @@ mod tests {
             ),
             Some(selected)
         );
+    }
+
+    #[test]
+    fn a_project_read_without_a_connection_keeps_its_pace() {
+        let [project] = projects();
+        let mut state = State::default();
+        let offline = GitHubAvailability::Failed {
+            detail: "gh: error connecting to api.github.com".into(),
+        };
+        for _ in 0..40 {
+            state.finished_github(project, &offline);
+        }
+        assert!(state.schedule.failures.is_empty());
+        let refused = GitHubAvailability::Failed {
+            detail: "gh: Bad Gateway (HTTP 502)".into(),
+        };
+        state.finished_github(project, &refused);
+        assert_eq!(state.schedule.failures.get(&project), Some(&1));
+        state.finished_github(project, &GitHubAvailability::NotAssociated);
+        assert!(state.schedule.failures.is_empty());
     }
 
     #[test]

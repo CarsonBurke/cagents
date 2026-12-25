@@ -888,11 +888,19 @@ impl PendingRecovery {
                 .census
                 .terminals
                 .iter()
-                .any(|item| item.continuity.live_proof().as_ref() != Some(&self.source))
+                // A terminal that had already finished has no owner to prove.
+                .any(|item| {
+                    item.continuity
+                        .live_proof()
+                        .is_some_and(|proof| proof != self.source)
+                })
             || self.census.chats.iter().any(|item| {
                 item.proof.as_ref() != Some(&self.source)
                     || item.terminal.as_ref().is_some_and(|paired| {
-                        paired.continuity.live_proof().as_ref() != Some(&self.source)
+                        paired
+                            .continuity
+                            .live_proof()
+                            .is_some_and(|proof| proof != self.source)
                             || self
                                 .census
                                 .terminals

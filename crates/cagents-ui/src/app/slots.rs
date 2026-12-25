@@ -82,6 +82,13 @@ pub(super) struct Slots {
     entered_from: Option<EnteredFrom>,
 }
 
+impl Slots {
+    /// Has the window open without them. They keep their panes.
+    pub(super) fn hide(&mut self) {
+        self.active = false;
+    }
+}
+
 /// A channel, or a worktree or folder outside every channel, that the window
 /// showed.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

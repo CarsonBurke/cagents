@@ -1271,9 +1271,9 @@ fn saving_whether_to_resume_after_a_reboot_keeps_every_other_setting() {
 
     save_resume_sessions_after_reboot(&path, true).unwrap();
     assert_eq!(resume_sessions_after_reboot(&path), Ok(true));
-    let saved = load(&path).unwrap();
+    let kept = load(&path).unwrap();
     assert_eq!(
-        saved,
+        kept,
         AppSettings {
             resume_sessions_after_reboot: true,
             ..chosen.clone()
@@ -1287,6 +1287,14 @@ fn saving_whether_to_resume_after_a_reboot_keeps_every_other_setting() {
     assert_eq!(load(&path).unwrap(), chosen);
     let written: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(written.get("future_preference"), Some(&"kept".into()));
+
+    // Choosing its default over a value nothing here can read sets it too.
+    document.insert("resume_sessions_after_reboot".into(), "sometimes".into());
+    fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+    assert!(resume_sessions_after_reboot(&path).is_err());
+    save_resume_sessions_after_reboot(&path, false).unwrap();
+    assert_eq!(resume_sessions_after_reboot(&path), Ok(false));
+    assert_eq!(saved(&path)["future_preference"], "kept".into());
 
     // Without a file, it starts one this build reads whole.
     let fresh = directory.path().join("fresh").join("settings.toml");
@@ -2304,6 +2312,51 @@ fn a_chord_shows_as_the_keys_its_platform_prints() {
         ShownChord::from(parse_shortcut("alt+q").unwrap()),
         ShownChord::parse("Alt+Q").unwrap()
     );
+}
+
+/// A screen reader is given a chord in words, with no symbol or punctuation
+/// left for it to pass over.
+#[test]
+fn a_chord_is_spoken_in_words() {
+    let spoken = |raw: &str, platform| ShownChord::parse(raw).unwrap().spoken(platform);
+    let linux = ShortcutPlatform::Linux;
+    let mac = ShortcutPlatform::MacOs;
+    assert_eq!(spoken("shift+ctrl+p", linux), "Control Shift P");
+    assert_eq!(spoken("Super+Alt+t", linux), "Alt Super T");
+    assert_eq!(spoken("Ctrl+Comma", linux), "Control Comma");
+    assert_eq!(spoken("Alt+Down", linux), "Alt Down Arrow");
+    assert_eq!(spoken("Alt+PageUp", linux), "Alt Page Up");
+    assert_eq!(spoken("Shift+F8", linux), "Shift F8");
+    assert_eq!(spoken("Ctrl+Space", linux), "Control Space");
+    assert_eq!(spoken("Escape", linux), "Escape");
+    assert_eq!(spoken("Shift+Enter", linux), "Shift Enter");
+
+    assert_eq!(spoken("Cmd+Shift+P", mac), "Shift Command P");
+    assert_eq!(
+        spoken("ctrl+option+cmd+shift+k", mac),
+        "Control Option Shift Command K"
+    );
+    assert_eq!(spoken("Cmd+Enter", mac), "Command Return");
+    assert_eq!(spoken("Cmd+Backspace", mac), "Command Delete");
+    assert_eq!(spoken("Option+Tab", mac), "Option Tab");
+
+    for platform in [linux, mac] {
+        for character in SHORTCUT_CHARACTERS.chars() {
+            let key = ShownKey::Bound(ShortcutKey::Character(character));
+            let chord = ShownChord {
+                control: false,
+                alt: false,
+                shift: false,
+                logo: false,
+                key,
+            };
+            let words = chord.spoken(platform);
+            assert!(
+                words.chars().all(|c| c.is_alphanumeric() || c == ' '),
+                "{character}: {words}"
+            );
+        }
+    }
 }
 
 /// A hand-written revision-7 table that lists only some actions leaves the
@@ -3827,6 +3880,22 @@ fn a_value_this_build_cannot_read_falls_back_and_is_kept_until_changed() {
     let file = saved(&path);
     assert_eq!(file["terminal_theme"], "nord".into());
     assert_eq!(file["app_theme"], "future_scheme".into());
+
+    // So does the default, chosen while the file came to hold another value
+    // this build cannot read. A key it does not know is nobody's choice here.
+    newer_build_document(&path, |document| {
+        document.insert("terminal_theme".into(), "future_preset".into());
+        document.insert("app_theme".into(), "future_scheme".into());
+        document.insert("future_preference".into(), true.into());
+    });
+    save_merged(&path, &chosen, &desired).unwrap();
+    let file = saved(&path);
+    assert_eq!(
+        file["terminal_theme"],
+        toml::Value::try_from(desired.terminal_theme).unwrap()
+    );
+    assert_eq!(file["app_theme"], "future_scheme".into());
+    assert_eq!(file["future_preference"], true.into());
 }
 
 #[test]

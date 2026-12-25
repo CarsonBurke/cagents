@@ -42,6 +42,9 @@ pub(in crate::app) struct Closing {
     /// When the person asked for the stop, so that a later try ends only what
     /// they asked it for.
     asked_at: SystemTime,
+    /// Whether an earlier run of this window asked, so that the conversation
+    /// may have stopped, and gone on elsewhere, before this one hears of it.
+    restored: bool,
     receipt: Option<Uuid>,
     /// Whether the try under way sends its stop or the person takes it back.
     claim: Claim,
@@ -304,6 +307,10 @@ const PARKED_RETRY: Duration = Duration::from_secs(5);
 /// The longest such a retry waits.
 const PARKED_RETRY_CAP: Duration = Duration::from_secs(60);
 
+/// How soon after it was asked for a stop is heard of, where nothing delays
+/// it.
+const PROMPT_STOP: Duration = Duration::from_secs(60);
+
 /// How a closed chat's stop settled.
 enum CloseSettled {
     Stopped,
@@ -493,6 +500,7 @@ impl Cagents {
                     session: session.clone(),
                     device,
                     asked_at,
+                    restored: false,
                     receipt: None,
                     claim: Claim::default(),
                     reader: ReceiptReader::default(),
@@ -528,6 +536,7 @@ impl Cagents {
                 session: session.clone(),
                 device,
                 asked_at,
+                restored: false,
                 receipt: Some(receipt),
                 claim: Claim::default(),
                 reader: ReceiptReader::default(),
@@ -915,6 +924,7 @@ impl Cagents {
                     // Only a stop still to be sent asks when, and this one's
                     // receipt says it was.
                     asked_at: SystemTime::now(),
+                    restored: true,
                     receipt,
                     claim: Claim::default(),
                     reader: ReceiptReader::default(),
@@ -1155,6 +1165,13 @@ impl Cagents {
         };
         let device = closing.device;
         let reader = closing.reader.clone();
+        // What a conversation wrote up to a stop heard of at once is its own.
+        let stopped_now = (!closing.restored
+            && closing
+                .asked_at
+                .elapsed()
+                .is_ok_and(|waited| waited < PROMPT_STOP))
+        .then(|| closing.session.clone());
         if outcome.is_ok()
             && let Some(closing) = self.chat_ui.background_closes.get_mut(&target)
         {
@@ -1208,6 +1225,11 @@ impl Cagents {
                 return self.read_close_receipt(target, receipt, true, delay);
             }
         };
+        if result.is_ok()
+            && let Some(session) = stopped_now
+        {
+            self.note_conversation_stopped(&session);
+        }
         // The acknowledgement and the applied outcome must enter the same
         // snapshot, including when applying the outcome removes the stop.
         let device = crate::device::registry().canonical(device);
@@ -2651,15 +2673,15 @@ impl Cagents {
         let existing = waiting.or_else(|| self.existing_refused_actor_pane(&session));
         if let Some(card) = existing {
             let (revealed, task) = self.reveal_conversation_card(card, &session);
-            if revealed {
-                self.close_resume();
-                if !held && waiting.is_none() {
-                    self.take_close_failure(id);
-                }
-            } else {
+            if !revealed {
                 self.report_conversation_scope_refusal();
+                return task;
             }
-            return task;
+            self.close_resume();
+            if !held && waiting.is_none() {
+                self.take_close_failure(id);
+            }
+            return Task::batch([task, self.return_kept_text(card)]);
         }
         if held {
             self.refuse_workspace_write();
@@ -3266,9 +3288,10 @@ mod tests {
         // No refusal waits to be shown on it once it attaches.
         assert!(!app.chat_refusal_to_show(session.id));
         assert_eq!(app.chat_ui.refusals_to_show.get(&session.id), Some(&None));
-        // Closed before it attaches, it no longer goes back to what ran: a
+        // Ended before it attaches, it no longer goes back to what ran: a
         // later reopen doesn't take the conversation to be running.
-        drop(app.update(Message::CloseCard(reopened)));
+        drop(app.update(Message::EndCard(reopened)));
+        drop(app.update(Message::ConfirmChatClose));
         assert!(!app.chat_ui.refusals_to_show.contains_key(&session.id));
         assert!(!app.reopens_refused_close(&session));
 
@@ -3328,6 +3351,8 @@ mod tests {
 
         // History routes it to what still runs.
         assert_eq!(app.refused_close_of(&session), Some(session.id));
+        app.status = None;
+        app.notices.clear();
         drop(app.reopen_refused_close(session.id));
         let reopened = app.workspace.focused().expect("the reopened pane");
         assert_ne!(reopened, card);
@@ -3349,7 +3374,7 @@ mod tests {
             "no refusal is shown"
         );
         assert!(!app.chat_ui.refusals_to_show.contains_key(&session.id));
-        assert!(app.status.is_none(), "{:?}", app.status);
+        assert_eq!(crate::app::tests::last_notice(&app), None);
 
         // Closing it again is an ordinary close, a stop in the background
         // with its receipt, not the held close of a refused one.
@@ -3580,6 +3605,29 @@ mod tests {
         place_card_on(&mut app, next, away());
         app.chat_discard(next);
         assert_eq!(app.durable.closed_card_devices, [(next, away_id)].into());
+    }
+
+    /// Resume doesn't take what a chat did until this window stopped it for
+    /// another program at work. One stopped before this run of the window may
+    /// have gone on in a terminal since.
+    #[test]
+    fn a_stop_confirmed_at_once_is_remembered_for_resume() {
+        for (restored, ok) in [(false, true), (true, true), (false, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let (_, target, session) = closing_chat(&mut app, directory.path());
+            let closing = app.chat_ui.background_closes.get_mut(&target).unwrap();
+            closing.restored = restored;
+            let receipt = closing.receipt.unwrap();
+            assert!(!app.knows_conversation_stopped(&session));
+            let result = if ok { Ok(()) } else { Err("busy".into()) };
+            drop(app.background_close_outcome(
+                target,
+                receipt,
+                Ok(ChatCloseOutcome::Finished(result)),
+            ));
+            assert_eq!(app.knows_conversation_stopped(&session), ok && !restored);
+        }
     }
 
     /// A stop whose receipt can't be read because its device went away keeps
@@ -5203,6 +5251,39 @@ mod tests {
             Some(reason)
         );
         assert!(app.chat_ui.refusals_to_show.is_empty());
+    }
+
+    /// Going from the refusal's notice to a pane that has the conversation
+    /// brings along what was not sent as the other closed.
+    #[test]
+    fn a_refused_close_brings_its_unsent_text_to_the_pane_it_goes_to() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let existing = super::super::tests::live_chat_in(
+            &mut app,
+            Provider::Codex,
+            directory.path(),
+            Some("another"),
+        );
+        let (closed, target, source) = closing_chat(&mut app, directory.path());
+        let refused = Err("Stop was refused in the fixture.".into());
+        drop(app.update(Message::ChatUi(Action::Retired(target, refused))));
+        app.card_state_mut(existing).unwrap().kind = CardKind::Chat(source.clone());
+        Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+            closed,
+            crate::model::KeptChatDraft {
+                text: "Only once".into(),
+                closed_at_unix_ms: crate::app::unix_millis(),
+                ..Default::default()
+            },
+        );
+
+        drop(app.reopen_refused_close(source.id));
+        assert_eq!(
+            app.chat_composer_text(existing).unwrap().trim(),
+            "Only once"
+        );
+        assert!(!app.durable.kept_chat_drafts.contains_key(&closed));
     }
 
     #[test]

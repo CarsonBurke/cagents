@@ -6,6 +6,7 @@ mod analysis;
 mod branch;
 mod clearing;
 pub(in crate::host) mod deletion;
+pub(in crate::host) mod discards;
 mod generated;
 mod landing;
 pub(in crate::host) mod restore;
@@ -46,7 +47,7 @@ pub(super) struct Subject {
 /// Who answers for a removal.
 #[derive(Clone, Copy)]
 pub(super) enum Care<'a> {
-    /// A person who saw its plan.
+    /// The person, or an agent with Full approvals, who saw its plan.
     Accepted,
     /// Nobody: this must still allow it once nothing new can start in the
     /// worktree, and Git's own check for changed and untracked files has to
@@ -145,6 +146,12 @@ impl Handle {
                         return Err(WRITTEN_MEANWHILE.into());
                     }
                     checked = Ok(found);
+                    if removal.keep != Keep::Discard {
+                        match care {
+                            Care::Accepted => discards::ensure_none_or_discard(&request.path),
+                            Care::Unattended { .. } => discards::ensure_none(&request.path),
+                        }?;
+                    }
                     confirm_content(
                         request,
                         &removal.token,

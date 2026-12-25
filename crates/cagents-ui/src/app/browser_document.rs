@@ -939,6 +939,8 @@ mod tests {
                 address: BrowserAddress::location(&page),
                 typing: None,
                 address_error: false,
+                unverified: false,
+                cut_off: false,
                 cursor: None,
                 load_state: None,
                 title: None,
@@ -1086,6 +1088,8 @@ mod tests {
                 address: BrowserAddress::location(&page),
                 typing: None,
                 address_error: false,
+                unverified: false,
+                cut_off: false,
                 cursor: None,
                 load_state: None,
                 title: None,
@@ -1184,14 +1188,24 @@ mod tests {
             }
         };
         sleep_and_wake(&mut app);
-        drop(app.handle_browser_event(card, BrowserEvent::DocumentStarted(DocumentArrival::Other)));
+        drop(app.handle_browser_event(
+            card,
+            BrowserEvent::DocumentStarted {
+                arrival: DocumentArrival::Other,
+                unverified: false,
+            },
+        ));
         drop(app.handle_browser_event(card, found()));
         assert_eq!(shown(&mut app), Some(first));
 
         // Reloaded, the page may be anything until the browser says.
-        drop(
-            app.handle_browser_event(card, BrowserEvent::DocumentStarted(DocumentArrival::Reload)),
-        );
+        drop(app.handle_browser_event(
+            card,
+            BrowserEvent::DocumentStarted {
+                arrival: DocumentArrival::Reload,
+                unverified: false,
+            },
+        ));
         assert_eq!(shown(&mut app), None);
         let Some(CardRuntime::Browser(browser)) = app.cards.get(&card) else {
             panic!("a browser");
@@ -1204,9 +1218,13 @@ mod tests {
         // Woken while its server was away, it started no document until then.
         sleep_and_wake(&mut app);
         assert_eq!(shown(&mut app), Some(second));
-        drop(
-            app.handle_browser_event(card, BrowserEvent::DocumentStarted(DocumentArrival::Reload)),
-        );
+        drop(app.handle_browser_event(
+            card,
+            BrowserEvent::DocumentStarted {
+                arrival: DocumentArrival::Reload,
+                unverified: false,
+            },
+        ));
         assert_eq!(shown(&mut app), None);
         drop(app.handle_browser_event(card, found()));
         assert!(shown(&mut app).is_some_and(|again| again != second));
