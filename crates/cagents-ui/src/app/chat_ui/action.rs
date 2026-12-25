@@ -311,7 +311,7 @@ pub enum Action {
     /// Takes back the message waiting for an automatic account switch to
     /// send it, keeping it in the composer.
     CancelAutomaticSend(CardId),
-    CommandFinished(Target, u64, Result<(), String>),
+    CommandFinished(Target, u64, Result<(), chat::client::CommandFailure>),
     /// The Stop with this ID was for a turn that had ended, so the agent's
     /// next one runs on.
     StopCameLate(Target, u64),

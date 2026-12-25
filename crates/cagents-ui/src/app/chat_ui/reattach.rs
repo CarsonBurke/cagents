@@ -65,6 +65,10 @@ const CONCURRENT: usize = 4;
 /// the delays over. A connection that drops sooner continues where they
 /// stood, so one that cannot stay up stops being retried.
 const SETTLED_AFTER: Duration = Duration::from_secs(60);
+/// How long what was on its way to a conversation as its connection was lost
+/// waits for it to be back. A daemon that gives way to another, as in an
+/// update, is followed by the next within a moment.
+pub(super) const WAITED_FOR: Duration = Duration::from_secs(10);
 /// How long a conversation waits to be looked at again while something of
 /// the reader's is in the way, as an open file chooser is. Nothing reports
 /// when that ends, and no attempt is spent.
@@ -113,6 +117,8 @@ struct Lost {
     /// set out since, or is about to, has not answered yet. Nothing the
     /// reader presses could bring it back any sooner.
     returning: bool,
+    /// Until when what was on its way to it waits for it to be back.
+    waited_for_until: Option<Instant>,
 }
 
 /// How the window is bringing a disconnected conversation back by itself, as
@@ -173,6 +179,12 @@ impl Runtime {
         if self.visible.load(Ordering::Relaxed) {
             self.reconcile_failure_ui();
         }
+    }
+
+    /// Whether what was on its way to this chat as its connection was lost
+    /// waits for the window to bring it back.
+    pub(super) fn is_waited_for(&self) -> bool {
+        self.disconnected && self.waited_for
     }
 
     /// Whether the pane's stopped card speaks for its error: what dropped
@@ -308,6 +320,14 @@ impl Cagents {
             tracing::debug!(%card, why, "a chat that lost its connection is left to its pane");
             return Task::none();
         }
+        // Another device's service can be out of reach for long, unless it said
+        // that it gives way to the next.
+        let waited_for = !coming_up
+            && (matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+                    if runtime.handle().is_some_and(|handle| handle.daemon_left()))
+                || self
+                    .card_endpoint(card)
+                    .is_ok_and(|endpoint| !endpoint.is_remote()));
         let lost = self.chat_ui.reattach.chats.entry(card).or_insert(Lost {
             attempts: 0,
             step: Step::Held(now),
@@ -317,6 +337,7 @@ impl Cagents {
             away: false,
             stopped: false,
             returning: false,
+            waited_for_until: None,
         });
         match lost.step {
             // This is how the attempt went, which `reattach_answered` hears of
@@ -329,6 +350,7 @@ impl Cagents {
             Step::Held(since) => {
                 lost.returning = false;
                 lost.coming_up = coming_up;
+                lost.waited_for_until = waited_for.then(|| now + WAITED_FOR);
                 if now.saturating_duration_since(since) >= SETTLED_AFTER {
                     lost.attempts = 0;
                 }
@@ -379,8 +401,8 @@ impl Cagents {
             State::Responsive => Task::none(),
         };
         // Each pane waiting on the outage says so, or stops saying so.
-        self.show_reattaching();
-        task
+        let given_up = self.show_reattaching(now);
+        Task::batch([task, given_up])
     }
 
     /// This computer woke from sleep. Whatever lost its connection while it
@@ -479,6 +501,7 @@ impl Cagents {
                 away: false,
                 stopped: false,
                 returning: false,
+                waited_for_until: None,
             });
             // Whatever it waited on answers again; its next attempt says
             // whether it still does.
@@ -679,8 +702,7 @@ impl Cagents {
                         .get_or_insert((registry, runtime.target));
                 }
             }
-            self.show_reattaching();
-            return Task::none();
+            return self.show_reattaching(now);
         }
         self.chat_ui.reattach.chats.retain(|card, lost| {
             lost.waiting_for_workspace
@@ -790,7 +812,7 @@ impl Cagents {
                 Step::Held(since) => now.saturating_duration_since(since) < SETTLED_AFTER,
             }
         });
-        self.show_reattaching();
+        tasks.push(self.show_reattaching(now));
         self.report_reattach();
         tasks.push(self.arm_reattach(now));
         Task::batch(tasks)
@@ -864,7 +886,7 @@ impl Cagents {
         // What the pane's own Reconnect waits for, and an update about to
         // replace the daemon.
         if self.window_exit.update_prepared
-            || !runtime.commands.is_idle()
+            || runtime.commands.awaits_outcome()
             || runtime.choosing_attachments()
             || runtime.attachment_inserts.count() > 0
         {
@@ -879,9 +901,13 @@ impl Cagents {
     /// One whose own attempt found nothing to reach before the banner did
     /// says it is reconnecting until the banner appears, rather than naming
     /// an outage nothing else on screen confirms.
-    fn show_reattaching(&mut self) {
+    ///
+    /// What was on its way to a conversation that isn't back in time is given
+    /// up.
+    fn show_reattaching(&mut self, now: Instant) -> Task<Message> {
         let away = self.daemon_out_of_reach();
         let reattach = &self.chat_ui.reattach;
+        let mut given_up = Vec::new();
         for (card, runtime) in &mut self.cards {
             if let CardRuntime::Chat(runtime) = runtime {
                 let pending = reattach.pending(*card);
@@ -896,8 +922,25 @@ impl Cagents {
                     _ => Rejoin::Left,
                 };
                 runtime.set_rejoin(rejoin);
+                runtime.waited_for = pending
+                    && reattach
+                        .chats
+                        .get(card)
+                        .is_some_and(|lost| lost.waited_for_until.is_some_and(|until| now < until));
+                // A first message waits out an attempt that is under way.
+                if runtime.disconnected
+                    && !runtime.waited_for
+                    && (runtime.commands.has_put_off() || runtime.queued.is_some())
+                {
+                    given_up.push(runtime.target);
+                }
             }
         }
+        Task::batch(
+            given_up
+                .into_iter()
+                .map(|target| self.give_up_put_off(target)),
+        )
     }
 
     /// Arms the timer for the earliest attempt still to come, unless one
@@ -907,12 +950,20 @@ impl Cagents {
         let Some(due) = reattach
             .chats
             .values()
-            .filter_map(|lost| match lost.step {
-                Step::Waiting(due) if due > now => Some(due),
-                // One already due stands behind an attempt or another start,
-                // whose answer looks again. Should none come, this does.
-                Step::Waiting(_) => Some(now + STANDBY),
-                _ => None,
+            .flat_map(|lost| {
+                let next = match lost.step {
+                    Step::Waiting(due) if due > now => Some(due),
+                    // One already due stands behind an attempt or another
+                    // start, whose answer looks again. Should none come, this
+                    // does.
+                    Step::Waiting(_) => Some(now + STANDBY),
+                    _ => None,
+                };
+                // What was on its way to it is given up then.
+                let given_up = lost.waited_for_until.filter(|until| {
+                    now < *until && matches!(lost.step, Step::Waiting(_) | Step::Attaching(_))
+                });
+                next.into_iter().chain(given_up)
             })
             .min()
         else {
@@ -1021,7 +1072,7 @@ fn automatic_intent(
 const FAILED_NEXT: &str = "Each one says why in its pane.";
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::{
         answer_start, chat_runtime, chat_runtime_mut, fixture_handle, live_chat,
         live_chat_for_provider, visible_text,
@@ -1029,7 +1080,7 @@ mod tests {
     use super::*;
     use crate::daemon_health::State as Health;
 
-    fn test_app() -> Cagents {
+    pub(in crate::app::chat_ui) fn test_app() -> Cagents {
         crate::app::tests::context_inspector_test_app(false)
     }
 
@@ -1052,7 +1103,7 @@ mod tests {
         drop(app.chat_connection_lost(card, now));
     }
 
-    fn attempt(app: &Cagents, card: CardId) -> Option<Target> {
+    pub(in crate::app::chat_ui) fn attempt(app: &Cagents, card: CardId) -> Option<Target> {
         app.chat_ui.attempt(card).map(|attempt| attempt.target)
     }
 
@@ -1074,8 +1125,13 @@ mod tests {
         answer_start(app, target, Ok(handle));
     }
 
+    /// The time is over for which what was on its way to a chat waits for it.
+    pub(in crate::app::chat_ui) fn end_the_wait(app: &mut Cagents) {
+        drop(app.pump_reattach(Instant::now() + WAITED_FOR));
+    }
+
     /// Makes the attempt `card` waits for, and returns when it was due.
-    fn make_attempt(app: &mut Cagents, card: CardId) -> Instant {
+    pub(in crate::app::chat_ui) fn make_attempt(app: &mut Cagents, card: CardId) -> Instant {
         let due = app.chat_ui.reattach.due(card).expect("an attempt to come");
         drop(app.pump_reattach(due));
         assert!(attempt(app, card).is_some(), "the attempt started when due");

@@ -3585,7 +3585,7 @@ fn provider_queue(
     (card, target, handle)
 }
 
-fn provider_message(id: &str, text: &str) -> chat::QueuedMessage {
+pub(super) fn provider_message(id: &str, text: &str) -> chat::QueuedMessage {
     chat::QueuedMessage::new(id.into(), text.into())
 }
 
@@ -20444,7 +20444,7 @@ pub(in crate::app) fn fixture_handle(
 
 /// [`fixture_handle`], from a daemon that reports how the conversation's
 /// provider survives its pane.
-fn fixture_handle_continuing(
+pub(super) fn fixture_handle_continuing(
     app: &Cagents,
     card: CardId,
     session_id: Option<&str>,
@@ -22115,6 +22115,7 @@ pub(super) fn settle(app: &mut Cagents, card: CardId, result: Result<(), String>
         .expect("a command is pending")
         .id;
     let target = runtime.target;
+    let result = result.map_err(Into::into);
     let _ = app.update(Message::ChatUi(Action::CommandFinished(target, id, result)));
 }
 
@@ -45576,7 +45577,7 @@ fn a_queue_sent_from_the_composer_waits_for_its_save() {
         matches!(
             &finished,
             Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
-                if error == MESSAGE_NOT_SAVED
+                if error.failure.message == MESSAGE_NOT_SAVED
         ),
         "{finished:?}"
     );
@@ -46006,7 +46007,7 @@ fn held_prompts_go_only_once_they_are_saved_as_on_their_way() {
         matches!(
             &finished,
             Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
-                if error == HELD_NOT_SAVED
+                if error.failure.message == HELD_NOT_SAVED
         ),
         "nothing goes before it is saved: {finished:?}"
     );
@@ -46054,7 +46055,7 @@ fn a_message_that_waits_for_the_held_prompts_save_is_refused_once_as_itself() {
         matches!(
             &finished,
             Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
-                if error == MESSAGE_NOT_SAVED
+                if error.failure.message == MESSAGE_NOT_SAVED
         ),
         "{finished:?}"
     );

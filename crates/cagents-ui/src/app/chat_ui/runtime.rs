@@ -1350,10 +1350,16 @@ impl Runtime {
     }
 
     /// The connection that was to answer for these is gone. One to the same
-    /// daemon can still say what became of them.
-    pub(super) fn doubt_recalls(&mut self) {
+    /// daemon can still say what became of them. `asks_again` says whether
+    /// those still among the commands are asked for over it.
+    pub(super) fn doubt_recalls(&mut self, asks_again: bool) {
         for recall in &mut self.recalling {
-            recall.doubtful = true;
+            let asked = Some(recall.message.id.as_str());
+            recall.doubtful |= !(asks_again
+                && self
+                    .commands
+                    .iter()
+                    .any(|pending| pending.recall.as_deref() == asked));
         }
     }
 
@@ -2341,6 +2347,7 @@ impl Runtime {
             saved_view: None,
             connect: saved_view::Connect::default(),
             rejoin: reattach::Rejoin::Left,
+            waited_for: false,
             listed_models: 0,
             visible: AtomicBool::new(visible),
             warm: None,
