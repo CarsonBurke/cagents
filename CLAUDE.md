@@ -31,6 +31,13 @@ You are a senior app developer tasked with creating a great Agent Development En
 
 - Use iced/cosmic components and theming where they serve the interaction; build custom components where they do not. Start from what the user needs to understand or do, rather than exposing the backend's structure.
 - Give each view a clear primary action and visual hierarchy. Keep routine activity compact, disclose technical detail on demand, and make state, scope and recovery understandable. Internal prompts, skill instructions, transport identifiers and implementation notes are not user messages. Avoid duplicate navigation and contradictory-looking states.
+- Keep screens quiet:
+  - At rest, show what a person reads or acts on now. What they need once a day appears under the pointer, in the right-click menu and in the palette, and nothing moves when it does.
+  - Show everything once: one button for an action and one place for a state per screen.
+  - Draw no accent-colored outlines. Selection and focus are soft fills with at most a faint neutral edge; solid accent is for the view's primary action.
+  - Give names the room first: nothing that could go away may truncate one.
+  - Put no explanation under a control whose name says it; the tooltip says why it is off. Show a number only where someone acts on it, in quiet text.
+  - Use words where there is room, and an icon alone only in a bar, with a tooltip.
 - Exercise the complete changed flow in the actual native app. Choose representative data and states: populated and empty, working and finished, errors or stale data where relevant, and narrow and wide layouts. Check keyboard focus, hover targets, scrolling and transitions, not only a static happy-path screenshot. Use fixtures when sufficient; use a live provider only when the behavior requires one.
 - Judge responsiveness with realistic conversation length and concurrent agents. For changes to rendering, polling or data preparation, compare before/after frame stalls and resource use on the same workload. A spinner or hover freezing with unrelated updates is a product defect even when tests pass. Keep expensive work off the UI path.
 - The independent reviewer should ask: Can the user finish the intended task? Is important information visible at the right time? Do the labels and states make sense without implementation knowledge? What breaks during interaction or at realistic scale? Inspect any native evidence and exercise uncertain behavior; identify untested claims explicitly. Review effort should match the affected behavior, not expand into an unrelated redesign.
