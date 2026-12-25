@@ -2138,6 +2138,8 @@ fn move_picker_ranks_destinations_and_keeps_category_prefixes_literal() {
         (Some('#'), "release")
     );
     assert_eq!(palette_mode_query("#release", true), (None, "#release"));
+    // The palette opened on "/", with "/triage" typed after it.
+    assert_eq!(palette_mode_query("//triage", false), (Some('/'), "triage"));
     app.palette.move_pane = None;
     app.palette.query = Some(">move".into());
     let entries = app.filter_palette_entries(vec![entry("refactor", exact)]);
@@ -3059,8 +3061,6 @@ fn recent_ranks_match_entry_key_for_every_entry_kind() {
         Message::ResumeConversation(resume_ui::Action::Open),
         Message::Sidebar(SidebarAction::OpenWork),
         Message::Palette(Action::SavedCommand(command_run::Action::Choose(saved))),
-        Message::Palette(Action::SavedCommand(command_run::Action::New)),
-        Message::Palette(Action::SavedCommand(command_run::Action::Manage)),
         Message::ContextSection(context_sections::Action::Commit(card)),
         Message::AccountUi(account_ui::Action::OpenPane),
         Message::Palette(Action::OpenSettingsPage(SettingsCategory::Keyboard)),

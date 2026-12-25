@@ -1985,8 +1985,9 @@ A saved command is instructions you start an agent on again and again, such as
 on them. Choose one and press **Enter**. When it needs a pull request or an issue,
 it takes the one open in the focused pane, also in a browser pane. A pull request
 of another of your projects runs in that project. With none open there, the command
-runs in the current project, on the pull request of the current worktree when it
-needs one. A command that needs something
+runs in the current project, or the open pull request's or focused pull-request
+list's project when none is selected, on the pull request of the current worktree
+when it needs one. A command that needs something
 the palette cannot tell from where you are, such as an issue number
 or a note you type, asks for it in the palette first.
 
