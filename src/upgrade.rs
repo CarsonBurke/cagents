@@ -2229,28 +2229,27 @@ pub mod handoff {
     const UNATTACHED_FILE: &str = "daemon-upgrade.unattached.json";
     const UNATTACHED_VERSION: u16 = 1;
 
-    /// Updates a reboot ended whose checkpoints were set aside, until what
-    /// only those record is saved.
-    #[cfg(any(feature = "host", test))]
+    /// Updates that ended with their checkpoints set aside, until what only
+    /// those record is saved.
     const SET_ASIDE_FILE: &str = "daemon-upgrade.set-aside.json";
-    #[cfg(any(feature = "host", test))]
     const SET_ASIDE_VERSION: u16 = 1;
-    #[cfg(any(feature = "host", test))]
     const MAX_SET_ASIDE_BYTES: u64 = 64 * 1024;
     /// Only repeated failures to save leave more than one.
-    #[cfg(any(feature = "host", test))]
     const MAX_SET_ASIDE: usize = 64;
 
-    #[cfg(any(feature = "host", test))]
-    #[derive(Serialize, Deserialize)]
-    struct SetAside {
+    /// The updates whose checkpoints were set aside and whose conversations no
+    /// start has finished saving yet.
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    pub struct SetAside {
         version: u16,
         /// Latest last.
-        sources: Vec<HostSessionProof>,
+        pub sources: Vec<HostSessionProof>,
+        /// Those of `sources` that a person abandoned. A reboot ended the rest.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub abandoned: Vec<HostSessionProof>,
     }
 
-    #[cfg(any(feature = "host", test))]
-    fn decode_set_aside(bytes: &[u8]) -> Result<Vec<HostSessionProof>, String> {
+    fn decode_set_aside(bytes: &[u8]) -> Result<SetAside, String> {
         if bytes.len() as u64 > MAX_SET_ASIDE_BYTES {
             return Err("it exceeds its limit".into());
         }
@@ -2258,7 +2257,7 @@ pub mod handoff {
         if record.version != SET_ASIDE_VERSION {
             return Err(format!("unsupported version {}", record.version));
         }
-        Ok(record.sources)
+        Ok(record)
     }
 
     /// A conversation whose provider-confirmed ID only an update checkpoint
@@ -2782,7 +2781,6 @@ pub mod handoff {
         }
 
         /// Atomically and durably replaces `name` with `bytes`.
-        #[cfg(any(feature = "host", test))]
         pub(super) fn write_named(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
             self.publish_named(name, bytes, fs_safety::rename_within)
         }
@@ -3079,29 +3077,26 @@ pub mod handoff {
             }
             // First, so that a start that ends right after the archive still
             // leaves a later one to save what only the archive records.
-            if let Err(error) = self.add_set_aside(&source) {
+            if let Err(error) = self.add_set_aside(&source, false) {
                 tracing::warn!(%error, "cannot note the update this computer's restart ended; only this start can finish saving what it recorded");
             }
             let archive = self.archive()?;
             Ok(EndedByReboot::SetAside { source, archive })
         }
 
-        /// The updates a reboot ended whose conversations no start has finished
-        /// saving yet, latest last. A record this version can't understand
-        /// counts as none and is moved out of the way: it must never hold back
-        /// a start.
-        #[cfg(any(feature = "host", test))]
-        pub fn set_aside(&self) -> Vec<HostSessionProof> {
+        /// A record this version can't understand counts as none and is moved
+        /// out of the way: it must never hold back a start.
+        pub fn set_aside(&self) -> SetAside {
             let bytes = match self.read_set_aside() {
                 Ok(Some(bytes)) => bytes,
-                Ok(None) => return Vec::new(),
+                Ok(None) => return SetAside::default(),
                 Err(error) => {
-                    tracing::warn!(%error, "cannot read the record of updates a restart ended");
-                    return Vec::new();
+                    tracing::warn!(%error, "cannot read the record of updates set aside");
+                    return SetAside::default();
                 }
             };
             let error = match decode_set_aside(&bytes) {
-                Ok(sources) => return sources,
+                Ok(record) => return record,
                 Err(error) => error,
             };
             let kept = format!(
@@ -3117,16 +3112,15 @@ pub mod handoff {
             .and_then(|()| self.sync());
             match moved {
                 Ok(()) => {
-                    tracing::warn!(%error, kept, "moved an unreadable record of updates a restart ended out of the way");
+                    tracing::warn!(%error, kept, "moved an unreadable record of updates set aside out of the way");
                 }
                 Err(unmoved) => {
-                    tracing::warn!(%error, %unmoved, "cannot understand or move the record of updates a restart ended");
+                    tracing::warn!(%error, %unmoved, "cannot understand or move the record of updates set aside");
                 }
             }
-            Vec::new()
+            SetAside::default()
         }
 
-        #[cfg(any(feature = "host", test))]
         fn read_set_aside(&self) -> Result<Option<Vec<u8>>, String> {
             self.open_evidence(SET_ASIDE_FILE)?
                 .map(|mut file| fs_safety::read_bounded(&mut file, MAX_SET_ASIDE_BYTES))
@@ -3134,14 +3128,29 @@ pub mod handoff {
                 .map_err(|error| error.to_string())
         }
 
-        #[cfg(any(feature = "host", test))]
-        fn add_set_aside(&self, source: &HostSessionProof) -> Result<(), String> {
-            let mut sources = self.set_aside();
-            sources.retain(|earlier| earlier != source);
-            sources.push(source.clone());
-            let excess = sources.len().saturating_sub(MAX_SET_ASIDE);
-            sources.drain(..excess);
-            self.write_set_aside(sources)
+        fn add_set_aside(&self, source: &HostSessionProof, abandoned: bool) -> Result<(), String> {
+            let mut record = self.set_aside();
+            for listed in [&mut record.sources, &mut record.abandoned] {
+                listed.retain(|earlier| earlier != source);
+            }
+            record.sources.push(source.clone());
+            if abandoned {
+                record.abandoned.push(source.clone());
+            }
+            let excess = record.sources.len().saturating_sub(MAX_SET_ASIDE);
+            for dropped in record.sources.drain(..excess) {
+                record.abandoned.retain(|source| *source != dropped);
+            }
+            self.write_set_aside(record)
+        }
+
+        /// Lists the checkpoint about to be abandoned, so that the next start
+        /// reports every conversation whose ID it can't save.
+        pub(super) fn note_abandonment(&self) -> Result<(), String> {
+            match self.checkpoint_status()? {
+                Some(checkpoint) => self.add_set_aside(&checkpoint.proof, true),
+                None => Ok(()),
+            }
         }
 
         /// Forgets updates set aside once all they recorded is durable.
@@ -3150,38 +3159,35 @@ pub mod handoff {
             let Some(bytes) = self.read_set_aside()? else {
                 return Ok(());
             };
-            let mut sources = decode_set_aside(&bytes)?;
-            let before = sources.len();
-            sources.retain(|source| !saved.contains(source));
-            if sources.len() == before {
+            let mut record = decode_set_aside(&bytes)?;
+            let before = record.sources.len();
+            for listed in [&mut record.sources, &mut record.abandoned] {
+                listed.retain(|source| !saved.contains(source));
+            }
+            if record.sources.len() == before {
                 return Ok(());
             }
-            if !sources.is_empty() {
-                return self.write_set_aside(sources);
+            if !record.sources.is_empty() {
+                return self.write_set_aside(record);
             }
             fs_safety::unlink_within(&self.root, OsStr::new(SET_ASIDE_FILE))
                 .map_err(|error| error.to_string())?;
             self.sync()
         }
 
-        #[cfg(any(feature = "host", test))]
         fn sync(&self) -> Result<(), String> {
             fs_safety::sync_directory(&self.root).map_err(|error| error.to_string())
         }
 
-        #[cfg(any(feature = "host", test))]
-        fn write_set_aside(&self, sources: Vec<HostSessionProof>) -> Result<(), String> {
+        fn write_set_aside(&self, mut record: SetAside) -> Result<(), String> {
             // One that couldn't be read or moved is still evidence.
             if let Some(bytes) = self.read_set_aside()? {
                 decode_set_aside(&bytes)?;
             }
-            let bytes = serde_json::to_vec(&SetAside {
-                version: SET_ASIDE_VERSION,
-                sources,
-            })
-            .map_err(|error| error.to_string())?;
+            record.version = SET_ASIDE_VERSION;
+            let bytes = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
             if bytes.len() as u64 > MAX_SET_ASIDE_BYTES {
-                return Err("The record of updates a restart ended exceeds its limit".into());
+                return Err("The record of updates set aside exceeds its limit".into());
             }
             self.write_named(SET_ASIDE_FILE, &bytes)
         }
@@ -3982,6 +3988,10 @@ fn abandon_after(admit: impl FnOnce() -> Result<(), String>) -> Result<Abandoned
     // Read first: an unreadable checkpoint is still archived, as abandoning is
     // how an operator gets past one.
     let checkpoint_only = store.checkpoint_only_identities();
+    // Also first, as a reboot's: the note without the archive does no harm.
+    if let Err(error) = store.note_abandonment() {
+        tracing::warn!(%error, "cannot note the abandoned update; the next start only logs the conversations whose IDs it can't save");
+    }
     #[cfg(target_os = "macos")]
     let archive = match reserved {
         Some(reserved) => reserved.archive(&store)?,

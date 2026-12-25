@@ -2177,7 +2177,7 @@ mod tests {
             );
             drop(claim);
             assert_eq!(std::fs::read(&store.path).unwrap(), left);
-            assert!(store.set_aside().is_empty());
+            assert!(store.set_aside().sources.is_empty());
             assert!(host.lock().unwrap().chats.is_empty());
             assert!(host.lock().unwrap().terminals.is_empty());
             let claim = claim_after_reboot(runtime.path(), None);
@@ -2210,7 +2210,7 @@ mod tests {
             let told: Vec<_> = told.iter().filter(|told| told.id == moved_on.id).collect();
             assert_eq!(told.len(), 1, "{phase:?}");
             assert_eq!(told[0].conversation, moved_on_launch.session_id);
-            assert!(store.set_aside().is_empty(), "{phase:?}");
+            assert!(store.set_aside().sources.is_empty(), "{phase:?}");
 
             // A later start of this boot reads the archives again.
             claim.serving().unwrap();
@@ -2499,8 +2499,152 @@ mod tests {
         for host in [unknown, another, here] {
             super::super::save_abandoned_identities(&host);
             assert_eq!(cards(&host), [CardKind::Terminal(newer.clone())]);
-            assert!(store.set_aside().is_empty());
+            assert!(store.set_aside().sources.is_empty());
             assert!(store.unattached().unwrap().is_empty());
+        }
+    }
+
+    /// The first update from a version that records no computer can end here:
+    /// starts replay it and fail, until a person abandons it. Each conversation
+    /// that only its checkpoint identifies must come back or be named.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_update_abandoned_after_refused_starts_returns_or_names_every_conversation() {
+        use crate::{
+            agent::Provider,
+            agent_execution::HostedSession,
+            model::CardKind,
+            upgrade::handoff::{Carried, Chat, Checkpoint, Phase, Store, restored_chat},
+        };
+        if !super::super::state::tests::upgrade_fixture_in_fresh_process() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let proof = |boot: &str, name: &str| HostSessionProof {
+            host_session_id: HostSessionId::new(name),
+            boot_id: BootId::new(boot),
+            host_incarnation: HostIncarnation::new(name),
+        };
+        let old = proof("earlier-boot", "source");
+        let database = root.join("model.sqlite3");
+        let seed = |name: &str| {
+            let directory = root.join(name);
+            crate::secure_file::prepare_private_directory(&directory).unwrap();
+            let mut source = Session {
+                id: TerminalId::new(),
+                launch: chat::Launch {
+                    provider: Provider::Codex,
+                    recipe: LaunchRecipe {
+                        program: "codex".into(),
+                        arguments: vec!["--remote".into(), "unix://".into()],
+                        working_directory: directory.clone(),
+                        environment: Default::default(),
+                        unset_environment: Default::default(),
+                    },
+                    session_id: None,
+                    draft_model: None,
+                },
+                proof: Some(old.clone()),
+                terminal: None,
+                owned_codex_listener: None,
+                native_continuity: Default::default(),
+            };
+            assert!(source.claim_owned_codex_listener(&root.join("run"), &old));
+            drop(seed_managed_pane(&database, &directory, &source));
+            let mut launch = source.launch.clone();
+            launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+            Chat {
+                source,
+                previous_sources: Vec::new(),
+                launch,
+            }
+        };
+        let (returns, moved) = (seed("returns"), seed("moved"));
+        let terminal = shell_terminal(&root, &old);
+        let (recorded, newer) = (with_new_hint(&terminal), with_new_hint(&terminal));
+        let mut registry = super::super::model::Registry::at(&database).unwrap();
+        show_cards(
+            &mut registry,
+            &root,
+            vec![CardKind::Terminal(newer.clone())],
+        );
+        let mut checkpoint = Checkpoint::new(
+            old.clone(),
+            Vec::new(),
+            vec![Carried {
+                source: recorded,
+                previous_sources: Vec::new(),
+                relaunches: Vec::new(),
+                options: Default::default(),
+            }],
+            vec![returns.clone(), moved.clone()],
+        );
+        checkpoint.phase = Phase::Restoring;
+        let store = Store::discover().unwrap();
+        store.save(&checkpoint).unwrap();
+
+        // What each start that replays it records for a chat it restarts.
+        for attempt in ["first-refused", "second-refused"] {
+            for chat in &checkpoint.chats {
+                let mut started = restored_chat(&chat.source, &chat.launch).unwrap();
+                started.proof = Some(proof("this-boot", attempt));
+                registry
+                    .fresh_agent_authority(&HostedSession::Chat(started))
+                    .unwrap();
+            }
+        }
+        // A person went on in one chat with another conversation.
+        let mut since = moved.source.clone();
+        since.proof = Some(proof("this-boot", "since"));
+        since.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        registry
+            .fresh_agent_authority(&HostedSession::Chat(since))
+            .unwrap();
+        drop(registry);
+
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        drop(crate::daemon::HostLease::acquire(&paths, &old).unwrap());
+        let abandoned = crate::upgrade::abandon().unwrap();
+        assert_eq!(abandoned.checkpoint_only.unwrap().len(), 2);
+        assert_eq!(store.set_aside().sources, [old.clone()]);
+        assert_eq!(store.set_aside().abandoned, [old]);
+
+        let mut learned = returns.source.clone();
+        learned.launch.session_id = returns.launch.session_id.clone();
+        for start in ["first", "second"] {
+            let mut state = state::HostState::new(proof("this-boot", start));
+            state.install_model(super::super::model::Registry::at(&database).unwrap());
+            let host = Arc::new(state::HostLock::new(state));
+            super::super::save_abandoned_identities(&host);
+            let shown = cards(&host);
+            assert_eq!(shown.len(), 3);
+            for card in [
+                CardKind::Chat(learned.clone()),
+                CardKind::Chat(moved.source.clone()),
+                // Someone may have worked on in it since.
+                CardKind::Terminal(newer.clone()),
+            ] {
+                assert!(shown.contains(&card), "{card:?} in {shown:?}");
+            }
+            let registry = super::super::agent_execution::registry(&host).unwrap();
+            for chat in [&learned, &moved.source] {
+                let agent = registry.lock().unwrap().agent_for_session(chat.id);
+                assert_eq!(
+                    agent.unwrap().unwrap().session,
+                    Some(HostedSession::Chat(chat.clone()))
+                );
+            }
+            let told = store.unattached().unwrap();
+            assert_eq!(told.len(), 1);
+            assert_eq!(told[0].id, moved.source.id);
+            assert_eq!(told[0].conversation, moved.launch.session_id);
+            assert!(
+                told[0].reason.starts_with("The update was abandoned"),
+                "{}",
+                told[0].reason
+            );
+            assert!(store.set_aside().sources.is_empty());
         }
     }
 
@@ -2592,7 +2736,7 @@ mod tests {
         // This start ends between setting the checkpoint aside and saving.
         let claim = claim_after_reboot(&root, None);
         assert!(set_aside_ended_by_reboot(&start(), Some(&claim)).unwrap());
-        assert_eq!(store.set_aside(), [old.clone()]);
+        assert_eq!(store.set_aside().sources, [old.clone()]);
 
         // The next can't read the archives.
         let archives: Vec<_> = std::fs::read_dir(store.path.parent().unwrap())
@@ -2613,7 +2757,7 @@ mod tests {
         let host = start();
         super::super::save_abandoned_identities(&host);
         assert_eq!(named(&host), None);
-        assert_eq!(store.set_aside(), [old.clone()]);
+        assert_eq!(store.set_aside().sources, [old.clone()]);
         set_mode(0o600);
 
         // The one after that can't save, and says so.
@@ -2626,7 +2770,7 @@ mod tests {
             .unwrap();
         super::super::save_abandoned_identities(&host);
         assert_eq!(named(&host), None, "no older archive fills in");
-        assert_eq!(store.set_aside(), [old]);
+        assert_eq!(store.set_aside().sources, [old]);
         let told = store.unattached().unwrap();
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].conversation.as_ref(), Some(&newest));
@@ -2637,7 +2781,7 @@ mod tests {
             let host = start();
             super::super::save_abandoned_identities(&host);
             assert_eq!(named(&host).as_ref(), Some(&newest));
-            assert!(store.set_aside().is_empty());
+            assert!(store.set_aside().sources.is_empty());
             assert!(store.unattached().unwrap().is_empty());
         }
     }

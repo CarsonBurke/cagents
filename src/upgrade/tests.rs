@@ -2656,7 +2656,7 @@ fn a_checkpoint_from_an_earlier_boot_is_set_aside_whatever_its_phase() {
                     Ok(left)
                 );
                 assert_eq!(fs::read(&store.path).unwrap(), evidence);
-                assert!(store.set_aside().is_empty());
+                assert!(store.set_aside().sources.is_empty());
                 assert_eq!(store.abandoned_checkpoints().unwrap().count(), 0);
             }
 
@@ -2676,7 +2676,7 @@ fn a_checkpoint_from_an_earlier_boot_is_set_aside_whatever_its_phase() {
             assert_eq!(fs::read(archive).unwrap(), evidence);
             assert!(!store.path.exists());
             assert_eq!(store.abandoned_checkpoints().unwrap().count(), 1);
-            assert_eq!(store.set_aside(), [saved.proof]);
+            assert_eq!(store.set_aside().sources, [saved.proof]);
         }
     }
 
@@ -2739,7 +2739,7 @@ fn a_settled_checkpoint_from_an_earlier_boot_is_archived_without_a_note() {
     };
     assert_eq!(fs::read(archive).unwrap(), evidence);
     assert!(!store.path.exists());
-    assert!(store.set_aside().is_empty());
+    assert!(store.set_aside().sources.is_empty());
 }
 
 fn ended_update(directory: &Path, session: &str) -> handoff::Checkpoint {
@@ -2782,7 +2782,7 @@ fn an_update_a_reboot_ended_stays_noted_until_it_is_saved() {
     restart_here(&store, &later).unwrap();
     let reopened = Store::open(directory.path()).unwrap();
     assert_eq!(
-        reopened.set_aside(),
+        reopened.set_aside().sources,
         [first.proof.clone(), second.proof.clone()],
         "latest last"
     );
@@ -2793,10 +2793,47 @@ fn an_update_a_reboot_ended_stays_noted_until_it_is_saved() {
     reopened
         .forget_set_aside(std::slice::from_ref(&first.proof))
         .unwrap();
-    assert_eq!(reopened.set_aside(), [second.proof.clone()]);
+    assert_eq!(reopened.set_aside().sources, [second.proof.clone()]);
     reopened.forget_set_aside(&[second.proof]).unwrap();
     assert!(!marker.exists());
     reopened.forget_set_aside(&[first.proof]).unwrap();
+}
+
+#[test]
+fn an_abandoned_update_is_told_from_one_a_reboot_ended() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    // Nothing is left to abandon.
+    store.note_abandonment().unwrap();
+    assert!(store.set_aside().sources.is_empty());
+
+    let rebooted = ended_update(directory.path(), "rebooted");
+    store.save(&rebooted).unwrap();
+    restart_here(&store, &BootId::new("later")).unwrap();
+    let abandoned = ended_update(directory.path(), "abandoned");
+    store.save(&abandoned).unwrap();
+    // The first attempt ends before it archives anything.
+    store.note_abandonment().unwrap();
+    store.note_abandonment().unwrap();
+    let noted = store.set_aside();
+    assert_eq!(
+        noted.sources,
+        [rebooted.proof.clone(), abandoned.proof.clone()]
+    );
+    assert_eq!(noted.abandoned, [abandoned.proof.clone()]);
+    store
+        .forget_set_aside(std::slice::from_ref(&abandoned.proof))
+        .unwrap();
+    let noted = store.set_aside();
+    assert_eq!(noted.sources, [rebooted.proof]);
+    assert!(noted.abandoned.is_empty());
+
+    // The reboot came before the second attempt.
+    store.note_abandonment().unwrap();
+    restart_here(&store, &BootId::new("later")).unwrap();
+    let noted = store.set_aside();
+    assert_eq!(noted.sources.last(), Some(&abandoned.proof));
+    assert!(noted.abandoned.is_empty());
 }
 
 #[test]
@@ -2816,7 +2853,7 @@ fn an_unreadable_note_of_ended_updates_is_kept_beside_and_never_stops_a_start() 
             restart_here(&store, &BootId::new("later")),
             Ok(EndedByReboot::SetAside { .. })
         ));
-        assert_eq!(store.set_aside(), [ended.proof]);
+        assert_eq!(store.set_aside().sources, [ended.proof]);
     }
     let mut kept: Vec<_> = fs::read_dir(directory.path())
         .unwrap()

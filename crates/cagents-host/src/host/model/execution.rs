@@ -1660,10 +1660,11 @@ impl Registry {
         };
         // A pane showing another process leaves the agent unnamed too, rather
         // than saving an ID the chat is then reported unable to use.
-        if let Some(current) = super::views::chat_pane_session(&self.db, id)?
-            && current.launch.session_id.is_none()
-            && learn(&current).is_none()
-        {
+        let pane = super::views::chat_pane_session(&self.db, id)?;
+        let unnamed = pane
+            .as_ref()
+            .is_none_or(|current| current.launch.session_id.is_none());
+        if unnamed && pane.is_some_and(|current| learn(&current).is_none()) {
             return Ok(None);
         }
         let mut changed = false;
@@ -1675,10 +1676,22 @@ impl Registry {
             let Some(learned) = learn(&bound) else {
                 return Ok(None);
             };
-            changed |= self.adopt_authenticated_agent_session(
-                &[HostedSession::Chat(bound)],
-                &HostedSession::Chat(learned),
-            )?;
+            let mut retained = vec![HostedSession::Chat(bound)];
+            let learned = HostedSession::Chat(learned);
+            // Replaying the update issues its chats a new capability before
+            // anything else, so a start that then failed left only that
+            // changed. Any other capability was issued to a conversation
+            // started since, or to one nothing here can identify.
+            if let Some(issued) = self.retained_agent_authority_source(id)?
+                && !retained.contains(&issued)
+                && issued != learned
+            {
+                if !unnamed || !replays(&issued, &learned) {
+                    return Ok(None);
+                }
+                retained.push(issued);
+            }
+            changed |= self.adopt_authenticated_agent_session(&retained, &learned)?;
         }
         // A pane no agent owns, or an agent's pane that did not rotate with it.
         let tx = self
@@ -5330,6 +5343,22 @@ pub(super) fn adopt_terminal_observations(
         }
     }
     adopted
+}
+
+/// Whether `started` is what replaying an update makes of `saved`: the same
+/// chat and conversation, in another daemon.
+fn replays(started: &HostedSession, saved: &HostedSession) -> bool {
+    let (HostedSession::Chat(started), HostedSession::Chat(saved)) = (started, saved) else {
+        return false;
+    };
+    let mut replayed = saved.clone();
+    replayed.proof.clone_from(&started.proof);
+    replayed == *started
+        && started.proof != saved.proof
+        && started
+            .proof
+            .as_ref()
+            .is_some_and(crate::model::HostSessionProof::is_complete)
 }
 
 fn same_authenticated_session(expected: &HostedSession, stored: &HostedSession) -> bool {

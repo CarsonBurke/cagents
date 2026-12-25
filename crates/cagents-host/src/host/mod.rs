@@ -994,9 +994,10 @@ pub(crate) fn observe_fixture_startup(phase: &'static str, error: Option<&str>) 
 /// Saves the conversation IDs and terminal resume hints an abandoned update's
 /// checkpoint alone records, so the panes they name resume their conversations
 /// rather than start new ones. The archive stays as evidence; a later start
-/// finds nothing to save. An update a reboot ended stays pending on disk until
-/// all it recorded is saved and what couldn't be is reported, so a start that
-/// ends anywhere in between leaves the rest to the next.
+/// finds nothing to save. An update that a reboot ended or a person abandoned
+/// stays pending on disk until all it recorded is saved and what couldn't be is
+/// reported, so a start that ends anywhere in between leaves the rest to the
+/// next.
 fn save_abandoned_identities(host: &SharedHost) {
     use crate::model::TerminalId;
     use crate::upgrade::handoff::{AbandonedArchive, UnattachedChat};
@@ -1032,7 +1033,8 @@ fn save_abandoned_identities(host: &SharedHost) {
         )
     };
     // Latest last. This start's own is missing on disk if noting it failed.
-    let mut pending = store.set_aside();
+    let set_aside = store.set_aside();
+    let (mut pending, abandoned) = (set_aside.sources, set_aside.abandoned);
     if let Some(ended) = ended
         && !pending.contains(&ended)
     {
@@ -1066,15 +1068,13 @@ fn save_abandoned_identities(host: &SharedHost) {
     if unread && !missing.is_empty() {
         // Its conversations could then learn an older update's IDs, which
         // nothing replaces later.
-        tracing::warn!(
-            "cannot read the update this computer's restart ended; the next start saves what it recorded"
-        );
+        tracing::warn!("cannot read an update set aside; the next start saves what it recorded");
         return;
     }
     // An archive fills only what a pane lacks, so the newest goes first: an
     // older update must not name a conversation the pane moved on from. One
     // that doesn't say when it was saved comes after all that do. The order in
-    // which reboots ended updates settles the rest.
+    // which updates were set aside settles the rest.
     checkpoints.sort_by_key(|checkpoint| {
         let ended = pending.iter().position(|ended| *ended == checkpoint.proof);
         std::cmp::Reverse((checkpoint.saved_at_ms, ended))
@@ -1088,6 +1088,14 @@ fn save_abandoned_identities(host: &SharedHost) {
     let mut lost: Vec<UnattachedChat> = Vec::new();
     for checkpoint in checkpoints {
         let just_ended = pending.contains(&checkpoint.proof);
+        // Someone may have worked on after the update that they abandoned, so
+        // its hints only fill in for missing ones.
+        let by_reboot = just_ended && !abandoned.contains(&checkpoint.proof);
+        let ending = if by_reboot {
+            "This computer restarted during the update"
+        } else {
+            "The update was abandoned"
+        };
         let mut failed = false;
         // Without a terminal's full lineage, fewer panes are known to be its.
         let checkpoint = match store.expand_terminal_history((*checkpoint).clone()) {
@@ -1118,7 +1126,7 @@ fn save_abandoned_identities(host: &SharedHost) {
             let saved = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .save_checkpoint_hint(source, previous, just_ended && newest);
+                .save_checkpoint_hint(source, previous, by_reboot && newest);
             match saved {
                 Ok(true) => tracing::info!(terminal = %source.id,
                     "saved a resume hint only the abandoned update recorded"),
@@ -1151,7 +1159,7 @@ fn save_abandoned_identities(host: &SharedHost) {
         }
         failed |= !saved.failed.is_empty();
         unsettled.extend(saved.failed.iter().map(|(chat, _)| *chat));
-        // A person learns once of an ID this reboot cost its card. Older
+        // A person learns once of an ID this update cost its card. Older
         // archives are read at every start, long after they were acted on.
         let mut tell = |chat: TerminalId, reason: String| {
             if just_ended
@@ -1168,7 +1176,7 @@ fn save_abandoned_identities(host: &SharedHost) {
                 .and_then(|entry| entry.launch.session_id.as_deref());
             tell(
                 chat,
-                "This computer restarted during the update, and the chat's card now shows another conversation".to_owned(),
+                format!("{ending}, and the chat now belongs to another conversation"),
             );
             tracing::warn!(
                 %chat,
@@ -1181,7 +1189,7 @@ fn save_abandoned_identities(host: &SharedHost) {
             tell(
                 chat,
                 format!(
-                    "This computer restarted during the update, and the conversation's ID could not be saved to its card: {error}"
+                    "{ending}, and the conversation's ID could not be saved to its card: {error}"
                 ),
             );
         }
@@ -1195,7 +1203,7 @@ fn save_abandoned_identities(host: &SharedHost) {
     }
     pending.retain(|ended| !unsaved.contains(ended));
     if let Err(error) = store.forget_set_aside(&pending) {
-        tracing::warn!(%error, "cannot note that a restart's update is settled; the next start checks it again");
+        tracing::warn!(%error, "cannot note that an update set aside is settled; the next start checks it again");
     }
 }
 

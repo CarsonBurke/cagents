@@ -596,10 +596,10 @@ the daemon replays nothing: it keeps the update's checkpoint in
 saves the conversation IDs and terminal resume hints that only the checkpoint
 recorded to the cards still showing those exact sessions. Archives are read
 newest first, by the time saved in them, and one from a version that recorded no
-time comes last. `daemon-upgrade.set-aside.json` lists each update a reboot
-ended until all of that is saved and reported, so a start that ends in between
-leaves the rest to the next. `cagents daemon status` names each chat whose ID
-could not be saved, until the next daemon start.
+time comes last. `daemon-upgrade.set-aside.json` lists each update that a reboot
+ended or a person abandoned until all of that is saved and reported, so a start
+that ends in between leaves the rest to the next. `cagents daemon status` names
+each chat whose ID could not be saved, until the next daemon start.
 
 The checkpoint of an update that had finished is archived the same way, but not
 listed, as cards have moved on since. The recovery record beside it shows that.
@@ -722,9 +722,11 @@ archive in place. A provider may have
 named a conversation's thread only after its pane was saved, leaving the
 checkpoint as the only record of that ID; the command lists those
 conversations, and the next daemon start saves each ID to the agent and pane
-still showing that exact chat, logging any it cannot. Reopen the remaining
-conversations manually from their provider session storage; do not delete
-checkpoint evidence just to get past an ownership error.
+still showing that exact chat, also if starts that failed had restarted it. A
+chat that another conversation was started in keeps that one. `cagents daemon
+status` names each chat whose ID could not be saved, until the next daemon
+start. Reopen those conversations manually from their provider session storage;
+do not delete checkpoint evidence just to get past an ownership error.
 
 ### Legacy installations
 

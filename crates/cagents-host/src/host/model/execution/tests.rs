@@ -4288,6 +4288,90 @@ fn unnamed_codex_agent(
     }
 }
 
+/// Replaying an update issues its chats new capabilities before their agents
+/// move on. Starts that then failed must not cost the chats the IDs that only
+/// the checkpoint has, and a conversation started since must not get them.
+#[test]
+fn refused_starts_do_not_keep_a_chat_from_its_checkpoints_conversation() {
+    use crate::upgrade::handoff;
+    let (mut registry, _directory, mut request) = fixture();
+    let issue = |registry: &mut Registry, chat: &crate::chat::Session| {
+        let mut started = chat.clone();
+        started.proof.as_mut().unwrap().host_incarnation =
+            crate::model::HostIncarnation::new(uuid::Uuid::new_v4().to_string());
+        let started = HostedSession::Chat(started);
+        registry.fresh_agent_authority(&started).unwrap();
+        started
+    };
+    let agents: Vec<_> = ["replayed", "elsewhere", "unnamed", "moved-on"]
+        .into_iter()
+        .map(|key| unnamed_codex_agent(&mut registry, &mut request, key))
+        .collect();
+    let thread = || uuid::Uuid::new_v4().to_string();
+    let threads: Vec<_> = agents.iter().map(|_| thread()).collect();
+    let mut shown: Vec<_> = agents.iter().map(|agent| agent.unnamed.clone()).collect();
+    // This card has a conversation that its agent doesn't know of.
+    shown[3] = with_thread(&shown[3], &thread());
+    for (agent, chat) in agents.iter().zip(&shown) {
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: agent.scope.clone(),
+                panes: vec![chat_pane(agent.pane, chat)],
+                closed: vec![],
+            })
+            .unwrap();
+    }
+    let mut issued = Vec::new();
+    for _start in 0..3 {
+        issued = agents
+            .iter()
+            .zip(&threads)
+            .map(|(agent, thread)| issue(&mut registry, &with_thread(&agent.unnamed, thread)))
+            .collect();
+    }
+    // Since then, one chat went on in another conversation, and one in a
+    // conversation whose ID nothing recorded.
+    issued[1] = issue(&mut registry, &with_thread(&agents[1].unnamed, &thread()));
+    issued[2] = issue(&mut registry, &agents[2].unnamed);
+
+    let checkpoint: Vec<_> = agents
+        .iter()
+        .zip(&threads)
+        .map(|(agent, thread)| handoff::Chat {
+            source: agent.unnamed.clone(),
+            previous_sources: Vec::new(),
+            launch: with_thread(&agent.unnamed, thread).launch,
+        })
+        .collect();
+    let refused: Vec<_> = agents[1..].iter().map(|agent| agent.unnamed.id).collect();
+    for written in [vec![agents[0].unnamed.id], Vec::new()] {
+        assert_eq!(
+            registry.save_checkpoint_identities(&checkpoint),
+            IdentityWriteback {
+                written,
+                unrecoverable: refused.clone(),
+                failed: Vec::new(),
+            }
+        );
+        let learned = with_thread(&agents[0].unnamed, &threads[0]);
+        assert_eq!(
+            registry.agent(agents[0].agent).unwrap().session,
+            Some(HostedSession::Chat(learned.clone()))
+        );
+        assert_eq!(
+            saved_chat_pane(&registry, agents[0].pane),
+            (learned, Some(threads[0].clone()))
+        );
+        for ((agent, shown), issued) in agents.iter().zip(&shown).zip(&issued).skip(1) {
+            let bound = HostedSession::Chat(agent.unnamed.clone());
+            assert_eq!(registry.agent(agent.agent).unwrap().session, Some(bound));
+            assert_eq!(saved_chat_pane(&registry, agent.pane).0, *shown);
+            let source = registry.retained_agent_authority_source(agent.unnamed.id);
+            assert_eq!(source.unwrap().as_ref(), Some(issued));
+        }
+    }
+}
+
 fn chat_pane(
     id: crate::model::CardId,
     chat: &crate::chat::Session,
