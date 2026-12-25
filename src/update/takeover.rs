@@ -381,6 +381,13 @@ impl Service {
     /// The runtime of a service that ended. Nobody can start another one
     /// while this process holds the launch fence.
     fn lease(&self) -> Result<LeaseHandoff, UpdateError> {
+        if !self.paths.lock.try_exists()? {
+            // A reboot cleared the runtime directory, and only a service has
+            // its lock there.
+            crate::daemon::HostLease::acquire_for_maintenance(&self.paths)
+                .map(drop)
+                .map_err(|error| invalid(error.to_string()))?;
+        }
         let deadline = Instant::now() + STOP_WAIT;
         loop {
             let lease = LeaseHandoff::try_acquire(&self.paths)
