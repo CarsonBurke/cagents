@@ -2275,12 +2275,21 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   lines the new version doesn't have. **Copy without removed lines** appears
   when a selection has both. **Open in editor** goes to the line in the file.
   An entry that can't be used says why beneath its name.
+- **Stage 3 added and 1 removed line** in that menu, or **Space**, stages only
+  the selected lines; in the staged comparison it unstages them. **Revert**, or
+  **Delete**, takes only those changes out of the file, and Undo brings them
+  back. In a split diff a row counts with both its lines. A new or deleted file
+  is staged whole.
 - **Ask about these lines** puts the selected lines, and where they
-  are, in the message box of the chat you opened the diff from. Otherwise they
-  go to an open chat known to have worked on that worktree's branch, or on the
-  pull request, wherever that chat was started. With none known, they go to
-  the chat you used last among the panes beside the diff that work in the same
-  folder, or to a new one. If you go to another pane before the chat is found,
+  are, in the message box of a chat. When you opened the diff from a change a
+  chat reported, that chat gets them. Otherwise they go to an open chat known
+  to have worked on that worktree's branch, or on the pull request, wherever
+  that chat was started. With none known, they go to the chat whose **Changes**
+  you opened the diff from, to the chat you used last among the panes beside
+  the diff that work in the same folder, or to a new one. The status bar says
+  while the chat is being found. If you go on to another file meanwhile, the
+  lines are added and you stay where you are, unless they need a new chat,
+  which opens with them. If you go to another pane,
   nothing is added and a notice says so. They stand folded above what you
   write, each quote as one chip: press it to see the lines, and its **×** or
   Delete to take it off. Several can go in one message, and so can lines
@@ -2488,6 +2497,13 @@ silently attach another image with the same display number. A prompt with
 managed images explains when an attached image's inline reference is missing
 before sending. Text may also refer to earlier images by label; a label alone
 does not select or attach an image.
+
+Opening an image shows it over the chat. An outline shows that a key brought the
+keyboard to it, and the line below the image says which keys act there. **Left**
+and **Right** go through the images beside it, and **Tab** goes on to the
+commands above it. **Escape** closes it, from the message box too. Closed with a
+key, it returns the keyboard to the thumbnail a key opened it from, and brings
+that back into view.
 
 Owned image assets persist separately from disposable preview caches. The
 physical-device store is bounded to 4096 images and 2 GiB; accepted images and
@@ -2948,6 +2964,9 @@ and path so the producer can supply a concrete supported image.
   Escape closes find. The match you are at opens if it is folded, and folds
   again when you move on. A line below the text says when part of the chat isn't
   searched.
+- Right-click the text of a chat to **Copy** it or to **Quote in your message**,
+  which puts it there as a quotation to write under. The menu is for what is
+  selected, or for the paragraph you clicked where nothing is.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
   and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
@@ -2968,10 +2987,11 @@ and path so the producer can supply a concrete supported image.
   **New activity** indicates messages received while reading earlier history.
 - Relative file links resolve from the chat's working directory.
   Links such as `src/main.rs:42:5` open the editor at that line and column.
-- **Tab** and **Shift+Tab** also move through links in messages. **Enter**
-  opens the focused link. On a pull request, **Space** or the **Menu** key shows
-  its card and moves to the card's buttons; **Escape** closes it and returns to
-  the link.
+- **Tab** and **Shift+Tab** also move through links in messages, and in plans,
+  side answers, comments and previewed files. **Enter** opens the focused link.
+  On a pull request in a message, **Space** or the **Menu** key shows its card
+  and moves to the card's buttons; **Escape** closes it and returns to the link.
+  **Space** opens any other link.
 - Drop files anywhere on a chat, or choose them from the composer's **+** menu,
   to attach them. In a device window, files from this computer are sent to the
   device first. A folder can't be sent there, so the composer names it as left out.

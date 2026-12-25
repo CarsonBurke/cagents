@@ -32,6 +32,7 @@ mod typing;
 mod update;
 mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
+pub use diff_selection::LinesRef;
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
 pub use runtime::ClosingSave;
@@ -113,10 +114,11 @@ use crate::{
     ui_controls::{Icon, icon_button},
 };
 
-/// What [`RepositoryAction::StageHunk`] asks of Git.
+/// What [`RepositoryAction::StageHunk`] and
+/// [`RepositoryAction::StageLines`] ask of Git.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HunkStaging {
-    /// The hunk is the whole file: stage or unstage it as a file.
+    /// The change is the whole file: stage or unstage it as a file.
     File(crate::repository::PathSelection),
     /// Apply these hunks to the index.
     Patch(crate::repository::IndexPatchRequest),
@@ -968,6 +970,12 @@ pub enum RepositoryAction {
     OpenInstead {
         card: CardId,
     },
+    /// Shows what a link took for a file, but is none, in Device files. The
+    /// application does this.
+    OpenInDeviceFiles {
+        card: CardId,
+        path: PathBuf,
+    },
     /// Reverts the newest step of the open buffer's edit history.
     Undo {
         card: CardId,
@@ -999,6 +1007,24 @@ pub enum RepositoryAction {
         card: CardId,
         hunk: HunkRef,
         stage: bool,
+    },
+    /// [`Self::StageHunk`] for the changes among the selected lines alone;
+    /// [`RepositoryRuntime::line_staging`] says what to run.
+    StageLines {
+        card: CardId,
+        lines: LinesRef,
+        stage: bool,
+    },
+    /// A key asked for one of these and `reason` says why it can't be done. The
+    /// host shows it.
+    LinesRefused {
+        card: CardId,
+        reason: &'static str,
+    },
+    /// [`Self::RevertHunk`] for the changes among the selected lines alone.
+    RevertLines {
+        card: CardId,
+        lines: LinesRef,
     },
     /// Gives one working-tree hunk back the index's lines, as one edit of
     /// the buffer that Undo takes back.
@@ -1239,6 +1265,9 @@ pub enum DiffTextCommand {
     CopyWithoutRemoved,
     CopyPatch,
     CopyReference,
+    /// Stages them, or unstages them in the staged comparison.
+    StageLines,
+    RevertLines,
     OpenInEditor,
     AskAgent,
     SelectAll,
@@ -1299,6 +1328,7 @@ impl RepositoryAction {
             | Self::DiscardEdits { card }
             | Self::ReadAgain { card }
             | Self::OpenInstead { card }
+            | Self::OpenInDeviceFiles { card, .. }
             | Self::Undo { card }
             | Self::Redo { card }
             | Self::BackToFiles { card }
@@ -1306,6 +1336,9 @@ impl RepositoryAction {
             | Self::CopyImage { card }
             | Self::StageSelected { card, .. }
             | Self::StageHunk { card, .. }
+            | Self::StageLines { card, .. }
+            | Self::RevertLines { card, .. }
+            | Self::LinesRefused { card, .. }
             | Self::RevertHunk { card, .. }
             | Self::ApplySourceSurface { card, .. }
             | Self::ApplyMarkdownMode { card, .. }
@@ -3247,13 +3280,32 @@ enum BufferEdits {
     Inexact,
 }
 
+/// The chat a comparison was opened from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedFrom {
+    /// The file compared. It says nothing about any other file.
+    pub file: PathBuf,
+    pub chat: CardId,
+    /// The chat reported changing the file, and that is what was opened. A
+    /// row of its Changes panel can be anyone's work.
+    pub reported: bool,
+}
+
+/// Selected lines on their way to a chat, until the host knows which.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedLines {
+    pub quote: String,
+    /// The file on screen when they were asked about.
+    pub file: Option<PathBuf>,
+    /// The chat its comparison was opened from, if it can still be asked.
+    pub opener: Option<CardId>,
+}
+
 pub struct RepositoryRuntime {
     pub descriptor: RepositoryView,
-    /// The file whose comparison the host last opened here from a chat, and
-    /// that chat. It says nothing about any other file shown here.
-    pub opened_from: Option<(PathBuf, CardId)>,
-    /// Selected lines on their way to a chat, until the host knows which.
-    pub asking_about: Vec<String>,
+    /// The chat the host last opened a comparison here from.
+    pub opened_from: Option<OpenedFrom>,
+    pub asking_about: Vec<AskedLines>,
     /// The file and Changes group the host last opened a working diff of
     /// here from. Once the file leaves that group, as staging it does, its
     /// review still steps through the group it was in.

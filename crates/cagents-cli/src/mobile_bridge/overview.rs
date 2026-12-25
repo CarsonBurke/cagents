@@ -236,7 +236,7 @@ fn read_sessions(control: &mut ControlClient) -> Result<Vec<directory::Member>, 
 
 /// What the daemon says each agent is doing. The list stands without it, in
 /// the words of a daemon that can't say.
-fn read_standings(
+pub(super) fn read_standings(
     control: &mut ControlClient,
 ) -> Result<BTreeMap<TerminalId, Standing>, ControlError> {
     match control.agent_standings(Authority::default()) {

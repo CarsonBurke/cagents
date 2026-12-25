@@ -2206,23 +2206,20 @@ impl Editor {
         self.stage_selection(id, stage, vec![selection])
     }
 
-    pub(super) fn stage_hunk(
+    /// Stages (`stage`) or unstages part of a file's changes, if there is
+    /// anything to do.
+    pub(super) fn stage_part(
         &mut self,
         id: CardId,
-        hunk: &cagents_ui_kit::diff_view::HunkRef,
+        staging: Option<HunkStaging>,
         stage: bool,
     ) -> Task<Message> {
-        let Some(staging) = self
-            .tab(id)
-            .and_then(|tab| tab.runtime.hunk_staging(hunk, stage))
-        else {
-            return Task::none();
-        };
         let request = match staging {
-            HunkStaging::File(selection) => {
+            Some(HunkStaging::File(selection)) => {
                 return self.stage_selection(id, stage, vec![selection]);
             }
-            HunkStaging::Patch(request) => request,
+            Some(HunkStaging::Patch(request)) => request,
+            None => return Task::none(),
         };
         let kind = if stage {
             MutationKind::Stage
