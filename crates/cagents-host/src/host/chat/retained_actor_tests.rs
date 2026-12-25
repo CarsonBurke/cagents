@@ -5682,6 +5682,24 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
     // A daemon that ends before it installs a start's helper leaves only a
     // pending entry. It refuses the conversation while that helper runs, and
     // no longer once the helper has left with its daemon.
+    let saved = root.join("home/.claude/projects").join(
+        session
+            .launch
+            .recipe
+            .working_directory
+            .to_str()
+            .unwrap()
+            .replace(|character: char| !character.is_ascii_alphanumeric(), "-"),
+    );
+    fs::create_dir_all(&saved).unwrap();
+    fs::write(
+        saved.join(format!(
+            "{}.jsonl",
+            session.launch.session_id.as_deref().unwrap()
+        )),
+        "{}\n",
+    )
+    .unwrap();
     let mut lost = session.clone();
     lost.id = TerminalId::new();
     let current = successor.lock().unwrap().proof().clone();
