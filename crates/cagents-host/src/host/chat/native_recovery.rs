@@ -790,10 +790,6 @@ fn restore_authenticated(
             return Err(SetupError::Unavailable(error));
         }
     };
-    let launched_sandbox = crate::agent_execution::permission::Ceiling::conversation_launch_sandbox(
-        session.launch.provider,
-        &session.launch.recipe,
-    );
     if let Some(previous) = host.chat_presentation().handle(id) {
         handle.continue_from(previous.seen_generation());
     }
@@ -825,11 +821,10 @@ fn restore_authenticated(
     } else {
         BTreeMap::from([(client, observation)])
     };
-    let stream = super::presentation::ChatStream::shared_with_sandbox(
+    let stream = super::presentation::ChatStream::shared(
         handle.clone(),
         execution_instance,
         &session,
-        launched_sandbox,
         subscribers,
         observations,
     );

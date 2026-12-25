@@ -1484,9 +1484,9 @@ impl RemoteActor {
     ) -> Result<bool, String> {
         self.try_close_if_idle_with(json!([generation, detached == DetachedWork::Spare]))
     }
-    /// What the helper says restricts the agents its conversation starts. One
-    /// that predates the answer counts as restricted, except for Claude,
-    /// which no process policy ever restricted.
+    /// What the helper says restricts the agents its conversation starts, or
+    /// what was found of it when this daemon attached to one that predates the
+    /// answer.
     pub(in crate::chat::runtime) fn delegation_restrictions(&self) -> Vec<Restriction> {
         // Asked for, as the mode they go with is: the published state may
         // still be of the process that ran in the mode before.
@@ -1495,10 +1495,7 @@ impl RemoteActor {
             Ok(Some(state)) => state.delegation_restrictions,
             Ok(None) | Err(_) => published.delegation_restrictions.clone(),
         };
-        restrictions.unwrap_or_else(|| match self.0.source.launch.provider {
-            crate::agent::Provider::Claude => Vec::new(),
-            _ => vec![Restriction::UnreadableSettings],
-        })
+        restrictions.unwrap_or_else(|| self.0.untold_restrictions.clone())
     }
     pub(in crate::chat::runtime) fn supports_provider_retirement(&self) -> bool {
         let retires = self.0.identity.record.build.as_ref().is_some_and(|build| {

@@ -3689,7 +3689,7 @@ mod tests {
                 .has_live_chat_source(&session_for_worker);
             let ceiling_handle = worker_host
                 .chat_presentation()
-                .chat_ceiling_context_for_source(&session_for_worker)
+                .chat_handle_for_source(&session_for_worker)
                 .is_some();
             let mut listing = directory::Listing {
                 caller: None,

@@ -260,6 +260,7 @@ impl Actor {
         self.output_read = false;
         self.write_started = None;
         self.started = Instant::now();
+        let policy = ProviderPolicy::of(self.adapter.as_ref(), spec);
         let child = spawn_provider(spec, &self.stop, wake, self.adapter.needs_private_temp())?
             .ok_or("Provider process unavailable")?;
         let process = crate::daemon::holder_registry::Process::read(child.child.id() as i32)
@@ -271,7 +272,7 @@ impl Actor {
         *self
             .provider_policy
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = ProviderPolicy::of(self.adapter.as_ref());
+            .unwrap_or_else(|p| p.into_inner()) = policy;
         Ok(initial)
     }
 

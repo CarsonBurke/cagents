@@ -22263,15 +22263,59 @@ fn native_attribution_uses_the_exact_spawn_environment() {
         unset_environment: Default::default(),
     };
     let spec = ProcessSpec::from(&recipe);
-    let captured = spawn_attribution_recipe(&spec);
+    let captured = spawned_launch(&spec);
     assert!(
         captured.unset_environment.contains("CLAUDE_CONFIG_DIR"),
         "an absent config directory cannot be inherited from the daemon"
     );
     assert!(!captured.unset_environment.contains("HOME"));
     recipe.environment.clear();
-    let captured = spawn_attribution_recipe(&ProcessSpec::from(&recipe));
+    let captured = spawned_launch(&ProcessSpec::from(&recipe));
     assert!(captured.unset_environment.contains("HOME"));
+}
+
+/// A project that is off starts Claude Code with the person's own settings
+/// alone, so what they chose there confines the chat, not what the project
+/// says.
+#[test]
+fn a_chats_sandbox_is_the_one_its_process_starts_in() {
+    use crate::agent_execution::permission::Restriction;
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let account = directory.path().join("account");
+    let project = directory.path().join("project");
+    std::fs::create_dir(&account).unwrap();
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    for (settings, enabled) in [
+        (account.join("settings.json"), true),
+        (project.join(".claude/settings.local.json"), false),
+    ] {
+        let chosen = json!({"sandbox": {"enabled": enabled}});
+        std::fs::write(settings, chosen.to_string()).unwrap();
+    }
+    let restrictions = |arguments: &[&str]| {
+        let launch = Launch {
+            provider: Provider::Claude,
+            session_id: None,
+            draft_model: None,
+            recipe: crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+                working_directory: project.clone(),
+                environment: [
+                    ("HOME", directory.path()),
+                    ("CLAUDE_CONFIG_DIR", account.as_path()),
+                ]
+                .map(|(name, path)| (name.into(), path.display().to_string()))
+                .into(),
+                unset_environment: Default::default(),
+            },
+        };
+        let (process, adapter) = create(&launch).unwrap();
+        adapter.delegation_restrictions(&process)
+    };
+    assert_eq!(restrictions(&[]), []);
+    let off = ["--setting-sources", "user", "--settings", "{}"];
+    assert_eq!(restrictions(&off), [Restriction::Sandbox]);
 }
 
 #[test]

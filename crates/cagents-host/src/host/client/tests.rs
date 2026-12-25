@@ -3056,6 +3056,7 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let handle = crate::terminal::TerminalHandle::spawn(
         source.clone(),
@@ -7048,6 +7049,7 @@ fn device_terminal_recovery_returns_none_for_verified_closed_receipt_on_automati
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     crate::terminal::holder::cleanup::publish_in(&holders, &record, &recovery).unwrap();
 

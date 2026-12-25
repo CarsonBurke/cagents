@@ -441,6 +441,7 @@ fn listener_failure_precedes_real_holder_adoption_and_preserves_the_checkpoint()
                 execution_environment: None,
                 execution_recipe: None,
                 archived_history: None,
+                launched_ceiling: None,
             }),
             ..Default::default()
         },
