@@ -3743,7 +3743,9 @@ harness, it provides:
   reaches it except locale and terminal settings, `WGPU_BACKEND` (`gl` renders
   with the OpenGL fallback a machine without a working Vulkan driver gets, also
   through `--remote`; it is not remembered, so set it on every `start`,
-  `relaunch` and `open-window` of both sides), and where Cargo and rustup live. `claude` is the offline
+  `relaunch` and `open-window` of both sides), `CAGENTS_KEEPER` (`1` gives each
+  window a process that keeps it while its program is replaced; as little
+  remembered), and where Cargo and rustup live. `claude` is the offline
   [synthetic provider](chat-composer-fixture.md), the same file on both sides, and
   `gh` always fails unless `$CAGENTS_EVIDENCE_FIXTURE/home/.config/fixture-forge`
   exists, which makes it an offline, signed-in github.com with project avatars
