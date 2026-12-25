@@ -3122,7 +3122,12 @@ impl Cagents {
                                 .retain(|answer| &answer.request != request || !answer.sent);
                         }
                         if pending.page.is_some() || pending.seeks() {
-                            runtime.withdraw_attempt(chat::failure::HISTORY_NOT_KEPT);
+                            for refusal in [
+                                chat::failure::HISTORY_NOT_KEPT,
+                                chat::failure::HISTORY_NOT_KEPT_PAUSED,
+                            ] {
+                                runtime.withdraw_attempt(refusal);
+                            }
                         }
                         runtime.refresh();
                         resave |= std::mem::take(&mut runtime.draft_echo_settled);

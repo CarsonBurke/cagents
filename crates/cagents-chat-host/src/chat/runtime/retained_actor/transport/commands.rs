@@ -710,6 +710,8 @@ impl RemoteActor {
         {
             return None;
         }
+        // Older helpers leave it out of what they publish as they close.
+        let parked = self.state().provider_parked;
         {
             let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
             let mut shown = self
@@ -723,11 +725,13 @@ impl RemoteActor {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             let left = self.0.final_left.lock().unwrap_or_else(|p| p.into_inner());
+            let window = shown.as_ref()?;
             let mut page = match final_snapshot::page(
                 command,
-                shown.as_ref()?,
+                window,
                 left.as_deref(),
                 newest.as_deref(),
+                parked && window.read_only_reason.is_none(),
             ) {
                 Ok(page) => page,
                 Err(refusal) => return Some(Err(refusal)),

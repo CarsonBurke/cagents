@@ -4,7 +4,10 @@ use super::transport::RemoteActor;
 use super::transport::{ActorIdentity, PROTOCOL, RetirementReceipt, payload_digest};
 use super::{MAX_FRAME, execution_exit};
 use crate::{
-    chat::{self, Snapshot, failure::HISTORY_NOT_KEPT},
+    chat::{
+        self, Snapshot,
+        failure::{HISTORY_NOT_KEPT, HISTORY_NOT_KEPT_PAUSED, NO_EARLIER_TRANSCRIPT},
+    },
     daemon::holder_registry::{self as registry, Kind, Record},
     model::HostSessionProof,
 };
@@ -124,19 +127,26 @@ impl Newest {
 /// stays a gap of its size rather than being passed over.
 ///
 /// Neither window has a next page. A reader who goes on past one looks at the
-/// space beside it, and seeks from there.
+/// space beside it, and seeks from there. `paused` is whether a message
+/// resumes the conversation, and with it what lies between them.
 pub(super) fn page(
     command: &chat::Command,
     shown: &Snapshot,
     left: Option<&Snapshot>,
     newest: Option<&Newest>,
+    paused: bool,
 ) -> Result<Snapshot, String> {
+    let not_kept = if paused {
+        HISTORY_NOT_KEPT_PAUSED
+    } else {
+        HISTORY_NOT_KEPT
+    };
     let last = match newest {
         Some(newest) => Some(newest.shown_in(shown)),
         None => (!shown.has_later).then(|| shown.clone()),
     };
     match command {
-        chat::Command::Refresh => last.ok_or_else(|| HISTORY_NOT_KEPT.into()),
+        chat::Command::Refresh => last.ok_or_else(|| not_kept.into()),
         chat::Command::Seek { index } => {
             let left = left.map(|left| Snapshot {
                 items: left.items.clone(),
@@ -150,14 +160,14 @@ pub(super) fn page(
                 .into_iter()
                 .flatten()
                 .find(|window| holds(window, *index))
-                .ok_or_else(|| HISTORY_NOT_KEPT.into())
+                .ok_or_else(|| not_kept.into())
         }
         // The pane takes these two as nothing to load there, and says nothing.
         chat::Command::LoadLater => Err("No newer cached transcript is available".into()),
         chat::Command::LoadEarlier if !shown.has_earlier || shown.history.before > 0 => {
-            Err("No earlier transcript is available".into())
+            Err(NO_EARLIER_TRANSCRIPT.into())
         }
-        _ => Err(HISTORY_NOT_KEPT.into()),
+        _ => Err(not_kept.into()),
     }
 }
 

@@ -45707,7 +45707,6 @@ fn stale_pagination_edge_error_from_older_daemon_clears_state_without_showing_an
 /// failure of the chat, which shows its result all the same.
 #[test]
 fn messages_an_ended_chat_did_not_keep_leave_no_failure_on_it() {
-    let refusal = chat::failure::HISTORY_NOT_KEPT;
     let (mut app, card, target, handle) = history_app();
     publish(&mut app, target, &handle, |snapshot| {
         snapshot.has_later = true;
@@ -45725,26 +45724,31 @@ fn messages_an_ended_chat_did_not_keep_leave_no_failure_on_it() {
         assert_eq!((runtime.page_request, runtime.sought), (None, None));
     };
 
-    // Scrolling through the space that stands for them.
-    for index in [200, 230] {
-        ask(&mut app, Command::Seek { index }, Err(refusal.into()));
-        unmarked(&app);
-        assert_eq!(chat_runtime(&app, card).composer_note(), None);
-    }
-    // Home and End are answered, until something else is shown.
-    for (edge, command) in [
-        (scroll::Edge::Start, Command::Seek { index: 0 }),
-        (scroll::Edge::Latest, Command::Refresh),
+    for refusal in [
+        chat::failure::HISTORY_NOT_KEPT,
+        chat::failure::HISTORY_NOT_KEPT_PAUSED,
     ] {
-        app.chat_runtime_mut(target)
-            .unwrap()
-            .scroll_memory
-            .request_edge(None, edge);
-        ask(&mut app, command, Err(refusal.into()));
-        unmarked(&app);
-        assert_eq!(chat_runtime(&app, card).composer_note(), Some(refusal));
-        ask(&mut app, Command::Seek { index: 300 }, Ok(()));
-        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        // Scrolling through the space that stands for them.
+        for index in [200, 230] {
+            ask(&mut app, Command::Seek { index }, Err(refusal.into()));
+            unmarked(&app);
+            assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        }
+        // Home and End are answered, until something else is shown.
+        for (edge, command) in [
+            (scroll::Edge::Start, Command::Seek { index: 0 }),
+            (scroll::Edge::Latest, Command::Refresh),
+        ] {
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .scroll_memory
+                .request_edge(None, edge);
+            ask(&mut app, command, Err(refusal.into()));
+            unmarked(&app);
+            assert_eq!(chat_runtime(&app, card).composer_note(), Some(refusal));
+            ask(&mut app, Command::Seek { index: 300 }, Ok(()));
+            assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        }
     }
 
     // Any other reason is a failure.

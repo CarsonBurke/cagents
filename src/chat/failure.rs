@@ -1266,11 +1266,20 @@ macro_rules! delivery_notice {
 pub const HISTORY_NOT_KEPT: &str =
     "This part of the chat can't be shown now that the chat has ended.";
 
+/// [`HISTORY_NOT_KEPT`] of a chat that is only paused, whose agent has those
+/// messages once a message resumes it.
+pub const HISTORY_NOT_KEPT_PAUSED: &str =
+    "This part of the chat can't be shown while the chat is paused. Send a message to resume it.";
+
 /// Whether a reader was refused with `reason` only because those messages
 /// were not kept.
 pub fn history_not_kept(reason: &str) -> bool {
-    reason == HISTORY_NOT_KEPT
+    matches!(reason, HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED)
 }
+
+/// Answers a reader whose window has no page before it. A pane knows this
+/// refusal by its text, as older ones do, and says nothing of it.
+pub const NO_EARLIER_TRANSCRIPT: &str = "No earlier transcript is available";
 
 /// A command other than a message that the conversation took and did not
 /// answer in time: the provider may still carry it out.

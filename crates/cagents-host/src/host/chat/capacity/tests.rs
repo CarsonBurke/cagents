@@ -584,6 +584,29 @@ fn an_ended_chat_without_its_newest_messages_says_so_at_its_end() {
     );
 }
 
+/// A message resumes a paused chat, and its earlier messages with it.
+#[test]
+fn a_chat_says_it_is_paused_only_where_a_message_resumes_it() {
+    use crate::chat::{Command, failure};
+    for (paused, read_only, said) in [
+        (true, false, failure::HISTORY_NOT_KEPT_PAUSED),
+        (true, true, failure::HISTORY_NOT_KEPT),
+        (false, false, failure::HISTORY_NOT_KEPT),
+    ] {
+        let left = chat::Snapshot {
+            provider_parked: paused,
+            read_only_reason: read_only.then(|| "Read-only".into()),
+            ..ended_window(20..148)
+        };
+        let handle = Handle::fixture_ended_showing(left, Some(ended_window(172..300)));
+        let refused = handle.command(Command::Seek { index: 160 }).unwrap_err();
+        assert_eq!(refused, said);
+        // An older pane knows this one by its text.
+        let refused = handle.command(Command::LoadEarlier).unwrap_err();
+        assert_eq!(refused, "No earlier transcript is available");
+    }
+}
+
 #[test]
 fn failed_start_and_stale_guard_do_not_leak_or_remove_successor_reservations() {
     let host = host();

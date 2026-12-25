@@ -1356,7 +1356,17 @@ impl Connection {
                     {
                         attached.files.refused();
                     }
-                    self.outbox.error(Some(id), not_done(&error));
+                    // The window readers share has no page before it, but the
+                    // phone is shown that there are messages before its own.
+                    let withheld = error.message == chat::failure::NO_EARLIER_TRANSCRIPT
+                        && followed.snapshot.exited
+                        && followed.snapshot.has_earlier;
+                    let refusal = if withheld {
+                        earlier_withheld(&followed.snapshot)
+                    } else {
+                        not_done(&error)
+                    };
+                    self.outbox.error(Some(id), refusal);
                 }
                 _ => self.outbox.error(
                     Some(id),
@@ -1399,12 +1409,7 @@ impl Connection {
         let shared = !window.goes_back();
         let gained = followed.snapshot.items.first().map(|item| item.id.as_str()) != first;
         let failed = failed.or_else(|| {
-            (window.needs_resume() && !gained).then(|| {
-                api_error(
-                    api::ErrorCode::NotAllowed,
-                    "Send a message to resume this chat, then load earlier messages.",
-                )
-            })
+            (window.needs_resume() && !gained).then(|| earlier_withheld(&followed.snapshot))
         });
         for _ in 0..count {
             let id = self.earlier.remove(0);
@@ -1894,6 +1899,17 @@ pub fn refused(error: &ProtocolError) -> api::Error {
         | ProtocolErrorCode::StoreBusy => api::ErrorCode::Unavailable,
     };
     api_error(code, &error.message)
+}
+
+/// Why the messages before those of `snapshot`, whose provider is gone, can't
+/// be loaded.
+fn earlier_withheld(snapshot: &chat::Snapshot) -> api::Error {
+    let message = if snapshot.exited && !translate::parked(snapshot) {
+        chat::failure::HISTORY_NOT_KEPT
+    } else {
+        "Send a message to resume this chat, then load earlier messages."
+    };
+    api_error(api::ErrorCode::NotAllowed, message)
 }
 
 /// How a chat command the daemon didn't carry out reads on the phone: the
