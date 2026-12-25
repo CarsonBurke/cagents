@@ -2415,7 +2415,8 @@ fn a_stopped_run_takes_its_subagents_with_it() {
         &store,
         accepted.run.id,
         State::Cancelled,
-        "Stopped".into()
+        "Stopped".into(),
+        None,
     ));
     std::fs::write(root.join("courier-release"), "").unwrap();
     let hang_guard = Instant::now() + Duration::from_secs(60);
@@ -5593,9 +5594,15 @@ fn failed_dispatch_announces_its_settlement_exactly_once() {
         .unwrap();
     let watcher = model_watcher(&host);
     let before = registry.lock().unwrap().execution_sequence().unwrap();
-    finish_failure(&host, accepted.run.id, State::Failed, "fixture".into());
+    finish_failure(
+        &host,
+        accepted.run.id,
+        State::Failed,
+        "fixture".into(),
+        None,
+    );
     // Repeating a failure for a settled run records nothing and stays silent.
-    finish_failure(&host, accepted.run.id, State::Failed, "again".into());
+    finish_failure(&host, accepted.run.id, State::Failed, "again".into(), None);
     watcher.close_after_drain();
     let edges = std::iter::from_fn(|| watcher.pop())
         .filter_map(|queued| match queued.into_message() {
@@ -12146,6 +12153,7 @@ fn an_interrupting_prompt_without_a_slot_stops_nothing() {
             run,
             State::Cancelled,
             "fixture".into(),
+            None,
         ));
     }
     std::fs::write(root.join("resume-result"), "").unwrap();
@@ -15097,4 +15105,104 @@ fn answer_fields_resolve_exact_ids_and_unique_short_headers() {
         error,
         "Request fw-qreq-1 has no field reason (this request takes no fields)"
     );
+}
+
+#[test]
+fn terminal_bound_agent_follow_up_fails_cleanly_instead_of_wedging_accepted() {
+    if isolated(
+        "host::agent_execution::tests::terminal_bound_agent_follow_up_fails_cleanly_instead_of_wedging_accepted",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    let store = registry(&host).unwrap();
+    let initial = {
+        let mut store = store.lock().unwrap();
+        let accepted = store.submit_agent(&Origin::User, &request, now()).unwrap();
+        let proof = host.proof().clone();
+        let terminal = crate::model::TerminalSession {
+            id: TerminalId::new(),
+            launch: crate::model::LaunchRecipe {
+                program: "/bin/sh".into(),
+                arguments: Vec::new(),
+                working_directory: accepted.agent.spec.target.directory.clone(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            continuity: crate::model::TerminalContinuity::DetachedSameBoot {
+                host_session_id: proof.host_session_id,
+                boot_id: proof.boot_id,
+                host_incarnation: proof.host_incarnation,
+            },
+            transcript_path: None,
+            resume_hint: None,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+        };
+        store
+            .bind_agent(accepted.agent.id, None, HostedSession::Terminal(terminal))
+            .unwrap();
+        let started = store
+            .update_agent_run(
+                accepted.run.id,
+                accepted.run.revision,
+                Update::Started {
+                    provider_key: "terminal-turn".into(),
+                },
+                now(),
+            )
+            .unwrap();
+        store
+            .update_agent_run(
+                started.id,
+                started.revision,
+                Update::Finished {
+                    state: State::Succeeded,
+                    result: Default::default(),
+                },
+                now(),
+            )
+            .unwrap();
+        accepted
+    };
+    let follow_up = {
+        let mut store = store.lock().unwrap();
+        store
+            .submit_agent(
+                &Origin::User,
+                &Submit {
+                    name: None,
+                    destination: Destination::Existing(initial.agent.id),
+                    prompt: "Follow up on terminal agent".into(),
+                    idempotency_key: "terminal-follow-up".into(),
+                },
+                now(),
+            )
+            .unwrap()
+    };
+    let claim = store
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&follow_up, host.proof(), now())
+        .unwrap()
+        .expect("staged claim for terminal-bound follow-up");
+    let mut active_claim = Some(claim);
+    let result = dispatch_with_claim(&host, &follow_up, None, &mut active_claim);
+    let (state, diagnostic) =
+        result.expect_err("terminal-bound follow-up must fail instead of returning Ok(())");
+    assert_eq!(state, State::Failed);
+    assert!(
+        diagnostic.contains("Agent already has a hosted session"),
+        "{diagnostic}"
+    );
+    let expected = Some((
+        follow_up.run.revision,
+        active_claim.as_ref().map(|claim| claim.claim_id),
+    ));
+    fail_dispatch(&host, &follow_up, state, diagnostic, expected);
+    let ended = store.lock().unwrap().agent_run(follow_up.run.id).unwrap();
+    assert_eq!(ended.state, State::Failed, "{ended:?}");
 }

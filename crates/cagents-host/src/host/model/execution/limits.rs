@@ -600,6 +600,25 @@ pub(super) fn is_held(db: &Connection, run: RunId) -> Result<bool, ExecutionErro
     )?)
 }
 
+/// The only process `run` goes on in, where it goes on past a usage limit.
+pub(super) fn goes_on_in(
+    db: &Connection,
+    run: RunId,
+) -> Result<Option<TerminalId>, ExecutionError> {
+    db.query_row(
+        "SELECT session FROM agent_run_limits WHERE run = ?1 AND prompt IS NOT NULL AND cut = 0",
+        [run.to_string()],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()?
+    .map(|session| {
+        session
+            .parse()
+            .map_err(|_| ExecutionError::Reject("Invalid stored session ID".to_owned()))
+    })
+    .transpose()
+}
+
 /// Keeps what `run` did until an update stopped it, in earlier turns and in
 /// the one its provider reported with `result`, for the run to report once it
 /// ends. Whatever stopped it before no longer decides how it goes on.
@@ -1598,20 +1617,7 @@ impl Registry {
         &self,
         run: RunId,
     ) -> Result<Option<TerminalId>, String> {
-        self.db
-            .query_row(
-                "SELECT session FROM agent_run_limits WHERE run = ?1 AND prompt IS NOT NULL AND cut = 0",
-                [run.to_string()],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?
-            .map(|session| {
-                session
-                    .parse()
-                    .map_err(|_| "Invalid stored session ID".to_owned())
-            })
-            .transpose()
+        goes_on_in(&self.db, run).map_err(Into::into)
     }
 
     /// How `run`, which has yet to end, was last cut off, if it was: it went on

@@ -17,6 +17,7 @@ mod commands;
 mod publish;
 pub(super) mod trust;
 use publish::*;
+pub(super) use publish::{LaunchFence, StartExecutionError};
 pub(in crate::host) use trust::mode_within_limits;
 mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]
@@ -1717,6 +1718,7 @@ fn start(
     )
 }
 
+#[cfg(test)]
 pub(super) fn start_execution(
     host: &SharedHost,
     client: ClientId,
@@ -1734,6 +1736,28 @@ pub(super) fn start_execution(
         Some(context),
         None,
         None,
+    )
+}
+
+pub(super) fn start_execution_fenced(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+    context: Arc<chat::protocol::ExecutionContext>,
+    launch_fence: Option<LaunchFence<'_>>,
+) -> Result<ServerResponse, StartExecutionError> {
+    start_with_execution_fenced(
+        host,
+        client,
+        session,
+        None,
+        false,
+        None,
+        Default::default(),
+        Some(context),
+        None,
+        None,
+        launch_fence,
     )
 }
 

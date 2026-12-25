@@ -4224,7 +4224,7 @@ fn a_person_who_takes_over_a_cut_off_agent_leaves_the_run_its_own_words() {
     });
     assert_eq!(accepted.run.state, RunState::Accepted);
     let why = "a person took this agent over";
-    super::super::fail_dispatch(host, &accepted, RunState::Interrupted, why.into());
+    super::super::fail_dispatch(host, &accepted, RunState::Interrupted, why.into(), None);
     let ended = agent.registry(|registry| registry.agent_run(run).unwrap());
     assert_eq!(ended.state, RunState::Interrupted, "{ended:?}");
     assert_eq!(ended.result.text, "Read the code.");
@@ -4361,7 +4361,7 @@ fn a_codex_run_that_finishes_after_a_person_took_over_keeps_its_answer() {
 
     append(&rollout, &codex_finished());
     let why = "a person took this agent over";
-    super::super::fail_dispatch(&host, &accepted, RunState::Interrupted, why.into());
+    super::super::fail_dispatch(&host, &accepted, RunState::Interrupted, why.into(), None);
     let ended = with_registry(&host, |registry| registry.agent_run(run)).unwrap();
     assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
     assert_eq!(ended.result.text, "Done.");
