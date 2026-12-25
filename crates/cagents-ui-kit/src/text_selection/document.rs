@@ -821,6 +821,48 @@ impl<F: FnMut(Rectangle) -> Vector + Send> Operation for ScrollBody<F> {
     }
 }
 
+/// Scrolls the first scrollable in `content` by as far as `by` says, given the
+/// part of it on screen. Returns whether it moved.
+pub(super) fn scroll_first<Message>(
+    content: &mut Element<'_, Message>,
+    tree: &mut Tree,
+    layout: Layout<'_>,
+    renderer: &Renderer,
+    by: impl FnMut(Rectangle) -> Vector + Send,
+) -> bool {
+    let mut scroll = ScrollBody {
+        by,
+        visited: false,
+        changed: false,
+    };
+    content
+        .as_widget_mut()
+        .operate(tree, layout, renderer, &mut scroll);
+    scroll.changed
+}
+
+/// How far a drag held past an edge scrolls at `now`, going `delta` for each
+/// frame: `None` until the `next` step is due.
+pub(super) fn edge_step(
+    next: &mut Option<std::time::Instant>,
+    delta: f32,
+    now: std::time::Instant,
+) -> Option<f32> {
+    if delta == 0.0 {
+        *next = None;
+        return None;
+    }
+    if next.is_some_and(|next| now < next) {
+        return None;
+    }
+    let late = next.map_or(std::time::Duration::ZERO, |next| {
+        now.saturating_duration_since(next)
+    });
+    let frames = (late + SCROLL_FRAME).as_secs_f32().min(0.05) / SCROLL_FRAME.as_secs_f32();
+    *next = Some(now + SCROLL_FRAME);
+    Some(delta * frames)
+}
+
 /// How fast a drag past `viewport`'s top or bottom scrolls, for each frame.
 #[must_use]
 pub fn edge_delta(pointer: Point, viewport: Rectangle) -> f32 {
@@ -1073,15 +1115,13 @@ impl<'a, Message: 'a> Body<'a, Message> {
         renderer: &Renderer,
         by: impl FnMut(Rectangle) -> Vector + Send,
     ) -> bool {
-        let mut scroll = ScrollBody {
+        scroll_first(
+            &mut self.content,
+            &mut tree.children[0],
+            layout,
+            renderer,
             by,
-            visited: false,
-            changed: false,
-        };
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut scroll);
-        scroll.changed
+        )
     }
 
     /// Brings the caret into view: its row, then, once that is mounted, its
@@ -1292,19 +1332,11 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Body<'a, Message> {
             let state = tree.state.downcast_mut::<BodyState>();
             let pointer = state.pointer.filter(|_| state.dragging);
             let delta = pointer.map_or(0.0, |pointer| edge_delta(pointer, visible));
-            if delta == 0.0 {
-                state.next_scroll = None;
-            } else if state.next_scroll.is_none_or(|next| *now >= next) {
-                let late = state.next_scroll.map_or(std::time::Duration::ZERO, |next| {
-                    now.saturating_duration_since(next)
-                });
-                let frames =
-                    (late + SCROLL_FRAME).as_secs_f32().min(0.05) / SCROLL_FRAME.as_secs_f32();
-                state.next_scroll = Some(*now + SCROLL_FRAME);
-                self.scroll(tree, layout, renderer, |_| Vector::new(0.0, delta * frames));
+            if let Some(down) = edge_step(&mut state.next_scroll, delta, *now) {
+                self.scroll(tree, layout, renderer, |_| Vector::new(0.0, down));
                 self.drag_to_pointer(tree, layout, renderer, visible);
-                shell.request_redraw();
-            } else {
+            }
+            if delta != 0.0 {
                 shell.request_redraw();
             }
             let state = tree.state.downcast_mut::<BodyState>();

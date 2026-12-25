@@ -373,8 +373,9 @@ pub fn track_scroll_y_changes<'a, Message: 'a>(
 }
 
 /// Like [`track_scroll_y_changes`], and also sets `user_scrolled` to `true`
-/// when a mouse, keyboard, or touch event changes the scroll offset (as
-/// opposed to a programmatic `scroll_to` operation).
+/// when a mouse, keyboard, or touch event changes the scroll offset, or a
+/// frame does while a drag is held past an edge (as opposed to a programmatic
+/// `scroll_to` operation).
 pub fn track_scroll_y_changes_with_user_scroll<'a, Message: 'a>(
     scrollable: impl Into<Element<'a, Message>>,
     seen: &'a (impl ScrollYCell + 'a),
@@ -1462,7 +1463,10 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
             && before_offset.is_some_and(|before| before != offset)
             && matches!(
                 event,
-                iced::Event::Mouse(_) | iced::Event::Keyboard(_) | iced::Event::Touch(_)
+                iced::Event::Mouse(_)
+                    | iced::Event::Keyboard(_)
+                    | iced::Event::Touch(_)
+                    | iced::Event::Window(iced::window::Event::RedrawRequested(_))
             )
         {
             user_scrolled.set(true);
