@@ -2546,7 +2546,7 @@ impl Application for Cagents {
         let settled_projection = Task::none();
         let notice_control = self.notice_control_severity();
         self.reconcile_terminal_review_owner();
-        self.cancel_stale_pr_creations();
+        self.cancel_stale_pr_checkouts();
         if let Some(notice) = crate::diagnostics::take_notice() {
             self.notices
                 .record(TransientNotice::warning(Raised::Background, notice));

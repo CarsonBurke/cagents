@@ -270,6 +270,9 @@ impl CheckoutGit for LocalGit<'_> {
             .map_err(|error| error.to_string())
     }
     fn add_remote(&self, name: &str, url: &str) -> Result<(), String> {
+        if self.cancellation.is_cancelled() {
+            return Err("The checkout was cancelled.".into());
+        }
         let command = CommandSpec::new("git")
             .args(["-c", "core.fsmonitor=false", "remote", "add", name, url])
             .cwd(self.repository)
@@ -279,7 +282,10 @@ impl CheckoutGit for LocalGit<'_> {
             .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_COMMON_DIR");
         let output = SystemProcessExecutor
-            .execute(&command, self.cancellation)
+            // Git writes the address and what to fetch one after the other. A
+            // cancel in between would leave a remote that later checkouts take
+            // for a whole one, so this short command always finishes.
+            .execute(&command, &CancellationToken::default())
             .map_err(|error| error.to_string())?;
         output
             .require_success(Path::new("git"))
@@ -586,6 +592,35 @@ mod tests {
             self.added.borrow_mut().push((name.into(), url.into()));
             Ok(())
         }
+    }
+    #[test]
+    fn a_cancelled_checkout_adds_no_remote() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = directory.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(repository)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        let cancellation = CancellationToken::default();
+        let local = LocalGit {
+            repository,
+            cancellation: &cancellation,
+        };
+        local
+            .add_remote("one", "https://example.invalid/one.git")
+            .unwrap();
+        cancellation.cancel();
+        assert!(
+            local
+                .add_remote("two", "https://example.invalid/two.git")
+                .is_err()
+        );
+        assert_eq!(git(&["remote"]).stdout, b"one\n");
     }
     fn fixture() -> (CheckoutTarget, CheckoutHead, FakeGit) {
         let repo = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
