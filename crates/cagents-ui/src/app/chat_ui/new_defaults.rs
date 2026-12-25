@@ -3,6 +3,7 @@
 //! when a choice made in a conversation becomes what the next one starts with.
 
 use super::*;
+use crate::account::routing::Hold;
 use crate::agent_execution::permission::allows_no_more;
 use crate::new_agents::{Defaults, Harness, Replaced};
 use crate::settings::ChatPreference;
@@ -78,6 +79,8 @@ impl Cagents {
             .filter(|(card, runtime)| {
                 draft_choice::get(&runtime.session).is_none()
                     && !runtime.draft_mode_chosen
+                    // Pinned is an account picked for this chat.
+                    && Hold::recorded(&runtime.session.launch.recipe) != Some(Hold::Pinned)
                     && nobody_picked_permissions(&runtime.session, before)
                     && self.chat_is_unused(*card)
                     && !self.pane_is_shared(*card)

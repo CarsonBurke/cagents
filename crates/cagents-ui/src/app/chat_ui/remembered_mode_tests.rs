@@ -1387,7 +1387,7 @@ fn the_agent_used_last_starts_the_next_chat_once_none_is_open() {
 }
 
 /// A new chat nobody has touched starts with defaults as they are set. One
-/// whose text, model or permissions are the person's keeps them.
+/// whose text, model, permissions or account are the person's keeps them.
 #[test]
 fn only_an_untouched_new_chat_takes_defaults_set_later() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -1399,6 +1399,10 @@ fn only_an_untouched_new_chat_takes_defaults_set_later() {
     app.chat_runtime_mut(target)
         .unwrap()
         .replace_draft(text_editor::Content::with_text("Fix the build"));
+    let on_account = draft_chat_for_provider(&mut app, Provider::Codex);
+    let target = chat_runtime(&app, on_account).target;
+    let account = app.default_account(Provider::Codex).id();
+    drop(app.choose_chat_account(target, account));
 
     set_defaults(&mut app, |settings| {
         settings.set_new_agent_harness(Some(Provider::Claude));
@@ -1414,6 +1418,12 @@ fn only_an_untouched_new_chat_takes_defaults_set_later() {
     assert_eq!(
         chat_runtime(&app, written).session.launch.provider,
         Provider::Codex
+    );
+    let launch = &chat_runtime(&app, on_account).session.launch;
+    assert_eq!(launch.provider, Provider::Codex);
+    assert_eq!(
+        crate::account::routing::Hold::recorded(&launch.recipe),
+        Some(crate::account::routing::Hold::Pinned)
     );
 }
 
