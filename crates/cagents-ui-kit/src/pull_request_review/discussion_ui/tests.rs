@@ -1534,6 +1534,57 @@ fn a_discussion_on_a_file_no_longer_changed_shows_beneath_the_description() {
     assert!(!shows(&state, "On file.rs"));
 }
 
+/// The person's own pending comment there is sent with their review, so it can
+/// be changed and deleted, and a deleted one can be taken up again.
+#[test]
+fn a_pending_comment_on_a_file_no_longer_changed_can_be_edited_and_deleted() {
+    use crate::pull_request_review::tests::{element_texts, press_named};
+
+    fn press(state: &mut State, name: &str) {
+        let page = || state.description_page(None, 900.0);
+        for action in press_named(page, name).expect(name) {
+            drop(state.update(action));
+        }
+    }
+    let mut state = ready_unselected().with_descriptions(false);
+    state.adopt(&loaded(
+        vec![entry("other.rs", ChangeKind::Modified)],
+        vec![],
+    ));
+    let mut conversation = pending_comment();
+    conversation.threads[0].comments[0].viewer_can_update = true;
+    read_discussion(&mut state, conversation);
+    press(&mut state, "Edit draft comment");
+    let edit = Destination::Edit("comment".into());
+    assert_eq!(draft(&state), Some((edit, "Rename this".into())));
+    press(&mut state, "Cancel");
+    assert_eq!(draft(&state), None);
+
+    press(&mut state, "Delete draft comment");
+    assert!(state.discussion.busy);
+    drop(state.update_discussion(Action::Finished {
+        generation: state.generation,
+        outcome: Outcome::Applied,
+    }));
+    read_discussion(&mut state, PullRequestConversation::default());
+
+    // Its line isn't in the changes, so it shows above every file rather than
+    // nowhere, holding up every other comment.
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(draft(&state).unwrap().1, "Rename this");
+    state.selected = Some(RepoPath::parse("other.rs").unwrap());
+    assert!(state.has_leading_annotation("other.rs", [9, 9]));
+    let above = || state.leading_annotation("other.rs", [9, 9]);
+    let texts = element_texts(above());
+    assert!(texts.contains(&not_listed("file.rs")), "{texts:?}");
+    assert!(press_named(above, "Comment").unwrap_or_default().is_empty());
+    drop(state.update_discussion(Action::SaveNow));
+    assert!(!state.discussion.busy, "GitHub would refuse it");
+    drop(state.update_discussion(Action::Cancel));
+    drop(state.update_discussion(Action::BeginFile("other.rs".into())));
+    assert!(draft(&state).is_some());
+}
+
 /// An open discussion's header folds it like a resolved one's, and resolving
 /// it folds it as ever.
 #[test]

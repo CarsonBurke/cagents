@@ -1612,17 +1612,12 @@ impl State {
                 if matches!(
                     &composer.destination,
                     Destination::Line(_) | Destination::File(_)
-                ) && (self
-                    .context
-                    .as_ref()
-                    .is_none_or(|current| current.head_oid != composer.authority.context.head_oid)
-                    || composer
-                        .range
-                        .as_ref()
-                        .zip(self.range.as_ref())
-                        .is_none_or(|(old, new)| old.merge_base != new.merge_base))
+                ) && self.composer_stale(composer)
                 {
-                    self.notice = Some(moved_draft(&composer.destination).0.into());
+                    self.notice = Some(match self.unlisted(composer) {
+                        Some(path) => not_listed(path),
+                        None => moved_draft(&composer.destination).0.into(),
+                    });
                     return ActionTask::none();
                 }
                 if !single
@@ -3092,7 +3087,21 @@ impl State {
         self.composer_at(path, old, new, leading, None)
     }
 
+    /// The file `composer` is a new comment on, if the pull request changes it
+    /// no more: a deleted comment is taken up again where it was.
+    fn unlisted<'a>(&self, composer: &'a Composer) -> Option<&'a str> {
+        match &composer.destination {
+            Destination::Line(Anchor { path, .. }) | Destination::File(path) => {
+                (self.context.is_some() && !self.lists(path)).then_some(path)
+            }
+            Destination::Reply(_) | Destination::Edit(_) => None,
+        }
+    }
+
     fn composer_stale(&self, composer: &Composer) -> bool {
+        if self.unlisted(composer).is_some() {
+            return true;
+        }
         self.context.as_ref().is_some_and(|context| {
             context.head_oid != composer.authority.context.head_oid
                 || composer
@@ -3441,20 +3450,20 @@ impl State {
             let stale = matches!(
                 composer.destination,
                 Destination::Line(_) | Destination::File(_)
-            ) && self.context.as_ref().is_some_and(|context| {
-                context.head_oid != composer.authority.context.head_oid
-                    || composer
-                        .range
-                        .as_ref()
-                        .zip(self.range.as_ref())
-                        .is_none_or(|(a, b)| a.merge_base != b.merge_base)
-            });
+            ) && self.composer_stale(composer);
             let copy = || {
                 crate::ui_controls::button::secondary("Copy")
                     .on_press_maybe(written.then_some(Action::CopyComposer))
             };
             let other = self.written_as_another(composer);
-            if stale {
+            if let Some(path) = self.unlisted(composer) {
+                rows.push(
+                    design::caption(not_listed(path))
+                        .wrapping(iced::widget::text::Wrapping::Word)
+                        .into(),
+                );
+                rows.push(copy().into());
+            } else if stale {
                 let (explanation, update) = moved_draft(&composer.destination);
                 rows.push(design::caption(explanation).into());
                 rows.push(
