@@ -1843,7 +1843,7 @@ fn fail_requests(requests: impl Iterator<Item = u64>, outbox: &Outbox, message: 
 /// Messages still loading by now took longer than the phone is kept waiting.
 fn nothing_earlier(window: &OwnWindow, snapshot: &chat::Snapshot) -> Option<api::Error> {
     let (code, message) = match window.earlier_messages() {
-        Some(Earlier::NeedsResume) => (api::ErrorCode::NotAllowed, RESUME_FOR_EARLIER),
+        Some(Earlier::NeedsResume) => return Some(earlier_withheld(snapshot)),
         Some(Earlier::Failed) => (
             api::ErrorCode::Unavailable,
             "The earlier messages couldn't be loaded. Try again.",

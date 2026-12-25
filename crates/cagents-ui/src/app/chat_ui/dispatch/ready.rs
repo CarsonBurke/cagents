@@ -460,7 +460,7 @@ impl Cagents {
                     // restarted daemon can begin again at generation 1.
                     runtime.page_request = None;
                     runtime.deferred_page = None;
-                    runtime.earlier_page_failed = false;
+                    runtime.earlier_page_failed = None;
                     // A seek the old handle took may never have
                     // reached the daemon, so the same one is sent
                     // again rather than awaited.

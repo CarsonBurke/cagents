@@ -1581,6 +1581,14 @@ fn the_phone_hears_why_earlier_messages_do_not_come() {
     assert_eq!(slow.code, api::ErrorCode::Unavailable);
     assert!(slow.message.contains("still loading"));
 
+    window.changed(own(false, Earlier::NeedsResume));
+    let paused = nothing_earlier(&window, &held).unwrap();
+    assert_eq!(paused.message, RESUME_FOR_EARLIER);
+    held.exited = true;
+    let stopped = nothing_earlier(&window, &held).unwrap();
+    assert!(stopped.message.contains("ended"));
+    held.exited = false;
+
     window.changed(Scope::Ended);
     let moving = nothing_earlier(&window, &held).unwrap();
     assert_eq!(moving.code, api::ErrorCode::Unavailable);

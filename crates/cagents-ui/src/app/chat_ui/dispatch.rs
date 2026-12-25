@@ -2218,7 +2218,7 @@ impl Cagents {
                 if !runtime.can_retry_history_seek() {
                     return Task::none();
                 }
-                runtime.earlier_page_failed = false;
+                runtime.earlier_page_failed = None;
                 return self.follow_into_history(target, sought);
             }
             Action::Command(target, command) => {
@@ -3273,7 +3273,7 @@ impl Cagents {
                         let failed_provider_seek = pending.seeks()
                             && runtime.deferred_page == Some(HistoryNavigation::ContinueSeek);
                         if failed_earlier_page || failed_provider_seek {
-                            runtime.earlier_page_failed = true;
+                            runtime.earlier_page_failed = Some(error.clone());
                         }
                         if pending.page == Some(view::Page::Latest) {
                             runtime.scroll_memory.release(scroll::Edge::Latest);
@@ -3339,7 +3339,9 @@ impl Cagents {
                         // failure of it. Scrolling on over the space left for
                         // them says nothing.
                         } else if reading && chat::failure::history_not_kept(&error) {
-                            if asked {
+                            let said_in_place = runtime.history_kept_back().is_some()
+                                && runtime.failed_history_seek().is_some();
+                            if asked && !said_in_place {
                                 runtime.note_attempt(error);
                             }
                         // A page that didn't come leaves a chat as
