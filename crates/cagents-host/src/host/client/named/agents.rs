@@ -289,7 +289,10 @@ pub(super) fn standings(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    use crate::agent_execution::{Operation, directory::Scope};
+    use crate::{
+        agent::standing::Standing,
+        agent_execution::{Operation, directory::Scope},
+    };
     let AgentStandings { authority } = payload::<AgentStandings>(frame)?;
     let gate = control_gate(host);
     let _shared = gate.shared();
@@ -302,11 +305,19 @@ pub(super) fn standings(
             operation: Operation::SessionsWithPlacement(Scope::All),
         },
     )?;
-    let standings = crate::host::agent_execution::standings(host)
+    let standings = crate::host::agent_execution::standings(host);
+    let waits = |standing: Standing| standing == Standing::Approval;
+    let mut requests = if standings.iter().any(|(_, standing)| waits(*standing)) {
+        crate::host::agent_execution::undecided_requests(host)
+    } else {
+        Default::default()
+    };
+    let standings = standings
         .into_iter()
         .map(|(session, standing)| AgentStanding {
             session,
             standing: standing.name().into(),
+            saved_request: requests.remove(&session).filter(|_| waits(standing)),
         })
         .collect();
     reply::<AgentStandings>(frame, proof, AgentStandingsReply(standings), Vec::new())

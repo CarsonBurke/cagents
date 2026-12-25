@@ -1337,6 +1337,37 @@ impl Session {
             .collect()
     }
 
+    /// What `agent` asked to save or schedule that waits for the person, which
+    /// its provider knows nothing of. Best effort, as [`Self::members`] is.
+    fn saved_request(&mut self, agent: AgentId) -> Option<String> {
+        let authority = self.context.authority.clone();
+        let Ok(mut agents) = self.client().ok()?.agents_doing(authority) else {
+            // Its reply may still come, and is no answer to what is asked next.
+            self.connection = None;
+            return None;
+        };
+        agents.retain(|agent| agent.saved_request.is_some());
+        if agents.is_empty() {
+            return None;
+        }
+        let Ok(Reply::Sessions(listing)) = self.call(Operation::Sessions(Scope::All)) else {
+            return None;
+        };
+        let runs = |id: cagents::model::TerminalId| {
+            listing
+                .caller
+                .iter()
+                .chain(&listing.sessions)
+                .filter(|member| member.session.id == id)
+                .filter_map(|member| member.session.delegation.as_ref())
+                .any(|delegation| delegation.agent == agent)
+        };
+        agents
+            .into_iter()
+            .find(|asking| runs(asking.session))
+            .and_then(|asking| asking.saved_request)
+    }
+
     /// The daemon's Accounts, which says what new agents start with there.
     fn accounts(&mut self) -> Result<serde_json::Value, AppError> {
         use cagents::device_service::{Operation, Reply};
@@ -1956,11 +1987,24 @@ pub(super) fn execute_with_context(
         }
         AgentCommand::Requests { agent } => {
             let agent = session.agent(&agent)?;
-            let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
+            let requests = session
+                .call(Operation::Requests(agent))
+                .and_then(requests_reply);
+            let saved = session.saved_request(agent);
+            // A provider that is gone asks nothing, and the agent still waits.
+            let requests = match requests {
+                Err(_) if saved.is_some() => Vec::new(),
+                requests => requests?,
+            };
+            let handles = session.handles_about(agent, None);
+            let mut data = json!({"agent": agent, "requests": requests});
+            if let Some(saved) = &saved {
+                data["saved_request"] = json!(saved);
+            }
             Ok(CommandOutput {
                 command: "agent.requests",
-                human: requests_lines(agent, &requests, session.handles_about(agent, None)),
-                data: json!({"agent": agent, "requests": requests}),
+                human: asks_lines(agent, &requests, saved.as_deref(), handles),
+                data,
             })
         }
         AgentCommand::Answer {
@@ -2719,6 +2763,15 @@ fn provider_line(member: &Member) -> Option<&'static str> {
     if member.standing == Some(Standing::NotConnected) && !member.exited {
         return Some("The provider can't be reached. It may still be working.");
     }
+    // Its provider knows nothing of what it asked to save or schedule.
+    if member.standing == Some(Standing::Approval)
+        && !member.session.state.waits_on_user()
+        && !member.exited
+    {
+        return Some(
+            "It asked to save or schedule something, which waits for your approval in the cagents window.",
+        );
+    }
     let run_failed = member
         .session
         .delegation
@@ -3069,6 +3122,27 @@ fn runs_steps(
             (template.replace(MARK, agent), does)
         })
         .collect()
+}
+
+/// Everything the agent waits for: its provider's `requests`, and the one it
+/// `saved`, which only the window can decide.
+fn asks_lines(
+    agent: AgentId,
+    requests: &[cagents::chat::Request],
+    saved: Option<&str>,
+    handles: Handles,
+) -> String {
+    let Some(saved) = saved else {
+        return requests_lines(agent, requests, handles);
+    };
+    let saved = printable_lines(&format!(
+        "waits for your approval: {saved}\n  To decide it, choose Review request in its chat, in the cagents window on its computer"
+    ));
+    if requests.is_empty() {
+        saved
+    } else {
+        format!("{saved}\n{}", requests_lines(agent, requests, handles))
+    }
 }
 
 fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: Handles) -> String {
