@@ -1694,6 +1694,7 @@ fn only_text_and_absent_sides_become_rows() {
                 ours: text("ours\n"),
                 theirs: text("theirs\n"),
                 worktree: text("merged\n"),
+                conflict: None,
             },
             Path::new("sample.txt"),
             AUTO,
@@ -1910,6 +1911,7 @@ fn a_conflicted_path_renders_as_its_three_stages() {
         ours,
         theirs,
         worktree,
+        conflict: Some(_),
     }) = &content
     else {
         panic!("a conflicted path must render as unmerged, got {content:?}");

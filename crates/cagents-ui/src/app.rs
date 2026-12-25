@@ -148,6 +148,8 @@ mod notification_ui;
 mod operation_recovery_ui;
 mod overlay_stack;
 mod palette_ui;
+#[cfg(test)]
+mod pane_divider_tests;
 mod pane_follow;
 mod pane_inspector;
 mod pane_retention;
@@ -2605,6 +2607,9 @@ impl Application for Cagents {
         if self.dispatching == 0 && !moves_only_camera && self.note_refused_starts() {
             self.owe_projection(OwedProjection::full());
         }
+        if self.dispatching == 0 {
+            self.settle_strip_move();
+        }
         // Whatever the update did to the strip, once every handler it ran
         // has finished, the workspace's slots follow it, and the strip
         // follows the mode. Scrolling and frames change neither.
@@ -2669,6 +2674,7 @@ impl Application for Cagents {
             task
         };
         self.cancel_stale_terminal_transfers();
+        self.sync_device_protections();
         self.cancel_stale_device_opens();
         // An agent can come to wait, or be answered, without owing the
         // projection that names the window.

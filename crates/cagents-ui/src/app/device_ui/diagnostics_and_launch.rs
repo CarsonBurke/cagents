@@ -213,19 +213,13 @@ impl State {
     }
 
     pub(super) fn jump_to_fragment(&mut self, fragment: &str) {
-        let Some(coordinates) = fragment.strip_prefix('L') else {
+        let Some((line, column)) = crate::document_link::line_fragment(fragment) else {
             self.notice = Some(format!(
                 "Opened file; this viewer cannot jump to heading #{fragment}"
             ));
             return;
         };
-        let (line, column) = coordinates
-            .split_once(':')
-            .or_else(|| coordinates.split_once('C'))
-            .unwrap_or((coordinates, "1"));
-        let (Ok(line), Ok(column)) = (line.parse::<usize>(), column.parse::<usize>()) else {
-            return;
-        };
+        let (line, column) = (line as usize, column as usize);
         let line = line
             .saturating_sub(1)
             .min(self.content.line_count().saturating_sub(1));

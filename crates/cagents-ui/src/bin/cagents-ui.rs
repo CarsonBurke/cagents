@@ -116,7 +116,7 @@ impl StartupTrouble {
             ),
             Self::UpdateInterrupted => (
                 "An update was interrupted",
-                "cagents or this computer stopped while an update was reopening your chats. Your projects and chats are kept.".to_owned(),
+                "cagents stopped while an update was reopening your chats. Your projects and chats are kept.".to_owned(),
                 vec![
                     "Open cagents starts without reopening them for you. Open a chat to continue it. Terminals that were running may need to be started again.",
                 ],
@@ -253,6 +253,13 @@ pub(crate) fn main_with_before_start(
     let main_thread = std::thread::current().id();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
+        // Text that made the shaper panic is drawn another way: no crash, and
+        // nothing the launcher waiting for this window should hear of.
+        if cosmic::iced::advanced::graphics::text::cosmic_text::is_containing_panics() {
+            let _recovered = cagents::instance::recovered_panic_scope();
+            previous_hook(panic);
+            return;
+        }
         // The launcher is blocked reading the startup handshake; a main-thread
         // panic has to release it before this process dies. The crash record
         // itself is written by the hook installed above, which runs next.
@@ -1278,6 +1285,15 @@ fn relaunch() -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Some refusals take a paragraph and name a path, and the dialog doesn't
+/// scroll.
+fn startup_error_height(message: &str) -> f32 {
+    const LINE_CHARACTERS: usize = 75;
+    const LINE_HEIGHT: f32 = 20.0;
+    let further = (message.chars().count() / LINE_CHARACTERS).min(20) as u8;
+    280.0 + LINE_HEIGHT * f32::from(further)
+}
+
 fn run_startup_error_dialog(
     message: &str,
     trouble: StartupTrouble,
@@ -1287,7 +1303,7 @@ fn run_startup_error_dialog(
     // Room for what "Open cagents" says when it refuses.
     let height = match trouble {
         StartupTrouble::UpdateInterrupted => 360.0,
-        _ => 280.0,
+        _ => startup_error_height(&message),
     };
     cosmic::icon_theme::set_default(cosmic::config::icon_theme());
     iced::daemon(
@@ -1457,6 +1473,16 @@ mod startup_trouble_tests {
         }
         let error: Box<dyn std::error::Error> = "no such file".into();
         assert_eq!(StartupTrouble::of(error.as_ref()), StartupTrouble::Failed);
+    }
+
+    #[test]
+    fn a_longer_message_gets_a_taller_dialog() {
+        assert_eq!(startup_error_height("no such file"), 280.0);
+        assert_eq!(startup_error_height(&"a".repeat(450)), 400.0);
+        assert_eq!(
+            startup_error_height(&"a".repeat(MAX_REPORTED_ERROR_BYTES)),
+            680.0
+        );
     }
 
     #[test]
