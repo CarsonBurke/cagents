@@ -2920,7 +2920,7 @@ impl Runtime {
         // entry in the transcript rather than a line pinned above the
         // composer: it scrolls away with what it was about instead of
         // staying on screen until the next command happens to clear it.
-        content.extend(self.plan_view());
+        content.extend(self.plan_view(pane_height));
         if let Some(error) = self.preparation.error() {
             content.push(
                 widget::row::with_children(vec![

@@ -3713,6 +3713,11 @@ impl Cagents {
                     runtime.toggle_fold(&key);
                 }
             }
+            Action::TogglePlan(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.plan_collapsed = !runtime.plan_collapsed;
+                }
+            }
             Action::ToggleFailure(target, key) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && runtime
