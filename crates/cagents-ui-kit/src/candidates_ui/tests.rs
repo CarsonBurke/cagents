@@ -1794,7 +1794,7 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
         page::Action::Sent(uuid::Uuid::from_u128(9), Err("the author stopped".into())),
     ));
     assert!(
-        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text.starts_with("Your feedback couldn’t be sent.") && details == "the author stopped"),
+        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text.starts_with("Your feedback may not have arrived.") && details == "the author stopped"),
         "{effects:?}"
     );
 }
