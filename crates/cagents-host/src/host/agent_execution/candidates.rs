@@ -465,9 +465,11 @@ fn delivery(accepted: Accepted) -> FeedbackDelivery {
     let Accepted { agent, run, .. } = accepted;
     let unsent = run.provider_key.is_none()
         && match run.state {
-            State::Failed | State::Cancelled => true,
-            // Its chat may have been given the feedback, if it has one.
-            State::Interrupted => agent.session.is_none(),
+            // A run fails without a start only before its prompt goes out.
+            State::Failed => true,
+            // One stopped or lost may have been given the feedback just before,
+            // if it had a chat to give it to.
+            State::Cancelled | State::Interrupted => agent.session.is_none(),
             _ => false,
         };
     if unsent {
@@ -476,6 +478,11 @@ fn delivery(accepted: Accepted) -> FeedbackDelivery {
             reason: run
                 .result
                 .diagnostic
+                // Whoever shows the reason says that it didn't start.
+                .map(|said| match said.strip_prefix("Not started: ") {
+                    Some(why) => why.to_owned(),
+                    None => said,
+                })
                 .or_else(|| (!run.result.text.is_empty()).then_some(run.result.text))
                 .unwrap_or_else(|| {
                     if agent.closed {

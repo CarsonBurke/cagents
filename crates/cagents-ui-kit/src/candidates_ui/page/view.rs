@@ -808,7 +808,7 @@ impl Page {
 
     /// Whether the timeline says that `agent` started. An older daemon tells
     /// it only there, not on the feedback the agent was started for.
-    fn has_begun(&self, agent: crate::model::AgentId) -> bool {
+    pub(super) fn has_begun(&self, agent: crate::model::AgentId) -> bool {
         self.events.values().any(|event| {
             matches!(event.kind, EventKind::SessionLinked {
                 agent: Some(linked),

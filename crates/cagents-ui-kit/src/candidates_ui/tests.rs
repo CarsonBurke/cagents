@@ -3153,6 +3153,100 @@ fn an_unchanged_page_is_kept_and_read_in_full_once_a_minute() {
     );
 }
 
+/// A chat's start moves no revision, so the page reads everything until it
+/// shows the start, but not for ever where nothing will tell of one.
+#[test]
+fn a_page_reads_in_full_while_a_chat_is_to_start() {
+    use crate::candidates::SessionStatus;
+
+    let revision = crate::candidates::Revision {
+        epoch: uuid::Uuid::from_u128(9),
+        sequence: 5,
+    };
+    let agent = crate::model::AgentId::new();
+    // Feedback sent to a new agent, and the link to its chat.
+    let events = |chat: Option<TerminalId>, status: SessionStatus| {
+        [
+            EventKind::Feedback {
+                id: uuid::Uuid::from_u128(7),
+                feedback: Feedback::Comment("Keep the order".into()),
+                destination: FeedbackDestination::NewSession {
+                    provider: None,
+                    account: None,
+                },
+                delivery: FeedbackDelivery::Started {
+                    agent,
+                    session: chat,
+                },
+            },
+            EventKind::SessionLinked {
+                agent: Some(agent),
+                session: chat,
+                status,
+            },
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|(kind, sequence)| Event {
+            sequence,
+            at_ms: 10,
+            kind,
+        })
+        .collect::<Vec<_>>()
+    };
+    let show = |effects: Vec<Effect>| {
+        effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Page(page::Effect::Show { ticket, known, .. }) => Some((ticket, known)),
+                _ => None,
+            })
+            .expect("the page is read")
+    };
+    let answer = |state: &mut State, ticket, events| {
+        state.update(Action::Page(page::Action::Shown(
+            ticket,
+            Ok(Some(Box::new(page::Shown {
+                candidate: candidate(1, "Waits", 10),
+                timeline: TimelinePage {
+                    events,
+                    earlier: None,
+                    through_ms: None,
+                },
+                sessions: Vec::new(),
+                revision: Some(revision),
+            }))),
+        )));
+    };
+    let poll = |state: &mut State| {
+        state.age_page(page::PAGE_POLL);
+        show(state.freshen_page())
+    };
+
+    let mut state = State::default();
+    let (ticket, _) = show(state.open_page(id(1)));
+    answer(&mut state, ticket, events(None, SessionStatus::Pending));
+    let (ticket, known) = poll(&mut state);
+    assert_eq!(known, None, "a check would not tell that the chat started");
+
+    // One that never starts is waited for no longer for being read again.
+    state.age_page(page::STARTS_WITHIN);
+    answer(&mut state, ticket, events(None, SessionStatus::Pending));
+    let (_, known) = poll(&mut state);
+    assert_eq!(known, Some(revision), "the wait for a start ends");
+
+    // An older daemon never adds the chat to the feedback, but its link tells.
+    for chat in [Some(session(3)), None] {
+        let mut state = State::default();
+        let (ticket, _) = show(state.open_page(id(1)));
+        answer(&mut state, ticket, events(None, SessionStatus::Pending));
+        let (ticket, _) = poll(&mut state);
+        answer(&mut state, ticket, events(chat, SessionStatus::Running));
+        let (_, known) = poll(&mut state);
+        assert_eq!(known, Some(revision), "{chat:?} has started");
+    }
+}
+
 #[test]
 fn page_stale_notice_offers_try_again_and_defers_during_daemon_outage() {
     let controls = |state: &State, health: &crate::daemon_health::State| {

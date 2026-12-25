@@ -940,8 +940,8 @@ fn feedback_whose_new_agent_ends_while_it_waits_for_a_slot_failed_to_start() {
     use crate::{
         agent::Provider,
         agent_execution::{
-            Destination, Placement, Spec, Submit, Surface, Target, WAITS_FOR_SLOT,
-            concurrency::Setting,
+            Destination, HostedSession, Placement, ResultSummary, Spec, State as RunState, Submit,
+            Surface, Target, Update, WAITS_FOR_SLOT, concurrency::Setting,
         },
         host::model::Selection,
     };
@@ -971,6 +971,7 @@ fn feedback_whose_new_agent_ends_while_it_waits_for_a_slot_failed_to_start() {
         prompt: feedback_text(&candidate, &feedback).unwrap(),
         idempotency_key,
     };
+    let key = |feedback_id: Uuid| format!("cagents-candidate-feedback:{id}:{feedback_id}");
     let registry = agent_execution::registry(&host).unwrap();
     let waiting = {
         let mut registry = registry.lock().unwrap();
@@ -998,7 +999,7 @@ fn feedback_whose_new_agent_ends_while_it_waits_for_a_slot_failed_to_start() {
         registry
             .submit_agent_with_spec(
                 &Origin::User,
-                &submission(format!("cagents-candidate-feedback:{id}:{feedback_id}")),
+                &submission(key(feedback_id)),
                 Selection {
                     waits_for_slot: true,
                     ..Default::default()
@@ -1014,9 +1015,8 @@ fn feedback_whose_new_agent_ends_while_it_waits_for_a_slot_failed_to_start() {
     );
 
     let agent = waiting.agent.id;
-    let assert_delivery = |delivery: FeedbackDelivery, status: SessionStatus| {
-        // The answer, to the same feedback sent again too, and the timeline
-        // read later say the same.
+    // The answer to feedback sent again, which the timeline says too.
+    let resend = |feedback_id| {
         let Response::Feedback(receipt) = send(
             &host,
             Request::Feedback {
@@ -1031,9 +1031,16 @@ fn feedback_whose_new_agent_ends_while_it_waits_for_a_slot_failed_to_start() {
         ) else {
             panic!("expected feedback receipt");
         };
-        assert_eq!(receipt.delivery, delivery);
+        assert!(
+            timeline(&host, id, None, 50)
+                .events
+                .contains(&receipt.event)
+        );
+        receipt.delivery
+    };
+    let assert_delivery = |delivery: FeedbackDelivery, status: SessionStatus| {
+        assert_eq!(resend(feedback_id), delivery);
         let events = timeline(&host, id, None, 50).events;
-        assert!(events.contains(&receipt.event));
         assert!(events.iter().any(|event| event.kind
             == EventKind::SessionLinked {
                 agent: Some(agent),
@@ -1056,6 +1063,78 @@ fn feedback_whose_new_agent_ends_while_it_waits_for_a_slot_failed_to_start() {
             reason: "The agent was closed before it started".into(),
         },
         SessionStatus::Ended,
+    );
+
+    // One closed once its chat could have been given the feedback may have had
+    // it, so it isn't offered to be sent again.
+    let chat = crate::chat::Session {
+        id: TerminalId::new(),
+        launch: crate::chat::Launch {
+            provider: Provider::Claude,
+            recipe: crate::model::LaunchRecipe::shell(candidate.worktree.clone()).unwrap(),
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        native_continuity: Default::default(),
+        owned_codex_listener: None,
+    };
+    let given = Uuid::new_v4();
+    let agent = {
+        let mut registry = registry.lock().unwrap();
+        let now = agent_execution::now();
+        let mut accepted = registry
+            .submit_agent(&Origin::User, &submission(key(given)), now)
+            .unwrap();
+        accepted.agent = registry
+            .bind_agent(accepted.agent.id, None, HostedSession::Chat(chat.clone()))
+            .unwrap();
+        assert!(registry.claim_agent_dispatch(&accepted, now).unwrap());
+        let closed = registry
+            .cancel_agent_run_at_close(&accepted.run, now)
+            .unwrap();
+        assert_eq!(closed.provider_key, None);
+        accepted.agent.id
+    };
+    assert_eq!(
+        resend(given),
+        FeedbackDelivery::Started {
+            agent,
+            session: Some(chat.id),
+        }
+    );
+
+    // The page says that it couldn't start, so the reason doesn't as well.
+    let failed = Uuid::new_v4();
+    let agent = {
+        let mut registry = registry.lock().unwrap();
+        let now = agent_execution::now();
+        let accepted = registry
+            .submit_agent(&Origin::User, &submission(key(failed)), now)
+            .unwrap();
+        registry
+            .update_agent_run(
+                accepted.run.id,
+                accepted.run.revision,
+                Update::Finished {
+                    state: RunState::Failed,
+                    result: ResultSummary {
+                        diagnostic: Some("Not started: The channel is no longer open".into()),
+                        ..Default::default()
+                    },
+                },
+                now,
+            )
+            .unwrap();
+        accepted.agent.id
+    };
+    assert_eq!(
+        resend(failed),
+        FeedbackDelivery::FailedToStart {
+            agent,
+            reason: "The channel is no longer open".into(),
+        }
     );
 }
 
