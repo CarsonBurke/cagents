@@ -1,11 +1,13 @@
 //! Going through the candidates on their pull requests' pages: what is written
 //! there is sent to the agent that made the pull request while the next one
-//! opens, and comes back to where it was written if it didn't arrive.
+//! opens, and comes back to where it was written if it didn't arrive. Where
+//! nobody is known to have made it, a new chat in its worktree takes it up.
 use super::request_failure::{self, Activity};
 use super::work_ui::transport::{Context, Purpose};
 use super::*;
+use crate::agent::Provider;
 use crate::agent_execution::{
-    Operation, Reply,
+    self, Accepted, Destination, Operation, Placement, Reply, Spec, Submit, Surface, Target,
     mailbox::{self, Handoff, Outgoing, To},
 };
 use crate::candidates::CommentOutcome;
@@ -13,6 +15,8 @@ use crate::control::ControlError;
 use crate::pull_request_review::{
     Action as ReviewAction, AgentAsk, Answering, Triage, discussion_ui::Action as Discussion,
 };
+use crate::terminal_ipc::capabilities::Capability;
+use crate::work::show::Shown;
 
 const ACTIVITY: Activity = Activity::SendComment;
 
@@ -54,11 +58,18 @@ impl Cagents {
         let comment = self.candidates_ui.send_comment(address, text);
         self.persist();
         let asked = chat_ui::ask_about_pull_request::whose_work(&target);
+        let new_chat = self.available_chat_provider().map(|provider| NewChat {
+            provider,
+            permission_mode: (self.new_chat_defaults().chosen_permission_mode(provider))
+                .map(|mode| crate::chat::permission_mode::spec_mode(provider, mode).to_owned()),
+            key: format!("cagents-pull-request-comment:{comment}"),
+        });
         let context = Context::capture();
         cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || deliver(&context, asked, body))
-                .await
-                .unwrap_or_else(|error| Err(CommentOutcome::Unsure(error.to_string())));
+            let result =
+                tokio::task::spawn_blocking(move || deliver(&context, asked, body, new_chat))
+                    .await
+                    .unwrap_or_else(|error| Err(CommentOutcome::Unsure(error.to_string())));
             Message::CommentAnswered { comment, result }
         })
     }
@@ -186,23 +197,45 @@ impl Cagents {
     }
 }
 
+/// The chat to start with a comment nobody is known to have the work of.
+struct NewChat {
+    provider: Provider,
+    /// The one the person chose for new chats.
+    permission_mode: Option<String>,
+    /// Starts it at most once, however often it is asked for.
+    key: String,
+}
+
 /// Hands `body` to the session that has the work `asked` about, reopening its
-/// conversation if it stopped.
+/// conversation if it stopped, or else to `new_chat` in the work's worktree.
 fn deliver(
     context: &Context,
     asked: crate::work::show::Asked,
     body: String,
+    new_chat: Option<NewChat>,
 ) -> Result<(), CommentOutcome> {
     use CommentOutcome::NotSent;
     let failed = |error| request_failure::message(error, ACTIVITY, context.is_scoped());
-    let maker = chat_ui::ask_about_pull_request::workers(context, asked)
-        .map_err(NotSent)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| NotSent("cagents doesn’t know which agent made it.".to_owned()))?;
-    let mut client = context
-        .connect_for(false, Purpose::Mutation, ACTIVITY)
-        .map_err(NotSent)?;
+    let shown = chat_ui::ask_about_pull_request::look_up(context, asked).map_err(NotSent)?;
+    let connect = || {
+        context
+            .connect_for(false, Purpose::Mutation, ACTIVITY)
+            .map_err(NotSent)
+    };
+    let Some(maker) = chat_ui::ask_about_pull_request::makers(&shown).next() else {
+        let mut request = first_message(shown, body, new_chat).map_err(NotSent)?;
+        let mut client = connect()?;
+        // That daemon starts it in the person's mode, or the nearest stricter
+        // one its policy allows.
+        if client.supports(Capability::StartAgent)
+            && let Destination::New(spec) = &mut request.destination
+        {
+            spec.permission_mode = None;
+        }
+        let answer = client.start_agent(context.authority(), request);
+        return started(answer.map(|started| started.accepted), failed);
+    };
+    let mut client = connect()?;
     // Nothing of the comment has been handed over yet, whatever comes of this.
     let reopened = client
         .agent(context.authority(), Operation::Resume(maker.to_string()))
@@ -220,6 +253,72 @@ fn deliver(
         client.agent(context.authority(), Operation::Deliver(outgoing)),
         failed,
     )
+}
+
+/// The request for `new_chat` in the worktree of the work `shown`, with `body`
+/// as its first message, or why there is none to make.
+fn first_message(shown: Shown, body: String, new_chat: Option<NewChat>) -> Result<Submit, String> {
+    // Its maker would get no word of what another agent is told meanwhile.
+    if shown.reading {
+        return Err(
+            "cagents is still finding out which agent made it. Send it again in a moment.".into(),
+        );
+    }
+    let (Some(project), Some(worktree)) = (shown.project, shown.worktree) else {
+        return Err(
+            "cagents doesn’t know which agent made it, and it isn’t checked out here for a new one."
+                .into(),
+        );
+    };
+    let Some(new_chat) = new_chat else {
+        return Err("cagents doesn’t know which agent made it, and none is signed in here.".into());
+    };
+    Ok(Submit {
+        name: None,
+        destination: Destination::New(Spec {
+            provider: new_chat.provider,
+            account: None,
+            target: Target {
+                repository: project.repository.clone(),
+                directory: worktree.clone(),
+                placement: Some(Placement::Worktree {
+                    repository: project.repository,
+                    path: worktree,
+                }),
+            },
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: new_chat.permission_mode,
+            reasoning_effort: None,
+        }),
+        prompt: body,
+        idempotency_key: new_chat.key,
+    })
+}
+
+/// What the daemon's answer to starting a chat with a comment says of it.
+fn started(
+    answer: Result<Accepted, ControlError>,
+    failed: impl Fn(ControlError) -> String,
+) -> Result<(), CommentOutcome> {
+    let run = answer.map_err(|error| undelivered(error, failed))?.run;
+    // Its provider never got it.
+    if run.state == agent_execution::State::Failed && run.provider_key.is_none() {
+        let why = (run.result.diagnostic).unwrap_or_else(|| "The new chat didn’t start.".into());
+        return Err(CommentOutcome::NotSent(why));
+    }
+    Ok(())
+}
+
+/// What is known of a comment that `error` came of. Only an answer that surely
+/// precedes the hand-over says it wasn't sent.
+fn undelivered(error: ControlError, failed: impl Fn(ControlError) -> String) -> CommentOutcome {
+    match error {
+        error @ (ControlError::NotSent(_) | ControlError::Remote { .. }) => {
+            CommentOutcome::NotSent(failed(error))
+        }
+        lost => CommentOutcome::Unsure(failed(lost)),
+    }
 }
 
 const UNEXPECTED: &str = "The background service sent an unexpected answer.";
@@ -241,16 +340,75 @@ fn came_of(
             _ => Ok(()),
         },
         Ok(_) => Err(CommentOutcome::Unsure(UNEXPECTED.to_owned())),
-        Err(error @ (ControlError::NotSent(_) | ControlError::Remote { .. })) => {
-            Err(CommentOutcome::NotSent(failed(error)))
-        }
-        Err(lost) => Err(CommentOutcome::Unsure(failed(lost))),
+        Err(error) => Err(undelivered(error, failed)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::work::show::Place;
+
+    fn new_chat() -> Option<NewChat> {
+        Some(NewChat {
+            provider: Provider::Claude,
+            permission_mode: None,
+            key: "key".into(),
+        })
+    }
+
+    fn checked_out() -> Shown {
+        Shown {
+            project: Some(Place {
+                repository: "/atlas/.git".into(),
+                name: "atlas".into(),
+                root: None,
+            }),
+            worktree: Some("/atlas/.worktrees/login".into()),
+            ..Shown::default()
+        }
+    }
+
+    /// Work whose agent nobody knows still has someone told what to change: a
+    /// new chat in its worktree, with the comment as its first message.
+    #[test]
+    fn a_comment_on_work_of_no_known_agent_starts_a_chat_in_its_worktree() {
+        let request = first_message(checked_out(), "Split this".into(), new_chat()).unwrap();
+        request.validate_client().unwrap();
+        assert_eq!(request.prompt, "Split this");
+        assert_eq!(request.idempotency_key, "key");
+        let Destination::New(spec) = request.destination else {
+            panic!("a new agent");
+        };
+        assert_eq!(spec.target.directory, Path::new("/atlas/.worktrees/login"));
+        assert_eq!(
+            spec.target.placement,
+            Some(Placement::Worktree {
+                repository: "/atlas/.git".into(),
+                path: "/atlas/.worktrees/login".into(),
+            })
+        );
+    }
+
+    /// The text goes back to its box, with the reason, wherever no chat can
+    /// take it.
+    #[test]
+    fn a_comment_no_chat_can_take_says_why() {
+        let refused = |shown, new_chat| {
+            first_message(shown, "Split this".into(), new_chat).expect_err("nowhere to go")
+        };
+        let reading = Shown {
+            reading: true,
+            ..checked_out()
+        };
+        assert!(refused(reading, new_chat()).contains("still finding out"));
+        let elsewhere = Shown {
+            worktree: None,
+            ..checked_out()
+        };
+        assert!(refused(elsewhere, new_chat()).contains("isn’t checked out here"));
+        assert!(refused(checked_out(), None).contains("none is signed in"));
+    }
 
     /// Only an answer that surely precedes the hand-over says a comment wasn't
     /// sent, which is what offers to send it again.
