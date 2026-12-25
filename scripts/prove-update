@@ -1318,9 +1318,12 @@ class Proof(torture.TortureRun):
         if self.options.strikes or self.options.way == "kill" and not self.options.install:
             return
         for name, saved in self.transcript_metrics.items():
-            for before, after in saved["gaps"]:
-                self.record_failure("terminal_text_lost", "terminals",
-                                    f"{name}: line {before} is followed by {after} in what is saved of it")
+            end = (saved["printed"] or 0) + 1
+            for before, after in ((0, saved["min"] or end), *saved["gaps"], (saved["max"] or end, end)):
+                if after > before + 1:
+                    lines = f"line {before + 1}" if after == before + 2 else f"lines {before + 1} to {after - 1}"
+                    self.record_failure("terminal_text_lost", "terminals",
+                                        f"{name}: {lines} of {end - 1} missing from what is saved of it")
 
     def verify_version(self):
         """The last switch still holds, also once the version's trial is over, in which it can be given up."""

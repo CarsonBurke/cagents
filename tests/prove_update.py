@@ -388,23 +388,35 @@ class Strikes(unittest.TestCase):
 
 
 class SavedText(unittest.TestCase):
-    def lost(self, **options):
+    PRINTED = "".join(f"T1-LINE-{number:06}\r\n" for number in range(1, 269))
+
+    def lost(self, saved, **options):
         run = proof.Proof.__new__(proof.Proof)
         run.options = SimpleNamespace(**{"way": "update", "strikes": None, "install": None, **options})
-        run.transcript_metrics = {"term-1": {"gaps": []}, "term-2": {"gaps": [(179, 181)]}}
+        run.transcript_metrics = {"term-1": {**proof.torture.check_transcript_repeats(saved, "T1"), "printed": 268}}
         failures = []
         run.record_failure = lambda kind, area, detail, **_: failures.append((kind, detail))
         run.verify_saved_text()
         return failures
 
-    def test_a_line_that_was_not_written_out_is_a_failure(self):
-        lost = [("terminal_text_lost", "term-2: line 179 is followed by 181 in what is saved of it")]
-        self.assertEqual(self.lost(), lost)
-        self.assertEqual(self.lost(way="kill", install="release"), lost)
+    def test_what_was_not_written_out_is_a_failure(self):
+        lines = self.PRINTED.splitlines(keepends=True)
+        for saved, missing in (
+            (lines, None),
+            (lines[:179] + lines[180:], "line 180"),
+            (lines[:179] + lines[190:], "lines 180 to 190"),
+            (lines[1:], "line 1"),
+            (lines[:179], "lines 180 to 268"),
+            ([], "lines 1 to 268"),
+        ):
+            with self.subTest(missing=missing):
+                self.assertEqual(self.lost("".join(saved)), [] if missing is None else [
+                    ("terminal_text_lost", f"term-1: {missing} of 268 missing from what is saved of it")])
 
-    def test_a_killed_service_may_leave_some_out(self):
-        self.assertEqual(self.lost(strikes=1), [])
-        self.assertEqual(self.lost(way="kill"), [])
+    def test_only_a_killed_service_may_leave_some_out(self):
+        self.assertEqual(len(self.lost("", way="kill", install="release")), 1)
+        self.assertEqual(self.lost("", strikes=1), [])
+        self.assertEqual(self.lost("", way="kill"), [])
 
 
 class Steps(unittest.TestCase):
