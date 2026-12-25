@@ -95,6 +95,14 @@ pub(super) fn device_label(name: &str) -> &str {
     }
 }
 
+/// The heading of the banner for a switch that waits on this window.
+fn switch_heading(opened: &OpenedSwitch) -> String {
+    format!("{} is open in another window", device_label(&opened.device))
+}
+
+/// What the banner for a switch asks for once nothing holds it.
+const FINISH_SWITCHING: &str = "Finish switching to close this window.";
+
 /// The name of the device this window is on, or `None` for this computer.
 fn selected_device() -> Option<String> {
     crate::device::selected().map(|device| device.name.clone())
@@ -2024,7 +2032,11 @@ impl Cagents {
         }
         if let Action::Menu(open) = action {
             if !(open && self.settings.show_status_bar && !self.modal_is_open()) {
+                let left = !open && self.device_menu_open();
                 self.chrome_ui.close_popup(chrome_ui::Popup::Device);
+                if left {
+                    return self.leave_popup(None, chrome_ui::Popup::Device.opener());
+                }
                 return Task::none();
             }
             self.dismiss_chat_picker();
@@ -2138,7 +2150,7 @@ impl Cagents {
             Action::FinishSwitch => return self.finish_device_switch(),
             Action::KeepBothWindows => {
                 self.device_ui.ready_switch = None;
-                return Task::none();
+                return self.leave_device_banner();
             }
             Action::SwitchDestinationChecked {
                 slot,
@@ -3735,6 +3747,24 @@ impl Cagents {
         self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Device)
     }
 
+    /// What the banners about devices tell a screen reader as they come over
+    /// the status bar, with the keyboard still where it was.
+    pub(super) fn device_banners_said(&self) -> Option<String> {
+        let switch = self.device_ui.ready_switch.as_ref().map(|opened| {
+            format!(
+                "{}. {}",
+                switch_heading(opened),
+                self.device_switch_blocker().unwrap_or(FINISH_SWITCHING)
+            )
+        });
+        let said: Vec<String> = self
+            .device_update_said()
+            .into_iter()
+            .chain(switch)
+            .collect();
+        (!said.is_empty()).then(|| said.join(" "))
+    }
+
     pub(super) fn device_switch_banner(&self) -> Element<'_, Message> {
         let Some(opened) = &self.device_ui.ready_switch else {
             return iced::widget::Space::new().height(Length::Shrink).into();
@@ -3748,12 +3778,8 @@ impl Cagents {
             self.device_switch_blocker()
         };
         let description = widget::column::with_children(vec![
-            design::heading(format!(
-                "{} is open in another window",
-                device_label(&opened.device)
-            ))
-            .into(),
-            design::body(blocker.unwrap_or("Finish switching to close this window."))
+            design::heading(switch_heading(opened)).into(),
+            design::body(blocker.unwrap_or(FINISH_SWITCHING))
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .into(),
         ])

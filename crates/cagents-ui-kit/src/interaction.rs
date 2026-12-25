@@ -60,7 +60,7 @@ pub use focus_fallback::{
     Watch, focus_fallbacks, region_focus_fallback, region_focus_fallback_beside,
 };
 mod attended;
-pub use attended::{Announcement, attended, said};
+pub use attended::{Announcement, attended, said, said_on_change};
 mod focus_report;
 pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;

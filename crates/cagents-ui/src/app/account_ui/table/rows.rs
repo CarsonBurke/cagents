@@ -871,6 +871,9 @@ pub(super) fn project_chip<'a>(project: &'a str) -> Element<'a, Message> {
     )
 }
 
+pub(super) const NAME_TAKEN: &str =
+    "Another account already has this name. Choose a different one.";
+
 pub(super) fn account_cell<'a>(
     app: &'a Cagents,
     account: &'a AccountState,
@@ -887,14 +890,25 @@ pub(super) fn account_cell<'a>(
         .as_ref()
         .filter(|(id, _)| id == &account.id);
     let name: Element<'a, Message> = match renaming {
-        Some((_, draft)) => {
-            crate::ui_controls::field::text(state.display_name(account), draft.as_str())
+        Some((id, draft)) => {
+            let shown = state.display_name(account);
+            let label = format!("Name for {shown}");
+            let field = crate::ui_controls::field::text(shown, draft.as_str())
+                .name(label)
                 .secure(state.address_display.text(draft) != draft.as_str())
                 .id(rename_id())
                 .on_input(|text| Message::AccountUi(Action::RenameInput(text)))
                 .on_submit(|_| Message::AccountUi(Action::RenameCommit))
-                .width(Length::Fill)
-                .into()
+                .width(Length::Fill);
+            // The caption beneath changes as the name is typed, where a
+            // screen reader hears only the typing.
+            let taken = state.name_taken(id, draft).then(|| NAME_TAKEN.to_owned());
+            widget::row::with_children(vec![
+                field.into(),
+                crate::interaction::said(widget::Id::new("accounts.rename.taken"), taken),
+            ])
+            .width(Length::Fill)
+            .into()
         }
         None => crate::ui_controls::fade_text(row_name.clone()).into(),
     };
@@ -971,7 +985,7 @@ pub(super) fn account_cell<'a>(
     };
     if let Some((id, draft)) = renaming {
         subtitle = vec![if state.name_taken(id, draft) {
-            "Another account already has this name. Choose a different one.".into()
+            NAME_TAKEN.into()
         } else {
             "Enter to save, Escape to cancel. Leave empty for the default name.".into()
         }];
@@ -1735,9 +1749,19 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
     } else {
         crate::ui_controls::activity_spinner(f32::from(design::ROW_ICON_SIZE), design::accent_color)
     };
+    // The sign-in stops here with the keyboard in its terminal or a menu. One
+    // that couldn't be discarded has a notice, which says so.
+    let blocked = (login.phase == LoginPhase::CallbackBlocked).then(|| phase.to_owned());
     let account = widget::column::with_children(vec![
         design::body(format!("New {} account", login.provider.label())).into(),
-        crate::interaction::tooltip(crate::ui_controls::FadeText::caption(phase), phase),
+        widget::row::with_children(vec![
+            crate::interaction::tooltip(crate::ui_controls::FadeText::caption(phase), phase),
+            crate::interaction::said(
+                widget::Id::new(format!("accounts.sign-in.{}", login.key)),
+                blocked,
+            ),
+        ])
+        .into(),
     ])
     .spacing(1)
     .width(Length::Fill)

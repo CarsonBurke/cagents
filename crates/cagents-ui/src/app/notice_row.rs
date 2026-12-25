@@ -597,7 +597,7 @@ impl Cagents {
 
     /// The status bar's answer, in what room its other contents leave. Always
     /// in place, so that a screen reader hears what comes to it, and apart from
-    /// it what a popover that opened by itself over the status bar asks.
+    /// it what the phone popover over the status bar comes to say.
     pub(super) fn notice_row(&self) -> Element<'_, Message> {
         let answer = self.answer();
         let announcement = answer.as_ref().map(announcement);
@@ -625,10 +625,7 @@ impl Cagents {
                 widget::container(content).width(Length::Fill).into(),
                 announcement,
             ),
-            crate::interaction::said(
-                widget::Id::new("phone.question"),
-                self.phone_question_that_came(),
-            ),
+            crate::interaction::said(widget::Id::new("phone.said"), self.phone_said()),
         ])
         .into()
     }

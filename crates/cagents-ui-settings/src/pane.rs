@@ -739,7 +739,17 @@ fn settings_category_controls<'a>(
             } else {
                 status.into()
             };
-            let mut update_row: Vec<Element<'a, Action>> = vec![status];
+            // The answer to Check for updates. What went wrong has a notice,
+            // which says it.
+            let said = interaction::said_on_change(
+                widget::Id::new("settings.updates.status"),
+                (!updates.failed).then(|| updates.status.clone()),
+            );
+            let mut update_row: Vec<Element<'a, Action>> = vec![
+                widget::row::with_children(vec![status, said])
+                    .width(Length::Fill)
+                    .into(),
+            ];
             if let Some((url, _)) = &updates.installer {
                 update_row.push(release_notes_button(url));
                 update_row.push(
@@ -4371,6 +4381,64 @@ mod keyboard_table_tests {
             keyboard_after(&mut tree, &mut page(&default), None),
             [Some(record_shortcut_button(field))]
         );
+    }
+
+    /// What `page` says to a screen reader by itself, drawn over what `tree`
+    /// had before.
+    fn said(
+        tree: &mut iced::advanced::widget::Tree,
+        page: &mut Element<'_, Action>,
+    ) -> Vec<String> {
+        use iced::advanced::{Layout, layout, mouse};
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        tree.diff(page.as_widget_mut());
+        let node = page.as_widget_mut().layout(
+            tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 4000.0)),
+        );
+        let nodes =
+            page.as_widget()
+                .a11y_nodes(Layout::new(&node), tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|node| node.node())
+            .filter(|node| node.live().is_some())
+            .filter_map(|node| node.label().map(ToOwned::to_owned))
+            .collect()
+    }
+
+    /// Checking for updates leaves the keyboard on its button, so its answer
+    /// is said; opening About isn't a check, and a failed one has a notice.
+    #[test]
+    fn the_answer_to_an_update_check_is_said() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let page = |status: &str, failed| {
+            let mut context = test_context(&invalid, DictationSettings::default());
+            context.updates.status = status.to_owned();
+            context.updates.failed = failed;
+            settings_layout(SettingsCategory::About, &draft, "", &context, 900.0)
+        };
+        let mut tree =
+            iced::advanced::widget::Tree::new(page("Not checked yet", false).as_widget());
+        for (status, failed, heard) in [
+            ("Not checked yet", false, None),
+            (
+                "cagents is up to date",
+                false,
+                Some("cagents is up to date"),
+            ),
+            ("Could not check for updates", true, None),
+        ] {
+            assert_eq!(
+                said(&mut tree, &mut page(status, failed)),
+                heard.into_iter().collect::<Vec<_>>(),
+                "{status}"
+            );
+        }
     }
 
     /// The message above the page moves no control's focus to another.

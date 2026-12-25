@@ -50,15 +50,63 @@ pub fn attended<'a, Message: 'a>(
 /// `words` for a screen reader alone, which hears them as they come or change.
 /// It takes no room and, like [`attended`], stays in place without any.
 pub fn said<'a, Message: 'a>(id: Id, words: Option<String>) -> Element<'a, Message> {
-    Element::new(Said { id, words })
+    Element::new(Said {
+        id,
+        words,
+        opens_quietly: false,
+    })
+}
+
+/// [`said`], but for words drawn with what the person opened, such as a
+/// setting's value: a screen reader hears them once they change from what they
+/// were as the region came, and not as it comes.
+pub fn said_on_change<'a, Message: 'a>(id: Id, words: Option<String>) -> Element<'a, Message> {
+    Element::new(Said {
+        id,
+        words,
+        opens_quietly: true,
+    })
 }
 
 struct Said {
     id: Id,
     words: Option<String>,
+    opens_quietly: bool,
+}
+
+struct SaidState {
+    /// The region the words are of: another can be drawn in its place.
+    id: Id,
+    words: Option<String>,
+    audible: bool,
+}
+
+impl Said {
+    fn opening(&self) -> SaidState {
+        SaidState {
+            id: self.id.clone(),
+            words: self.words.clone(),
+            audible: !self.opens_quietly,
+        }
+    }
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for Said {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<SaidState>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(self.opening())
+    }
+    fn diff(&mut self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<SaidState>();
+        if state.id != self.id {
+            *state = self.opening();
+        } else if state.words != self.words {
+            state.words.clone_from(&self.words);
+            state.audible = true;
+        }
+    }
     fn size(&self) -> Size<Length> {
         Size::new(Length::Shrink, Length::Shrink)
     }
@@ -76,10 +124,12 @@ impl<Message> Widget<Message, Theme, Renderer> for Said {
         _: &Rectangle,
     ) {
     }
-    fn a11y_nodes(&self, _: Layout<'_>, _: &Tree, _: mouse::Cursor) -> A11yTree {
+    fn a11y_nodes(&self, _: Layout<'_>, tree: &Tree, _: mouse::Cursor) -> A11yTree {
         let mut node = Node::new(Role::Status);
         node.set_live(Live::Polite);
-        if let Some(words) = &self.words {
+        if tree.state.downcast_ref::<SaidState>().audible
+            && let Some(words) = &self.words
+        {
             node.set_label(words.as_str());
         }
         A11yTree::leaf(node, self.id.clone())
@@ -399,6 +449,35 @@ mod tests {
             assert_eq!(node.node().role(), Role::Status);
             assert_eq!(node.node().live(), Some(Live::Polite));
             assert_eq!(node.node().label(), words);
+        }
+    }
+
+    /// A page that opens with its values drawn doesn't read them all out, nor
+    /// does another page drawn in its place.
+    #[test]
+    fn words_that_open_quietly_are_heard_once_they_change() {
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut cache = Cache::new();
+        for (id, words, heard) in [
+            ("size", "14 px", None),
+            ("size", "14 px", None),
+            ("size", "15 px", Some("15 px")),
+            ("size", "15 px", Some("15 px")),
+            ("spacing", "8 px", None),
+            ("spacing", "10 px", Some("10 px")),
+        ] {
+            let ui = UserInterface::build(
+                said_on_change::<()>(Id::new(id), Some(words.to_owned())),
+                Size::new(400.0, 40.0),
+                std::mem::take(&mut cache),
+                &mut renderer,
+            );
+            let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+            let [node] = tree.root().as_slice() else {
+                panic!("one region");
+            };
+            assert_eq!(node.node().label(), heard, "{id}, {words}");
+            cache = ui.into_cache();
         }
     }
 }

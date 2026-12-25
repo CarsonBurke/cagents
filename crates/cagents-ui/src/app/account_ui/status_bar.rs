@@ -582,7 +582,7 @@ impl Cagents {
         }
         let open = self.accounts_popup_is_open() && !self.modal_is_open();
         let press = match sole {
-            _ if open => Action::Popover(None),
+            _ if open => Action::Dismiss(widget::Id::new(BAR_CONTROL_ID)),
             // A list of one is that one's details.
             Some(id) => Action::Popover(Some(id)),
             None => Action::AccountList,

@@ -2401,6 +2401,10 @@ impl Application for Cagents {
             self.update_resume_banner(),
             self.dictation_banner(),
             bar,
+            crate::interaction::said(
+                widget::Id::new("device.banners"),
+                self.device_banners_said(),
+            ),
         ])
         .width(Length::Fill)
         .height(Length::Fill)

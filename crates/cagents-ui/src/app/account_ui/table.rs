@@ -89,17 +89,6 @@ impl Table {
             || self.link.is_some()
     }
 
-    /// Closes the innermost thing open, as Escape does: a popup, and
-    /// otherwise a rename in progress.
-    pub(in crate::app) fn escape(&mut self) {
-        if self.menu.is_some() || self.provider_menu.is_some() || self.add_menu {
-            self.close_popups();
-        } else if !self.linking {
-            self.rename = None;
-            self.link = None;
-        }
-    }
-
     /// Lets go of rows whose account is gone.
     pub(in crate::app) fn forget_missing(&mut self, exists: impl Fn(&AccountId) -> bool) {
         if self.menu.as_ref().is_some_and(|id| !exists(id)) {
@@ -530,14 +519,19 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     if let Some(turned_off) = turned_off(state) {
         sections.push(turned_off);
     }
+    // Rows go as accounts are archived or removed and sign-ins end, some
+    // time after the press that asked for it.
+    let sections = crate::interaction::region_focus_fallback(
+        widget::column::with_children(sections)
+            .spacing(space::XL)
+            .max_width(MAX_WIDTH),
+        crate::interaction::Watch::Leaving,
+        add_id(),
+    );
     widget::scrollable(
-        widget::container(
-            widget::column::with_children(sections)
-                .spacing(space::XL)
-                .max_width(MAX_WIDTH),
-        )
-        .padding(Padding::from([space::L, GUTTER]))
-        .center_x(Length::Fill),
+        widget::container(sections)
+            .padding(Padding::from([space::L, GUTTER]))
+            .center_x(Length::Fill),
     )
     .id(scroll_id())
     .direction(iced::widget::scrollable::Direction::Vertical(

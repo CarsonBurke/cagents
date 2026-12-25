@@ -577,22 +577,6 @@ fn failed_system_rows_keep_their_reason_and_retry_at_every_width() {
 }
 
 #[test]
-fn escape_closes_a_menu_before_a_rename() {
-    let id = Account::system(Provider::Claude).id();
-    let mut table = Table {
-        menu: Some(id.clone()),
-        rename: Some((id.clone(), "Work".into())),
-        ..Table::default()
-    };
-    table.escape();
-    assert_eq!(table.menu, None);
-    assert!(table.rename.is_some());
-    table.escape();
-    assert_eq!(table.rename, None);
-    assert!(!table.has_popup());
-}
-
-#[test]
 fn evidence_account_label_and_rename_field_hide_complete_mailboxes() {
     use iced::{
         Size,
@@ -612,8 +596,13 @@ fn evidence_account_label_and_rename_field_hide_complete_mailboxes() {
         let label = format!("Work <{mailbox}>");
         app.account_ui.set_fixture_label(&id, Some(&label));
         let alias = app.account_ui.display_address(mailbox);
-        let expected_label = format!("Work <{alias}>");
+        let shown = format!("Work <{alias}>");
         for renaming in [false, true] {
+            let expected_label = if renaming {
+                format!("Name for {shown}")
+            } else {
+                shown.clone()
+            };
             app.account_ui.table.rename = renaming.then(|| (id.clone(), label.clone()));
             let account = app.account_ui.account(&id).unwrap();
             let mut ui = UserInterface::build(
@@ -643,6 +632,69 @@ fn evidence_account_label_and_rename_field_hide_complete_mailboxes() {
             };
             assert_eq!(entry.value(), renaming.then_some(expected_value.as_str()));
         }
+    }
+}
+
+/// What `element` says to a screen reader by itself, as it comes.
+fn said(mut element: Element<'_, Message>) -> Vec<String> {
+    let nodes = crate::app::tests::accessible_nodes(
+        &mut element,
+        &crate::app::tests::headless_renderer(),
+        iced::Size::new(500.0, 200.0),
+    );
+    nodes
+        .iter()
+        .map(|node| node.node())
+        .filter(|node| node.role() == iced_accessibility::accesskit::Role::Status)
+        .filter_map(|node| node.label().map(str::to_owned))
+        .collect()
+}
+
+/// A name another account has is refused as it is typed, in a caption the
+/// keyboard isn't on.
+#[test]
+fn a_name_already_taken_is_said_as_it_is_typed() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 41);
+    let other = app.account_ui.add_managed_fixture(Provider::Codex, 42);
+    app.account_ui.set_fixture_label(&other, Some("Work"));
+    let mut typed = |name: &str| {
+        app.account_ui.table.rename = Some((id.clone(), name.to_owned()));
+        said(account_cell(
+            &app,
+            app.account_ui.account(&id).unwrap(),
+            None,
+        ))
+    };
+    assert!(typed("Wor").is_empty());
+    assert_eq!(typed("Work"), [NAME_TAKEN]);
+}
+
+/// A sign-in that stops at a busy port says why by itself; one that goes on,
+/// or that a notice tells of, doesn't.
+#[test]
+fn only_a_sign_in_blocked_at_its_port_is_said() {
+    let said_in = |phase| {
+        let login = Login {
+            phase,
+            ..Login::new(
+                Provider::Codex,
+                uuid::Uuid::from_u128(43),
+                "/cagents-fixture/accounts/codex".into(),
+            )
+        };
+        said(login_row(&login))
+    };
+    assert_eq!(
+        said_in(LoginPhase::CallbackBlocked),
+        [account::login::PORT_BUSY]
+    );
+    for phase in [
+        LoginPhase::Waiting,
+        LoginPhase::Verifying,
+        LoginPhase::DiscardFailed,
+    ] {
+        assert!(said_in(phase).is_empty());
     }
 }
 

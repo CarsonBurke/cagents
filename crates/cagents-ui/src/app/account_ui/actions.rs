@@ -792,9 +792,33 @@ impl Cagents {
             if let Some(opener) = self.account_escape_opener() {
                 return self.update_account_ui(Action::Dismiss(opener));
             }
-            self.account_ui.table.escape();
-            Task::none()
+            // The pane can be open behind the one being typed in, which keeps
+            // the keyboard.
+            self.cancel_account_rename()
+                .or_else(|| self.cancel_account_link())
+                .map_or_else(Task::none, |opener| {
+                    workspace_widget::focus_if_unheld(opener).map(cosmic::Action::App)
+                })
         })
+    }
+
+    /// Gives up on the rename in progress, and returns the control it was
+    /// opened from.
+    fn cancel_account_rename(&mut self) -> Option<widget::Id> {
+        let (id, _) = self.account_ui.table.rename.take()?;
+        Some(table::menu_id(&id))
+    }
+
+    /// Gives up on linking an existing home, unless it is being read, and
+    /// returns the control the form was opened from.
+    fn cancel_account_link(&mut self) -> Option<widget::Id> {
+        if self.account_ui.table.linking {
+            return None;
+        }
+        self.account_ui.table.link.take()?;
+        // Giving up on the link is an answer to why it failed.
+        self.resolve_notice(NoticeKey::AccountLink);
+        Some(table::add_id())
     }
 
     pub(super) fn probe_accounts(&mut self, trigger: Trigger) -> Task<Message> {
@@ -2148,15 +2172,10 @@ impl Cagents {
                 Task::none()
             }
             Action::LinkCommit => self.link_account_home(),
-            Action::LinkCancel => {
-                if self.account_ui.table.linking {
-                    return Task::none();
-                }
-                self.account_ui.table.link = None;
-                // Giving up on the link is an answer to why it failed.
-                self.resolve_notice(NoticeKey::AccountLink);
-                crate::ui_controls::return_focus(table::add_id()).map(cosmic::Action::App)
-            }
+            Action::LinkCancel => match self.cancel_account_link() {
+                Some(opener) => crate::ui_controls::return_focus(opener).map(cosmic::Action::App),
+                None => Task::none(),
+            },
             Action::LinkReady { key, result } => {
                 let result = result.map(|registry| *registry);
                 self.account_ui.table.linking = false;
@@ -2485,10 +2504,8 @@ impl Cagents {
                 });
                 Task::batch([save, focus.map(cosmic::Action::App)])
             }
-            Action::RenameCancel => match self.account_ui.table.rename.take() {
-                Some((id, _)) => {
-                    crate::ui_controls::return_focus(table::menu_id(&id)).map(cosmic::Action::App)
-                }
+            Action::RenameCancel => match self.cancel_account_rename() {
+                Some(opener) => crate::ui_controls::return_focus(opener).map(cosmic::Action::App),
                 None => Task::none(),
             },
             Action::Remove(id) => {
@@ -2662,15 +2679,21 @@ impl Cagents {
                     Ok((registry, left_behind)) => {
                         self.account_ui.set_registry(registry);
                         // It is forgotten; only what it left behind went
-                        // wrong. A clean removal withdraws what an earlier
+                        // wrong. A clean removal replaces what an earlier
                         // attempt said.
-                        left_behind.map(|error| {
-                            TransientNotice::failure(
+                        match left_behind {
+                            Some(error) => Some(TransientNotice::failure(
                                 Raised::Asked,
                                 "The account was removed, but some of its files were left behind.",
                                 error,
-                            )
-                        })
+                            )),
+                            None => name.as_deref().map(|name| {
+                                TransientNotice::success(
+                                    Raised::Asked,
+                                    format!("{name} was removed."),
+                                )
+                            }),
+                        }
                     }
                     // Refused before anything was admitted, so the account
                     // is still listed and still works.

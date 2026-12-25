@@ -5951,8 +5951,17 @@ fn dismissing_the_device_menu_returns_to_its_control() {
         "already closed"
     );
     drop(app.update_device(Action::Menu(true)));
+    drop(app.update_chrome(chrome_ui::Action::Close));
+    assert!(!app.device_menu_open(), "a press outside");
+    drop(app.update_device(Action::Menu(true)));
     let task = app.update_device(Action::Menu(false));
-    assert_eq!(task_focuses(task, &control), (false, true), "outside");
+    assert_eq!(task_focuses(task, &control), (true, false), "its control");
+    let task = app.update_device(Action::Menu(false));
+    assert_eq!(
+        task_focuses(task, &control),
+        (false, true),
+        "already closed"
+    );
 }
 
 #[test]
