@@ -89,6 +89,39 @@ impl SourceAdmission<'_> {
         Ok(())
     }
 
+    pub(in crate::host) fn saved_terminal_resume_hint(
+        &self,
+        session: &TerminalSession,
+    ) -> Result<Option<String>, String> {
+        let Some(pane_id): Option<String> = self
+            .tx
+            .query_row(
+                "SELECT id FROM panes WHERE kind='terminal' AND resource=?1",
+                [session.id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let pane_id = pane_id.parse::<CardId>().map_err(|e| e.to_string())?;
+        let Some(scope) = views::owner(&self.tx, pane_id)? else {
+            return Ok(None);
+        };
+        let view = views::read(&self.tx, &scope)?;
+        let Some(pane) = view.panes.iter().find(|pane| pane.id == pane_id) else {
+            return Ok(None);
+        };
+        let CardKind::Terminal(saved) = &pane.kind else {
+            return Ok(None);
+        };
+        Ok(saved
+            .same_terminal(session)
+            .then(|| saved.resume_hint.clone())
+            .flatten())
+    }
+
     pub(in crate::host) fn publish(
         self,
         session: &TerminalSession,
