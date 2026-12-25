@@ -143,6 +143,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::CancelMutation { .. }
         | SidebarAction::ToggleGitOutput { .. }
         | SidebarAction::CopyGitOutput { .. }
+        | SidebarAction::CopyCommand { .. }
         | SidebarAction::OpenPublish { .. }
         | SidebarAction::PublishRemoteChanged { .. }
         | SidebarAction::PublishBranchChanged { .. }
@@ -243,10 +244,6 @@ pub enum Action {
         path: Option<PathBuf>,
         panel: Panel,
     },
-    OpenFile {
-        path: PathBuf,
-        fragment: Option<String>,
-    },
     Configure,
     ConfigName(String),
     ConfigHost(String),
@@ -254,28 +251,20 @@ pub enum Action {
     ConfigSave,
     ConfigSaved(Result<(), String>),
     Close,
-    BackToFile,
     Panel(Panel),
-    DiscardChanges,
-    /// Opens the open file's saved copy with this computer's app.
-    OpenInSystemApp,
     /// Opens a file of the listed folder, by its name there, with this
-    /// computer's app, whether or not Files can show it.
+    /// computer's app, whether or not a pane can show it.
     OpenListedInSystemApp(PathBuf),
     Path(String),
     Browse,
     Visit(PathBuf),
+    /// Opens a file of the listed folder, by its name there: an image over
+    /// the window, and any other in a pane, closing the dialog.
     Read(PathBuf),
-    Edit(text_editor::Action),
-    /// Shows the open Markdown file rendered, or its text to edit.
-    Preview(bool),
     FilesScrolled {
         offset: f32,
         height: f32,
     },
-    /// A link pressed in the rendered Markdown.
-    Link(String),
-    Save,
     Git(GitOperation),
     Pathspec(String),
     WorktreeName(String),
@@ -289,18 +278,6 @@ pub enum Action {
     Loaded {
         generation: u64,
         result: Result<Reply, String>,
-    },
-    EditorLoaded {
-        generation: u64,
-        result: Result<editor::Reply, String>,
-    },
-    SaveFailed {
-        generation: u64,
-        failure: FileSaveFailure,
-    },
-    SaveVerified {
-        generation: u64,
-        result: Result<editor::Loaded, String>,
     },
     /// The device's answer to a channel's Recreate of the worktree at `path`.
     Recreated {
@@ -320,6 +297,9 @@ pub enum Action {
         source_token: Option<String>,
     },
     FinishSwitch,
+    /// Finishes the switch although changes the background service hasn't
+    /// taken are lost.
+    SwitchAnyway,
     KeepBothWindows,
     SwitchDestinationChecked {
         slot: String,
@@ -335,6 +315,22 @@ pub struct OpenedSwitch {
     pub(super) device: String,
     pub(super) slot: String,
     pub(super) origin: Option<String>,
+}
+
+#[cfg(test)]
+impl OpenedSwitch {
+    /// A window found ready on `device`, and its slot.
+    pub(in crate::app) fn fixture(device: &str) -> (Self, String) {
+        let (_, opened) = Self::target(
+            device,
+            WindowOrigin {
+                name: "primary".into(),
+                takes_place: true,
+            },
+        );
+        let slot = opened.slot.clone();
+        (opened, slot)
+    }
 }
 
 /// The name this window shares with its counterparts on other devices, which
@@ -455,12 +451,6 @@ impl Panel {
             Self::Worktrees => "Worktrees",
         }
     }
-}
-
-pub(super) struct UnconfirmedFileSave {
-    pub(super) root: PathBuf,
-    pub(super) path: PathBuf,
-    pub(super) submissions: HashSet<blake3::Hash>,
 }
 
 #[derive(Default)]

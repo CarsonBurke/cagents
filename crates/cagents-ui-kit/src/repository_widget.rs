@@ -114,6 +114,20 @@ use crate::{
     ui_controls::{Icon, icon_button},
 };
 
+/// Whether what a pane shows leaves room for a review's comments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentRoom {
+    /// They show, or will once the comparison is read.
+    Shown,
+    /// Something else is shown in the comparison's place, such as a preview.
+    Covered,
+    /// The pane isn't on a file that would show them.
+    Elsewhere,
+    /// There is no comparison, or it couldn't be read, so there is nowhere to
+    /// show them.
+    Failed,
+}
+
 /// What [`RepositoryAction::StageHunk`] and
 /// [`RepositoryAction::StageLines`] ask of Git.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -985,6 +999,12 @@ pub enum RepositoryAction {
         card: CardId,
         path: PathBuf,
     },
+    /// Opens the device's file at `path`, which the pane can't show, in this
+    /// computer's app. The application does this.
+    OpenDeviceFileHere {
+        card: CardId,
+        path: PathBuf,
+    },
     /// Reverts the newest step of the open buffer's edit history.
     Undo {
         card: CardId,
@@ -1115,9 +1135,10 @@ pub enum RepositoryAction {
     RevealDiffTop {
         card: CardId,
     },
-    /// Scrolls the diff to a line of its new side, once it has loaded.
+    /// Scrolls the diff to a line of one of its sides, once it has loaded.
     RevealDiffLine {
         card: CardId,
+        side: crate::github::ReviewDiffSide,
         line: u32,
     },
     /// Reveals rows of a folded run of unchanged lines. `run` is the rows
@@ -1338,6 +1359,7 @@ impl RepositoryAction {
             | Self::ReadAgain { card }
             | Self::OpenInstead { card }
             | Self::OpenInDeviceFiles { card, .. }
+            | Self::OpenDeviceFileHere { card, .. }
             | Self::Undo { card }
             | Self::Redo { card }
             | Self::BackToFiles { card }
@@ -3072,9 +3094,11 @@ pub enum DiffStart {
     Line(u32),
 }
 
-/// A position in the new-side source, shared by the editor and the diff.
+/// A position in the source, shared by the editor and the diff where it is
+/// on the new side.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SourceLineAnchor {
+    side: crate::github::ReviewDiffSide,
     /// One-based source line, as diff rows number it.
     line: u32,
     /// How far into that line, in line heights.
