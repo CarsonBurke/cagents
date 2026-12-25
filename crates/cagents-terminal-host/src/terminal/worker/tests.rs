@@ -5640,6 +5640,48 @@ fn control_c_interrupts_whatever_keyboard_protocol_the_shell_left_behind() {
     }
 }
 
+/// A German Mac types `{` with Option+8 and `\` with Option+Shift+7. Option
+/// is no Alt there, whichever keyboard protocol the program asked for; Alt
+/// elsewhere is, and so is Option where it types nothing.
+#[test]
+fn a_macs_option_types_and_alt_elsewhere_is_a_chord() {
+    let mut terminal = Terminal::new(TerminalOptions {
+        cols: 80,
+        rows: 24,
+        max_scrollback: 100,
+    })
+    .unwrap();
+    let mut encoder = KeyEncoder::new().unwrap();
+    let mut encode = |terminal: &Terminal<'_>, key, text, unshifted, shift| {
+        let mut input = key_input(KeyAction::Press, key, text, unshifted);
+        input.modifiers.alt = true;
+        input.modifiers.shift = shift;
+        String::from_utf8(encode_key_input(terminal, &mut encoder, input).unwrap()).unwrap()
+    };
+    let digit = TerminalKey::Character;
+    for (protocol, brace, backslash) in [
+        (&b""[..], "\x1b{", "\x1b\\"),
+        (b"\x1b[=1u", "\x1b[56;3u", "\x1b[55;4u"),
+        (b"\x1b[=5u", "\x1b[56;3u", "\x1b[55:92;4u"),
+    ] {
+        terminal.vt_write(protocol);
+        let typed = [
+            encode(&terminal, digit('8'), Some("{"), Some('8'), false),
+            encode(&terminal, digit('7'), Some("\\"), Some('7'), true),
+        ];
+        if cfg!(target_os = "macos") {
+            assert_eq!(typed, ["{", "\\"], "{protocol:?}");
+        } else {
+            assert_eq!(typed, [brace, backslash], "{protocol:?}");
+        }
+        assert_eq!(
+            encode(&terminal, TerminalKey::ArrowLeft, None, None, false),
+            "\x1b[1;3D",
+            "{protocol:?}"
+        );
+    }
+}
+
 #[test]
 fn control_c_interrupts_on_a_non_latin_layout() {
     let mut terminal = Terminal::new(TerminalOptions {

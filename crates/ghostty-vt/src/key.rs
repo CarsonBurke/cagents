@@ -116,6 +116,16 @@ impl Event {
         self
     }
 
+    /// The modifiers held that went into the key's text, which are then no
+    /// chord with it. A key without text ignores them.
+    pub fn set_consumed_mods(&mut self, mods: Mods) -> &mut Self {
+        // SAFETY: the event is live.
+        infallible(unsafe {
+            ffi::ghostty_key_event_set_consumed_mods(self.inner.as_ptr(), mods.bits())
+        });
+        self
+    }
+
     /// The text the key produced, if any.
     pub fn set_utf8<S: Into<String>>(&mut self, text: Option<S>) -> &mut Self {
         self.text = text.map(Into::into);

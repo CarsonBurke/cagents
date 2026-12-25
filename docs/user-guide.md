@@ -2591,6 +2591,10 @@ when something arrives below where you are reading, to jump to the latest.
   mouse-aware terminal applications. Empty rows and right-side padding do not
   start selections.
 
+On a Mac, Option types the further characters of your keyboard layout, such as
+`{` or `@`, in every program. With an arrow key or Backspace it reaches the
+program as Alt.
+
 A program that rings the bell or asks for a notification (OSC 9 or OSC 777)
 marks its pane as having something new until you look at it.
 
