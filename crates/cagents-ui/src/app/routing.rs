@@ -124,6 +124,7 @@ pub(super) fn window_geometry_message(
                 size: *size,
             })
         }
+        window::Event::StateChanged => Some(Message::WindowStateChanged(window)),
         _ => None,
     }
 }
