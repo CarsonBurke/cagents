@@ -4,7 +4,7 @@
 use crate::process::{ProcessFailure, ProcessFailureKind};
 #[cfg(any(feature = "ui", feature = "host"))]
 use crate::{
-    pull_request_signals::shell_quote,
+    process::shell_quote,
     repository::{Oid, PushTarget, ValidatedBranchName, ValidationError},
 };
 

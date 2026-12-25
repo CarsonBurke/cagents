@@ -701,6 +701,26 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             }
             journal.pr_checkout = Some(consent.clone());
         }
+        // Before anything is journaled: Git's record of the missing worktree
+        // stays, and reconciling would take it for this creation's own.
+        if journal.request.replaces_missing
+            && let Err(refusal) = self.refuse_replacing_recorded_work(
+                &journal.request.repository,
+                &journal.request.destination,
+                cancellation,
+            )
+        {
+            emit(WorktreeProgressStage::Finished);
+            let kind = if cancellation.is_cancelled() {
+                ProcessFailureKind::Cancelled
+            } else {
+                ProcessFailureKind::Io
+            };
+            let failure = process_failure(&CommandSpec::new(&self.git), kind, &refusal, false);
+            let mut report = failure_report(WorktreeOperationState::NotCreated, refusal);
+            report.outcome = Some(WorktreeCreationOutcome::NotCreated { failure });
+            return report;
+        }
         let mut payload = match serde_json::to_value(&journal) {
             Ok(payload) => payload,
             Err(error) => {
