@@ -2610,8 +2610,8 @@ mod tests {
         let builtin_search = make(
             "builtin-search",
             chat::CommandAction::Search,
-            "refresh_token",
-            "refresh_token",
+            "retry_policy",
+            "retry_policy",
             "/project",
             ToolStatus::Succeeded,
             None,
@@ -2619,8 +2619,8 @@ mod tests {
         let subdir_search = make(
             "subdir-search",
             chat::CommandAction::Search,
-            "refresh_token",
-            "refresh_token",
+            "retry_policy",
+            "retry_policy",
             "/project/src/auth",
             ToolStatus::Succeeded,
             None,
@@ -2628,8 +2628,8 @@ mod tests {
         let long_search = make(
             "long-search",
             chat::CommandAction::Search,
-            "refresh_token_with_a_very_long_regex_pattern_that_exceeds_header_width",
-            "refresh_token_with_a_very_long_regex_pattern_that_exceeds_header_width",
+            "retry_policy_with_a_very_long_regex_pattern_that_exceeds_header_width",
+            "retry_policy_with_a_very_long_regex_pattern_that_exceeds_header_width",
             "/project",
             ToolStatus::Succeeded,
             None,
