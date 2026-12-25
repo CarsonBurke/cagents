@@ -729,7 +729,19 @@ fn wait_long(window: &mut Window) {
     window.app.explain_first_send_holds();
 }
 
-fn assert_says(window: &Window, line: &str) {
+/// Shows the chat: one out of sight draws no transcript.
+fn show(window: &mut Window) {
+    window
+        .app
+        .cards
+        .get_mut(&window.card)
+        .expect("the chat is open")
+        .set_visible(true)
+        .expect("the chat can be shown");
+}
+
+fn assert_says(window: &mut Window, line: &str) {
+    show(window);
     let said = chat_ui::test_support::texts(
         &mut window.app.chat_view(window.card),
         iced::Size::new(900.0, 800.0),
@@ -739,10 +751,11 @@ fn assert_says(window: &Window, line: &str) {
 
 /// Presses the button labelled `label` in the chat drawn `width` wide, and
 /// returns what that published. None when there is no such button in view.
-fn press(window: &Window, label: &str, width: f32) -> Option<Vec<Message>> {
+fn press(window: &mut Window, label: &str, width: f32) -> Option<Vec<Message>> {
     use chat_ui::test_support::{button_bounds, centre, click, laid_out};
     use iced::{advanced::Layout, mouse::Cursor};
 
+    show(window);
     let renderer = crate::app::tests::headless_renderer();
     let viewport = iced::Rectangle::with_size(iced::Size::new(width, 800.0));
     let mut view = window.app.chat_view(window.card);
@@ -769,18 +782,18 @@ fn press(window: &Window, label: &str, width: f32) -> Option<Vec<Message>> {
 fn a_channel_that_stays_blocked_says_why_and_keeps_take_back() {
     let mut window = held_behind(window(), ChannelId::new());
     window.app.explain_first_send_holds();
-    assert_says(&window, "Waiting for this channel to load…");
+    assert_says(&mut window, "Waiting for this channel to load…");
 
     wait_long(&mut window);
     assert_says(
-        &window,
+        &mut window,
         "This channel shares a pane with another channel, which isn't open in this window.",
     );
     for width in [900.0, 360.0] {
-        assert!(press(&window, "Copy queued message", width).is_some());
-        assert!(press(&window, "Show", width).is_none());
-        assert!(press(&window, "Retry", width).is_none());
-        let pressed = press(&window, TAKE_BACK, width).expect("the message can be taken back");
+        assert!(press(&mut window, "Copy queued message", width).is_some());
+        assert!(press(&mut window, "Show", width).is_none());
+        assert!(press(&mut window, "Retry", width).is_none());
+        let pressed = press(&mut window, TAKE_BACK, width).expect("the message can be taken back");
         assert!(pressed.iter().any(|message| matches!(
             message,
             Message::ChatUi(Action::CancelQueued(target)) if *target == window.target
@@ -851,14 +864,14 @@ fn a_line_held_by_a_pane_with_unsent_text_shows_that_pane() {
     wait_long(&mut window);
     let name = window.app.alias_name(alias);
     assert_says(
-        &window,
+        &mut window,
         &format!(
             "{name} has something unsent or unfinished and is holding this channel back. Finish or discard it there."
         ),
     );
     for width in [900.0, 360.0] {
-        assert!(press(&window, TAKE_BACK, width).is_some());
-        let pressed = press(&window, "Show", width).expect("the line leads to the pane");
+        assert!(press(&mut window, TAKE_BACK, width).is_some());
+        let pressed = press(&mut window, "Show", width).expect("the line leads to the pane");
         assert!(pressed.iter().any(|message| matches!(
             message,
             Message::Palette(crate::app::palette_ui::Action::FocusPane(pane)) if *pane == alias
@@ -882,8 +895,8 @@ fn a_line_whose_pane_was_emptied_stops_blaming_it_and_the_channel_opens() {
     }
     // No pass has looked again yet, and the line already lets the pane be.
     assert!(window.app.shared_views.blocked.contains(&window.scope));
-    assert_says(&window, "Waiting for this channel to load…");
-    assert!(press(&window, "Show", 900.0).is_none());
+    assert_says(&mut window, "Waiting for this channel to load…");
+    assert!(press(&mut window, "Show", 900.0).is_none());
     let now = std::time::Instant::now();
     assert!(
         window
@@ -921,11 +934,11 @@ fn a_terminal_is_not_blamed_for_text_kept_for_the_pane_replacing_it() {
     wait_long(&mut window);
     let name = window.app.alias_name(alias);
     assert_says(
-        &window,
+        &mut window,
         &format!("{name} has a newer copy with unsent work, which is holding this channel back."),
     );
     // The copy isn't open here, so there is nothing to show.
-    assert!(press(&window, "Show", 900.0).is_none());
+    assert!(press(&mut window, "Show", 900.0).is_none());
 }
 
 #[test]
@@ -940,7 +953,7 @@ fn a_line_names_a_channel_only_other_windows_have() {
 
     wait_long(&mut window);
     assert_says(
-        &window,
+        &mut window,
         "This channel shares a pane with “Release notes”, which isn't open in this window.",
     );
 }
@@ -969,10 +982,10 @@ fn a_line_held_by_a_refused_channel_retries_it() {
 
     wait_long(&mut window);
     assert_says(
-        &window,
+        &mut window,
         "This channel shares a pane with “view”, which couldn't load.",
     );
-    let pressed = press(&window, "Retry", 900.0).expect("the line retries the channel");
+    let pressed = press(&mut window, "Retry", 900.0).expect("the line retries the channel");
     assert!(
         pressed
             .iter()
@@ -983,10 +996,10 @@ fn a_line_held_by_a_refused_channel_retries_it() {
     window.app.shared_views.seeding.insert(refused);
     window.app.explain_first_send_holds();
     assert_says(
-        &window,
+        &mut window,
         "This channel shares a pane with “view”, which is still loading.",
     );
-    assert!(press(&window, "Retry", 900.0).is_none());
+    assert!(press(&mut window, "Retry", 900.0).is_none());
 }
 
 #[test]
@@ -994,14 +1007,14 @@ fn a_first_message_says_the_background_service_has_not_answered() {
     let mut window = connecting_window();
     let start = send(&mut window);
     assert_held(&window, start);
-    assert_says(&window, "Waiting for this channel to load…");
+    assert_says(&mut window, "Waiting for this channel to load…");
 
     wait_long(&mut window);
     assert_says(
-        &window,
+        &mut window,
         "cagents' background service hasn't answered yet. This sends once it does.",
     );
-    assert!(press(&window, TAKE_BACK, 360.0).is_some());
+    assert!(press(&mut window, TAKE_BACK, 360.0).is_some());
 }
 
 #[test]
@@ -1025,7 +1038,7 @@ fn a_slow_channel_wakes_the_window_once_to_say_so() {
     window.app.age_first_send_hold(window.card);
     drop(window.app.update(Message::RetrySharedViewSeeds));
     assert_says(
-        &window,
+        &mut window,
         "This channel is taking a while to load. This sends once it does.",
     );
     assert!(window.app.first_send_reason_due().is_none());
