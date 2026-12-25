@@ -96,8 +96,6 @@ pub(in crate::host) enum Guardrail {
     /// Where the person is watching and what they have seen, which decides
     /// whether a request for their decision reaches them.
     Attention,
-    /// The person's review of a candidate and their go-ahead to land it.
-    CandidateReview,
     /// Merging a pull request, or asking what a merge would do.
     Merging,
     /// Accepting what removing a worktree from the Work board would lose.
@@ -147,10 +145,6 @@ impl Guardrail {
             Self::Attention => (
                 "Only the person's window and phone say where the person is watching and what they have seen, which decides whether a request for their decision reaches them",
                 "Ask the person, or message them with `cagents send`.",
-            ),
-            Self::CandidateReview => (
-                "Only the person reviews a candidate and gives the go-ahead to land it",
-                "Comment on the candidate with `cagents candidates comment` instead.",
             ),
             Self::Merging => (
                 "Only the person merges a pull request from cagents",
@@ -235,8 +229,10 @@ fn access(request: &ClientRequest) -> Access<'_> {
             use crate::candidates::Request::*;
             match request {
                 List { .. } | Show { .. } | Timeline { .. } | ByChannel { .. } => Access::Open,
-                Feedback { .. } | MarkViewed { .. } | Queue { .. } | FinishStewarding { .. } | EnsureChannel { .. } => Access::Person(G::CandidateReview),
-                Create { .. } | Update { .. } | Comment { .. } | Promote { .. } | Discard { .. } => Access::Scoped(authority),
+                // What the person has seen, which an agent's look is not.
+                MarkViewed { .. } => Access::Person(G::Attention),
+                Create { .. } | Update { .. } | Comment { .. } | Promote { .. } | Discard { .. }
+                | Feedback { .. } | Queue { .. } | FinishStewarding { .. } | EnsureChannel { .. } => Access::Scoped(authority),
             }
         }
         R::Input { terminal_id, .. }
@@ -1373,6 +1369,17 @@ pub(in crate::host) fn may_drive_browsers_approved(
 fn full_access(host: &SharedHost, authority: &Authority) -> Result<bool, String> {
     super::caller(host, authority)?;
     Ok(super::caller_ceiling(host, authority)?.is_some_and(|ceiling| ceiling.may_approve()))
+}
+
+/// Whether `authority` is a session on this computer with Full approvals, as
+/// they are now. It may do through cagents what the person may, recorded as
+/// its own doing. A linked computer's session never is one, whatever its
+/// approvals, nor is the person.
+pub(in crate::host) fn full_agent(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<bool, String> {
+    Ok(!super::super::device_trust::is_peer_capability(authority) && full_access(host, authority)?)
 }
 
 /// Admits typing into a terminal the caller's lineage controls. One it

@@ -8,19 +8,20 @@ use crate::{
         Comment, ItemRecord, ItemRef, ItemRequest, Look, MAX_ITEMS, MAX_QUOTE_BYTES, Place,
     },
     github_identity::PullRequestKey,
-    host::{client, control_gate, state::SharedHost},
+    host::{agent_execution::terminals, client, control_gate, state::SharedHost},
+    model::TerminalId,
     repository::Oid,
     terminal_ipc::ProtocolError,
     work::ItemKey,
 };
 
 use super::{
-    Handle, actor, invalid, item_store::Subject, permission_denied, repository_file, store::encode,
-    validate_text,
+    Actor, Handle, Reviewer, actor, invalid, item_store::Subject, permission_denied,
+    repository_file, store::encode, validate_text,
 };
 
-const NOT_THE_PERSON: &str = "Only the person can leave or change these comments. \
-     Comment on a filed candidate with `cagents candidates comment`.";
+const NOT_A_REVIEWER: &str = "Only the person and agents with Full approvals can leave or change these comments. \
+     Comment on a candidate you work on with `cagents candidates comment`.";
 
 /// The longest project path or key a request can name.
 const MAX_NAME_BYTES: usize = 4096;
@@ -54,8 +55,8 @@ impl Handle {
                 head,
             } => {
                 let comment = new_comment(id, text, place, head).map_err(invalid)?;
-                self.change_item(host, &authority, &item, |store, item| {
-                    store.keep_comment(item, &comment)
+                self.review_item(host, &authority, &item, |store, item, by| {
+                    store.keep_comment(item, &Comment { by, ..comment })
                 })
             }
             ItemRequest::Reword {
@@ -65,20 +66,26 @@ impl Handle {
                 text,
             } => {
                 check_words(&text).map_err(invalid)?;
-                self.change_item(host, &authority, &item, |store, item| {
-                    store.reword_comment(item, id, revision, &text)
+                self.review_item(host, &authority, &item, |store, item, by| {
+                    store.reword_comment(item, id, revision, &text, by)
                 })
             }
             ItemRequest::Remove { item, id, revision } => {
-                self.change_item(host, &authority, &item, |store, item| {
-                    store.remove_comment(item, id, revision, now_ms())
-                })
+                let subject = subject(&item).map_err(invalid)?;
+                let (_admitted, by) = admit_reviewer(host, &authority, NOT_A_REVIEWER)?;
+                let record = self
+                    .store()
+                    .remove_comment(&subject, id, revision, now_ms())
+                    .map_err(invalid)?;
+                attribute(by, "RemoveComment");
+                Ok(vec![record])
             }
             ItemRequest::Give { comments, session } => {
-                let _admitted = admit_person(host, &authority, NOT_THE_PERSON)?;
+                let (_admitted, by) = admit_reviewer(host, &authority, NOT_A_REVIEWER)?;
                 self.store()
                     .give_comments(&comments, session, now_ms())
                     .map_err(invalid)?;
+                attribute(by, "GiveComments");
                 Ok(Vec::new())
             }
             ItemRequest::Seen {
@@ -92,9 +99,11 @@ impl Handle {
                     at_unix_ms: at_unix_ms.map_or(now, |at| at.min(now)),
                     head,
                 };
-                self.change_item(host, &authority, &item, |store, item| {
-                    store.keep_look(item, &look)
-                })
+                let subject = subject(&item).map_err(invalid)?;
+                let (_admitted, actor) = admit(host, &authority)?;
+                actor.require_user().map_err(permission_denied)?;
+                let record = self.store().keep_look(&subject, &look).map_err(invalid)?;
+                Ok(vec![record])
             }
         }
     }
@@ -119,17 +128,22 @@ impl Handle {
             .collect()
     }
 
-    /// Makes a change that is only the person's to make.
-    fn change_item(
+    /// Writes a comment, as the person's or as the agent's it is given.
+    fn review_item(
         &self,
         host: &SharedHost,
         authority: &Authority,
         item: &ItemRef,
-        change: impl FnOnce(&mut super::store::Store, &Subject) -> Result<ItemRecord, String>,
+        write: impl FnOnce(
+            &mut super::store::Store,
+            &Subject,
+            Option<TerminalId>,
+        ) -> Result<ItemRecord, String>,
     ) -> Result<Vec<ItemRecord>, ProtocolError> {
         let subject = subject(item).map_err(invalid)?;
-        let _admitted = admit_person(host, authority, NOT_THE_PERSON)?;
-        let record = change(&mut self.store(), &subject).map_err(invalid)?;
+        let (_admitted, by) = admit_reviewer(host, authority, NOT_A_REVIEWER)?;
+        let by = by.map(|agent| agent.session);
+        let record = write(&mut self.store(), &subject, by).map_err(invalid)?;
         Ok(vec![record])
     }
 
@@ -181,22 +195,39 @@ pub(in crate::host) struct Opened {
     pub(in crate::host) until_unix_ms: u64,
 }
 
-/// Admits a change that is only the person's to make, unless the daemon is
-/// about to exit.
-pub(super) fn admit_person<'a>(
+/// Admits a change of the person or of an agent with Full approvals, who is
+/// returned to be recorded, unless the daemon is about to exit.
+pub(super) fn admit_reviewer<'a>(
     host: &'a SharedHost,
     authority: &Authority,
     refusal: &'static str,
-) -> Result<control_gate::Shared<'a>, ProtocolError> {
+) -> Result<(control_gate::Shared<'a>, Option<Reviewer>), ProtocolError> {
+    let (admitted, actor) = admit(host, authority)?;
+    actor
+        .require_reviewer()
+        .map_err(|_| permission_denied(refusal))?;
+    Ok((admitted, actor.agent()))
+}
+
+/// Names the agent `by`, if one did, in the daemon's log, for what no record
+/// says who did.
+pub(super) fn attribute(by: Option<Reviewer>, request: &str) {
+    if let Some(agent) = by {
+        terminals::attribute(agent.lineage, request, None);
+    }
+}
+
+fn admit<'a>(
+    host: &'a SharedHost,
+    authority: &Authority,
+) -> Result<(control_gate::Shared<'a>, Actor), ProtocolError> {
     let admitted = host
         .control_gate()
         .shared_or_exit()
         .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
     client::ensure_control_open(host)?;
-    actor(host, authority)?
-        .require_user()
-        .map_err(|_| permission_denied(refusal))?;
-    Ok(admitted)
+    let actor = actor(host, authority)?;
+    Ok((admitted, actor))
 }
 
 pub(super) fn subject(item: &ItemRef) -> Result<Subject, String> {
@@ -251,6 +282,7 @@ fn new_comment(
         revision: 0,
         place: place.map(check_place).transpose()?,
         head,
+        by: None,
         pull_request: None,
         given: None,
     })

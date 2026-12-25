@@ -77,7 +77,7 @@ mod steward {
         fn mark(&mut self, branches: &[&str], mode: Mode) {
             let items: Vec<_> = branches.iter().map(|branch| self.item(branch)).collect();
             self.registry
-                .mark_for_steward(&items, mode, self.now)
+                .mark_for_steward(&items, mode, None, self.now)
                 .unwrap();
         }
 
@@ -409,9 +409,10 @@ mod steward {
         assert!(refused.is_err());
         assert!(queue.registry.move_in_steward_queue(b, Some(a)).is_err());
         assert!(queue.registry.remove_from_steward_queue(&[a]).is_err());
-        let again = queue
-            .registry
-            .mark_for_steward(&[queue.item("a")], Mode::Merge, queue.now);
+        let again =
+            queue
+                .registry
+                .mark_for_steward(&[queue.item("a")], Mode::Merge, None, queue.now);
         assert!(again.is_err());
         assert_eq!(queue.entry("a").mode, Mode::Soft);
         queue.registry.remove_from_steward_queue(&[b, a]).unwrap();
@@ -425,6 +426,50 @@ mod steward {
         assert_eq!(queue.waiting(), ["c", "a"]);
         assert_eq!(queue.registry.steward_queue().unwrap().entries.len(), 2);
         assert_ne!(id(&queue, "a"), a);
+    }
+
+    #[test]
+    fn an_item_says_which_agent_queued_it_until_someone_changes_its_mode() {
+        let mut queue = Queue::new(1);
+        let agent = crate::model::TerminalId::new();
+        let mark = |queue: &mut Queue, mode, by| {
+            let items = [queue.item("a")];
+            queue
+                .registry
+                .mark_for_steward(&items, mode, by, queue.now)
+                .unwrap();
+            let kept: String = queue
+                .registry
+                .db
+                .query_row("SELECT item FROM automation_steward_queue", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            // What a daemon that knows of no agents reads.
+            assert_eq!(
+                serde_json::from_str::<ItemRef>(&kept).unwrap(),
+                queue.item("a")
+            );
+            assert_eq!(
+                kept.contains("queued_by"),
+                queue.entry("a").queued_by.is_some()
+            );
+            queue.entry("a").queued_by
+        };
+        assert_eq!(mark(&mut queue, Mode::Soft, Some(agent)), Some(agent));
+        assert_eq!(mark(&mut queue, Mode::Soft, None), Some(agent));
+        assert_eq!(mark(&mut queue, Mode::Merge, None), None);
+        assert_eq!(mark(&mut queue, Mode::Merge, Some(agent)), None);
+        assert_eq!(mark(&mut queue, Mode::Soft, Some(agent)), Some(agent));
+
+        // Its run is the automation's, whoever queued it.
+        let id = queue.entry("a").id;
+        let claimed = queue.take();
+        assert!(claimed.accepted.is_some());
+        let entry = queue.entry("a");
+        assert_eq!((entry.id, entry.state), (id, State::Running));
+        assert_eq!(entry.automation.unwrap().id, queue.automation.id);
+        assert_eq!(entry.queued_by, Some(agent));
     }
 
     #[test]

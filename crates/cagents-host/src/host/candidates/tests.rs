@@ -1,3 +1,5 @@
+mod full_agents;
+
 use super::*;
 use crate::{
     candidates::{
@@ -238,7 +240,7 @@ fn list_filters_before_paging_through_closed_history() {
     assert_eq!(page.earlier, None);
 }
 
-const USER: ClientId = 1;
+pub(in crate::host) const USER: ClientId = 1;
 const AGENT: ClientId = 2;
 
 pub(in crate::host) fn fixture() -> (tempfile::TempDir, SharedHost, PathBuf, PathBuf) {
@@ -523,7 +525,10 @@ fn candidate_list_counts_the_latest_diff_and_backfills_archived_rows() {
     // A v1 store already had the observed object IDs, but no count yet.
     let database = rusqlite::Connection::open(temp.path().join("candidates.sqlite3")).unwrap();
     database
-        .execute_batch("DROP TABLE candidate_diff_stats; DROP TABLE candidate_author_identity;")
+        .execute_batch(
+            "DROP TABLE candidate_diff_stats; DROP TABLE candidate_author_identity;
+             DROP TABLE candidate_feedback_agents;",
+        )
         .unwrap();
     let migrated = Handle::at(&temp.path().join("candidates.sqlite3")).unwrap();
     host.services().set_candidates(Some(migrated.clone()));
@@ -758,6 +763,7 @@ fn own_feedback_leaves_a_candidate_as_seen_as_it_was() {
                     destination: FeedbackDestination::Author,
                     delivery: FeedbackDelivery::Pending,
                 },
+                None,
             )
             .unwrap();
         assert_eq!(seen(), begun, "{delivery:?}");
@@ -970,7 +976,7 @@ fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
         account: None,
     };
     let feedback = Feedback::Comment("Please preserve ordering.".into());
-    let begin = |destination| {
+    let begin = |destination, by| {
         let handle = host.services().candidates().unwrap();
         let feedback_id = Uuid::new_v4();
         handle
@@ -984,22 +990,42 @@ fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
                     destination,
                     delivery: FeedbackDelivery::Pending,
                 },
+                by,
             )
             .unwrap();
         feedback_id
     };
-    let posted = begin(FeedbackDestination::Author);
+    let posted = begin(FeedbackDestination::Author, None);
     let message = MessageId::from_uuid(posted);
-    let interrupted = begin(FeedbackDestination::Author);
-    let conflicting = begin(FeedbackDestination::Author);
-    let started = begin(new_session.clone());
-    let unstarted = begin(new_session);
+    let interrupted = begin(FeedbackDestination::Author, None);
+    let conflicting = begin(FeedbackDestination::Author, None);
+    let started = begin(new_session.clone(), None);
+    let unstarted = begin(new_session, None);
+    let reviewing = TerminalId::new();
+    let reviewer = Some(Reviewer {
+        lineage: Lineage(reviewing),
+        session: reviewing,
+    });
+    let reviewed = begin(FeedbackDestination::Author, reviewer);
+    let unreviewed = begin(FeedbackDestination::Author, reviewer);
 
     let text = feedback_text(&candidate, &feedback).unwrap();
-    agent_execution::candidates::deliver_author(&host, &author, posted, text.clone()).unwrap();
+    agent_execution::candidates::deliver_author(&host, &author, None, posted, text.clone())
+        .unwrap();
+    // One posted for an agent is known by it, and by nobody else.
+    for by in [reviewer, None] {
+        let delivery =
+            agent_execution::candidates::deliver_author(&host, &author, by, reviewed, text.clone())
+                .unwrap();
+        assert_eq!(
+            matches!(delivery, FeedbackDelivery::Sent { .. }),
+            by.is_some()
+        );
+    }
     agent_execution::candidates::deliver_author(
         &host,
         &author,
+        None,
         conflicting,
         "An unrelated message using that ID".into(),
     )
@@ -1068,6 +1094,19 @@ fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
             session: None,
         }
     );
+    let from_the_agent: Vec<_> = repaired
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Comment { session, text } => {
+                assert_eq!(*session, Some(reviewing));
+                Some(text.contains("didn't arrive"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(from_the_agent, [false, true]);
+    assert!(!deliveries.contains_key(&reviewed) && !deliveries.contains_key(&unreviewed));
     for missing in [interrupted, unstarted] {
         assert!(matches!(deliveries[&missing], FeedbackDelivery::Failed(_)));
     }
@@ -1458,13 +1497,18 @@ fn candidate_writes_decline_readmission_once_exit_is_reserved() {
     });
 }
 
-/// A shell the daemon hosts, and the authority processes in it have.
+/// [`shell_in`] a daemon that keeps its registry at `registry`.
 pub(super) fn hosted_shell(
     host: &SharedHost,
     directory: &Path,
     registry: &Path,
 ) -> (TerminalId, Authority) {
     install_execution_registry(host, registry);
+    shell_in(host, directory)
+}
+
+/// A shell the daemon hosts, and the authority processes in it have.
+pub(in crate::host) fn shell_in(host: &SharedHost, directory: &Path) -> (TerminalId, Authority) {
     let id = TerminalId::new();
     let shell = crate::model::LaunchRecipe {
         program: "/bin/sh".into(),
@@ -1504,7 +1548,35 @@ pub(super) fn hosted_shell(
     (id, authority)
 }
 
-pub(super) fn close_shell(host: &SharedHost, terminal_id: TerminalId) {
+/// The authority of the shell `terminal` as an agent CLI running there
+/// presents it, which asks for nothing where its approvals are `full`.
+pub(in crate::host) fn as_agent(
+    authority: &Authority,
+    terminal: TerminalId,
+    full: bool,
+) -> Authority {
+    let launch = crate::model::LaunchRecipe {
+        program: "codex".into(),
+        arguments: if full {
+            vec!["--dangerously-bypass-approvals-and-sandbox".into()]
+        } else {
+            vec![]
+        },
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let mut authority = authority.clone();
+    authority.presented_by(Arc::new(crate::agent_execution::Presenter {
+        terminal,
+        agents: vec![crate::agent_execution::PresentedAgent::launch(launch)],
+        root_is_agent: false,
+        person: false,
+    }));
+    authority
+}
+
+pub(in crate::host) fn close_shell(host: &SharedHost, terminal_id: TerminalId) {
     let _ = client::process_request(host, USER, ClientRequest::ShutdownTerminal { terminal_id });
 }
 
