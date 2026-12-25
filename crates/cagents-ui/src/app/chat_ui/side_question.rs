@@ -716,24 +716,27 @@ impl Runtime {
             } else {
                 Icon::ChevronRight
             };
-            column.push(crate::interaction::a11y_target(
-                widget::button::custom(
-                    widget::row::with_children(vec![
-                        crate::ui_controls::passive_icon(chevron, design::COMPACT_ICON_SIZE),
-                        design::caption(toggle_label.clone()).into(),
-                    ])
-                    .spacing(step::GAP_XS)
-                    .align_y(Alignment::Center),
-                )
-                .name(toggle_label)
-                .description(if thread.show_earlier {
-                    "Hide earlier side questions"
-                } else {
-                    "Show earlier side questions"
-                })
-                .class(crate::ui_controls::control_style(false, None))
-                .padding([2, 4])
-                .on_press(action(Action::ToggleSideQuestionHistory(target))),
+            column.push(crate::interaction::expanded(
+                crate::interaction::a11y_target(
+                    widget::button::custom(
+                        widget::row::with_children(vec![
+                            crate::ui_controls::passive_icon(chevron, design::COMPACT_ICON_SIZE),
+                            design::caption(toggle_label.clone()).into(),
+                        ])
+                        .spacing(step::GAP_XS)
+                        .align_y(Alignment::Center),
+                    )
+                    .name(toggle_label)
+                    .description(if thread.show_earlier {
+                        "Hide earlier side questions"
+                    } else {
+                        "Show earlier side questions"
+                    })
+                    .class(crate::ui_controls::control_style(false, None))
+                    .padding([2, 4])
+                    .on_press(action(Action::ToggleSideQuestionHistory(target))),
+                ),
+                thread.show_earlier,
             ));
             if thread.show_earlier {
                 let mut rows: Vec<Element<'_, Message>> = Vec::new();
@@ -960,7 +963,7 @@ mod tests {
     fn a_refused_question_says_why_in_the_card() {
         let (mut thread, request) = Thread::ask(None, "question".into());
         thread.fail(Some("an older question"), "not this one");
-        assert!(matches!(thread.current.state, State::Asking));
+        assert!(matches!(thread.current.state, State::Asking { .. }));
         thread.fail(
             Some(&request.id),
             "Claude Code couldn't answer (Overloaded).",
@@ -1101,7 +1104,7 @@ mod tests {
         }
         let thread = chat_runtime(&app, card).side_question.as_ref().unwrap();
         assert_eq!(thread.current.question, "first?");
-        assert!(matches!(thread.current.state, State::Asking));
+        assert!(matches!(thread.current.state, State::Asking { .. }));
     }
 
     /// A question whose sending was never acknowledged may still have
@@ -1436,6 +1439,17 @@ mod tests {
             fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
                 self.0.push(text.to_owned());
             }
+            fn custom(
+                &mut self,
+                _: Option<&widget::Id>,
+                _: iced::Rectangle,
+                state: &mut dyn std::any::Any,
+            ) {
+                if let Some(selectable) = state.downcast_ref::<crate::text_selection::Selectable>()
+                {
+                    self.0.push(selectable.plain().to_owned());
+                }
+            }
         }
 
         // Collapsed by default: toggle says "1 earlier exchange", earlier Q/A hidden.
@@ -1552,12 +1566,15 @@ mod tests {
         // Unrelated composer attachments do not block card retry, and the
         // composer draft stays untouched while the untouched give_back entry
         // is withdrawn.
-        app.chat_runtime_mut(target)
-            .unwrap()
-            .attachments
-            .push(crate::chat::Attachment::from_path(
-                std::path::PathBuf::from("/tmp/example.txt"),
-            ));
+        {
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            Arc::make_mut(&mut runtime.snapshot)
+                .capabilities
+                .side_questions = true;
+            runtime
+                .attachments
+                .push(crate::chat::Attachment::file("/tmp/example.txt"));
+        }
         drop(app.retry_side_question(target));
         let runtime = app.chat_runtime(target).unwrap();
         assert_eq!(runtime.composer.text(), "unfinished reply");
@@ -1651,8 +1668,8 @@ mod tests {
         let mut tree = Tree::new(card.as_widget());
         let node = card.as_widget_mut().layout(&mut tree, &renderer, &limits);
 
-        // Locate the rendered answer paragraph bounds via Operate::text.
-        #[derive(Default)]
+        // Locate the rendered answer paragraph bounds via Operate::custom
+        // (text_selection::Rich reports its Selectable state there).
         struct FindText {
             needle: &'static str,
             found: Option<Rectangle>,
@@ -1667,6 +1684,20 @@ mod tests {
             }
             fn text(&mut self, _: Option<&widget::Id>, bounds: Rectangle, text: &str) {
                 if text.contains(self.needle) && self.found.is_none() {
+                    self.found = Some(bounds);
+                }
+            }
+            fn custom(
+                &mut self,
+                _: Option<&widget::Id>,
+                bounds: Rectangle,
+                state: &mut dyn std::any::Any,
+            ) {
+                if self.found.is_none()
+                    && state
+                        .downcast_ref::<crate::text_selection::Selectable>()
+                        .is_some_and(|selectable| selectable.plain().contains(self.needle))
+                {
                     self.found = Some(bounds);
                 }
             }
@@ -1714,7 +1745,7 @@ mod tests {
                 modified_key: Key::Character("c".into()),
                 physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
                 location: Location::Standard,
-                modifiers: Modifiers::CTRL,
+                modifiers: Modifiers::COMMAND,
                 text: None,
                 repeat: false,
             }),
