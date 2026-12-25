@@ -580,16 +580,22 @@ fn a_switch_asks_about_lost_changes_before_it_connects() {
     drop(app.update(Message::Device(Action::SwitchAnyway)));
     assert!(app.device_ui.asked_switch.is_none());
     assert_eq!(app.device_ui.switching.as_deref(), Some("fixture-device"));
+    // A change made since asks for itself.
+    rename(&mut app, "Later");
+    let lost = app.changes_lost_by_switch().unwrap();
+    assert!(
+        lost.contains("“Later”") && !lost.contains("“Lexer”"),
+        "{lost}"
+    );
     fail(&mut app, true);
 
-    // A change made since asks for itself. Sent meanwhile, it leaves only the
-    // switch to go on with.
-    rename(&mut app, "Later");
+    // The answer was for the switch that failed: the next one asks about both.
+    // Sent meanwhile, they leave only the switch to go on with.
     drop(app.update(Message::Device(Action::Device(0))));
     assert!(!app.device_ui.busy());
     let lost = app.changes_lost_by_switch().unwrap();
     assert!(
-        lost.contains("“Later”") && !lost.contains("“Lexer”"),
+        lost.contains("“Later”") && lost.contains("“Lexer”"),
         "{lost}"
     );
     while requests.try_recv_request().is_ok() {}
@@ -6718,6 +6724,51 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
         stand_in(&app, second).as_deref(),
         Some("failed: Project directory is unavailable")
     );
+}
+
+/// What was said about a lost project before the window noticed the outage
+/// is taken back from the notices, where an earlier update filed it: the
+/// banner and the row say it now. Any other notice stands.
+#[test]
+fn the_outage_banner_withdraws_lost_projects_filed_notices() {
+    let (mut app, ids) = device_projects(&["website", "notes", "broken"]);
+    let [website, notes, broken] = ids[..] else {
+        unreachable!()
+    };
+    app.sidebar_model.device = Some("studio".into());
+    let failures = [
+        (
+            broken,
+            ReadFailure::Failed("Project directory is unavailable".into()),
+        ),
+        (website, disconnected("reset")),
+        (notes, disconnected("reset")),
+    ];
+    for (project_id, failure) in failures {
+        app.repository_load.generations.insert(project_id, 1);
+        drop(app.update(Message::DeviceProjectLoaded {
+            project_id,
+            generation: 1,
+            result: Err(failure),
+        }));
+    }
+    let filed = |app: &Cagents| {
+        (
+            [website, notes].map(|project| app.notices.has(NoticeKey::ProjectLost(project))),
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message == "Project directory is unavailable"),
+        )
+    };
+    assert_eq!(filed(&app), ([true, true], true));
+
+    drop(app.update(Message::DaemonHealth(
+        crate::daemon_health::State::Unreachable {
+            since: std::time::SystemTime::now(),
+        },
+    )));
+    assert_eq!(filed(&app), ([false, false], true));
+    assert!(app.status.is_none(), "{:?}", app.status);
 }
 
 /// Another project answering means the device is back, so a lost one is

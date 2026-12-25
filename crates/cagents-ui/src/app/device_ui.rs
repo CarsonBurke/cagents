@@ -282,11 +282,6 @@ impl State {
     }
 }
 
-/// The notice a project's read raises when it loses the connection.
-fn lost_read_notice(project: &str, reason: &str) -> String {
-    format!("Couldn’t read project {project}: {reason}")
-}
-
 /// The first wait before a project that lost the connection is read again;
 /// each later wait is twice as long.
 const LOST_PROBE_FIRST: Duration = Duration::from_secs(2);
@@ -1046,19 +1041,17 @@ impl Cagents {
         if !self.sidebar_model.projects.iter().any(newly) {
             return;
         }
+        let mut waiting = Vec::new();
         for project in self.sidebar_model.projects.iter_mut() {
             if newly(project) {
-                // A notice the read raised before the banner came says what
-                // the banner and the row now say.
-                if let Some(reason) = &project.unreachable
-                    && self.status.as_ref().is_some_and(|notice| {
-                        notice.message == lost_read_notice(&project.name, reason)
-                    })
-                {
-                    self.status = None;
-                }
                 project.awaiting = Some(device.clone());
+                waiting.push(project.id);
             }
+        }
+        // A notice the read raised before the banner came says what the
+        // banner and the row now say.
+        for project in waiting {
+            self.resolve_notice(NoticeKey::ProjectLost(project));
         }
     }
 
@@ -1138,9 +1131,10 @@ impl Cagents {
                         ((newly && !out_of_reach) || project.reloading).then(|| {
                             TransientNotice::warning(
                                 Raised::Background,
-                                lost_read_notice(&project.name, &reason),
+                                format!("Couldn’t read project {}: {reason}", project.name),
                             )
                             .with_details(detail.clone())
+                            .with_key(NoticeKey::ProjectLost(project_id))
                         })
                     }
                     ReadFailure::Failed(_) => {
@@ -2186,6 +2180,7 @@ impl Cagents {
             }
             Action::KeepBothWindows => {
                 self.device_ui.ready_switch = None;
+                self.keep_unsent_changes(LeavingBy::SwitchDevice);
                 return Task::none();
             }
             Action::SwitchDestinationChecked {
@@ -2211,6 +2206,7 @@ impl Cagents {
                         return self.commit_application_exit(opened.placement());
                     }
                     Ok(false) => {
+                        self.keep_unsent_changes(LeavingBy::SwitchDevice);
                         self.status = Some(TransientNotice::warning(
                             Raised::Asked,
                             format!(
@@ -2335,6 +2331,9 @@ impl Cagents {
                 self.device_ui.switching = None;
                 if result.is_ok() {
                     self.device_window_opened(&device);
+                }
+                if replace && !matches!(result, Ok(Some(_))) {
+                    self.keep_unsent_changes(LeavingBy::SwitchDevice);
                 }
                 match result {
                     Ok(Some(opened)) => {

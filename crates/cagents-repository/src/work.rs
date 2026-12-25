@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 mod sentence;
 
-pub use sentence::first_sentence;
+pub use sentence::opening;
 
 /// How recent a local change must be for its card to count as active.
 pub const ACTIVE_WINDOW_MS: u64 = 3 * 60 * 60 * 1000;
@@ -541,7 +541,7 @@ pub struct Item<S> {
         skip_serializing_if = "crate::peer_encoding::before_work_descriptions"
     )]
     pub subject: Option<String>,
-    /// What the change does, in the first sentence written about it: in its
+    /// What the change does, in the first words written about it: in its
     /// pull request's description, else in its first commit's message.
     /// `None` where neither has a sentence.
     #[serde(

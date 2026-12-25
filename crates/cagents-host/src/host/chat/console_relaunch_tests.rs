@@ -62,6 +62,26 @@ fn console_replacement_recovers_pair_ack_before_registry_commit() {
     run_case(Some("pair"), false, WayOut::Restart);
 }
 
+/// The daemon that finishes a replacement can be of another version than the
+/// one that began it, and starts its own CLI.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn another_version_finishes_a_console_replacement_that_started_nothing() {
+    run_case(Some("unpair"), false, WayOut::OtherVersion);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn another_version_replaces_the_console_a_replacement_started() {
+    run_case(Some("spawn"), false, WayOut::OtherVersion);
+}
+
 /// Opening its pane is how a person brings a held agent back without
 /// restarting anything.
 #[test]
@@ -264,6 +284,33 @@ fn closing_a_held_agent_accepts_a_helper_and_console_that_were_killed() {
     );
 }
 
+/// The daemon that starts next finds no worker and no receipt for a console
+/// that was killed, only a helper whose provider still works.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_console_killed_before_the_daemon_changed_is_replaced() {
+    run_case(None, false, WayOut::ReplaceKilled);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_accepts_a_console_killed_before_the_daemon_changed() {
+    run_case(
+        Some("close"),
+        false,
+        WayOut::Close {
+            helper_died: false,
+            console: Console::KilledEarlier,
+        },
+    );
+}
+
 /// Everything of the agent was killed with the daemon and the computer stayed
 /// on, so nothing but the process table says that its console ended.
 #[test]
@@ -429,6 +476,8 @@ fn prompt_after_failures(surface: Surface) {
 #[derive(Clone, Copy, PartialEq)]
 enum WayOut {
     Restart,
+    /// As above, once another version of cagents is installed.
+    OtherVersion,
     Reopen,
     /// From a window on another device, which asks this one to recover it.
     ReopenLinked,
@@ -438,6 +487,8 @@ enum WayOut {
     },
     /// From its pane rather than by its ID.
     ClosePane,
+    /// Nothing stops it from reconnecting, though its console was killed.
+    ReplaceKilled,
     /// Its provider was killed with the daemon, and its run goes on by itself.
     GoOn(Left),
 }
@@ -459,6 +510,8 @@ enum Console {
     Killed,
     /// No worker in this daemon.
     Unattached,
+    /// No worker either, as it was killed before this daemon started.
+    KilledEarlier,
 }
 
 /// Only the agent whose console failed waits: the daemon is Ready, its
@@ -940,7 +993,7 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
     if crate::retained_fixture::run_isolated() {
         return;
     }
-    let matched_cli_path = if rollback {
+    let mut matched_cli_path = if rollback {
         "old/cagents"
     } else {
         "new/cagents"
@@ -1225,6 +1278,19 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
         );
         return;
     }
+    if matches!(
+        way_out,
+        WayOut::ReplaceKilled
+            | WayOut::Close {
+                console: Console::KilledEarlier,
+                ..
+            }
+    ) {
+        for process in [&pair.holder, &pair.root] {
+            super::retained_resolution_tests::stop_fixture_process(process);
+            wait(|| !process.is_current(), "the killed console stayed alive");
+        }
+    }
     drop(connection);
     wait(
         || !pair.root.is_current(),
@@ -1431,7 +1497,8 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
         drop((notifications, successor, lease));
         return;
     }
-    if crash.is_some() && way_out == WayOut::Restart {
+    let restarts = matches!(way_out, WayOut::Restart | WayOut::OtherVersion);
+    if crash.is_some() && restarts {
         let previous_view = successor
             .lock()
             .unwrap()
@@ -1455,6 +1522,21 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
                 || !view.root.is_current(),
                 "the pending console did not stop when its startup owner left",
             );
+        }
+        if way_out == WayOut::OtherVersion {
+            matched_cli_path = "old/cagents";
+            // SAFETY: this test has its process to itself, and no daemon of it
+            // runs just now.
+            unsafe { std::env::set_var("CAGENTS_TEST_CONSOLE_CLI", root.join(matched_cli_path)) };
+            // The version that began it knew no such option.
+            let changed = rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "UPDATE console_relaunches SET record=json_remove(record,'$.options.minimum_contrast') WHERE json_type(record,'$.options.minimum_contrast') IS NOT NULL",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
         }
         current = proof("third");
         lease = Some(crate::daemon::HostLease::acquire(&paths, &current).unwrap());
@@ -1602,7 +1684,7 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
         matches!(&saved.kind, CardKind::Terminal(view) if view.id == id && view.launch.program == matched_cli.display().to_string())
     );
     assert!(!registry.lock().unwrap().has_console_relaunch(id).unwrap());
-    let expected_views = if matches!(crash, Some("spawn" | "pair")) && way_out == WayOut::Restart {
+    let expected_views = if matches!(crash, Some("spawn" | "pair")) && restarts {
         2
     } else {
         1

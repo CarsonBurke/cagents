@@ -11,7 +11,11 @@ use crate::{
 #[cfg(not(feature = "std"))]
 use alloc::{format, vec, vec::Vec};
 
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeSet, VecDeque},
+    sync::Arc,
+};
 use core::cmp::{max, min};
 use core::fmt;
 use core::iter::Peekable;
@@ -45,6 +49,12 @@ pub enum Shaping {
 }
 
 impl Shaping {
+    /// The shaping for text the advanced one cannot take.
+    #[cfg(feature = "swash")]
+    pub(crate) const PLAIN: Self = Self::Basic;
+    #[cfg(not(feature = "swash"))]
+    pub(crate) const PLAIN: Self = Self::Advanced;
+
     fn run(
         self,
         glyphs: &mut Vec<ShapeGlyph>,
@@ -279,6 +289,71 @@ fn shape_fallback(
     missing
 }
 
+/// Replaces the glyphs of `missing` clusters that a fallback font does have.
+///
+/// cagents: both glyph lists run through the line in the same direction, so one
+/// pass over each does. Searching and splicing for every cluster took time
+/// quadratic in the length of a word, for each installed font.
+fn take_fallback_glyphs(
+    glyphs: &mut Vec<ShapeGlyph>,
+    glyph_start: usize,
+    missing: &mut BTreeSet<usize>,
+    fb_glyphs: Vec<ShapeGlyph>,
+    fb_missing: &BTreeSet<usize>,
+    rtl: bool,
+) {
+    let found = |glyph: &ShapeGlyph, missing: &BTreeSet<usize>| {
+        missing.contains(&glyph.start) && !fb_missing.contains(&glyph.start)
+    };
+    if !fb_glyphs.iter().any(|glyph| found(glyph, missing)) {
+        return;
+    }
+
+    let mut prior = glyphs.split_off(glyph_start).into_iter().peekable();
+    // Clusters with no glyph of their own to replace go last.
+    let mut unplaced = Vec::new();
+    let mut fb_glyphs = fb_glyphs.into_iter().peekable();
+    while let Some(first) = fb_glyphs.next() {
+        if !found(&first, missing) {
+            continue;
+        }
+        let (start, end) = (first.start, first.end);
+        let within = |glyph: &ShapeGlyph| glyph.start >= start && glyph.end <= end;
+
+        missing.remove(&start);
+        let also: Vec<usize> = missing.range(start..end.max(start)).copied().collect();
+        for also in also {
+            missing.remove(&also);
+        }
+
+        // Keep the glyphs before the cluster
+        while let Some(glyph) = prior.next_if(|glyph| {
+            !within(glyph)
+                && if rtl {
+                    glyph.end > start
+                } else {
+                    glyph.start < end
+                }
+        }) {
+            glyphs.push(glyph);
+        }
+
+        let replaces = prior.peek().is_some_and(within);
+        while prior.next_if(within).is_some() {}
+        let target = if replaces {
+            &mut *glyphs
+        } else {
+            &mut unplaced
+        };
+        target.push(first);
+        while let Some(glyph) = fb_glyphs.next_if(within) {
+            target.push(glyph);
+        }
+    }
+    glyphs.extend(prior);
+    glyphs.append(&mut unplaced);
+}
+
 fn shape_run(
     glyphs: &mut Vec<ShapeGlyph>,
     font_system: &mut FontSystem,
@@ -328,14 +403,15 @@ fn shape_run(
     let font = font_iter.next().expect("no default font found");
 
     let glyph_start = glyphs.len();
-    let mut missing = {
+    let mut missing: BTreeSet<usize> = {
         let scratch = font_iter.shape_caches();
         shape_fallback(
             scratch, glyphs, &font, line, attrs_list, start_run, end_run, span_rtl,
         )
+        .into_iter()
+        .collect()
     };
 
-    //TODO: improve performance!
     while !missing.is_empty() {
         let Some(font) = font_iter.next() else {
             break;
@@ -357,59 +433,14 @@ fn shape_run(
             end_run,
             span_rtl,
         );
-
-        // Insert all matching glyphs
-        let mut fb_i = 0;
-        while fb_i < fb_glyphs.len() {
-            let start = fb_glyphs[fb_i].start;
-            let end = fb_glyphs[fb_i].end;
-
-            // Skip clusters that are not missing, or where the fallback font is missing
-            if !missing.contains(&start) || fb_missing.contains(&start) {
-                fb_i += 1;
-                continue;
-            }
-
-            let mut missing_i = 0;
-            while missing_i < missing.len() {
-                if missing[missing_i] >= start && missing[missing_i] < end {
-                    // println!("No longer missing {}", missing[missing_i]);
-                    missing.remove(missing_i);
-                } else {
-                    missing_i += 1;
-                }
-            }
-
-            // Find prior glyphs
-            let mut i = glyph_start;
-            while i < glyphs.len() {
-                if glyphs[i].start >= start && glyphs[i].end <= end {
-                    break;
-                }
-                i += 1;
-            }
-
-            // Remove prior glyphs
-            while i < glyphs.len() {
-                if glyphs[i].start >= start && glyphs[i].end <= end {
-                    let _glyph = glyphs.remove(i);
-                    // log::trace!("Removed {},{} from {}", _glyph.start, _glyph.end, i);
-                } else {
-                    break;
-                }
-            }
-
-            while fb_i < fb_glyphs.len() {
-                if fb_glyphs[fb_i].start >= start && fb_glyphs[fb_i].end <= end {
-                    let fb_glyph = fb_glyphs.remove(fb_i);
-                    // log::trace!("Insert {},{} from font {} at {}", fb_glyph.start, fb_glyph.end, font_i, i);
-                    glyphs.insert(i, fb_glyph);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-        }
+        take_fallback_glyphs(
+            glyphs,
+            glyph_start,
+            &mut missing,
+            fb_glyphs,
+            &fb_missing.into_iter().collect(),
+            span_rtl,
+        );
     }
 
     // Debug missing font fallbacks

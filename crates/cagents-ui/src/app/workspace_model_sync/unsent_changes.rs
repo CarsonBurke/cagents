@@ -142,11 +142,14 @@ impl UnsentChanges {
         self.0.push(change);
     }
 
+    /// Those still held, oldest first.
+    fn held(&self) -> impl Iterator<Item = Arc<UnsentChange>> + '_ {
+        self.0.iter().filter_map(Weak::upgrade)
+    }
+
     /// Those the person hasn't given up by `leaving`, oldest first.
     fn lost_by(&self, leaving: LeavingBy) -> impl Iterator<Item = Arc<UnsentChange>> + '_ {
-        self.0
-            .iter()
-            .filter_map(Weak::upgrade)
+        self.held()
             .filter(move |change| change.given_up.load(Ordering::Relaxed) & leaving.mark() == 0)
     }
 }
@@ -253,6 +256,16 @@ impl Cagents {
     pub(in crate::app) fn give_up_unsent_changes(&self, leaving: LeavingBy) {
         for change in self.workspace_model_tx.unsent.lost_by(leaving) {
             change.given_up.fetch_or(leaving.mark(), Ordering::Relaxed);
+        }
+    }
+
+    /// The window stays after all, so the next time the person is `leaving`
+    /// asks about these again.
+    pub(in crate::app) fn keep_unsent_changes(&self, leaving: LeavingBy) {
+        for change in self.workspace_model_tx.unsent.held() {
+            change
+                .given_up
+                .fetch_and(!leaving.mark(), Ordering::Relaxed);
         }
     }
 }
