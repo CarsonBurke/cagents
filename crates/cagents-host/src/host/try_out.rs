@@ -3,8 +3,8 @@
 //! `cagentsd --try-out DIR` answers it before an update is offered. It copies
 //! the [databases](stores) into `DIR/data`, opens the copies as a start would,
 //! which brings them to this version's layout, and reads what a start and the
-//! first windows read. The service that uses the originals goes on; they are
-//! only read.
+//! first windows read. It also saves a copy of the [accounts]. The service that
+//! uses the originals goes on; they are only read.
 //!
 //! An update can also be taken back without losing what was saved since, and
 //! only this computer's own data proves that. So the installed version is then
@@ -36,6 +36,7 @@ use std::{
     time::Duration,
 };
 
+use cagents_conversation_history::usage::store as usage;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension,
     backup::{Backup, StepResult},
@@ -44,6 +45,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempDir};
 use uuid::Uuid;
 
+mod accounts;
 mod start;
 
 use super::{
@@ -54,7 +56,7 @@ use crate::{
     damaged_database,
     digest::sha256_hex,
     model::{CardId, CardKind, CardState, ChannelId, Existence, ProjectKind, WorkspaceState},
-    persistence::{SnapshotBase, StateStore, StoreError, WorkspaceCommit},
+    persistence::{Carried, SnapshotBase, StateStore, StoreError, WorkspaceCommit},
     secure_file,
     workspace_model::ModelEdit,
 };
@@ -393,20 +395,25 @@ impl Store {
 /// Tries this version on copies of this installation's databases in `directory`,
 /// which is empty.
 pub fn try_out(directory: &Path) -> Outcome {
-    try_with(directory, try_out_in)
+    try_with(directory, try_out_in, accounts::try_out)
 }
 
 /// Tries this version on the copies in `directory` as another version left
 /// them.
 pub fn try_back(directory: &Path) -> Outcome {
-    try_with(directory, try_back_in)
+    try_with(directory, try_back_in, accounts::try_back)
 }
 
-fn try_with(directory: &Path, databases: fn(&Path, &Path) -> Tried) -> Outcome {
+fn try_with(
+    directory: &Path,
+    databases: fn(&Path, &Path) -> Tried,
+    accounts: fn(&Path, &Path) -> Result<(), Refusal>,
+) -> Outcome {
     end_with_whoever_asked();
     let directory = directory.to_owned();
     within(LIMIT, move || {
         let layouts = databases(&data_directory()?, &directory)?;
+        accounts(&config_directory()?, &directory)?;
         let directory = directory.canonicalize().map_err(unreadable)?;
         start::Start::OWN.twice(&directory)?;
         Ok(layouts)
@@ -432,6 +439,12 @@ fn data_directory() -> Result<PathBuf, Refusal> {
     crate::instance::project_dirs()
         .map(|dirs| dirs.data_dir().to_owned())
         .ok_or_else(|| Refusal::passing("The data directory is unavailable."))
+}
+
+fn config_directory() -> Result<PathBuf, Refusal> {
+    crate::instance::project_dirs()
+        .map(|dirs| dirs.config_dir().to_owned())
+        .ok_or_else(|| Refusal::passing("The configuration directory is unavailable."))
 }
 
 /// What `work` finds, unless it takes longer than `limit` or panics.
@@ -679,9 +692,9 @@ fn read_original(
 }
 
 /// The databases that are tried, the projects' own last: it needs one of the
-/// others beside it. Those of what agents used, of the pull requests chats
-/// named, of the conversations an update stopped, and of the Permission reviewer
-/// from before it was an automation are left out.
+/// others beside it. Those of the pull requests chats named, of the
+/// conversations an update stopped, and of the Permission reviewer from before
+/// it was an automation are left out.
 fn stores(data: &Path) -> io::Result<Vec<Store>> {
     type Try = fn(&Path) -> Result<(), String>;
     fn store(name: impl Into<PathBuf>, holds: &'static str, read: Try, write: Try) -> Store {
@@ -741,9 +754,21 @@ fn stores(data: &Path) -> io::Result<Vec<Store>> {
             crate::chat::runtime::try_deliveries,
             crate::chat::runtime::try_writing_deliveries,
         ),
+        store(
+            "usage.sqlite3",
+            "the count of what agents used",
+            usage::try_out,
+            usage::try_writing,
+        ),
     ];
     for window in crate::instance::window_database_paths_in(data)? {
         if let Ok(name) = window.strip_prefix(data) {
+            stores.push(store(
+                Carried::path_beside(name),
+                "what a window was showing",
+                |path| Carried::try_out(path).map_err(|error| error.to_string()),
+                |path| Carried::try_writing(path).map_err(|error| error.to_string()),
+            ));
             stores.push(store(name, "a saved window", window_layout, change_window));
         }
     }

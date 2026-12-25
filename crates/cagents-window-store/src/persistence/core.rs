@@ -38,10 +38,9 @@ use crate::{
 
 pub use crate::project_sessions::SavedSessionOwner;
 pub use crate::repository::{PendingOperation, PendingOperationStatus};
-#[cfg(feature = "ui")]
 pub use carried::{Carried, CarriedBarrier, CarriedKey, CarriedState};
 #[cfg(feature = "ui")]
-pub(crate) use damaged::{is_damaged, replace_damaged};
+pub(crate) use damaged::replace_damaged;
 pub use project_owners::{add_saved_owners, read_project_session_owners};
 #[cfg(feature = "ui")]
 pub use pull_request_memory::{PullRequestMemoryStore, RememberedList};
@@ -1118,7 +1117,6 @@ impl StateStore {
 
     /// The generation `workspace` is stored at, and what the save that made it
     /// says of [`Carried`].
-    #[cfg(feature = "ui")]
     fn carried_mark(&self, workspace: WorkspaceId) -> Result<(u64, Option<CarriedMark>)> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
@@ -1138,7 +1136,6 @@ impl StateStore {
         Ok((generation, CarriedMark::read(&transaction, &workspace)?))
     }
 
-    #[cfg(feature = "ui")]
     fn set_carried_mark(&self, workspace: WorkspaceId, mark: CarriedMark) -> Result<()> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
@@ -3438,6 +3435,16 @@ const COMPACT_TERMINAL_ARCHIVE: &str = "kind_tag = 'terminal'
         AND json_type(content_json, '$.launch') IS NULL
         AND json_type(content_json, '$.continuity') IS NULL
     ELSE 0 END";
+
+/// Whether SQLite found the file itself damaged, rather than something wrong
+/// with what is stored in it.
+pub(crate) fn is_damaged(error: &StoreError) -> bool {
+    match error {
+        StoreError::Card { error, .. } => is_damaged(error),
+        StoreError::Sqlite(error) => crate::damaged_database::is_damage(error),
+        _ => false,
+    }
+}
 
 fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let mut sidecar = path.as_os_str().to_os_string();
