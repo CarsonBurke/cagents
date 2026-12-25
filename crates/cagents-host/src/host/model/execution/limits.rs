@@ -1032,7 +1032,7 @@ fn stop_not_ruled_out(db: &Connection, run: RunId) -> Result<bool, ExecutionErro
 }
 
 /// Notes that nobody had asked `run` to stop, where that wasn't known.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn nobody_asked_to_stop(db: &Connection, run: RunId) -> Result<(), String> {
     db.execute(
         "UPDATE agent_runs SET stop_asked = 0 WHERE id = ?1 AND stop_asked = ?2",

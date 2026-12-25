@@ -44,7 +44,7 @@ pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
 pub(in crate::host) const UNNAMED_CODEX_TURN: &str = "codex-asked:";
 /// What the key begins with of a run whose Codex turn its conversation can't be
 /// asked for by.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const EARLIER_CODEX_KEY: &str = "codex-request:";
 
 /// How the diagnostic begins of a run that another agent than its owner
@@ -975,7 +975,7 @@ impl Registry {
     /// Has the run under way in `chat` go on, although an update killed the
     /// service its provider ended with, and its agent keep the permission
     /// `mode` it had there.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(in crate::host) fn continue_ended_agent(
         &mut self,
         chat: crate::model::TerminalId,
@@ -1004,7 +1004,7 @@ impl Registry {
     /// the turn that Codex saves too, so the turn is known by when it was asked
     /// for and when that service ended. Its agent keeps the permission `mode` it
     /// had.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(in crate::host) fn follow_codex_that_stayed(
         &mut self,
         chat: crate::model::TerminalId,
@@ -1058,7 +1058,7 @@ impl Registry {
     /// which may have kept the name to itself. Neither its agent nor its pane
     /// can be opened again without it. False where the agent has one, or a
     /// helper that saves it.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(in crate::host) fn name_ended_conversation(
         &mut self,
         ended: &crate::update::EndedName,

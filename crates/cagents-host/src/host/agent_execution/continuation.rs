@@ -6176,7 +6176,7 @@ pub(in crate::host) fn owe_ended_modes(
 
 /// Owes each conversation of a service that an update killed the permission
 /// mode it `had` there. Nothing opened any of them yet.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::host) fn owe_modes_had(
     host: &SharedHost,
     had: &[crate::update::EndedMode],

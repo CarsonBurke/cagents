@@ -2,7 +2,6 @@
 //! that was told to stop stays away.
 
 use crate::{host_fixture::PrivateHostFixture, private_cli_capture::DEFAULT_CLI_ENVIRONMENT};
-#[cfg(target_os = "linux")]
 use cagents::daemon::{RuntimePaths, for_good::kill_for_good};
 use cagents::{
     control::{ControlClient, connect_control_socket},
@@ -211,7 +210,6 @@ impl Service {
     }
 
     /// Ends `daemon` as an update does that doesn't ask it.
-    #[cfg(target_os = "linux")]
     pub fn kill_for_good(&mut self, daemon: u32) {
         let socket = self.socket();
         let paths = RuntimePaths {
@@ -382,7 +380,6 @@ fn a_daemon_that_is_killed_right_after_it_was_asked_to_stop_stays_away() {
     service.assert_nobody_has_its_place();
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn an_update_can_end_a_daemon_that_would_come_back() {
     let mut service = Service::start();
