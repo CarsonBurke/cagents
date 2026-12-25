@@ -4041,6 +4041,112 @@ impl Registry {
         Ok(accepted)
     }
 
+    /// Settles or re-prepares a claimed precheck firing proved never to have
+    /// launched a helper (no lease, or only a discarded legacy synthetic
+    /// unknown-start record).
+    pub(crate) fn recover_unlaunched_automation_precheck(
+        &mut self,
+        firing_id: Uuid,
+        now_ms: u64,
+    ) -> Result<UnlaunchedPrecheck, String> {
+        use crate::automations::SkipReason;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut firing = read_firing(&tx, firing_id)?;
+        if !matches!(
+            firing.state,
+            FiringState::Prechecking | FiringState::Interrupted
+        ) || firing.run.is_some()
+        {
+            return Ok(UnlaunchedPrecheck::Settled);
+        }
+        let mut automation = read_automation(&tx, firing.automation)?;
+        if !automation.holds(firing.id) {
+            return Ok(UnlaunchedPrecheck::Settled);
+        }
+        if firing.state == FiringState::Interrupted {
+            // An already-stuck unlaunched firing comes free without rebooting,
+            // matching reboot cleanup recovery: release ownership and clear the
+            // block while keeping enabled = false and never resurrecting it.
+            automation.release(firing.id);
+            automation.blocked = None;
+            automation.updated_ms = now_ms;
+            write_automation(&tx, &automation)?;
+            automation_audit::record(
+                &tx,
+                &automation,
+                LifecycleCause::PrecheckRecovered,
+                Some(firing.id),
+            )?;
+            automation_notifications::suppress_precheck(&tx, automation.id, firing.id)?;
+            history::record_never_launched_idempotent(&tx, &firing)?;
+            history::prune_with_cache(
+                &tx,
+                &self.validated_schema_cookie,
+                Some(automation.id),
+                now_ms,
+                crate::automations::HISTORY_RETAINED_ROWS,
+            )?;
+            tx.commit().map_err(|error| error.to_string())?;
+            return Ok(UnlaunchedPrecheck::Settled);
+        }
+        if firing.cancel_requested {
+            firing.state = FiringState::Cancelled;
+            firing.finished_ms = Some(now_ms);
+            firing.diagnostic = Some("Precheck cancelled".into());
+            automation.release(firing.id);
+            automation.updated_ms = now_ms;
+            write_firing(&tx, &firing)?;
+            write_automation(&tx, &automation)?;
+            history::record_never_launched_idempotent(&tx, &firing)?;
+            history::prune_with_cache(
+                &tx,
+                &self.validated_schema_cookie,
+                Some(automation.id),
+                now_ms,
+                crate::automations::HISTORY_RETAINED_ROWS,
+            )?;
+            tx.commit().map_err(|error| error.to_string())?;
+            return Ok(UnlaunchedPrecheck::Settled);
+        }
+        if !still_current(&automation, &firing) || automation.blocked.is_some() {
+            firing.state = FiringState::Skipped;
+            firing.skip = Some(SkipReason::DefinitionChanged);
+            firing.finished_ms = Some(now_ms);
+            firing.diagnostic = None;
+            automation.release(firing.id);
+            automation.updated_ms = now_ms;
+            write_firing(&tx, &firing)?;
+            write_automation(&tx, &automation)?;
+            history::record_never_launched_idempotent(&tx, &firing)?;
+            history::compact(&tx, &mut firing)?;
+            history::prune_with_cache(
+                &tx,
+                &self.validated_schema_cookie,
+                Some(automation.id),
+                now_ms,
+                crate::automations::HISTORY_RETAINED_ROWS,
+            )?;
+            tx.commit().map_err(|error| error.to_string())?;
+            return Ok(UnlaunchedPrecheck::Settled);
+        }
+        let definition = read_definition(&tx, firing.automation, firing.revision)?;
+        if definition.precheck.is_none() {
+            return Err("Precheck firing has no precheck command in its definition".into());
+        }
+        let target_identity = read_target_identity(&tx, firing.automation, firing.revision)?;
+        drop(tx);
+        Ok(UnlaunchedPrecheck::Launch(Box::new(Claimed {
+            firing,
+            definition,
+            target_identity,
+            accepted: None,
+            created: true,
+        })))
+    }
+
     /// Whether asking again for a waiting firing's agent slot would change
     /// it: a slot is free, or the firing no longer waits
     /// or is no longer its automation's to start. It reads only, so the
@@ -4167,6 +4273,14 @@ pub(crate) enum SlotRetry {
     Waiting,
     /// The firing ended without a run, or no longer waits.
     Settled,
+}
+
+/// Outcome of recovering a precheck firing proved never to have launched.
+pub(crate) enum UnlaunchedPrecheck {
+    /// Ownership was released (or already settled); nothing to launch.
+    Settled,
+    /// The claim is still current and ready to launch its precheck once.
+    Launch(Box<Claimed>),
 }
 
 /// The account an automation's new agent starts on.
