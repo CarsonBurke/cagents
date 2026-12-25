@@ -7,6 +7,7 @@
 - [Worktrees](#worktrees)
 - [Linear tickets from the CLI](#linear-tickets-from-the-cli)
 - [A chat's work](#a-chats-work)
+- [Candidates](#candidates)
 - [Work board](#work-board)
 - [Preparing a worktree (`.cagents/worktree.toml`)](#preparing-a-worktree-cagentsworktreetoml)
 - [Removing a worktree](#removing-a-worktree)
@@ -52,16 +53,17 @@ are listed there too, if there are any.
 
 - **Projects** on the left lists your folders and repositories. Under a
   repository are its channels and the chats, terminals and other panes open in
-  it; under a folder without Git, only its channels. A repository's worktrees are
-  in the Worktrees pane (`Ctrl+Shift+E`, or `Cmd+Shift+E` on macOS). Opening an
-  already registered repository selects it without duplicating the project or
-  disturbing existing sessions. Selecting a worktree restores its panes;
-  selecting it again does not create another terminal.
+  it; under a folder without Git, only its channels. To list a repository's
+  worktrees there too, right-click it and choose **Show worktrees in every
+  project**. Opening an already registered repository selects it without
+  duplicating the project or disturbing existing sessions. Selecting a worktree
+  restores its panes; selecting it again does not create another terminal.
 - **Open folder** also accepts folders without Git. Click a project's row to
   open it. Once something is listed under it, the row folds and unfolds instead:
   a channel or an open pane for a repository, a channel for a folder without Git.
-  To open the project itself then, use the Worktrees pane: the row with the house
-  for a repository, or **Project folder** for a folder without Git. The Files
+  To open the project itself then, search for it in the command palette: a
+  repository's main checkout is under **Open worktree**, and a folder without Git
+  under **Open project**. The Files
   panel lists children as you expand directories; Git actions appear only for Git
   projects. Folder projects survive restarts. If you later run `git init`,
   remove and reopen the project to enable Git features; existing open folder
@@ -161,9 +163,8 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
 ### Read and order the project list
 
 - Drag a project header to reorder projects; every window on the device, and a device window viewing it, shows the same order, and it survives restarts.
-  Project headers stay visible while scrolling. The Worktrees pane lists the
-  main checkout first, then the newest worktrees. **Order worktrees by** under
-  **Settings → Projects** changes the order in the sidebar, not in that pane.
+  Project headers stay visible while scrolling. **Order worktrees by** under
+  **Settings → Projects** changes the order of the worktrees listed there.
 - Worktree labels prefer the matching pull request title and fall back to a
   readable branch basename; tooltips and search keep the full branch name.
   Rows show matching pull requests and their CI status. See
@@ -232,8 +233,7 @@ last column.
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
 | Move from a chat's message box to the request or question waiting for you; `Escape` leaves a question unanswered | `Shift+Tab` | `Shift+Tab` |
 | Next / previous agent to look at: waiting for you, failed, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
-| Open worktrees | `Ctrl+Shift+E` | `Cmd+Shift+E` |
-| Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` | `Cmd+Shift+K` |
+| Open Candidates | `Ctrl+Shift+K` or `Ctrl+Shift+E` | `Cmd+Shift+K` or `Cmd+Shift+E` |
 | Open settings | `Ctrl+Comma` | `Cmd+Comma` |
 | Mark review file viewed | `Alt+V` | `Cmd+Option+V` |
 | Next / previous review file | `Alt+Down` / `Alt+Up` | `Cmd+Option+Down` / `Cmd+Option+Up` |
@@ -304,7 +304,7 @@ determine which models and permissions are available.
   where it was opened from when it closes.
 - **Space** or **Enter** presses the control that has the keyboard. On a pane's
   tab, **Down** or **Enter** goes into the pane. A page of controls, such as
-  **Pull requests**, **Worktrees** or **Accounts**, then starts on its first
+  **Pull requests**, **Candidates** or **Accounts**, then starts on its first
   one.
 - In the sidebar, **Left** on a channel or worktree goes to its heading. On a
   project's, another **Left** folds it.
@@ -534,11 +534,10 @@ was created** to try again, so you don't open it twice.
 
 ### Find a pull request to review
 
-In the **Worktrees** pane, a GitHub project's heading has a pull requests
-button (its tooltip reads "Pull requests in" and the project's name). It
-opens that project's open PRs, including those with no local worktree. The
-**pull request pane** shows open pull requests on the left, and the selected
-one's changed files with their GitHub **viewed** marks under a header that shows
+Your own open pull requests are in [Candidates](#candidates), including those with
+no local worktree. A notice that someone asks for your review opens theirs. The
+**pull request pane** shows its project's open pull requests on the left, and the
+selected one's changed files with their GitHub **viewed** marks under a header that shows
 progress and links to GitHub. To open one that has merged or closed, search for
 its number, such as `#123`, and choose **Open #123**. **Alt+PageDown** and
 **Alt+PageUp** open the next and the previous one in the list, as it is
@@ -573,8 +572,7 @@ the reason and **Try again**. While GitHub limits how often it may be asked,
 reading goes on by itself once it allows it.
 
 **Needs your review** means GitHub currently asks for your review, and **Review
-re-requested** that it asked you before as well. Rows in the Worktrees pane show
-**Review** or **Review again** for the same requests.
+re-requested** that it asked you before as well.
 
 ### Read the changes
 
@@ -709,11 +707,12 @@ bottom says how recent checkouts went, with **Open worktree**.
 A worktree is a second checkout of a project, on its own branch. Give each task
 one and its agent can work without touching the files of another.
 
-To create one, right-click the project and choose **New worktree…**, or open the
-Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choose
-**Create worktree**, and start a chat or terminal there. The project needs at least
-one commit first. To delete one, open the
-**⋯** menu on its row in the Worktrees pane and choose **Delete worktree…**.
+To create one, right-click the project and choose **New worktree…**. Name it,
+choose **Create worktree**, and start a chat or terminal there. The project needs
+at least one commit first. To delete one, right-click it in the sidebar and choose
+**Delete worktree…**, after **Show worktrees in every project** in the project's
+menu if the sidebar lists none. To clear away those with nothing left to go through
+together, select them in [Candidates](#candidates).
 Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).
 [Removing a worktree](#removing-a-worktree) covers doing it from a terminal.
@@ -876,29 +875,91 @@ clears it.
 Pull requests the chat only mentioned are left out unless **Settings →
 Inspector → Mentioned pull requests** is on.
 
+## Candidates
+
+Candidates is one list of the work there is to go through, in every open
+project. **Pull requests** has your open ones, drafts too, and **Branches** the
+branches with commits of their own or uncommitted changes that have no pull
+request yet. Your choice of the two is remembered. A project with
+branches and no pull request opens on its branches. The **Candidates** button at
+the top right of the tab bar opens the list, as do the one in the sidebar,
+`Ctrl+Shift+K` or `Ctrl+Shift+E` (`Cmd+Shift+K` or `Cmd+Shift+E` on macOS) and
+**Candidates** in the command palette, which also finds it as "work" or
+"worktrees".
+
+Under each title is what you should know first: that an agent there waits for
+you, what keeps the work from landing, such as failing checks, a merge conflict
+or changes a reviewer asked for, commits in its worktree that aren't pushed, and
+feedback you wrote and didn't send. The first sentences of its description
+follow. At the end of the row are the files and lines it changes and when it
+last changed; in a narrow pane, only when. Hover that for the rest, such as how
+its checks went and what is not committed yet. Work nobody touched for as long as
+**Settings → Projects → Work → Call work stale after** says waits behind one line
+at the end of the list.
+
+A row also says when the agent was cut off, or is out of usage, and until when if
+the provider says. Usage shows only for chats this window has loaded. Press
+**Open chat**, or `C` on the row, to carry on there, or to answer an agent that
+waits for you. If there is nothing left to do, select the row and press **Mark as
+done**.
+
+To have an automation look after work, press **Steward** on its row, or `S`; do
+it again to take it back while it still waits. The row then says what becomes of
+it, such as "Will be stewarded" or "Merged". Right-click the row to have it
+merged as well, or to open its worktree, its pull request on GitHub or its
+Linear issue, or to copy the name of its branch.
+
+A **bold title** is work you haven't opened since it last changed. To make it
+regular without opening it, select it and press **Mark as read**.
+
+`↑` and `↓` move through the list, `Page Up` and `Page Down` by a screenful, and
+`Enter` opens a row: its pull request, or its worktree when it has none.
+
+A pull request opened from here shows its description with the pictures, then
+the files it changes; press one for its diff. The box beneath has the keyboard.
+Write what should change and press `Enter`: it goes to the agent that made the
+pull request, whose chat is reopened if it had stopped, and the next one opens.
+`Enter` in an empty box only goes on, and `↓` and `↑` there open the next and
+the previous one. `Page Down` and `Page Up` scroll the description, `Alt+S`
+marks the pull request for stewarding, and `Escape` goes back to the list, or
+from a file's diff to the description.
+**Comment on GitHub** posts what you wrote there instead. Where Enter starts a
+new line in chats, it does here once something is written, and `Ctrl+Enter`
+sends.
+
+Until your comment has reached its agent, the row says how it stands. One that
+wasn't sent is back in the box when you open the pull request again. One that
+may have arrived is shown above the box, and goes back in only if you ask, so
+that the agent isn't told twice.
+
+In the list, `Space` selects the row, holding `Shift` selects as you move, and
+`Ctrl+A` selects every row listed. With the mouse, press the mark at a row's
+left edge, or hold `Ctrl` or `Shift` and click. What can be done with the
+selected rows is in a bar under the list. Rows you select stay selected when a
+filter hides them, but are left alone until they are listed again. Rows keep
+their places while you go through them, and are put in order when you come back
+to the list.
+
+The filter finds rows that have every word you type in their title, description,
+project, branch, pull request number, Linear ticket or the agents working
+there. Where nothing matches, a button shows what does under the other tab or in
+your other projects.
+
+An agent can file its branch for review with `cagents candidates create`, which
+gives the row a title and description of its own and a page to read them on.
+Until it has a pull request, it is under **Branches**. A chat whose work was
+filed links to that page. A selection of filed work can be dismissed together.
+
+What could not be read, such as while GitHub limits how often it may be asked, is
+said in one line above the list. Click it for each problem, its reason and the
+projects it affects.
+
 ## Work board
 
 The Work board answers "what was I working on?" across every open project, with
-one card per worktree or branch in progress. The **Work board** button in the
-sidebar opens it as a pane, and `cagents work` reads it from the command line.
-
-The pane shows one column per state below, or every card in one list newest
-first. A card is called what its work does: its pull request's title, else the
-subject of its branch's first commit, else what the agent there calls it. Its
-branch is on the line beneath, and is the title only while nothing describes
-the work. The scope menu narrows the pane to one project, and search matches
-titles, branches, projects, worktree paths, pull request numbers and Linear
-tickets.
-A commit, an edited file or a merged pull request moves its card by itself.
-Clicking a card opens its worktree, or
-its pull request when it has no worktree. Its menu, also on right-click, opens
-either one or its Linear issue, copies the branch, and pins or unpins the card.
-A card's sessions are buttons that focus the session in whichever window shows
-it.
-
-Below the toolbar, one line counts the cards and says what the board could not
-read, such as while GitHub limits how often it may be asked. Click it for each
-problem, its reason and the projects it affects.
+one card per worktree or branch in progress. `cagents work` reads it from the
+command line; in the window, [Candidates](#candidates) lists what there is to go
+through on it.
 
 ### The board from the command line
 
@@ -1031,12 +1092,10 @@ agents it started. One that runs in a terminal is never told. When cagents
 can't tell for certain which agent a pull request belongs to, it tells nobody. Two
 computers with agents on the same pull request each count their own messages.
 
-The Work board and `cagents work` say with the pull request how it stands, such as
-"Sent back to its agent" or "Needs you: `test` still fails after two tries". Where
-you closed the agent, **Start an agent** on the board drafts a chat about the pull
-request in its worktree, or in a new channel of its project when it has none.
-Nothing starts until you send it, and as a chat started in the window, it is not
-told of later problems.
+`cagents work` says with the pull request how it stands, such as "Sent back to its
+agent" or "Needs you: `test` still fails after two tries". Where you closed the
+agent, open the pull request and write what should change in the box beneath its
+description.
 
 To stop all of it, turn off **Settings → Projects → Pull requests → Send problems back to the agent**.
 
@@ -1075,119 +1134,15 @@ GitHub can take that long to show. For its JSON and exit codes, see
 ### How the board stays current
 
 The board follows your commits, staging and branches by itself, and reads GitHub
-every 30 seconds while you look at it, otherwise every 10 minutes. In a project on
+every 30 seconds while you look at Candidates, otherwise every 10 minutes. In a project on
 a network drive, a change can take up to two minutes to show. An edit you haven't staged
-in a worktree nobody has worked in lately may show only once you open the board
+in a worktree nobody has worked in lately may show only once you open Candidates
 again. `cagents work --fresh` looks at once.
 
 A card shows the Linear ticket its worktree is
 [linked to](#link-a-ticket-to-a-worktree). Otherwise a branch such as
 `fix/main-123-title` shows the ticket it names, once Linear confirms that there is
-one. This needs a [Linear key](#linear-tickets-from-the-cli); without one, the
-board says so under its cards.
-
-### Worktrees
-
-The Work pane's third view lists every checkout of every open project. The
-**Worktrees** button at the top right of the tab bar, `Ctrl+Shift+E` and the
-command palette's **Open worktrees** open the pane on it. Each project lists its
-main checkout first, marked with a house, then any worktree being created, then
-its worktrees newest first, under a heading that counts the worktrees and the
-agents working or waiting in them. The checkout of the pane you were last in is
-marked **Current**. A row shows
-the branch or pull request, uncommitted changes and conflicts, commits ahead of
-and behind its upstream, the pull request's state, checks and review, and the
-chats and terminals working in it; pressing one of those goes to it. Clicking a
-row opens the checkout. Its menu, also on right-click, the **Menu** key or
-**Shift+F10**, starts a chat or terminal there, copies the branch or path,
-creates a worktree from the branch, opens or creates its pull request, opens the
-folder or an editor, and deletes the worktree after the usual checks. A GitHub
-project's heading has a pull request button that lists its open pull requests,
-including those with no worktree, to review or check out. The project's own menu opens its folder,
-editors and GitHub repository, and removes the project; the folder button
-beside the view switch adds one. The filter matches projects, branches, pull
-request titles and worktrees being created, listing rows that spell the query
-out first.
-
-### Candidates
-
-The Work pane's fourth view is one list of the work there is to go through, in
-every open project. **Pull requests** has the open ones, drafts too, and
-**Branches** the branches with commits of their own or uncommitted changes that
-have no pull request yet. Your choice of the two is remembered. A project with
-branches and no pull request opens on its branches. The **Candidates** button at
-the top right of the tab bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the
-command palette's **Open candidates** open the pane on the list.
-
-Under each title is what you should know first: that an agent there waits for
-you, what keeps the work from landing, such as failing checks, a merge conflict
-or changes a reviewer asked for, commits in its worktree that aren't pushed, and
-feedback you wrote and didn't send. The first sentences of its description
-follow. At the end of the row are the files and lines it changes and when it
-last changed; in a narrow pane, only when. Hover that for the rest, such as how
-its checks went and what is not committed yet. Work
-nobody touched for as long as makes a card **Stale** waits behind one line at
-the end of the list.
-
-A row also says when the agent was cut off, or is out of usage, and until when if
-the provider says. Usage shows only for chats this window has loaded. Press
-**Open chat**, or `C` on the row, to carry on there, or to answer an agent that
-waits for you. If there is nothing left to do, select the row and press **Mark as
-done**.
-
-To have an automation look after work, press **Steward** on its row, or `S`; do
-it again to take it back while it still waits. The row then says what becomes of
-it, such as "Will be stewarded" or "Merged". Right-click the row to have it
-merged as well, or to open its worktree, its pull request on GitHub or its
-Linear issue, or to copy the name of its branch.
-
-A **bold title** is work you haven't opened since it last changed. To make it
-regular without opening it, select it and press **Mark as read**.
-
-`↑` and `↓` move through the list, `Page Up` and `Page Down` by a screenful, and
-`Enter` opens a row: its pull request, or its worktree when it has none.
-
-A pull request opened from here shows its description with the pictures, then
-the files it changes; press one for its diff. The box beneath has the keyboard.
-Write what should change and press `Enter`: it goes to the agent that made the
-pull request, whose chat is reopened if it had stopped, and the next one opens.
-`Enter` in an empty box only goes on, and `↓` and `↑` there open the next and
-the previous one. `Page Down` and `Page Up` scroll the description, `Alt+S`
-marks the pull request for stewarding, and `Escape` goes back to the list, or
-from a file's diff to the description.
-**Comment on GitHub** posts what you wrote there instead. Where Enter starts a
-new line in chats, it does here once something is written, and `Ctrl+Enter`
-sends.
-
-Until your comment has reached its agent, the row says how it stands. One that
-wasn't sent is back in the box when you open the pull request again. One that
-may have arrived is shown above the box, and goes back in only if you ask, so
-that the agent isn't told twice.
-
-In the list, `Space` selects the row, holding `Shift` selects as you move, and
-`Ctrl+A` selects every row listed. With the mouse, press the mark at a row's
-left edge, or hold `Ctrl` or `Shift` and click. What can be done with the
-selected rows is in a bar under the list. Rows you select stay selected when a
-filter hides them, but are left alone until they are listed again. Rows keep
-their places while you go through them, and are put in order when you come back
-to the view.
-
-The filter finds rows that have every word you type in their title, description,
-project, branch, pull request number, Linear ticket or the agents working
-there. Where nothing matches, a button shows what does under the other tab or in
-your other projects.
-
-An agent can file its branch for review with `cagents candidates create`, which
-gives the row a title and description of its own and a page to read them on.
-Until it has a pull request, it is under **Branches**. A worktree
-or chat whose work was filed links to that page. A selection of filed
-work can be dismissed together.
-
-Candidates are on by default. To remove them, turn off **Candidates**
-under **Settings → Projects → Work**. The view, its button, links, palette
-entry and shortcut then go away, and the window stops checking the daemon for
-candidates. Agents can still file work with the `cagents` CLI, and it is there
-when you turn the setting back on.
+one. This needs a [Linear key](#linear-tickets-from-the-cli).
 
 ## Preparing a worktree (`.cagents/worktree.toml`)
 
@@ -1634,7 +1589,7 @@ can't be run by hand, and only you can set one up.
 
 The steward queue holds branches and pull requests you marked for an agent to
 take further. Mark them in the Candidates list, on their page, on a pull
-request's page, in a worktree's menu in the sidebar or in Worktrees, or with
+request's page, in a worktree's menu in the sidebar, or with
 `cagents work steward add`, in one of two ways:
 **Steward**, which leaves merging to you, or **Steward and merge**. Marking
 starts nothing by itself: an automation of yours does, once you choose **When
@@ -1720,7 +1675,7 @@ new one; change that under **Start over when idle for**.
 
 A saved command is instructions you start an agent on again and again, such as
 "review this pull request" or "triage this issue". Press **Ctrl+P**, or the
-**Saved commands** button beside **Worktrees** at the top right, to open the palette
+**Saved commands** button beside **Candidates** at the top right, to open the palette
 on them. Choose one and press **Enter**: it runs in the current project, on the
 pull request of the current worktree when it needs one. A command that needs
 something the palette cannot tell from where you are, such as an issue number

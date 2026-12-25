@@ -143,7 +143,6 @@ check_for_updates = true
 update_providers_automatically = true
 provider_cli_storage_limit_mib = 8192
 work_stale_after_days = 7
-candidates_enabled = true
 terminal_keeps_shell_keys = true
 shortcut_defaults_revision = 11
 preference_defaults_revision = 4
@@ -287,9 +286,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `project_trust` | table | empty | Your answer for each project you were asked about or switched on or off, by the path cagents keeps it under: `true` trusts it in chats, `false` doesn't. An answer applies whether `trust_projects_in_chats` is on or off, except where you already answered in the provider itself. Change one under **Settings → Projects → Trust** |
 | `work_stale_after_days` | integer | `7` | Days without a commit, a file change, agent activity or a change to its pull request after which a [Work board](user-guide.md#work-board) card moves to **Stale**. Between 1 and 365; set it under **Settings → Projects → Work**. The daemon reads it from this file too |
 | `delete_finished_worktrees` | boolean | `false` | On Linux, deletes a worktree a day after its pull request merged if it holds no unsaved work and nothing in cagents uses it, and keeps its branch; see [Delete finished worktrees by themselves](user-guide.md#delete-finished-worktrees-by-themselves). Set it under **Settings → Projects → Work** for the computer the window runs on; the daemon reads it from this file |
-| `candidates_enabled` | boolean | `true` | Offers [candidates](user-guide.md#candidates), your open pull requests and branches in progress as one list to go through. When `false`, the window removes the Candidates view, its header button, its links on worktrees and pull request chats, the **Open candidates** palette entry and shortcut, and stops reading candidates from the daemon. The `open_candidates` chords then go to any other action you bind them to, and come back when candidates are turned on if they are still free. The `cagents candidates` commands still work. Set it under **Settings → Projects → Work** |
-| `work_pull_request_filter` | string | `"any"` | Which work the Worktrees view lists by its pull request: `"any"`, `"with"` or `"without"` |
-| `candidates_pull_request_filter` | string | `"with"` | The tab the Candidates view opens on: `"with"` for **Pull requests**, as `"any"` also does, or `"without"` for **Branches** |
+| `candidates_pull_request_filter` | string | `"with"` | The tab [Candidates](user-guide.md#candidates) opens on: `"with"` for **Pull requests**, as `"any"` also does, or `"without"` for **Branches** |
 | `terminal_keeps_shell_keys` | boolean | `true` | While a terminal has focus, gives the program in it the default shortcuts that shells and terminal programs use too. When `false`, those shortcuts act in cagents. Set it under **Settings → Keyboard**; see [Keys a terminal keeps](#keys-a-terminal-keeps) |
 | `check_for_updates` | boolean | `true` | Looks for a new release at startup, every six hours, and on opening **Settings → About** when the last check is over 15 minutes old. A check that cannot reach the release server is retried with backoff, and About offers **Try again**. With this off, About's **Check for updates** checks on request |
 | `update_providers_automatically` | boolean | `true` | Lets the daemon check enrolled provider CLIs at startup and every four hours. Run `cagents provider status` for the last result |

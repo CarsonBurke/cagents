@@ -20,7 +20,7 @@ person.
 | A chat whose agent reports a table naming 42 older pull requests by bare number, some as chains, to time how soon they link | [`tests/fixtures/pull-request-reference-table.py`](../tests/fixtures/pull-request-reference-table.py)` [--delay SECONDS] [--trace]`, run through `scripts/native-evidence env python3 ...` before starting a Claude chat in the project; its header says what it seeds |
 | A chat whose inspector lists the pull requests and worktrees it worked on | [`tests/fixtures/conversation-work.py`](#conversation-work), run through `scripts/native-evidence env python3 ...` before starting a Claude chat, or an Antigravity or Muse chat prompted with `work` |
 | The website's screenshots, in both themes from one state | [The website scene](#the-website-scene) |
-| A project of 256 worktrees whose main checkout holds over 80 open chats, some under placeholder titles, for the Worktrees view (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) | `scripts/native-evidence seed --profile busy-checkout`; see [Fixture workspaces](fixture-workspace.md#profiles) |
+| A project of 256 worktrees whose main checkout holds over 80 open chats, some under placeholder titles, for the sidebar and Candidates at scale | `scripts/native-evidence seed --profile busy-checkout`; see [Fixture workspaces](fixture-workspace.md#profiles) |
 | Candidates to triage in three projects: filed, filed by nobody, as pull requests in every state, weeks old, and with agents at work on some | [`tests/fixtures/candidates-triage-scene.sh`](../tests/fixtures/candidates-triage-scene.sh), run from a steps file; its header lists its commands |
 | The steward queue: an automation that takes it, with items finished, asking, worked on and waiting | [`tests/fixtures/steward-queue-scene.sh`](../tests/fixtures/steward-queue-scene.sh), run from a steps file after `candidates-triage-scene.sh live`; its header lists its commands |
 | A Work board of fourteen GitHub projects, optionally with the account's GraphQL quota spent | [`tests/fixtures/work-board-projects.py`](#many-projects-on-the-work-board), run through `scripts/native-evidence env python3 ...` |
@@ -390,7 +390,7 @@ WebP dimensions and update the origin if the pane moves.
 | Accounts | Open Accounts beside the conversation after seeding [usage history](../tests/fixtures/account-history.py). Open the account picker in a new chat for the detail. |
 | Chat and terminal | Switch **Fix the token refresh race** from Claude Code chat to its terminal and keep the same pane width. |
 | Editor and review | Open the changed `src/api.rs` beside the feat-webhook-retries chat, first in the editor and then as a working-tree diff. |
-| Worktrees | Open the Worktrees pane beside that chat. Capture the Work board separately as described below. |
+| Candidates | Open Candidates beside that chat. Capture it filling the window separately as described below. |
 | CLI | Run `tests/fixtures/website-scene.sh cli`, open a terminal in **Fix the token refresh race** with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> and press <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window. The terminal starts your own login shell, whose prompt names you and the build host, so run `exec bash --norc --noprofile`, then `PS1='$ '`, then `clear; cagents ls; cagents account list`. |
 | Devices and sidebar | Open the status bar's device menu for build-server. For the sidebar, enable the attention filter. |
 | Pull request | Run [the fresh review](#a-fresh-review-from-the-offline-forge) with `--live --website` and type an inline comment on PR #57 in `src/cache.rs`. |
@@ -420,14 +420,13 @@ beside them. A few things only settle after a step of their own:
 - Reset times count down, so read each account again with
   `scripts/native-evidence cli account info --account ID --refresh` just
   before each accounts shot.
-- Take the Work board in a session of its own, running
+- Take Candidates in a session of its own, running
   `tests/fixtures/website-scene.sh board` instead of `live`. Without the chats,
   no card's age is counted in minutes, so it reads the same in both frames.
   Capture within about 20 minutes: acme-api's feat-webhook-retries then turns
-  three hours old and leaves Active. Open the board from the title bar's Work
-  button, wait for the pull requests to load, focus the board and press
-  <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window, so all five lanes
-  show.
+  three hours old and leaves Active on the board. Open Candidates from the title
+  bar, wait for the pull requests to load and press <kbd>Alt</kbd>+<kbd>W</kbd>
+  until the pane fills the window.
 
 To verify that a Claude Code pane keeps its conversation when switched to
 the terminal and back, compare the two revisions with the
@@ -459,7 +458,7 @@ makes fourteen under the fixture's `projects/`, each with the remote
 `https://github.com/octo-org/NAME` and a worktree on a pushed branch, and
 turns the [forge](#an-offline-github) on with an open pull request, the
 viewer's, for every other one. It prints the projects' paths as JSON; open
-each, and the board fills its Started and In review columns. Running it
+each, and Candidates fills its Pull requests and Branches tabs. Running it
 again keeps the projects and rewrites their seeds, keeping any other
 repository's.
 
@@ -469,7 +468,7 @@ sharing one GitHub account do, until the start of the hour after next, so a
 Before and an After session in the same hour show the same reset time.
 `rate-limit off` gives it back. The board reports it once it reads GitHub
 again: run `cagents work --all --fresh`, or wait for its next reread while
-the board is in view. Projects read
+Candidates is in view. Projects read
 before the limit keep their pull requests and say they may be out of date.
 
 ```sh
@@ -477,8 +476,8 @@ tool_projects=$(evidence env python3 "$tool/tests/fixtures/work-board-projects.p
     python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin)["projects"]))')
 for project in $tool_projects; do evidence cli project open "$project" >/dev/null; done
 . "$tool/tests/fixtures/lib/palette.sh"
-palette 'Open Work board'
-evidence drive wait 'In review' --timeout 30 >/dev/null
+palette 'Candidates'
+evidence drive wait 'Branches' --timeout 30 >/dev/null
 sleep 10    # the first poll of every project
 evidence env python3 "$tool/tests/fixtures/work-board-projects.py" rate-limit >/dev/null
 evidence cli work --all --fresh >/dev/null
@@ -911,8 +910,7 @@ scripts/native-evidence env python3 -I "$PWD/tests/fixtures/offline-review-cache
 scripts/native-evidence cli project open '{fixture}/home/project'
 ```
 
-Open **Pull requests in project** from the Worktrees pane and select
-**Key the response cache by locale**. The review opens on its description, whose
+Open Candidates and select **Key the response cache by locale**. The review opens on its description, whose
 sections hold a list, a table and code, and should load its two changed files
 from a fresh fetch and show the review controls. **Check out pull request**
 offers the existing `.worktrees/cache-key` checkout. Use the regular cached
@@ -1001,10 +999,8 @@ outside the app's clock, so the app's next save of the review replaces it, and
 running the script again rewrites the cache and keeps the commits. Other seeds
 in `fixture-forge-prs.json` are kept.
 
-To open the review as a person does, open the Worktrees pane
-(`Ctrl+Shift+E`), press the project heading's pull requests button (its tooltip
-reads *Pull requests in project*) and click #57, "Key the response cache by
-locale", in the list it opens, then `src/cache.rs`, marked **Draft**. The draft's
+To open the review as a person does, open Candidates (`Ctrl+Shift+K`) and click
+#57, "Key the response cache by locale", then `src/cache.rs`, marked **Draft**. The draft's
 composer sits under line 23; its buttons are below the fold at the default
 height, so scroll the diff to reach them. Don't click a diff gutter in a
 revision without the fix for #3417: that starts a comment the cached review has
@@ -1013,10 +1009,8 @@ no authority for, and the app panics. A steps file:
 ```sh
 evidence env python3 -I "$tool/tests/fixtures/offline-review-cache.py" >/dev/null
 evidence cli project open '{fixture}/home/project' >/dev/null
-evidence drive wait 'Worktrees' --timeout 60 >/dev/null
-evidence drive key ctrl+shift+e >/dev/null
-evidence drive wait 'Pull requests in project' --timeout 60 >/dev/null
-evidence drive click 'Pull requests in project' >/dev/null
+evidence drive wait 'Projects' --timeout 60 >/dev/null
+evidence drive key ctrl+shift+k >/dev/null
 evidence drive wait 'Key the response cache' --timeout 60 >/dev/null
 evidence drive click 'Key the response cache' >/dev/null
 evidence drive wait 'read only' --timeout 30 >/dev/null
@@ -1025,7 +1019,7 @@ evidence drive wait 'empty locale' --timeout 30 >/dev/null
 evidence shot offline-review
 ```
 
-The button appears once the app has read the project's GitHub remote.
+The row appears once the daemon has read the project's pull requests.
 `tests/offline_review_cache_fixture.py` checks the rows the
 script writes against the tables `crates/cagents-window-store` creates, and that the
 forge lists #57 at the cached head; the native review is what shows the app
