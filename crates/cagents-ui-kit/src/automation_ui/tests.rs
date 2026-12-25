@@ -2017,6 +2017,29 @@ fn the_section_tabs_count_the_proposals_waiting_for_approval() {
     );
 }
 
+/// A proposal is known by its repository's Git directory, which nobody opened:
+/// its row names the project's folder, as the rest of the page does.
+#[test]
+fn a_proposal_names_its_projects_folder() {
+    let mut state = State {
+        list_status: ListStatus::Loaded,
+        ..Default::default()
+    };
+    state.set_pending_requests(
+        &[crate::automations::ProposalSummary {
+            id: Uuid::from_u128(55),
+            revision: 4,
+            repository: std::path::PathBuf::from("/fixture/project/.git"),
+            name: "Weekday recap".into(),
+        }],
+        0,
+    );
+    let outline = Outline::of(&state, 900.0, 700.0);
+    outline.text("Weekday recap");
+    outline.text("/fixture/project");
+    assert!(!outline.says(".git"));
+}
+
 #[test]
 fn refreshing_with_an_automation_open_reads_the_list_it_and_its_newest_runs() {
     use crate::automations::FiringState;
@@ -2501,9 +2524,9 @@ fn a_skipped_run_says_why_in_history_and_on_its_page() {
 }
 
 /// A run cut off leaves its automation paused, which its own page says however
-/// it was opened.
+/// it was opened, and one that finished says what keeps it.
 #[test]
-fn an_interrupted_run_that_holds_its_automation_says_it_is_paused() {
+fn a_run_that_holds_its_automation_says_why() {
     let closing = "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.";
     let paused = "Its automation is paused, because its agent may still be at work. End its agent, then enable the automation again.";
     let mut detail = diagnostic_run(None, None);
@@ -2523,6 +2546,14 @@ fn an_interrupted_run_that_holds_its_automation_says_it_is_paused() {
     // The person's own chat now, it doesn't stop the automation.
     detail.chat_detached = true;
     assert!(!says(&detail, paused) && says(&detail, closing));
+
+    // What its subagents keep it from is said once, and only while they do.
+    let at_work = crate::automations::SUBAGENTS_AT_WORK;
+    detail.firing.state = crate::automations::FiringState::Succeeded;
+    detail.firing.diagnostic = Some(at_work.into());
+    assert!(says(&detail, at_work) && !says(&detail, closing));
+    detail.firing.release_pending = false;
+    assert!(!says(&detail, at_work) && !says(&detail, closing));
 }
 
 #[test]
@@ -7391,8 +7422,17 @@ fn frame<'a>(
     cache: cosmic::iced::runtime::user_interface::Cache,
     renderer: &mut cosmic::Renderer,
 ) -> Ui<'a> {
+    drawn(state.view(), cache, renderer)
+}
+
+/// Draws `view`, keeping what `cache` remembers of a press under way.
+fn drawn<'a>(
+    view: Element<'a, Action>,
+    cache: cosmic::iced::runtime::user_interface::Cache,
+    renderer: &mut cosmic::Renderer,
+) -> Ui<'a> {
     use cosmic::iced::{Size, mouse, runtime::UserInterface};
-    let mut ui = UserInterface::build(state.view(), Size::new(900.0, 700.0), cache, renderer);
+    let mut ui = UserInterface::build(view, Size::new(900.0, 700.0), cache, renderer);
     ui.draw(
         renderer,
         &cosmic::theme::active(),
@@ -7404,13 +7444,28 @@ fn frame<'a>(
 
 /// Where the control labelled `label` is drawn.
 fn bounds(ui: &Ui<'_>, label: &str) -> cosmic::iced::Rectangle {
+    bounds_among(ui, label, |_| true)
+}
+
+/// Where the button labelled `label` is drawn, whatever text reads the same.
+fn button_bounds(ui: &Ui<'_>, label: &str) -> cosmic::iced::Rectangle {
+    bounds_among(ui, label, |role| {
+        role == iced_accessibility::accesskit::Role::Button
+    })
+}
+
+fn bounds_among(
+    ui: &Ui<'_>,
+    label: &str,
+    wanted: impl Fn(iced_accessibility::accesskit::Role) -> bool,
+) -> cosmic::iced::Rectangle {
     use cosmic::iced::{Point, Rectangle, Size, mouse};
     let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
     let rect = nodes
         .root()
         .iter()
         .chain(nodes.children())
-        .find(|node| node.node().label() == Some(label))
+        .find(|node| node.node().label() == Some(label) && wanted(node.node().role()))
         .unwrap_or_else(|| panic!("mounted control {label}"))
         .node()
         .bounds()
@@ -7502,6 +7557,93 @@ fn a_late_pause_does_not_reach_the_automation_that_replaced_its_own() {
         panic!("the automation shown can be paused")
     };
     assert_eq!((id, enabled), (second.id, false));
+}
+
+/// The question closes on the first of two presses, and the list comes back
+/// with another automation's row under the pointer.
+#[test]
+fn a_double_click_on_run_now_runs_once_and_selects_no_other_automation() {
+    use cosmic::iced::runtime::user_interface::Cache;
+    use cosmic::iced::{Event, Point, mouse};
+
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Cache::new();
+    let mut click = |state: &State, at: Point| {
+        let view = crate::interaction::window_input(state.view(), true);
+        let mut ui = drawn(view, std::mem::take(&mut cache), &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(at),
+            &mut renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        cache = ui.into_cache();
+        messages
+    };
+    let mut measure = crate::ui_controls::accessibility_probe::headless_renderer();
+
+    crate::interaction::outwait_double_click();
+    let owner = automation();
+    let mut rows = list_refresh_rows(20);
+    rows.insert(0, owner.summary(None));
+    let mut state = State {
+        selected: Some(owner.clone()),
+        rows: rows.into(),
+        history_status: HistoryStatus::Loaded,
+        ..State::default()
+    };
+    state.update(Action::RunNow);
+    let at = button_bounds(&frame(&state, Cache::new(), &mut measure), "Run now").center();
+
+    let mut messages = click(&state, at);
+    assert!(
+        matches!(messages.as_slice(), [Action::Confirm(_)]),
+        "{messages:?}"
+    );
+    let Some(Effect::Request {
+        request: Request::RunNow { id, .. },
+        ..
+    }) = state.update(messages.remove(0))
+    else {
+        panic!("the first press runs it")
+    };
+    assert_eq!(id, owner.id);
+    // The daemon has answered before the second press, so rows take presses.
+    state.pending = None;
+    let under = {
+        let ui = frame(&state, Cache::new(), &mut measure);
+        state
+            .rows
+            .iter()
+            .filter(|row| row.id != owner.id)
+            .find(|row| bounds(&ui, &format!("Select automation {}", row.name)).contains(at))
+            .expect("another automation's row where the button was")
+            .id
+    };
+
+    let messages = click(&state, at);
+    assert!(
+        messages.is_empty(),
+        "the second press reached the list: {messages:?}"
+    );
+    assert_eq!(
+        state.selected.as_ref().map(|shown| shown.id),
+        Some(owner.id)
+    );
+
+    // A click of its own, there, chooses the row.
+    crate::interaction::outwait_double_click();
+    let messages = click(&state, at);
+    assert!(
+        matches!(messages.as_slice(), [Action::Select(id)] if *id == under),
+        "{messages:?}"
+    );
 }
 
 #[test]
@@ -7922,9 +8064,17 @@ fn a_finished_run_says_what_came_of_it() {
     let mut cut_short = finished.clone();
     cut_short.id = Uuid::new_v4();
     cut_short.diagnostic = Some(format!("{}npm test", crate::automations::STOPPED_WITH_IT));
+    let mut at_work = finished.clone();
+    at_work.id = Uuid::new_v4();
+    at_work.release_pending = true;
+    at_work.diagnostic = Some(crate::automations::SUBAGENTS_AT_WORK.into());
+    // Let go of by a release that doesn't know the sentence.
+    let mut let_go = at_work.clone();
+    let_go.id = Uuid::new_v4();
+    let_go.release_pending = false;
     let mut state = State {
         section: Section::RunHistory,
-        history: vec![finished, failed, running, cut_short].into(),
+        history: vec![finished, failed, running, cut_short, at_work, let_go].into(),
         history_status: HistoryStatus::Loaded,
         ..Default::default()
     };
@@ -7943,6 +8093,8 @@ fn a_finished_run_says_what_came_of_it() {
                 "What its agent had left running in the background stopped with it: npm test"
                     .to_owned()
             ),
+            Some(crate::automations::SUBAGENTS_AT_WORK.to_owned()),
+            Some("Labelled 4 issues and closed 1 duplicate.".to_owned()),
         ]
     );
     let named = buttons(&state, 900.0);

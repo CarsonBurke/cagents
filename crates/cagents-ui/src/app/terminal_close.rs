@@ -1107,7 +1107,7 @@ impl Cagents {
             };
         }
         self.persist();
-        self.report_kept_chat_work(kept);
+        self.report_kept_chat_work(&[(card, kept)]);
         Task::batch([emptied, self.sync_chrome()])
     }
 
@@ -1718,11 +1718,10 @@ impl Cagents {
             (!replacing || kept != super::chat_ui::KeptWork::Nothing)
                 && !self.terminal_close_state.proven_gone_cards.remove(&id)
                 && !self.reopen_superseded(id)
-                // Reopened, an install would download and run its script again.
+                // Reopened, an install or a clone would run again, unasked.
                 && !matches!(
                     &card.kind,
-                    CardKind::Terminal(session)
-                        if crate::account::install::installs(&session.launch).is_some()
+                    CardKind::Terminal(session) if runs_errand(&session.launch)
                 )
                 && self.conversation_open_elsewhere(card).is_none()
         }) {
@@ -1745,7 +1744,7 @@ impl Cagents {
         // keeps after all comes back as one that hasn't been closed, so
         // Close works on it again and it shows its ended shell (#3266).
         self.chat_discard(id);
-        self.report_kept_chat_work(kept);
+        self.report_kept_chat_work(&[(id, kept)]);
         // A draft still waiting out its debounce is the last thing
         // typed into the pane; closing it is not discarding it.
         let settings = if matches!(self.cards.get(&id), Some(CardRuntime::Settings)) {
@@ -1853,9 +1852,8 @@ impl Cagents {
             let _ = self.workspace.focus(card);
         }
         match card {
-            Some(card) => self.focus_pane_keyboard(card),
-            None => iced::widget::operation::focus(widget::Id::new(TOOLBAR_FOCUS_ID))
-                .map(cosmic::Action::App),
+            Some(card) if !self.modal_is_open() => self.focus_pane_keyboard(card),
+            _ => self.focus_after_dialog(),
         }
         .chain(self.next_queued_card_close())
     }
@@ -2415,7 +2413,12 @@ fn format_unconfirmed_exited_detail(
         return "This terminal's shell exited, but Cagents couldn't confirm that its background processes ended, so it won't stop them. Try closing again, or close the pane anyway to leave them running.".to_owned();
     }
     let mut lines = vec![
-        "This terminal's shell exited, but Cagents can't prove these processes belong to it, so it won't stop them:".to_owned(),
+        if processes.iter().all(|process| process.proved) {
+            "This terminal's shell ended, but these processes run as another user, so Cagents can't stop them:"
+        } else {
+            "This terminal's shell exited, but Cagents can't prove these processes belong to it, so it won't stop them:"
+        }
+        .to_owned(),
     ];
     for process in processes.iter().take(LISTED_PROCESSES) {
         let name = if process.name.is_empty() {

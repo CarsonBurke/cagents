@@ -188,6 +188,33 @@ pub fn requires_sign_in(provider: Provider, message: &str) -> bool {
                 .any(|phrase| lower.contains(phrase)))
 }
 
+/// Whether a sign-in failure says that there was a sign-in and it no longer
+/// works. Most only say that one is needed, which is as true of an account
+/// that never had one. Claude's reports say more, see
+/// [`claude_login::ClaudeLogin`].
+pub fn sign_in_lapsed(provider: Provider, message: &str) -> bool {
+    if provider != Provider::Codex {
+        return false;
+    }
+    // What a check on this computer added isn't the provider's report.
+    let message = message
+        .split_once(SIGN_IN_VERIFICATION_MARKER)
+        .map_or(message, |(original, _)| original);
+    let lower = message.to_ascii_lowercase();
+    [
+        "expired",
+        "revoked",
+        "already been used",
+        "could not be refreshed",
+        "logged out",
+        "sign in again",
+        "signing in again",
+        "log in again",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
 /// Whether a sign-in failure comes from an agent that keeps its sign-in where
 /// the agents cagents starts can't read it while the desktop keyring is
 /// locked: an Antigravity too old to keep it in a file. Signing in again
@@ -754,20 +781,6 @@ pub enum NativeContinuity {
 impl NativeContinuity {
     /// Current retained-actor helper protocol version.
     pub const RETAINED_ACTOR_PROTOCOL: u32 = 2;
-
-    /// Returns the retained-actor continuity marker for `provider`, reusing the
-    /// frozen `RetainedClaudeActor` wire variant for all JSON-lines providers
-    /// so postcard protocol compatibility back to protocol 156 is preserved.
-    pub fn retained_actor_for(provider: Provider) -> Self {
-        match provider {
-            Provider::Claude | Provider::Omp | Provider::Antigravity | Provider::Muse => {
-                Self::RetainedClaudeActor {
-                    protocol: Self::RETAINED_ACTOR_PROTOCOL,
-                }
-            }
-            Provider::Codex => Self::ReconnectOnly,
-        }
-    }
 
     /// Returns the retained-actor protocol version if this continuity is
     /// backed by an out-of-process retained actor helper.
@@ -1952,6 +1965,19 @@ impl Snapshot {
         }
     }
 
+    /// [`Self::evict_transcript`] for a snapshot others may hold. One without
+    /// a transcript stays shared: copying it repeats every list of models,
+    /// commands and skills.
+    #[cfg(any(
+        feature = "ui",
+        all(any(test, feature = "test-support"), feature = "host")
+    ))]
+    pub fn evict_shared_transcript(this: &mut std::sync::Arc<Self>) {
+        if !this.items.is_empty() || this.subagents.iter().any(|child| !child.items.is_empty()) {
+            std::sync::Arc::make_mut(this).evict_transcript();
+        }
+    }
+
     /// Logical body bytes referenced by this owner, not unique heap bytes:
     /// immutable items can be Arc-shared with other snapshots and caches.
     #[cfg(any(
@@ -3094,6 +3120,8 @@ pub enum ItemContent {
         /// falls back to `command`.
         label: String,
         command: String,
+        /// Where it runs, or empty where that is not known, as while the
+        /// agent still writes the command; see [`Item::being_written`].
         working_directory: String,
         action: CommandAction,
         status: ToolStatus,
@@ -3247,6 +3275,38 @@ pub fn is_trying_again(detail: &str) -> bool {
     detail.contains(TRYING_AGAIN)
 }
 
+/// How the ID of the row that tells of Codex's attempts to reach the model
+/// again starts.
+pub const CODEX_RETRY_PREFIX: &str = "codex-retry:";
+/// How the ID of the row that tells of Oh My Pi's attempts starts.
+pub const OMP_RETRY_PREFIX: &str = "retry:";
+
+/// Whether `item` is a row about reaching the model again, which is nothing
+/// the agent did for a message.
+pub fn is_retry_notice(item: &Item) -> bool {
+    matches!(
+        item.content,
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            ..
+        }
+    ) && [CODEX_RETRY_PREFIX, OMP_RETRY_PREFIX]
+        .iter()
+        .any(|prefix| item.id.starts_with(prefix))
+}
+
+/// The name of the step that replaces a conversation's context with a summary.
+pub const COMPACT_CONTEXT: &str = "Compact context";
+
+/// Whether `item` is such a step that didn't get to its end.
+pub fn is_unfinished_compaction(item: &Item) -> bool {
+    matches!(
+        &item.content,
+        ItemContent::Tool { name, status, .. }
+            if name == COMPACT_CONTEXT && *status != ToolStatus::Succeeded
+    )
+}
+
 /// Where the person stopped a turn: a quiet marker in the timeline, in place
 /// of the provider's own record of the interruption, which reads as a
 /// message the person never typed or as a failure when nothing failed.
@@ -3311,8 +3371,31 @@ pub const CONTINUED_PAST_LIMIT_NOTICE: &str = "Carried on now that there is usag
 /// how far its last step got, so it looks before it does anything again.
 pub const CONTINUE_AFTER_CUT: &str = "You were cut off while working on this, because cagents or this computer stopped. It may have happened in the middle of a step. Check what you had already done, then carry on with the task from where you left off. A command, push, message or comment may have gone through even if its result isn't above, so find out before you do it again. Commands and subagents you had running may have stopped, and agents you started with cagents go on by themselves, so look at which still run before you start any again. If you had asked a question or for permission and it has no answer above, ask again.";
 
-/// The summary of the notice that stands for [`CONTINUE_AFTER_CUT`].
+/// How the notice that stands for [`CONTINUE_AFTER_CUT`] begins. One asked
+/// before [`continue_after_cut`] said more has only this.
 pub const CONTINUED_AFTER_CUT_NOTICE: &str = "Carried on after being cut off";
+
+/// What [`continue_after_cut`] adds where the computer went down under the
+/// agent, which its own work can have done.
+#[cfg(feature = "host")]
+const COMPUTER_WENT_DOWN: &str = "The computer went down without being shut down. If something you were running may have caused that, for example by using up its memory, don't run it the same way again.";
+
+/// What an agent that was cut off is asked. The reader sees its first line,
+/// which says that nobody asked for this but cagents, at what time, as in
+/// `15:03 on 24 December`, and which of how many attempts it is.
+#[cfg(feature = "host")]
+pub fn continue_after_cut(at: &str, cut: &crate::agent_execution::CutOff) -> String {
+    let mut text = format!(
+        "{CONTINUED_AFTER_CUT_NOTICE}. cagents did this by itself at {at} (attempt {} of {}).\n\n{CONTINUE_AFTER_CUT}",
+        cut.times,
+        crate::agent_execution::MOST_CUTS,
+    );
+    if cut.went_down {
+        text.push_str("\n\n");
+        text.push_str(COMPUTER_WENT_DOWN);
+    }
+    text
+}
 
 /// What the daemon asks an automation's agent whose turn a sign-in that had
 /// ended stopped, once its account is signed in again.
@@ -3378,7 +3461,9 @@ fn internal_notice(text: &str) -> Option<(&str, &str)> {
     let moved = [CONTINUE_ON_ACCOUNT, CONTINUE_SIGNED_OUT, CONTINUE_ELSEWHERE]
         .iter()
         .any(|why| words.starts_with(why));
-    (!notice.contains('\n') && moved).then_some((notice, words))
+    let cut =
+        notice.starts_with(CONTINUED_AFTER_CUT_NOTICE) && words.starts_with(CONTINUE_AFTER_CUT);
+    (!notice.contains('\n') && (moved || cut)).then_some((notice, words))
 }
 
 /// A prompt cagents itself sent a conversation, as the notice a reader sees
@@ -3456,7 +3541,7 @@ pub fn stop_explained_by(next: &Item) -> Option<&'static str> {
             ..
         } if from.is_empty() && sender.is_empty() => match summary.as_str() {
             CONTINUED_AFTER_UPDATE_NOTICE => Some(STOPPED_BY_UPDATE_NOTICE),
-            CONTINUED_AFTER_CUT_NOTICE => Some(CUT_OFF_NOTICE),
+            summary if summary.starts_with(CONTINUED_AFTER_CUT_NOTICE) => Some(CUT_OFF_NOTICE),
             _ => None,
         },
         _ => None,
@@ -3663,6 +3748,25 @@ impl Item {
                     ..
                 } | ItemContent::Image { steered: true, .. }
             )
+    }
+
+    /// Whether this is a shell command Claude is still writing, so that what
+    /// it does may yet change. Claude's adapter says where a command runs
+    /// only once it is whole. Other providers send commands whole, some
+    /// without saying where they run, so this is only to be asked of
+    /// Claude's. A daemon from before this never says a command is being
+    /// written.
+    pub fn being_written(&self) -> bool {
+        matches!(
+            &self.content,
+            ItemContent::Command {
+                action: CommandAction::Run,
+                status: ToolStatus::Running,
+                working_directory,
+                output,
+                ..
+            } if working_directory.is_empty() && output.is_empty()
+        )
     }
 
     /// Whether this is a message the reader wrote, or an image they sent

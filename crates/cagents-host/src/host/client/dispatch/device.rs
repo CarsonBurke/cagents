@@ -177,15 +177,12 @@ fn execute(
             })?
         }
         operation => {
-            use crate::device_service::{self, Operation};
+            use crate::device_service::{self, GitOperation, Operation};
             let reply = match operation {
                 Operation::AccountsRead | Operation::AccountsRefresh => {
                     device_service::accounts(|| drop(shared))
                 }
-                Operation::Repository(request) => cagents_source_control::device::execute_for_peer(
-                    request,
-                    stream.map(AsFd::as_fd),
-                ),
+                Operation::Repository(request) => repository(shared, &request, stream),
                 Operation::RepositorySave(part) => {
                     device_service::editor_save::receive(client_id, part, |write| {
                         cagents_source_control::device::execute_request_for_peer(
@@ -198,6 +195,28 @@ fn execute(
                 Operation::ConversationHistory(request) => {
                     conversation_history(host, shared, request)
                 }
+                // Git can take minutes, which must not hold the fence that
+                // shutdown and upgrades take. A running creation refuses
+                // those itself, once it is counted.
+                operation @ Operation::Git {
+                    operation:
+                        GitOperation::CreateWorktree { .. }
+                        | GitOperation::CreateWorktreeFromBranch { .. }
+                        | GitOperation::RecreateWorktree { .. },
+                    ..
+                } => {
+                    let _creating = host.services().worktree_creations().begin();
+                    drop(shared);
+                    device_service::execute(operation)
+                }
+                // Reads, which may wait for a creation.
+                operation @ Operation::Git {
+                    operation: GitOperation::Worktrees | GitOperation::CheckWorktreeRemoval { .. },
+                    ..
+                } => {
+                    drop(shared);
+                    device_service::execute(operation)
+                }
                 operation => device_service::execute(operation),
             };
             reply.map_err(|message| {
@@ -206,6 +225,23 @@ fn execute(
         }
     };
     Ok((ServerResponse::DeviceOperation { reply }, Vec::new(), false))
+}
+
+/// Git and GitHub can take over a minute to answer, and a terminal can't close
+/// while the gate is held. A read lets it go. A change keeps it, so that a
+/// shutdown or an upgrade doesn't cut it off; so does creating a pull request,
+/// which changes only GitHub.
+fn repository(
+    shared: Option<Shared<'_>>,
+    request: &str,
+    stream: Option<&UnixStream>,
+) -> Result<crate::device_service::Reply, String> {
+    use crate::repository::RepositoryRequest;
+    let request = cagents_source_control::device::read_request(request)?;
+    let changes =
+        request.mutates() || matches!(request, RepositoryRequest::CreatePullRequest { .. });
+    let _shared = shared.filter(|_| changes);
+    cagents_source_control::device::execute_request_for_peer(request, stream.map(AsFd::as_fd))
 }
 
 /// A page reads up to hundreds of transcripts, which must not hold back

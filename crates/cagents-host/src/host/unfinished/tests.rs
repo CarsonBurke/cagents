@@ -105,6 +105,28 @@ fn a_daemon_lost_at_work_cuts_the_chat_off() {
     assert_eq!(chat.restarts(&[]).shown(), Some(("cut off", None)));
 }
 
+/// Its provider had gone on to the end of the turn without the daemon, which
+/// brings back no command it had left running.
+#[test]
+fn a_chat_whose_turn_was_completed_after_all_was_not_cut_off() {
+    let mut chat = Daemon::new();
+    chat.works();
+    let mut chat = chat.restarts(&[]);
+    // It was opened again before that was found, in another session.
+    assert!(!chat.0.completed(&session(Some("another conversation"))));
+    assert!(chat.0.completed(&session(Some("conversation"))));
+    assert_eq!(chat.shown(), None);
+    assert!(!chat.0.completed(&chat.1));
+
+    chat.works();
+    chat.runs(&["Run the suite"]);
+    let mut chat = chat.restarts(&[]);
+    let lost = chat.shown();
+    assert!(lost.is_some());
+    assert!(!chat.0.completed(&chat.1));
+    assert_eq!(chat.shown(), lost);
+}
+
 /// Only a computer that started after the chat stopped ended all it had
 /// running there.
 #[test]
@@ -621,6 +643,39 @@ fn the_record_outlives_the_daemon() {
     assert_eq!(handle.serve(&host, Request::Read), reply);
 }
 
+/// A disk full for a moment, and a chat that changes nothing afterwards.
+#[test]
+fn a_change_that_could_not_be_written_is_written_later() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("chats.sqlite3");
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER refused BEFORE INSERT ON unfinished
+             BEGIN SELECT RAISE(ABORT, 'no space'); END;",
+        )
+        .unwrap();
+    let _ = handle.observe(&session(Some("conversation")), Some(true), None);
+    // Long enough for the writer to be refused at least once.
+    std::thread::sleep(WRITE_AGAIN * 3);
+    let written = || -> i64 {
+        other
+            .query_row("SELECT count(*) FROM unfinished", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(written(), 0);
+    other
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    other.execute_batch("DROP TRIGGER refused;").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while written() == 0 {
+        assert!(std::time::Instant::now() < deadline, "never written again");
+        std::thread::sleep(WRITE_AGAIN);
+    }
+}
+
 #[test]
 fn what_nobody_went_back_to_is_forgotten_after_a_month() {
     let directory = tempfile::tempdir().unwrap();
@@ -782,4 +837,41 @@ fn an_agent_without_its_console_is_told_of_until_it_reconnects() {
     );
     host.lock().unwrap().settle_native_adoption(failed.id);
     assert!(handle.chats(&host).is_empty());
+}
+
+/// A chat the person stopped isn't set to work again because the disk lost
+/// something else about it.
+#[test]
+fn a_damaged_record_opens_with_what_can_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let chat = TerminalId::new();
+    let latest = crate::chat::latest::Latest {
+        asked: "Read the fixture".into(),
+        said: "Done".into(),
+        ..Default::default()
+    };
+    let mut store = store::Store::open(&path).unwrap();
+    store
+        .write(
+            &[],
+            &[(chat, Some(Who::Person))],
+            &[(chat, Some(latest))],
+            now(),
+        )
+        .unwrap();
+    drop(store);
+    crate::host::damaged::tests::with_each_part_damaged(&path, |part, path| {
+        drop(Handle::at(path).unwrap_or_else(|error| panic!("{part} is damaged: {error}")));
+        let mut store = store::Store::open(path).unwrap();
+        let halted = store.load_halted().unwrap().contains_key(&chat);
+        let latest = store.load_latest(now()).unwrap().len();
+        let expected = match part {
+            "halted" => (false, 1),
+            "latest" => (true, 0),
+            "sqlite_schema" => (false, 0),
+            _ => (true, 1),
+        };
+        assert_eq!((halted, latest), expected, "{part}");
+    });
 }

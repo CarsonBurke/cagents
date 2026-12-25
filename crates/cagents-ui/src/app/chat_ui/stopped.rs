@@ -905,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn finished_codex_automation_run_shows_read_only_reason_without_reconnect() {
+    fn finished_codex_automation_run_can_be_answered() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = live_chat_for_provider(&mut app, Provider::Codex, Some("codex-auto-run"));
@@ -928,16 +928,17 @@ mod tests {
         }
         let runtime = chat_runtime(&app, card);
         assert!(runtime.session.owns_codex_listener());
-        assert!(!runtime.has_connected_saved_history(&runtime.snapshot));
+        assert!(runtime.has_connected_saved_history(&runtime.snapshot));
 
         let stopped = runtime.stopped(false, false);
         assert_eq!(stopped.guidance, "This automation run has finished.");
-        assert!(!stopped.guidance.contains("lost its link"));
-        assert_eq!(stopped.primary, None);
+        assert_eq!(
+            stopped.primary,
+            Some(("Resume chat", Press::ResumeSaved, true))
+        );
         assert_eq!(stopped.secondary, None);
-        assert_eq!(runtime.readiness(false, false), Readiness::Cannot);
-        let refusal = runtime.send_refusal(false).expect("read-only refusal");
-        assert!(refusal.1.contains("read-only"), "{}", refusal.1);
+        assert!(runtime.sends_by_resuming_saved());
+        assert!(runtime.send_refusal(false).is_none());
     }
 
     #[test]

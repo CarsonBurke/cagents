@@ -645,6 +645,14 @@ impl State {
         })
     }
 
+    /// The link that has the keyboard, with the bounds of its first line in
+    /// the text's frame.
+    pub(super) fn keyed_link(&self) -> Option<(Rectangle, (Target, markdown::Uri))> {
+        let index = self.focused_link?;
+        let line = *self.stop_lines().get(index)?.first()?;
+        Some((line, (self.target?, self.stops.get(index)?.link.clone())))
+    }
+
     /// Whether a key opened the card that shows.
     fn card_is_keyed(&self) -> bool {
         self.link.as_ref().is_some_and(|link| link.card.is_keyed())
@@ -1349,9 +1357,9 @@ impl Selectable {
     }
 
     /// What `key` does on the link `index`, which has the keyboard: Enter
-    /// opens it, and Space or a menu key opens a pull request's card. Space on
-    /// any other link is left to the window, which has it press whatever has
-    /// the keyboard as Enter does.
+    /// opens it, and Space opens a pull request's card. Space on any other
+    /// link is left to the window, which has it press whatever has the
+    /// keyboard as Enter does, and a menu key to the menu over the text.
     fn press_link(
         &self,
         state: &mut State,
@@ -1372,9 +1380,7 @@ impl Selectable {
             .is_some_and(|stop| stop.tip.is_some());
         let enter = !shift && *key == keyboard::Key::Named(Named::Enter);
         let space = !shift && matches!(key.as_ref(), keyboard::Key::Character(" "));
-        let menu = *key == keyboard::Key::Named(Named::ContextMenu)
-            || (shift && *key == keyboard::Key::Named(Named::F10));
-        if !(enter || (has_card && (space || menu))) {
+        if !(enter || (has_card && space)) {
             return;
         }
         // Taken while it is held down too, when it does nothing more.
@@ -1985,6 +1991,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 state.link = None;
             }
         }
+        if state.spans.is_some() && !same_logical {
+            // Nor is what was selected in it, even where the texts begin
+            // alike. The transcript's selection highlights this one's own.
+            state.anchor = 0;
+            state.end = 0;
+            state.dragging = false;
+        }
         if !same_flow {
             let previous_ready = state.flow_ready.take();
             state.flow_waiting = None;
@@ -2191,10 +2204,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         for (index, (stop, lines)) in stops.iter().zip(lines).enumerate() {
             // A link of text that shows nothing yet keeps its place.
             let bounds = enclosing(lines).map_or(layout.bounds(), |lines| lines + origin);
-            operation.focusable(
-                Some(&stop.id),
+            links::operate(
+                operation,
+                &stop.id,
                 bounds,
-                &mut StopFocus {
+                StopFocus {
                     focused: focused_link,
                     index,
                 },
@@ -2239,6 +2253,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             let in_view = layout.bounds().intersection(viewport).is_some();
             let active_frame = flow_layout::active_redraw_frame(self.target);
             if in_view {
+                if state
+                    .inlines
+                    .as_ref()
+                    .is_some_and(|inlines| !inlines.formulas.is_empty())
+                {
+                    math::frame(*now);
+                }
                 state.last_visible_frame = active_frame;
                 if active_frame.is_some() {
                     flow_layout::note_scroll(self.target, viewport.y);

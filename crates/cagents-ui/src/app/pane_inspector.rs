@@ -1,6 +1,9 @@
 //! Each pane's own inspector, docked on the pane's trailing edge.
 //!
 //! A pane opens and closes its inspector independently of every other pane.
+//! Only how it starts looks at the others: one opened beside a pane that
+//! already has its inspector open on the same worktree starts closed, so the
+//! two don't squeeze both panes' content to say one thing.
 //! Closed, the pane keeps only the toggle, floating over its content's
 //! top-right corner, so it takes no row of its own. Open, the inspector docks
 //! beside the pane's content, taking a part of the pane that [`width`] works
@@ -102,8 +105,9 @@ struct PaneState {
     /// Whether the inspector is open: as the user left it, or, until they
     /// open or close it, as the default says.
     open: bool,
-    /// Whether the user opened or closed it, so `open` is their choice and
-    /// the default no longer applies. This is what is saved.
+    /// Whether the user opened or closed it, or it started closed beside
+    /// one on the same worktree, so the default no longer applies. This is
+    /// what is saved.
     chosen: bool,
     /// Open, but closed for now because the pane is too narrow for it.
     narrowed: bool,
@@ -140,8 +144,9 @@ impl PaneState {
     }
 }
 
-/// The panes whose inspectors the user opened or closed, as a window view
-/// saves them. Every other pane follows the default.
+/// The panes whose inspectors the user opened or closed, or which started
+/// closed beside another on the same worktree, as a window view saves them.
+/// Every other pane follows the default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Choices {
@@ -153,9 +158,10 @@ pub(super) struct Choices {
 #[derive(Debug, Default)]
 pub(super) struct PaneInspectors {
     panes: HashMap<CardId, PaneState>,
-    /// What the user chose for panes this window has not seen yet: those
-    /// saved, as a workspace restored after the window view brings them, and
-    /// copies of panes whose inspectors the user opened or closed.
+    /// How panes this window has not seen yet start, other than as the
+    /// default says: those saved, as a workspace restored after the window
+    /// view brings them, copies of panes whose inspectors the user opened or
+    /// closed, and those that [start closed](Self::start_closed).
     restored: HashMap<CardId, bool>,
     /// Whether a pane the user has not opened or closed an inspector in has
     /// it open.
@@ -184,6 +190,8 @@ pub(super) struct PaneInspectors {
     uncovered: Option<CardId>,
     /// The drag resizing an inspector, from its first step to its end.
     drag: Option<WidthDrag>,
+    /// The pane whose inspector has its menu open.
+    menu: Option<CardId>,
 }
 
 /// What an incremental sync of the inspectors depends on besides the durable
@@ -336,8 +344,8 @@ impl PaneInspectors {
     }
 
     /// Starts `copy`, a pane split from `source`, with `source`'s inspector
-    /// as the user left it, or, if they never opened or closed it, as the
-    /// default says.
+    /// as the user left it, or, if they never opened or closed it, as any
+    /// new pane's starts.
     pub(super) fn inherit(&mut self, source: CardId, copy: CardId) {
         let choice = match self.panes.get(&source) {
             Some(pane) => pane.chosen.then_some(pane.open),
@@ -347,6 +355,38 @@ impl PaneInspectors {
             self.restored.insert(copy, open);
             self.synced = None;
         }
+    }
+
+    /// Starts `successor`, a pane about to take `replaced`'s place, with
+    /// `replaced`'s inspector: as the user left it, or following the default
+    /// whatever the panes beside it show.
+    pub(super) fn succeed(&mut self, replaced: CardId, successor: CardId) {
+        self.inherit(replaced, successor);
+        if !self.restored.contains_key(&successor) {
+            self.panes.insert(
+                successor,
+                PaneState {
+                    open: self.open_by_default,
+                    ..PaneState::default()
+                },
+            );
+            self.synced = None;
+        }
+    }
+
+    /// Whether `card` is a pane not seen yet, whose inspector would open only
+    /// because the default says so.
+    fn starts_open_by_default(&self, card: CardId) -> bool {
+        self.open_by_default
+            && !self.panes.contains_key(&card)
+            && !self.restored.contains_key(&card)
+    }
+
+    /// Starts `card`, a pane not seen yet, with its inspector closed. It is
+    /// kept as the user's own choice is, so a restart doesn't open it.
+    fn start_closed(&mut self, card: CardId) {
+        self.restored.insert(card, false);
+        self.synced = None;
     }
 
     /// Whether the pane's inspector is open on screen.
@@ -400,6 +440,25 @@ impl PaneInspectors {
         self.drag.is_some_and(|drag| drag.card == card)
     }
 
+    /// The pane whose open inspector shows its menu.
+    pub(super) fn menu(&self) -> Option<CardId> {
+        self.menu.filter(|card| self.is_open(*card))
+    }
+
+    /// Opens the menu of the pane's inspector, or closes it if it is open;
+    /// returns whether it opened.
+    pub(super) fn toggle_menu(&mut self, card: CardId) -> bool {
+        self.menu = (self.menu() != Some(card)).then_some(card);
+        self.menu.is_some()
+    }
+
+    /// Closes the open menu; returns whether one was.
+    pub(super) fn close_menu(&mut self) -> bool {
+        let open = self.menu().is_some();
+        self.menu = None;
+        open
+    }
+
     pub(super) fn finish_drag(&mut self) {
         self.drag = None;
     }
@@ -431,6 +490,7 @@ impl PaneInspectors {
     ) -> bool {
         let from = self.progress(card, frame);
         self.uncovered = None;
+        self.menu = None;
         let pane = self.panes.entry(card).or_default();
         self.restored.remove(&card);
         if pane.shown() == open {
@@ -480,6 +540,7 @@ impl PaneInspectors {
         now: Instant,
     ) -> bool {
         let mut changed = false;
+        self.menu = None;
         for (card, narrow) in cards {
             let from = self.progress(card, frame);
             let restored = self.restored.remove(&card);
@@ -542,6 +603,7 @@ impl PaneInspectors {
     /// whether anything changed.
     pub(super) fn expand(&mut self, card: CardId, frame: Option<Instant>, now: Instant) -> bool {
         self.uncovered = None;
+        self.menu = None;
         let from = self.progress(card, frame);
         let Some(pane) = self.panes.get_mut(&card) else {
             return false;
@@ -569,6 +631,7 @@ impl PaneInspectors {
     /// anything changed.
     pub(super) fn collapse(&mut self, card: CardId, frame: Option<Instant>, now: Instant) -> bool {
         self.uncovered = None;
+        self.menu = None;
         let from = self.progress(card, frame);
         let Some(pane) = self.panes.get_mut(&card) else {
             return false;
@@ -600,6 +663,7 @@ impl PaneInspectors {
         now: Instant,
     ) -> bool {
         self.uncovered = None;
+        self.menu = None;
         let from = self.progress(card, frame);
         let Some(pane) = self.panes.get_mut(&card) else {
             return false;
@@ -1448,8 +1512,6 @@ impl Cagents {
         Task::batch([self.rebind_source_control(), focus])
     }
 
-    /// Runs at the tail of every update, before the source-control rebind;
-    /// see [`PaneInspectors::sync`].
     /// Opens or closes every inspector the user has not opened or closed,
     /// as the open-by-default setting now says.
     pub(super) fn set_inspectors_open_by_default(&mut self, open: bool) {
@@ -1466,7 +1528,44 @@ impl Cagents {
         });
     }
 
+    /// The worktree whose changes and files `card`'s inspector shows.
+    fn inspector_worktree(&self, card: CardId) -> Option<ActiveWorktreeKey> {
+        self.pane_worktree_key(card, &self.work_summary(card).scope)
+    }
+
+    /// Whether another pane in view with `card` keeps its inspector open on
+    /// the worktree `card`'s own would show.
+    fn worktree_shown_beside(&self, card: CardId) -> bool {
+        if !self.workspace.rests_in_view(card) {
+            return false;
+        }
+        let Some(worktree) = self.inspector_worktree(card) else {
+            return false;
+        };
+        self.workspace.shown().any(|other| {
+            other != card
+                && self.pane_inspectors.keeps_open(other)
+                && self.workspace.rests_in_view(other)
+                && self.inspector_worktree(other).as_ref() == Some(&worktree)
+        })
+    }
+
+    /// Runs at the tail of every update, before the source-control rebind;
+    /// see [`PaneInspectors::sync`].
     pub(super) fn sync_pane_inspectors(&mut self) {
+        // Panes opened since the last sync, in the strip that shows them.
+        let beside: Vec<CardId> = self
+            .workspace
+            .shown()
+            .filter(|card| {
+                self.pane_inspectors.starts_open_by_default(*card)
+                    && self.pane_has_inspector(*card)
+                    && self.worktree_shown_beside(*card)
+            })
+            .collect();
+        for card in beside {
+            self.pane_inspectors.start_closed(card);
+        }
         let browsers_available = self.active_workspace.is_some();
         let inputs = SyncInputs {
             focused: self.workspace.focused(),
@@ -1511,6 +1610,13 @@ impl Cagents {
                 .is_some_and(crate::workspace::VisibilityClass::is_mounted)
         }) {
             self.pane_inspectors.finish_drag();
+        }
+        // Nor does anything close the menu of a pane gone from the screen,
+        // which would keep every browser's page hidden for it.
+        if self.pane_inspectors.menu.is_some_and(|card| {
+            workspace.visibility(card) != Some(crate::workspace::VisibilityClass::Visible)
+        }) {
+            self.pane_inspectors.close_menu();
         }
         self.release_undrawn_agents_holds();
     }

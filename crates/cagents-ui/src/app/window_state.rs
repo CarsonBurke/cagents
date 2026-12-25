@@ -109,6 +109,8 @@ pub(crate) struct Bootstrap {
     /// Where this window's database is kept that was damaged, if this start
     /// replaced it.
     pub(super) damaged_copy: Option<PathBuf>,
+    /// Whether this window opens on Home because it kept stopping.
+    pub(super) keeps_stopping: bool,
     /// Settings the file holds that this build could not use. Advisory.
     pub(super) settings_problem: Option<settings::FileProblem>,
 }
@@ -244,6 +246,17 @@ pub(super) struct WindowView {
     /// from a window saved when closing a tab always closed the chat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) put_away: Vec<CardId>,
+}
+
+/// Has a window open on Home rather than with the panes it showed last. They
+/// all stay in the sidebar.
+pub(super) fn show_home(workspace: &mut WorkspaceState, view: Option<&mut WindowView>) {
+    workspace.active_channel = None;
+    workspace.active_worktree = None;
+    workspace.focused = None;
+    if let Some(view) = view {
+        view.slots.hide();
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -500,8 +513,6 @@ pub(super) struct DirtyRepositoryClose {
     pub(super) card: CardId,
     pub(super) remaining: VecDeque<CardId>,
     pub(super) intent: DirtyCloseIntent,
-    pub(super) focused: DirtyCloseControl,
-    pub(super) restore_card: Option<CardId>,
 }
 
 impl DirtyRepositoryClose {
