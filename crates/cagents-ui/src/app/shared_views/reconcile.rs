@@ -497,7 +497,8 @@ impl Cagents {
         // both that older descriptor and a pending local insertion overlay.
         // So does this window's own close: a card it closed stays closed
         // under its identity, whatever a view still lists. Storage holds its
-        // tombstone and would refuse it reopened (#2093, #2444).
+        // tombstone and would refuse it reopened (#2093, #2444). A chat a save
+        // only left out isn't closed here.
         self.index_cards();
         for view in &mut views {
             let closed: Vec<_> = view
